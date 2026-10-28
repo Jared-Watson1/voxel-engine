@@ -14,7 +14,7 @@ const USAGE: &str = "\
 vx_tools: Voxel Engine headless tools
 
 USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [--level <n>]
-                            [--runs <n>] [--chunks <n>] [--threads <n>] [--faces]
+                            [--runs <n>] [--chunks <n>] [--threads <n>] [--faces] [--rivers]
                             [--atlas-cells <n>] [--placeholder]
        vx_tools atlas [--radius-km <km>] [--seed <n>] [--cells <n>] [--threads <n>] [--out <dir>]
                       [--channel <name|all>] [--no-cache] [--placeholder]
@@ -31,7 +31,9 @@ each computed and the slab's inside sample count. --threads <n> measures the chu
 at once against one shared sampler, as the game's workers do (the cache is cleared once per run,
 every chunk's first measurement of a run is cold); nodes are not reported then. --atlas-cells
 sets the atlas resolution (default from the planet parameters) and --placeholder uses the
-synthetic placeholder atlas instead of the pipeline and the cache (D31).
+synthetic placeholder atlas instead of the pipeline and the cache (D31); the atlas report (built or
+cached, the stage times) is printed first. Chunks are spread over the whole sphere; --rivers takes
+them along the atlas rivers instead, where the carve of D32 applies (the placeholder has none).
 
 atlas builds (or loads from the cache) the planet atlas, prints its stage times, statistics and a
 BENCH-ATLAS line, and writes equirectangular PNGs of the channels into --out (M3 workstream A1).";
@@ -47,6 +49,7 @@ struct Options {
     faces: bool,
     atlas_cells: Option<u32>,
     placeholder: bool,
+    rivers: bool,
 }
 
 fn main() {
@@ -75,6 +78,7 @@ fn main() {
         faces: false,
         atlas_cells: None,
         placeholder: false,
+        rivers: false,
     };
     while let Some(flag) = args.next() {
         if flag == "--faces" {
@@ -83,6 +87,10 @@ fn main() {
         }
         if flag == "--placeholder" {
             options.placeholder = true;
+            continue;
+        }
+        if flag == "--rivers" {
+            options.rivers = true;
             continue;
         }
         let value = args.next();
@@ -208,6 +216,23 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
         stats.min_elevation_m,
         stats.max_elevation_m
     );
+    if let Some(report) = &atlas_report {
+        let stages: Vec<String> = report
+            .stage_ms
+            .iter()
+            .map(|(stage, ms)| format!("{} {ms:.0} ms", stage.name()))
+            .collect();
+        println!(
+            "atlas report: cached {}, total {:.0} ms{}{}",
+            report.cached,
+            report.total_ms,
+            if stages.is_empty() { "" } else { "; " },
+            stages.join(", ")
+        );
+    }
+    if options.rivers && atlas.rivers().is_empty() {
+        return Err("--rivers needs an atlas with rivers".to_string());
+    }
     let sampler = PlanetSampler::new(config.seed, &planet, config.voxel_size_m, Arc::new(atlas));
     let load = std::process::Command::new("uptime")
         .output()
@@ -228,7 +253,11 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
         sampler.shell_m().1
     );
     for &level in &levels {
-        let keys = surface_keys(&sampler, &config, level, options.chunks.max(1));
+        let keys = if options.rivers {
+            river_keys(&sampler, &config, level, options.chunks.max(1))
+        } else {
+            surface_keys(&sampler, &config, level, options.chunks.max(1))
+        };
         let extent = ChunkKey::at_level(level, 0, 0, 0).extent_m(config.voxel_size_m);
         println!(
             "level {level}: voxel {} m, chunk extent {extent} m, {} surface chunks: {keys:?}",
@@ -477,6 +506,41 @@ fn surface_keys(
         let ring = (1.0 - y * y).sqrt();
         let angle = golden_angle * i as f64;
         let dir = DVec3::new(ring * angle.cos(), y, ring * angle.sin());
+        let p = dir * (sampler.radius_m() + sampler.height_m(dir));
+        let key = ChunkKey::containing_at(WorldPos::body_fixed(p), level, config);
+        if keys.contains(&key) {
+            continue;
+        }
+        let mut chunk = Chunk::for_key(key, config);
+        sampler.fill_chunk(&mut chunk);
+        if chunk.has_surface() {
+            keys.push(key);
+            if keys.len() == count {
+                break;
+            }
+        }
+    }
+    keys
+}
+
+/// Distinct chunks of `level` that hold the surface at points of the atlas rivers, visited with a
+/// stride coprime with the point count (unless it is a multiple of 7919) so they spread over the
+/// planet's rivers.
+fn river_keys(
+    sampler: &PlanetSampler,
+    config: &WorldConfig,
+    level: u8,
+    count: usize,
+) -> Vec<ChunkKey> {
+    let points: Vec<DVec3> = sampler
+        .atlas()
+        .rivers()
+        .iter()
+        .flat_map(|r| r.points.iter().map(|p| p.dir))
+        .collect();
+    let mut keys = Vec::new();
+    for k in 0..points.len() {
+        let dir = points[(k * 7919) % points.len()];
         let p = dir * (sampler.radius_m() + sampler.height_m(dir));
         let key = ChunkKey::containing_at(WorldPos::body_fixed(p), level, config);
         if keys.contains(&key) {

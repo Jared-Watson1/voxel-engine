@@ -952,8 +952,10 @@ fn dry_cap_sampler() -> PlanetSampler {
     PlanetSampler::new(SEED, &params, BASE_VOXEL_M, Arc::new(atlas))
 }
 
-/// Every material id appears at the defaults over 20,000 directions (D34), the surface layer
-/// counted at the level 0 grid surface and the layers below from fills, with the shares printed.
+/// Every material id appears at the defaults (D34): the shares over 20,000 directions are
+/// printed, the surface layer counted at the level 0 grid surface, and a material the 20,000
+/// miss (the rare ones of the placeholder: frozen shallows, alpine scree, desert rock) is
+/// searched for over up to 400,000 more; the layers below come from fills.
 #[test]
 fn every_material_appears_at_the_defaults() {
     let s = dry_cap_sampler();
@@ -976,6 +978,20 @@ fn every_material_appears_at_the_defaults() {
         })
         .collect();
     println!("surface material shares: {}", shares.join(", "));
+    // Soil never forms the surface layer.
+    let missing = |counts: &[usize; Material::COUNT]| {
+        (1..Material::COUNT).any(|id| counts[id] == 0 && Material(id as u8) != Material::SOIL)
+    };
+    for k in total..20 * total {
+        if !missing(&counts) {
+            break;
+        }
+        let (m, ..) = s.surface_material_at(0, direction(70_000 + k));
+        if counts[usize::from(m.0)] == 0 {
+            println!("{} first found after {k} directions", m.name());
+        }
+        counts[usize::from(m.0)] += 1;
+    }
     // Soil and rock lie under every surface; the fills show them, and only solid materials.
     let mut seen = [false; Material::COUNT];
     for dir in found.iter().flatten().take(4) {
