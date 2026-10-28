@@ -12,14 +12,18 @@
 //! elevation models", Computers and Geosciences 62), the receivers are the steepest descent on the
 //! filled surface (so a depression drains over its spill point and every land vertex reaches the
 //! sea), the stack is built from the outlets in increasing index order and the drainage areas are
-//! accumulated along it. Between fills the network is held; a vertex whose receiver has risen
-//! above it is not eroded that step. All loops run in vertex or stack order; the receivers, the
-//! sea uplift and the diffusion are parallel over fixed index ranges (rule 2).
+//! accumulated along it. A vertex whose receiver stands above it (in a depression, or after the
+//! network has aged between fills) moves towards it by the same implicit formula, which is
+//! deposition: depressions fill with sediment over the erosion time as in Cordonnier et al., so
+//! the lakes of the final surface are the recent ones (rifts, glacial scour; see `drainage`).
+//! All loops run in vertex or stack order; the receivers, the sea uplift and the diffusion are
+//! parallel over fixed index ranges (rule 2).
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 
 use super::graph::{NONE, SphereGraph, order_key, par_chunks};
+use super::plates::CrustFields;
 use super::{AtlasProgress, AtlasStage};
 
 /// The erosion time in time units: the reference uplift rate raises `relief_m` over it.
@@ -226,30 +230,33 @@ pub(crate) struct ErosionSettings {
     pub(crate) relief_m: f64,
 }
 
-/// Runs the solve on `h` (metres, the sea at or under 0) with `uplift` in shares of the reference
-/// rate and `hardness` from 0 to 1.
+/// Runs the solve on `h` (metres, the sea at or under 0) with the uplift rates (land and sea, in
+/// shares of the reference rate) and the hardness of `fields`.
 pub(crate) fn erode(
     graph: &SphereGraph,
     h: &mut [f64],
-    uplift: &[f64],
-    hardness: &[f64],
+    fields: &CrustFields,
     settings: &ErosionSettings,
     threads: usize,
     progress: &AtlasProgress,
 ) {
     let count = graph.len();
-    let rate: Vec<f64> = uplift
-        .iter()
-        .map(|u| u.max(0.0) * settings.relief_m / EROSION_TIME)
-        .collect();
+    let per_time = |u: &[f64]| -> Vec<f64> {
+        u.iter()
+            .map(|u| u.max(0.0) * settings.relief_m / EROSION_TIME)
+            .collect()
+    };
+    let rate = per_time(&fields.uplift);
+    let sea_rate = per_time(&fields.sea_uplift);
     if settings.steps == 0 {
-        for (hv, r) in h.iter_mut().zip(&rate) {
-            *hv += r * EROSION_TIME;
+        for (v, hv) in h.iter_mut().enumerate() {
+            *hv += if *hv <= 0.0 { sea_rate[v] } else { rate[v] } * EROSION_TIME;
         }
         return;
     }
     let dt = EROSION_TIME / f64::from(settings.steps);
-    let erodibility: Vec<f64> = hardness
+    let erodibility: Vec<f64> = fields
+        .hardness
         .iter()
         .map(|&hd| ERODIBILITY * 2.0 * settings.strength * (1.5 - hd.clamp(0.0, 1.0)))
         .collect();
@@ -294,21 +301,17 @@ pub(crate) fn erode(
             }
             let r = r as usize;
             let hr = if sea[r] { 0.0 } else { h[r] };
-            h[v] = if raised > hr {
-                (raised + factor[v] * hr) / (1.0 + factor[v])
-            } else {
-                raised
-            };
+            h[v] = (raised + factor[v] * hr) / (1.0 + factor[v]);
         }
 
-        // The sea rises with the uplift; the land relaxes towards its neighbours (the sea counts
+        // The sea rises with its uplift; the land relaxes towards its neighbours (the sea counts
         // as the base level 0).
         let current: &[f64] = h;
         par_chunks(threads, &mut next, 1, |start, out| {
             for (o, slot) in out.iter_mut().enumerate() {
                 let v = start + o;
                 if sea[v] {
-                    *slot = current[v] + rate[v] * dt;
+                    *slot = current[v] + sea_rate[v] * dt;
                     continue;
                 }
                 let (nbrs, lens) = graph.neighbours_of(v);
@@ -340,7 +343,7 @@ mod tests {
     /// areas add up.
     #[test]
     fn flood_routes_every_land_vertex_to_the_sea_and_areas_add_up() {
-        let g = SphereGraph::new(32, 100_000.0, 2);
+        let g = SphereGraph::new(32, 100_000.0, 1, 2);
         let pole = DVec3::Y;
         // A bumpy dome with pits from a hash, so the fill has depressions to route.
         let h: Vec<f64> = (0..g.len())

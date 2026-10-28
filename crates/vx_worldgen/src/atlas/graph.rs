@@ -10,6 +10,7 @@ use std::collections::BinaryHeap;
 use glam::DVec3;
 
 use crate::cubemap::{gnomonic_from_grid, node_direction_from};
+use crate::seed::{derive_seed64, splitmix64};
 
 use super::{FaceGrids, grid_u, locate, node_direction};
 
@@ -19,6 +20,12 @@ pub(crate) const MAX_NEIGHBOURS: usize = 8;
 
 /// Marks an empty neighbour slot or a missing vertex.
 pub(crate) const NONE: u32 = u32::MAX;
+
+const STREAM_GRAPH_JITTER: u64 = 0x46;
+/// Largest offset of a vertex's jittered position, in mean cells.
+const JITTER: f64 = 0.25;
+/// Shortest edge length in mean cells (the jitter can bring two corner vertices close).
+const MIN_EDGE: f64 = 0.25;
 
 pub(crate) struct SphereGraph {
     /// Cells per face edge.
@@ -34,7 +41,8 @@ pub(crate) struct SphereGraph {
     /// How many of the used slots are face neighbours (the rest are diagonals).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) face_neighbour_count: Vec<u8>,
-    /// Distance to each neighbour in metres (the chord, within 1e-5 of the arc at 64 cells).
+    /// Distance to each neighbour in metres: the chord between the jittered positions (within
+    /// 1e-5 of the arc at 64 cells), symmetric.
     pub(crate) distance_m: Vec<f32>,
     /// Surface area per vertex; the areas sum to the sphere's.
     pub(crate) area_m2: Vec<f64>,
@@ -43,7 +51,7 @@ pub(crate) struct SphereGraph {
 }
 
 impl SphereGraph {
-    pub(crate) fn new(cells: u32, radius_m: f64, threads: usize) -> Self {
+    pub(crate) fn new(cells: u32, radius_m: f64, seed: u64, threads: usize) -> Self {
         let n = cells as i32;
         let side = (n + 1) as usize;
         let per_face = side * side;
@@ -183,6 +191,25 @@ impl SphereGraph {
             }
         }
 
+        // Edge lengths between seeded jittered positions: the values stay on the grid nodes, but
+        // the slopes the flow routing compares vary per edge as on the irregular point sets of
+        // Cordonnier et al. 2016, so channels on planar slopes wander and converge instead of
+        // running in parallel grid lines (the single flow direction artefact of a regular grid).
+        let jitter_key = derive_seed64(seed, STREAM_GRAPH_JITTER);
+        let step = JITTER * std::f64::consts::FRAC_PI_2 / f64::from(cells);
+        let mut jittered = vec![DVec3::ZERO; count];
+        par_chunks(threads, &mut jittered, 1, |start, out| {
+            for (o, p) in out.iter_mut().enumerate() {
+                let v = start + o;
+                let d = dirs[v];
+                let h = splitmix64(jitter_key ^ v as u64);
+                let unit = |bits: u64| (bits & 0x1f_ffff) as f64 / 0x1f_ffff as f64 * 2.0 - 1.0;
+                let r = DVec3::new(unit(h), unit(h >> 21), unit(h >> 42));
+                *p = (d + (r - d * d.dot(r)) * step).normalize();
+            }
+        });
+        let shortest =
+            (MIN_EDGE * std::f64::consts::FRAC_PI_2 * radius_m / f64::from(cells)) as f32;
         let mut distance_m = vec![0.0f32; count * MAX_NEIGHBOURS];
         par_chunks(threads, &mut distance_m, MAX_NEIGHBOURS, |start, out| {
             for (o, slots) in out.chunks_mut(MAX_NEIGHBOURS).enumerate() {
@@ -190,11 +217,13 @@ impl SphereGraph {
                 for (s, slot) in slots.iter_mut().enumerate() {
                     let u = neighbours[v * MAX_NEIGHBOURS + s];
                     if u != NONE {
-                        *slot = ((dirs[u as usize] - dirs[v]).length() * radius_m) as f32;
+                        let chord = (jittered[u as usize] - jittered[v]).length() * radius_m;
+                        *slot = (chord as f32).max(shortest);
                     }
                 }
             }
         });
+        drop(jittered);
 
         // Areas: each face node stands for the quad between the midpoints to its neighbours,
         // clipped to the face, as two flat triangles (relative error under (cell / radius)^2);
@@ -463,7 +492,7 @@ mod tests {
     fn graph_has_the_unique_vertices_and_symmetric_neighbours() {
         for (cells, threads) in [(16u32, 1usize), (64, 3)] {
             let radius_m = 600_000.0;
-            let g = SphereGraph::new(cells, radius_m, threads);
+            let g = SphereGraph::new(cells, radius_m, 1, threads);
             let n = cells as usize;
             assert_eq!(g.len(), 6 * n * n + 2, "{cells} cells");
             let mut corners = 0;
@@ -483,7 +512,7 @@ mod tests {
                     let at = back.iter().position(|&w| w as usize == v);
                     assert!(at.is_some(), "{v} -> {u} is not symmetric");
                     assert_eq!(back_lens[at.unwrap()], len);
-                    assert!(f64::from(len) < 2.0 * g.spacing_m && len > 0.0);
+                    assert!(f64::from(len) < 2.5 * g.spacing_m && len > 0.0);
                 }
             }
             assert_eq!(corners, 8);

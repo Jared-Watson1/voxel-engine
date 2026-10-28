@@ -63,6 +63,12 @@ const D_SHOULDER_M: f64 = 45_000.0;
 const W_SHOULDER_M: f64 = 25_000.0;
 const W_TRANSFORM_M: f64 = 25_000.0;
 const W_HOTSPOT_M: f64 = 45_000.0;
+/// Share of a continental rift's depression that is recent, applied after the erosion.
+const RECENT_RIFT_SHARE: f64 = 0.3;
+/// Fine roughness of the initial surface: base frequency per cell of the face edge (about four
+/// cells per wavelength) and amplitude as a share of `relief_m`.
+const FINE_NOISE_FREQUENCY_PER_CELL: f64 = 0.16;
+const FINE_NOISE_RELIEF: f64 = 0.015;
 /// Farthest any boundary kernel reaches.
 const MAX_REACH_M: f64 = 200_000.0;
 
@@ -217,11 +223,11 @@ pub(crate) fn build(
     threads: usize,
 ) -> Tectonics {
     let plates = assign_plates(graph, seed, params, threads);
-    let (_, uplift, _, boundary) = crust_and_uplift(graph, &plates, seed, params, threads);
+    let fields = crust_and_uplift(graph, &plates, seed, params, threads);
     Tectonics {
         plates,
-        uplift,
-        boundary,
+        uplift: fields.uplift,
+        boundary: fields.boundary,
     }
 }
 
@@ -482,7 +488,23 @@ fn classify_boundaries(graph: &SphereGraph, plates: &Plates, threads: usize) -> 
     }
 }
 
-pub(crate) type CrustFields = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<u8>);
+/// The crust, uplift and hardness per vertex.
+pub(crate) struct CrustFields {
+    /// Initial elevation in metres, before the provisional sea level shift.
+    pub(crate) crust_m: Vec<f64>,
+    /// Uplift rate of land as a share of the reference rate.
+    pub(crate) uplift: Vec<f64>,
+    /// Uplift rate under the sea: the boundary and hotspot terms without the slow rise of the
+    /// continental interiors, so submerged shelves and inland seas do not emerge as closed basins.
+    pub(crate) sea_uplift: Vec<f64>,
+    /// Recent subsidence of continental rifts in metres, applied after the erosion solve (the
+    /// sediment has not filled it yet), so rift valleys hold lakes.
+    pub(crate) subsidence_m: Vec<f64>,
+    /// Rock hardness, 0 to 1.
+    pub(crate) hardness: Vec<f64>,
+    /// Boundary class of boundary vertices (`BOUNDARY_*`).
+    pub(crate) boundary: Vec<u8>,
+}
 
 pub(crate) fn crust_and_uplift(
     graph: &SphereGraph,
@@ -514,7 +536,22 @@ pub(crate) fn crust_and_uplift(
     let depth = atlas.ocean_depth_m;
     let continent_base = 0.1 * relief;
 
-    let mut fields = vec![(0.0f64, 0.0f64, 0.0f64, BOUNDARY_NONE); graph.len()];
+    // Roughness at two to eight cells on the initial surface, so the first networks branch on
+    // gentle slopes instead of following the grid (added after the smoothing below).
+    let fine_frequency = FINE_NOISE_FREQUENCY_PER_CELL * f64::from(graph.cells);
+    let fine_m = FINE_NOISE_RELIEF * relief;
+    let mut fields = vec![
+        (
+            0.0f64,
+            0.0f64,
+            0.0f64,
+            BOUNDARY_NONE,
+            0.0f64,
+            0.0f64,
+            0.0f64
+        );
+        graph.len()
+    ];
     par_chunks(threads, &mut fields, LANES, |start, out| {
         for_lanes(&graph.dirs, start, out.len(), |k, lanes| {
             let crust_noise = fbm4(crust_seed, lanes, 3.0, 5);
@@ -522,6 +559,7 @@ pub(crate) fn crust_and_uplift(
             let interior_noise = fbm4(uplift_seed.wrapping_add(16), lanes, 2.0, 3);
             let margin_noise = fbm4(crust_seed.wrapping_add(16), lanes, 5.0, 3);
             let hard_noise = fbm4(hardness_seed, lanes, 6.0, 3);
+            let fine_noise = fbm4(crust_seed.wrapping_add(32), lanes, fine_frequency, 3);
             for l in 0..LANES {
                 if k + l >= out.len() {
                     break;
@@ -537,11 +575,15 @@ pub(crate) fn crust_and_uplift(
                     0.15 * depth * crust_noise[l]
                 };
                 let strike = (0.6 + 0.8 * (0.5 + 0.5 * strike_noise[l])).max(0.0);
-                let mut uplift = if continental {
-                    U_INTERIOR * (0.4 + 1.2 * (0.5 + 0.5 * interior_noise[l])).max(0.0)
+                // Interiors rise slowly, faster on highlands, barely in the basins.
+                let interior = if continental {
+                    let highland = smoothstep(0.35, 0.75, 0.5 + 0.5 * interior_noise[l]);
+                    U_INTERIOR * (0.3 + 2.5 * highland)
                 } else {
                     0.0
                 };
+                let mut subsidence = 0.0;
+                let mut uplift = interior;
                 let mut kind = BOUNDARY_NONE;
                 let src = nearest[v];
                 if src != NONE {
@@ -570,9 +612,11 @@ pub(crate) fn crust_and_uplift(
                             // A rift valley, or a young narrow sea where two continents
                             // part or slide past each other.
                             let split = div.max(shear * (1.0 - conv));
-                            crust -= (0.25 * relief + continent_base + 0.3 * depth)
+                            let rift = (0.25 * relief + continent_base + 0.3 * depth)
                                 * split
                                 * bump(dm / w(W_RIFT_M));
+                            crust -= rift;
+                            subsidence = RECENT_RIFT_SHARE * rift;
                             uplift +=
                                 U_SHOULDER * div * bump((dm - w(D_SHOULDER_M)) / w(W_SHOULDER_M));
                         }
@@ -622,18 +666,47 @@ pub(crate) fn crust_and_uplift(
                     + 0.25 * (uplift / 0.6).min(1.0)
                     + 0.3 * hard_noise[l])
                     .clamp(0.0, 1.0);
-                out[k + l] = (crust, uplift, hardness, kind);
+                out[k + l] = (
+                    crust,
+                    uplift,
+                    hardness,
+                    kind,
+                    fine_noise[l] * fine_m,
+                    interior,
+                    subsidence,
+                );
             }
         });
     });
     let mut crust: Vec<f64> = fields.iter().map(|f| f.0).collect();
     let mut uplift: Vec<f64> = fields.iter().map(|f| f.1).collect();
     let hardness: Vec<f64> = fields.iter().map(|f| f.2).collect();
-    let kind: Vec<u8> = fields.iter().map(|f| f.3).collect();
-    // The nearest boundary switches along lines inside a plate; a little smoothing hides them.
-    graph.smooth(&mut crust, 3, 0.5, None, threads);
-    graph.smooth(&mut uplift, 2, 0.5, None, threads);
-    (crust, uplift, hardness, kind)
+    let boundary: Vec<u8> = fields.iter().map(|f| f.3).collect();
+    let mut interior: Vec<f64> = fields.iter().map(|f| f.5).collect();
+    let mut subsidence_m: Vec<f64> = fields.iter().map(|f| f.6).collect();
+    // The nearest boundary switches along lines inside a plate; smoothing over a fixed distance
+    // (passes in proportion to the cells) hides them.
+    let passes = (graph.cells / 128).max(1);
+    graph.smooth(&mut crust, 3 * passes, 0.5, None, threads);
+    graph.smooth(&mut uplift, 2 * passes, 0.5, None, threads);
+    graph.smooth(&mut interior, 2 * passes, 0.5, None, threads);
+    graph.smooth(&mut subsidence_m, 3 * passes, 0.5, None, threads);
+    for (c, f) in crust.iter_mut().zip(&fields) {
+        *c += f.4;
+    }
+    let sea_uplift = uplift
+        .iter()
+        .zip(&interior)
+        .map(|(u, i)| (u - i).max(0.0))
+        .collect();
+    CrustFields {
+        crust_m: crust,
+        uplift,
+        sea_uplift,
+        subsidence_m,
+        hardness,
+        boundary,
+    }
 }
 
 #[cfg(test)]
@@ -656,7 +729,7 @@ mod tests {
     #[test]
     fn plates_partition_the_sphere_with_the_continental_share() {
         let p = params(128, 12, 0.62);
-        let graph = SphereGraph::new(128, p.radius_m(), 4);
+        let graph = SphereGraph::new(128, p.radius_m(), 1, 4);
         let plates = assign_plates(&graph, 1, &p, 4);
         assert_eq!(plates.plate.len(), graph.len());
         let mut seen = vec![0usize; plates.count()];
@@ -679,7 +752,7 @@ mod tests {
         for (seed, plate_count, ocean) in [(2, 4, 0.62), (3, 64, 0.62), (4, 12, 0.0), (5, 12, 0.95)]
         {
             let p = params(64, plate_count, ocean);
-            let graph = SphereGraph::new(64, p.radius_m(), 2);
+            let graph = SphereGraph::new(64, p.radius_m(), seed, 2);
             let plates = assign_plates(&graph, seed, &p, 2);
             let share = plates.continental_share();
             assert!(
@@ -692,21 +765,18 @@ mod tests {
     #[test]
     fn tectonics_raise_belts_at_convergent_boundaries() {
         let p = params(64, 12, 0.62);
-        let graph = SphereGraph::new(64, p.radius_m(), 3);
+        let graph = SphereGraph::new(64, p.radius_m(), 1, 3);
         let plates = assign_plates(&graph, 1, &p, 3);
-        let (crust, uplift, hardness, boundary) = crust_and_uplift(&graph, &plates, 1, &p, 3);
-        let conv = boundary
-            .iter()
-            .filter(|&&k| k == BOUNDARY_CONVERGENT)
-            .count();
-        let div = boundary
-            .iter()
-            .filter(|&&k| k == BOUNDARY_DIVERGENT)
-            .count();
+        let f = crust_and_uplift(&graph, &plates, 1, &p, 3);
+        let count = |kind: u8| f.boundary.iter().filter(|&&k| k == kind).count();
+        let (conv, div) = (count(BOUNDARY_CONVERGENT), count(BOUNDARY_DIVERGENT));
         assert!(conv > 0 && div > 0, "{conv} convergent, {div} divergent");
-        let max_uplift = uplift.iter().copied().fold(0.0, f64::max);
+        let max_uplift = f.uplift.iter().copied().fold(0.0, f64::max);
         assert!(max_uplift > 0.3, "{max_uplift}");
-        assert!(crust.iter().all(|c| c.is_finite()));
-        assert!(hardness.iter().all(|h| (0.0..=1.0).contains(h)));
+        assert!(f.crust_m.iter().all(|c| c.is_finite()));
+        assert!(f.hardness.iter().all(|h| (0.0..=1.0).contains(h)));
+        for (u, s) in f.uplift.iter().zip(&f.sea_uplift) {
+            assert!(*s >= 0.0 && *s <= *u + 1e-12);
+        }
     }
 }

@@ -6,11 +6,20 @@ use vx_core::PlanetParams;
 
 use super::erosion::{Network, network, priority_flood};
 use super::graph::{NONE, SphereGraph, distances_from, par_chunks};
+use super::plates::{fbm4, for_lanes};
+use crate::seed::derive_seed;
+use crate::simplex::LANES;
 
 /// A depression is a lake where its fill level stands at least this far over the floor.
 const LAKE_MIN_DEPTH_M: f64 = 1.0;
 /// Lakes of fewer vertices are filled in (single cell pits are artefacts of the grid).
 const LAKE_MIN_VERTICES: usize = 2;
+const STREAM_SCOUR: u64 = 0x47;
+/// Depth of the glacial scour pits as a share of `relief_m`, the band of land elevations they
+/// cut into (a share of `relief_m`) and their base frequency per cell of the face edge.
+const SCOUR_RELIEF: f64 = 0.012;
+const SCOUR_BAND: f64 = 0.4;
+const SCOUR_FREQUENCY_PER_CELL: f64 = 0.12;
 
 pub(crate) struct Surface {
     /// Metres relative to the sea level; the sea at or under 0.
@@ -40,6 +49,7 @@ pub(crate) fn finalise(
     graph: &SphereGraph,
     mut h: Vec<f64>,
     params: &PlanetParams,
+    seed: u64,
     threads: usize,
 ) -> Surface {
     let atlas = &params.atlas;
@@ -56,6 +66,7 @@ pub(crate) fn finalise(
             *x *= s;
         }
     }
+    scour(graph, &mut h, params, seed, threads);
     let sea: Vec<bool> = h.iter().map(|&x| x <= 0.0).collect();
     let (depth_sum, sea_count) = h
         .iter()
@@ -91,6 +102,34 @@ pub(crate) fn finalise(
         lake_level_m,
         network,
         coast_m,
+    }
+}
+
+/// Glacial scour: shallow pits in cold lowland (by latitude, poleward of about 50 degrees), so
+/// the high latitudes hold lake districts. Land stays above the sea level, so the land fraction
+/// is unchanged.
+fn scour(graph: &SphereGraph, h: &mut [f64], params: &PlanetParams, seed: u64, threads: usize) {
+    let relief = params.atlas.relief_m;
+    let depth = SCOUR_RELIEF * relief;
+    let noise_seed = derive_seed(seed, STREAM_SCOUR);
+    let frequency = SCOUR_FREQUENCY_PER_CELL * f64::from(graph.cells);
+    let mut cut = vec![0.0f64; h.len()];
+    par_chunks(threads, &mut cut, LANES, |start, out| {
+        for_lanes(&graph.dirs, start, out.len(), |k, lanes| {
+            let n = fbm4(noise_seed, lanes, frequency, 2);
+            for l in 0..LANES {
+                if k + l >= out.len() {
+                    break;
+                }
+                let lat = smoothstep(0.75, 0.9, lanes[l].y.abs());
+                out[k + l] = depth * lat * n[l].max(0.0);
+            }
+        });
+    });
+    for (x, c) in h.iter_mut().zip(cut) {
+        if *x > 0.0 && *x < SCOUR_BAND * relief {
+            *x = (*x - c).max(0.5 * *x);
+        }
     }
 }
 

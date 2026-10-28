@@ -126,6 +126,18 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         .flat_map(|r| r.points.iter())
         .fold(0.0f32, |w, p| w.max(p.width_m));
     println!("  river points {points}, widest {widest:.0} m");
+    let mut land = land_elevations(&atlas);
+    if !land.is_empty() {
+        land.sort_by(f64::total_cmp);
+        let at = |p: f64| land[((p * land.len() as f64) as usize).min(land.len() - 1)];
+        println!(
+            "  land hypsometry: p10 {:.0} m, p50 {:.0} m, p90 {:.0} m, p99 {:.0} m",
+            at(0.1),
+            at(0.5),
+            at(0.9),
+            at(0.99)
+        );
+    }
     let stage = |s: AtlasStage| -> f64 {
         report
             .stage_ms
@@ -334,6 +346,21 @@ impl View {
             (self.lat0 - lat) / self.deg_per_px - 0.5,
         )
     }
+}
+
+/// Land elevations at 200,000 directions of a Fibonacci sphere (equal area).
+fn land_elevations(atlas: &PlanetAtlas) -> Vec<f64> {
+    let n = 200_000;
+    let golden = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
+    (0..n)
+        .filter_map(|k| {
+            let y = 1.0 - (2.0 * k as f64 + 1.0) / n as f64;
+            let r = (1.0 - y * y).sqrt();
+            let a = golden * k as f64;
+            let e = atlas.elevation_m(DVec3::new(r * a.cos(), y, r * a.sin()));
+            (e > 0.0).then_some(e)
+        })
+        .collect()
 }
 
 fn sample_all(atlas: &PlanetAtlas, view: &View, threads: usize) -> Vec<AtlasSample> {

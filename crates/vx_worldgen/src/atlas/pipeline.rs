@@ -30,7 +30,7 @@ impl PlanetAtlas {
     pub fn tectonics(seed: u64, params: &PlanetParams, threads: usize) -> TectonicsView {
         let threads = threads.max(1);
         let cells = params.atlas.cells_per_face.max(2);
-        let graph = SphereGraph::new(cells, params.radius_m(), threads);
+        let graph = SphereGraph::new(cells, params.radius_m(), seed, threads);
         let tectonics = plates::build(&graph, seed, params, threads);
         TectonicsView { graph, tectonics }
     }
@@ -92,18 +92,16 @@ fn build(
     progress.set(AtlasStage::Plates, 0);
     let (graph, plates) = {
         profiling::scope!("atlas plates");
-        let graph = SphereGraph::new(cells, radius_m, threads);
+        let graph = SphereGraph::new(cells, radius_m, seed, threads);
         let plates = plates::assign_plates(&graph, seed, params, threads);
         (graph, plates)
     };
     end_stage(AtlasStage::Plates, &mut lap);
 
     progress.set(AtlasStage::Uplift, 0);
-    let (crust, uplift, hardness) = {
+    let fields = {
         profiling::scope!("atlas uplift");
-        let (crust, uplift, hardness, _) =
-            plates::crust_and_uplift(&graph, &plates, seed, params, threads);
-        (crust, uplift, hardness)
+        plates::crust_and_uplift(&graph, &plates, seed, params, threads)
     };
     drop(plates);
     end_stage(AtlasStage::Uplift, &mut lap);
@@ -112,21 +110,22 @@ fn build(
     let eroded = {
         profiling::scope!("atlas erosion");
         // The provisional sea level puts `ocean_fraction` of the vertices under the sea once the
-        // uplift has raised the arcs and hotspots, so the final sea level moves little.
+        // uplift has raised the arcs and hotspots out of it (land stays land: erosion stops at
+        // the sea level), so the final sea level moves little.
         let relief = params.atlas.relief_m;
-        let raised: Vec<f64> = crust
+        let raised: Vec<f64> = fields
+            .crust_m
             .iter()
-            .zip(&uplift)
-            .map(|(c, u)| c + u.max(0.0) * relief)
+            .zip(&fields.sea_uplift)
+            .map(|(c, u)| c + u * relief)
             .collect();
         let sea_level = quantile_level(&raised, params.atlas.ocean_fraction);
         drop(raised);
-        let mut h: Vec<f64> = crust.iter().map(|c| c - sea_level).collect();
+        let mut h: Vec<f64> = fields.crust_m.iter().map(|c| c - sea_level).collect();
         erosion::erode(
             &graph,
             &mut h,
-            &uplift,
-            &hardness,
+            &fields,
             &ErosionSettings {
                 steps: params.atlas.erosion_steps,
                 strength: params.atlas.erosion_strength,
@@ -137,17 +136,19 @@ fn build(
         );
         h
     };
-    drop(crust);
-    drop(uplift);
     end_stage(AtlasStage::Erosion, &mut lap);
 
     progress.set(AtlasStage::Drainage, 0);
     let (surface, rivers, roughness) = {
         profiling::scope!("atlas drainage");
-        let surface = drainage::finalise(&graph, eroded, params, threads);
+        let mut eroded = eroded;
+        for (h, s) in eroded.iter_mut().zip(&fields.subsidence_m) {
+            *h -= s;
+        }
+        let surface = drainage::finalise(&graph, eroded, params, seed, threads);
         progress.set(AtlasStage::Drainage, 50);
         let rivers = rivers::trace(&graph, &surface, params);
-        let roughness = drainage::roughness(&graph, &surface, &hardness, params, threads);
+        let roughness = drainage::roughness(&graph, &surface, &fields.hardness, params, threads);
         (surface, rivers, roughness)
     };
     end_stage(AtlasStage::Drainage, &mut lap);
@@ -175,7 +176,7 @@ fn build(
         let water = water_levels(&surface);
         let water_level = graph.to_face_grids(&water, PlanetAtlas::NO_WATER, threads);
         let roughness = graph.to_face_grids(&to_f32(&roughness), 0.0, threads);
-        let hardness = graph.to_face_grids(&to_f32(&hardness), 0.0, threads);
+        let hardness = graph.to_face_grids(&to_f32(&fields.hardness), 0.0, threads);
         let lakes = surface.lake_level_m.len();
         drop(surface);
         drop(graph);
@@ -450,26 +451,18 @@ mod tests {
     #[test]
     fn every_land_vertex_drains_to_the_sea_or_a_lake_and_areas_add_up() {
         let p = params(64);
-        let graph = SphereGraph::new(64, p.radius_m(), 3);
+        let graph = SphereGraph::new(64, p.radius_m(), 3, 3);
         let plates = plates::assign_plates(&graph, 3, &p, 3);
-        let (crust, uplift, hardness, _) = plates::crust_and_uplift(&graph, &plates, 3, &p, 3);
-        let sea_level = quantile_level(&crust, p.atlas.ocean_fraction);
-        let mut h: Vec<f64> = crust.iter().map(|c| c - sea_level).collect();
+        let f = plates::crust_and_uplift(&graph, &plates, 3, &p, 3);
+        let sea_level = quantile_level(&f.crust_m, p.atlas.ocean_fraction);
+        let mut h: Vec<f64> = f.crust_m.iter().map(|c| c - sea_level).collect();
         let settings = ErosionSettings {
             steps: p.atlas.erosion_steps,
             strength: p.atlas.erosion_strength,
             relief_m: p.atlas.relief_m,
         };
-        erosion::erode(
-            &graph,
-            &mut h,
-            &uplift,
-            &hardness,
-            &settings,
-            3,
-            &AtlasProgress::default(),
-        );
-        let s = drainage::finalise(&graph, h, &p, 3);
+        erosion::erode(&graph, &mut h, &f, &settings, 3, &AtlasProgress::default());
+        let s = drainage::finalise(&graph, h, &p, 3, 3);
         let net = &s.network;
         let land: Vec<usize> = (0..graph.len()).filter(|&v| !s.sea[v]).collect();
         assert_eq!(net.stack.len(), land.len());
