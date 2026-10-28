@@ -42,8 +42,16 @@ pub(crate) struct PostPass {
     pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
     target_format: wgpu::TextureFormat,
-    /// Bind group of the HDR target, rebuilt when the targets are recreated.
-    bind_group: Option<(u64, wgpu::BindGroup)>,
+    /// Bind group per [`HdrSource`], rebuilt when the targets are recreated.
+    bind_groups: [Option<(u64, wgpu::BindGroup)>; 2],
+}
+
+/// The HDR target the tonemap reads: the lighting pass's, or on frames where the water pass ran
+/// its copy with the water drawn (D33).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HdrSource {
+    Lit,
+    Water,
 }
 
 impl PostPass {
@@ -77,7 +85,7 @@ impl PostPass {
             pipeline_layout,
             pipeline,
             target_format,
-            bind_group: None,
+            bind_groups: [None, None],
         }
     }
 
@@ -104,6 +112,8 @@ impl PostPass {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
     }
 
+    /// Tonemaps the lighting pass's HDR target into `target` (the atmosphere tests' harness).
+    #[cfg(test)]
     pub(crate) fn encode_tonemap(
         &mut self,
         device: &wgpu::Device,
@@ -112,9 +122,25 @@ impl PostPass {
         target: &wgpu::TextureView,
         timer: &mut GpuTimer,
     ) {
+        self.encode_tonemap_from(device, encoder, targets, HdrSource::Lit, target, timer);
+    }
+
+    /// Tonemaps the HDR target `source` names into `target`.
+    pub(crate) fn encode_tonemap_from(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &FrameTargets,
+        source: HdrSource,
+        target: &wgpu::TextureView,
+        timer: &mut GpuTimer,
+    ) {
         profiling::scope!("tonemap pass");
-        if self
-            .bind_group
+        let (slot, hdr) = match source {
+            HdrSource::Lit => (0, &targets.hdr),
+            HdrSource::Water => (1, &targets.hdr_water),
+        };
+        if self.bind_groups[slot]
             .as_ref()
             .is_none_or(|(generation, _)| *generation != targets.generation)
         {
@@ -128,13 +154,13 @@ impl PostPass {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&targets.hdr),
+                        resource: wgpu::BindingResource::TextureView(hdr),
                     },
                 ],
             });
-            self.bind_group = Some((targets.generation, group));
+            self.bind_groups[slot] = Some((targets.generation, group));
         }
-        let Some((_, bind_group)) = &self.bind_group else {
+        let Some((_, bind_group)) = &self.bind_groups[slot] else {
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

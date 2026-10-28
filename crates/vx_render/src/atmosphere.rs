@@ -345,8 +345,8 @@ struct LutPipelines {
 }
 
 /// Bind group layouts and pipeline layouts, fixed for the pass's lifetime.
-struct Layouts {
-    shared: wgpu::BindGroupLayout,
+pub(crate) struct Layouts {
+    pub(crate) shared: wgpu::BindGroupLayout,
     out_transmittance: wgpu::BindGroupLayout,
     out_multi_scattering: wgpu::BindGroupLayout,
     out_sky_view: wgpu::BindGroupLayout,
@@ -355,7 +355,7 @@ struct Layouts {
     multi_scattering: wgpu::PipelineLayout,
     sky_view: wgpu::PipelineLayout,
     aerial: wgpu::PipelineLayout,
-    lighting_inputs: wgpu::BindGroupLayout,
+    pub(crate) lighting_inputs: wgpu::BindGroupLayout,
     lighting: wgpu::PipelineLayout,
 }
 
@@ -370,20 +370,20 @@ pub(crate) struct AtmospherePass {
     atmosphere_uniform: wgpu::Buffer,
     view_uniform: wgpu::Buffer,
     luts: Luts,
-    layouts: Layouts,
+    pub(crate) layouts: Layouts,
     /// Group 0 for the transmittance pass (both sampled LUTs are placeholders), the multiple
     /// scattering pass (the multiple scattering LUT is a placeholder) and every later pass. A
     /// texture cannot be bound for sampling and storage in one dispatch.
     shared_transmittance: wgpu::BindGroup,
     shared_multi_scattering: wgpu::BindGroup,
-    shared_full: wgpu::BindGroup,
+    pub(crate) shared_full: wgpu::BindGroup,
     out_transmittance: wgpu::BindGroup,
     out_multi_scattering: wgpu::BindGroup,
     out_sky_view: wgpu::BindGroup,
     out_aerial: wgpu::BindGroup,
     pipelines: LutPipelines,
     lighting: wgpu::RenderPipeline,
-    lighting_inputs: Option<(u64, wgpu::BindGroup)>,
+    pub(crate) lighting_inputs: Option<(u64, wgpu::BindGroup)>,
     atmosphere_source: String,
     lighting_source: String,
 }
