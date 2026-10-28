@@ -2,6 +2,7 @@
 //! (engineering rule 5), so regressions are numbers; `atlas` builds and views the planet atlas.
 
 mod atlas_view;
+mod scenic;
 
 use std::time::Instant;
 
@@ -18,6 +19,7 @@ vx_tools: Voxel Engine headless tools
 USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [--level <n>]
                             [--runs <n>] [--chunks <n>] [--threads <n>] [--faces] [--rivers]
                             [--atlas-cells <n>] [--placeholder]
+       vx_tools scenic [--radius-km <km>] [--seed <n>] [--count <n>] [--latitude <deg> --longitude <deg>]
        vx_tools atlas [--radius-km <km>] [--seed <n>] [--cells <n>] [--threads <n>] [--out <dir>]
                       [--channel <name|all>] [--no-cache] [--placeholder]
                       [--view <lon>,<lat>,<width degrees>]
@@ -70,6 +72,13 @@ fn main() {
     };
     if command == "atlas" {
         if let Err(e) = atlas_view::run(args) {
+            eprintln!("{e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+        return;
+    }
+    if command == "scenic" {
+        if let Err(e) = scenic::run(args) {
             eprintln!("{e}\n\n{USAGE}");
             std::process::exit(2);
         }
