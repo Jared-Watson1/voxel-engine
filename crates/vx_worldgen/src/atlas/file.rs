@@ -650,10 +650,7 @@ pub(crate) fn load_or_build(
         && let Err(error) = store(dir, &atlas)
     {
         // A lost cache costs a rebuild next run, never an error for the caller.
-        eprintln!(
-            "vx_worldgen: atlas cache write to {} failed: {error}",
-            dir.display()
-        );
+        tracing::warn!("atlas cache write to {} failed: {error}", dir.display());
     }
     (
         atlas,
