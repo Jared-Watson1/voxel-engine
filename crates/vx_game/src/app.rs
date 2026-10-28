@@ -1306,9 +1306,10 @@ impl Running {
             sky.set_local_time(dir, time_of_day);
             dir = dir.normalize();
         }
-        // The requested point may be at sea on the atlas planet: spawn at the nearest land above
-        // the beach (D32); the orbit view keeps the requested direction.
-        if self.start_altitude_km.is_none() {
+        // The requested point may be under the sea: spawn at the nearest atlas land above the
+        // beach (D32) when the true ground there is under water; the orbit view keeps the
+        // requested direction.
+        if self.start_altitude_km.is_none() && world.sampler().height_m(dir) < 1.0 {
             let above_m = world.planet().terrain.beach_height_m + 1.0;
             let land = world.sampler().atlas().nearest_land(dir, above_m);
             if (land - dir).length() > 1.0e-9 {
