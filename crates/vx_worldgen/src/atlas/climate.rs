@@ -39,8 +39,11 @@ const OROGRAPHIC_SCALE_M: f64 = 1000.0;
 /// Share of the moisture the air drops while climbing that wets the slope itself.
 const RAIN_SHARE: f32 = 0.5;
 /// Moisture that a lake node and a river node add to the air.
-const LAKE_SOURCE: f32 = 0.9;
-const RIVER_SOURCE: f32 = 0.5;
+const LAKE_SOURCE: f32 = 0.7;
+/// Rivers moisten their surroundings a little: with ten thousand rivers every land node is near
+/// one, so 0.5 left no deserts or grasslands at the defaults and 0.15 made a third of the land
+/// desert.
+const RIVER_SOURCE: f32 = 0.3;
 /// Bound of the moisture sweeps and the change under which they stop.
 const MAX_SWEEPS: usize = 64;
 const SWEEP_TOLERANCE: f32 = 1.0e-4;
@@ -656,7 +659,8 @@ mod tests {
         for w in means.windows(2) {
             assert!(w[1] < w[0], "{means:?}");
         }
-        assert!(means[0] > 20.0 && means[5] < -10.0, "{means:?}");
+        // The polar band (sine of the latitude over 5/6) averages about -8 with the -15 pole.
+        assert!(means[0] > 20.0 && means[5] < -5.0, "{means:?}");
         // The same node 2,000 m higher is lapse rate times 2 km colder, noise cancelling.
         let high = field(n, |_| 2_100.0);
         let t_high = grid.temperature(&high, &p, 3);

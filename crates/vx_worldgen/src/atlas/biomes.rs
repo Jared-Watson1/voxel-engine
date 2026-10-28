@@ -98,10 +98,10 @@ mod tests {
         // Polar land is ice whatever the moisture.
         assert_eq!(biome_of(10.0, -20.0, 0.0, &a), Biome::Ice);
         assert_eq!(biome_of(10.0, -20.0, 1.0, &a), Biome::Ice);
-        // Just above the snow temperature at the sea level: tundra, or alpine when the elevation
-        // did the cooling.
-        assert_eq!(biome_of(10.0, 0.0, 0.5, &a), Biome::Tundra);
-        assert_eq!(biome_of(3000.0, 0.0, 0.5, &a), Biome::Alpine);
+        // Just above the snow temperature (-6 at the defaults) at the sea level: tundra, or
+        // alpine when the elevation did the cooling.
+        assert_eq!(biome_of(10.0, -4.0, 0.5, &a), Biome::Tundra);
+        assert_eq!(biome_of(3000.0, -4.0, 0.5, &a), Biome::Alpine);
         // A high peak in the tropics is alpine, not ice (the sea level temperature is warm).
         assert_eq!(biome_of(5000.0, 30.0 - 32.5, 0.8, &a), Biome::Alpine);
         assert_eq!(biome_of(100.0, 6.0, 0.6, &a), Biome::Boreal);
@@ -117,7 +117,7 @@ mod tests {
             lapse_rate_c_per_km: 0.0,
             ..a
         };
-        assert_eq!(biome_of(5000.0, 0.0, 0.5, &flat), Biome::Tundra);
+        assert_eq!(biome_of(5000.0, -4.0, 0.5, &flat), Biome::Tundra);
     }
 
     #[test]

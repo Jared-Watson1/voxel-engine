@@ -45,10 +45,10 @@
                 erosion_strength: 0.5,
                 river_area_km2: 40.0,
                 equator_temperature_c: 30.0,
-                pole_temperature_c: -25.0,
+                pole_temperature_c: -15.0,
                 lapse_rate_c_per_km: 6.5,
-                moisture_range_km: 600.0,
-                snow_temperature_c: -2.0,
+                moisture_range_km: 800.0,
+                snow_temperature_c: -6.0,
             ),
             atmosphere: (
                 height_fraction: 0.1,

@@ -125,16 +125,20 @@ pub struct AtlasParams {
     /// Annual mean temperature at the sea level on the equator. Design default 30.
     /// Range [`AtlasParams::TEMPERATURE_RANGE_C`].
     pub equator_temperature_c: f64,
-    /// Annual mean temperature at the sea level at the poles. Design default -25.
+    /// Annual mean temperature at the sea level at the poles. Design default -15: with the
+    /// cos^2 latitude profile and the snow temperature of -6 the ice caps start at 63 degrees
+    /// (-25 and -2 put them at 50 degrees, a fifth of the land).
     /// Range [`AtlasParams::TEMPERATURE_RANGE_C`].
     pub pole_temperature_c: f64,
     /// Temperature fall per kilometre of elevation. Design default 6.5. Range
     /// [`AtlasParams::LAPSE_RATE_RANGE_C_PER_KM`].
     pub lapse_rate_c_per_km: f64,
     /// Distance inland over which moisture falls by a factor of e along the prevailing wind.
-    /// Design default 600. Range [`AtlasParams::MOISTURE_RANGE_RANGE_KM`].
+    /// Design default 800 (continents are 1,000 to 2,000 km across at 600 km, so their interiors
+    /// dry to grassland and desert). Range [`AtlasParams::MOISTURE_RANGE_RANGE_KM`].
     pub moisture_range_km: f64,
-    /// Temperature under which the surface is snow or ice. Design default -2. Range
+    /// Annual mean temperature under which the surface is snow or ice. Design default -6
+    /// (mid latitude peaks above about 2 km, equatorial peaks only above 5.5 km). Range
     /// [`AtlasParams::TEMPERATURE_RANGE_C`].
     pub snow_temperature_c: f64,
 }
@@ -268,10 +272,10 @@ impl Default for AtlasParams {
             erosion_strength: 0.5,
             river_area_km2: 40.0,
             equator_temperature_c: 30.0,
-            pole_temperature_c: -25.0,
+            pole_temperature_c: -15.0,
             lapse_rate_c_per_km: 6.5,
-            moisture_range_km: 600.0,
-            snow_temperature_c: -2.0,
+            moisture_range_km: 800.0,
+            snow_temperature_c: -6.0,
         }
     }
 }
