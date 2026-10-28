@@ -40,12 +40,20 @@ pub struct Args {
     /// Start position in degrees (longitude east positive from the prime meridian).
     pub latitude_deg: Option<f64>,
     pub longitude_deg: Option<f64>,
+    /// Start pitch in degrees, negative looking down.
+    pub pitch_deg: Option<f64>,
+    /// Start standing in walk mode even in an automated run.
+    pub walk: bool,
+    /// Walk, sprint and jump along the view during the measurement (M2.5 exit check).
+    pub walk_test: bool,
     /// Apply a scripted dig or place every few frames during the measurement.
     pub edit_test: bool,
     /// Brush radius in voxels at startup.
     pub brush_radius_voxels: Option<f64>,
-    /// Hide the debug overlay (for screenshots of the terrain alone).
+    /// Hide the debug overlay.
     pub no_overlay: bool,
+    /// Hide the HUD (with `--no-overlay`, screenshots of the terrain alone).
+    pub no_hud: bool,
     /// Save a screenshot here after warm up (after the benchmark when both are given) and exit.
     pub screenshot: Option<PathBuf>,
 }
@@ -53,6 +61,9 @@ pub struct Args {
 /// Exposure at startup in stops: half a stop over the physical sun keeps the bright skies and
 /// greens of the art direction.
 pub const DEFAULT_EXPOSURE_EV: f32 = 0.5;
+
+/// Length of a `--walk-test` measurement when `--bench-seconds` is not given.
+const WALK_TEST_SECONDS: f64 = 20.0;
 
 pub const USAGE: &str = "\
 vx_game: Voxel Engine M2
@@ -81,17 +92,24 @@ OPTIONS:
     --altitude <km>         start this high above the terrain looking down at the planet
     --latitude <deg>        start latitude (default 25)
     --longitude <deg>       start longitude, east positive (default 0)
+    --pitch <deg>           start pitch, negative looks down (default about -2)
+    --walk                  start standing in walk mode even in an automated run
+    --walk-test             walk, sprint and jump along the view during the measurement
+                            (20 s unless --bench-seconds says otherwise), report in the BENCH line
     --edit-test             apply scripted brushes during the measurement
     --brush-radius <voxels> brush radius at startup (default 3)
-    --no-overlay            hide the debug overlay
+    --no-overlay            hide the debug overlay (shown by default in automated runs, F3 otherwise)
+    --no-hud                hide the HUD (with --no-overlay, the terrain alone)
     --screenshot <path>     save a PNG after warm up (and after any benchmark), exit
     -h, --help              print this help
 
-CONTROLS: hold the right mouse button to look, WASD to move, Space or E up, Shift or Q down
-(up is away from the planet, speed follows altitude), scroll to scale the speed, left mouse
-button to apply the brush, B to switch dig and place, [ and ] to change the brush radius,
-, and . to slow or speed up time (the slowest step pauses), - and = to change the exposure,
-F12 screenshot, Esc quit.";
+CONTROLS: a left click captures the mouse (Esc releases it; Esc quits when it is free), or
+hold the right mouse button to look. V switches walk and fly. Walk: WASD, Space jumps, Shift
+sprints. Fly: WASD, Space or E up, Shift or Q down (up is away from the planet, speed follows
+altitude), scroll to scale the speed. Left mouse button applies the brush, B switches dig and
+place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab cycles the
+active one, Backspace removes it. H toggles the HUD, F3 the debug overlay. , and . slow or
+speed up time (the slowest step pauses), - and = change the exposure, F12 screenshot.";
 
 impl Args {
     /// A benchmark, flight or capture run, which exits by itself and ignores input.
@@ -100,6 +118,7 @@ impl Args {
             || self.screenshot.is_some()
             || self.flight_km.is_some()
             || self.descent
+            || self.walk_test
     }
 
     pub fn parse(mut it: impl Iterator<Item = String>) -> anyhow::Result<Option<Self>> {
@@ -129,9 +148,13 @@ impl Args {
             altitude_km: None,
             latitude_deg: None,
             longitude_deg: None,
+            pitch_deg: None,
+            walk: false,
+            walk_test: false,
             edit_test: false,
             brush_radius_voxels: None,
             no_overlay: false,
+            no_hud: false,
             screenshot: None,
         };
         while let Some(flag) = it.next() {
@@ -152,6 +175,9 @@ impl Args {
                 "--altitude" => args.altitude_km = Some(value()?.parse()?),
                 "--latitude" => args.latitude_deg = Some(value()?.parse()?),
                 "--longitude" => args.longitude_deg = Some(value()?.parse()?),
+                "--pitch" => args.pitch_deg = Some(value()?.parse()?),
+                "--walk" => args.walk = true,
+                "--walk-test" => args.walk_test = true,
                 "--seed" => args.seed = Some(value()?.parse()?),
                 "--workers" => args.workers = Some(value()?.parse()?),
                 "--no-vsync" => args.vsync = false,
@@ -167,6 +193,7 @@ impl Args {
                 "--edit-test" => args.edit_test = true,
                 "--brush-radius" => args.brush_radius_voxels = Some(value()?.parse()?),
                 "--no-overlay" => args.no_overlay = true,
+                "--no-hud" => args.no_hud = true,
                 "--screenshot" => args.screenshot = Some(PathBuf::from(value()?)),
                 other => bail!("unknown option {other}\n\n{USAGE}"),
             }
@@ -179,6 +206,9 @@ impl Args {
         }
         if args.warp.is_some_and(|w| !(w >= 0.0 && w.is_finite())) {
             bail!("warp must be zero or positive");
+        }
+        if args.walk_test && args.bench_seconds.is_none() {
+            args.bench_seconds = Some(WALK_TEST_SECONDS);
         }
         Ok(Some(args))
     }
@@ -198,7 +228,8 @@ mod tests {
             "--voxel-size 0.5 --no-vsync --size 1280x720 --bench-seconds 10 --screenshot a.png \
              --flight-km 2 --flight-speed 50 --edit-test --lod-radius 6 --seed 7 --workers 3 \
              --brush-radius 6 --no-overlay --radius-km 50 --lod-levels 10 --descent \
-             --descent-top 80 --descent-climb 20 --time-of-day 0.25 --warp 60 --exposure -1",
+             --descent-top 80 --descent-climb 20 --time-of-day 0.25 --warp 60 --exposure -1 \
+             --pitch -30 --walk --no-hud",
         )
         .unwrap()
         .unwrap();
@@ -218,10 +249,12 @@ mod tests {
         assert_eq!(a.time_of_day, Some(0.25));
         assert_eq!(a.warp, Some(60.0));
         assert_eq!(a.exposure_ev, -1.0);
+        assert_eq!(a.pitch_deg, Some(-30.0));
+        assert!(a.walk && !a.walk_test);
         assert_eq!(a.seed, Some(7));
         assert_eq!(a.workers, Some(3));
         assert_eq!(a.brush_radius_voxels, Some(6.0));
-        assert!(a.no_overlay);
+        assert!(a.no_overlay && a.no_hud);
         assert!(a.automated());
     }
 
@@ -233,5 +266,7 @@ mod tests {
         assert!(parse("--flight-km 0").is_err());
         assert!(parse("--help").unwrap().is_none());
         assert!(!parse("").unwrap().unwrap().automated());
+        let walk = parse("--walk-test").unwrap().unwrap();
+        assert!(walk.automated() && walk.bench_seconds == Some(WALK_TEST_SECONDS));
     }
 }

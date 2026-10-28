@@ -8,8 +8,8 @@ use vx_core::{
     BudgetMonitor, BudgetUse, Budgets, FileWatcher, JobSystem, Projection, WorldConfig, WorldPos,
 };
 use vx_render::{
-    EguiFrame, FrameInput, FrameStatus, MaterialTextures, PlanetView, PreparedMaterialTextures,
-    RenderSettings, Renderer, SHADER_FILES,
+    EguiFrame, FrameInput, FrameStatus, GpuTimings, MaterialTextures, PlanetView,
+    PreparedMaterialTextures, RenderSettings, Renderer, SHADER_FILES,
 };
 use vx_universe::SystemConfig;
 use vx_voxel::{Brush, BrushOp, BrushShape, Material};
@@ -21,13 +21,16 @@ use winit::event::{
 };
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::args::Args;
 use crate::camera::{FlyCamera, MoveInput};
 use crate::capture::{self, CaptureOutcome};
 use crate::flight::{Descent, EYE_HEIGHT_M, Flight, SurfaceLoop, tangent_axes};
+use crate::hud::{self, HudData, HudWaypoint};
+use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
+use crate::player::{self, Player, PlayerMode};
 use crate::sky::{Sky, clock_text};
 use crate::stats::{FrameSamples, Summary};
 use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, World};
@@ -54,6 +57,12 @@ const EDIT_TEST_INTERVAL_FRAMES: u64 = 30;
 /// and the eye height above the terrain.
 const START_LATITUDE_DEG: f64 = 25.0;
 const START_TIME_OF_DAY: f64 = 0.3;
+/// Start pitch below the horizon when `--pitch` is not given.
+const START_PITCH_DEG: f64 = -1.7;
+/// `--walk-test`: sprint on alternate spans of this length, a jump pulse every few seconds.
+const WALK_TEST_SPRINT_SPAN_S: f64 = 5.0;
+const WALK_TEST_JUMP_EVERY_S: f64 = 3.0;
+const WALK_TEST_JUMP_HOLD_S: f64 = 0.1;
 /// Exposure change per key press in stops.
 const EXPOSURE_STEP_EV: f32 = 0.5;
 
@@ -125,7 +134,27 @@ struct BenchPeaks {
     gpu_sky_ms_sum: f64,
     gpu_total_ms_max: f64,
     gpu_sky_ms_max: f64,
+    /// Frames over `LONG_FRAME_MS` during the measurement, and where the longest one went.
+    long_frames: u32,
+    long_frame_cpu_ms_sum: f64,
+    long_frame_acquire_ms_sum: f64,
+    /// GPU frames over the frame budget during the measurement, with the longest pass of each.
+    gpu_spikes: u32,
+    gpu_spike_logs: u32,
+    /// `--walk-test`: where the walk started, frames on and off the ground, and how far the
+    /// feet ever sank into the field.
+    walk_start_m: Option<DVec3>,
+    walk_frames: u32,
+    walk_grounded_frames: u32,
+    walk_penetration_m_max: f64,
 }
+
+/// At most this many GPU spikes are logged with their pass breakdown per run.
+const GPU_SPIKE_LOG_LIMIT: u32 = 24;
+
+/// A measured frame this long is logged with its sections, so a rare stall names its cause
+/// instead of hiding in the maximum.
+const LONG_FRAME_MS: f64 = 2.0 * Budgets::FRAME_MS;
 
 struct Running {
     window: Arc<Window>,
@@ -134,8 +163,13 @@ struct Running {
     egui_state: egui_winit::State,
     camera: FlyCamera,
     camera_placed: bool,
+    player: Player,
+    waypoints: Waypoints,
     input: MoveInput,
     looking: bool,
+    cursor_captured: bool,
+    show_hud: bool,
+    show_overlay: bool,
     world_path: PathBuf,
     system_path: PathBuf,
     shader_dir: PathBuf,
@@ -148,6 +182,7 @@ struct Running {
     start_time_of_day: Option<f64>,
     start_altitude_km: Option<f64>,
     start_lat_lon_deg: (f64, f64),
+    start_pitch_deg: Option<f64>,
     world_error: Option<String>,
     shader_error: Option<String>,
     brush: BrushSettings,
@@ -166,6 +201,8 @@ struct Running {
     capture_path: Option<PathBuf>,
     last_capture: Option<String>,
     last_status: FrameStatus,
+    /// The GPU timings counted last frame, so a readback served for several frames counts once.
+    last_gpu_timings: Option<GpuTimings>,
 }
 
 impl ApplicationHandler for App {
@@ -204,7 +241,7 @@ impl ApplicationHandler for App {
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let (Some(running), DeviceEvent::MouseMotion { delta }) = (&mut self.running, event)
-            && running.looking
+            && (running.looking || running.cursor_captured)
             && !self.args.automated()
         {
             running.camera.look(delta.0, delta.1);
@@ -226,7 +263,23 @@ impl Running {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
-                        KeyCode::Escape if pressed => event_loop.exit(),
+                        KeyCode::Escape if pressed && !event.repeat => {
+                            if self.cursor_captured {
+                                self.set_cursor_captured(false);
+                            } else {
+                                event_loop.exit();
+                            }
+                        }
+                        KeyCode::KeyV if pressed && !event.repeat => self.toggle_mode(),
+                        KeyCode::KeyN if pressed && !event.repeat => self.drop_waypoint(),
+                        KeyCode::Tab if pressed && !event.repeat => self.waypoints.cycle(),
+                        KeyCode::Backspace if pressed && !event.repeat => {
+                            self.waypoints.remove_active();
+                        }
+                        KeyCode::KeyH if pressed && !event.repeat => self.show_hud = !self.show_hud,
+                        KeyCode::F3 if pressed && !event.repeat => {
+                            self.show_overlay = !self.show_overlay;
+                        }
                         KeyCode::F12 if pressed && !event.repeat => self.request_capture(None),
                         KeyCode::KeyB if pressed && !event.repeat => {
                             self.brush.op = match self.brush.op {
@@ -270,8 +323,12 @@ impl Running {
                 state: ElementState::Pressed,
                 ..
             } if !response.consumed => {
-                let op = self.brush.op;
-                self.apply_brush_along_view(op, 0.0);
+                if self.cursor_captured || self.looking {
+                    let op = self.brush.op;
+                    self.apply_brush_along_view(op, 0.0);
+                } else {
+                    self.set_cursor_captured(true);
+                }
             }
             WindowEvent::MouseWheel { delta, .. } if !response.consumed => {
                 let lines = match delta {
@@ -283,6 +340,7 @@ impl Running {
             WindowEvent::Focused(false) => {
                 self.input = MoveInput::default();
                 self.looking = false;
+                self.set_cursor_captured(false);
             }
             _ => {}
         }
@@ -396,6 +454,22 @@ impl Running {
             capture_path: None,
             last_capture: None,
             last_status: FrameStatus::Presented,
+            last_gpu_timings: None,
+            start_pitch_deg: args.pitch_deg,
+            player: Player::new(
+                if args.walk || args.walk_test {
+                    PlayerMode::Walk
+                } else if args.automated() || args.altitude_km.is_some() {
+                    PlayerMode::Fly
+                } else {
+                    PlayerMode::Walk
+                },
+                WorldPos::body_fixed(DVec3::ZERO),
+            ),
+            waypoints: Waypoints::default(),
+            cursor_captured: false,
+            show_hud: !args.no_hud,
+            show_overlay: args.automated() && !args.no_overlay,
         })
     }
 
@@ -410,6 +484,55 @@ impl Running {
             KeyCode::ShiftLeft | KeyCode::KeyQ => input.down = pressed,
             _ => {}
         }
+    }
+
+    /// Locks and hides the cursor (a left click) or frees it (Esc, focus loss).
+    fn set_cursor_captured(&mut self, captured: bool) {
+        if captured == self.cursor_captured {
+            return;
+        }
+        let mode = if captured {
+            CursorGrabMode::Locked
+        } else {
+            CursorGrabMode::None
+        };
+        if let Err(e) = self.window.set_cursor_grab(mode) {
+            tracing::warn!("cursor grab {mode:?} unavailable: {e}");
+            return;
+        }
+        self.window.set_cursor_visible(!captured);
+        self.cursor_captured = captured;
+    }
+
+    /// Switches between the fly camera and the walker. Leaving flight drops the character from
+    /// the eye position; leaving the ground keeps the eye where it is.
+    fn toggle_mode(&mut self) {
+        if self.flight.is_some() {
+            return;
+        }
+        self.player.mode = match self.player.mode {
+            PlayerMode::Fly => {
+                self.player.stand_under_eye(self.camera.position.m);
+                PlayerMode::Walk
+            }
+            PlayerMode::Walk => PlayerMode::Fly,
+        };
+    }
+
+    /// Drops a waypoint at the aimed surface point within the brush reach, or at the feet.
+    fn drop_waypoint(&mut self) {
+        let Some(world) = &self.world else {
+            return;
+        };
+        let reach = BRUSH_REACH_CHUNKS * world.config().chunk_extent_m();
+        let direction = self.camera.forward();
+        let at = world
+            .raycast(self.camera.position, direction, reach)
+            .unwrap_or(match self.player.mode {
+                PlayerMode::Walk => self.player.feet.m,
+                PlayerMode::Fly => self.camera.position.m,
+            });
+        self.waypoints.drop_at(WorldPos::body_fixed(at));
     }
 
     fn request_capture(&mut self, path: Option<PathBuf>) {
@@ -473,7 +596,9 @@ impl Running {
             if let Some(sky) = &mut self.sky {
                 sky.advance(dt_s);
             }
+            self.scripted_walk(args);
             self.update_camera(dt_s);
+            self.record_walk(args);
             if let Some(world) = &mut self.world {
                 world.update(self.camera.position, &mut self.renderer);
             }
@@ -483,13 +608,16 @@ impl Running {
 
         let egui_start = Instant::now();
         let raw_input = self.egui_state.take_egui_input(&self.window);
-        let overlay_data = self.overlay_data(args);
-        let show_overlay = !args.no_overlay;
+        let overlay_data = self.show_overlay.then(|| self.overlay_data(args));
+        let hud_data = self.show_hud.then(|| self.hud_data());
         let full_output = {
             profiling::scope!("egui");
             self.egui_ctx.run_pass(raw_input, |ctx| {
-                if show_overlay {
-                    overlay::draw(ctx, &overlay_data);
+                if let Some(d) = &hud_data {
+                    hud::draw(ctx, d);
+                }
+                if let Some(d) = &overlay_data {
+                    overlay::draw(ctx, d);
                 }
             })
         };
@@ -554,6 +682,12 @@ impl Running {
             if matches!(self.automation, Automation::Measuring { .. }) {
                 self.bench_samples.push(dt_s * 1.0e3, cpu_ms);
                 self.peaks.cpu_ms_max = self.peaks.cpu_ms_max.max(cpu_ms);
+                if dt_s * 1.0e3 > LONG_FRAME_MS {
+                    self.peaks.long_frames += 1;
+                    self.peaks.long_frame_cpu_ms_sum += cpu_ms;
+                    self.peaks.long_frame_acquire_ms_sum += rendered.acquire_ms;
+                    self.log_long_frame(dt_s * 1.0e3, cpu_ms, rendered.acquire_ms);
+                }
                 if let Some(c) = self.renderer.cull_stats() {
                     self.peaks.triangles_max = self.peaks.triangles_max.max(c.triangles);
                     self.peaks.visible_max = self.peaks.visible_max.max(c.visible_chunks);
@@ -561,6 +695,30 @@ impl Running {
                 if let Some(t) = self.renderer.gpu_timings() {
                     let p = &mut self.peaks;
                     let (total, sky) = (t.total_ms(), t.sky_and_lighting_ms());
+                    let fresh = self.last_gpu_timings.as_ref() != Some(&t);
+                    if total > Budgets::FRAME_MS && fresh {
+                        p.gpu_spikes += 1;
+                        if p.gpu_spike_logs < GPU_SPIKE_LOG_LIMIT {
+                            p.gpu_spike_logs += 1;
+                            let passes = t
+                                .passes
+                                .iter()
+                                .map(|(name, ms)| format!("{name} {ms:.1}"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let altitude_m = self
+                                .world
+                                .as_ref()
+                                .map_or(0.0, |w| w.altitude_m(self.camera.position.m));
+                            tracing::warn!(
+                                "gpu spike {total:.1} ms at {:.1} km: {passes}; frame {}",
+                                altitude_m / 1000.0,
+                                self.frame_index
+                            );
+                        }
+                    }
+                    self.last_gpu_timings = Some(t.clone());
+                    let p = &mut self.peaks;
                     p.gpu_samples += 1;
                     p.gpu_total_ms_sum += total;
                     p.gpu_terrain_ms_sum += t.pass_ms("terrain").unwrap_or(0.0);
@@ -585,6 +743,36 @@ impl Running {
         exit
     }
 
+    /// Names where a long frame went: the sections of this frame's CPU work, the wait for the
+    /// swapchain image, and what the world did (uploads, octree, rebase, jobs finished).
+    fn log_long_frame(&self, frame_ms: f64, cpu_ms: f64, acquire_ms: f64) {
+        let s = &self.sections;
+        let world = self.world.as_ref().map(World::stats);
+        let gpu = self
+            .renderer
+            .gpu_timings()
+            .map_or(f64::NAN, |t| t.total_ms());
+        tracing::warn!(
+            "long frame {frame_ms:.1} ms: cpu {cpu_ms:.1} (polls {:.1}, update {:.1}, egui {:.1}, \
+             draw list {:.1}, render {:.1}), acquire {acquire_ms:.1}; world update {:.1} ms, \
+             upload {:.2} MB in {:.1} ms, {} queued, lod max {:.1}, rebases {}, rebase max {:.1}; \
+             last gpu {gpu:.1} ms; frame {}",
+            s.polls_ms,
+            s.update_ms,
+            s.egui_ms,
+            s.draw_list_ms,
+            s.render_ms,
+            world.map_or(0.0, |w| w.update_ms),
+            world.map_or(0.0, |w| w.upload_bytes_frame as f64 / 1.0e6),
+            world.map_or(0.0, |w| w.upload_ms_frame),
+            world.map_or(0, |w| w.upload_queued),
+            world.map_or(0.0, |w| w.lod_ms_max),
+            world.map_or(0, |w| w.rebases),
+            world.map_or(0.0, |w| w.rebase_ms_max),
+            self.frame_index,
+        );
+    }
+
     fn update_camera(&mut self, dt_s: f64) {
         let measuring = matches!(self.automation, Automation::Measuring { .. });
         let Some(world) = &self.world else {
@@ -600,9 +788,112 @@ impl Running {
             self.camera = FlyCamera::looking_at(position, target, self.camera.projection);
             self.camera.speed_scale = speed_scale;
         } else {
-            let altitude = world.altitude_m(self.camera.position.m);
-            self.camera.update(self.input, dt_s, altitude);
+            let field = |p: DVec3| world.distance_m_at(p);
+            match self.player.mode {
+                PlayerMode::Walk => {
+                    profiling::scope!("player");
+                    let g = world.planet().surface_gravity_m_s2;
+                    self.player
+                        .advance(self.input, self.camera.forward(), dt_s, g, &field);
+                    self.camera.position.m = self.player.eye_m();
+                    let altitude = world.altitude_m(self.camera.position.m);
+                    self.camera.update(MoveInput::default(), dt_s, altitude);
+                    self.camera.speed_m_s = self.player.speed_m_s();
+                }
+                PlayerMode::Fly => {
+                    let altitude = world.altitude_m(self.camera.position.m);
+                    self.camera.update(self.input, dt_s, altitude);
+                    self.camera.position.m =
+                        player::keep_clear(self.camera.position.m, player::FLY_CLEARANCE_M, &field);
+                }
+            }
         }
+    }
+
+    fn hud_data(&self) -> HudData {
+        let camera_m = self.camera.position.m;
+        let (w, h) = self.renderer.surface_size();
+        let view_proj = self.camera.view_proj();
+        let radius_m = self.world.as_ref().map_or(0.0, |w| w.planet().radius_m());
+        let from = match self.player.mode {
+            PlayerMode::Walk => self.player.feet.m,
+            PlayerMode::Fly => camera_m,
+        };
+        let waypoints = self
+            .waypoints
+            .iter()
+            .enumerate()
+            .map(|(i, p)| HudWaypoint {
+                name: p.name.clone(),
+                marker: nav::project(view_proj, camera_m, p.position.m, w, h),
+                bearing_deg: nav::bearing_deg(from, p.position.m),
+                distance_m: match self.player.mode {
+                    PlayerMode::Walk => nav::surface_distance_m(from, p.position.m, radius_m),
+                    PlayerMode::Fly => (p.position.m - from).length(),
+                },
+                active: self.waypoints.active() == Some(i),
+            })
+            .collect();
+        let brush = match self.brush.op {
+            BrushOp::Dig => format!("dig {:.0}", self.brush.radius_voxels),
+            BrushOp::Place(m) => format!("place {} {:.0}", m.name(), self.brush.radius_voxels),
+        };
+        HudData {
+            mode: self.player.mode.name(),
+            grounded: self.player.grounded,
+            heading_deg: nav::heading_deg(camera_m, self.camera.forward()),
+            speed_m_s: self.camera.speed_m_s,
+            // Clearance from the eye to the nearest terrain, which reads as the height above the
+            // ground on foot and as the altitude in flight.
+            altitude_m: self
+                .world
+                .as_ref()
+                .map_or(0.0, |w| w.distance_m_at(camera_m)),
+            elevation_m: camera_m.length() - radius_m,
+            time_text: self
+                .sky
+                .as_ref()
+                .map_or_else(String::new, |s| clock_text(s.local_time(camera_m))),
+            warp: self.sky.as_ref().map_or(1.0, Sky::warp),
+            brush,
+            waypoints,
+            cursor_captured: self.cursor_captured,
+            pixels_per_point: self.egui_ctx.pixels_per_point(),
+        }
+    }
+
+    /// `--walk-test`: walk forward along the view, sprinting on alternate spans and jumping
+    /// every few seconds, so the walker meets real terrain and chunk borders during a measurement.
+    fn scripted_walk(&mut self, args: &Args) {
+        let Automation::Measuring { since } = self.automation else {
+            return;
+        };
+        if !args.walk_test || self.player.mode != PlayerMode::Walk {
+            return;
+        }
+        let t = since.elapsed().as_secs_f64();
+        self.input = MoveInput {
+            forward: true,
+            down: (t / WALK_TEST_SPRINT_SPAN_S).floor().rem_euclid(2.0) == 1.0,
+            up: t.rem_euclid(WALK_TEST_JUMP_EVERY_S) < WALK_TEST_JUMP_HOLD_S,
+            ..Default::default()
+        };
+    }
+
+    fn record_walk(&mut self, args: &Args) {
+        if !args.walk_test || !matches!(self.automation, Automation::Measuring { .. }) {
+            return;
+        }
+        let Some(world) = &self.world else {
+            return;
+        };
+        let feet = self.player.feet.m;
+        let p = &mut self.peaks;
+        p.walk_start_m.get_or_insert(feet);
+        p.walk_frames += 1;
+        p.walk_grounded_frames += u32::from(self.player.grounded);
+        let penetration_m = player::BODY_RADIUS_M - world.distance_m_at(feet);
+        p.walk_penetration_m_max = p.walk_penetration_m_max.max(penetration_m);
     }
 
     fn scripted_edit(&mut self, args: &Args) {
@@ -832,13 +1123,22 @@ impl Running {
             }
             None => {
                 let eye = dir * (ground + EYE_HEIGHT_M);
-                (eye, eye + heading * 100.0 - dir * 3.0)
+                let pitch = self.start_pitch_deg.unwrap_or(START_PITCH_DEG).to_radians();
+                (
+                    eye,
+                    eye + heading * (100.0 * pitch.cos()) + dir * (100.0 * pitch.sin()),
+                )
             }
         };
         self.camera =
             FlyCamera::looking_at(WorldPos::body_fixed(eye), target, self.camera.projection);
         world.set_origin(eye);
         self.camera_placed = true;
+        self.player.stand_under_eye(eye);
+        if self.waypoints.is_empty() {
+            self.waypoints
+                .add("Start", WorldPos::body_fixed(dir * ground));
+        }
     }
 
     fn overlay_data(&self, args: &Args) -> OverlayData {
@@ -1014,7 +1314,9 @@ impl Running {
              mesh_ms_max={:.3} generated={} meshed={} uploaded={} upload_failures={} splits={} \
              merges={} lod_ms_max={:.3} rebases={} rebase_ms_max={:.3} world_update_ms_max={:.3} \
              gpu_ms_mean={:.3} gpu_ms_max={:.3} gpu_terrain_ms_mean={:.3} \
-             gpu_sky_lighting_ms_mean={:.3} gpu_sky_lighting_ms_max={:.3}",
+             gpu_sky_lighting_ms_mean={:.3} gpu_sky_lighting_ms_max={:.3} gpu_spikes={} \
+             long_frames={} long_frame_cpu_ms_mean={:.1} long_frame_acquire_ms_mean={:.1} \
+             walk_m={:.1} walk_grounded_pct={:.1} walk_penetration_m_max={:.3}",
             config.map_or(f64::NAN, |c| c.voxel_size_m),
             planet.map_or(f64::NAN, |p| p.radius_km),
             config.map_or(0, |c| c.lod_levels),
@@ -1077,6 +1379,17 @@ impl Running {
             gpu_mean(self.peaks.gpu_terrain_ms_sum),
             gpu_mean(self.peaks.gpu_sky_ms_sum),
             self.peaks.gpu_sky_ms_max,
+            self.peaks.gpu_spikes,
+            self.peaks.long_frames,
+            self.peaks.long_frame_cpu_ms_sum / f64::from(self.peaks.long_frames.max(1)),
+            self.peaks.long_frame_acquire_ms_sum / f64::from(self.peaks.long_frames.max(1)),
+            self.peaks.walk_start_m.map_or(0.0, |start| {
+                let radius_m = planet.map_or(0.0, |p| p.radius_m());
+                nav::surface_distance_m(start, self.player.feet.m, radius_m)
+            }),
+            100.0 * f64::from(self.peaks.walk_grounded_frames)
+                / f64::from(self.peaks.walk_frames.max(1)),
+            self.peaks.walk_penetration_m_max,
         );
         println!("{line}");
     }
