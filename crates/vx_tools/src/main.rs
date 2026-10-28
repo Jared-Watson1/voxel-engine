@@ -12,7 +12,7 @@ const USAGE: &str = "\
 vx_tools: Voxel Engine headless tools
 
 USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [--level <n>]
-                            [--runs <n>] [--chunks <n>]
+                            [--runs <n>] [--chunks <n>] [--faces]
 
 Generates and meshes surface chunks of the default planet on one thread and prints, per level
 (0, 3 and 6 unless --level picks one) and per height cache state (cold: the cache is cleared before
@@ -20,7 +20,9 @@ each chunk; warm: the same chunk again), the median and p95 of generate (fill_ch
 transition slabs (transition_slab and fill_block, none at level 0 and none on faces saturated at
 the distance clamp), meshing with transition cells (mesh_chunk_lod)
 and their total, against the 4 ms budget. Also times the classification of all air and all rock
-chunks and the compression of a surface chunk.";
+chunks and the compression of a surface chunk. --faces prints, per chunk with a cold cache, the
+chunk's own fill and then every face's slab fill (saturated or not), with the height grid nodes
+each computed and the slab's inside sample count.";
 
 struct Options {
     radius_km: Option<f64>,
@@ -29,6 +31,7 @@ struct Options {
     level: Option<u8>,
     runs: usize,
     chunks: usize,
+    faces: bool,
 }
 
 fn main() {
@@ -48,8 +51,13 @@ fn main() {
         level: None,
         runs: 20,
         chunks: 8,
+        faces: false,
     };
     while let Some(flag) = args.next() {
+        if flag == "--faces" {
+            options.faces = true;
+            continue;
+        }
         let value = args.next();
         let parsed: Result<(), String> = match (flag.as_str(), value) {
             ("--radius-km", Some(v)) => v
@@ -148,6 +156,9 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
         let mut cold = Samples::default();
         let mut warm = Samples::default();
         for key in &keys {
+            if options.faces {
+                diagnose_faces(&sampler, &config, *key);
+            }
             for _ in 0..runs {
                 sampler.clear_height_cache();
                 measure(&sampler, &config, *key, &mut cold);
@@ -225,6 +236,41 @@ fn measure(sampler: &PlanetSampler, config: &WorldConfig, key: ChunkKey, out: &m
     let stats = sampler.height_cache_stats();
     out.nodes
         .push((stats.misses - misses) * stats.tile_nodes as u64);
+}
+
+/// Per face slab diagnostics of one chunk with a cold cache: whether the face is saturated, the
+/// nodes the slab computed, its fill time and how many of its samples are inside the solid.
+fn diagnose_faces(sampler: &PlanetSampler, config: &WorldConfig, key: ChunkKey) {
+    sampler.clear_height_cache();
+    let mut chunk = Chunk::for_key(key, config);
+    let before = sampler.height_cache_stats().misses;
+    let t0 = Instant::now();
+    sampler.fill_chunk(&mut chunk);
+    let chunk_ms = ms(t0.elapsed());
+    let stats = sampler.height_cache_stats();
+    let chunk_nodes = (stats.misses - before) * stats.tile_nodes as u64;
+    let skip_saturated = sampler.level_gap_m(key.level) < 2.0 * chunk.voxel_size_m();
+    println!(
+        "    {key:?}: chunk {chunk_ms:.3} ms, {chunk_nodes} nodes, has_surface {}, skip allowed {skip_saturated}",
+        chunk.has_surface()
+    );
+    for face in Face::ALL {
+        let saturated = chunk.face_is_saturated(face);
+        let Some(mut slab) = transition_slab(key, face, config.voxel_size_m) else {
+            continue;
+        };
+        let before = sampler.height_cache_stats().misses;
+        let t0 = Instant::now();
+        sampler.fill_block(&mut slab);
+        let slab_ms = ms(t0.elapsed());
+        let stats = sampler.height_cache_stats();
+        let nodes = (stats.misses - before) * stats.tile_nodes as u64;
+        let inside = slab.voxels().iter().filter(|v| v.is_inside()).count();
+        let total = slab.voxels().len();
+        println!(
+            "      {face:?}: saturated {saturated}, {slab_ms:.3} ms, {nodes} nodes, {inside} of {total} inside"
+        );
+    }
 }
 
 fn report(planet: &PlanetParams, config: &WorldConfig, level: u8, cache: &str, s: &mut Samples) {
