@@ -1052,7 +1052,7 @@ fn snow_at_the_poles_and_only_on_peaks_near_the_equator() {
 }
 
 /// A gentle coast has a beach: sand within `beach_height_m` above the sea, grass or another
-/// biome surface above it.
+/// biome surface above it (sand again only where that biome is a desert).
 #[test]
 fn a_gentle_coast_has_a_beach() {
     let s = sampler();
@@ -1072,6 +1072,9 @@ fn a_gentle_coast_has_a_beach() {
             assert_eq!(m, Material::SAND, "{h} m above the sea");
             beaches += 1;
         } else if h > t.beach_height_m + 1.0 && h < 50.0 {
+            if s.surface_biome_at(0, dir) == Biome::Desert {
+                continue;
+            }
             assert_ne!(m, Material::SAND, "sand {h} m above the sea");
             above += 1;
         }

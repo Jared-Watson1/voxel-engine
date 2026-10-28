@@ -25,7 +25,8 @@ each chunk; warm: the same chunk again), the median and p95 of generate (fill_ch
 transition slabs (transition_slab and fill_block, none at level 0 and none on faces saturated at
 the distance clamp), meshing with transition cells (mesh_chunk_lod)
 and their total, against the 4 ms budget. Also times the classification of all air and all rock
-chunks and the compression of a surface chunk. --faces prints, per chunk with a cold cache, the
+chunks, classify per call around the surface at levels 0, 3, 6, 9 and 13 (the octree's shell
+test, a BENCH-CLASSIFY line each) and the compression of a surface chunk. --faces prints, per chunk with a cold cache, the
 chunk's own fill and then every face's slab fill (saturated or not), with the height grid nodes
 each computed and the slab's inside sample count. --threads <n> measures the chunks on n threads
 at once against one shared sampler, as the game's workers do (the cache is cleared once per run,
@@ -335,6 +336,8 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
         stats.misses
     );
 
+    measure_classify(&sampler, &config, &planet, runs);
+
     // Uniform chunks: classification decides them without noise.
     let (inner, outer) = sampler.shell_m();
     let air_key = ChunkKey::containing(WorldPos::body_fixed(DVec3::Y * (outer + 1000.0)), &config);
@@ -556,6 +559,58 @@ fn river_keys(
         }
     }
     keys
+}
+
+/// The octree's shell test (`PlanetSampler::may_hold_surface`, D32): `classify` per call over keys
+/// within three chunk extents of the surface along directions spread over the sphere, at levels
+/// 0, 3, 6, 9 and 13 (those the octree can have). Prints a BENCH-CLASSIFY line per level.
+fn measure_classify(
+    sampler: &PlanetSampler,
+    config: &WorldConfig,
+    planet: &PlanetParams,
+    runs: usize,
+) {
+    let golden_angle = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
+    let count = 256;
+    for level in [0u8, 3, 6, 9, 13] {
+        if u32::from(level) >= *WorldConfig::LOD_LEVELS_RANGE.end() {
+            continue;
+        }
+        let extent = ChunkKey::at_level(level, 0, 0, 0).extent_m(config.voxel_size_m);
+        let mut keys = Vec::new();
+        for i in 0..count {
+            let y = 1.0 - 2.0 * (i as f64 + 0.5) / count as f64;
+            let ring = (1.0 - y * y).sqrt();
+            let angle = golden_angle * i as f64;
+            let dir = DVec3::new(ring * angle.cos(), y, ring * angle.sin());
+            let surface = sampler.radius_m() + sampler.height_m(dir);
+            for k in -3..=3 {
+                let p = dir * (surface + f64::from(k) * extent).max(0.0);
+                keys.push(ChunkKey::containing_at(
+                    WorldPos::body_fixed(p),
+                    level,
+                    config,
+                ));
+            }
+        }
+        let mut surface = 0;
+        let mut times = Vec::with_capacity(runs);
+        for _ in 0..runs.max(1) {
+            surface = 0;
+            let t0 = Instant::now();
+            for &key in &keys {
+                surface += usize::from(std::hint::black_box(sampler.may_hold_surface(key)));
+            }
+            times.push(ms(t0.elapsed()) * 1e3 / keys.len() as f64);
+        }
+        let us = percentile(&mut times, 0.5);
+        println!(
+            "BENCH-CLASSIFY radius_km={} voxel_size_m={} level={level} keys={} surface={surface} us_per_call_p50={us:.3}",
+            planet.radius_km,
+            config.voxel_size_m,
+            keys.len()
+        );
+    }
 }
 
 fn time_fill(sampler: &PlanetSampler, config: &WorldConfig, key: ChunkKey, runs: usize) -> f64 {

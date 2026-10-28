@@ -2133,6 +2133,25 @@ impl PlanetSampler {
         (m, e.h_m, e.slope_sq.sqrt())
     }
 
+    /// The biome of the per sample table at the level's grid surface along `dir`, as land.
+    #[cfg(test)]
+    pub(crate) fn surface_biome_at(&self, level: u8, dir: DVec3) -> Biome {
+        let lv = self.level(level);
+        let mut carve = CarveMemo::default();
+        let e = self.evaluate(&lv, dir * self.radius_m, &mut |face, i, j| {
+            self.stencil_from_cache(&lv, face, i, j, &mut carve)
+        });
+        let cell = self.climate_cell(e.point.face, e.point.i, e.point.j);
+        let w = e.point.weights();
+        let lift_c = self.lapse_c_per_m * e.h_m.max(0.0);
+        land_biome(
+            dot4(&w, &cell.sea_level_c) - lift_c,
+            lift_c,
+            dot4(&w, &cell.moisture),
+            self.params.atlas.snow_temperature_c,
+        )
+    }
+
     /// The node value of `level` at node `(i, j)` of `face` and the atlas elevation plus noise
     /// at the same node without any carve.
     #[cfg(test)]
