@@ -142,6 +142,51 @@ struct Evaluated {
     base_m: f64,
 }
 
+/// Outcome of the per sample kernel inside a fill.
+enum Sampled {
+    Done(Voxel),
+    /// Within the band and the detail amplitude: the detail noise decides the stored value.
+    NeedsDetail(Evaluated),
+}
+
+/// Band samples of a fill waiting for their detail noise, evaluated `LANES` at a time
+/// (`PlanetSampler::flush_detail`). Each sample's bits are independent of its batch mates, so
+/// the batching changes speed only.
+struct PendingDetail {
+    indices: [usize; LANES],
+    positions: [DVec3; LANES],
+    evaluated: [Evaluated; LANES],
+    count: usize,
+}
+
+impl Default for PendingDetail {
+    fn default() -> Self {
+        Self {
+            indices: [0; LANES],
+            positions: [DVec3::ZERO; LANES],
+            evaluated: [Evaluated {
+                altitude_m: 0.0,
+                h_m: 0.0,
+                slope_sq: 0.0,
+                base_m: 0.0,
+            }; LANES],
+            count: 0,
+        }
+    }
+}
+
+impl PendingDetail {
+    /// Queues a sample; true when the batch is full.
+    #[inline(always)]
+    fn push(&mut self, index: usize, p: DVec3, e: Evaluated) -> bool {
+        self.indices[self.count] = index;
+        self.positions[self.count] = p;
+        self.evaluated[self.count] = e;
+        self.count += 1;
+        self.count == LANES
+    }
+}
+
 /// Radii outside which samples of a box are saturated air (`air_m`) or saturated deep rock
 /// (`rock_m`).
 #[derive(Debug, Clone, Copy)]
@@ -921,6 +966,7 @@ impl PlanetSampler {
         };
 
         let (nx, ny) = (dims.x as usize, dims.y as usize);
+        let mut pending = PendingDetail::default();
         for bz in (0..dims.z).step_by(BRICK as usize) {
             for by in (0..dims.y).step_by(BRICK as usize) {
                 for bx in (0..dims.x).step_by(BRICK as usize) {
@@ -947,20 +993,28 @@ impl PlanetSampler {
                     for (z, &pz) in zs.iter().enumerate().take(z1).skip(z0) {
                         for (y, &py) in ys.iter().enumerate().take(y1).skip(y0) {
                             let row = (z * ny + y) * nx;
-                            let dst = &mut out[row + x0..row + x1];
                             if let Some(v) = uniform {
-                                dst.fill(v);
+                                out[row + x0..row + x1].fill(v);
                                 continue;
                             }
-                            for (voxel, &px) in dst.iter_mut().zip(&xs[x0..x1]) {
+                            for (x, &px) in xs.iter().enumerate().take(x1).skip(x0) {
                                 let p = DVec3::new(px, py, pz);
                                 let r_sq = length_sq(p);
-                                *voxel = if r_sq >= air_sq {
+                                out[row + x] = if r_sq >= air_sq {
                                     Voxel::AIR
                                 } else if r_sq <= rock_sq {
                                     Voxel::solid(Material::ROCK)
                                 } else {
-                                    self.sample_voxel(lv, p, t.slope_factor_min, &mut stencil)
+                                    match self.sample_voxel(lv, p, t.slope_factor_min, &mut stencil)
+                                    {
+                                        Sampled::Done(v) => v,
+                                        Sampled::NeedsDetail(e) => {
+                                            if pending.push(row + x, p, e) {
+                                                self.flush_detail(lv, &mut pending, out);
+                                            }
+                                            continue;
+                                        }
+                                    }
                                 };
                             }
                         }
@@ -968,10 +1022,40 @@ impl PlanetSampler {
                 }
             }
         }
+        self.flush_detail(lv, &mut pending, out);
     }
 
-    /// The quantised sample at `p`, equal to quantising [`PlanetSampler::sample`]; skips the
-    /// detail noise where its amplitude cannot reach the band.
+    /// Adds the detail noise to the pending samples, `LANES` at a time, and stores them. Lanes
+    /// beyond the pending count evaluate the first pending position and are dropped.
+    fn flush_detail(&self, lv: &Level, pending: &mut PendingDetail, out: &mut [Voxel]) {
+        if pending.count == 0 {
+            return;
+        }
+        let ps: [DVec3; LANES] =
+            std::array::from_fn(|l| pending.positions[if l < pending.count { l } else { 0 }]);
+        let details = self.noise.detail_lanes(ps);
+        for l in 0..pending.count {
+            let e = &pending.evaluated[l];
+            out[pending.indices[l]] = self.quantise(lv, e, e.base_m + details[l]);
+        }
+        pending.count = 0;
+    }
+
+    /// The stored voxel of an evaluated sample with its final signed distance in metres.
+    #[inline(always)]
+    fn quantise(&self, lv: &Level, e: &Evaluated, distance_m: f64) -> Voxel {
+        let distance = Voxel::quantise_distance(distance_m * lv.inv_voxel);
+        let material = if distance < 0 {
+            self.material(lv, e)
+        } else {
+            Material::AIR
+        };
+        Voxel { distance, material }
+    }
+
+    /// The quantised sample at `p`, equal to quantising [`PlanetSampler::sample`], or the
+    /// evaluated sample when the detail noise still has to be added (the caller batches those);
+    /// skips the detail noise where its amplitude cannot reach the band.
     #[inline(always)]
     fn sample_voxel(
         &self,
@@ -979,7 +1063,7 @@ impl PlanetSampler {
         p: DVec3,
         slope_factor_min: f64,
         stencil: &mut impl FnMut(CubeFace, i32, i32) -> [f64; 16],
-    ) -> Voxel {
+    ) -> Sampled {
         let r_sq = length_sq(p);
         let at = self.locate(lv, p);
         let patch = Patch::new(stencil(at.face, at.i, at.j), at.s, at.t);
@@ -987,32 +1071,25 @@ impl PlanetSampler {
         // sample beyond the band (and deep enough for rock) the slope cannot change the result.
         let above_m = (r_sq.sqrt() - self.radius_m) - patch.h;
         if above_m * slope_factor_min - lv.detail_amplitude_m > lv.skip_m {
-            return Voxel::AIR;
+            return Sampled::Done(Voxel::AIR);
         }
         if above_m * slope_factor_min + lv.detail_amplitude_m < -lv.skip_m
             && -above_m - lv.material_shift_m() >= self.rock_depth_m
         {
-            return Voxel::solid(Material::ROCK);
+            return Sampled::Done(Voxel::solid(Material::ROCK));
         }
         let e = self.finish(lv, r_sq, &at, &patch);
-        let distance_m = if lv.detail {
+        if lv.detail {
             if e.base_m - lv.detail_amplitude_m > lv.skip_m {
-                return Voxel::AIR;
+                return Sampled::Done(Voxel::AIR);
             }
             if e.base_m + lv.detail_amplitude_m < -lv.skip_m {
-                return Voxel::solid(self.material(lv, &e));
+                return Sampled::Done(Voxel::solid(self.material(lv, &e)));
             }
-            e.base_m + self.noise.detail(p)
+            Sampled::NeedsDetail(e)
         } else {
-            e.base_m
-        };
-        let distance = Voxel::quantise_distance(distance_m * lv.inv_voxel);
-        let material = if distance < 0 {
-            self.material(lv, &e)
-        } else {
-            Material::AIR
-        };
-        Voxel { distance, material }
+            Sampled::Done(self.quantise(lv, &e, e.base_m))
+        }
     }
 
     /// Interpolated height and distance before the detail noise at `p` as `face`'s grid defines
