@@ -444,7 +444,8 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
 /// crate or the platform shows up as a failure. Update only with a deliberate change of the world.
 /// Re-pinned 2026-10-28 by M3 workstream B: the atlas elevation is the base of the node function,
 /// the shape noise scales with the atlas roughness, rivers carve and the materials follow the
-/// atlas climate (D32, D34), on the 64 cell placeholder atlas of seed 1.
+/// atlas climate (D32, D34), on the 64 cell placeholder atlas of seed 1. Re-pinned again by the
+/// lead at the merge: A2's placeholder climate, the tuned climate defaults and eight octaves.
 #[test]
 fn golden_checksum_at_the_defaults() {
     let s = sampler();
@@ -461,7 +462,7 @@ fn golden_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_CHECKSUM: u64 = 0xd959_8ba1_b624_2450;
+const GOLDEN_CHECKSUM: u64 = 0x90ab_7b55_469a_9c10;
 
 /// Walks a radial line away from the surface in steps of half a chunk until three keys in a row
 /// are classified `class`, checking every such key's fill is uniform; returns the keys visited.

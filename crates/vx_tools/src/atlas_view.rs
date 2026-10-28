@@ -45,7 +45,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let options = parse(args)?;
     let mut planet = PlanetParams::default();
     if let Some(r) = options.radius_km {
-        planet.radius_km = r;
+        planet = planet.with_radius_km(r);
     }
     if let Some(c) = options.cells {
         planet.atlas.cells_per_face = c;

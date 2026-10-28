@@ -198,7 +198,9 @@ pub struct TerrainParams {
     /// Wavelength of the largest shape noise feature. Design default 6000.0.
     /// Range [`TerrainParams::WAVELENGTH_RANGE_M`].
     pub wavelength_m: f64,
-    /// Shape noise fractal octaves. Design default 9. Range [`TerrainParams::OCTAVES_RANGE`].
+    /// Shape noise fractal octaves. Design default 8: the finest octave then has a 47 m
+    /// wavelength; a ninth (23 m, about 1 m of amplitude on mountains) sat under the 3 m detail
+    /// noise and cost a ninth of every height node. Range [`TerrainParams::OCTAVES_RANGE`].
     pub octaves: u32,
     /// Share of `relief_noise_m` on flat lowland (atlas roughness 0). Design default 0.08.
     /// Range [`TerrainParams::UNIT_RANGE`].
@@ -379,14 +381,14 @@ impl Default for AtmosphereParams {
 
 impl Default for TerrainParams {
     /// Design defaults for the 600 km M3 planet (D30, D32): shape noise of up to 500 m over 6 km
-    /// wavelengths on rough ground and 40 m on plains, pale rock outcrops on slopes steeper than
+    /// wavelengths in eight octaves on rough ground and 40 m on plains, pale rock outcrops on slopes steeper than
     /// 0.6 (the Lay of the Land reference), 3 m beaches, rivers 60 m wide and 6 m deep at the
     /// reference drainage area in valleys eight times their width.
     fn default() -> Self {
         Self {
             relief_noise_m: 500.0,
             wavelength_m: 6000.0,
-            octaves: 9,
+            octaves: 8,
             plains_roughness: 0.08,
             detail_amplitude_m: 3.0,
             detail_wavelength_m: 40.0,
@@ -497,6 +499,31 @@ impl PlanetParams {
     /// Gravitational parameter `G M = g R^2` in m^3/s^2.
     pub fn gm_m3_s2(&self) -> f64 {
         self.surface_gravity_m_s2 * self.radius_m() * self.radius_m()
+    }
+
+    /// These parameters at another radius, keeping the planet's proportions rather than its
+    /// metres (the one run `--radius-km` override of D11 and the parameter runs): the river
+    /// threshold is a drainage area and scales with the surface; the relief, the ocean depth
+    /// and the shape noise scale with the square root of the radius (4 km of relief on a 10 km
+    /// planet would be two fifths of its radius and triple the chunk cost). Every value stays
+    /// inside its range.
+    pub fn with_radius_km(&self, radius_km: f64) -> Self {
+        let ratio = radius_km / self.radius_km;
+        let height = ratio.sqrt();
+        let clamp = |v: f64, range: &RangeInclusive<f64>| v.clamp(*range.start(), *range.end());
+        let mut out = *self;
+        out.radius_km = radius_km;
+        let a = &mut out.atlas;
+        a.river_area_km2 = clamp(
+            a.river_area_km2 * ratio * ratio,
+            &AtlasParams::RIVER_AREA_RANGE_KM2,
+        );
+        a.relief_m = clamp(a.relief_m * height, &AtlasParams::RELIEF_RANGE_M);
+        a.ocean_depth_m = clamp(a.ocean_depth_m * height, &AtlasParams::OCEAN_DEPTH_RANGE_M);
+        let t = &mut out.terrain;
+        t.relief_noise_m = clamp(t.relief_noise_m * height, &TerrainParams::AMPLITUDE_RANGE_M);
+        t.wavelength_m = clamp(t.wavelength_m * height, &TerrainParams::WAVELENGTH_RANGE_M);
+        out
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -750,6 +777,31 @@ mod tests {
         assert!((p.gm_m3_s2() - 9.81 * 3.6e11).abs() < 1.0e3);
         assert_eq!(p.atlas.cells_per_face, 512);
         p.validate().unwrap();
+    }
+
+    #[test]
+    fn a_radius_override_keeps_the_proportions() {
+        let p = PlanetParams::default().with_radius_km(10.0);
+        p.validate().unwrap();
+        assert_eq!(p.radius_km, 10.0);
+        let height = (10.0f64 / 600.0).sqrt();
+        assert!((p.atlas.relief_m - 4000.0 * height).abs() < 1e-9);
+        assert!((p.atlas.ocean_depth_m - 3000.0 * height).abs() < 1e-9);
+        assert!((p.terrain.relief_noise_m - 500.0 * height).abs() < 1e-9);
+        assert!((p.terrain.wavelength_m - 6000.0 * height).abs() < 1e-9);
+        assert!(
+            (p.atlas.river_area_km2 - 40.0 / 3600.0).abs() < 1e-9 || p.atlas.river_area_km2 == 1.0
+        );
+        let same = PlanetParams::default().with_radius_km(600.0);
+        assert_eq!(same, PlanetParams::default());
+        PlanetParams::default()
+            .with_radius_km(1.0)
+            .validate()
+            .unwrap();
+        PlanetParams::default()
+            .with_radius_km(6371.0)
+            .validate()
+            .unwrap();
     }
 
     #[test]

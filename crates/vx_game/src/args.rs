@@ -81,7 +81,8 @@ OPTIONS:
     --lod-radius <chunks>   override lod_radius_chunks for this run
     --lod-levels <n>        override lod_levels for this run
     --radius-km <km>        override the planet radius from assets/config/system.ron (the river
-                            area threshold scales with the surface area)
+                            area threshold scales with the surface, the relief, ocean depth and
+                            shape noise with the square root of the radius)
     --seed <n>              override the world seed for this run
     --workers <n>           worker threads for the job system (default: cores minus one)
     --no-vsync              present without waiting for vertical blank (uncapped frame rate)

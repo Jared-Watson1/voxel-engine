@@ -6,9 +6,10 @@ use glam::DVec3;
 use vx_render::{PoolError, Renderer, RiverMeshHandle, RiverPlacement, RiverVertex};
 use vx_worldgen::RiverTile;
 
-/// Atlas cells per river tile edge: about 59 km at the defaults, so a few hundred tiles cover
-/// the planet and the per frame distance test stays cheap.
-pub const RIVER_TILE_CELLS: u32 = 32;
+/// Atlas cells per river tile edge: about 15 km at the defaults, 9,600 tiles of up to a 14 km
+/// radius over the planet (measured by workstream B), so the distance cull draws only the strips
+/// near the camera and the per frame test stays under a tenth of a millisecond.
+pub const RIVER_TILE_CELLS: u32 = 8;
 
 /// River strips draw within this distance of the camera; farther out the carved valleys and the
 /// biome tint show the river systems (a 60 m river is under a pixel beyond about 60 km).

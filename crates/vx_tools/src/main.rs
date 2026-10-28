@@ -190,7 +190,7 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
     config.validate().map_err(|e| e.to_string())?;
     let mut planet = PlanetParams::default();
     if let Some(r) = options.radius_km {
-        planet.radius_km = r;
+        planet = planet.with_radius_km(r);
     }
     if let Some(cells) = options.atlas_cells {
         planet.atlas.cells_per_face = cells;

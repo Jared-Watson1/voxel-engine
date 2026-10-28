@@ -21,7 +21,7 @@
             terrain: (
                 relief_noise_m: 500.0,
                 wavelength_m: 6000.0,
-                octaves: 9,
+                octaves: 8,
                 plains_roughness: 0.08,
                 detail_amplitude_m: 3.0,
                 detail_wavelength_m: 40.0,
