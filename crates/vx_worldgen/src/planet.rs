@@ -322,15 +322,23 @@ struct ClimateCell {
     water_m: f64,
 }
 
-/// Recently read climate cells of one fill, keyed by the parity of their indices so the four
-/// cells around a cell corner never evict each other. A cache of exact copies: results do not
-/// depend on it.
+/// Recently read climate cells, `side` by `side` of them keyed by their indices modulo `side`,
+/// so cells closer than `side` in both indices never evict each other: a fill spans up to about
+/// eight atlas cells per axis on small planets (30 m cells at 10 km and 512 cells), a single
+/// sample one. A cache of exact copies: results do not depend on it.
 struct ClimateMemo {
-    slots: [ClimateCell; 4],
+    mask: i32,
+    shift: u32,
+    slots: Vec<ClimateCell>,
 }
 
+/// Cells per axis of the climate memo of a fill.
+const FILL_CLIMATE_SIDE: u32 = 8;
+
 impl ClimateMemo {
-    fn new() -> Self {
+    /// A memo of `side` by `side` cells, `side` a power of two.
+    fn new(side: u32) -> Self {
+        debug_assert!(side.is_power_of_two());
         let empty = ClimateCell {
             face: u8::MAX,
             i: 0,
@@ -340,12 +348,16 @@ impl ClimateMemo {
             detail_scale: [0.0; 4],
             water_m: f64::MIN,
         };
-        Self { slots: [empty; 4] }
+        Self {
+            mask: side as i32 - 1,
+            shift: side.trailing_zeros(),
+            slots: vec![empty; (side * side) as usize],
+        }
     }
 
     #[inline(always)]
     fn cell(&mut self, sampler: &PlanetSampler, p: &AtlasPoint) -> &ClimateCell {
-        let k = ((p.i & 1) | ((p.j & 1) << 1)) as usize;
+        let k = ((p.i & self.mask) | ((p.j & self.mask) << self.shift)) as usize;
         let slot = &mut self.slots[k];
         if slot.face != p.face || slot.i != p.i || slot.j != p.j {
             *slot = sampler.climate_cell(p.face, p.i, p.j);
@@ -914,7 +926,7 @@ impl PlanetSampler {
     /// store at a sample position of that level, before quantisation.
     pub fn sample(&self, p: DVec3, level: u8) -> (f64, Material) {
         let lv = self.level(level);
-        let mut memo = ClimateMemo::new();
+        let mut memo = ClimateMemo::new(2);
         let mut carve = CarveMemo::default();
         let mut e = self.evaluate(&lv, p, &mut |face, i, j| {
             self.stencil_from_cache(&lv, face, i, j, &mut carve)
@@ -1969,7 +1981,7 @@ impl PlanetSampler {
 
         let (nx, ny) = (dims.x as usize, dims.y as usize);
         let mut pending = PendingDetail::default();
-        let mut memo = ClimateMemo::new();
+        let mut memo = ClimateMemo::new(FILL_CLIMATE_SIDE);
         for bz in (0..dims.z).step_by(BRICK as usize) {
             for by in (0..dims.y).step_by(BRICK as usize) {
                 for bx in (0..dims.x).step_by(BRICK as usize) {
@@ -2162,7 +2174,7 @@ impl PlanetSampler {
         let e = self.evaluate(&lv, dir * self.radius_m, &mut |face, i, j| {
             self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
-        let m = self.surface_material(&e, &mut ClimateMemo::new());
+        let m = self.surface_material(&e, &mut ClimateMemo::new(2));
         (m, e.h_m, e.slope_sq.sqrt())
     }
 
