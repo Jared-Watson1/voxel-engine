@@ -41,6 +41,9 @@ const NEAR_PLANE_M: f32 = 0.05;
 const WARMUP_S: f64 = 2.0;
 /// Longest wait for the initial streaming to settle before an automated run proceeds anyway.
 const SETTLE_TIMEOUT_S: f64 = 60.0;
+/// Longest wait for a screenshot's frame; an occluded window (a sleeping display) presents no
+/// frame, and the run must still print its BENCH line and exit.
+const CAPTURE_TIMEOUT_S: f64 = 15.0;
 /// Pixel scroll deltas (trackpads) per scroll line.
 const PIXELS_PER_SCROLL_LINE: f64 = 40.0;
 /// Edge length of the generated material textures in texels.
@@ -100,8 +103,8 @@ enum Automation {
     WaitingForWorld,
     WarmingUp { since: Instant },
     Measuring { since: Instant },
-    Capturing,
-    Writing,
+    Capturing { since: Instant },
+    Writing { since: Instant },
     Done,
 }
 
@@ -790,6 +793,16 @@ impl Running {
             world.map_or(0.0, |w| w.rebase_ms_max),
             self.frame_index,
         );
+        tracing::warn!(
+            "camera {:.1} m from the centre, {} mode, feet {:.1} {:.1} {:.1}, speed {:.2} m/s, grounded {}",
+            self.camera.position.m.length(),
+            self.player.mode.name(),
+            self.player.feet.m.x,
+            self.player.feet.m.y,
+            self.player.feet.m.z,
+            self.player.speed_m_s(),
+            self.player.grounded
+        );
     }
 
     fn update_camera(&mut self, dt_s: f64) {
@@ -920,6 +933,17 @@ impl Running {
             return;
         };
         let feet = self.player.feet.m;
+        if self.frame_index.is_multiple_of(300) {
+            tracing::info!(
+                "walk test: feet {:.1} {:.1} {:.1}, speed {:.2} m/s, grounded {}, clearance {:.2} m",
+                feet.x,
+                feet.y,
+                feet.z,
+                self.player.speed_m_s(),
+                self.player.grounded,
+                world.distance_m_at(feet) - player::BODY_RADIUS_M
+            );
+        }
         let p = &mut self.peaks;
         p.walk_start_m.get_or_insert(feet);
         p.walk_frames += 1;
@@ -1242,7 +1266,7 @@ impl Running {
                     self.last_capture = Some(format!("failed: {e}"));
                 }
             }
-            if self.automation == Automation::Writing {
+            if matches!(self.automation, Automation::Writing { .. }) {
                 self.automation = Automation::Done;
             }
         }
@@ -1280,7 +1304,9 @@ impl Running {
                             since: Instant::now(),
                         }
                     } else {
-                        Automation::Capturing
+                        Automation::Capturing {
+                            since: Instant::now(),
+                        }
                     };
                 }
                 None
@@ -1291,21 +1317,33 @@ impl Running {
                 let flight_done = self.flight.as_ref().is_some_and(Flight::done);
                 if time_up || flight_done {
                     self.report_bench(args);
-                    self.automation = Automation::Capturing;
+                    self.automation = Automation::Capturing {
+                        since: Instant::now(),
+                    };
                 }
                 None
             }
-            Automation::Capturing => {
+            Automation::Capturing { since } => {
                 if let Some(path) = &args.screenshot {
                     self.request_capture(Some(path.clone()));
-                    self.automation = Automation::Writing;
+                    self.automation = Automation::Writing { since };
                     None
                 } else {
                     self.automation = Automation::Done;
                     Some(0)
                 }
             }
-            Automation::Writing => None,
+            Automation::Writing { since } => {
+                if since.elapsed().as_secs_f64() > CAPTURE_TIMEOUT_S {
+                    tracing::error!(
+                        "no frame presented in {CAPTURE_TIMEOUT_S} s (window occluded, display \
+                         asleep?); exiting without the screenshot"
+                    );
+                    self.automation = Automation::Done;
+                    return Some(1);
+                }
+                None
+            }
             Automation::Done => Some(0),
         }
     }

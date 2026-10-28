@@ -7,11 +7,14 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-fastnoise-lite.workspace = true
 glam.workspace = true
 profiling.workspace = true
 vx_core.workspace = true
 vx_voxel.workspace = true
+
+[dev-dependencies]
+# The reference the vendored noise kernels in simplex.rs are tested against bit for bit (D13).
+fastnoise-lite.workspace = true
 
 [lints]
 workspace = true
