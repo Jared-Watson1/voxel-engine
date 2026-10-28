@@ -43,7 +43,7 @@ pub struct OverlayData {
 }
 
 pub fn draw(ctx: &egui::Context, d: &OverlayData) {
-    egui::Window::new("Voxel Engine M2")
+    egui::Window::new("Voxel Engine M3")
         .default_pos([12.0, 12.0])
         .resizable(false)
         .show(ctx, |ui| {

@@ -71,7 +71,7 @@ pub const DEFAULT_EXPOSURE_EV: f32 = 0.5;
 const WALK_TEST_SECONDS: f64 = 20.0;
 
 pub const USAGE: &str = "\
-vx_game: Voxel Engine M2
+vx_game: Voxel Engine M3
 
 USAGE: vx_game [OPTIONS]
 
