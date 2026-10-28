@@ -3,7 +3,7 @@
 //! or at the edge. Drawn with an egui painter on the background layer from values gathered once
 //! per frame; the debug overlay is a separate window behind F3.
 
-use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, Vec2};
+use egui::{Align, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 
 use crate::nav::Marker;
 
@@ -112,9 +112,20 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
                     Stroke::NONE,
                 ));
                 if w.active {
+                    // The label grows from the arrow's base towards the centre, so it never
+                    // covers the arrow or leaves the screen.
+                    let align = |d: f32| {
+                        if d < -0.3 {
+                            Align::Min
+                        } else if d > 0.3 {
+                            Align::Max
+                        } else {
+                            Align::Center
+                        }
+                    };
                     painter.text(
                         p - dir * (s + 4.0),
-                        Align2::CENTER_CENTER,
+                        Align2([align(dir.x), align(dir.y)]),
                         label,
                         small.clone(),
                         colour,
