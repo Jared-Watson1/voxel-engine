@@ -249,9 +249,16 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
     behind += sun_disc(sin_sun, sun_aa, sun_visible && dot(ray, sun) > 0.0);
     // The night floor glows from the air like airglow: full along a column as long as the
-    // zenith column from the ground, none in space.
+    // zenith column from the ground, none in space. A limb chord passes that length within
+    // metres of the top, which left a hard ring around the planet seen from orbit, so the glow
+    // also fades as the lowest altitude the ray reaches crosses the upper half of the atmosphere
+    // (above any terrain at the defaults, so unchanged from the ground).
     let shell = ray_sphere(camera, ray, top_radius());
     let path = max(shell.y - max(shell.x, 0.0), 0.0);
-    let glow = clamp(path / (top_radius() - bottom_radius()), 0.0, 1.0);
+    let depth_m = top_radius() - bottom_radius();
+    let t_lowest = clamp(-dot(camera, ray), max(shell.x, 0.0), max(shell.y, 0.0));
+    let lowest_m = length(camera + t_lowest * ray) - bottom_radius();
+    let fade = 1.0 - smoothstep(0.5 * depth_m, depth_m, lowest_m);
+    let glow = clamp(path / depth_m, 0.0, 1.0) * fade;
     return vec4<f32>(sky + view_transmittance * behind + frame.night.rgb * glow, 1.0);
 }
