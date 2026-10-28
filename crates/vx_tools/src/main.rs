@@ -8,7 +8,7 @@ use std::sync::Arc;
 use glam::DVec3;
 use vx_core::{Budgets, CHUNK_SIZE, PlanetParams, WorldConfig, WorldPos};
 use vx_voxel::{Chunk, ChunkKey, ChunkStore, Face, mesh_chunk_lod, transition_slab};
-use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler};
+use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler, river_tiles};
 
 const USAGE: &str = "\
 vx_tools: Voxel Engine headless tools
@@ -33,7 +33,8 @@ at once against one shared sampler, as the game's workers do (the cache is clear
 every chunk's first measurement of a run is cold); nodes are not reported then. --atlas-cells
 sets the atlas resolution (default from the planet parameters) and --placeholder uses the
 synthetic placeholder atlas instead of the pipeline and the cache (D31); the atlas report (built or
-cached, the stage times) is printed first. Chunks are spread over the whole sphere; --rivers takes
+cached, the stage times) is printed first, then the river strip totals (river_tiles at 2, 4 and 8
+cells per tile) when the atlas has rivers. Chunks are spread over the whole sphere; --rivers takes
 them along the atlas rivers instead, where the carve of D32 applies (the placeholder has none).
 
 atlas builds (or loads from the cache) the planet atlas, prints its stage times, statistics and a
@@ -233,6 +234,24 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
     }
     if options.rivers && atlas.rivers().is_empty() {
         return Err("--rivers needs an atlas with rivers".to_string());
+    }
+    if !atlas.rivers().is_empty() {
+        // The river strips the game uploads (D33), at a few tile sizes.
+        for cells_per_tile in [2u32, 4, 8] {
+            let t0 = Instant::now();
+            let tiles = river_tiles(&atlas, &planet, cells_per_tile);
+            let built_ms = ms(t0.elapsed());
+            let vertices: usize = tiles.iter().map(|t| t.vertices.len()).sum();
+            let indices: usize = tiles.iter().map(|t| t.indices.len()).sum();
+            let widest = tiles.iter().map(|t| t.radius_m).fold(0.0f64, f64::max);
+            let most = tiles.iter().map(|t| t.vertices.len()).max().unwrap_or(0);
+            println!(
+                "river tiles of {cells_per_tile} cells: {} tiles, {vertices} vertices ({most} in the largest), \
+                 {indices} indices, largest radius {:.0} m, built in {built_ms:.0} ms",
+                tiles.len(),
+                widest
+            );
+        }
     }
     let sampler = PlanetSampler::new(config.seed, &planet, config.voxel_size_m, Arc::new(atlas));
     let load = std::process::Command::new("uptime")
