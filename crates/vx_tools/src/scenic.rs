@@ -1,19 +1,28 @@
 //! `vx_tools scenic`: places on the atlas worth standing at, for the milestone screenshots and
 //! a spawn choice. Scores every river point by the relief within a radius (snow peaks over a
-//! valley) and the river's width, prints the best in latitude and longitude, and the nearest
-//! river to a given start.
+//! valley) and the river's width, moves the viewpoint onto the valley side so the river is in
+//! front of the camera, and prints the game flags (latitude, longitude, heading towards the
+//! river). `--shore` lists coasts instead, facing the sea. With a start position it also prints
+//! the distance to the nearest river point.
 
 use glam::DVec3;
 use vx_core::PlanetParams;
 use vx_worldgen::{AtlasProgress, PlanetAtlas};
 
 const USAGE: &str = "\
-USAGE: vx_tools scenic [--radius-km <km>] [--seed <n>] [--cells <n>] [--count <n>]
+USAGE: vx_tools scenic [--radius-km <km>] [--seed <n>] [--cells <n>] [--count <n>] [--shore]
                        [--latitude <deg> --longitude <deg>] [--placeholder]
 
 Prints the best river valley viewpoints (a wide river with the highest ground within 15 km) as
-latitude and longitude for `vx_game --latitude --longitude`, and with a start position the
-distance to the nearest river point.";
+game flags: the camera stands on the valley side facing the river. --shore lists coast
+viewpoints facing the sea. With a start position, the distance to the nearest river point.";
+
+/// Ring over which the relief around a river point is measured.
+const RING_M: f64 = 15_000.0;
+/// Candidates closer than this to a better one are left out.
+const SPACING_M: f64 = 100_000.0;
+/// Shore viewpoints stand this high above the sea level at most.
+const SHORE_MAX_M: f64 = 12.0;
 
 struct Options {
     radius_km: Option<f64>,
@@ -21,6 +30,7 @@ struct Options {
     cells: Option<u32>,
     count: usize,
     start: Option<(f64, f64)>,
+    shore: bool,
     placeholder: bool,
 }
 
@@ -31,17 +41,25 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         cells: None,
         count: 8,
         start: None,
+        shore: false,
         placeholder: false,
     };
     let (mut lat, mut lon) = (None, None);
     while let Some(flag) = args.next() {
-        if flag == "--placeholder" {
-            options.placeholder = true;
-            continue;
-        }
-        if flag == "-h" || flag == "--help" {
-            println!("{USAGE}");
-            return Ok(());
+        match flag.as_str() {
+            "--placeholder" => {
+                options.placeholder = true;
+                continue;
+            }
+            "--shore" => {
+                options.shore = true;
+                continue;
+            }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            _ => {}
         }
         let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
         let number = || value.parse::<f64>().map_err(|e| format!("{flag}: {e}"));
@@ -82,18 +100,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     };
     let radius_m = planet.radius_m();
 
-    // Body fixed axes: +Y north, +X the prime meridian, east towards -Z.
-    let lat_lon = |d: DVec3| {
-        let d = d.normalize();
-        (
-            d.y.clamp(-1.0, 1.0).asin().to_degrees(),
-            (-d.z).atan2(d.x).to_degrees(),
-        )
-    };
-
     if let Some((lat_deg, lon_deg)) = options.start {
-        let (lat, lon) = (lat_deg.to_radians(), lon_deg.to_radians());
-        let start = DVec3::new(lat.cos() * lon.cos(), lat.sin(), -lat.cos() * lon.sin());
+        let start = direction(lat_deg, lon_deg);
         let mut nearest = f64::MAX;
         for river in atlas.rivers() {
             for p in &river.points {
@@ -107,57 +115,173 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         );
     }
 
-    // Every river point with its width and the highest atlas elevation within 15 km, sampled on
-    // a small ring; the score prefers wide rivers under high ground.
-    let ring_m = 15_000.0;
-    let mut candidates: Vec<(f64, DVec3, f32, f64, f64)> = Vec::new();
+    if options.shore {
+        shores(&atlas, radius_m, options.count);
+    } else {
+        valleys(&atlas, &planet, radius_m, options.count);
+    }
+    Ok(())
+}
+
+/// River points scored by the relief within [`RING_M`] and the river's width; the viewpoint
+/// stands on the valley side towards the highest ground, facing the river.
+fn valleys(atlas: &PlanetAtlas, planet: &PlanetParams, radius_m: f64, count: usize) {
+    let mut candidates: Vec<(f64, DVec3, DVec3, f32, f64, f64)> = Vec::new();
     for river in atlas.rivers() {
         for p in river.points.iter().step_by(3) {
             if f64::from(p.width_m) < 40.0 || f64::from(p.level_m) < 0.0 {
                 continue;
             }
             let (east, north) = tangent_axes(p.dir);
-            let mut highest = f64::MIN;
+            let mut highest = (f64::MIN, east);
             for k in 0..16 {
                 let a = f64::from(k) / 16.0 * std::f64::consts::TAU;
+                let side = east * a.cos() + north * a.sin();
                 for r in [0.5, 1.0] {
-                    let d = (p.dir + (east * a.cos() + north * a.sin()) * (r * ring_m / radius_m))
-                        .normalize();
-                    highest = highest.max(atlas.elevation_m(d));
+                    let d = (p.dir + side * (r * RING_M / radius_m)).normalize();
+                    let e = atlas.elevation_m(d);
+                    if e > highest.0 {
+                        highest = (e, side);
+                    }
                 }
             }
             let here = f64::from(p.level_m);
-            let relief = highest - here;
+            let relief = highest.0 - here;
             let score = relief + 10.0 * f64::from(p.width_m).sqrt();
-            candidates.push((score, p.dir, p.width_m, here, highest));
+            // Stand on the valley side, past the channel, towards the high ground.
+            let stand_m = 0.5 * f64::from(p.width_m) * planet.terrain.valley_width_factor * 0.6;
+            let stand = (p.dir + highest.1 * (stand_m / radius_m)).normalize();
+            candidates.push((score, stand, p.dir, p.width_m, here, highest.0));
         }
     }
     candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-    println!("best river valley viewpoints (river level, highest ground within 15 km):");
+    println!("river valley viewpoints (standing on the valley side, facing the river):");
     let mut shown = 0;
     let mut taken: Vec<DVec3> = Vec::new();
-    for (score, dir, width, here, highest) in candidates {
+    for (score, stand, river, width, here, highest) in candidates {
         if taken
             .iter()
-            .any(|t| (*t - dir).length() * radius_m < 100_000.0)
+            .any(|t| (*t - stand).length() * radius_m < SPACING_M)
         {
             continue;
         }
-        taken.push(dir);
-        let (lat, lon) = lat_lon(dir);
+        taken.push(stand);
+        let (lat, lon) = lat_lon(stand);
+        let heading = heading_deg(stand, river);
         println!(
-            "  --latitude {lat:.3} --longitude {lon:.3}   river {width:.0} m wide at {here:.0} m, ground to {highest:.0} m (score {score:.0})"
+            "--latitude {lat:.4} --longitude {lon:.4} --heading {heading:.0}   river {width:.0} m wide at {here:.0} m, ground to {highest:.0} m within {:.0} km (score {score:.0})",
+            RING_M / 1000.0
         );
         shown += 1;
-        if shown >= options.count {
+        if shown >= count {
             break;
         }
     }
-    Ok(())
+}
+
+/// Coast viewpoints: land nodes a few metres above the sea with the sea within two cells,
+/// scored by how much sea the view holds, facing it.
+fn shores(atlas: &PlanetAtlas, radius_m: f64, count: usize) {
+    let n = atlas.cells_per_face() as i32;
+    let step = (n / 128).max(1);
+    let mut candidates: Vec<(f64, DVec3, DVec3)> = Vec::new();
+    for face in 0..6u8 {
+        for j in (0..=n).step_by(step as usize) {
+            for i in (0..=n).step_by(step as usize) {
+                let dir = node_direction(face, n, i, j);
+                let e = atlas.elevation_m(dir);
+                if !(1.0..=SHORE_MAX_M).contains(&e) {
+                    continue;
+                }
+                let (east, north) = tangent_axes(dir);
+                let cell_m = std::f64::consts::FRAC_PI_2 * radius_m / f64::from(n);
+                let mut sea = 0.0;
+                let mut towards = DVec3::ZERO;
+                for k in 0..16 {
+                    let a = f64::from(k) / 16.0 * std::f64::consts::TAU;
+                    let side = east * a.cos() + north * a.sin();
+                    for r in [1.0, 2.0, 4.0] {
+                        let d = (dir + side * (r * cell_m / radius_m)).normalize();
+                        if atlas.elevation_m(d) < 0.0 {
+                            sea += 1.0;
+                            towards += side;
+                        }
+                    }
+                }
+                if sea >= 8.0 && towards.length_squared() > 0.0 {
+                    let target =
+                        (dir + towards.normalize() * (2.0 * cell_m / radius_m)).normalize();
+                    candidates.push((sea, dir, target));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("shore viewpoints (facing the sea):");
+    let mut shown = 0;
+    let mut taken: Vec<DVec3> = Vec::new();
+    for (sea, stand, target) in candidates {
+        if taken
+            .iter()
+            .any(|t| (*t - stand).length() * radius_m < SPACING_M)
+        {
+            continue;
+        }
+        taken.push(stand);
+        let (lat, lon) = lat_lon(stand);
+        println!(
+            "--latitude {lat:.4} --longitude {lon:.4} --heading {:.0}   sea in {sea:.0} of 48 probes",
+            heading_deg(stand, target)
+        );
+        shown += 1;
+        if shown >= count {
+            break;
+        }
+    }
+}
+
+/// Body fixed axes: +Y north, +X the prime meridian, east towards -Z.
+fn direction(lat_deg: f64, lon_deg: f64) -> DVec3 {
+    let (lat, lon) = (lat_deg.to_radians(), lon_deg.to_radians());
+    DVec3::new(lat.cos() * lon.cos(), lat.sin(), -lat.cos() * lon.sin())
+}
+
+fn lat_lon(d: DVec3) -> (f64, f64) {
+    let d = d.normalize();
+    (
+        d.y.clamp(-1.0, 1.0).asin().to_degrees(),
+        (-d.z).atan2(d.x).to_degrees(),
+    )
+}
+
+/// Heading clockwise from north at `from` towards `to`, degrees in 0 to 360.
+fn heading_deg(from: DVec3, to: DVec3) -> f64 {
+    let (east, north) = tangent_axes(from);
+    let v = to - from * to.dot(from);
+    east.dot(v)
+        .atan2(north.dot(v))
+        .to_degrees()
+        .rem_euclid(360.0)
 }
 
 fn tangent_axes(up: DVec3) -> (DVec3, DVec3) {
     let east = DVec3::Y.cross(up).normalize_or(DVec3::X);
     let north = up.cross(east).normalize_or(DVec3::Z);
     (east, north)
+}
+
+/// Unit direction of node `(i, j)` of `face` on an atlas grid of `cells` cells (the rational
+/// cube sphere map of `vx_worldgen`, mirrored here for the shore scan).
+fn node_direction(face: u8, cells: i32, i: i32, j: i32) -> DVec3 {
+    let grid = |k: i32| f64::from(2 * k - cells) / f64::from(cells);
+    let gnomonic = |a: f64| 4.0 * a / (5.0 - a.abs());
+    let (x, y) = (gnomonic(grid(i)), gnomonic(grid(j)));
+    let major = (face / 2) as usize;
+    let sign = if face.is_multiple_of(2) { 1.0 } else { -1.0 };
+    let (u, v) = ((major + 1) % 3, (major + 2) % 3);
+    let mut q = DVec3::ZERO;
+    q[major] = sign;
+    q[u] = x;
+    q[v] = y;
+    q.normalize()
 }

@@ -42,6 +42,8 @@ pub struct Args {
     pub longitude_deg: Option<f64>,
     /// Start pitch in degrees, negative looking down.
     pub pitch_deg: Option<f64>,
+    /// Start heading in degrees clockwise from north; the default faces the sun.
+    pub heading_deg: Option<f64>,
     /// Start standing in walk mode even in an automated run.
     pub walk: bool,
     /// Walk, sprint and jump along the view during the measurement (M2.5 exit check).
@@ -100,6 +102,7 @@ OPTIONS:
     --latitude <deg>        start latitude (default 25)
     --longitude <deg>       start longitude, east positive (default 0)
     --pitch <deg>           start pitch, negative looks down (default about -2)
+    --heading <deg>         start heading clockwise from north (default: facing the sun)
     --walk                  start standing in walk mode even in an automated run
     --walk-test             walk, sprint and jump along the view during the measurement
                             (20 s unless --bench-seconds says otherwise), report in the BENCH line
@@ -159,6 +162,7 @@ impl Args {
             latitude_deg: None,
             longitude_deg: None,
             pitch_deg: None,
+            heading_deg: None,
             walk: false,
             walk_test: false,
             edit_test: false,
@@ -188,6 +192,7 @@ impl Args {
                 "--latitude" => args.latitude_deg = Some(value()?.parse()?),
                 "--longitude" => args.longitude_deg = Some(value()?.parse()?),
                 "--pitch" => args.pitch_deg = Some(value()?.parse()?),
+                "--heading" => args.heading_deg = Some(value()?.parse()?),
                 "--walk" => args.walk = true,
                 "--walk-test" => args.walk_test = true,
                 "--seed" => args.seed = Some(value()?.parse()?),
@@ -243,7 +248,7 @@ mod tests {
              --flight-km 2 --flight-speed 50 --edit-test --lod-radius 6 --seed 7 --workers 3 \
              --brush-radius 6 --no-overlay --radius-km 50 --lod-levels 10 --descent \
              --descent-top 80 --descent-climb 20 --time-of-day 0.25 --warp 60 --exposure -1 \
-             --pitch -30 --walk --no-hud --atlas-dir /tmp/atlas --no-atlas-cache",
+             --pitch -30 --heading 45 --walk --no-hud --atlas-dir /tmp/atlas --no-atlas-cache",
         )
         .unwrap()
         .unwrap();
@@ -266,6 +271,7 @@ mod tests {
         assert_eq!(a.warp, Some(60.0));
         assert_eq!(a.exposure_ev, -1.0);
         assert_eq!(a.pitch_deg, Some(-30.0));
+        assert_eq!(a.heading_deg, Some(45.0));
         assert!(a.walk && !a.walk_test);
         assert_eq!(a.seed, Some(7));
         assert_eq!(a.workers, Some(3));

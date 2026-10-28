@@ -203,6 +203,7 @@ struct Running {
     start_altitude_km: Option<f64>,
     start_lat_lon_deg: (f64, f64),
     start_pitch_deg: Option<f64>,
+    start_heading_deg: Option<f64>,
     world_error: Option<String>,
     shader_error: Option<String>,
     brush: BrushSettings,
@@ -496,6 +497,7 @@ impl Running {
             last_status: FrameStatus::Presented,
             last_gpu_timings: None,
             start_pitch_deg: args.pitch_deg,
+            start_heading_deg: args.heading_deg,
             player: Player::new(
                 if args.walk || args.walk_test {
                     PlayerMode::Walk
@@ -1323,8 +1325,14 @@ impl Running {
             .sky
             .as_ref()
             .map_or(tangent_axes(dir).0, |s| s.snapshot().sun_direction);
-        let heading = sun - dir * sun.dot(dir);
-        let heading = heading.normalize_or(tangent_axes(dir).0);
+        let heading = match self.start_heading_deg {
+            Some(deg) => {
+                let (east, north) = tangent_axes(dir);
+                let h = deg.to_radians();
+                (north * h.cos() + east * h.sin()).normalize_or(east)
+            }
+            None => (sun - dir * sun.dot(dir)).normalize_or(tangent_axes(dir).0),
+        };
         let (eye, target) = match self.start_altitude_km {
             // High up, looking at a point beside the planet centre so the lit limb is in view.
             Some(km) => {
