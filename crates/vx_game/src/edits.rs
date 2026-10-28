@@ -59,14 +59,16 @@ impl EditLog {
     }
 }
 
-/// Batches of held results keyed by the chunk keys still being regenerated.
+/// Batches of held results keyed by the chunk keys being regenerated.
 pub struct EditBatches<T> {
     next_id: u64,
+    /// Every key of every open batch, waiting or already held.
     of_key: HashMap<ChunkKey, u64>,
     batches: BTreeMap<u64, Batch<T>>,
 }
 
 struct Batch<T> {
+    members: HashSet<ChunkKey>,
     waiting: HashSet<ChunkKey>,
     held: Vec<T>,
     opened_frame: u64,
@@ -83,9 +85,11 @@ impl<T> Default for EditBatches<T> {
 }
 
 impl<T> EditBatches<T> {
-    /// Opens a batch waiting for `keys`. A key already waiting in an open batch (a second edit
-    /// reaching the same chunks before the first landed) merges that batch into the new one,
-    /// with its held results and its age, so overlapping edits land together.
+    /// Opens a batch waiting for `keys`. A key already in an open batch, waiting or held (a
+    /// second edit reaching the same chunks before the first landed), merges that batch into the
+    /// new one with its held results and its age, so overlapping edits land together: releasing
+    /// the first batch alone would show its other keys edited beside the stale old mesh of the
+    /// shared key.
     pub fn open(&mut self, keys: &[ChunkKey], frame: u64) {
         if keys.is_empty() {
             return;
@@ -93,6 +97,7 @@ impl<T> EditBatches<T> {
         let id = self.next_id;
         self.next_id += 1;
         let mut batch = Batch {
+            members: HashSet::new(),
             waiting: HashSet::new(),
             held: Vec::new(),
             opened_frame: frame,
@@ -104,23 +109,26 @@ impl<T> EditBatches<T> {
             let Some(old) = self.batches.remove(&old_id) else {
                 continue;
             };
-            for &waiting in &old.waiting {
-                self.of_key.insert(waiting, id);
+            for &member in &old.members {
+                self.of_key.insert(member, id);
             }
+            batch.members.extend(old.members);
             batch.waiting.extend(old.waiting);
             batch.held.extend(old.held);
             batch.opened_frame = batch.opened_frame.min(old.opened_frame);
         }
         for &key in keys {
             self.of_key.insert(key, id);
+            batch.members.insert(key);
             batch.waiting.insert(key);
         }
         self.batches.insert(id, batch);
     }
 
-    /// Holds `item` when `key` waits in a batch and returns `None`; otherwise hands it back.
+    /// Holds `item` when `key` belongs to an open batch and returns `None`; otherwise hands it
+    /// back.
     pub fn arrive(&mut self, key: ChunkKey, item: T) -> Option<T> {
-        let Some(id) = self.of_key.remove(&key) else {
+        let Some(&id) = self.of_key.get(&key) else {
             return Some(item);
         };
         let batch = self
@@ -132,11 +140,13 @@ impl<T> EditBatches<T> {
         None
     }
 
-    /// Stops waiting for `key` (released by the octree, so no result will come).
+    /// Stops waiting for `key` (released by the octree, so no result will come; a result already
+    /// held for it is dropped at upload as the key is gone).
     pub fn forget(&mut self, key: ChunkKey) {
         if let Some(id) = self.of_key.remove(&key)
             && let Some(batch) = self.batches.get_mut(&id)
         {
+            batch.members.remove(&key);
             batch.waiting.remove(&key);
         }
     }
@@ -152,7 +162,7 @@ impl<T> EditBatches<T> {
             .collect();
         for id in due {
             let batch = self.batches.remove(&id).expect("id taken from the map");
-            for key in &batch.waiting {
+            for key in &batch.members {
                 self.of_key.remove(key);
             }
             out.extend(batch.held);
@@ -316,7 +326,7 @@ mod tests {
         batches.open(&[key(1), key(2)], 5);
         assert_eq!(batches.arrive(key(1), 10), None);
         batches.open(&[key(2), key(3)], 8);
-        // The earlier result for key 1 waits for the merged batch.
+        // Merged through key 2, still waiting: the earlier result for key 1 waits too.
         assert_eq!(batches.arrive(key(2), 20), None);
         let mut out = Vec::new();
         batches.release(9, 60, &mut out);
@@ -329,6 +339,27 @@ mod tests {
         batches.open(&[key(4), key(5)], 50);
         batches.release(65, 60, &mut out);
         assert!(batches.is_empty());
+    }
+
+    #[test]
+    fn an_edit_reaching_a_key_whose_result_is_held_merges_the_batch() {
+        let mut batches = EditBatches::default();
+        batches.open(&[key(1), key(2)], 0);
+        assert_eq!(batches.arrive(key(1), 10), None);
+        // A second edit regenerates key 1 after its first result arrived.
+        batches.open(&[key(1), key(3)], 1);
+        assert_eq!(batches.arrive(key(2), 20), None);
+        let mut out = Vec::new();
+        batches.release(2, 60, &mut out);
+        assert!(out.is_empty(), "key 2 must not land beside the stale key 1");
+        assert_eq!(batches.arrive(key(1), 11), None);
+        batches.release(3, 60, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(batches.arrive(key(3), 30), None);
+        batches.release(4, 60, &mut out);
+        assert_eq!(out, vec![10, 20, 11, 30]);
+        assert!(batches.is_empty());
+        assert_eq!(batches.arrive(key(1), 12), Some(12));
     }
 
     #[test]
