@@ -14,6 +14,8 @@
 //! atomic or a transcendental function (D13). Elevations are metres relative to the sea level at
 //! the mean radius.
 
+mod biomes;
+mod climate;
 mod file;
 mod placeholder;
 mod pyramid;
@@ -427,7 +429,8 @@ impl PlanetAtlas {
     /// Every channel at `dir`.
     pub fn sample(&self, dir: DVec3) -> AtlasSample {
         let (face, x, y) = locate(dir);
-        let at = |grid: &FaceGrids| grid.interpolate(face, x, y);
+        let weights = FaceGrids::weights(self.cells, x, y);
+        let at = |grid: &FaceGrids| grid.apply(face, &weights);
         let (i, j) = self.elevation.nearest_node(x, y);
         AtlasSample {
             elevation_m: at(&self.elevation),
@@ -463,58 +466,105 @@ impl PlanetAtlas {
         &self.water_level_layers
     }
 
-    /// The direction of the nearest node above the sea level (and above the beach height when
-    /// the parameters are given), `dir` itself when it is land. Deterministic ring search.
+    /// The direction of the nearest node whose elevation is above `above_m` (use 0 for the sea
+    /// level, the beach height for dry ground), `dir` itself when it is already higher.
+    /// Deterministic: a growing square ring search around the nearest node on the face of `dir`,
+    /// then the other faces whose region can hold a closer node, scanned in face order.
     pub fn nearest_land(&self, dir: DVec3, above_m: f64) -> DVec3 {
-        let (face, _, _) = locate(dir);
-        let n = self.cells as i32;
-        if self.elevation_m(dir) > above_m {
-            return dir.normalize();
+        let p = dir.normalize();
+        if self.elevation_m(p) > above_m {
+            return p;
         }
-        // Rings on the same face first, then every face at growing rings; whole face scans stay
-        // deterministic and bounded.
-        let mut best: Option<(f64, DVec3)> = None;
-        for f in [face].into_iter().chain((0..6u8).filter(|&f| f != face)) {
-            for j in 0..=n {
-                for i in 0..=n {
-                    if f64::from(self.elevation.get(f, i, j)) <= above_m {
-                        continue;
+        let n = self.cells as i32;
+        let (home, x, y) = locate(p);
+        let (ci, cj) = self.elevation.nearest_node(x, y);
+        // Nodes of a ring step are at least this fraction of the mean node spacing apart, with
+        // margin for the sheared cells near the cube corners.
+        const RING_STEP: f64 = 0.5;
+        // A lower bound of the distance from `p` to any direction on `face`: how far `p` lies
+        // outside the four planes that bound the face's pyramid.
+        fn face_distance_bound(face: CubeFace, p: DVec3) -> f64 {
+            let (major, sign, u, v) = crate::cubemap::face_axes(face);
+            let m = sign * p[major];
+            let outside = |t: f64| (-t * std::f64::consts::FRAC_1_SQRT_2).max(0.0);
+            outside(m - p[u])
+                .max(outside(m + p[u]))
+                .max(outside(m - p[v]))
+                .max(outside(m + p[v]))
+        }
+        let min_step = RING_STEP * std::f64::consts::FRAC_PI_2 / f64::from(n);
+        let mut best = (f64::MAX, p);
+        let visit = |best: &mut (f64, DVec3), face: CubeFace, i: i32, j: i32| {
+            if f64::from(self.elevation.get(face, i, j)) <= above_m {
+                return;
+            }
+            let d = node_direction(face, n, i, j);
+            let d2 = (d - p).length_squared();
+            if d2 < best.0 {
+                *best = (d2, d);
+            }
+        };
+        for r in 0..=n {
+            let (i_lo, i_hi, j_lo, j_hi) = (ci - r, ci + r, cj - r, cj + r);
+            if r == 0 {
+                visit(&mut best, home, ci, cj);
+            } else {
+                for i in i_lo.max(0)..=i_hi.min(n) {
+                    if j_lo >= 0 {
+                        visit(&mut best, home, i, j_lo);
                     }
-                    let d = node_direction(f, n, i, j);
-                    let dist = (d - dir.normalize()).length_squared();
-                    if best.is_none_or(|(b, _)| dist < b) {
-                        best = Some((dist, d));
+                    if j_hi <= n {
+                        visit(&mut best, home, i, j_hi);
+                    }
+                }
+                for j in (j_lo + 1).max(0)..=(j_hi - 1).min(n) {
+                    if i_lo >= 0 {
+                        visit(&mut best, home, i_lo, j);
+                    }
+                    if i_hi <= n {
+                        visit(&mut best, home, i_hi, j);
                     }
                 }
             }
-            if best.is_some() {
+            if i_lo < 0 && j_lo < 0 && i_hi > n && j_hi > n {
+                break;
+            }
+            // Nodes on ring r + 1 and beyond are at least r steps away.
+            let reach = f64::from(r) * min_step;
+            if best.0 < f64::MAX && reach * reach > best.0 {
                 break;
             }
         }
-        best.map_or(dir.normalize(), |(_, d)| d)
+        for face in (0..6u8).filter(|&f| f != home) {
+            let bound = face_distance_bound(face, p);
+            if best.0 < f64::MAX && bound * bound > best.0 {
+                continue;
+            }
+            for j in 0..=n {
+                for i in 0..=n {
+                    visit(&mut best, face, i, j);
+                }
+            }
+        }
+        best.1
     }
 
     pub fn stats(&self) -> AtlasStats {
-        let n = self.cells as i32;
+        let identity = pyramid::NodeIdentity::new(self.cells);
+        let total = identity.vertex_count();
         let mut land = 0usize;
-        let mut total = 0usize;
         let mut min = f64::MAX;
         let mut max = f64::MIN;
         let mut biomes = [0usize; Biome::COUNT];
-        for face in 0..6u8 {
-            for j in 0..=n {
-                for i in 0..=n {
-                    let e = f64::from(self.elevation.get(face, i, j));
-                    total += 1;
-                    if e > 0.0 {
-                        land += 1;
-                    }
-                    min = min.min(e);
-                    max = max.max(e);
-                    biomes[usize::from(self.biome[self.elevation.index(face, i, j)])
-                        % Biome::COUNT] += 1;
-                }
+        for &slot in &identity.rep {
+            let k = identity.data_index(slot as usize);
+            let e = f64::from(self.elevation.data[k]);
+            if e > 0.0 {
+                land += 1;
             }
+            min = min.min(e);
+            max = max.max(e);
+            biomes[usize::from(self.biome[k]) % Biome::COUNT] += 1;
         }
         let total_f = total.max(1) as f64;
         AtlasStats {
@@ -528,58 +578,51 @@ impl PlanetAtlas {
         }
     }
 
-    /// Connected components of land nodes (four neighbours within a face, edges joined through
-    /// the shared edge nodes) over 1 % of the nodes, by a deterministic flood fill.
+    /// Connected components of land nodes (four neighbours within a face, faces joined through
+    /// the shared edge vertices) over 1 % of the vertices, by a union find in vertex order.
     fn count_continents(&self) -> usize {
+        let identity = pyramid::NodeIdentity::new(self.cells);
         let n = self.cells as i32;
-        let stride = (n + 1) as usize;
-        let per_face = stride * stride;
-        let mut label = vec![0u32; 6 * per_face];
-        let index =
-            |f: u8, i: i32, j: i32| usize::from(f) * per_face + j as usize * stride + i as usize;
-        let is_land = |f: u8, i: i32, j: i32| self.elevation.get(f, i, j) > 0.0;
-        let mut next = 1u32;
-        let mut sizes: Vec<usize> = vec![0];
-        let mut stack: Vec<(u8, i32, i32)> = Vec::new();
+        let total = identity.vertex_count();
+        let land = |slot: usize| self.elevation.data[identity.data_index(slot)] > 0.0;
+        let mut parent: Vec<u32> = (0..total as u32).collect();
+        fn find(parent: &mut [u32], mut v: u32) -> u32 {
+            while parent[v as usize] != v {
+                parent[v as usize] = parent[parent[v as usize] as usize];
+                v = parent[v as usize];
+            }
+            v
+        }
         for face in 0..6u8 {
             for j in 0..=n {
                 for i in 0..=n {
-                    if !is_land(face, i, j) || label[index(face, i, j)] != 0 {
+                    let slot = identity.slot(face, i, j);
+                    if !land(slot) {
                         continue;
                     }
-                    let id = next;
-                    next += 1;
-                    let mut size = 0;
-                    stack.push((face, i, j));
-                    label[index(face, i, j)] = id;
-                    while let Some((f, ci, cj)) = stack.pop() {
-                        size += 1;
-                        for (ni, nj) in [(ci - 1, cj), (ci + 1, cj), (ci, cj - 1), (ci, cj + 1)] {
-                            let targets: Vec<(u8, i32, i32)> =
-                                if (0..=n).contains(&ni) && (0..=n).contains(&nj) {
-                                    vec![(f, ni, nj)]
-                                } else {
-                                    // Across an edge: the neighbouring face's node at the same
-                                    // direction, found by locating the ghost direction.
-                                    let d = node_direction(f, n, ni, nj);
-                                    let (nf, x, y) = locate(d);
-                                    let (ii, jj) = self.elevation.nearest_node(x, y);
-                                    vec![(nf, ii, jj)]
-                                };
-                            for (tf, ti, tj) in targets {
-                                if is_land(tf, ti, tj) && label[index(tf, ti, tj)] == 0 {
-                                    label[index(tf, ti, tj)] = id;
-                                    stack.push((tf, ti, tj));
-                                }
-                            }
+                    for (ni, nj) in [(i + 1, j), (i, j + 1)] {
+                        if ni > n || nj > n {
+                            continue;
                         }
+                        let other = identity.slot(face, ni, nj);
+                        if !land(other) {
+                            continue;
+                        }
+                        let a = find(&mut parent, identity.vertex[slot]);
+                        let b = find(&mut parent, identity.vertex[other]);
+                        parent[a.max(b) as usize] = a.min(b);
                     }
-                    sizes.push(size);
                 }
             }
         }
-        let total = 6 * per_face;
-        sizes.iter().filter(|&&s| s * 100 > total).count()
+        let mut sizes = vec![0u32; total];
+        for v in 0..total {
+            if land(identity.rep[v] as usize) {
+                let root = find(&mut parent, v as u32);
+                sizes[root as usize] += 1;
+            }
+        }
+        sizes.iter().filter(|&&s| s as usize * 100 > total).count()
     }
 }
 
