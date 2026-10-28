@@ -262,7 +262,7 @@ fn golden_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_CHECKSUM: u64 = 0x27af_5a6f_9270_cd70;
+const GOLDEN_CHECKSUM: u64 = 0x8c0a_7463_2039_22f9;
 
 #[test]
 fn classify_is_exact_and_every_surface_lies_in_the_shell() {
@@ -591,6 +591,47 @@ fn all_six_materials_appear_at_the_defaults() {
         assert!(seen[usize::from(m.0)], "{} never appears", m.name());
     }
     assert!(!seen[usize::from(Material::AIR.0)], "air inside the solid");
+}
+
+/// A dig finds the layers: the surface material at the top, soil below `grass_depth_m` and rock
+/// below `soil_depth_m`, measured from the true surface (detail noise included) at every level
+/// (M2.5; the M2 shift showed grass for about 5.5 m).
+#[test]
+fn material_layers_start_at_the_true_surface() {
+    let s = sampler();
+    let t = s.params().terrain;
+    // A grassy, nearly flat spot: between the sand and snow lines, well under the rock slope, so
+    // the radial depth and the field's distance agree to within the detail noise.
+    let dir = (0u64..)
+        .map(|k| direction(90_000 + k))
+        .find(|&d| {
+            let (h, slope) = s.grid_height_and_slope(0, d);
+            h > t.sand_below_m + 10.0 && h < t.snow_above_m - 10.0 && slope < 0.3 * t.rock_slope
+        })
+        .expect("a grassy direction");
+    for level in [0u8, 4] {
+        let r0 = s.radius_m() + s.grid_height_m(level, dir);
+        let (mut lo, mut hi) = (r0 - 20.0, r0 + 20.0);
+        assert!(s.sample(dir * lo, level).0 < 0.0 && s.sample(dir * hi, level).0 > 0.0);
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if s.sample(dir * mid, level).0 < 0.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let surface_r = lo;
+        let shift_m = ChunkKey::at_level(level, 0, 0, 0).voxel_size_m(BASE_VOXEL_M) - BASE_VOXEL_M;
+        let at = |depth_m: f64| s.sample(dir * (surface_r - depth_m - shift_m), level).1;
+        assert_eq!(at(0.3 * t.grass_depth_m), Material::GRASS, "level {level}");
+        assert_eq!(
+            at(0.5 * (t.grass_depth_m + t.soil_depth_m)),
+            Material::SOIL,
+            "level {level}"
+        );
+        assert_eq!(at(t.soil_depth_m + 2.0), Material::ROCK, "level {level}");
+    }
 }
 
 #[test]

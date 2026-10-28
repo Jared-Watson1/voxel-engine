@@ -110,14 +110,12 @@ struct Level {
     octaves: usize,
     detail: bool,
     detail_amplitude_m: f64,
-}
-
-impl Level {
-    /// Depth below the interpolated surface at which the material layers start: one voxel of the
-    /// level plus the level's detail amplitude (see `PlanetSampler::material`).
-    fn material_shift_m(&self) -> f64 {
-        self.voxel_size_m + self.detail_amplitude_m
-    }
+    /// Depth below the true surface at which the material layers start at this level: the
+    /// level's voxel size less the level 0 voxel size, so zero at level 0. The mesher takes a
+    /// vertex's material from the solid sample of its edge, up to one voxel deep, so without
+    /// the shift a coarse level (128 m voxels at level 7) would show rock where the surface is
+    /// grass; at level 0 a dig finds soil and rock at the depths the parameters name.
+    material_shift_m: f64,
 }
 
 /// A sample's place on the cube sphere grid.
@@ -137,8 +135,6 @@ struct Located {
 /// The interpolated surface below or above a sample.
 #[derive(Debug, Clone, Copy)]
 struct Evaluated {
-    /// `|p| - R`.
-    altitude_m: f64,
     h_m: f64,
     slope_sq: f64,
     /// `(altitude - h) * slope_factor`, the distance before the detail noise.
@@ -472,7 +468,10 @@ impl PlanetSampler {
         } else {
             e.base_m
         };
-        (distance_m, self.material(&lv, &e))
+        (
+            distance_m,
+            self.material(&e, Self::depth_m(&lv, distance_m)),
+        )
     }
 
     /// Fills every sample of `chunk`, apron included, at the chunk's level. Bit identical to
@@ -536,16 +535,20 @@ impl PlanetSampler {
             } else {
                 0.0
             },
+            material_shift_m: voxel_size_m - self.base_voxel_size_m,
         }
     }
 
     fn thresholds(&self, lv: &Level, h_lo: f64, h_hi: f64, slope_factor_min: f64) -> Thresholds {
         let margin = (lv.coarse_skip_m + lv.detail_amplitude_m) / slope_factor_min;
+        // Every sample of the box is rock when its depth below the true surface, at least
+        // `(R + h_lo - r) * slope_factor_min - detail amplitude - shift`, reaches the rock depth.
+        let rock_margin = (self.rock_depth_m + lv.material_shift_m + lv.detail_amplitude_m)
+            / slope_factor_min
+            + lv.unit_m;
         Thresholds {
             air_m: self.radius_m + h_hi + margin + self.slack_m,
-            rock_m: self.radius_m + h_lo
-                - margin.max(self.rock_depth_m + lv.material_shift_m() + lv.unit_m)
-                - self.slack_m,
+            rock_m: self.radius_m + h_lo - margin.max(rock_margin) - self.slack_m,
             slope_factor_min,
         }
     }
@@ -634,23 +637,25 @@ impl PlanetSampler {
         let slope_factor = (1.0 / (1.0 + slope_sq).sqrt()).max(SLOPE_FACTOR_MIN);
         let altitude_m = r_sq.sqrt() - self.radius_m;
         Evaluated {
-            altitude_m,
             h_m,
             slope_sq,
             base_m: (altitude_m - h_m) * slope_factor,
         }
     }
 
-    /// Material of the solid at an evaluated sample: by depth below the interpolated surface,
-    /// then by the surface's height and slope. Depth counts from [`Level::material_shift_m`]
-    /// below the interpolated surface: the mesher takes a vertex's material from the solid sample
-    /// of its edge, up to one voxel deep, and the detail noise moves the true surface up to its
-    /// amplitude below the interpolated one. Without the shift a coarse level (128 m voxels at
-    /// level 7) and every hollow of the detail noise would show soil where grass belongs.
+    /// Depth below the true surface at which the material layers are read: the signed distance
+    /// (detail noise included) negated, less the level's shift.
     #[inline(always)]
-    fn material(&self, lv: &Level, e: &Evaluated) -> Material {
+    fn depth_m(lv: &Level, distance_m: f64) -> f64 {
+        -distance_m - lv.material_shift_m
+    }
+
+    /// Material of a solid sample `depth_m` below the true surface: the surface layer (grass,
+    /// or sand below `sand_below_m`, rock on slopes over `rock_slope`, snow above
+    /// `snow_above_m`) down to `grass_depth_m`, soil down to `soil_depth_m`, rock below.
+    #[inline(always)]
+    fn material(&self, e: &Evaluated, depth_m: f64) -> Material {
         let t = &self.params.terrain;
-        let depth_m = e.h_m - e.altitude_m - lv.material_shift_m();
         if depth_m < t.grass_depth_m {
             if e.h_m < t.sand_below_m {
                 Material::SAND
@@ -974,8 +979,11 @@ impl PlanetSampler {
         if above_m * slope_factor_min - lv.detail_amplitude_m > lv.skip_m {
             return Voxel::AIR;
         }
+        // Saturated inside and deep enough for rock whatever the slope and the detail: the depth
+        // below the true surface is at least `-above * slope_factor_min - detail amplitude`.
+        let rock_below_m = self.rock_depth_m + lv.material_shift_m + lv.detail_amplitude_m;
         if above_m * slope_factor_min + lv.detail_amplitude_m < -lv.skip_m
-            && -above_m - lv.material_shift_m() >= self.rock_depth_m
+            && -above_m * slope_factor_min >= rock_below_m
         {
             return Voxel::solid(Material::ROCK);
         }
@@ -984,16 +992,17 @@ impl PlanetSampler {
             if e.base_m - lv.detail_amplitude_m > lv.skip_m {
                 return Voxel::AIR;
             }
-            if e.base_m + lv.detail_amplitude_m < -lv.skip_m {
-                return Voxel::solid(self.material(lv, &e));
+            if e.base_m + lv.detail_amplitude_m < -lv.skip_m && -e.base_m >= rock_below_m {
+                return Voxel::solid(Material::ROCK);
             }
+            // Within the layer depths the detail noise decides the layer, saturated or not.
             e.base_m + self.noise.detail(p)
         } else {
             e.base_m
         };
         let distance = Voxel::quantise_distance(distance_m * lv.inv_voxel);
         let material = if distance < 0 {
-            self.material(lv, &e)
+            self.material(&e, Self::depth_m(lv, distance_m))
         } else {
             Material::AIR
         };
