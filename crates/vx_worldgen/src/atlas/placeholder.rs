@@ -1,14 +1,18 @@
-//! The synthetic placeholder atlas: fBm elevation with the sea level at the ocean fraction,
-//! climate from latitude, biomes from the table, no rivers. Owned by M3 workstream A2 after the
-//! interface commit; A1's pipeline replaces it as the real `build`.
+//! The synthetic placeholder atlas (fBm elevation with the sea level at the ocean fraction, the
+//! real climate and biome table, no rivers) and `finish`, the assembly of an atlas from complete
+//! channels shared with the pipeline. Owned by M3 workstream A2.
 
-use vx_core::PlanetParams;
+use vx_core::{PlanetParams, TerrainParams};
 
 use crate::seed::{derive_seed, splitmix64};
 use crate::simplex::{LANES, open_simplex_2s_3d};
 
-use super::pyramid::{BoundsPyramid, FaceGrids};
-use super::{Biome, PlanetAtlas, RiverSegment, node_direction};
+use super::biomes;
+use super::climate::Climate;
+use super::pyramid::{
+    BoundsPyramid, CATMULL_ROM_OVERSHOOT, FaceGrids, NodeIdentity, fill_ghosts_nearest, river_cells,
+};
+use super::{PlanetAtlas, River, node_direction};
 
 /// Seed stream of the placeholder's continent noise (the real pipeline has its own streams).
 const STREAM_PLACEHOLDER: u64 = 0x30;
@@ -21,17 +25,18 @@ pub(crate) fn build(seed: u64, params: &PlanetParams) -> PlanetAtlas {
     let radius_m = params.radius_m();
     let atlas = &params.atlas;
     let noise_seed = derive_seed(seed, STREAM_PLACEHOLDER);
+    let identity = NodeIdentity::new(n);
 
     // Continents: five octaves of OpenSimplex2S over the sphere, the largest about a quarter of
     // the circumference, shaped so lowlands are flat and mountains sharp.
     let mut elevation = FaceGrids::new(n, 0.0);
     let scale = 2.5;
     for face in 0..6u8 {
-        for j in -1..=n as i32 + 1 {
-            let mut i = -1i32;
-            while i <= n as i32 + 1 {
+        for j in 0..=n as i32 {
+            let mut i = 0i32;
+            while i <= n as i32 {
                 let dirs: [glam::DVec3; LANES] = std::array::from_fn(|l| {
-                    node_direction(face, n as i32, (i + l as i32).min(n as i32 + 1), j)
+                    node_direction(face, n as i32, (i + l as i32).min(n as i32), j)
                 });
                 let mut sum = [0.0f64; LANES];
                 let mut amplitude = 1.0;
@@ -53,7 +58,7 @@ pub(crate) fn build(seed: u64, params: &PlanetParams) -> PlanetAtlas {
                 }
                 for (l, total) in sum.iter().enumerate() {
                     let ii = i + l as i32;
-                    if ii > n as i32 + 1 {
+                    if ii > n as i32 {
                         break;
                     }
                     let x = (total / norm).clamp(-1.0, 1.0);
@@ -87,43 +92,26 @@ pub(crate) fn build(seed: u64, params: &PlanetParams) -> PlanetAtlas {
         let d = *v - sea;
         *v = if d >= 0.0 { d * up } else { d * down };
     }
+    identity.sync(&mut elevation.data);
 
-    let mut water_level = FaceGrids::new(n, PlanetAtlas::NO_WATER);
+    let mut water_level = FaceGrids::new(n, super::PlanetAtlas::NO_WATER);
     let mut roughness = FaceGrids::new(n, 0.5);
     let mut hardness = FaceGrids::new(n, 0.5);
-    let mut temperature = FaceGrids::new(n, 0.0);
-    let mut moisture = FaceGrids::new(n, 0.5);
-    let mut coast = FaceGrids::new(n, 0.0);
-    let mut biome = vec![Biome::Ocean as u8; elevation.data.len()];
-    for face in 0..6u8 {
-        for j in -1..=n as i32 + 1 {
-            for i in -1..=n as i32 + 1 {
-                let d = node_direction(face, n as i32, i, j);
-                let e = f64::from(elevation.get(face, i, j));
-                let lat_sin = d.y.clamp(-1.0, 1.0);
-                let cos2 = 1.0 - lat_sin * lat_sin;
-                let sea_level_t = atlas.pole_temperature_c
-                    + (atlas.equator_temperature_c - atlas.pole_temperature_c) * cos2;
-                let t = sea_level_t - atlas.lapse_rate_c_per_km * e.max(0.0) / 1000.0;
-                let m = (0.35 + 0.65 * cos2 * (1.0 - 0.5 * lat_sin.abs())).clamp(0.0, 1.0);
-                let r = ((e / atlas.relief_m).clamp(0.0, 1.0)).sqrt();
-                let h = (splitmix64(
-                    seed ^ ((face as u64) << 48) ^ ((i + 2) as u64) << 24 ^ (j + 2) as u64,
-                ) & 0xffff) as f64
-                    / 65535.0;
-                temperature.set(face, i, j, t as f32);
-                moisture.set(face, i, j, m as f32);
-                roughness.set(face, i, j, r as f32);
-                hardness.set(face, i, j, (0.3 + 0.4 * h) as f32);
-                coast.set(face, i, j, if e > 0.0 { (e * 50.0) as f32 } else { 0.0 });
-                if e <= 0.0 {
-                    water_level.set(face, i, j, 0.0);
-                }
-                let k = elevation.index(face, i, j);
-                biome[k] = biome_of(e, t, m, atlas.snow_temperature_c) as u8;
-            }
+    for slot in 0..identity.vertex.len() {
+        let (face, i, j) = identity.decode(slot);
+        let e = f64::from(elevation.get(face, i, j));
+        let r = ((e / atlas.relief_m).clamp(0.0, 1.0)).sqrt();
+        let h = (splitmix64(seed ^ ((face as u64) << 48) ^ ((i + 2) as u64) << 24 ^ (j + 2) as u64)
+            & 0xffff) as f64
+            / 65535.0;
+        roughness.set(face, i, j, r as f32);
+        hardness.set(face, i, j, (0.3 + 0.4 * h) as f32);
+        if e <= 0.0 {
+            water_level.set(face, i, j, 0.0);
         }
     }
+    let climate = Climate::compute(&elevation, &water_level, &[], params, seed);
+    let biome = biomes::classify(&elevation, &climate.temperature, &climate.moisture, params);
 
     finish(
         seed,
@@ -134,57 +122,29 @@ pub(crate) fn build(seed: u64, params: &PlanetParams) -> PlanetAtlas {
         water_level,
         roughness,
         hardness,
-        temperature,
-        moisture,
-        coast,
+        climate.temperature,
+        climate.moisture,
+        climate.coast_distance,
         biome,
         Vec::new(),
         0,
     )
 }
 
-/// The Whittaker style table of D31 (A2 may refine the bands).
-pub(crate) fn biome_of(elevation_m: f64, temperature_c: f64, moisture: f64, snow_c: f64) -> Biome {
-    if elevation_m <= 0.0 {
-        return Biome::Ocean;
-    }
-    if temperature_c < snow_c {
-        return Biome::Ice;
-    }
-    if temperature_c < snow_c + 6.0 {
-        return if elevation_m > 1500.0 {
-            Biome::Alpine
-        } else {
-            Biome::Tundra
-        };
-    }
-    if temperature_c < 8.0 {
-        return if moisture > 0.3 {
-            Biome::Boreal
-        } else {
-            Biome::Tundra
-        };
-    }
-    if temperature_c < 20.0 {
-        return if moisture > 0.45 {
-            Biome::Temperate
-        } else if moisture > 0.2 {
-            Biome::Grassland
-        } else {
-            Biome::Desert
-        };
-    }
-    if moisture > 0.6 {
-        Biome::Tropical
-    } else if moisture > 0.25 {
-        Biome::Savanna
-    } else {
-        Biome::Desert
-    }
+/// The reach of the shape and detail noise above and below a node of roughness `roughness`: the
+/// shape amplitude, widened by the Catmull-Rom overshoot of values that span twice the
+/// amplitude, plus the detail amplitude.
+pub(crate) fn noise_reach_m(terrain: &TerrainParams, roughness: f32) -> f32 {
+    let r = f64::from(roughness).clamp(0.0, 1.0);
+    let amplitude =
+        terrain.relief_noise_m * (terrain.plains_roughness + (1.0 - terrain.plains_roughness) * r);
+    (amplitude * (1.0 + 2.0 * f64::from(CATMULL_ROM_OVERSHOOT)) + terrain.detail_amplitude_m) as f32
 }
 
-/// Assembles an atlas from complete channels: ghost rings, mips, the bounds pyramid, the river
-/// cell lists and the GPU water layers. Shared by the placeholder and the pipeline.
+/// Assembles an atlas from complete channels (interior nodes; ghost rings are rebuilt here):
+/// equalises the nodes that cube edges share, fills the ghost rings, builds the elevation mips,
+/// the river lists of every cell and the surface range pyramid (with the carve of the rivers
+/// and the noise reach), and the GPU water layers. Shared by the placeholder and the pipeline.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish(
     seed: u64,
@@ -198,10 +158,24 @@ pub(crate) fn finish(
     mut temperature: FaceGrids,
     mut moisture: FaceGrids,
     mut coast: FaceGrids,
-    biome: Vec<u8>,
-    rivers: Vec<super::River>,
+    mut biome: Vec<u8>,
+    rivers: Vec<River>,
     lakes: usize,
 ) -> PlanetAtlas {
+    assert_eq!(biome.len(), elevation.data.len(), "biome channel size");
+    let identity = NodeIdentity::new(n);
+    for g in [
+        &mut elevation,
+        &mut water_level,
+        &mut roughness,
+        &mut hardness,
+        &mut temperature,
+        &mut moisture,
+        &mut coast,
+    ] {
+        identity.sync(&mut g.data);
+    }
+    identity.sync(&mut biome);
     for g in [
         &mut elevation,
         &mut roughness,
@@ -212,9 +186,10 @@ pub(crate) fn finish(
     ] {
         g.fill_ghosts();
     }
-    // Water levels are piecewise constant: ghosts take the nearest interior value through the
-    // same fill (the interpolant of a constant region is that constant).
-    water_level.fill_ghosts();
+    // Water levels and biomes are piecewise constant: ghosts copy the neighbouring face's
+    // nearest node, never an interpolant (which would mix in the no water marker).
+    fill_ghosts_nearest(&mut water_level.data, n);
+    fill_ghosts_nearest(&mut biome, n);
 
     let mut mips = vec![elevation.clone()];
     while mips.last().is_some_and(|m| m.cells / 2 >= MIN_MIP_CELLS) {
@@ -222,22 +197,18 @@ pub(crate) fn finish(
         mips.push(next);
     }
 
-    // Noise reach per node: the shape noise at the node's roughness plus the detail noise.
     let t = &params.terrain;
     let mut reach = FaceGrids::new(n, 0.0);
-    for k in 0..reach.data.len() {
-        let r = f64::from(roughness.data[k]).clamp(0.0, 1.0);
-        let amplitude = t.relief_noise_m * (t.plains_roughness + (1.0 - t.plains_roughness) * r);
-        reach.data[k] = (amplitude * 1.5 + t.detail_amplitude_m) as f32;
+    for (r, rough) in reach.data.iter_mut().zip(&roughness.data) {
+        *r = noise_reach_m(t, *rough);
     }
-    // The carve reach is the deepest channel of any river near the node; none in the placeholder,
-    // the pipeline widens `low` per cell.
-    let low = reach.clone();
-    let bounds = BoundsPyramid::build(&elevation, &low, &reach);
-
-    let cells = (n * n) as usize;
-    let river_cell_offsets = vec![0u32; 6 * cells + 1];
-    let river_cell_segments: Vec<RiverSegment> = Vec::new();
+    let cells = river_cells(&rivers, t.valley_width_factor, radius_m, n);
+    let (carve_depth, carve_floor): (&[f32], &[f32]) = if cells.offsets.is_empty() {
+        (&[], &[])
+    } else {
+        (&cells.depth_m, &cells.floor_m)
+    };
+    let bounds = BoundsPyramid::build(&elevation, &reach, carve_depth, carve_floor);
     let water_level_layers = water_level.interior();
 
     PlanetAtlas {
@@ -255,9 +226,461 @@ pub(crate) fn finish(
         elevation_mips: mips,
         bounds,
         rivers,
-        river_cell_offsets,
-        river_cell_segments,
+        river_cell_offsets: cells.offsets,
+        river_cell_segments: cells.segments,
         lakes,
         water_level_layers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::FRAC_PI_2;
+
+    use glam::DVec3;
+    use vx_core::AtlasParams;
+
+    use super::super::{Biome, RiverPoint, locate};
+    use super::*;
+
+    fn params(cells: u32) -> PlanetParams {
+        PlanetParams {
+            atlas: AtlasParams {
+                cells_per_face: cells,
+                ..AtlasParams::default()
+            },
+            ..PlanetParams::default()
+        }
+    }
+
+    /// `finish` again on the channels of an atlas, with `rivers`.
+    fn refinish(base: &PlanetAtlas, p: &PlanetParams, rivers: Vec<River>) -> PlanetAtlas {
+        finish(
+            1,
+            p,
+            base.radius_m,
+            base.cells,
+            base.elevation.clone(),
+            base.water_level.clone(),
+            base.roughness.clone(),
+            base.hardness.clone(),
+            base.temperature.clone(),
+            base.moisture.clone(),
+            base.coast_distance.clone(),
+            base.biome.clone(),
+            rivers,
+            0,
+        )
+    }
+
+    fn straight_river(from_y: f64, points: usize, step: f64, width_m: f32, depth_m: f32) -> River {
+        River {
+            points: (0..points)
+                .map(|k| RiverPoint {
+                    dir: DVec3::new(1.0, from_y, -(k as f64) * step).normalize(),
+                    level_m: 100.0 - 2.0 * k as f32,
+                    width_m,
+                    depth_m,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn finish_is_idempotent_on_its_own_output() {
+        let p = params(64);
+        let a = PlanetAtlas::placeholder(1, &p);
+        let b = refinish(&a, &p, Vec::new());
+        assert!(a == b);
+    }
+
+    #[test]
+    fn every_land_node_has_a_land_biome_and_every_sea_node_is_ocean() {
+        let p = params(64);
+        let atlas = PlanetAtlas::placeholder(3, &p);
+        let n = atlas.cells as i32;
+        let mut seen = [false; Biome::COUNT];
+        for face in 0..6u8 {
+            for j in 0..=n {
+                for i in 0..=n {
+                    let e = atlas.elevation.get(face, i, j);
+                    let k = atlas.elevation.index(face, i, j);
+                    let b = Biome::from_u8(atlas.biome[k]);
+                    seen[b as usize] = true;
+                    if e > 0.0 {
+                        assert_ne!(b, Biome::Ocean, "land node {face}/{i}/{j}");
+                        assert_eq!(atlas.water_level.data[k], PlanetAtlas::NO_WATER);
+                    } else {
+                        assert_eq!(b, Biome::Ocean, "sea node {face}/{i}/{j}");
+                        assert_eq!(atlas.water_level.data[k], 0.0);
+                    }
+                }
+            }
+        }
+        // Ghost rings carry a real biome too.
+        assert!(atlas.biome.iter().all(|&b| usize::from(b) < Biome::COUNT));
+        let stats = atlas.stats();
+        println!(
+            "placeholder biomes: {:?}",
+            Biome::ALL
+                .iter()
+                .map(|b| (
+                    b.name(),
+                    (stats.biome_fractions[*b as usize] * 1000.0).round() / 10.0
+                ))
+                .collect::<Vec<_>>()
+        );
+        let present = seen.iter().filter(|&&s| s).count();
+        assert!(present >= 6, "{present} biomes present: {seen:?}");
+    }
+
+    #[test]
+    fn bounds_contain_every_nodes_surface_range_at_every_mip() {
+        let p = params(64);
+        let atlas = PlanetAtlas::placeholder(2, &p);
+        let n = atlas.cells as i32;
+        let mips = (atlas.bounds.levels.len()) as u8;
+        assert!(mips >= 7, "64 cells reach one cell per face: {mips}");
+        for face in 0..6u8 {
+            for j in 0..=n {
+                for i in 0..=n {
+                    let e = atlas.elevation.get(face, i, j);
+                    let reach = noise_reach_m(&p.terrain, atlas.roughness.get(face, i, j));
+                    for mip in 0..mips {
+                        // The cells whose 4 x 4 stencil holds this node.
+                        for cj in (j - 2).max(0)..=(j + 1).min(n - 1) {
+                            for ci in (i - 2).max(0)..=(i + 1).min(n - 1) {
+                                let (lo, hi) = atlas.bounds_m(face, mip, ci >> mip, cj >> mip);
+                                assert!(
+                                    lo <= e - reach && e + reach <= hi,
+                                    "node {face}/{i}/{j} mip {mip}: {e} +- {reach} outside {lo}..{hi}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The interpolant itself, everywhere, at every pyramid level.
+        for k in 0..4000u64 {
+            let h = splitmix64(k);
+            let d = DVec3::new(
+                (h & 0xffff) as f64 / 32768.0 - 1.0,
+                ((h >> 16) & 0xffff) as f64 / 32768.0 - 1.0,
+                ((h >> 32) & 0xffff) as f64 / 32768.0 - 1.0,
+            );
+            if d.length_squared() < 1e-4 {
+                continue;
+            }
+            let (face, x, y) = locate(d);
+            let u = super::super::grid_u(x, atlas.cells).floor() as i32;
+            let v = super::super::grid_u(y, atlas.cells).floor() as i32;
+            let (ci, cj) = (u.clamp(0, n - 1), v.clamp(0, n - 1));
+            let e = atlas.elevation_m(d) as f32;
+            for mip in 0..mips {
+                let (lo, hi) = atlas.bounds_m(face, mip, ci >> mip, cj >> mip);
+                assert!(lo <= e && e <= hi, "{e} outside {lo}..{hi} at mip {mip}");
+            }
+        }
+        let (lo, hi) = atlas.global_bounds_m();
+        let s = atlas.stats();
+        assert!(f64::from(lo) < s.min_elevation_m && f64::from(hi) > s.max_elevation_m);
+    }
+
+    #[test]
+    fn rivers_widen_the_bounds_downwards_and_list_the_cells_their_valley_crosses() {
+        let p = params(64);
+        let base = PlanetAtlas::placeholder(2, &p);
+        assert!(base.river_cell_offsets.is_empty());
+        let river = straight_river(0.1, 12, 0.01, 1_000.0, 30.0);
+        let atlas = refinish(&base, &p, vec![river.clone()]);
+        let n = atlas.cells as i32;
+        // The river runs along face 0; its segments are listed in the cells around them and
+        // nowhere far away.
+        let (face, x, y) = locate(river.points[5].dir);
+        assert_eq!(face, 0);
+        let (ci, cj) = (
+            (super::super::grid_u(x, 64).floor() as i32).clamp(0, n - 1),
+            (super::super::grid_u(y, 64).floor() as i32).clamp(0, n - 1),
+        );
+        let here = atlas.rivers_near(face, ci, cj);
+        assert!(
+            here.iter()
+                .any(|s| s.river == 0 && (4..=5).contains(&s.from)),
+            "{here:?}"
+        );
+        assert!(atlas.rivers_near(face, (ci + 30).min(n - 1), cj).is_empty());
+        assert!(atlas.rivers_near(1, 5, 5).is_empty());
+        assert!(atlas.rivers_near(face, -1, 0).is_empty());
+        let total: usize = (0..6u8)
+            .flat_map(|f| (0..n).flat_map(move |j| (0..n).map(move |i| (f, i, j))))
+            .map(|(f, i, j)| atlas.rivers_near(f, i, j).len())
+            .sum();
+        assert_eq!(total, atlas.river_cell_segments.len());
+        assert!(
+            total >= 11,
+            "every segment lists at least its own cell: {total}"
+        );
+        // The bounds below a river's cells reach the channel floor; cells away from it keep the
+        // bounds of the riverless atlas.
+        let (lo, _) = atlas.bounds_m(face, 0, ci, cj);
+        let (base_lo, _) = base.bounds_m(face, 0, ci, cj);
+        let floor = river.points[5].level_m - river.points[5].depth_m;
+        let reach = noise_reach_m(&p.terrain, atlas.roughness.get(face, ci, cj));
+        assert!(
+            lo <= floor - reach.min(1.0) || lo <= base_lo,
+            "{lo} {floor} {base_lo}"
+        );
+        assert!(lo <= base_lo);
+        let (far_lo, far_hi) = atlas.bounds_m(face, 0, (ci + 30).min(n - 1), cj);
+        let (base_far_lo, base_far_hi) = base.bounds_m(face, 0, (ci + 30).min(n - 1), cj);
+        assert_eq!((far_lo, far_hi), (base_far_lo, base_far_hi));
+        // A deep channel in a high valley pulls the bounds down to its floor.
+        let mut deep = river.clone();
+        for point in &mut deep.points {
+            point.depth_m = 400.0;
+            point.level_m = -900.0;
+        }
+        let deep_atlas = refinish(&base, &p, vec![deep]);
+        let (deep_lo, _) = deep_atlas.bounds_m(face, 0, ci, cj);
+        assert!(deep_lo <= -1300.0 - reach, "{deep_lo}");
+    }
+
+    #[test]
+    fn nearest_land_returns_land_and_the_direction_itself_on_land() {
+        let p = params(64);
+        let atlas = PlanetAtlas::placeholder(4, &p);
+        for k in 0..400u64 {
+            let h = splitmix64(k + 17);
+            let d = DVec3::new(
+                (h & 0xffff) as f64 / 32768.0 - 1.0,
+                ((h >> 16) & 0xffff) as f64 / 32768.0 - 1.0,
+                ((h >> 32) & 0xffff) as f64 / 32768.0 - 1.0,
+            );
+            if d.length_squared() < 1e-4 {
+                continue;
+            }
+            for above in [0.0, 3.0] {
+                let found = atlas.nearest_land(d, above);
+                assert!((found.length() - 1.0).abs() < 1e-12);
+                if atlas.elevation_m(d) > above {
+                    assert_eq!(found, d.normalize());
+                } else {
+                    let (face, x, y) = locate(found);
+                    let (i, j) = atlas.elevation.nearest_node(x, y);
+                    assert!(f64::from(atlas.elevation.get(face, i, j)) > above);
+                    // The same direction twice gives the same node, and nothing closer exists
+                    // among all nodes.
+                    assert_eq!(atlas.nearest_land(d, above), found);
+                    let n = atlas.cells as i32;
+                    let want = d.normalize();
+                    let best = (0..6u8)
+                        .flat_map(|f| (0..=n).flat_map(move |j| (0..=n).map(move |i| (f, i, j))))
+                        .filter(|&(f, i, j)| f64::from(atlas.elevation.get(f, i, j)) > above)
+                        .map(|(f, i, j)| (node_direction(f, n, i, j) - want).length())
+                        .fold(f64::MAX, f64::min);
+                    assert!(
+                        ((found - want).length() - best).abs() < 1e-9,
+                        "{} vs {best}",
+                        (found - want).length()
+                    );
+                }
+            }
+        }
+        // A planet without land above the threshold returns the direction.
+        let d = DVec3::new(0.3, 0.2, 0.9).normalize();
+        assert!((atlas.nearest_land(d, 1.0e9) - d).length() < 1e-12);
+    }
+
+    #[test]
+    fn sample_agrees_with_the_single_channel_lookups() {
+        let p = params(64);
+        let atlas = PlanetAtlas::placeholder(6, &p);
+        for k in 0..200u64 {
+            let h = splitmix64(k + 99);
+            let d = DVec3::new(
+                (h & 0xffff) as f64 / 32768.0 - 1.0,
+                ((h >> 16) & 0xffff) as f64 / 32768.0 - 1.0,
+                ((h >> 32) & 0xffff) as f64 / 32768.0 - 1.0,
+            );
+            if d.length_squared() < 1e-4 {
+                continue;
+            }
+            let s = atlas.sample(d);
+            assert_eq!(s.elevation_m, atlas.elevation_m(d));
+            assert_eq!(s.water_level_m, atlas.water_level_m(d));
+            assert_eq!(s.biome, atlas.biome_at(d));
+            use super::super::AtlasChannel;
+            assert_eq!(
+                s.temperature_c,
+                atlas.interpolate(AtlasChannel::Temperature, d)
+            );
+        }
+    }
+
+    #[test]
+    fn the_placeholder_is_cheap_at_64_cells_and_the_ghosts_of_water_are_never_garbage() {
+        let p = params(64);
+        let start = std::time::Instant::now();
+        let atlas = PlanetAtlas::placeholder(1, &p);
+        println!("placeholder at 64 cells: {:?}", start.elapsed());
+        assert!(
+            atlas
+                .water_level
+                .data
+                .iter()
+                .all(|&v| v == 0.0 || v == PlanetAtlas::NO_WATER)
+        );
+        let stats = atlas.stats();
+        assert!(stats.continents >= 1);
+        assert!(
+            (stats.land_fraction - (1.0 - p.atlas.ocean_fraction)).abs() < 0.03,
+            "{stats:?}"
+        );
+        let _ = FRAC_PI_2;
+    }
+
+    /// Prints the land moisture deciles and the biome shares of the placeholder, for tuning the
+    /// biome table (`cargo test -p vx_worldgen -- --ignored --nocapture climate_report`).
+    #[test]
+    #[ignore]
+    fn climate_report() {
+        for seed in 1..=4u64 {
+            let p = params(128);
+            let atlas = PlanetAtlas::placeholder(seed, &p);
+            let n = atlas.cells as i32;
+            let mut moisture: Vec<f32> = Vec::new();
+            let mut temperature: Vec<f32> = Vec::new();
+            for face in 0..6u8 {
+                for j in 0..=n {
+                    for i in 0..=n {
+                        if atlas.elevation.get(face, i, j) > 0.0 {
+                            moisture.push(atlas.moisture.get(face, i, j));
+                            temperature.push(atlas.temperature.get(face, i, j));
+                        }
+                    }
+                }
+            }
+            moisture.sort_by(f32::total_cmp);
+            temperature.sort_by(f32::total_cmp);
+            let decile = |v: &[f32]| -> Vec<f32> {
+                (0..=10)
+                    .map(|k| v[(k * (v.len() - 1)) / 10])
+                    .map(|x| (x * 100.0).round() / 100.0)
+                    .collect()
+            };
+            let stats = atlas.stats();
+            println!("seed {seed}: continents {}", stats.continents);
+            println!("  land moisture deciles {:?}", decile(&moisture));
+            println!("  land temperature deciles {:?}", decile(&temperature));
+            let land = stats.land_fraction;
+            println!(
+                "  biome share of land {:?}",
+                Biome::ALL
+                    .iter()
+                    .skip(1)
+                    .map(|b| (
+                        b.name(),
+                        (stats.biome_fractions[*b as usize] / land * 1000.0).round() / 10.0
+                    ))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Release timing of `finish` and of a file round trip at the design default of 512 cells
+    /// (`cargo test --release -p vx_worldgen -- --ignored --nocapture finish_and_file_at_512`).
+    #[test]
+    #[ignore]
+    fn finish_and_file_at_512_cells() {
+        use std::time::Instant;
+        let p = params(512);
+        let t = Instant::now();
+        let base = PlanetAtlas::placeholder(1, &p);
+        println!("placeholder total at 512 cells: {:?}", t.elapsed());
+        let rivers: Vec<River> = (0..150)
+            .map(|k| {
+                let a = splitmix64(k);
+                let start = DVec3::new(
+                    (a & 0xffff) as f64 / 32768.0 - 1.0,
+                    ((a >> 16) & 0xffff) as f64 / 32768.0 - 1.0,
+                    ((a >> 32) & 0xffff) as f64 / 32768.0 - 1.0,
+                )
+                .normalize_or(DVec3::X);
+                let tangent = start.cross(DVec3::Y).normalize_or(DVec3::Z);
+                River {
+                    points: (0..200)
+                        .map(|s| RiverPoint {
+                            dir: (start + tangent * (s as f64 * 0.0028)).normalize(),
+                            level_m: 500.0 - s as f32,
+                            width_m: 60.0 + s as f32 * 0.5,
+                            depth_m: 6.0 + s as f32 * 0.05,
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        let t = Instant::now();
+        let with_rivers = refinish(&base, &p, rivers);
+        println!(
+            "finish at 512 cells with {} rivers, {} listed segments: {:?}",
+            with_rivers.rivers.len(),
+            with_rivers.river_cell_segments.len(),
+            t.elapsed()
+        );
+        let t = Instant::now();
+        let again = refinish(&base, &p, Vec::new());
+        println!("finish at 512 cells without rivers: {:?}", t.elapsed());
+        assert!(again == base);
+        let mut bytes = Vec::new();
+        let t = Instant::now();
+        with_rivers.write_to(&mut bytes).unwrap();
+        println!("write {} bytes: {:?}", bytes.len(), t.elapsed());
+        let t = Instant::now();
+        let back = PlanetAtlas::read_from(&mut bytes.as_slice(), with_rivers.key()).unwrap();
+        println!("read: {:?}", t.elapsed());
+        assert!(back == with_rivers);
+        let t = Instant::now();
+        let stats = base.stats();
+        println!("stats: {:?} {stats:?}", t.elapsed());
+        let grid = super::super::climate::ClimateGrid::new(512);
+        let t = Instant::now();
+        let _ = NodeIdentity::new(512);
+        println!("node identity: {:?}", t.elapsed());
+        let t = Instant::now();
+        let _ = grid.temperature(&base.elevation, &p, 1);
+        println!("temperature: {:?}", t.elapsed());
+        let t = Instant::now();
+        let _ = grid.moisture(&base.elevation, &base.water_level, &[], &p);
+        println!("moisture: {:?}", t.elapsed());
+        let t = Instant::now();
+        let _ = grid.coast_distance(&base.elevation, &p);
+        println!("coast distance: {:?}", t.elapsed());
+        let t = Instant::now();
+        let _ = biomes::classify(&base.elevation, &base.temperature, &base.moisture, &p);
+        println!("biome classification: {:?}", t.elapsed());
+        let (mut total, mut worst, mut count) =
+            (std::time::Duration::ZERO, std::time::Duration::ZERO, 0);
+        for k in 0..400u64 {
+            let h = splitmix64(k + 5);
+            let d = DVec3::new(
+                (h & 0xffff) as f64 / 32768.0 - 1.0,
+                ((h >> 16) & 0xffff) as f64 / 32768.0 - 1.0,
+                ((h >> 32) & 0xffff) as f64 / 32768.0 - 1.0,
+            );
+            if d.length_squared() < 1e-4 || base.elevation_m(d) > 3.0 {
+                continue;
+            }
+            let t = Instant::now();
+            let _ = base.nearest_land(d, 3.0);
+            let e = t.elapsed();
+            total += e;
+            worst = worst.max(e);
+            count += 1;
+        }
+        println!(
+            "nearest_land over {count} ocean directions: mean {:?}, worst {worst:?}",
+            total / count.max(1)
+        );
     }
 }
