@@ -16,9 +16,15 @@
 
 mod biomes;
 mod climate;
+mod drainage;
+mod erosion;
 mod file;
+mod graph;
+mod pipeline;
 mod placeholder;
+mod plates;
 mod pyramid;
+mod rivers;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,7 +42,7 @@ pub(crate) use pyramid::FaceGrids;
 
 /// Bumped whenever the pipeline changes what it writes, so cached files of an older pipeline are
 /// rebuilt (D31).
-pub const ATLAS_VERSION: u32 = 1;
+pub const ATLAS_VERSION: u32 = 2;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
 /// the cache file.
@@ -288,12 +294,7 @@ impl PlanetAtlas {
         threads: usize,
         progress: &AtlasProgress,
     ) -> PlanetAtlas {
-        // Interface stub (M3 workstream A1 replaces it): the synthetic placeholder stands in for
-        // the pipeline so the game, the sampler and the tools run end to end.
-        let _ = threads;
-        let atlas = Self::placeholder(seed, params);
-        progress.set(AtlasStage::Done, 100);
-        atlas
+        Self::build_with_report(seed, params, threads, progress).0
     }
 
     /// A cheap synthetic atlas (fBm elevation with the sea level at the ocean fraction, climate

@@ -644,7 +644,7 @@ pub(crate) fn load_or_build(
             );
         }
     }
-    let atlas = PlanetAtlas::build(seed, params, threads.max(1), progress);
+    let (atlas, built) = PlanetAtlas::build_with_report(seed, params, threads.max(1), progress);
     let total_ms = start.elapsed().as_secs_f64() * 1.0e3;
     if let Some(dir) = cache_dir
         && let Err(error) = store(dir, &atlas)
@@ -657,7 +657,7 @@ pub(crate) fn load_or_build(
         AtlasReport {
             cached: false,
             total_ms,
-            stage_ms: Vec::new(),
+            stage_ms: built.stage_ms,
         },
     )
 }

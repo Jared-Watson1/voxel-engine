@@ -1727,7 +1727,15 @@ fn parse_config(text: &str, args: &Args) -> Result<WorldConfig, String> {
 fn parse_system(text: &str, args: &Args) -> Result<SystemConfig, String> {
     let mut system = SystemConfig::from_ron_str(text).map_err(|e| e.to_string())?;
     if let Some(r) = args.radius_km {
-        system.planet.params.radius_km = r;
+        let params = &mut system.planet.params;
+        // The river threshold is a drainage area: scaled with the surface so a smaller planet
+        // keeps a similar number of rivers (40 km^2 at 600 km gives none at 10 km).
+        let scale = (r / params.radius_km).powi(2);
+        params.atlas.river_area_km2 = (params.atlas.river_area_km2 * scale).clamp(
+            *vx_core::AtlasParams::RIVER_AREA_RANGE_KM2.start(),
+            *vx_core::AtlasParams::RIVER_AREA_RANGE_KM2.end(),
+        );
+        params.radius_km = r;
     }
     system.validate().map_err(|e| e.to_string())?;
     Ok(system)

@@ -3075,6 +3075,7 @@ dependencies = [
  "fastnoise-lite",
  "glam",
  "profiling",
+ "tracing",
  "vx_core",
  "vx_voxel",
 ]
