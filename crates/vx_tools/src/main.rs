@@ -12,7 +12,7 @@ const USAGE: &str = "\
 vx_tools: Voxel Engine headless tools
 
 USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [--level <n>]
-                            [--runs <n>] [--chunks <n>] [--faces]
+                            [--runs <n>] [--chunks <n>] [--threads <n>] [--faces]
 
 Generates and meshes surface chunks of the default planet on one thread and prints, per level
 (0, 3 and 6 unless --level picks one) and per height cache state (cold: the cache is cleared before
@@ -22,7 +22,9 @@ the distance clamp), meshing with transition cells (mesh_chunk_lod)
 and their total, against the 4 ms budget. Also times the classification of all air and all rock
 chunks and the compression of a surface chunk. --faces prints, per chunk with a cold cache, the
 chunk's own fill and then every face's slab fill (saturated or not), with the height grid nodes
-each computed and the slab's inside sample count.";
+each computed and the slab's inside sample count. --threads <n> measures the chunks on n threads
+at once against one shared sampler, as the game's workers do (the cache is cleared once per run,
+every chunk's first measurement of a run is cold); nodes are not reported then.";
 
 struct Options {
     radius_km: Option<f64>,
@@ -31,6 +33,7 @@ struct Options {
     level: Option<u8>,
     runs: usize,
     chunks: usize,
+    threads: usize,
     faces: bool,
 }
 
@@ -51,6 +54,7 @@ fn main() {
         level: None,
         runs: 20,
         chunks: 8,
+        threads: 1,
         faces: false,
     };
     while let Some(flag) = args.next() {
@@ -84,6 +88,10 @@ fn main() {
                 .parse()
                 .map(|v| options.chunks = v)
                 .map_err(|e| e.to_string()),
+            ("--threads", Some(v)) => v
+                .parse()
+                .map(|v| options.threads = v)
+                .map_err(|e| e.to_string()),
             _ => {
                 eprintln!("bad option {flag}\n\n{USAGE}");
                 std::process::exit(2);
@@ -109,8 +117,19 @@ struct Samples {
     total: Vec<f64>,
     triangles: Vec<usize>,
     /// Height grid nodes computed for the chunk and its slabs (cache misses times tile nodes): a
-    /// load independent measure of the cold cost.
+    /// load independent measure of the cold cost. Empty when several threads share the counters.
     nodes: Vec<u64>,
+}
+
+impl Samples {
+    fn append(&mut self, mut other: Samples) {
+        self.generate.append(&mut other.generate);
+        self.slabs.append(&mut other.slabs);
+        self.mesh.append(&mut other.mesh);
+        self.total.append(&mut other.total);
+        self.triangles.append(&mut other.triangles);
+        self.nodes.append(&mut other.nodes);
+    }
 }
 
 fn bench_chunk(options: &Options) -> Result<(), String> {
@@ -135,9 +154,10 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
     println!("machine: {load}");
     let levels: Vec<u8> = options.level.map_or(vec![0, 3, 6], |l| vec![l]);
     let runs = options.runs.max(1);
+    let threads = options.threads.max(1);
 
     println!(
-        "bench-chunk: radius_km={} voxel_size_m={} seed={} runs_each={} one thread; shell {:.1} to {:.1} m",
+        "bench-chunk: radius_km={} voxel_size_m={} seed={} runs_each={} threads={threads}; shell {:.1} to {:.1} m",
         planet.radius_km,
         config.voxel_size_m,
         config.seed,
@@ -155,18 +175,62 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
         );
         let mut cold = Samples::default();
         let mut warm = Samples::default();
-        for key in &keys {
-            if options.faces {
+        if options.faces {
+            for key in &keys {
                 diagnose_faces(&sampler, &config, *key);
             }
+        }
+        if threads == 1 {
+            for key in &keys {
+                for _ in 0..runs {
+                    sampler.clear_height_cache();
+                    measure(&sampler, &config, *key, &mut cold, true);
+                    measure(&sampler, &config, *key, &mut warm, true);
+                }
+            }
+        } else {
             for _ in 0..runs {
                 sampler.clear_height_cache();
-                measure(&sampler, &config, *key, &mut cold);
-                measure(&sampler, &config, *key, &mut warm);
+                let barrier = std::sync::Barrier::new(threads);
+                let (per_thread_cold, per_thread_warm) = std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..threads)
+                        .map(|t| {
+                            let keys: Vec<ChunkKey> =
+                                keys.iter().skip(t).step_by(threads).copied().collect();
+                            let (sampler, config, barrier) = (&sampler, &config, &barrier);
+                            scope.spawn(move || {
+                                let mut cold = Samples::default();
+                                let mut warm = Samples::default();
+                                barrier.wait();
+                                for key in &keys {
+                                    measure(sampler, config, *key, &mut cold, false);
+                                }
+                                for key in &keys {
+                                    measure(sampler, config, *key, &mut warm, false);
+                                }
+                                (cold, warm)
+                            })
+                        })
+                        .collect();
+                    let mut all_cold = Vec::new();
+                    let mut all_warm = Vec::new();
+                    for worker in workers {
+                        let (c, w) = worker.join().expect("a bench worker panicked");
+                        all_cold.push(c);
+                        all_warm.push(w);
+                    }
+                    (all_cold, all_warm)
+                });
+                for c in per_thread_cold {
+                    cold.append(c);
+                }
+                for w in per_thread_warm {
+                    warm.append(w);
+                }
             }
         }
         for (label, samples) in [("cold", &mut cold), ("warm", &mut warm)] {
-            report(&planet, &config, level, label, samples);
+            report(&planet, &config, level, label, threads, samples);
         }
     }
 
@@ -209,7 +273,13 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
-fn measure(sampler: &PlanetSampler, config: &WorldConfig, key: ChunkKey, out: &mut Samples) {
+fn measure(
+    sampler: &PlanetSampler,
+    config: &WorldConfig,
+    key: ChunkKey,
+    out: &mut Samples,
+    count_nodes: bool,
+) {
     let mut chunk = Chunk::for_key(key, config);
     let misses = sampler.height_cache_stats().misses;
     let t0 = Instant::now();
@@ -233,9 +303,11 @@ fn measure(sampler: &PlanetSampler, config: &WorldConfig, key: ChunkKey, out: &m
     out.mesh.push(ms(t3 - t2));
     out.total.push(ms(t3 - t0));
     out.triangles.push(mesh.triangle_count());
-    let stats = sampler.height_cache_stats();
-    out.nodes
-        .push((stats.misses - misses) * stats.tile_nodes as u64);
+    if count_nodes {
+        let stats = sampler.height_cache_stats();
+        out.nodes
+            .push((stats.misses - misses) * stats.tile_nodes as u64);
+    }
 }
 
 /// Per face slab diagnostics of one chunk with a cold cache: whether the face is saturated, the
@@ -273,7 +345,14 @@ fn diagnose_faces(sampler: &PlanetSampler, config: &WorldConfig, key: ChunkKey) 
     }
 }
 
-fn report(planet: &PlanetParams, config: &WorldConfig, level: u8, cache: &str, s: &mut Samples) {
+fn report(
+    planet: &PlanetParams,
+    config: &WorldConfig,
+    level: u8,
+    cache: &str,
+    threads: usize,
+    s: &mut Samples,
+) {
     let row = |name: &str, v: &mut Vec<f64>| {
         println!(
             "  {cache} {name:<9} min {:.3} ms  median {:.3} ms  p95 {:.3} ms  max {:.3} ms",
@@ -288,10 +367,17 @@ fn report(planet: &PlanetParams, config: &WorldConfig, level: u8, cache: &str, s
     row("mesh", &mut s.mesh);
     row("total", &mut s.total);
     let triangles = s.triangles.iter().sum::<usize>() as f64 / s.triangles.len() as f64;
-    let nodes = s.nodes.iter().sum::<u64>() as f64 / s.nodes.len() as f64;
-    println!("  {cache} nodes computed per chunk, slabs included: {nodes:.0} mean");
+    let nodes = if s.nodes.is_empty() {
+        0.0
+    } else {
+        s.nodes.iter().sum::<u64>() as f64 / s.nodes.len() as f64
+    };
+    if !s.nodes.is_empty() {
+        println!("  {cache} nodes computed per chunk, slabs included: {nodes:.0} mean");
+    }
     println!(
         "BENCH-CHUNK radius_km={} voxel_size_m={} seed={} level={level} cache={cache} \
+         threads={threads} \
          generate_ms_p50={:.3} generate_ms_p95={:.3} slabs_ms_p50={:.3} slabs_ms_p95={:.3} \
          mesh_ms_p50={:.3} mesh_ms_p95={:.3} total_ms_p50={:.3} total_ms_p95={:.3} \
          triangles_mean={triangles:.0} nodes_mean={nodes:.0} budget_ms={}",
