@@ -16,16 +16,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::cubemap::CubeFace;
 use crate::seed::splitmix64;
 
-/// Nodes per tile edge.
-pub(crate) const TILE: i32 = 8;
+/// Nodes per tile edge. Four, so a window gathered for a chunk or a slab computes few nodes
+/// outside its footprint (with eight, the alignment waste was 37 % of a chunk window at the
+/// defaults) and a tile row is one lane group of the height kernel.
+pub(crate) const TILE: i32 = 4;
 pub(crate) const TILE_NODES: usize = (TILE * TILE) as usize;
 
 /// Node heights in metres, row major (`j` rows of `i`).
 pub(crate) type Tile = [f64; TILE_NODES];
 
-/// Default capacity in tiles: 16,384 tiles of 512 bytes, 8 MiB.
-pub(crate) const DEFAULT_CAPACITY_TILES: usize = 16_384;
-const SHARDS: usize = 64;
+/// Default capacity in tiles: 65,536 tiles of 128 bytes, 8 MiB.
+pub(crate) const DEFAULT_CAPACITY_TILES: usize = 65_536;
+/// Shards of the default capacity hold 64 slots each, the scan length of a lookup.
+const SHARDS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TileKey {

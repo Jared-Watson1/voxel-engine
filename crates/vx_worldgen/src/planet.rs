@@ -13,6 +13,7 @@ use crate::cubemap::{
     node_grid_coordinate,
 };
 use crate::height::HeightNoise;
+use crate::simplex::LANES;
 
 /// Lower limit of the slope factor `1 / sqrt(1 + slope^2)`, reached at slopes of sqrt(3) (60
 /// degrees). Steeper terrain keeps the factor at this floor, which bounds the factor from below
@@ -34,10 +35,6 @@ const CATMULL_ROM_SLOPE_PER_DIFFERENCE: f64 = 1.5 * 1.25;
 
 /// Samples per brick edge: the unit of the local early outs inside a chunk or block.
 const BRICK: u32 = 8;
-
-/// Node indices added on each side of a footprint, covering rounding differences between the
-/// corner projections and the per sample projection.
-const FOOTPRINT_PAD: i32 = 1;
 
 /// Largest node window gathered per fill; larger footprints (coarse chunks spanning a large part
 /// of a face) read nodes through the cache per sample instead.
@@ -139,6 +136,50 @@ struct Evaluated {
     slope_sq: f64,
     /// `(altitude - h) * slope_factor`, the distance before the detail noise.
     base_m: f64,
+}
+
+/// Outcome of the per sample kernel inside a fill.
+enum Sampled {
+    Done(Voxel),
+    /// Within the band and the detail amplitude: the detail noise decides the stored value.
+    NeedsDetail(Evaluated),
+}
+
+/// Band samples of a fill waiting for their detail noise, evaluated `LANES` at a time
+/// (`PlanetSampler::flush_detail`). Each sample's bits are independent of its batch mates, so
+/// the batching changes speed only.
+struct PendingDetail {
+    indices: [usize; LANES],
+    positions: [DVec3; LANES],
+    evaluated: [Evaluated; LANES],
+    count: usize,
+}
+
+impl Default for PendingDetail {
+    fn default() -> Self {
+        Self {
+            indices: [0; LANES],
+            positions: [DVec3::ZERO; LANES],
+            evaluated: [Evaluated {
+                h_m: 0.0,
+                slope_sq: 0.0,
+                base_m: 0.0,
+            }; LANES],
+            count: 0,
+        }
+    }
+}
+
+impl PendingDetail {
+    /// Queues a sample; true when the batch is full.
+    #[inline(always)]
+    fn push(&mut self, index: usize, p: DVec3, e: Evaluated) -> bool {
+        self.indices[self.count] = index;
+        self.positions[self.count] = p;
+        self.evaluated[self.count] = e;
+        self.count += 1;
+        self.count == LANES
+    }
 }
 
 /// Radii outside which samples of a box are saturated air (`air_m`) or saturated deep rock
@@ -306,7 +347,10 @@ fn box_corners(lo: DVec3, hi: DVec3) -> [DVec3; 8] {
 }
 
 /// Footprint of a box on one face: node index ranges (inclusive) holding the 4 x 4 stencil of
-/// every sample of the box that lies on the face, with the gnomonic coordinate ranges.
+/// every sample of the box that lies on the face, with the gnomonic coordinate ranges. The
+/// ranges come from the box's corners, which are sample positions projected with the sample
+/// arithmetic; a sample whose rounded projection still lands one node outside reads its stencil
+/// through the cache (`stencil_from_cache`), which is exact, so no padding is needed.
 #[derive(Debug, Clone, Copy)]
 struct Footprint {
     i_lo: i32,
@@ -324,8 +368,8 @@ impl PlanetSampler {
         Self::with_cache_capacity(seed, params, base_voxel_size_m, DEFAULT_CAPACITY_TILES)
     }
 
-    /// A sampler whose height cache holds at most `capacity_tiles` tiles of 8 x 8 nodes
-    /// (512 bytes each); the default is 16,384 tiles (8 MiB). The capacity changes speed only.
+    /// A sampler whose height cache holds at most `capacity_tiles` tiles of 4 x 4 nodes
+    /// (128 bytes each); the default is 65,536 tiles (8 MiB). The capacity changes speed only.
     pub fn with_cache_capacity(
         seed: u64,
         params: &PlanetParams,
@@ -673,25 +717,40 @@ impl PlanetSampler {
         }
     }
 
+    /// Computes a tile's nodes `LANES` at a time along each row. Nodes beyond the ghost ring are
+    /// never read: they stay zero, and their lanes evaluate the face centre instead, which keeps
+    /// the inverse map away from its pole at |a| = 5.
     fn tile(&self, lv: &Level, key: TileKey) -> Arc<Tile> {
         self.cache.get_or_compute(key, || {
             let mut tile = [0.0; TILE as usize * TILE as usize];
-            // Nodes beyond the ghost ring are never read; leaving them zero keeps the inverse map
-            // away from its pole at |a| = 5.
             let ghost = -1..=lv.cells + 1;
             let gnomonic = |k: i32| gnomonic_from_grid(node_grid_coordinate(k, lv.cells));
+            let centre = node_direction_from(key.face, 0.0, 0.0);
             let xs: [f64; TILE as usize] =
                 std::array::from_fn(|ii| gnomonic(key.ti * TILE + ii as i32));
-            for jj in 0..TILE {
-                let j = key.tj * TILE + jj;
+            let valid: [bool; TILE as usize] =
+                std::array::from_fn(|ii| ghost.contains(&(key.ti * TILE + ii as i32)));
+            for jj in 0..TILE as usize {
+                let j = key.tj * TILE + jj as i32;
                 if !ghost.contains(&j) {
                     continue;
                 }
                 let y = gnomonic(j);
-                for ii in 0..TILE {
-                    if ghost.contains(&(key.ti * TILE + ii)) {
-                        let dir = node_direction_from(key.face, xs[ii as usize], y);
-                        tile[(jj * TILE + ii) as usize] = self.noise.height(dir, lv.octaves);
+                for ii0 in (0..TILE as usize).step_by(LANES) {
+                    let dirs: [DVec3; LANES] = std::array::from_fn(|l| {
+                        let ii = ii0 + l;
+                        if ii < TILE as usize && valid[ii] {
+                            node_direction_from(key.face, xs[ii], y)
+                        } else {
+                            centre
+                        }
+                    });
+                    let heights = self.noise.height_lanes(dirs, lv.octaves);
+                    for (l, h) in heights.into_iter().enumerate() {
+                        let ii = ii0 + l;
+                        if ii < TILE as usize && valid[ii] {
+                            tile[jj * TILE as usize + ii] = h;
+                        }
                     }
                 }
             }
@@ -755,10 +814,10 @@ impl PlanetSampler {
         };
         let ghost = |i: i32| i.clamp(-1, lv.cells + 1);
         Some(Footprint {
-            i_lo: ghost(index(x_lo) - 1 - FOOTPRINT_PAD),
-            i_hi: ghost(index(x_hi) + 2 + FOOTPRINT_PAD),
-            j_lo: ghost(index(y_lo) - 1 - FOOTPRINT_PAD),
-            j_hi: ghost(index(y_hi) + 2 + FOOTPRINT_PAD),
+            i_lo: ghost(index(x_lo) - 1),
+            i_hi: ghost(index(x_hi) + 2),
+            j_lo: ghost(index(y_lo) - 1),
+            j_hi: ghost(index(y_hi) + 2),
             x_lo,
             x_hi,
             y_lo,
@@ -911,6 +970,7 @@ impl PlanetSampler {
         };
 
         let (nx, ny) = (dims.x as usize, dims.y as usize);
+        let mut pending = PendingDetail::default();
         for bz in (0..dims.z).step_by(BRICK as usize) {
             for by in (0..dims.y).step_by(BRICK as usize) {
                 for bx in (0..dims.x).step_by(BRICK as usize) {
@@ -937,20 +997,28 @@ impl PlanetSampler {
                     for (z, &pz) in zs.iter().enumerate().take(z1).skip(z0) {
                         for (y, &py) in ys.iter().enumerate().take(y1).skip(y0) {
                             let row = (z * ny + y) * nx;
-                            let dst = &mut out[row + x0..row + x1];
                             if let Some(v) = uniform {
-                                dst.fill(v);
+                                out[row + x0..row + x1].fill(v);
                                 continue;
                             }
-                            for (voxel, &px) in dst.iter_mut().zip(&xs[x0..x1]) {
+                            for (x, &px) in xs.iter().enumerate().take(x1).skip(x0) {
                                 let p = DVec3::new(px, py, pz);
                                 let r_sq = length_sq(p);
-                                *voxel = if r_sq >= air_sq {
+                                out[row + x] = if r_sq >= air_sq {
                                     Voxel::AIR
                                 } else if r_sq <= rock_sq {
                                     Voxel::solid(Material::ROCK)
                                 } else {
-                                    self.sample_voxel(lv, p, t.slope_factor_min, &mut stencil)
+                                    match self.sample_voxel(lv, p, t.slope_factor_min, &mut stencil)
+                                    {
+                                        Sampled::Done(v) => v,
+                                        Sampled::NeedsDetail(e) => {
+                                            if pending.push(row + x, p, e) {
+                                                self.flush_detail(lv, &mut pending, out);
+                                            }
+                                            continue;
+                                        }
+                                    }
                                 };
                             }
                         }
@@ -958,10 +1026,40 @@ impl PlanetSampler {
                 }
             }
         }
+        self.flush_detail(lv, &mut pending, out);
     }
 
-    /// The quantised sample at `p`, equal to quantising [`PlanetSampler::sample`]; skips the
-    /// detail noise where its amplitude cannot reach the band.
+    /// Adds the detail noise to the pending samples, `LANES` at a time, and stores them. Lanes
+    /// beyond the pending count evaluate the first pending position and are dropped.
+    fn flush_detail(&self, lv: &Level, pending: &mut PendingDetail, out: &mut [Voxel]) {
+        if pending.count == 0 {
+            return;
+        }
+        let ps: [DVec3; LANES] =
+            std::array::from_fn(|l| pending.positions[if l < pending.count { l } else { 0 }]);
+        let details = self.noise.detail_lanes(ps);
+        for l in 0..pending.count {
+            let e = &pending.evaluated[l];
+            out[pending.indices[l]] = self.quantise(lv, e, e.base_m + details[l]);
+        }
+        pending.count = 0;
+    }
+
+    /// The stored voxel of an evaluated sample with its final signed distance in metres.
+    #[inline(always)]
+    fn quantise(&self, lv: &Level, e: &Evaluated, distance_m: f64) -> Voxel {
+        let distance = Voxel::quantise_distance(distance_m * lv.inv_voxel);
+        let material = if distance < 0 {
+            self.material(e, Self::depth_m(lv, distance_m))
+        } else {
+            Material::AIR
+        };
+        Voxel { distance, material }
+    }
+
+    /// The quantised sample at `p`, equal to quantising [`PlanetSampler::sample`], or the
+    /// evaluated sample when the detail noise still has to be added (the caller batches those);
+    /// skips the detail noise where its amplitude cannot reach the band.
     #[inline(always)]
     fn sample_voxel(
         &self,
@@ -969,7 +1067,7 @@ impl PlanetSampler {
         p: DVec3,
         slope_factor_min: f64,
         stencil: &mut impl FnMut(CubeFace, i32, i32) -> [f64; 16],
-    ) -> Voxel {
+    ) -> Sampled {
         let r_sq = length_sq(p);
         let at = self.locate(lv, p);
         let patch = Patch::new(stencil(at.face, at.i, at.j), at.s, at.t);
@@ -977,7 +1075,7 @@ impl PlanetSampler {
         // sample beyond the band (and deep enough for rock) the slope cannot change the result.
         let above_m = (r_sq.sqrt() - self.radius_m) - patch.h;
         if above_m * slope_factor_min - lv.detail_amplitude_m > lv.skip_m {
-            return Voxel::AIR;
+            return Sampled::Done(Voxel::AIR);
         }
         // Saturated inside and deep enough for rock whatever the slope and the detail: the depth
         // below the true surface is at least `-above * slope_factor_min - detail amplitude`.
@@ -985,28 +1083,21 @@ impl PlanetSampler {
         if above_m * slope_factor_min + lv.detail_amplitude_m < -lv.skip_m
             && -above_m * slope_factor_min >= rock_below_m
         {
-            return Voxel::solid(Material::ROCK);
+            return Sampled::Done(Voxel::solid(Material::ROCK));
         }
         let e = self.finish(lv, r_sq, &at, &patch);
-        let distance_m = if lv.detail {
+        if lv.detail {
             if e.base_m - lv.detail_amplitude_m > lv.skip_m {
-                return Voxel::AIR;
+                return Sampled::Done(Voxel::AIR);
             }
             if e.base_m + lv.detail_amplitude_m < -lv.skip_m && -e.base_m >= rock_below_m {
-                return Voxel::solid(Material::ROCK);
+                return Sampled::Done(Voxel::solid(Material::ROCK));
             }
             // Within the layer depths the detail noise decides the layer, saturated or not.
-            e.base_m + self.noise.detail(p)
+            Sampled::NeedsDetail(e)
         } else {
-            e.base_m
-        };
-        let distance = Voxel::quantise_distance(distance_m * lv.inv_voxel);
-        let material = if distance < 0 {
-            self.material(&e, Self::depth_m(lv, distance_m))
-        } else {
-            Material::AIR
-        };
-        Voxel { distance, material }
+            Sampled::Done(self.quantise(lv, &e, e.base_m))
+        }
     }
 
     /// Interpolated height and distance before the detail noise at `p` as `face`'s grid defines
