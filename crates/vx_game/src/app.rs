@@ -715,11 +715,11 @@ impl Running {
                 moon,
                 water: vx_render::WaterView {
                     enabled: self.world.is_some(),
-                    // Wrapped to a day so the f32 keeps millisecond precision for the waves.
-                    time_s: self
-                        .sky
-                        .as_ref()
-                        .map_or(0.0, |s| s.time_s().rem_euclid(86_400.0) as f32),
+                    // Wrapped in f64 to the wave pattern's own period, so the f32 stays exact
+                    // and the pattern never jumps.
+                    time_s: self.sky.as_ref().map_or(0.0, |s| {
+                        s.time_s().rem_euclid(vx_render::WATER_TIME_PERIOD_S) as f32
+                    }),
                 },
                 exposure_ev: self.exposure_ev,
                 egui: Some(EguiFrame {

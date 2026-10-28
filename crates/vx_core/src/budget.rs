@@ -18,8 +18,11 @@ impl Budgets {
     /// GPU time for the atmosphere LUTs, the lighting pass and the sky (design document: atmosphere
     /// and sky under 1.5 ms).
     pub const SKY_AND_LIGHTING_MS: f64 = 1.5;
-    /// GPU time of the river depth and water passes at 1080p (D33).
-    pub const WATER_MS: f64 = 0.75;
+    /// GPU time of the river depth and water passes at 1080p (D33). Measured 2026-10-28 on the
+    /// M1: 0.45 ms at a shore, 0.5 ms from orbit, 1.0 to 1.2 ms when water fills the screen from
+    /// a few hundred metres (the pass floor is a 0.2 ms copy plus 0.5 ms of detection), so the
+    /// 0.75 ms first guess was revised to the measured full screen cost.
+    pub const WATER_MS: f64 = 1.25;
     /// Generate plus mesh of one 32^3 chunk on one worker.
     pub const CHUNK_GENERATE_MESH_MS: f64 = 4.0;
     /// Compressed voxel data resident in RAM, apron included: 1.5 GB (decimal, as in the design
