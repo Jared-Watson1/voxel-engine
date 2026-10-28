@@ -1523,3 +1523,97 @@ fn level_gap_allows_the_slab_skip_at_the_defaults_but_not_at_rough_range_ends() 
     let rough = new_sampler(1, &rough_params, 1.0);
     assert!(rough.level_gap_m(4) > 2.0 * 16.0);
 }
+
+/// Along the rivers of the real atlas pipeline (`PlanetAtlas::build`, workstream A1, at 128 cells
+/// per face): `fill_chunk` equals `sample`, keys classified `Air` or `Rock` hold no surface, and
+/// the river strips lie no higher than the ground under them allows (within a voxel), with the
+/// atlas's own river lists and levels. Skipped while `build` has no rivers.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "builds the atlas: release only")]
+fn the_real_atlas_rivers_carve_exactly() {
+    let params = PlanetParams {
+        atlas: AtlasParams {
+            cells_per_face: 128,
+            ..AtlasParams::default()
+        },
+        ..PlanetParams::default()
+    };
+    let atlas = PlanetAtlas::build(SEED, &params, 4, &crate::atlas::AtlasProgress::default());
+    if atlas.rivers().is_empty() {
+        println!("the atlas pipeline has no rivers yet; nothing to check");
+        return;
+    }
+    let s = PlanetSampler::new(SEED, &params, BASE_VOXEL_M, Arc::new(atlas));
+    let points: Vec<DVec3> = s
+        .atlas()
+        .rivers()
+        .iter()
+        .flat_map(|r| r.points.iter().map(|p| p.dir))
+        .collect();
+    let picks: Vec<DVec3> = (0..24).map(|k| points[(k * 7919) % points.len()]).collect();
+
+    let mut surfaces = 0;
+    for &dir in &picks {
+        for level in [0u8, 3] {
+            let key = surface_key(&s, dir, level);
+            let fast = fast_fill(&s, key);
+            let slow = slow_fill(&s, key);
+            assert_same(
+                fast.samples(),
+                slow.samples(),
+                &format!("real river, level {level}, key {key:?}"),
+            );
+            surfaces += usize::from(fast.has_surface());
+        }
+    }
+    assert!(surfaces >= 24, "{surfaces}");
+
+    let mut state = 5u64;
+    let mut checked = 0;
+    for level in 0..=7u8 {
+        let extent = ChunkKey::at_level(level, 0, 0, 0).extent_m(BASE_VOXEL_M);
+        for _ in 0..30 {
+            state = splitmix64(state);
+            let base = picks[(state % picks.len() as u64) as usize];
+            let east = DVec3::Y.cross(base).normalize_or(DVec3::X);
+            let across = ((state >> 20) & 0xffff) as f64 / 65535.0 * 2.0 - 1.0;
+            let dir = (base + east * (across * 500.0 / s.radius_m())).normalize();
+            let t = (state >> 11) as f64 / (1u64 << 53) as f64;
+            let r = s.radius_m() + s.grid_height_m(level, dir) + (2.0 * t - 1.0) * 3.0 * extent;
+            let key = ChunkKey::containing_at(WorldPos::body_fixed(dir * r), level, &config());
+            let class = s.classify(key);
+            if class != ChunkClass::Surface {
+                assert!(
+                    !fast_fill(&s, key).has_surface(),
+                    "real river: {key:?} classified {class:?} holds a surface"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 20, "{checked}");
+
+    let tiles = river_tiles(s.atlas(), s.params(), 4);
+    let mut buried = 0;
+    let mut vertices = 0;
+    for tile in tiles.iter().step_by(37) {
+        for v in tile.vertices.iter().step_by(5) {
+            let p = tile.origin_m
+                + DVec3::new(
+                    f64::from(v.position_m[0]),
+                    f64::from(v.position_m[1]),
+                    f64::from(v.position_m[2]),
+                );
+            let level_m = p.length() - s.radius_m();
+            let ground = s.grid_height_m(0, p.normalize());
+            vertices += 1;
+            buried += usize::from(ground > level_m + BASE_VOXEL_M);
+        }
+    }
+    println!(
+        "real atlas: {} rivers, {surfaces} surface chunks, {checked} uniform keys checked, {buried} of {vertices} strip vertices buried",
+        s.atlas().rivers().len()
+    );
+    assert!(vertices > 100, "{vertices}");
+    assert_eq!(buried, 0, "strip vertices buried in the ground");
+}
