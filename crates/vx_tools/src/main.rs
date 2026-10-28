@@ -1,5 +1,7 @@
 //! Headless tools: `bench-chunk` measures generate and mesh of single planet chunks on one thread
-//! (engineering rule 5), so regressions are numbers.
+//! (engineering rule 5), so regressions are numbers; `atlas` builds and views the planet atlas.
+
+mod atlas_view;
 
 use std::time::Instant;
 
@@ -56,9 +58,11 @@ fn main() {
         return;
     };
     if command == "atlas" {
-        // Interface stub: M3 workstream A1 writes the viewer.
-        eprintln!("the atlas viewer is not implemented yet (M3 workstream A1)");
-        std::process::exit(2);
+        if let Err(e) = atlas_view::run(args) {
+            eprintln!("{e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+        return;
     }
     if command != "bench-chunk" {
         eprintln!("unknown command {command}\n\n{USAGE}");
