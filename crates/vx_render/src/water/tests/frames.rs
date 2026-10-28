@@ -3,7 +3,7 @@
 //! view from under the water and from orbit, the pass times at 1080p, broken shaders, and
 //! preview images for judging the look.
 
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 use vx_core::{Budgets, PackedVertex, VertexAttributes};
 
 use crate::atmosphere::tests::{frame_input, headless_device};
@@ -229,11 +229,11 @@ fn enabled(frame: &FrameInput<'static>) -> FrameInput<'static> {
     }
 }
 
-/// The camera 2 m above the sea of a 600 km planet, looking 27 degrees down, with the sun behind
-/// it so no glint falls on the view's centre.
-fn shore_frame(width: u32, height: u32) -> FrameInput<'static> {
+/// The camera 2 m above the sea of a planet of `radius_m`, looking 27 degrees down, with the sun
+/// behind it so no glint falls on the view's centre.
+fn shore_frame(radius_m: f32, width: u32, height: u32) -> FrameInput<'static> {
     frame_input(
-        RADIUS_M,
+        radius_m,
         2.0,
         Vec3::new(0.0, 0.7, 0.7),
         Vec3::new(0.0, -0.5, -1.0),
@@ -241,6 +241,9 @@ fn shore_frame(width: u32, height: u32) -> FrameInput<'static> {
         height,
     )
 }
+
+/// The design default radius and the 10 km parameter run of the M3 work order (D30).
+const RADII_M: [f32; 2] = [RADIUS_M, 10_000.0];
 
 fn blue_over_red(c: [u8; 3]) -> bool {
     c[2] > c[0] + 10
@@ -254,7 +257,7 @@ fn red_over_blue(c: [u8; 3]) -> bool {
 /// map of zeros draws water over it and the ocean to the horizon; a map without water leaves
 /// every pixel as the frame without water; a map wet only on the +Y face where the gnomonic
 /// coordinate along x is positive draws water on the right half only, which pins the face order,
-/// the (z, x) axes of the Y faces and the row major layout in j then i.
+/// the (z, x) axes of the Y faces and the row major layout in j then i. At both radii.
 #[test]
 fn water_shows_where_the_level_map_holds_it_and_nowhere_else() {
     let Some(mut s) = Scene::new(160, 96) else {
@@ -262,48 +265,104 @@ fn water_shows_where_the_level_map_holds_it_and_nowhere_else() {
         return;
     };
     s.flat(Vec3::new(-32.0, -5.0, -42.0), 64.0, BROWN);
-    let frame = shore_frame(s.width, s.height);
     let (cx, cy) = (s.width / 2, s.height / 2);
-
-    s.render(&frame, 3);
-    let dry = s.read_display();
-    let floor = s.pixel(&dry, cx, cy);
-    let sky = s.pixel(&dry, cx, 2);
-    assert!(red_over_blue(floor), "the floor is brown: {floor:?}");
-    assert!(blue_over_red(sky), "the sky is blue: {sky:?}");
-
     let cells = 8;
-    s.set_level_map(cells, |_, _, _| f32::MIN);
-    s.render(&enabled(&frame), 3);
-    let none = s.read_display();
-    assert!(
-        none == dry,
-        "a map without water changes no pixel ({} differ)",
-        none.iter().zip(&dry).filter(|(a, b)| a != b).count()
-    );
+    for radius_m in RADII_M {
+        let frame = shore_frame(radius_m, s.width, s.height);
+        s.render(&frame, 3);
+        let dry = s.read_display();
+        let floor = s.pixel(&dry, cx, cy);
+        let sky = s.pixel(&dry, cx, 2);
+        assert!(
+            red_over_blue(floor),
+            "{radius_m} m: the floor is brown: {floor:?}"
+        );
+        assert!(blue_over_red(sky), "{radius_m} m: the sky is blue: {sky:?}");
 
-    s.set_level_map(cells, |_, _, _| 0.0);
-    s.render(&enabled(&frame), 3);
-    let sea = s.read_display();
-    let water = s.pixel(&sea, cx, cy);
-    assert!(blue_over_red(water), "water over the floor: {water:?}");
-    assert_eq!(s.pixel(&sea, cx, 2), sky, "the sky is copied unchanged");
-    let open = s.pixel(&sea, cx, s.height / 4);
-    assert!(blue_over_red(open), "open sea beyond the floor: {open:?}");
+        s.set_level_map(cells, |_, _, _| f32::MIN);
+        s.render(&enabled(&frame), 3);
+        let none = s.read_display();
+        assert!(
+            none == dry,
+            "{radius_m} m: a map without water changes no pixel ({} differ)",
+            none.iter().zip(&dry).filter(|(a, b)| a != b).count()
+        );
 
-    s.set_level_map(cells, |face, _, j| {
-        if face == 2 && j > cells / 2 {
-            0.0
-        } else {
-            f32::MIN
-        }
+        s.set_level_map(cells, |_, _, _| 0.0);
+        s.render(&enabled(&frame), 3);
+        let sea = s.read_display();
+        let water = s.pixel(&sea, cx, cy);
+        assert!(
+            blue_over_red(water),
+            "{radius_m} m: water over the floor: {water:?}"
+        );
+        assert_eq!(s.pixel(&sea, cx, 2), sky, "{radius_m} m: the sky is copied");
+        let open = s.pixel(&sea, cx, s.height / 4);
+        assert!(blue_over_red(open), "{radius_m} m: open sea: {open:?}");
+
+        s.set_level_map(cells, |face, _, j| {
+            if face == 2 && j > cells / 2 {
+                0.0
+            } else {
+                f32::MIN
+            }
+        });
+        s.render(&enabled(&frame), 3);
+        let half = s.read_display();
+        let left = s.pixel(&half, s.width / 4, cy);
+        let right = s.pixel(&half, 3 * s.width / 4, cy);
+        assert_eq!(
+            left,
+            s.pixel(&dry, s.width / 4, cy),
+            "{radius_m} m: dry where x < 0"
+        );
+        assert!(
+            blue_over_red(right),
+            "{radius_m} m: wet where x > 0: {right:?}"
+        );
+    }
+}
+
+/// The level at a direction is the bilinear blend of the four nodes around it: at the pole of
+/// +Y (node coordinate exactly (4, 4) on 8 cells) only node (4, 4) counts, and a quarter of a
+/// cell towards +z (node coordinate (4.25, 4)) the level is three quarters of node (4, 4) and a
+/// quarter of node (5, 4). The camera's own level decides whether it is under water, which the
+/// frame shows, so a swapped gather component, swapped axes or wrong weights put it on the wrong
+/// side.
+#[test]
+fn the_level_map_blends_the_nodes_around_a_direction() {
+    let Some(mut s) = Scene::new(32, 32) else {
+        eprintln!("no GPU adapter available, skipping the_level_map_blends_the_nodes");
+        return;
+    };
+    s.set_level_map(8, |face, i, j| match (face, i, j) {
+        (2, 4, 4) => 10.0,
+        (2, 5, 4) => 30.0,
+        (2, _, _) => -100.0,
+        _ => f32::MIN,
     });
-    s.render(&enabled(&frame), 3);
-    let half = s.read_display();
-    let left = s.pixel(&half, s.width / 4, cy);
-    let right = s.pixel(&half, 3 * s.width / 4, cy);
-    assert_eq!(left, s.pixel(&dry, s.width / 4, cy), "dry where x < 0");
-    assert!(blue_over_red(right), "wet where x > 0: {right:?}");
+    let sun = Vec3::new(0.3, 0.8, 0.5);
+    let forward = Vec3::new(1.0, 0.2, 0.0);
+    // Grid coordinate a = 2 * 4.25 / 8 - 1 and its gnomonic coordinate 4a / (5 - |a|).
+    let a = 0.0625_f64;
+    let towards_z = DVec3::new(0.0, 1.0, 4.0 * a / (5.0 - a)).normalize();
+    let cases = [
+        ("the pole at 9.9 m", DVec3::Y, 9.9, true),
+        ("the pole at 10.1 m", DVec3::Y, 10.1, false),
+        ("a quarter cell along z at 14.9 m", towards_z, 14.9, true),
+        ("a quarter cell along z at 15.1 m", towards_z, 15.1, false),
+    ];
+    for (name, dir, altitude, under) in cases {
+        let mut frame = frame_input(RADIUS_M, altitude as f32, sun, forward, s.width, s.height);
+        frame.planet.centre_m = (-dir * (f64::from(RADIUS_M) + altitude)).as_vec3();
+        s.render(&frame, 3);
+        let dry = s.read_display();
+        s.render(&enabled(&frame), 3);
+        let wet = s.read_display();
+        let centre = (s.width / 2, s.height / 2);
+        let changed = s.pixel(&wet, centre.0, centre.1) != s.pixel(&dry, centre.0, centre.1);
+        assert_eq!(changed, under, "{name}: under water {under}");
+    }
 }
 
 /// Under the sea the view is fogged blue towards the floor and outside Snell's window, and no
@@ -336,37 +395,44 @@ fn under_water_the_view_is_fogged() {
     }
 }
 
-/// From 1,500 km over a 600 km planet with no terrain drawn, the ocean sphere is the surface: the
-/// disc is blue where the map has water and the lit ground of the lighting pass where it has
-/// none.
+/// From 1,500 km over a 600 km planet and from 100 km over a 10 km one (where the atmosphere is
+/// small enough on screen for the per pixel march), with no terrain drawn, the ocean sphere is
+/// the surface: the disc is blue where the map has water and the lit ground of the lighting pass
+/// where it has none.
 #[test]
 fn from_orbit_the_ocean_is_the_sphere() {
     let Some(mut s) = Scene::new(96, 96) else {
         eprintln!("no GPU adapter available, skipping from_orbit_the_ocean_is_the_sphere");
         return;
     };
-    let frame = frame_input(
-        RADIUS_M,
-        1.5e6,
-        Vec3::new(0.3, 1.0, 0.2),
-        Vec3::new(0.0, -1.0, 0.0),
-        s.width,
-        s.height,
-    );
     let (cx, cy) = (s.width / 2, s.height / 2);
-    s.set_level_map(8, |_, _, _| f32::MIN);
-    s.render(&enabled(&frame), 3);
-    let land = s.pixel(&s.read_display(), cx, cy);
-    s.set_level_map(8, |_, _, _| 0.0);
-    s.render(&enabled(&frame), 3);
-    let image = s.read_display();
-    let ocean = s.pixel(&image, cx, cy);
-    assert!(
-        ocean[2] > ocean[0] && ocean[2] > ocean[1],
-        "the ocean seen from orbit is blue: {ocean:?} (land {land:?})"
-    );
-    assert_ne!(ocean, land);
-    assert_eq!(s.pixel(&image, 1, 1), [0, 0, 0], "space stays black");
+    for (radius_m, altitude_m) in [(RADIUS_M, 1.5e6), (10_000.0, 1.0e5)] {
+        let frame = frame_input(
+            radius_m,
+            altitude_m,
+            Vec3::new(0.3, 1.0, 0.2),
+            Vec3::new(0.0, -1.0, 0.0),
+            s.width,
+            s.height,
+        );
+        s.set_level_map(8, |_, _, _| f32::MIN);
+        s.render(&enabled(&frame), 3);
+        let land = s.pixel(&s.read_display(), cx, cy);
+        s.set_level_map(8, |_, _, _| 0.0);
+        s.render(&enabled(&frame), 3);
+        let image = s.read_display();
+        let ocean = s.pixel(&image, cx, cy);
+        assert!(
+            ocean[2] > ocean[0] && ocean[2] > ocean[1],
+            "{radius_m} m: the ocean seen from orbit is blue: {ocean:?} (land {land:?})"
+        );
+        assert_ne!(ocean, land, "{radius_m} m");
+        assert_eq!(
+            s.pixel(&image, 1, 1),
+            [0, 0, 0],
+            "{radius_m} m: space stays black"
+        );
+    }
 }
 
 /// A strip over the brown floor writes the river depth target where it lies and draws as water;
@@ -379,7 +445,7 @@ fn a_river_strip_draws_as_water() {
     };
     s.flat(Vec3::new(-32.0, -5.0, -42.0), 64.0, BROWN);
     s.set_level_map(8, |_, _, _| f32::MIN);
-    let frame = enabled(&shore_frame(s.width, s.height));
+    let frame = enabled(&shore_frame(RADIUS_M, s.width, s.height));
     let (cx, cy) = (s.width / 2, s.height / 2);
     s.render(&frame, 3);
     let without = s.read_display();
@@ -456,7 +522,7 @@ fn broken_water_shaders_keep_the_previous_pipelines() {
     let renamed = crate::river::RIVER_WGSL.replace("fn vs_main(", "fn vs_renamed(");
     assert!(reload(&mut s, "river.wgsl", &renamed).is_err());
 
-    let frame = enabled(&shore_frame(s.width, s.height));
+    let frame = enabled(&shore_frame(RADIUS_M, s.width, s.height));
     s.render(&frame, 3);
     let image = s.read_display();
     let centre = s.pixel(&image, s.width / 2, s.height / 2);
@@ -534,9 +600,16 @@ fn measure(s: &mut Scene, frame: &FrameInput, frames: usize) -> Measurement {
             seen.push(t.passes);
         }
     }
+    // The last readbacks land after the final wait; under load they may be the only ones.
     s.device
         .poll(wgpu::PollType::wait_indefinitely())
         .expect("poll");
+    s.passes.timer.poll(&s.device);
+    if let Some(t) = s.passes.timer.timings()
+        && seen.last() != Some(&t.passes)
+    {
+        seen.push(t.passes);
+    }
     let (mut river, mut water, mut lighting) = (Vec::new(), Vec::new(), Vec::new());
     for passes in seen {
         let t = GpuTimings {
@@ -628,7 +701,23 @@ fn water_pass_times_at_1080p() {
         )
         .expect("river");
     let view = |camera: Vec3, forward: Vec3| sea_frame(camera, sun, forward, w, h);
-    let scenes: [(&str, FrameInput, bool); 5] = [
+    // The 10 km parameter run seen from 100 km: the atmosphere is under 6 degrees across, so
+    // every ocean pixel takes the per pixel march. The test beach stays on the surface below.
+    let mut small = enabled(&frame_input(
+        10_000.0,
+        1.0e5,
+        sun,
+        Vec3::new(0.0, -1.0, 0.0),
+        w,
+        h,
+    ));
+    small.camera_offset_m = Vec3::new(0.0, 1.0e5, 0.0);
+    let scenes: [(&str, FrameInput, bool); 8] = [
+        (
+            "100 km over a 10 km planet of ocean (per pixel march)",
+            small,
+            false,
+        ),
         (
             "shore at 2 m, half water",
             view(Vec3::new(0.0, 3.7, 5.0), Vec3::new(0.0, -0.08, -1.0)),
@@ -637,6 +726,16 @@ fn water_pass_times_at_1080p() {
         (
             "straight down from 30 m, all water",
             view(Vec3::new(0.0, 30.0, -80.0), Vec3::new(0.0, -1.0, -0.3)),
+            false,
+        ),
+        (
+            "down from 300 m, all water",
+            view(Vec3::new(0.0, 300.0, -400.0), Vec3::new(0.0, -1.0, -0.5)),
+            false,
+        ),
+        (
+            "down from 20 km, all water (descent)",
+            view(Vec3::new(0.0, 2.0e4, 0.0), Vec3::new(0.0, -1.0, -0.4)),
             false,
         ),
         (
@@ -822,6 +921,19 @@ fn water_previews() {
                 0.0,
             ),
         ),
+        ("orbit-10km", {
+            // 100 km over the 10 km parameter run, every ocean pixel marched.
+            let mut f = enabled(&frame_input(
+                10_000.0,
+                1.0e5,
+                Vec3::new(0.5, 0.8, 0.3),
+                Vec3::new(0.0, -1.0, 0.1),
+                w,
+                h,
+            ));
+            f.camera_offset_m = Vec3::new(0.0, 1.0e5, 0.0);
+            f
+        }),
         (
             "orbit-dry",
             at(
@@ -900,7 +1012,10 @@ fn water_cost_breakdown() {
         ("baseline", base.to_owned()),
         (
             "copy only",
-            cut("    let lit = textureLoad(lit_tex, coord, 0);", "return lit;"),
+            cut(
+                "    let lit = textureLoad(lit_tex, coord, 0);",
+                "return lit;",
+            ),
         ),
         (
             "detection only",
@@ -942,15 +1057,12 @@ fn water_cost_breakdown() {
             ),
         ),
         (
-            "no march",
-            base.replace(
-                "let march = march_view(lift_above_view_ground(camera), dir, distance);",
-                "var march: ScatteringResult; march.transmittance = vec3<f32>(1.0); march.luminance = vec3<f32>(0.0);",
-            ),
-        ),
-        (
             "no rim march",
-            base.replace("        froxel_weight *= smoothstep(1.0, 2.0, margin);\n", ""),
+            base.replacen(
+                "        froxel_weight *= smoothstep(1.0, 2.0, margin);\n",
+                "",
+                1,
+            ),
         ),
         (
             "no under water",
