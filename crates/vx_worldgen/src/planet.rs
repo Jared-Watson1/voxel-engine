@@ -6,21 +6,24 @@ use vx_voxel::{
     Chunk, ChunkKey, DISTANCE_UNITS_PER_VOXEL, Material, SAMPLES_PER_AXIS, SampleBlock, Voxel,
 };
 
-use crate::atlas::PlanetAtlas;
-use crate::cache::{DEFAULT_CAPACITY_TILES, HeightCacheStats, TILE, Tile, TileCache, TileKey};
+use crate::atlas::{AtlasChannel, Biome, PlanetAtlas, RiverSegment, grid_u, locate};
+use crate::cache::{
+    DEFAULT_CAPACITY_TILES, HeightCacheStats, TILE, TILE_NODES, Tile, TileCache, TileKey,
+};
 use crate::cubemap::{
-    CubeFace, SPACING_MAX_OVER_MEAN, cells_per_edge, face_of, gnomonic_from_grid, gnomonic_on,
-    grid_derivative, grid_from_gnomonic, map_inv_denominator, node_direction_from,
+    CubeFace, SPACING_MAX_OVER_MEAN, cells_per_edge, face_axes, face_of, gnomonic_from_grid,
+    gnomonic_on, grid_derivative, grid_from_gnomonic, map_inv_denominator, node_direction_from,
     node_grid_coordinate,
 };
 use crate::height::HeightNoise;
+use crate::rivers::{Centreline, MAX_PIECES, centreline, controls};
 use crate::simplex::LANES;
 
 /// Lower limit of the slope factor `1 / sqrt(1 + slope^2)`, reached at slopes of sqrt(3) (60
 /// degrees). Steeper terrain keeps the factor at this floor, which bounds the factor from below
 /// everywhere, so the early outs and the shell need no derivative bound of the noise. The floor
 /// moves the zero set only through the detail term, by at most a factor of two of the detail
-/// amplitude, and only on slopes steeper than 60 degrees (none at the design defaults).
+/// amplitude, and only on slopes steeper than 60 degrees.
 pub(crate) const SLOPE_FACTOR_MIN: f64 = 0.5;
 
 /// A Catmull-Rom patch exceeds the range of its 16 nodes by at most this fraction of the range:
@@ -34,6 +37,16 @@ const CATMULL_ROM_OVERSHOOT: f64 = 9.0 / 32.0;
 /// the weights across the other axis have magnitudes summing to at most 5/4.
 const CATMULL_ROM_SLOPE_PER_DIFFERENCE: f64 = 1.5 * 1.25;
 
+/// Widening of the node bounds, as a share of their range, where a level reads a coarse
+/// elevation mip: the coarse patch overshoots its nodes by 9/32 of their range, and near a cube
+/// edge its ghost nodes are themselves Catmull-Rom interpolants of the neighbouring face that
+/// overshoot by as much again (`2 * 9/32 + (9/32)^2 < 3/4`).
+const COARSE_MIP_OVERSHOOT: f64 = 0.75;
+
+/// A sample's stencil nodes lie within two node spacings of it along each grid axis, so within
+/// `2 sqrt 2` spacings in any direction.
+const STENCIL_REACH_SPACINGS: f64 = 2.0 * std::f64::consts::SQRT_2;
+
 /// Samples per brick edge: the unit of the local early outs inside a chunk or block.
 const BRICK: u32 = 8;
 
@@ -45,53 +58,111 @@ const MAX_WINDOW_NODES: i64 = 1 << 18;
 /// [`PlanetSampler::shell_m`].
 const MAX_LEVEL: u8 = (*WorldConfig::LOD_LEVELS_RANGE.end() - 1) as u8;
 
+/// Levels with precomputed river constants; deeper levels compute theirs on demand.
+const RIVER_LEVELS: usize = 32;
+
+/// A coarse level's footprint covering more cells of its mip than this is bounded through the
+/// pyramid instead of the mip's own nodes.
+const MAX_COARSE_CELLS: i64 = 64 * 64;
+
+/// A classification footprint covering more atlas cells than this takes the level's deepest
+/// river floor instead of reading every cell's river list.
+const MAX_RIVER_LIST_CELLS: i64 = 64;
+
+/// River segments one node keeps for its carve; a node near more segments than this (a busy
+/// confluence) evaluates them twice instead.
+const NODE_SEGMENTS: usize = 8;
+
+/// Slopes over this share of `rock_slope` count as moderate: gravel in alpine terrain and red
+/// rock in deserts (D34).
+const MODERATE_SLOPE_SHARE: f64 = 0.5;
+
+/// Water deeper than this share of `AtlasParams::ocean_depth_m` has a basalt floor; shallower
+/// water, below the sandy shore, a mud floor (D34).
+const SHELF_DEPTH_SHARE: f64 = 0.05;
+
+/// Water levels under this are the atlas's "no standing water" ([`PlanetAtlas::NO_WATER`]).
+const NO_WATER_BELOW_M: f64 = -1.0e30;
+
+/// The bands of the atlas biome table (D31, `atlas::biomes::biome_of`), evaluated per sample on
+/// the interpolated climate so biome borders follow the terrain instead of the atlas cells: the
+/// tundra band above the snow temperature, the lapse cooling that makes that band alpine, and
+/// the upper temperatures of the cool and temperate tables.
+const TUNDRA_BAND_C: f64 = 6.0;
+const ALPINE_MIN_LIFT_C: f64 = 3.0;
+const COOL_BELOW_C: f64 = 10.0;
+const TEMPERATE_BELOW_C: f64 = 20.0;
+
 const N: u32 = SAMPLES_PER_AXIS as u32;
 
-/// What a chunk can hold, decided from its bounds and the planet shell alone, before any noise.
+const _: () = assert!(TILE as usize == LANES, "a tile row is one lane group");
+
+/// What a chunk can hold, decided from its bounds and the surface bounds of the atlas, before
+/// any noise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkClass {
-    /// Entirely above the shell: every sample is air.
+    /// Entirely above the surface: every sample is air.
     Air,
-    /// Entirely below the shell: every sample is rock.
+    /// Entirely below the surface and its layers: every sample is rock.
     Rock,
-    /// Intersects the shell and may hold the surface; generate it.
+    /// May hold the surface; generate it.
     Surface,
 }
 
-/// Samples a planet's signed distance field in its body fixed frame (D3, D21): the surface height
-/// `h(dir)` is seeded fBm of the unit direction times the radius, evaluated on a per level cube
-/// sphere node grid and interpolated, so a chunk never evaluates the height noise per sample.
+/// Samples a planet's signed distance field in its body fixed frame (D3, D21, D32): the surface
+/// height `h(dir)` is the planet atlas elevation, carved by the atlas rivers and roughened by
+/// seeded fBm of the unit direction, evaluated on a per level cube sphere node grid and
+/// interpolated, so a chunk never evaluates the height per sample.
 ///
 /// At level `L` the grid's mean node spacing at the mean radius is the level's voxel size
 /// (`base_voxel_size_m * 2^L`, rounded down to a whole number of cells per face edge; the local
-/// spacing lies within 0.72 and 1.083 times the mean). The nodes are the fBm without the octaves
-/// shorter than two of the largest node spacings, the height between nodes is the Catmull-Rom
-/// (bicubic) interpolant of the 4 x 4 nodes around it, and the detail noise is dropped once its
-/// wavelength is shorter than two voxel sizes. The signed distance is
-/// `(|p| - R - h) * slope_factor + detail(p)`, where the slope is the interpolant's gradient
-/// against the radial up. The cube sphere mapping is documented in the `cubemap` module.
+/// spacing lies within 0.72 and 1.083 times the mean). A node's height is the Catmull-Rom
+/// interpolant of the atlas elevation mip whose cells are the largest not above the node spacing,
+/// plus the shape noise with amplitude `relief_noise_m * mix(plains_roughness, 1, roughness)`
+/// (octaves shorter than two of the largest node spacings dropped), carved by every river whose
+/// valley reaches it (only where the valley is at least two node spacings wide). The height
+/// between nodes is the Catmull-Rom interpolant of the 4 x 4 nodes around it, and the detail
+/// noise (scaled by the roughness too) is dropped once its wavelength is shorter than two voxel
+/// sizes. The signed distance is `(|p| - R - h) * slope_factor + detail(p)`, where the slope is
+/// the interpolant's gradient against the radial up. Materials come from the atlas climate at
+/// the sample (D34). The cube sphere mapping is documented in the `cubemap` module.
 ///
-/// Every method is a pure function of its arguments, the seed, the parameters and the level 0
-/// voxel size: the shared height cache changes speed, never results (engineering rule 2). No
-/// transcendental function whose result differs between platforms is used in the sample path
-/// (D13).
+/// Every method is a pure function of its arguments, the seed, the atlas, the parameters and the
+/// level 0 voxel size: the shared height cache changes speed, never results (engineering rule
+/// 2). No transcendental function whose result differs between platforms is used in the sample
+/// path (D13).
 pub struct PlanetSampler {
     seed: u64,
     params: PlanetParams,
     base_voxel_size_m: f64,
     radius_m: f64,
-    /// The planet atlas the node function reads (D32). The interface commit keeps the M2 noise
-    /// node function; workstream B makes the atlas elevation its base.
     atlas: Arc<PlanetAtlas>,
     noise: HeightNoise,
     cache: TileCache,
-    /// Bounds of the interpolated height at every level, overshoot and rounding slack included.
-    h_lo_m: f64,
-    h_hi_m: f64,
-    /// Absolute slack for floating point rounding in the bounds, in metres.
+    /// Lowest and highest surface of the atlas pyramid, metres relative to the sea level.
+    atlas_lo_m: f64,
+    atlas_hi_m: f64,
+    /// Absolute slack for floating point rounding in the bounds (the f32 pyramid included).
     slack_m: f64,
     rock_depth_m: f64,
     rock_slope_sq: f64,
+    moderate_slope_sq: f64,
+    lapse_c_per_m: f64,
+    shelf_depth_m: f64,
+    rivers: Vec<RiverLevel>,
+}
+
+/// River constants of one level.
+#[derive(Debug, Clone, Copy)]
+struct RiverLevel {
+    /// Some river's valley is at least two node spacings wide at this level.
+    carves: bool,
+    /// Deepest river floor (level less depth) of the rivers that carve here; `f64::MAX` if none.
+    floor_m: f64,
+    /// Largest depth of the rivers that carve here: the most their banks raise the ground.
+    depth_m: f64,
+    /// Estimate of how far the carve of this level can differ from the next finer level's.
+    gap_m: f64,
 }
 
 /// Per level constants.
@@ -110,6 +181,7 @@ struct Level {
     half_cells: f64,
     octaves: usize,
     detail: bool,
+    /// Largest detail amplitude (at roughness 1).
     detail_amplitude_m: f64,
     /// Depth below the true surface at which the material layers start at this level: the
     /// level's voxel size less the level 0 voxel size, so zero at level 0. The mesher takes a
@@ -117,6 +189,16 @@ struct Level {
     /// the shift a coarse level (128 m voxels at level 7) would show rock where the surface is
     /// grass; at level 0 a dig finds soil and rock at the depths the parameters name.
     material_shift_m: f64,
+    /// Largest node spacing in metres: octaves and river valleys are kept where they span at
+    /// least two of it.
+    spacing_m: f64,
+    /// Elevation mip of the nodes and its cells per face edge.
+    mip: u8,
+    mip_cells: f64,
+    /// Angle (radians) within which a sample's stencil nodes, and the atlas nodes those read,
+    /// lie around the sample's direction.
+    reach_rad: f64,
+    rivers: RiverLevel,
 }
 
 /// A sample's place on the cube sphere grid.
@@ -127,10 +209,37 @@ struct Located {
     y: f64,
     inv_dx: f64,
     inv_dy: f64,
+    /// Grid coordinates in -1 to 1, shared by every grid of the face (the level's and the
+    /// atlas's).
+    gx: f64,
+    gy: f64,
     i: i32,
     j: i32,
     s: f64,
     t: f64,
+}
+
+/// A sample's cell of the atlas grid (mip 0) and its bilinear fractions.
+#[derive(Debug, Clone, Copy)]
+struct AtlasPoint {
+    face: CubeFace,
+    i: i32,
+    j: i32,
+    s: f64,
+    t: f64,
+}
+
+impl AtlasPoint {
+    #[inline(always)]
+    fn weights(&self) -> [f64; 4] {
+        let (s, t) = (self.s, self.t);
+        [(1.0 - s) * (1.0 - t), s * (1.0 - t), (1.0 - s) * t, s * t]
+    }
+}
+
+#[inline(always)]
+fn dot4(w: &[f64; 4], v: &[f64; 4]) -> f64 {
+    w[0] * v[0] + w[1] * v[1] + w[2] * v[2] + w[3] * v[3]
 }
 
 /// The interpolated surface below or above a sample.
@@ -140,6 +249,9 @@ struct Evaluated {
     slope_sq: f64,
     /// `(altitude - h) * slope_factor`, the distance before the detail noise.
     base_m: f64,
+    point: AtlasPoint,
+    /// The detail noise's share of its full amplitude at the sample (from the roughness).
+    detail_scale: f64,
 }
 
 /// Outcome of the per sample kernel inside a fill.
@@ -168,6 +280,14 @@ impl Default for PendingDetail {
                 h_m: 0.0,
                 slope_sq: 0.0,
                 base_m: 0.0,
+                point: AtlasPoint {
+                    face: 0,
+                    i: 0,
+                    j: 0,
+                    s: 0.0,
+                    t: 0.0,
+                },
+                detail_scale: 1.0,
             }; LANES],
             count: 0,
         }
@@ -186,15 +306,80 @@ impl PendingDetail {
     }
 }
 
-/// Radii outside which samples of a box are saturated air (`air_m`) or saturated deep rock
-/// (`rock_m`).
+/// The atlas values around one mip 0 cell that the materials and the detail amplitude
+/// interpolate: corners `(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)`.
 #[derive(Debug, Clone, Copy)]
-struct Thresholds {
-    air_m: f64,
-    rock_m: f64,
-    /// Lower bound of the slope factor of every sample of the box.
-    slope_factor_min: f64,
+struct ClimateCell {
+    face: CubeFace,
+    i: i32,
+    j: i32,
+    /// Temperature reduced to the sea level through the lapse rate, degrees Celsius.
+    sea_level_c: [f64; 4],
+    moisture: [f64; 4],
+    /// `mix(plains_roughness, 1, roughness)`.
+    detail_scale: [f64; 4],
+    /// The highest standing water level of the four corners (the shore of a cell with water).
+    water_m: f64,
 }
+
+/// Recently read climate cells, `side` by `side` of them keyed by their indices modulo `side`,
+/// so cells closer than `side` in both indices never evict each other: a fill spans up to about
+/// eight atlas cells per axis on small planets (30 m cells at 10 km and 512 cells), a single
+/// sample one. A cache of exact copies: results do not depend on it.
+struct ClimateMemo {
+    mask: i32,
+    shift: u32,
+    slots: Vec<ClimateCell>,
+}
+
+/// Cells per axis of the climate memo of a fill.
+const FILL_CLIMATE_SIDE: u32 = 8;
+
+impl ClimateMemo {
+    /// A memo of `side` by `side` cells, `side` a power of two.
+    fn new(side: u32) -> Self {
+        debug_assert!(side.is_power_of_two());
+        let empty = ClimateCell {
+            face: u8::MAX,
+            i: 0,
+            j: 0,
+            sea_level_c: [0.0; 4],
+            moisture: [0.0; 4],
+            detail_scale: [0.0; 4],
+            water_m: f64::MIN,
+        };
+        Self {
+            mask: side as i32 - 1,
+            shift: side.trailing_zeros(),
+            slots: vec![empty; (side * side) as usize],
+        }
+    }
+
+    #[inline(always)]
+    fn cell(&mut self, sampler: &PlanetSampler, p: &AtlasPoint) -> &ClimateCell {
+        let k = ((p.i & self.mask) | ((p.j & self.mask) << self.shift)) as usize;
+        let slot = &mut self.slots[k];
+        if slot.face != p.face || slot.i != p.i || slot.j != p.j {
+            *slot = sampler.climate_cell(p.face, p.i, p.j);
+        }
+        slot
+    }
+}
+
+/// River lists and centrelines one fill has already built: the tiles of a fill mostly share
+/// their atlas cells and segments. Exact copies of pure results, so they change speed only.
+#[derive(Default)]
+struct CarveMemo {
+    /// The cell ranges of the last gather and the sorted, unique segments listed around them.
+    ranges: Vec<(CubeFace, i32, i32, i32, i32)>,
+    listed: Vec<RiverSegment>,
+    /// Recently built centrelines, replaced in turn.
+    lines: Vec<(RiverSegment, Centreline)>,
+    next: usize,
+}
+
+/// Centrelines a [`CarveMemo`] keeps.
+const CARVE_MEMO_LINES: usize = 16;
 
 /// Dense node heights of one face over an index range, gathered once per fill.
 struct Window {
@@ -274,6 +459,45 @@ fn catmull_rom_weights(t: f64) -> ([f64; 4], [f64; 4]) {
     )
 }
 
+/// The Catmull-Rom interpolant of an atlas stencil (f32 nodes, row major) with weights `ws`
+/// along i and `wt` along j, in f64.
+#[inline(always)]
+fn interpolate_stencil(nodes: &[f32; 16], ws: &[f64; 4], wt: &[f64; 4]) -> f64 {
+    let mut h = 0.0;
+    for jj in 0..4 {
+        let r = &nodes[jj * 4..jj * 4 + 4];
+        let row = ws[0] * f64::from(r[0])
+            + ws[1] * f64::from(r[1])
+            + ws[2] * f64::from(r[2])
+            + ws[3] * f64::from(r[3]);
+        h += wt[jj] * row;
+    }
+    h
+}
+
+/// Cell index and fraction of grid coordinate `g` (-1 to 1) on a grid of `cells` cells.
+#[inline(always)]
+fn atlas_cell(g: f64, cells: f64) -> (i32, f64) {
+    let u = (g + 1.0) * 0.5 * cells;
+    let i = (u.floor() as i32).clamp(0, cells as i32 - 1);
+    (i, (u - f64::from(i)).clamp(0.0, 1.0))
+}
+
+/// Cubic smoothstep on 0 to 1.
+#[inline(always)]
+fn smoothstep(x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Share of a river feature of `width_m` kept by a grid of `spacing_m`: none up to two
+/// spacings (the rule D21 applies to octaves), all from four, linear between so a river whose
+/// width crosses the threshold along its course shows no step.
+#[inline(always)]
+fn carve_strength(width_m: f64, spacing_m: f64) -> f64 {
+    (width_m / (2.0 * spacing_m) - 1.0).clamp(0.0, 1.0)
+}
+
 /// A Catmull-Rom patch over 4 x 4 nodes (row `jj` holds nodes `i - 1 + ii`, `j - 1 + jj`) at
 /// fractions `s` along i and `t` along j: the value first, the derivatives on demand.
 struct Patch {
@@ -350,6 +574,59 @@ fn box_corners(lo: DVec3, hi: DVec3) -> [DVec3; 8] {
     })
 }
 
+#[inline(always)]
+fn boxes_meet(a_lo: DVec3, a_hi: DVec3, b_lo: DVec3, b_hi: DVec3) -> bool {
+    a_lo.x <= b_hi.x
+        && a_lo.y <= b_hi.y
+        && a_lo.z <= b_hi.z
+        && a_hi.x >= b_lo.x
+        && a_hi.y >= b_lo.y
+        && a_hi.z >= b_lo.z
+}
+
+/// False only when no point of the box lies in `face`'s cone (`sign * p[major] >= |p[u]|` and
+/// `>= |p[v]|`); conservative.
+fn box_may_touch_face(face: CubeFace, lo: DVec3, hi: DVec3) -> bool {
+    let (major, sign, u, v) = face_axes(face);
+    let reach = if sign > 0.0 { hi[major] } else { -lo[major] };
+    let min_abs = |a: f64, b: f64| {
+        if a <= 0.0 && b >= 0.0 {
+            0.0
+        } else {
+            a.abs().min(b.abs())
+        }
+    };
+    reach > 0.0 && reach >= min_abs(lo[u], hi[u]) && reach >= min_abs(lo[v], hi[v])
+}
+
+/// The gnomonic coordinate ranges of a box's image on `face`, clamped to the face: `None` when a
+/// corner lies behind the face's plane, `Some(None)` when the image misses the face.
+#[allow(clippy::type_complexity)]
+fn gnomonic_hull(face: CubeFace, corners: &[DVec3; 8]) -> Option<Option<(f64, f64, f64, f64)>> {
+    let mut x_lo = f64::MAX;
+    let mut x_hi = f64::MIN;
+    let mut y_lo = f64::MAX;
+    let mut y_hi = f64::MIN;
+    for &c in corners {
+        // The gnomonic projection maps segments to segments, so the box's image is the convex
+        // hull of its corners' images when every corner is in front of the plane.
+        let (x, y) = gnomonic_on(face, c)?;
+        x_lo = x_lo.min(x);
+        x_hi = x_hi.max(x);
+        y_lo = y_lo.min(y);
+        y_hi = y_hi.max(y);
+    }
+    if x_lo > 1.0 || x_hi < -1.0 || y_lo > 1.0 || y_hi < -1.0 {
+        return Some(None);
+    }
+    Some(Some((
+        x_lo.max(-1.0),
+        x_hi.min(1.0),
+        y_lo.max(-1.0),
+        y_hi.min(1.0),
+    )))
+}
+
 /// Footprint of a box on one face: node index ranges (inclusive) holding the 4 x 4 stencil of
 /// every sample of the box that lies on the face, with the gnomonic coordinate ranges. The
 /// ranges come from the box's corners, which are sample positions projected with the sample
@@ -365,6 +642,79 @@ struct Footprint {
     x_hi: f64,
     y_lo: f64,
     y_hi: f64,
+}
+
+/// One river segment's centreline prepared for the nodes of a tile.
+struct CarveSegment {
+    line: Centreline,
+    /// `1 / |b - a|^2` per piece, 0 for a degenerate piece.
+    inv_len_sq: [f64; MAX_PIECES],
+    /// The pieces whose valley box reaches the query box: the nearest piece of any node there
+    /// that lies in the valley is among them, so the carve is the same as over every piece.
+    first: usize,
+    last: usize,
+    /// Bounding box of those pieces widened by the valley's half width (unit directions).
+    lo: DVec3,
+    hi: DVec3,
+}
+
+impl CarveSegment {
+    /// The segment's pieces whose box widened by `reach_rad` (the widest valley's half width)
+    /// meets the box of directions `query_lo` to `query_hi`; `None` when no piece does.
+    fn new(line: Centreline, reach_rad: f64, query_lo: DVec3, query_hi: DVec3) -> Option<Self> {
+        let mut inv_len_sq = [0.0; MAX_PIECES];
+        let pad = DVec3::splat(reach_rad);
+        let mut kept: Option<(usize, usize)> = None;
+        let mut lo = DVec3::splat(f64::MAX);
+        let mut hi = DVec3::splat(f64::MIN);
+        for (k, (inv, pair)) in inv_len_sq
+            .iter_mut()
+            .zip(line.dirs[..=line.pieces].windows(2))
+            .enumerate()
+        {
+            let len_sq = length_sq(pair[1] - pair[0]);
+            *inv = if len_sq > 0.0 { 1.0 / len_sq } else { 0.0 };
+            let piece_lo = pair[0].min(pair[1]) - pad;
+            let piece_hi = pair[0].max(pair[1]) + pad;
+            if boxes_meet(piece_lo, piece_hi, query_lo, query_hi) {
+                kept = Some(kept.map_or((k, k), |(first, _)| (first, k)));
+                lo = lo.min(piece_lo);
+                hi = hi.max(piece_hi);
+            }
+        }
+        let (first, last) = kept?;
+        Some(Self {
+            line,
+            inv_len_sq,
+            first,
+            last,
+            lo,
+            hi,
+        })
+    }
+
+    #[inline(always)]
+    fn may_reach(&self, n: DVec3) -> bool {
+        boxes_meet(self.lo, self.hi, n, n)
+    }
+
+    /// Squared chord distance (unit sphere) from `n` to the kept pieces of the centreline and
+    /// the spline parameter of the nearest point; the first nearest piece wins ties.
+    #[inline(always)]
+    fn nearest(&self, n: DVec3) -> (f64, f64) {
+        let mut best = (f64::MAX, 0.0);
+        let pieces = self.line.pieces;
+        for k in self.first..=self.last {
+            let a = self.line.dirs[k];
+            let ab = self.line.dirs[k + 1] - a;
+            let t = ((n - a).dot(ab) * self.inv_len_sq[k]).clamp(0.0, 1.0);
+            let d_sq = length_sq(n - (a + ab * t));
+            if d_sq < best.0 {
+                best = (d_sq, (k as f64 + t) / pieces as f64);
+            }
+        }
+        best
+    }
 }
 
 impl PlanetSampler {
@@ -401,10 +751,13 @@ impl PlanetSampler {
         let terrain = &params.terrain;
         let radius_m = params.radius_m();
         let noise = HeightNoise::new(seed, terrain, radius_m);
-        let amplitude = noise.amplitude_m();
-        let base = noise.base_height_m();
-        let slack_m = 1e-9 * (radius_m + base.abs() + amplitude) + 1e-9;
-        let overshoot = 2.0 * amplitude * CATMULL_ROM_OVERSHOOT;
+        let (lo, hi) = atlas.global_bounds_m();
+        let (atlas_lo_m, atlas_hi_m) = (f64::from(lo), f64::from(hi));
+        let span = atlas_lo_m.abs() + atlas_hi_m.abs();
+        // The pyramid is f32: a few ulps of its largest magnitude, plus f64 rounding.
+        let slack_m = 1e-9 * (radius_m + span) + 1e-6 * span + 1e-3;
+        let moderate = MODERATE_SLOPE_SHARE * terrain.rock_slope;
+        let rivers = river_levels(&atlas, params, base_voxel_size_m);
         Self {
             seed,
             params: *params,
@@ -413,11 +766,15 @@ impl PlanetSampler {
             atlas,
             noise,
             cache: TileCache::new(capacity_tiles),
-            h_lo_m: base - amplitude - overshoot - slack_m,
-            h_hi_m: base + amplitude + overshoot + slack_m,
+            atlas_lo_m,
+            atlas_hi_m,
             slack_m,
             rock_depth_m: terrain.grass_depth_m.max(terrain.soil_depth_m),
             rock_slope_sq: terrain.rock_slope * terrain.rock_slope,
+            moderate_slope_sq: moderate * moderate,
+            lapse_c_per_m: params.atlas.lapse_rate_c_per_km * 1e-3,
+            shelf_depth_m: SHELF_DEPTH_SHARE * params.atlas.ocean_depth_m,
+            rivers,
         }
     }
 
@@ -457,10 +814,11 @@ impl PlanetSampler {
     /// Estimate in metres of how far the surface of `level` can lie from the surface of the next
     /// finer level at the same place: octaves the coarse level drops count fully, kept octaves
     /// count by Catmull-Rom's error at their sampling density (half under four nodes per
-    /// wavelength, a tenth under eight), and the detail noise counts when the coarse level drops
-    /// it and the fine one keeps it. An engineering estimate rather than a proof; the game skips a
-    /// transition slab on a face saturated at the distance clamp only while it stays under two
-    /// voxels of the level (D26).
+    /// wavelength, a tenth under eight), the detail noise counts when the coarse level drops
+    /// it and the fine one keeps it, and the river carve counts where the two levels keep
+    /// different shares of a valley (D32). An engineering estimate rather than a proof; the game
+    /// skips a transition slab on a face saturated at the distance clamp only while it stays
+    /// under two voxels of the level (D26).
     pub fn level_gap_m(&self, level: u8) -> f64 {
         let Some(fine) = level.checked_sub(1) else {
             return 0.0;
@@ -485,19 +843,20 @@ impl PlanetSampler {
         } else {
             0.0
         };
-        height + detail
+        height + detail + coarse.rivers.gap_m
     }
 
     /// Inner and outer radius between which the surface lies at every level: outside the outer
     /// radius every sample of every level is outside the solid (positive distance), inside the
-    /// inner radius every sample is inside. Margins: the amplitude, the Catmull-Rom overshoot
-    /// (9/32 of the node range on each side), the detail noise divided by the slope factor floor,
-    /// quantisation (a distance within half a unit of zero is stored as outside, which can move
-    /// the inner side by half a unit of the level over the slope factor floor) and floating point
-    /// slack. Levels up to 13, the deepest `WorldConfig::lod_levels` allows, are covered.
+    /// inner radius every sample is inside. Margins: the atlas surface range (noise reach,
+    /// carve and atlas overshoot included), the river floors, the coarse mip and node grid
+    /// Catmull-Rom overshoot, the detail noise divided by the slope factor floor, quantisation
+    /// (a distance within half a unit of zero is stored as outside, which can move the inner
+    /// side by half a unit of the level over the slope factor floor) and floating point slack.
+    /// Levels up to 13, the deepest `WorldConfig::lod_levels` allows, are covered.
     ///
     /// The saturated band (about four voxels on each side of the surface) is level dependent and
-    /// enters [`PlanetSampler::classify`], which uses the key's level.
+    /// enters [`PlanetSampler::classify`], which uses the key's level and its local bounds.
     pub fn shell_m(&self) -> (f64, f64) {
         (0..=MAX_LEVEL).fold((f64::MAX, f64::MIN), |(lo, hi), level| {
             let (a, b) = self.shell_at_m(level);
@@ -508,34 +867,58 @@ impl PlanetSampler {
     /// [`PlanetSampler::shell_m`] for one level.
     pub fn shell_at_m(&self, level: u8) -> (f64, f64) {
         let lv = self.level(level);
+        let (h_lo, h_hi) = self.global_surface_bounds(&lv);
         let detail = lv.detail_amplitude_m / SLOPE_FACTOR_MIN;
         let quantisation = 0.5 * lv.unit_m / SLOPE_FACTOR_MIN;
-        let inner = self.radius_m + self.h_lo_m - detail - quantisation - self.slack_m;
-        let outer = self.radius_m + self.h_hi_m + detail + self.slack_m;
+        let inner = self.radius_m + h_lo - detail - quantisation - self.slack_m;
+        let outer = self.radius_m + h_hi + detail + self.slack_m;
         (inner.max(0.0), outer)
     }
 
-    /// Classifies a chunk from its bounds and [`PlanetSampler::shell_m`] widened by the saturated
-    /// band of the key's level. `Air` and `Rock` are exact: [`PlanetSampler::fill_chunk`] would
-    /// fill the chunk with `Voxel::AIR` or `Voxel::solid(Material::ROCK)` only. A `Surface` chunk
-    /// may still turn out uniform.
+    /// Classifies a chunk from its bounds and the atlas surface bounds over its footprint (D32),
+    /// widened by the saturated band of the key's level. `Air` and `Rock` are exact:
+    /// [`PlanetSampler::fill_chunk`] would fill the chunk with `Voxel::AIR` or
+    /// `Voxel::solid(Material::ROCK)` only. A `Surface` chunk may still turn out uniform.
     pub fn classify(&self, key: ChunkKey) -> ChunkClass {
         let lv = self.level(key.level);
         let min = key.world_sample(IVec3::NEG_ONE);
         let max = key.world_sample(IVec3::splat(N as i32 - 2));
-        self.classify_box(&lv, min, max)
+        self.classify_box(&lv, min, max).0
     }
 
     /// Surface height above the mean radius in metres along `dir` (any nonzero length), at full
-    /// detail and without the grid: for the camera's altitude and spawning, not for chunks. The
-    /// zero vector gives the base height.
+    /// detail and without the grid: the level 0 node function at `dir` with every octave, for
+    /// the camera's altitude and spawning, not for chunks. The zero vector gives the mean
+    /// radius (0).
     pub fn height_m(&self, dir: DVec3) -> f64 {
         let len_sq = length_sq(dir);
         if len_sq == 0.0 {
-            return self.noise.base_height_m();
+            return 0.0;
         }
         let unit = dir * (1.0 / len_sq.sqrt());
-        self.noise.height(unit, self.noise.octave_count())
+        let lv = self.level(0);
+        let (face, x, y) = locate(unit);
+        let gx = grid_from_gnomonic(x, map_inv_denominator(x));
+        let gy = grid_from_gnomonic(y, map_inv_denominator(y));
+        let (elevation, scale) = self.atlas_base(&lv, face, gx, gy, &mut StencilMemo::new());
+        let noise = self.noise.height(unit, self.noise.octave_count()) * scale;
+        if !lv.rivers.carves {
+            return elevation + noise;
+        }
+        let n0 = self.atlas.cells_per_face();
+        let (i, _) = atlas_cell(gx, f64::from(n0));
+        let (j, _) = atlas_cell(gy, f64::from(n0));
+        let mut segments: Vec<CarveSegment> = Vec::new();
+        let mut memo = CarveMemo::default();
+        self.gather_segments(
+            &lv,
+            &[(face, i, i, j, j)],
+            unit,
+            unit,
+            &mut segments,
+            &mut memo,
+        );
+        self.carve_node(&lv, &segments, unit, elevation, noise)
     }
 
     /// Signed distance in metres (negative inside) and the solid's material at `p` (body fixed
@@ -543,17 +926,20 @@ impl PlanetSampler {
     /// store at a sample position of that level, before quantisation.
     pub fn sample(&self, p: DVec3, level: u8) -> (f64, Material) {
         let lv = self.level(level);
-        let e = self.evaluate(&lv, p, &mut |face, i, j| {
-            self.stencil_from_cache(&lv, face, i, j)
+        let mut memo = ClimateMemo::new(2);
+        let mut carve = CarveMemo::default();
+        let mut e = self.evaluate(&lv, p, &mut |face, i, j| {
+            self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
         let distance_m = if lv.detail {
-            e.base_m + self.noise.detail(p)
+            e.detail_scale = self.detail_scale(&e.point, &mut memo);
+            e.base_m + self.noise.detail(p) * e.detail_scale
         } else {
             e.base_m
         };
         (
             distance_m,
-            self.material(&e, Self::depth_m(&lv, distance_m)),
+            self.material(&e, Self::depth_m(&lv, distance_m), &mut memo),
         )
     }
 
@@ -600,8 +986,28 @@ impl PlanetSampler {
         let unit_m = voxel_size_m / f64::from(DISTANCE_UNITS_PER_VOXEL);
         let skip_m = f64::from(i8::MAX) * unit_m + unit_m;
         let cells = cells_per_edge(self.radius_m, voxel_size_m);
-        let largest_spacing_m = SPACING_MAX_OVER_MEAN * voxel_size_m;
+        let spacing_m = SPACING_MAX_OVER_MEAN * voxel_size_m;
         let detail = self.noise.detail_wavelength_m() >= 2.0 * voxel_size_m;
+        // The coarsest mip whose cells are no larger than the node spacing, else mip 0.
+        let mip = (0..self.atlas.mip_count())
+            .rev()
+            .find(|&m| self.atlas.mip_cells(m) as i32 >= cells)
+            .unwrap_or(0);
+        let n0 = f64::from(self.atlas.cells_per_face());
+        let mip_cells = f64::from(self.atlas.mip_cells(mip));
+        let cell0_rad = SPACING_MAX_OVER_MEAN * std::f64::consts::FRAC_PI_2 / n0;
+        let mut reach_rad = STENCIL_REACH_SPACINGS * spacing_m / self.radius_m + cell0_rad;
+        if mip > 0 {
+            // A coarse patch reads coarse nodes up to two coarse cells away, and a node of mip
+            // `j` averages mip 0 nodes up to `2^(j+1) - 1` cells beyond its own, at most two
+            // coarse cells more.
+            reach_rad += (4.0 * n0 / mip_cells + 1.0) * cell0_rad;
+        }
+        let rivers = self
+            .rivers
+            .get(usize::from(level))
+            .copied()
+            .unwrap_or_else(|| river_level(&self.atlas, &self.params, spacing_m, None));
         Level {
             level,
             voxel_size_m,
@@ -611,7 +1017,7 @@ impl PlanetSampler {
             coarse_skip_m: skip_m + unit_m,
             cells,
             half_cells: 0.5 * f64::from(cells),
-            octaves: self.noise.octaves_at_least(2.0 * largest_spacing_m),
+            octaves: self.noise.octaves_at_least(2.0 * spacing_m),
             detail,
             detail_amplitude_m: if detail {
                 self.noise.detail_amplitude_m()
@@ -619,6 +1025,11 @@ impl PlanetSampler {
                 0.0
             },
             material_shift_m: voxel_size_m - self.base_voxel_size_m,
+            spacing_m,
+            mip,
+            mip_cells,
+            reach_rad,
+            rivers,
         }
     }
 
@@ -636,18 +1047,171 @@ impl PlanetSampler {
         }
     }
 
-    fn classify_box(&self, lv: &Level, min: IVec3, max: IVec3) -> ChunkClass {
+    /// Bounds of the interpolated height of every sample of a level from bounds `lo` to `hi` of
+    /// its nodes: the node grid's Catmull-Rom overshoot.
+    fn sample_bounds(&self, lo: f64, hi: f64) -> (f64, f64) {
+        let overshoot = CATMULL_ROM_OVERSHOOT * (hi - lo);
+        (lo - overshoot - self.slack_m, hi + overshoot + self.slack_m)
+    }
+
+    /// Node bounds of a level from pyramid bounds `lo` to `hi` (exact for mip 0 nodes only):
+    /// unchanged at mip 0, widened by the coarse patch overshoot and the noise where the level
+    /// reads a coarse mip.
+    fn pyramid_node_bounds(&self, lv: &Level, lo: f64, hi: f64) -> (f64, f64) {
+        if lv.mip == 0 {
+            return (lo, hi);
+        }
+        let widen = COARSE_MIP_OVERSHOOT * (hi - lo) + self.params.terrain.relief_noise_m;
+        (lo - widen, hi + widen)
+    }
+
+    /// Node bounds of a level that reads a coarse mip, from that mip's own nodes under the
+    /// gnomonic range `x_lo` to `x_hi`, `y_lo` to `y_hi` of `face` (one cell either way), ghost
+    /// nodes included: their range widened by the coarse patch overshoot, plus the shape noise
+    /// (at most `relief_noise_m`: the roughness share is clamped to 1). `None` over more than
+    /// [`MAX_COARSE_CELLS`] cells.
+    fn coarse_node_bounds(
+        &self,
+        lv: &Level,
+        face: CubeFace,
+        (x_lo, x_hi, y_lo, y_hi): (f64, f64, f64, f64),
+    ) -> Option<(f64, f64)> {
+        let cells = lv.mip_cells as u32;
+        let last = cells as i32 - 1;
+        let cell = |g: f64| grid_u(g, cells).floor() as i32;
+        let i_lo = (cell(x_lo) - 1).clamp(0, last);
+        let i_hi = (cell(x_hi) + 1).clamp(0, last);
+        let j_lo = (cell(y_lo) - 1).clamp(0, last);
+        let j_hi = (cell(y_hi) + 1).clamp(0, last);
+        if i64::from(i_hi - i_lo + 1) * i64::from(j_hi - j_lo + 1) > MAX_COARSE_CELLS {
+            return None;
+        }
+        // A stencil holds the nodes `i - 1` to `i + 2`: every fourth cell and the last cover them.
+        let steps = |lo: i32, hi: i32| (lo..=hi).step_by(4).chain(std::iter::once(hi));
+        let mut lo = f32::MAX;
+        let mut hi = f32::MIN;
+        for j in steps(j_lo, j_hi) {
+            for i in steps(i_lo, i_hi) {
+                for v in self
+                    .atlas
+                    .stencil(AtlasChannel::Elevation, lv.mip, face, i, j)
+                {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+        }
+        let (lo, hi) = (f64::from(lo), f64::from(hi));
+        let reach = CATMULL_ROM_OVERSHOOT * (hi - lo) + self.params.terrain.relief_noise_m;
+        Some((lo - reach, hi + reach))
+    }
+
+    /// Interpolated height bounds of every sample of a level anywhere on the planet.
+    fn global_surface_bounds(&self, lv: &Level) -> (f64, f64) {
+        let (lo, hi) =
+            self.pyramid_node_bounds(lv, self.atlas_lo_m.min(lv.rivers.floor_m), self.atlas_hi_m);
+        self.sample_bounds(lo, hi + lv.rivers.depth_m)
+    }
+
+    /// Interpolated height bounds of every sample of a level inside the box `lo` to `hi` (D32):
+    /// the atlas surface pyramid over the atlas cells holding the box's directions widened by the
+    /// stencil reach (the nodes the samples read, and the atlas nodes those read), on every face
+    /// the widened box touches, lowered to the deepest river floor listed near those cells.
+    fn surface_bounds(&self, lv: &Level, lo: DVec3, hi: DVec3) -> (f64, f64) {
+        let (r_min, r_max) = radial_range(lo, hi);
+        if r_min <= 0.5 * self.radius_m {
+            return self.global_surface_bounds(lv);
+        }
+        // A node within angle `reach` of a sample at radius `r` lies within `r * reach` of it at
+        // the sample's radius, so the widened box holds every node direction.
+        let pad = DVec3::splat(r_max * lv.reach_rad);
+        let (lo, hi) = (lo - pad, hi + pad);
+        let corners = box_corners(lo, hi);
+        let n0 = self.atlas.cells_per_face();
+        let last = n0 as i32 - 1;
+        let mut node_lo = f64::MAX;
+        let mut node_hi = f64::MIN;
+        let mut floor = f64::MAX;
+        let mut raise = 0.0f64;
+        for face in 0..6u8 {
+            if !box_may_touch_face(face, lo, hi) {
+                continue;
+            }
+            let Some(hull) = gnomonic_hull(face, &corners) else {
+                return self.global_surface_bounds(lv);
+            };
+            let Some((x_lo, x_hi, y_lo, y_hi)) = hull else {
+                continue;
+            };
+            let cell = |g: f64| grid_u(g, n0).floor() as i32;
+            // One cell either way for the rounding of the projection.
+            let i_lo = (cell(x_lo) - 1).clamp(0, last);
+            let i_hi = (cell(x_hi) + 1).clamp(0, last);
+            let j_lo = (cell(y_lo) - 1).clamp(0, last);
+            let j_hi = (cell(y_hi) + 1).clamp(0, last);
+            let coarse = if lv.mip > 0 {
+                self.coarse_node_bounds(lv, face, (x_lo, x_hi, y_lo, y_hi))
+            } else {
+                None
+            };
+            let (a, b) = coarse.unwrap_or_else(|| {
+                let (a, b) = self.atlas.bounds_over(face, i_lo, i_hi, j_lo, j_hi);
+                self.pyramid_node_bounds(lv, f64::from(a), f64::from(b))
+            });
+            node_lo = node_lo.min(a);
+            node_hi = node_hi.max(b);
+            if lv.rivers.carves {
+                // A node gathers the segments listed one cell around its own (carve_tile).
+                let (i_lo, i_hi) = ((i_lo - 1).max(0), (i_hi + 1).min(last));
+                let (j_lo, j_hi) = ((j_lo - 1).max(0), (j_hi + 1).min(last));
+                let count = i64::from(i_hi - i_lo + 1) * i64::from(j_hi - j_lo + 1);
+                if count > MAX_RIVER_LIST_CELLS {
+                    floor = floor.min(lv.rivers.floor_m);
+                    raise = raise.max(lv.rivers.depth_m);
+                } else {
+                    for j in j_lo..=j_hi {
+                        for i in i_lo..=i_hi {
+                            for s in self.atlas.rivers_near(face, i, j) {
+                                let (lowest, deepest) = self.segment_reach_m(s);
+                                floor = floor.min(lowest);
+                                raise = raise.max(deepest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if node_lo > node_hi {
+            return self.global_surface_bounds(lv);
+        }
+        self.sample_bounds(node_lo.min(floor), node_hi + raise)
+    }
+
+    /// The lowest a segment's carve reaches (its level less its depth at either end) and the most
+    /// its banks raise the ground (its larger depth).
+    fn segment_reach_m(&self, s: &RiverSegment) -> (f64, f64) {
+        let points = &self.atlas.rivers()[s.river as usize].points;
+        let (a, b) = (points[s.from as usize], points[s.from as usize + 1]);
+        let floor = (f64::from(a.level_m) - f64::from(a.depth_m))
+            .min(f64::from(b.level_m) - f64::from(b.depth_m));
+        (floor, f64::from(a.depth_m.max(b.depth_m)))
+    }
+
+    /// The class of a box of samples and the interpolated height bounds it was decided from.
+    fn classify_box(&self, lv: &Level, min: IVec3, max: IVec3) -> (ChunkClass, (f64, f64)) {
         let lo = min.as_dvec3() * lv.voxel_size_m;
         let hi = max.as_dvec3() * lv.voxel_size_m;
         let (r_min, r_max) = radial_range(lo, hi);
-        let t = self.thresholds(lv, self.h_lo_m, self.h_hi_m, SLOPE_FACTOR_MIN);
-        if r_min >= t.air_m {
+        let bounds = self.surface_bounds(lv, lo, hi);
+        let t = self.thresholds(lv, bounds.0, bounds.1, SLOPE_FACTOR_MIN);
+        let class = if r_min >= t.air_m {
             ChunkClass::Air
         } else if r_max <= t.rock_m {
             ChunkClass::Rock
         } else {
             ChunkClass::Surface
-        }
+        };
+        (class, bounds)
     }
 
     #[inline(always)]
@@ -662,8 +1226,10 @@ impl PlanetSampler {
     fn locate_on(lv: &Level, face: CubeFace, x: f64, y: f64) -> Located {
         let inv_dx = map_inv_denominator(x);
         let inv_dy = map_inv_denominator(y);
-        let u = (grid_from_gnomonic(x, inv_dx) + 1.0) * lv.half_cells;
-        let v = (grid_from_gnomonic(y, inv_dy) + 1.0) * lv.half_cells;
+        let gx = grid_from_gnomonic(x, inv_dx);
+        let gy = grid_from_gnomonic(y, inv_dy);
+        let u = (gx + 1.0) * lv.half_cells;
+        let v = (gy + 1.0) * lv.half_cells;
         let i = (u.floor() as i32).clamp(0, lv.cells - 1);
         let j = (v.floor() as i32).clamp(0, lv.cells - 1);
         Located {
@@ -672,6 +1238,8 @@ impl PlanetSampler {
             y,
             inv_dx,
             inv_dy,
+            gx,
+            gy,
             i,
             j,
             s: u - f64::from(i),
@@ -719,11 +1287,59 @@ impl PlanetSampler {
         let slope_sq = gradient_sq / r_sq.max(1.0);
         let slope_factor = (1.0 / (1.0 + slope_sq).sqrt()).max(SLOPE_FACTOR_MIN);
         let altitude_m = r_sq.sqrt() - self.radius_m;
+        let n0 = f64::from(self.atlas.cells_per_face());
+        let (ai, as_) = atlas_cell(at.gx, n0);
+        let (aj, at_) = atlas_cell(at.gy, n0);
         Evaluated {
             h_m,
             slope_sq,
             base_m: (altitude_m - h_m) * slope_factor,
+            point: AtlasPoint {
+                face: at.face,
+                i: ai,
+                j: aj,
+                s: as_,
+                t: at_,
+            },
+            detail_scale: 1.0,
         }
+    }
+
+    /// The atlas values of one mip 0 cell that the materials and the detail amplitude read.
+    fn climate_cell(&self, face: CubeFace, i: i32, j: i32) -> ClimateCell {
+        const CORNERS: [usize; 4] = [5, 6, 9, 10];
+        let read = |channel| self.atlas.stencil(channel, 0, face, i, j);
+        let elevation = read(AtlasChannel::Elevation);
+        let temperature = read(AtlasChannel::Temperature);
+        let moisture = read(AtlasChannel::Moisture);
+        let roughness = read(AtlasChannel::Roughness);
+        let water = read(AtlasChannel::WaterLevel);
+        let plains = self.params.terrain.plains_roughness;
+        let corner = |k: usize| CORNERS[k];
+        ClimateCell {
+            face,
+            i,
+            j,
+            sea_level_c: std::array::from_fn(|k| {
+                f64::from(temperature[corner(k)])
+                    + self.lapse_c_per_m * f64::from(elevation[corner(k)]).max(0.0)
+            }),
+            moisture: std::array::from_fn(|k| f64::from(moisture[corner(k)]).clamp(0.0, 1.0)),
+            detail_scale: std::array::from_fn(|k| {
+                plains + (1.0 - plains) * f64::from(roughness[corner(k)]).clamp(0.0, 1.0)
+            }),
+            water_m: CORNERS
+                .iter()
+                .map(|&c| f64::from(water[c]))
+                .fold(f64::MIN, f64::max),
+        }
+    }
+
+    /// The detail noise's share of its full amplitude at an atlas point.
+    #[inline(always)]
+    fn detail_scale(&self, p: &AtlasPoint, memo: &mut ClimateMemo) -> f64 {
+        let cell = memo.cell(self, p);
+        dot4(&p.weights(), &cell.detail_scale)
     }
 
     /// Depth below the true surface at which the material layers are read: the signed distance
@@ -734,23 +1350,12 @@ impl PlanetSampler {
     }
 
     /// Material of a solid sample `depth_m` below the true surface: the surface layer down to
-    /// `grass_depth_m`, soil down to `soil_depth_m`, rock below. Interface stub for the surface
-    /// layer (sand under the beach height, rock on slopes over `rock_slope`, snow on the highest
-    /// fifth of the noise relief); workstream B reads the biome, the temperature and the water
-    /// level from the atlas (D32, D34).
+    /// `grass_depth_m`, soil down to `soil_depth_m`, rock below.
     #[inline(always)]
-    fn material(&self, e: &Evaluated, depth_m: f64) -> Material {
+    fn material(&self, e: &Evaluated, depth_m: f64, memo: &mut ClimateMemo) -> Material {
         let t = &self.params.terrain;
         if depth_m < t.grass_depth_m {
-            if e.h_m < t.beach_height_m {
-                Material::SAND
-            } else if e.slope_sq > self.rock_slope_sq {
-                Material::ROCK
-            } else if e.h_m > 0.6 * t.relief_noise_m {
-                Material::SNOW
-            } else {
-                Material::GRASS
-            }
+            self.surface_material(e, memo)
         } else if depth_m < t.soil_depth_m {
             Material::SOIL
         } else {
@@ -758,45 +1363,403 @@ impl PlanetSampler {
         }
     }
 
-    /// Computes a tile's nodes `LANES` at a time along each row. Nodes beyond the ghost ring are
-    /// never read: they stay zero, and their lanes evaluate the face centre instead, which keeps
-    /// the inverse map away from its pole at |a| = 5.
-    fn tile(&self, lv: &Level, key: TileKey) -> Arc<Tile> {
-        self.cache.get_or_compute(key, || {
-            let mut tile = [0.0; TILE as usize * TILE as usize];
-            let ghost = -1..=lv.cells + 1;
-            let gnomonic = |k: i32| gnomonic_from_grid(node_grid_coordinate(k, lv.cells));
-            let centre = node_direction_from(key.face, 0.0, 0.0);
-            let xs: [f64; TILE as usize] =
-                std::array::from_fn(|ii| gnomonic(key.ti * TILE + ii as i32));
-            let valid: [bool; TILE as usize] =
-                std::array::from_fn(|ii| ghost.contains(&(key.ti * TILE + ii as i32)));
-            for jj in 0..TILE as usize {
-                let j = key.tj * TILE + jj as i32;
-                if !ghost.contains(&j) {
-                    continue;
+    /// The surface layer from the atlas climate at the sample and the surface's height and slope
+    /// (D34): under standing water sand, then mud, then basalt by the water's depth (frozen
+    /// shallows are ice); rock on slopes over `rock_slope` everywhere; snow where the
+    /// temperature at the surface's height is under the snow temperature; sand within
+    /// `beach_height_m` above standing water; otherwise the biome of the interpolated climate.
+    fn surface_material(&self, e: &Evaluated, memo: &mut ClimateMemo) -> Material {
+        let t = &self.params.terrain;
+        let snow_c = self.params.atlas.snow_temperature_c;
+        let cell = *memo.cell(self, &e.point);
+        let w = e.point.weights();
+        let h = e.h_m;
+        let steep = e.slope_sq > self.rock_slope_sq;
+        let sea_level_c = dot4(&w, &cell.sea_level_c);
+        let water = (cell.water_m > NO_WATER_BELOW_M).then_some(cell.water_m);
+        if let Some(level) = water
+            && h < level
+        {
+            let depth = level - h;
+            return if steep {
+                Material::ROCK
+            } else if depth < t.beach_height_m {
+                if sea_level_c - self.lapse_c_per_m * level.max(0.0) < snow_c {
+                    Material::ICE
+                } else {
+                    Material::SAND
                 }
-                let y = gnomonic(j);
-                for ii0 in (0..TILE as usize).step_by(LANES) {
-                    let dirs: [DVec3; LANES] = std::array::from_fn(|l| {
-                        let ii = ii0 + l;
-                        if ii < TILE as usize && valid[ii] {
-                            node_direction_from(key.face, xs[ii], y)
-                        } else {
-                            centre
-                        }
-                    });
-                    let heights = self.noise.height_lanes(dirs, lv.octaves);
-                    for (l, h) in heights.into_iter().enumerate() {
-                        let ii = ii0 + l;
-                        if ii < TILE as usize && valid[ii] {
-                            tile[jj * TILE as usize + ii] = h;
-                        }
+            } else if depth < self.shelf_depth_m {
+                Material::MUD
+            } else {
+                Material::BASALT
+            };
+        }
+        if steep {
+            return Material::ROCK;
+        }
+        let lift_c = self.lapse_c_per_m * h.max(0.0);
+        let temperature = sea_level_c - lift_c;
+        if temperature < snow_c {
+            return Material::SNOW;
+        }
+        if let Some(level) = water
+            && h < level + t.beach_height_m
+        {
+            return Material::SAND;
+        }
+        let moderate = e.slope_sq > self.moderate_slope_sq;
+        match land_biome(temperature, lift_c, dot4(&w, &cell.moisture), snow_c) {
+            Biome::Ice => Material::SNOW,
+            Biome::Tundra => Material::TUNDRA,
+            Biome::Alpine if moderate => Material::GRAVEL,
+            Biome::Alpine => Material::ROCK,
+            Biome::Desert if moderate => Material::RED_ROCK,
+            Biome::Desert => Material::SAND,
+            Biome::Savanna | Biome::Grassland => Material::DRY_GRASS,
+            Biome::Boreal | Biome::Temperate | Biome::Tropical | Biome::Ocean => Material::GRASS,
+        }
+    }
+
+    /// Elevation (Catmull-Rom of the level's elevation mip) and the shape noise's amplitude share
+    /// `mix(plains_roughness, 1, roughness)` (Catmull-Rom of the roughness clamped to 0 to 1) at
+    /// grid coordinates `(gx, gy)` of `face`. On a cube edge both interpolants read only the
+    /// shared edge nodes, so a node's value does not depend on the face it is looked up on.
+    /// The roughness overshoots its 16 nodes by at most 9/32 of their range (and stays at least
+    /// 0), so the shape noise stays within `(1 + 9/32) * relief_noise_m * mix(plains_roughness,
+    /// 1, r)`, `r` the stencil's largest roughness: the atlas pyramid's noise reach must cover
+    /// that (D32, checked by `atlas_bounds_hold_the_node_function`).
+    #[inline(always)]
+    fn atlas_base(
+        &self,
+        lv: &Level,
+        face: CubeFace,
+        gx: f64,
+        gy: f64,
+        memo: &mut StencilMemo,
+    ) -> (f64, f64) {
+        let (ei, es) = atlas_cell(gx, lv.mip_cells);
+        let (ej, et) = atlas_cell(gy, lv.mip_cells);
+        let n0 = f64::from(self.atlas.cells_per_face());
+        let (ri, rs) = atlas_cell(gx, n0);
+        let (rj, rt) = atlas_cell(gy, n0);
+        let (ws, _) = catmull_rom_weights(es);
+        let (wt, _) = catmull_rom_weights(et);
+        let elevation = memo.elevation(&self.atlas, lv.mip, face, ei, ej);
+        let elevation_m = interpolate_stencil(elevation, &ws, &wt);
+        let (ws, wt) = if lv.mip == 0 {
+            (ws, wt)
+        } else {
+            (catmull_rom_weights(rs).0, catmull_rom_weights(rt).0)
+        };
+        let roughness = memo.roughness(&self.atlas, face, ri, rj);
+        let r = interpolate_stencil(roughness, &ws, &wt).clamp(0.0, 1.0);
+        let plains = self.params.terrain.plains_roughness;
+        (elevation_m, plains + (1.0 - plains) * r)
+    }
+
+    /// Computes a tile's nodes: the atlas elevation and roughness per node, the shape noise one
+    /// tile row (one lane group) at a time scaled by the roughness share, then the river carve. Nodes beyond the ghost ring are never read: they stay zero, and their lanes
+    /// evaluate the face centre instead, which keeps the inverse map away from its pole at
+    /// |a| = 5.
+    fn compute_tile(&self, lv: &Level, key: TileKey, carve: &mut CarveMemo) -> Tile {
+        let mut tile = [0.0; TILE_NODES];
+        let ghost = -1..=lv.cells + 1;
+        let gnomonic = |k: i32| gnomonic_from_grid(node_grid_coordinate(k, lv.cells));
+        let centre = node_direction_from(key.face, 0.0, 0.0);
+        let xs: [f64; TILE as usize] =
+            std::array::from_fn(|ii| gnomonic(key.ti * TILE + ii as i32));
+        let valid_i: [bool; TILE as usize] =
+            std::array::from_fn(|ii| ghost.contains(&(key.ti * TILE + ii as i32)));
+        let mut dirs = [centre; TILE_NODES];
+        let mut valid = [false; TILE_NODES];
+        for jj in 0..TILE as usize {
+            let j = key.tj * TILE + jj as i32;
+            if !ghost.contains(&j) {
+                continue;
+            }
+            let y = gnomonic(j);
+            for ii in 0..TILE as usize {
+                if valid_i[ii] {
+                    let k = jj * TILE as usize + ii;
+                    dirs[k] = node_direction_from(key.face, xs[ii], y);
+                    valid[k] = true;
+                }
+            }
+        }
+
+        // Atlas grid coordinates: interior nodes share the level grid's mapping exactly; ghost
+        // nodes lie on a neighbouring face and are located there.
+        let mut places = [(key.face, 0.0, 0.0); TILE_NODES];
+        let mut elevation = [0.0; TILE_NODES];
+        let mut scale = [0.0; TILE_NODES];
+        let mut memo = StencilMemo::new();
+        let interior = 0..=lv.cells;
+        for k in (0..TILE_NODES).filter(|&k| valid[k]) {
+            let (i, j) = (
+                key.ti * TILE + (k % TILE as usize) as i32,
+                key.tj * TILE + (k / TILE as usize) as i32,
+            );
+            places[k] = if interior.contains(&i) && interior.contains(&j) {
+                (
+                    key.face,
+                    node_grid_coordinate(i, lv.cells),
+                    node_grid_coordinate(j, lv.cells),
+                )
+            } else {
+                let (face, x, y) = locate(dirs[k]);
+                (
+                    face,
+                    grid_from_gnomonic(x, map_inv_denominator(x)),
+                    grid_from_gnomonic(y, map_inv_denominator(y)),
+                )
+            };
+            let (face, gx, gy) = places[k];
+            (elevation[k], scale[k]) = self.atlas_base(lv, face, gx, gy, &mut memo);
+        }
+
+        let mut noise = [0.0; TILE_NODES];
+        for row in (0..TILE_NODES).step_by(LANES) {
+            if !valid[row..row + LANES].iter().any(|&v| v) {
+                continue;
+            }
+            let lanes: [DVec3; LANES] = std::array::from_fn(|l| dirs[row + l]);
+            let heights = self.noise.height_lanes(lanes, lv.octaves);
+            for l in (0..LANES).filter(|&l| valid[row + l]) {
+                let k = row + l;
+                noise[k] = heights[l] * scale[k];
+                tile[k] = elevation[k] + noise[k];
+            }
+        }
+        if lv.rivers.carves {
+            self.carve_tile(
+                lv, &dirs, &valid, &places, &elevation, &noise, &mut tile, carve,
+            );
+        }
+        tile
+    }
+
+    /// Gathers the segments listed in the cells around the given atlas cell ranges (one cell
+    /// either way: the centreline departs from the straight segment the lists were built from),
+    /// sorted and without duplicates, and keeps those whose valley box reaches the box of
+    /// directions `lo` to `hi`.
+    fn gather_segments(
+        &self,
+        lv: &Level,
+        ranges: &[(CubeFace, i32, i32, i32, i32)],
+        lo: DVec3,
+        hi: DVec3,
+        out: &mut Vec<CarveSegment>,
+        memo: &mut CarveMemo,
+    ) {
+        if memo.ranges != ranges {
+            let last = self.atlas.cells_per_face() as i32 - 1;
+            memo.listed.clear();
+            for &(face, i_lo, i_hi, j_lo, j_hi) in ranges {
+                for j in (j_lo - 1).max(0)..=(j_hi + 1).min(last) {
+                    for i in (i_lo - 1).max(0)..=(i_hi + 1).min(last) {
+                        memo.listed
+                            .extend_from_slice(self.atlas.rivers_near(face, i, j));
                     }
                 }
             }
-            tile
+            memo.listed.sort_unstable_by_key(|s| (s.river, s.from));
+            memo.listed.dedup();
+            memo.ranges.clear();
+            memo.ranges.extend_from_slice(ranges);
+        }
+        let factor = self.params.terrain.valley_width_factor;
+        let CarveMemo {
+            listed,
+            lines,
+            next,
+            ..
+        } = memo;
+        for &s in listed.iter() {
+            let points = &self.atlas.rivers()[s.river as usize].points;
+            let from = s.from as usize;
+            let (a, b) = (points[from], points[from + 1]);
+            let widest = f64::from(a.width_m.max(b.width_m));
+            if carve_strength(factor * widest, lv.spacing_m) <= 0.0 {
+                continue;
+            }
+            let reach_rad = 0.5 * factor * widest / self.radius_m;
+            // The spline lies within `4/54 (|p0 - p1| + |p3 - p2|)` of its chord (the outer
+            // Catmull-Rom weights never exceed 4/54 in magnitude), and normalising moves it by
+            // that again plus the chord's sag, so a segment whose widened chord box misses the
+            // query needs no centreline.
+            let c = controls(points, from);
+            let bulge = 0.15 * ((c[0] - c[1]).length() + (c[3] - c[2]).length())
+                + 0.125 * length_sq(c[2] - c[1])
+                + 1e-12;
+            let pad = DVec3::splat(reach_rad + bulge);
+            if !boxes_meet(c[1].min(c[2]) - pad, c[1].max(c[2]) + pad, lo, hi) {
+                continue;
+            }
+            let line = match lines.iter().find(|(key, _)| *key == s) {
+                Some((_, line)) => *line,
+                None => {
+                    let line = centreline(points, from, self.radius_m);
+                    if lines.len() < CARVE_MEMO_LINES {
+                        lines.push((s, line));
+                    } else {
+                        lines[*next] = (s, line);
+                        *next = (*next + 1) % CARVE_MEMO_LINES;
+                    }
+                    line
+                }
+            };
+            out.extend(CarveSegment::new(line, reach_rad, lo, hi));
+        }
+    }
+
+    /// The carve of every segment near a tile's nodes (D32).
+    #[allow(clippy::too_many_arguments)]
+    fn carve_tile(
+        &self,
+        lv: &Level,
+        dirs: &[DVec3; TILE_NODES],
+        valid: &[bool; TILE_NODES],
+        places: &[(CubeFace, f64, f64); TILE_NODES],
+        elevation: &[f64; TILE_NODES],
+        noise: &[f64; TILE_NODES],
+        tile: &mut Tile,
+        memo: &mut CarveMemo,
+    ) {
+        let n0 = f64::from(self.atlas.cells_per_face());
+        let mut ranges: [(CubeFace, i32, i32, i32, i32); TILE_NODES] =
+            [(u8::MAX, 0, 0, 0, 0); TILE_NODES];
+        let mut range_count = 0;
+        let mut lo = DVec3::splat(f64::MAX);
+        let mut hi = DVec3::splat(f64::MIN);
+        for k in (0..TILE_NODES).filter(|&k| valid[k]) {
+            let (face, gx, gy) = places[k];
+            let (i, _) = atlas_cell(gx, n0);
+            let (j, _) = atlas_cell(gy, n0);
+            match ranges[..range_count].iter_mut().find(|r| r.0 == face) {
+                Some(r) => {
+                    r.1 = r.1.min(i);
+                    r.2 = r.2.max(i);
+                    r.3 = r.3.min(j);
+                    r.4 = r.4.max(j);
+                }
+                None => {
+                    ranges[range_count] = (face, i, i, j, j);
+                    range_count += 1;
+                }
+            }
+            lo = lo.min(dirs[k]);
+            hi = hi.max(dirs[k]);
+        }
+        let mut segments = Vec::new();
+        self.gather_segments(lv, &ranges[..range_count], lo, hi, &mut segments, memo);
+        if segments.is_empty() {
+            return;
+        }
+        for k in (0..TILE_NODES).filter(|&k| valid[k]) {
+            tile[k] = self.carve_node(lv, &segments, dirs[k], elevation[k], noise[k]);
+        }
+    }
+
+    /// The node height with the carve of `segments` applied: the shape noise faded towards the
+    /// rivers, then for each segment whose valley holds the node `h + weight * change`, where
+    /// `change` lowers ground above the profile's target to it and raises ground under the fill
+    /// target towards it by at most the river's depth ([`Profile`]); the lowest result over the
+    /// segments wins, so a carve beats a fill where valleys meet. Segments whose valley misses
+    /// the node give no profile, so extra segments in the list do not change the result.
+    fn carve_node(
+        &self,
+        lv: &Level,
+        segments: &[CarveSegment],
+        n: DVec3,
+        elevation_m: f64,
+        noise_m: f64,
+    ) -> f64 {
+        let mut kept = [Profile::default(); NODE_SEGMENTS];
+        let mut count = 0;
+        let mut overflow = false;
+        let mut fade = 0.0f64;
+        for segment in segments {
+            if let Some(profile) = self.carve_profile(lv, segment, n) {
+                fade = fade.max(profile.weight);
+                if count < NODE_SEGMENTS {
+                    kept[count] = profile;
+                    count += 1;
+                } else {
+                    overflow = true;
+                }
+            }
+        }
+        let h = elevation_m + noise_m * (1.0 - fade);
+        if count == 0 {
+            return h;
+        }
+        let shaped = |p: Profile| {
+            let change = if h > p.target {
+                p.target - h
+            } else if h < p.fill_target {
+                (p.fill_target - h).min(p.cap)
+            } else {
+                0.0
+            };
+            h + p.weight * change
+        };
+        let mut out = kept[..count]
+            .iter()
+            .map(|&p| shaped(p))
+            .fold(f64::MAX, f64::min);
+        if overflow {
+            out = segments
+                .iter()
+                .filter_map(|s| self.carve_profile(lv, s, n))
+                .map(shaped)
+                .fold(out, f64::min);
+        }
+        out
+    }
+
+    /// The carve of one segment at unit direction `n` (D32): the weight (the valley strength
+    /// times a smooth fall from 1 at the waterline to 0 at the valley edge), the target height, a
+    /// parabola through the floor (the level less the depth) and the level at the waterline
+    /// (half the river's width), rising beyond it to the valley's edge, and the fill target: the
+    /// channel's parabola inside the waterline, the level outside it, so ground under the river's
+    /// level is built up to banks at the level (by at most the depth, the cap) and the strip of
+    /// D33 never hangs over a low bank. `None` outside the valley or where the level drops the
+    /// valley.
+    #[inline(always)]
+    fn carve_profile(&self, lv: &Level, segment: &CarveSegment, n: DVec3) -> Option<Profile> {
+        if !segment.may_reach(n) {
+            return None;
+        }
+        let (d_sq, u) = segment.nearest(n);
+        let (level, width, depth) = segment.line.profile_at(u);
+        let factor = self.params.terrain.valley_width_factor;
+        let valley_strength = carve_strength(factor * width, lv.spacing_m);
+        let d = d_sq.sqrt() * self.radius_m;
+        let a = (0.5 * width).max(1e-3);
+        let b = 0.5 * factor * width;
+        if valley_strength <= 0.0 || d >= b.max(a) {
+            return None;
+        }
+        let x = d / a;
+        let rise = depth * (x * x - 1.0);
+        let (v, target, fill_target) = if d <= a {
+            let target = level + rise * carve_strength(width, lv.spacing_m);
+            (1.0, target, target)
+        } else {
+            (1.0 - smoothstep((d - a) / (b - a)), level + rise, level)
+        };
+        Some(Profile {
+            weight: valley_strength * v,
+            target,
+            fill_target,
+            cap: depth,
         })
+    }
+
+    fn tile(&self, lv: &Level, key: TileKey, memo: &mut CarveMemo) -> Arc<Tile> {
+        self.cache
+            .get_or_compute(key, || self.compute_tile(lv, key, memo))
     }
 
     fn tile_key(lv: &Level, face: CubeFace, i: i32, j: i32) -> TileKey {
@@ -808,7 +1771,14 @@ impl PlanetSampler {
         }
     }
 
-    fn stencil_from_cache(&self, lv: &Level, face: CubeFace, i: i32, j: i32) -> [f64; 16] {
+    fn stencil_from_cache(
+        &self,
+        lv: &Level,
+        face: CubeFace,
+        i: i32,
+        j: i32,
+        memo: &mut CarveMemo,
+    ) -> [f64; 16] {
         let mut out = [0.0; 16];
         let mut last: Option<(TileKey, Arc<Tile>)> = None;
         for jj in 0..4 {
@@ -818,7 +1788,7 @@ impl PlanetSampler {
                 let tile = match &last {
                     Some((k, t)) if *k == key => Arc::clone(t),
                     _ => {
-                        let t = self.tile(lv, key);
+                        let t = self.tile(lv, key, memo);
                         last = Some((key, Arc::clone(&t)));
                         t
                     }
@@ -831,24 +1801,7 @@ impl PlanetSampler {
     }
 
     fn footprint(&self, lv: &Level, face: CubeFace, corners: &[DVec3; 8]) -> Option<Footprint> {
-        let mut x_lo = f64::MAX;
-        let mut x_hi = f64::MIN;
-        let mut y_lo = f64::MAX;
-        let mut y_hi = f64::MIN;
-        for &c in corners {
-            // The gnomonic projection maps segments to segments, so the box's image is the
-            // convex hull of its corners' images when every corner is in front of the plane.
-            let (x, y) = gnomonic_on(face, c)?;
-            x_lo = x_lo.min(x);
-            x_hi = x_hi.max(x);
-            y_lo = y_lo.min(y);
-            y_hi = y_hi.max(y);
-        }
-        if x_lo > 1.0 || x_hi < -1.0 || y_lo > 1.0 || y_hi < -1.0 {
-            return None;
-        }
-        let (x_lo, x_hi) = (x_lo.max(-1.0), x_hi.min(1.0));
-        let (y_lo, y_hi) = (y_lo.max(-1.0), y_hi.min(1.0));
+        let (x_lo, x_hi, y_lo, y_hi) = gnomonic_hull(face, corners)??;
         let index = |g: f64| {
             let u = (grid_from_gnomonic(g, map_inv_denominator(g)) + 1.0) * lv.half_cells;
             (u.floor() as i32).clamp(0, lv.cells - 1)
@@ -866,7 +1819,13 @@ impl PlanetSampler {
         })
     }
 
-    fn gather_window(&self, lv: &Level, face: CubeFace, f: &Footprint) -> Option<Window> {
+    fn gather_window(
+        &self,
+        lv: &Level,
+        face: CubeFace,
+        f: &Footprint,
+        memo: &mut CarveMemo,
+    ) -> Option<Window> {
         let width = f.i_hi - f.i_lo + 1;
         let height = f.j_hi - f.j_lo + 1;
         if i64::from(width) * i64::from(height) > MAX_WINDOW_NODES {
@@ -883,6 +1842,7 @@ impl PlanetSampler {
                         ti,
                         tj,
                     },
+                    memo,
                 );
                 let i_from = (ti * TILE).max(f.i_lo);
                 let i_to = (ti * TILE + TILE - 1).min(f.i_hi);
@@ -906,22 +1866,29 @@ impl PlanetSampler {
 
     /// Thresholds for a brick from its own footprint when it lies on one face inside a window:
     /// the interpolant's range from the nodes it can reach and a slope factor bound from their
-    /// differences. Otherwise the global bounds.
-    fn brick_thresholds(&self, lv: &Level, windows: &[Window], lo: DVec3, hi: DVec3) -> Thresholds {
-        let global = self.thresholds(lv, self.h_lo_m, self.h_hi_m, SLOPE_FACTOR_MIN);
+    /// differences. Otherwise the bounds of the whole fill box.
+    fn brick_thresholds(
+        &self,
+        lv: &Level,
+        windows: &[Window],
+        box_bounds: (f64, f64),
+        lo: DVec3,
+        hi: DVec3,
+    ) -> Thresholds {
+        let fallback = || self.thresholds(lv, box_bounds.0, box_bounds.1, SLOPE_FACTOR_MIN);
         let corners = box_corners(lo, hi);
         let face = face_of(corners[0]).0;
         if corners.iter().any(|&c| face_of(c).0 != face) {
-            return global;
+            return fallback();
         }
         let Some(window) = windows.iter().find(|w| w.face == face) else {
-            return global;
+            return fallback();
         };
         let Some(f) = self.footprint(lv, face, &corners) else {
-            return global;
+            return fallback();
         };
         if !window.holds(f.i_lo, f.i_hi, f.j_lo, f.j_hi) {
-            return global;
+            return fallback();
         }
         let (lo_n, hi_n, du, dv) = window.range_stats(f.i_lo, f.i_hi, f.j_lo, f.j_hi);
         let overshoot = CATMULL_ROM_OVERSHOOT * (hi_n - lo_n);
@@ -960,7 +1927,8 @@ impl PlanetSampler {
     fn fill_box(&self, lv: &Level, min: IVec3, dims: UVec3, out: &mut [Voxel]) {
         debug_assert_eq!(out.len(), (dims.x * dims.y * dims.z) as usize);
         let max = min + dims.as_ivec3() - IVec3::ONE;
-        match self.classify_box(lv, min, max) {
+        let (class, box_bounds) = self.classify_box(lv, min, max);
+        match class {
             ChunkClass::Air => {
                 out.fill(Voxel::AIR);
                 return;
@@ -988,6 +1956,7 @@ impl PlanetSampler {
             zs[dims.z as usize - 1],
         );
         let corners = box_corners(lo, hi);
+        let mut carve = CarveMemo::default();
         let mut windows: Vec<Window> = Vec::new();
         for c in corners {
             let face = face_of(c).0;
@@ -996,7 +1965,7 @@ impl PlanetSampler {
             }
             if let Some(w) = self
                 .footprint(lv, face, &corners)
-                .and_then(|f| self.gather_window(lv, face, &f))
+                .and_then(|f| self.gather_window(lv, face, &f, &mut carve))
             {
                 windows.push(w);
             }
@@ -1007,11 +1976,12 @@ impl PlanetSampler {
             {
                 return w.stencil(i, j);
             }
-            self.stencil_from_cache(lv, face, i, j)
+            self.stencil_from_cache(lv, face, i, j, &mut carve)
         };
 
         let (nx, ny) = (dims.x as usize, dims.y as usize);
         let mut pending = PendingDetail::default();
+        let mut memo = ClimateMemo::new(FILL_CLIMATE_SIDE);
         for bz in (0..dims.z).step_by(BRICK as usize) {
             for by in (0..dims.y).step_by(BRICK as usize) {
                 for bx in (0..dims.x).step_by(BRICK as usize) {
@@ -1020,7 +1990,7 @@ impl PlanetSampler {
                     let (x1, y1, z1) = (end.x as usize, end.y as usize, end.z as usize);
                     let b_lo = DVec3::new(xs[x0], ys[y0], zs[z0]);
                     let b_hi = DVec3::new(xs[x1 - 1], ys[y1 - 1], zs[z1 - 1]);
-                    let t = self.brick_thresholds(lv, &windows, b_lo, b_hi);
+                    let t = self.brick_thresholds(lv, &windows, box_bounds, b_lo, b_hi);
                     let (r_min, r_max) = radial_range(b_lo, b_hi);
                     let uniform = if r_min >= t.air_m {
                         Some(Voxel::AIR)
@@ -1050,12 +2020,17 @@ impl PlanetSampler {
                                 } else if r_sq <= rock_sq {
                                     Voxel::solid(Material::ROCK)
                                 } else {
-                                    match self.sample_voxel(lv, p, t.slope_factor_min, &mut stencil)
-                                    {
+                                    match self.sample_voxel(
+                                        lv,
+                                        p,
+                                        t.slope_factor_min,
+                                        &mut stencil,
+                                        &mut memo,
+                                    ) {
                                         Sampled::Done(v) => v,
                                         Sampled::NeedsDetail(e) => {
                                             if pending.push(row + x, p, e) {
-                                                self.flush_detail(lv, &mut pending, out);
+                                                self.flush_detail(lv, &mut pending, out, &mut memo);
                                             }
                                             continue;
                                         }
@@ -1067,12 +2042,18 @@ impl PlanetSampler {
                 }
             }
         }
-        self.flush_detail(lv, &mut pending, out);
+        self.flush_detail(lv, &mut pending, out, &mut memo);
     }
 
     /// Adds the detail noise to the pending samples, `LANES` at a time, and stores them. Lanes
     /// beyond the pending count evaluate the first pending position and are dropped.
-    fn flush_detail(&self, lv: &Level, pending: &mut PendingDetail, out: &mut [Voxel]) {
+    fn flush_detail(
+        &self,
+        lv: &Level,
+        pending: &mut PendingDetail,
+        out: &mut [Voxel],
+        memo: &mut ClimateMemo,
+    ) {
         if pending.count == 0 {
             return;
         }
@@ -1080,18 +2061,25 @@ impl PlanetSampler {
             std::array::from_fn(|l| pending.positions[if l < pending.count { l } else { 0 }]);
         let details = self.noise.detail_lanes(ps);
         for l in 0..pending.count {
-            let e = &pending.evaluated[l];
-            out[pending.indices[l]] = self.quantise(lv, e, e.base_m + details[l]);
+            let e = pending.evaluated[l];
+            out[pending.indices[l]] =
+                self.quantise(lv, &e, e.base_m + details[l] * e.detail_scale, memo);
         }
         pending.count = 0;
     }
 
     /// The stored voxel of an evaluated sample with its final signed distance in metres.
     #[inline(always)]
-    fn quantise(&self, lv: &Level, e: &Evaluated, distance_m: f64) -> Voxel {
+    fn quantise(
+        &self,
+        lv: &Level,
+        e: &Evaluated,
+        distance_m: f64,
+        memo: &mut ClimateMemo,
+    ) -> Voxel {
         let distance = Voxel::quantise_distance(distance_m * lv.inv_voxel);
         let material = if distance < 0 {
-            self.material(e, Self::depth_m(lv, distance_m))
+            self.material(e, Self::depth_m(lv, distance_m), memo)
         } else {
             Material::AIR
         };
@@ -1108,6 +2096,7 @@ impl PlanetSampler {
         p: DVec3,
         slope_factor_min: f64,
         stencil: &mut impl FnMut(CubeFace, i32, i32) -> [f64; 16],
+        memo: &mut ClimateMemo,
     ) -> Sampled {
         let r_sq = length_sq(p);
         let at = self.locate(lv, p);
@@ -1126,18 +2115,21 @@ impl PlanetSampler {
         {
             return Sampled::Done(Voxel::solid(Material::ROCK));
         }
-        let e = self.finish(lv, r_sq, &at, &patch);
+        let mut e = self.finish(lv, r_sq, &at, &patch);
         if lv.detail {
-            if e.base_m - lv.detail_amplitude_m > lv.skip_m {
+            e.detail_scale = self.detail_scale(&e.point, memo);
+            let amplitude = lv.detail_amplitude_m * e.detail_scale;
+            if e.base_m - amplitude > lv.skip_m {
                 return Sampled::Done(Voxel::AIR);
             }
-            if e.base_m + lv.detail_amplitude_m < -lv.skip_m && -e.base_m >= rock_below_m {
+            let rock_below_m = self.rock_depth_m + lv.material_shift_m + amplitude;
+            if e.base_m + amplitude < -lv.skip_m && -e.base_m >= rock_below_m {
                 return Sampled::Done(Voxel::solid(Material::ROCK));
             }
             // Within the layer depths the detail noise decides the layer, saturated or not.
             Sampled::NeedsDetail(e)
         } else {
-            Sampled::Done(self.quantise(lv, &e, e.base_m))
+            Sampled::Done(self.quantise(lv, &e, e.base_m, memo))
         }
     }
 
@@ -1149,8 +2141,9 @@ impl PlanetSampler {
         let lv = self.level(level);
         let (x, y) = gnomonic_on(face, p)?;
         let at = Self::locate_on(&lv, face, x, y);
+        let mut carve = CarveMemo::default();
         let e = self.evaluate_at(&lv, p, &at, &mut |face, i, j| {
-            self.stencil_from_cache(&lv, face, i, j)
+            self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
         Some((e.h_m, e.base_m))
     }
@@ -1159,8 +2152,9 @@ impl PlanetSampler {
     #[cfg(test)]
     pub(crate) fn grid_height_m(&self, level: u8, dir: DVec3) -> f64 {
         let lv = self.level(level);
+        let mut carve = CarveMemo::default();
         let e = self.evaluate(&lv, dir * self.radius_m, &mut |face, i, j| {
-            self.stencil_from_cache(&lv, face, i, j)
+            self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
         e.h_m
     }
@@ -1171,15 +2165,224 @@ impl PlanetSampler {
         (lv.octaves, lv.detail, lv.cells)
     }
 
-    /// Height and slope of the level's grid surface along `dir`, for material statistics.
+    /// The surface material the level's grid gives along `dir` (the surface layer at the
+    /// grid surface), with the grid height and slope.
     #[cfg(test)]
-    pub(crate) fn grid_height_and_slope(&self, level: u8, dir: DVec3) -> (f64, f64) {
+    pub(crate) fn surface_material_at(&self, level: u8, dir: DVec3) -> (Material, f64, f64) {
         let lv = self.level(level);
+        let mut carve = CarveMemo::default();
         let e = self.evaluate(&lv, dir * self.radius_m, &mut |face, i, j| {
-            self.stencil_from_cache(&lv, face, i, j)
+            self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
-        (e.h_m, e.slope_sq.sqrt())
+        let m = self.surface_material(&e, &mut ClimateMemo::new(2));
+        (m, e.h_m, e.slope_sq.sqrt())
     }
+
+    /// The biome of the per sample table at the level's grid surface along `dir`, as land.
+    #[cfg(test)]
+    pub(crate) fn surface_biome_at(&self, level: u8, dir: DVec3) -> Biome {
+        let lv = self.level(level);
+        let mut carve = CarveMemo::default();
+        let e = self.evaluate(&lv, dir * self.radius_m, &mut |face, i, j| {
+            self.stencil_from_cache(&lv, face, i, j, &mut carve)
+        });
+        let cell = self.climate_cell(e.point.face, e.point.i, e.point.j);
+        let w = e.point.weights();
+        let lift_c = self.lapse_c_per_m * e.h_m.max(0.0);
+        land_biome(
+            dot4(&w, &cell.sea_level_c) - lift_c,
+            lift_c,
+            dot4(&w, &cell.moisture),
+            self.params.atlas.snow_temperature_c,
+        )
+    }
+
+    /// The node value of `level` at node `(i, j)` of `face` and the atlas elevation plus noise
+    /// at the same node without any carve.
+    #[cfg(test)]
+    pub(crate) fn node_and_uncarved(
+        &self,
+        level: u8,
+        face: CubeFace,
+        i: i32,
+        j: i32,
+    ) -> (f64, f64) {
+        let lv = self.level(level);
+        let mut carve = CarveMemo::default();
+        let tile = self.tile(&lv, Self::tile_key(&lv, face, i, j), &mut carve);
+        let node = tile[(j.rem_euclid(TILE) * TILE + i.rem_euclid(TILE)) as usize];
+        let mut uncarved = lv;
+        uncarved.rivers.carves = false;
+        let plain = self.compute_tile(&uncarved, Self::tile_key(&lv, face, i, j), &mut carve);
+        (
+            node,
+            plain[(j.rem_euclid(TILE) * TILE + i.rem_euclid(TILE)) as usize],
+        )
+    }
+
+    /// The level's node spacing and whether it carves rivers.
+    #[cfg(test)]
+    pub(crate) fn level_carve(&self, level: u8) -> (f64, bool, u8) {
+        let lv = self.level(level);
+        (lv.spacing_m, lv.rivers.carves, lv.mip)
+    }
+}
+
+/// Radii outside which samples of a box are saturated air (`air_m`) or saturated deep rock
+/// (`rock_m`).
+#[derive(Debug, Clone, Copy)]
+struct Thresholds {
+    air_m: f64,
+    rock_m: f64,
+    /// Lower bound of the slope factor of every sample of the box.
+    slope_factor_min: f64,
+}
+
+/// One segment's carve at a node: ground above `target` is lowered to it, ground under
+/// `fill_target` (never above `target`) raised towards it by at most `cap`, both by `weight`.
+#[derive(Debug, Clone, Copy, Default)]
+struct Profile {
+    weight: f64,
+    target: f64,
+    fill_target: f64,
+    cap: f64,
+}
+
+/// The last atlas stencils a tile read, per channel: neighbouring nodes mostly share a cell.
+struct StencilMemo {
+    elevation_key: (u8, CubeFace, i32, i32),
+    elevation: [f32; 16],
+    roughness_key: (CubeFace, i32, i32),
+    roughness: [f32; 16],
+}
+
+impl StencilMemo {
+    fn new() -> Self {
+        Self {
+            elevation_key: (u8::MAX, u8::MAX, 0, 0),
+            elevation: [0.0; 16],
+            roughness_key: (u8::MAX, 0, 0),
+            roughness: [0.0; 16],
+        }
+    }
+
+    #[inline(always)]
+    fn elevation(
+        &mut self,
+        atlas: &PlanetAtlas,
+        mip: u8,
+        face: CubeFace,
+        i: i32,
+        j: i32,
+    ) -> &[f32; 16] {
+        if self.elevation_key != (mip, face, i, j) {
+            self.elevation = atlas.stencil(AtlasChannel::Elevation, mip, face, i, j);
+            self.elevation_key = (mip, face, i, j);
+        }
+        &self.elevation
+    }
+
+    #[inline(always)]
+    fn roughness(&mut self, atlas: &PlanetAtlas, face: CubeFace, i: i32, j: i32) -> &[f32; 16] {
+        if self.roughness_key != (face, i, j) {
+            self.roughness = atlas.stencil(AtlasChannel::Roughness, 0, face, i, j);
+            self.roughness_key = (face, i, j);
+        }
+        &self.roughness
+    }
+}
+
+/// The biome of the atlas table (D31) for land with the climate interpolated at the sample: the
+/// temperature at the surface's height, the cooling the height above the sea level gives
+/// (`lift_c`) and the moisture. Land whose sea level temperature is under the snow temperature
+/// is snow before this is asked.
+fn land_biome(temperature_c: f64, lift_c: f64, moisture: f64, snow_c: f64) -> Biome {
+    if temperature_c < snow_c {
+        Biome::Ice
+    } else if temperature_c < snow_c + TUNDRA_BAND_C {
+        if lift_c >= ALPINE_MIN_LIFT_C {
+            Biome::Alpine
+        } else {
+            Biome::Tundra
+        }
+    } else if temperature_c < COOL_BELOW_C {
+        if moisture > 0.3 {
+            Biome::Boreal
+        } else {
+            Biome::Tundra
+        }
+    } else if temperature_c < TEMPERATE_BELOW_C {
+        if moisture > 0.45 {
+            Biome::Temperate
+        } else if moisture > 0.2 {
+            Biome::Grassland
+        } else {
+            Biome::Desert
+        }
+    } else if moisture > 0.6 {
+        Biome::Tropical
+    } else if moisture > 0.25 {
+        Biome::Savanna
+    } else {
+        Biome::Desert
+    }
+}
+
+/// River constants of every level up to [`RIVER_LEVELS`].
+fn river_levels(
+    atlas: &PlanetAtlas,
+    params: &PlanetParams,
+    base_voxel_size_m: f64,
+) -> Vec<RiverLevel> {
+    (0..RIVER_LEVELS)
+        .map(|level| {
+            let voxel = base_voxel_size_m * f64::from(1u32 << level);
+            let finer = (level > 0).then_some(SPACING_MAX_OVER_MEAN * 0.5 * voxel);
+            river_level(atlas, params, SPACING_MAX_OVER_MEAN * voxel, finer)
+        })
+        .collect()
+}
+
+/// River constants of a level of node spacing `spacing_m`, the gap estimate against the finer
+/// level of `finer_spacing_m`: at each river point, the valley share the two levels keep
+/// differently times a quarter of the valley's width (a valley side of slope 1/2 at most over
+/// the part the coarse level drops) and the channel share times the depth.
+fn river_level(
+    atlas: &PlanetAtlas,
+    params: &PlanetParams,
+    spacing_m: f64,
+    finer_spacing_m: Option<f64>,
+) -> RiverLevel {
+    let factor = params.terrain.valley_width_factor;
+    let mut out = RiverLevel {
+        carves: false,
+        floor_m: f64::MAX,
+        depth_m: 0.0,
+        gap_m: 0.0,
+    };
+    for river in atlas.rivers() {
+        let mut carves = false;
+        let mut floor = f64::MAX;
+        let mut deepest = 0.0f64;
+        for p in &river.points {
+            let (width, depth) = (f64::from(p.width_m), f64::from(p.depth_m));
+            let valley = factor * width;
+            carves |= carve_strength(valley, spacing_m) > 0.0;
+            floor = floor.min(f64::from(p.level_m) - depth);
+            deepest = deepest.max(depth);
+            if let Some(fine) = finer_spacing_m {
+                let dv = carve_strength(valley, fine) - carve_strength(valley, spacing_m);
+                let dc = carve_strength(width, fine) - carve_strength(width, spacing_m);
+                out.gap_m = out.gap_m.max(dv * 0.25 * valley + dc.max(dv) * depth);
+            }
+        }
+        if carves {
+            out.carves = true;
+            out.floor_m = out.floor_m.min(floor);
+            out.depth_m = out.depth_m.max(deepest);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

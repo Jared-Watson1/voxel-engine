@@ -1,5 +1,6 @@
-//! The planet's height function `h(dir)` (D21): seeded fBm of the unit direction scaled by the
-//! radius, shaped like the M1 heightfield, plus the 3D detail noise.
+//! The shape noise of the planet's height (D21, D32): seeded fBm of the unit direction scaled by
+//! the radius, shaped like the M1 heightfield, which the sampler scales by the atlas roughness
+//! and adds to the atlas elevation, plus the 3D detail noise.
 //!
 //! The fractal is summed here octave by octave (one noise evaluation per octave, each with its own
 //! seed) and normalised by the amplitude sum of all octaves, so dropping the short octaves at a
@@ -103,10 +104,6 @@ impl HeightNoise {
             .count()
     }
 
-    pub(crate) fn amplitude_m(&self) -> f64 {
-        self.amplitude_m
-    }
-
     /// Height in metres an octave of wavelength under `spacing_m` times `samples_per_wavelength`
     /// can move, weighted by `weight(wavelength / spacing)`: the octave's share of the normalised
     /// sum times the amplitude and the hill shaping's largest slope (`1 + HILL_SHARPNESS`).
@@ -121,10 +118,6 @@ impl HeightNoise {
             .map(|o| o.amplitude * weight(o.wavelength_m / spacing_m))
             .sum();
         share * self.inv_amplitude_sum * self.amplitude_m * (1.0 + HILL_SHARPNESS)
-    }
-
-    pub(crate) fn base_height_m(&self) -> f64 {
-        self.base_height_m
     }
 
     /// Height above the mean radius along the unit direction `dir`, from the first `octaves`

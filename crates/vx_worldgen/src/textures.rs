@@ -74,58 +74,65 @@ struct Recipe {
 /// moss, white blue ice, dark basalt, brown mud, grey scree).
 fn recipe(material: Material) -> Recipe {
     match material {
+        // Bright white blue with faint blue cracks.
         Material::ICE => Recipe {
-            base: [206.0, 226.0, 240.0],
-            variation: [6.0, 6.0, 5.0],
-            tint: [-10.0, -4.0, 4.0],
+            base: [200.0, 224.0, 242.0],
+            variation: [6.0, 6.0, 4.0],
+            tint: [-12.0, -5.0, 3.0],
             speckle: 2.0,
             mosaic: 6.0,
-            veins: 12.0,
+            veins: 16.0,
         },
+        // Scree of the pale limestone: a slightly warm grey with crisp pebbles.
         Material::GRAVEL => Recipe {
-            base: [150.0, 146.0, 136.0],
-            variation: [16.0, 15.0, 14.0],
+            base: [154.0, 149.0, 138.0],
+            variation: [14.0, 13.0, 12.0],
             tint: [8.0, 6.0, 2.0],
-            speckle: 6.0,
-            mosaic: 12.0,
+            speckle: 7.0,
+            mosaic: 14.0,
             veins: 0.0,
         },
+        // A dark cool grey for the deep sea floor.
         Material::BASALT => Recipe {
-            base: [58.0, 56.0, 60.0],
+            base: [54.0, 56.0, 62.0],
             variation: [8.0, 8.0, 9.0],
-            tint: [6.0, 4.0, 2.0],
+            tint: [4.0, 4.0, 6.0],
             speckle: 4.0,
             mosaic: 8.0,
             veins: 14.0,
         },
+        // Savanna and steppe: a saturated yellow green, greener in broad patches.
         Material::DRY_GRASS => Recipe {
-            base: [164.0, 150.0, 70.0],
+            base: [166.0, 156.0, 66.0],
             variation: [14.0, 14.0, 8.0],
-            tint: [10.0, 18.0, -6.0],
+            tint: [-12.0, 14.0, -4.0],
             speckle: 5.0,
             mosaic: 12.0,
             veins: 0.0,
         },
+        // Grey green moss with paler lichen patches.
         Material::TUNDRA => Recipe {
-            base: [122.0, 134.0, 104.0],
-            variation: [12.0, 12.0, 10.0],
-            tint: [10.0, 6.0, -4.0],
+            base: [116.0, 132.0, 98.0],
+            variation: [14.0, 14.0, 12.0],
+            tint: [18.0, 12.0, 4.0],
             speckle: 5.0,
             mosaic: 10.0,
             veins: 0.0,
         },
+        // Warm desert sandstone, banded.
         Material::RED_ROCK => Recipe {
-            base: [176.0, 108.0, 72.0],
+            base: [180.0, 108.0, 70.0],
             variation: [16.0, 12.0, 10.0],
-            tint: [12.0, 4.0, -2.0],
+            tint: [12.0, 6.0, 0.0],
             speckle: 4.0,
             mosaic: 12.0,
             veins: 26.0,
         },
+        // Brown silt of shallow sea and lake floors.
         Material::MUD => Recipe {
-            base: [96.0, 78.0, 58.0],
+            base: [98.0, 80.0, 58.0],
             variation: [10.0, 8.0, 6.0],
-            tint: [8.0, 6.0, 2.0],
+            tint: [6.0, 6.0, 4.0],
             speckle: 4.0,
             mosaic: 8.0,
             veins: 0.0,

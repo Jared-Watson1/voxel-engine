@@ -10,13 +10,13 @@ use std::sync::Arc;
 use glam::DVec3;
 use vx_core::{Budgets, CHUNK_SIZE, PlanetParams, WorldConfig, WorldPos};
 use vx_voxel::{Chunk, ChunkKey, ChunkStore, Face, mesh_chunk_lod, transition_slab};
-use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler};
+use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler, river_tiles};
 
 const USAGE: &str = "\
 vx_tools: Voxel Engine headless tools
 
 USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [--level <n>]
-                            [--runs <n>] [--chunks <n>] [--threads <n>] [--faces]
+                            [--runs <n>] [--chunks <n>] [--threads <n>] [--faces] [--rivers]
                             [--atlas-cells <n>] [--placeholder]
        vx_tools atlas [--radius-km <km>] [--seed <n>] [--cells <n>] [--threads <n>] [--out <dir>]
                       [--channel <name|all>] [--no-cache] [--placeholder]
@@ -28,13 +28,17 @@ each chunk; warm: the same chunk again), the median and p95 of generate (fill_ch
 transition slabs (transition_slab and fill_block, none at level 0 and none on faces saturated at
 the distance clamp), meshing with transition cells (mesh_chunk_lod)
 and their total, against the 4 ms budget. Also times the classification of all air and all rock
-chunks and the compression of a surface chunk. --faces prints, per chunk with a cold cache, the
+chunks, classify per call around the surface at levels 0, 3, 6, 9 and 13 (the octree's shell
+test, a BENCH-CLASSIFY line each) and the compression of a surface chunk. --faces prints, per chunk with a cold cache, the
 chunk's own fill and then every face's slab fill (saturated or not), with the height grid nodes
 each computed and the slab's inside sample count. --threads <n> measures the chunks on n threads
 at once against one shared sampler, as the game's workers do (the cache is cleared once per run,
 every chunk's first measurement of a run is cold); nodes are not reported then. --atlas-cells
 sets the atlas resolution (default from the planet parameters) and --placeholder uses the
-synthetic placeholder atlas instead of the pipeline and the cache (D31).
+synthetic placeholder atlas instead of the pipeline and the cache (D31); the atlas report (built or
+cached, the stage times) is printed first, then the river strip totals (river_tiles at 2, 4 and 8
+cells per tile) when the atlas has rivers. Chunks are spread over the whole sphere; --rivers takes
+them along the atlas rivers instead, where the carve of D32 applies (the placeholder has none).
 
 atlas builds (or loads from the cache, unless --no-cache) the planet atlas (D31) at the default
 planet (seed 1, --threads up to 7), prints its stage times, statistics, land hypsometry and a
@@ -55,6 +59,7 @@ struct Options {
     faces: bool,
     atlas_cells: Option<u32>,
     placeholder: bool,
+    rivers: bool,
 }
 
 fn main() {
@@ -85,6 +90,7 @@ fn main() {
         faces: false,
         atlas_cells: None,
         placeholder: false,
+        rivers: false,
     };
     while let Some(flag) = args.next() {
         if flag == "--faces" {
@@ -93,6 +99,10 @@ fn main() {
         }
         if flag == "--placeholder" {
             options.placeholder = true;
+            continue;
+        }
+        if flag == "--rivers" {
+            options.rivers = true;
             continue;
         }
         let value = args.next();
@@ -218,6 +228,41 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
         stats.min_elevation_m,
         stats.max_elevation_m
     );
+    if let Some(report) = &atlas_report {
+        let stages: Vec<String> = report
+            .stage_ms
+            .iter()
+            .map(|(stage, ms)| format!("{} {ms:.0} ms", stage.name()))
+            .collect();
+        println!(
+            "atlas report: cached {}, total {:.0} ms{}{}",
+            report.cached,
+            report.total_ms,
+            if stages.is_empty() { "" } else { "; " },
+            stages.join(", ")
+        );
+    }
+    if options.rivers && atlas.rivers().is_empty() {
+        return Err("--rivers needs an atlas with rivers".to_string());
+    }
+    if !atlas.rivers().is_empty() {
+        // The river strips the game uploads (D33), at a few tile sizes.
+        for cells_per_tile in [2u32, 4, 8] {
+            let t0 = Instant::now();
+            let tiles = river_tiles(&atlas, &planet, cells_per_tile);
+            let built_ms = ms(t0.elapsed());
+            let vertices: usize = tiles.iter().map(|t| t.vertices.len()).sum();
+            let indices: usize = tiles.iter().map(|t| t.indices.len()).sum();
+            let widest = tiles.iter().map(|t| t.radius_m).fold(0.0f64, f64::max);
+            let most = tiles.iter().map(|t| t.vertices.len()).max().unwrap_or(0);
+            println!(
+                "river tiles of {cells_per_tile} cells: {} tiles, {vertices} vertices ({most} in the largest), \
+                 {indices} indices, largest radius {:.0} m, built in {built_ms:.0} ms",
+                tiles.len(),
+                widest
+            );
+        }
+    }
     let sampler = PlanetSampler::new(config.seed, &planet, config.voxel_size_m, Arc::new(atlas));
     let load = std::process::Command::new("uptime")
         .output()
@@ -238,7 +283,11 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
         sampler.shell_m().1
     );
     for &level in &levels {
-        let keys = surface_keys(&sampler, &config, level, options.chunks.max(1));
+        let keys = if options.rivers {
+            river_keys(&sampler, &config, level, options.chunks.max(1))
+        } else {
+            surface_keys(&sampler, &config, level, options.chunks.max(1))
+        };
         let extent = ChunkKey::at_level(level, 0, 0, 0).extent_m(config.voxel_size_m);
         println!(
             "level {level}: voxel {} m, chunk extent {extent} m, {} surface chunks: {keys:?}",
@@ -315,6 +364,8 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
         stats.hits,
         stats.misses
     );
+
+    measure_classify(&sampler, &config, &planet, runs);
 
     // Uniform chunks: classification decides them without noise.
     let (inner, outer) = sampler.shell_m();
@@ -479,7 +530,10 @@ fn surface_keys(
     let mut keys = Vec::new();
     let golden_angle = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
     let tries = 64 * count;
-    for i in 0..tries {
+    for k in 0..tries {
+        // A stride coprime with the point count visits the sphere spread out from the first
+        // point on, so the chunks sample every latitude rather than the north pole only.
+        let i = (k * 7919) % tries;
         let y = 1.0 - 2.0 * (i as f64 + 0.5) / tries as f64;
         let ring = (1.0 - y * y).sqrt();
         let angle = golden_angle * i as f64;
@@ -499,6 +553,93 @@ fn surface_keys(
         }
     }
     keys
+}
+
+/// Distinct chunks of `level` that hold the surface at points of the atlas rivers, visited with a
+/// stride coprime with the point count (unless it is a multiple of 7919) so they spread over the
+/// planet's rivers.
+fn river_keys(
+    sampler: &PlanetSampler,
+    config: &WorldConfig,
+    level: u8,
+    count: usize,
+) -> Vec<ChunkKey> {
+    let points: Vec<DVec3> = sampler
+        .atlas()
+        .rivers()
+        .iter()
+        .flat_map(|r| r.points.iter().map(|p| p.dir))
+        .collect();
+    let mut keys = Vec::new();
+    for k in 0..points.len() {
+        let dir = points[(k * 7919) % points.len()];
+        let p = dir * (sampler.radius_m() + sampler.height_m(dir));
+        let key = ChunkKey::containing_at(WorldPos::body_fixed(p), level, config);
+        if keys.contains(&key) {
+            continue;
+        }
+        let mut chunk = Chunk::for_key(key, config);
+        sampler.fill_chunk(&mut chunk);
+        if chunk.has_surface() {
+            keys.push(key);
+            if keys.len() == count {
+                break;
+            }
+        }
+    }
+    keys
+}
+
+/// The octree's shell test (`PlanetSampler::may_hold_surface`, D32): `classify` per call over keys
+/// within three chunk extents of the surface along directions spread over the sphere, at levels
+/// 0, 3, 6, 9 and 13 (those the octree can have). Prints a BENCH-CLASSIFY line per level.
+fn measure_classify(
+    sampler: &PlanetSampler,
+    config: &WorldConfig,
+    planet: &PlanetParams,
+    runs: usize,
+) {
+    let golden_angle = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
+    let count = 256;
+    for level in [0u8, 3, 6, 9, 13] {
+        if u32::from(level) >= *WorldConfig::LOD_LEVELS_RANGE.end() {
+            continue;
+        }
+        let extent = ChunkKey::at_level(level, 0, 0, 0).extent_m(config.voxel_size_m);
+        let mut keys = Vec::new();
+        for i in 0..count {
+            let y = 1.0 - 2.0 * (i as f64 + 0.5) / count as f64;
+            let ring = (1.0 - y * y).sqrt();
+            let angle = golden_angle * i as f64;
+            let dir = DVec3::new(ring * angle.cos(), y, ring * angle.sin());
+            let surface = sampler.radius_m() + sampler.height_m(dir);
+            for k in -3..=3 {
+                let p = dir * (surface + f64::from(k) * extent).max(0.0);
+                keys.push(ChunkKey::containing_at(
+                    WorldPos::body_fixed(p),
+                    level,
+                    config,
+                ));
+            }
+        }
+        let mut surface = 0;
+        let mut times = Vec::with_capacity(runs);
+        for _ in 0..runs.max(1) {
+            surface = 0;
+            let t0 = Instant::now();
+            for &key in &keys {
+                surface += usize::from(std::hint::black_box(sampler.may_hold_surface(key)));
+            }
+            times.push(ms(t0.elapsed()) * 1e3 / keys.len() as f64);
+        }
+        let us = percentile(&mut times, 0.5);
+        println!(
+            "BENCH-CLASSIFY radius_km={} voxel_size_m={} level={level} keys={} surface={surface} us_per_call_p50={us:.3}",
+            planet.radius_km,
+            config.voxel_size_m,
+            keys.len()
+        );
+    }
 }
 
 fn time_fill(sampler: &PlanetSampler, config: &WorldConfig, key: ChunkKey, runs: usize) -> f64 {
