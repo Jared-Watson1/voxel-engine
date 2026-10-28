@@ -13,6 +13,7 @@ use crate::cubemap::{
     node_grid_coordinate,
 };
 use crate::height::HeightNoise;
+use crate::simplex::LANES;
 
 /// Lower limit of the slope factor `1 / sqrt(1 + slope^2)`, reached at slopes of sqrt(3) (60
 /// degrees). Steeper terrain keeps the factor at this floor, which bounds the factor from below
@@ -667,25 +668,40 @@ impl PlanetSampler {
         }
     }
 
+    /// Computes a tile's nodes `LANES` at a time along each row. Nodes beyond the ghost ring are
+    /// never read: they stay zero, and their lanes evaluate the face centre instead, which keeps
+    /// the inverse map away from its pole at |a| = 5.
     fn tile(&self, lv: &Level, key: TileKey) -> Arc<Tile> {
         self.cache.get_or_compute(key, || {
             let mut tile = [0.0; TILE as usize * TILE as usize];
-            // Nodes beyond the ghost ring are never read; leaving them zero keeps the inverse map
-            // away from its pole at |a| = 5.
             let ghost = -1..=lv.cells + 1;
             let gnomonic = |k: i32| gnomonic_from_grid(node_grid_coordinate(k, lv.cells));
+            let centre = node_direction_from(key.face, 0.0, 0.0);
             let xs: [f64; TILE as usize] =
                 std::array::from_fn(|ii| gnomonic(key.ti * TILE + ii as i32));
-            for jj in 0..TILE {
-                let j = key.tj * TILE + jj;
+            let valid: [bool; TILE as usize] =
+                std::array::from_fn(|ii| ghost.contains(&(key.ti * TILE + ii as i32)));
+            for jj in 0..TILE as usize {
+                let j = key.tj * TILE + jj as i32;
                 if !ghost.contains(&j) {
                     continue;
                 }
                 let y = gnomonic(j);
-                for ii in 0..TILE {
-                    if ghost.contains(&(key.ti * TILE + ii)) {
-                        let dir = node_direction_from(key.face, xs[ii as usize], y);
-                        tile[(jj * TILE + ii) as usize] = self.noise.height(dir, lv.octaves);
+                for ii0 in (0..TILE as usize).step_by(LANES) {
+                    let dirs: [DVec3; LANES] = std::array::from_fn(|l| {
+                        let ii = ii0 + l;
+                        if ii < TILE as usize && valid[ii] {
+                            node_direction_from(key.face, xs[ii], y)
+                        } else {
+                            centre
+                        }
+                    });
+                    let heights = self.noise.height_lanes(dirs, lv.octaves);
+                    for (l, h) in heights.into_iter().enumerate() {
+                        let ii = ii0 + l;
+                        if ii < TILE as usize && valid[ii] {
+                            tile[jj * TILE as usize + ii] = h;
+                        }
                     }
                 }
             }

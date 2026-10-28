@@ -10,6 +10,7 @@ mod cubemap;
 mod height;
 mod planet;
 mod seed;
+mod simplex;
 mod textures;
 
 pub use cache::HeightCacheStats;
