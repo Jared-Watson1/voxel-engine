@@ -469,7 +469,10 @@ fn surface_keys(
     let mut keys = Vec::new();
     let golden_angle = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
     let tries = 64 * count;
-    for i in 0..tries {
+    for k in 0..tries {
+        // A stride coprime with the point count visits the sphere spread out from the first
+        // point on, so the chunks sample every latitude rather than the north pole only.
+        let i = (k * 7919) % tries;
         let y = 1.0 - 2.0 * (i as f64 + 0.5) / tries as f64;
         let ring = (1.0 - y * y).sqrt();
         let angle = golden_angle * i as f64;

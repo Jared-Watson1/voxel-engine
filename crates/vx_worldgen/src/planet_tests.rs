@@ -2,10 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use vx_core::{AtlasParams, CHUNK_SIZE, TerrainParams, WorldConfig, WorldPos};
-use vx_voxel::{Face, transition_slab};
+use vx_core::{AtlasParams, Budgets, CHUNK_SIZE, TerrainParams, WorldConfig, WorldPos};
+use vx_voxel::{Face, mesh_chunk_lod, transition_slab};
 
 use super::*;
+use crate::atlas::{River, RiverPoint, node_direction};
+use crate::rivers::river_tiles;
 use crate::seed::splitmix64;
 
 const SEED: u64 = 1;
@@ -71,6 +73,127 @@ fn special_directions() -> Vec<(&'static str, DVec3)> {
     ]
 }
 
+/// The course of the hand made test river: sixteen points 3 km apart (closer on small planets)
+/// that meander 800 m either side of a straight line over land of the placeholder, starting at
+/// moderate elevation (300 to 900 m at the default relief).
+fn river_course(atlas: &PlanetAtlas, params: &PlanetParams) -> Vec<DVec3> {
+    let radius_m = params.radius_m();
+    let relief_m = params.atlas.relief_m;
+    let step_m = (0.005 * radius_m).min(3000.0);
+    let meander = [0.0, 0.7, 1.0, 0.7, 0.0, -0.7, -1.0, -0.7];
+    for k in 0u64..1_000_000 {
+        let start = direction(400_000 + k);
+        let e = atlas.elevation_m(start);
+        if !(0.075 * relief_m..0.225 * relief_m).contains(&e) {
+            continue;
+        }
+        let east = DVec3::Y.cross(start).normalize_or(DVec3::X);
+        let north = start.cross(east);
+        let points: Vec<DVec3> = (0..16)
+            .map(|p| {
+                let along = p as f64 * step_m / radius_m;
+                let across = meander[p % 8] * 0.27 * step_m / radius_m;
+                (start + east * along + north * across).normalize()
+            })
+            .collect();
+        if points
+            .iter()
+            .all(|&d| atlas.elevation_m(d) > 0.0125 * relief_m)
+        {
+            return points;
+        }
+    }
+    panic!("no river course on land");
+}
+
+/// The placeholder atlas with one hand made river (the placeholder has none), its cell lists
+/// built like the atlas's (every segment whose valley, widened by a cell and the spline's
+/// departure from the chord, reaches the cell's centre). The river's level is the atlas
+/// elevation made non increasing downstream, less 2 m, so it carves the whole way.
+fn river_atlas(params: &PlanetParams) -> Arc<PlanetAtlas> {
+    let mut atlas = PlanetAtlas::placeholder(SEED, params);
+    let course = river_course(&atlas, params);
+    let mut level = f64::MAX;
+    let count = course.len();
+    let points: Vec<RiverPoint> = course
+        .iter()
+        .enumerate()
+        .map(|(k, &dir)| {
+            level = level.min(atlas.elevation_m(dir) - 2.0);
+            let share = k as f32 / (count - 1) as f32;
+            RiverPoint {
+                dir,
+                level_m: level as f32,
+                width_m: 40.0 + 50.0 * share,
+                depth_m: 5.0 + 3.0 * share,
+            }
+        })
+        .collect();
+    atlas.rivers = vec![River { points }];
+    list_river_cells(&mut atlas, params);
+    Arc::new(atlas)
+}
+
+/// Rebuilds the atlas's per cell river lists from its rivers.
+fn list_river_cells(atlas: &mut PlanetAtlas, params: &PlanetParams) {
+    let n = atlas.cells as i32;
+    let radius_m = params.radius_m();
+    let cell_rad = 1.2 * std::f64::consts::FRAC_PI_2 / f64::from(n);
+    let mut offsets = Vec::with_capacity(6 * (n * n) as usize + 1);
+    let mut segments = Vec::new();
+    for face in 0..6u8 {
+        for j in 0..n {
+            for i in 0..n {
+                offsets.push(segments.len() as u32);
+                let a = |k: i32| gnomonic_from_grid(f64::from(2 * k + 1 - n) / f64::from(n));
+                let centre = node_direction_from(face, a(i), a(j));
+                for (r, river) in atlas.rivers.iter().enumerate() {
+                    for from in 0..river.points.len() - 1 {
+                        let (p, q) = (river.points[from], river.points[from + 1]);
+                        let valley = 0.5
+                            * params.terrain.valley_width_factor
+                            * f64::from(p.width_m.max(q.width_m));
+                        let reach = (valley + 1000.0) / radius_m + cell_rad;
+                        let ab = q.dir - p.dir;
+                        let t = ((centre - p.dir).dot(ab) / ab.length_squared()).clamp(0.0, 1.0);
+                        if (centre - (p.dir + ab * t)).length() <= reach {
+                            segments.push(RiverSegment {
+                                river: r as u32,
+                                from: from as u32,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    offsets.push(segments.len() as u32);
+    atlas.river_cell_offsets = offsets;
+    atlas.river_cell_segments = segments;
+}
+
+fn river_sampler() -> PlanetSampler {
+    let params = test_params();
+    PlanetSampler::new(SEED, &params, BASE_VOXEL_M, river_atlas(&params))
+}
+
+/// Points along the test river's centreline (from its spline) and the level, width and depth
+/// there.
+fn river_centre_points(s: &PlanetSampler) -> Vec<(DVec3, f64, f64, f64)> {
+    let points = &s.atlas().rivers()[0].points;
+    let mut out = Vec::new();
+    for from in 0..points.len() - 1 {
+        let line = centreline(points, from, s.radius_m());
+        for k in 0..line.pieces {
+            let u = (k as f64 + 0.5) / line.pieces as f64;
+            let dir = (line.dirs[k] + line.dirs[k + 1]).normalize();
+            let (level, width, depth) = line.profile_at(u);
+            out.push((dir, level, width, depth));
+        }
+    }
+    out
+}
+
 fn surface_key(s: &PlanetSampler, dir: DVec3, level: u8) -> ChunkKey {
     let p = dir * (s.radius_m() + s.grid_height_m(level, dir));
     ChunkKey::containing_at(WorldPos::body_fixed(p), level, &config())
@@ -123,6 +246,33 @@ fn fill_chunk_matches_sample_at_every_position() {
                     fast.samples(),
                     slow.samples(),
                     &format!("{label}, level {level}, key {key:?}"),
+                );
+                surfaces += usize::from(fast.has_surface());
+            }
+        }
+    }
+    assert!(surfaces >= 20, "only {surfaces} surface chunks exercised");
+}
+
+/// The same along the hand made river, where the carve and the faded noise apply.
+#[test]
+fn fill_chunk_matches_sample_along_a_river() {
+    let s = river_sampler();
+    let centre = river_centre_points(&s);
+    let mut surfaces = 0;
+    for level in [0u8, 2, 5] {
+        for &(dir, _, width, _) in centre.iter().step_by(7).take(4) {
+            // On the centreline, on the bank and on the valley side.
+            let east = DVec3::Y.cross(dir).normalize();
+            for offset_m in [0.0, 0.5 * width, 2.5 * width] {
+                let d = (dir + east * (offset_m / s.radius_m())).normalize();
+                let key = surface_key(&s, d, level);
+                let fast = fast_fill(&s, key);
+                let slow = slow_fill(&s, key);
+                assert_same(
+                    fast.samples(),
+                    slow.samples(),
+                    &format!("river level {level}, offset {offset_m}, key {key:?}"),
                 );
                 surfaces += usize::from(fast.has_surface());
             }
@@ -190,20 +340,20 @@ fn fill_block_matches_sample_and_the_fine_chunks() {
     }
 }
 
-#[test]
-fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
-    let reference_sampler = sampler();
-    let keys: Vec<ChunkKey> = special_directions()
-        .iter()
-        .flat_map(|&(_, dir)| [0u8, 3].map(|level| surface_key(&reference_sampler, dir, level)))
-        .collect();
+/// Chunk checksums of `keys` from one sampler against every other way of producing them.
+fn assert_deterministic(
+    make: impl Fn() -> PlanetSampler,
+    keys: &[ChunkKey],
+    atlas: Arc<PlanetAtlas>,
+) {
+    let reference_sampler = make();
     let reference: Vec<u64> = keys
         .iter()
         .map(|&k| checksum(fast_fill(&reference_sampler, k).samples()))
         .collect();
 
     // Another sampler (another run), cold, then warm, then with the cache cleared.
-    let other = sampler();
+    let other = make();
     for round in 0..3 {
         if round == 2 {
             other.clear_height_cache();
@@ -219,13 +369,7 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
 
     // A cache of four tiles evicts constantly inside every fill.
     let params = test_params();
-    let tiny = PlanetSampler::with_cache_capacity(
-        SEED,
-        &params,
-        BASE_VOXEL_M,
-        atlas_for(SEED, &params),
-        4,
-    );
+    let tiny = PlanetSampler::with_cache_capacity(SEED, &params, BASE_VOXEL_M, atlas, 4);
     for (k, &expected) in keys.iter().zip(&reference).rev() {
         assert_eq!(
             checksum(fast_fill(&tiny, *k).samples()),
@@ -236,12 +380,11 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
     assert!(tiny.height_cache_stats().resident_tiles <= 4);
 
     // One shared sampler, four threads, each generating the keys in a different order.
-    let shared = Arc::new(sampler());
+    let shared = Arc::new(make());
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..4)
             .map(|t| {
                 let shared = Arc::clone(&shared);
-                let keys = &keys;
                 scope.spawn(move || {
                     let n = keys.len();
                     let mut out = vec![0u64; n];
@@ -261,7 +404,22 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
             assert_eq!(worker.join().unwrap(), reference);
         }
     });
+}
 
+#[test]
+fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
+    let s = sampler();
+    let keys: Vec<ChunkKey> = special_directions()
+        .iter()
+        .flat_map(|&(_, dir)| [0u8, 3].map(|level| surface_key(&s, dir, level)))
+        .collect();
+    let params = test_params();
+    assert_deterministic(sampler, &keys, atlas_for(SEED, &params));
+
+    let reference: Vec<u64> = keys
+        .iter()
+        .map(|&k| checksum(fast_fill(&s, k).samples()))
+        .collect();
     let reseeded = new_sampler(SEED + 1, &test_params(), BASE_VOXEL_M);
     assert!(
         keys.iter()
@@ -269,13 +427,24 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
             .any(|(&k, &c)| checksum(fast_fill(&reseeded, k).samples()) != c),
         "a different seed must change the world"
     );
+
+    // Along the river, where nodes read the river lists and the centreline.
+    let r = river_sampler();
+    let river_keys: Vec<ChunkKey> = river_centre_points(&r)
+        .iter()
+        .step_by(9)
+        .flat_map(|&(dir, ..)| [0u8, 3].map(|level| surface_key(&r, dir, level)))
+        .collect();
+    let atlas = Arc::clone(r.atlas());
+    let make = move || PlanetSampler::new(SEED, &test_params(), BASE_VOXEL_M, Arc::clone(&atlas));
+    assert_deterministic(make, &river_keys, Arc::clone(r.atlas()));
 }
 
 /// Bytes of a few chunks at the design defaults, fixed so a change of the generator, the noise
 /// crate or the platform shows up as a failure. Update only with a deliberate change of the world.
-/// Re-pinned 2026-10-28 at the M3 interface commit: the defaults moved to the 600 km planet and
-/// the M3 terrain parameters (D30, D32); workstream B re-pins it once the atlas elevation becomes
-/// the base of the node function.
+/// Re-pinned 2026-10-28 by M3 workstream B: the atlas elevation is the base of the node function,
+/// the shape noise scales with the atlas roughness, rivers carve and the materials follow the
+/// atlas climate (D32, D34), on the 64 cell placeholder atlas of seed 1.
 #[test]
 fn golden_checksum_at_the_defaults() {
     let s = sampler();
@@ -292,102 +461,263 @@ fn golden_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_CHECKSUM: u64 = 0x6e03_a22e_039e_fa46;
+const GOLDEN_CHECKSUM: u64 = 0xd959_8ba1_b624_2450;
+
+/// Walks a radial line away from the surface in steps of half a chunk until three keys in a row
+/// are classified `class`, checking every such key's fill is uniform; returns the keys visited.
+fn walk_to(
+    s: &PlanetSampler,
+    dir: DVec3,
+    level: u8,
+    up: bool,
+    counts: &mut [usize; 3],
+) -> Vec<ChunkKey> {
+    let extent = ChunkKey::at_level(level, 0, 0, 0).extent_m(BASE_VOXEL_M);
+    let surface = s.radius_m() + s.grid_height_m(level, dir);
+    let step = if up { 0.5 * extent } else { -0.5 * extent };
+    let want = if up {
+        ChunkClass::Air
+    } else {
+        ChunkClass::Rock
+    };
+    let mut run = 0;
+    let mut r = surface;
+    let mut keys = Vec::new();
+    while run < 3 {
+        let key = ChunkKey::containing_at(WorldPos::body_fixed(dir * r), level, &config());
+        r += step;
+        if r <= 0.0 {
+            break;
+        }
+        if keys.last() == Some(&key) {
+            continue;
+        }
+        keys.push(key);
+        let class = s.classify(key);
+        match class {
+            ChunkClass::Air => counts[0] += 1,
+            ChunkClass::Rock => counts[1] += 1,
+            ChunkClass::Surface => counts[2] += 1,
+        }
+        if class == want {
+            run += 1;
+            let chunk = fast_fill(s, key);
+            let expected = if up {
+                Voxel::AIR
+            } else {
+                Voxel::solid(Material::ROCK)
+            };
+            assert_eq!(
+                chunk.uniform_value(),
+                Some(expected),
+                "{key:?} said {class:?}"
+            );
+        } else {
+            run = 0;
+        }
+    }
+    keys
+}
 
 #[test]
 fn classify_is_exact_and_every_surface_lies_in_the_shell() {
-    let s = sampler();
-    let (shell_lo, shell_hi) = s.shell_m();
-    let mut counts = [0usize; 3];
-    let mut surfaces = 0;
-    let mut dirs: Vec<DVec3> = special_directions().into_iter().map(|(_, d)| d).collect();
-    dirs.extend((0..4).map(|k| direction(1000 + k)));
-    for level in [0u8, 2, 4, 6, 7] {
-        let (inner, outer) = s.shell_at_m(level);
-        assert!(inner >= shell_lo && outer <= shell_hi);
-        let extent = ChunkKey::at_level(level, 0, 0, 0).extent_m(BASE_VOXEL_M);
-        let band = 4.0 * ChunkKey::at_level(level, 0, 0, 0).voxel_size_m(BASE_VOXEL_M);
-        let start = inner - 2.0 * band / SLOPE_FACTOR_MIN - 2.0 * extent;
-        let stop = outer + 2.0 * band / SLOPE_FACTOR_MIN + 2.0 * extent;
-        for (d, &dir) in dirs.iter().enumerate() {
-            // Jitter the radial line per direction so keys straddle the thresholds differently.
-            let mut r = start + extent * (d as f64 * 0.37).fract();
-            while r < stop {
-                let key = ChunkKey::containing_at(WorldPos::body_fixed(dir * r), level, &config());
-                r += 0.5 * extent;
-                let class = s.classify(key);
-                let chunk = fast_fill(&s, key);
-                match class {
-                    ChunkClass::Air => {
-                        counts[0] += 1;
-                        assert_eq!(chunk.uniform_value(), Some(Voxel::AIR), "{key:?} said air");
+    let plain = sampler();
+    let river = river_sampler();
+    let course: Vec<DVec3> = river_centre_points(&river)
+        .iter()
+        .step_by(11)
+        .map(|p| p.0)
+        .collect();
+    for (name, s, extra) in [
+        ("placeholder", &plain, Vec::new()),
+        ("river", &river, course),
+    ] {
+        let (shell_lo, shell_hi) = s.shell_m();
+        let mut counts = [0usize; 3];
+        let mut surfaces = 0;
+        let mut dirs: Vec<DVec3> = special_directions().into_iter().map(|(_, d)| d).collect();
+        dirs.extend((0..4).map(|k| direction(1000 + k)));
+        dirs.extend(extra);
+        for level in [0u8, 2, 4, 6, 7] {
+            let (inner, outer) = s.shell_at_m(level);
+            assert!(inner >= shell_lo && outer <= shell_hi);
+            for &dir in &dirs {
+                let mut keys = walk_to(s, dir, level, true, &mut counts);
+                keys.extend(walk_to(s, dir, level, false, &mut counts));
+                for key in keys {
+                    let chunk = fast_fill(s, key);
+                    if !chunk.has_surface() {
+                        continue;
                     }
-                    ChunkClass::Rock => {
-                        counts[1] += 1;
-                        assert_eq!(
-                            chunk.uniform_value(),
-                            Some(Voxel::solid(Material::ROCK)),
-                            "{key:?} said rock"
-                        );
-                    }
-                    ChunkClass::Surface => counts[2] += 1,
-                }
-                if !chunk.has_surface() {
-                    continue;
-                }
-                surfaces += 1;
-                // Every stored sign agrees with the level's shell.
-                for z in -1..=CHUNK_SIZE as i32 + 1 {
-                    for y in -1..=CHUNK_SIZE as i32 + 1 {
-                        for x in -1..=CHUNK_SIZE as i32 + 1 {
-                            let local = IVec3::new(x, y, z);
-                            let r = chunk.sample_position(local).length();
-                            let v = chunk.get(x as isize, y as isize, z as isize);
-                            if v.is_inside() {
-                                assert!(r <= outer, "{key:?}: inside sample at {r} above {outer}");
-                            } else {
-                                assert!(r >= inner, "{key:?}: outside sample at {r} below {inner}");
+                    surfaces += 1;
+                    // Every stored sign agrees with the level's shell.
+                    for z in -1..=CHUNK_SIZE as i32 + 1 {
+                        for y in -1..=CHUNK_SIZE as i32 + 1 {
+                            for x in -1..=CHUNK_SIZE as i32 + 1 {
+                                let local = IVec3::new(x, y, z);
+                                let r = chunk.sample_position(local).length();
+                                let v = chunk.get(x as isize, y as isize, z as isize);
+                                if v.is_inside() {
+                                    assert!(
+                                        r <= outer,
+                                        "{key:?}: inside sample at {r} above {outer}"
+                                    );
+                                } else {
+                                    assert!(
+                                        r >= inner,
+                                        "{key:?}: outside sample at {r} below {inner}"
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
         }
+        println!(
+            "{name}: classify air {} rock {} surface {}; {surfaces} chunks hold a surface",
+            counts[0], counts[1], counts[2]
+        );
+        assert!(counts.iter().all(|&c| c > 10), "{counts:?}");
+        assert!(surfaces > 30, "{surfaces}");
     }
-    println!(
-        "classify air {} rock {} surface {}; {surfaces} chunks hold a surface",
-        counts[0], counts[1], counts[2]
-    );
-    assert!(counts.iter().all(|&c| c > 10), "{counts:?}");
-    assert!(surfaces > 30, "{surfaces}");
 }
 
+/// Random keys around the local surface at every level, with the atlas bounds of the footprint:
+/// a key classified `Air` or `Rock` never holds a surface, on the placeholder and along the
+/// hand made river.
 #[test]
 fn classify_on_random_keys_never_hides_a_surface() {
-    let s = sampler();
-    let (inner, outer) = s.shell_m();
+    let plain = sampler();
+    let river = river_sampler();
+    let course: Vec<DVec3> = river_centre_points(&river).iter().map(|p| p.0).collect();
     let mut state = 77u64;
-    let mut checked = 0;
-    for level in [0u8, 1, 3, 5, 7] {
+    for (name, s) in [("placeholder", &plain), ("river", &river)] {
+        let mut checked = 0;
+        let mut surface = 0;
+        for level in 0..=MAX_LEVEL {
+            let extent = ChunkKey::at_level(level, 0, 0, 0).extent_m(BASE_VOXEL_M);
+            let span = (3.0 * extent).max(3000.0);
+            for k in 0..40 {
+                state = splitmix64(state);
+                let dir = if name == "river" && k % 2 == 0 {
+                    // Within a valley width of the river.
+                    let base = course[(state % course.len() as u64) as usize];
+                    let east = DVec3::Y.cross(base).normalize();
+                    let t = ((state >> 20) & 0xffff) as f64 / 65535.0 * 2.0 - 1.0;
+                    (base + east * (t * 400.0 / s.radius_m())).normalize()
+                } else {
+                    direction(state)
+                };
+                let t = (state >> 11) as f64 / (1u64 << 53) as f64;
+                let h = s.grid_height_m(level, dir);
+                let r = s.radius_m() + h + (2.0 * t - 1.0) * span;
+                let key = ChunkKey::containing_at(WorldPos::body_fixed(dir * r), level, &config());
+                let class = s.classify(key);
+                if class != ChunkClass::Surface {
+                    let chunk = fast_fill(s, key);
+                    assert!(
+                        !chunk.has_surface(),
+                        "{name}: {key:?} classified {class:?} holds a surface"
+                    );
+                    checked += 1;
+                } else {
+                    surface += 1;
+                }
+            }
+        }
+        println!("{name}: {checked} keys classified uniform and checked, {surface} surface");
+        assert!(checked > 100, "{checked}");
+    }
+}
+
+/// Classification at levels that read a coarse elevation mip (each mip node a box filter of
+/// finer nodes, the bounds pyramid exact for mip 0 only): a 10 km planet with a 256 cell
+/// placeholder and 800 m of relief (the M2 10 km planet's scale) reads mips 1 to 3 from level 7
+/// on while its chunks stay off the centre, and every key classified `Air` or `Rock` there fills
+/// uniform with the real node function.
+#[test]
+fn classify_is_exact_where_levels_read_coarse_mips() {
+    let params = PlanetParams {
+        radius_km: 10.0,
+        atlas: AtlasParams {
+            cells_per_face: 256,
+            relief_m: 800.0,
+            ocean_depth_m: 800.0,
+            ..AtlasParams::default()
+        },
+        terrain: TerrainParams {
+            relief_noise_m: 100.0,
+            ..TerrainParams::default()
+        },
+        ..PlanetParams::default()
+    };
+    let s = new_sampler(SEED, &params, BASE_VOXEL_M);
+    let mut state = 91u64;
+    let mut coarse_checked = 0;
+    let mut mips = Vec::new();
+    for level in 5..=9u8 {
+        let mip = s.level_carve(level).2;
+        mips.push(mip);
         let extent = ChunkKey::at_level(level, 0, 0, 0).extent_m(BASE_VOXEL_M);
-        for _ in 0..40 {
+        for _ in 0..60 {
             state = splitmix64(state);
             let dir = direction(state);
             let t = (state >> 11) as f64 / (1u64 << 53) as f64;
-            let r = inner - 3.0 * extent + t * (outer - inner + 6.0 * extent);
+            let r = s.radius_m() + s.grid_height_m(level, dir) + (2.0 * t - 1.0) * 3.0 * extent;
             let key = ChunkKey::containing_at(WorldPos::body_fixed(dir * r), level, &config());
             let class = s.classify(key);
-            if class != ChunkClass::Surface {
-                let chunk = fast_fill(&s, key);
-                assert!(
-                    !chunk.has_surface(),
-                    "{key:?} classified {class:?} holds a surface"
-                );
-                checked += 1;
+            if class == ChunkClass::Surface {
+                continue;
+            }
+            let chunk = fast_fill(&s, key);
+            let expected = if class == ChunkClass::Air {
+                Voxel::AIR
+            } else {
+                Voxel::solid(Material::ROCK)
+            };
+            assert_eq!(
+                chunk.uniform_value(),
+                Some(expected),
+                "level {level} (mip {mip}) {key:?} said {class:?}"
+            );
+            coarse_checked += usize::from(mip > 0);
+        }
+    }
+    println!("mips of levels 5 to 9: {mips:?}; {coarse_checked} uniform keys on coarse mips");
+    assert!(mips.iter().any(|&m| m >= 2), "{mips:?}");
+    assert!(coarse_checked > 20, "{coarse_checked}");
+}
+
+/// The atlas surface range pyramid (workstream A2's contract, D32) contains the node function
+/// of every level wherever it is evaluated, so `classify` may rest on it: checked at the level 0
+/// node function on directions spread over every atlas cell of the placeholder.
+#[test]
+fn atlas_bounds_hold_the_node_function() {
+    let s = sampler();
+    let atlas = s.atlas();
+    let n = atlas.cells_per_face() as i32;
+    let mut worst = f64::MAX;
+    for face in 0..6u8 {
+        for j in 0..n {
+            for i in 0..n {
+                let (lo, hi) = atlas.bounds_m(face, 0, i, j);
+                for (fu, fv) in [(0.5, 0.5), (0.1, 0.9), (0.9, 0.2)] {
+                    let a = |k: i32, f: f64| {
+                        gnomonic_from_grid((2.0 * (f64::from(k) + f) - f64::from(n)) / f64::from(n))
+                    };
+                    let dir = node_direction_from(face, a(i, fu), a(j, fv));
+                    let h = s.height_m(dir);
+                    worst = worst.min(h - f64::from(lo)).min(f64::from(hi) - h);
+                    assert!(
+                        f64::from(lo) - 1e-3 <= h && h <= f64::from(hi) + 1e-3,
+                        "face {face} cell ({i}, {j}): {h} outside {lo} to {hi}"
+                    );
+                }
             }
         }
     }
-    assert!(checked > 20, "{checked}");
+    println!("smallest margin of the node function inside the pyramid cells: {worst:.1} m");
 }
 
 #[test]
@@ -395,18 +725,27 @@ fn shell_is_ordered_and_honest() {
     let s = sampler();
     let (inner, outer) = s.shell_m();
     let r = s.radius_m();
-    let a = s.params().terrain.relief_noise_m;
-    assert!(inner < r - a && outer > r + a, "{inner} {outer}");
-    // Not absurdly loose at level 0: amplitude, overshoot, detail over the floor, slack.
+    let (lo, hi) = s.atlas().global_bounds_m();
+    let (lo, hi) = (f64::from(lo), f64::from(hi));
+    assert!(inner < r + lo && outer > r + hi, "{inner} {outer}");
+    // Not absurdly loose at level 0: the atlas range, the node grid overshoot, detail over the
+    // floor, slack.
     let (inner0, outer0) = s.shell_at_m(0);
-    assert!(outer0 - r < 1.6 * a + 10.0, "{outer0}");
-    assert!(r - inner0 < 1.6 * a + 10.0, "{inner0}");
+    let detail = 2.0 * s.params().terrain.detail_amplitude_m;
+    assert!(
+        outer0 - r < hi + 0.3 * (hi - lo) + detail + 10.0,
+        "{outer0}"
+    );
+    assert!(
+        r - inner0 < -lo + 0.3 * (hi - lo) + detail + 10.0,
+        "{inner0}"
+    );
     // The full detail height and every level's grid height stay inside.
     for k in 0..2000 {
         let dir = direction(5000 + k);
         let h = s.height_m(dir);
         assert!(r + h > inner && r + h < outer);
-        for level in [0u8, 3, 7] {
+        for level in [0u8, 3, 7, 12] {
             let g = s.grid_height_m(level, dir);
             let (lo, hi) = s.shell_at_m(level);
             assert!(r + g > lo && r + g < hi, "level {level}: {g}");
@@ -441,6 +780,56 @@ fn octaves_and_detail_drop_with_the_level() {
             "level {level}"
         );
     }
+}
+
+/// The carve obeys the octave rule of D21 (D32): a level whose node spacing leaves the valley
+/// narrower than two spacings has node values equal to the atlas elevation plus the noise
+/// alone, a level that resolves the valley carves the channel to the river's floor, and the
+/// elevation mip coarsens with the level so coarse levels never alias the atlas.
+#[test]
+fn carve_and_noise_obey_the_level_rule() {
+    let s = river_sampler();
+    let factor = s.params().terrain.valley_width_factor;
+    let narrowest_valley = s.atlas().rivers()[0]
+        .points
+        .iter()
+        .map(|p| factor * f64::from(p.width_m))
+        .fold(f64::MAX, f64::min);
+    let widest_valley = s.atlas().rivers()[0]
+        .points
+        .iter()
+        .map(|p| factor * f64::from(p.width_m))
+        .fold(0.0f64, f64::max);
+    let centre = river_centre_points(&s);
+    let mut previous_mip = 0;
+    let mut candidates = 0;
+    for level in 0..=MAX_LEVEL {
+        let (spacing, carves, mip) = s.level_carve(level);
+        assert!(mip >= previous_mip, "mips coarsen with the level");
+        previous_mip = mip;
+        assert_eq!(carves, widest_valley > 2.0 * spacing, "level {level}");
+        let cells = s.level_octaves(level).2;
+        for &(dir, level_m, _, depth_m) in centre.iter().step_by(3) {
+            let (face, x, y) = locate(dir);
+            let g = |v: f64| {
+                (grid_from_gnomonic(v, map_inv_denominator(v)) + 1.0) * 0.5 * f64::from(cells)
+            };
+            let (i, j) = (g(x).round() as i32, g(y).round() as i32);
+            let (node, uncarved) = s.node_and_uncarved(level, face, i, j);
+            if !carves {
+                assert_eq!(node.to_bits(), uncarved.to_bits(), "level {level}: carved");
+            } else if 2.0 * spacing < 0.25 * narrowest_valley
+                && uncarved > level_m + 2.0 * depth_m + 5.0
+            {
+                // Full strength, the node within a spacing of the centreline and the ground well
+                // above the river: the node sits near the channel, under the ground.
+                candidates += 1;
+                assert!(node < uncarved, "level {level}: not carved");
+            }
+        }
+    }
+    println!("carved nodes checked: {candidates}");
+    assert!(candidates > 10, "{candidates}");
 }
 
 #[test]
@@ -545,68 +934,53 @@ fn cube_edge_step_is_small() {
     );
 }
 
-#[test]
-fn all_six_materials_appear_at_the_defaults() {
-    let s = sampler();
-    let t = s.params().terrain;
-    // The interface stub's surface rule (workstream B replaces it with the atlas biomes).
-    let sand_below_m = t.beach_height_m;
-    let snow_above_m = 0.6 * t.relief_noise_m;
-    let mut highest = (f64::MIN, DVec3::Y);
-    let mut lowest = (f64::MAX, DVec3::Y);
-    let mut steepest = (f64::MIN, DVec3::Y);
-    let mut flat = (f64::MAX, DVec3::Y);
-    let mut hs = Vec::new();
-    let mut slopes = Vec::new();
-    for k in 0..20_000 {
-        let dir = direction(70_000 + k);
-        let (h, slope) = s.grid_height_and_slope(0, dir);
-        hs.push(h);
-        slopes.push(slope);
-        if h > highest.0 {
-            highest = (h, dir);
-        }
-        if h < lowest.0 {
-            lowest = (h, dir);
-        }
-        if slope > steepest.0 && h > sand_below_m && h < snow_above_m {
-            steepest = (slope, dir);
-        }
-        if slope < flat.0 && h > sand_below_m + 5.0 && h < snow_above_m - 5.0 {
-            flat = (slope, dir);
+/// The placeholder with a dry cap (moisture 0.1 towards -Z): the placeholder's own moisture never
+/// falls under 0.35, so it has no deserts.
+fn dry_cap_sampler() -> PlanetSampler {
+    let params = test_params();
+    let mut atlas = PlanetAtlas::placeholder(SEED, &params);
+    let n = atlas.cells as i32;
+    for face in 0..6u8 {
+        for j in -1..=n + 1 {
+            for i in -1..=n + 1 {
+                if node_direction(face, n, i, j).z < -0.5 {
+                    atlas.moisture.set(face, i, j, 0.1);
+                }
+            }
         }
     }
-    let pct = |v: &mut Vec<f64>, p: f64| {
-        v.sort_by(f64::total_cmp);
-        v[((v.len() - 1) as f64 * p) as usize]
-    };
-    println!(
-        "height percentiles 1/5/50/95/99: {:.1} {:.1} {:.1} {:.1} {:.1} m; slope 50/90/99/max: {:.3} {:.3} {:.3} {:.3}",
-        pct(&mut hs, 0.01),
-        pct(&mut hs, 0.05),
-        pct(&mut hs, 0.5),
-        pct(&mut hs, 0.95),
-        pct(&mut hs, 0.99),
-        pct(&mut slopes, 0.5),
-        pct(&mut slopes, 0.9),
-        pct(&mut slopes, 0.99),
-        pct(&mut slopes, 1.0)
-    );
-    let rock_share =
-        slopes.iter().filter(|&&x| x > t.rock_slope).count() as f64 / slopes.len() as f64;
-    let snow_share = hs.iter().filter(|&&h| h > snow_above_m).count() as f64 / hs.len() as f64;
-    let sand_share = hs.iter().filter(|&&h| h < sand_below_m).count() as f64 / hs.len() as f64;
-    println!(
-        "surface shares: rock slopes {:.1} %, snow {:.1} %, sand {:.1} %",
-        100.0 * rock_share,
-        100.0 * snow_share,
-        100.0 * sand_share
-    );
+    PlanetSampler::new(SEED, &params, BASE_VOXEL_M, Arc::new(atlas))
+}
 
+/// Every material id appears at the defaults over 20,000 directions (D34), the surface layer
+/// counted at the level 0 grid surface and the layers below from fills, with the shares printed.
+#[test]
+fn every_material_appears_at_the_defaults() {
+    let s = dry_cap_sampler();
+    let mut counts = [0usize; Material::COUNT];
+    let mut found: Vec<Option<DVec3>> = vec![None; Material::COUNT];
+    let total = 20_000;
+    for k in 0..total {
+        let dir = direction(70_000 + k);
+        let (m, ..) = s.surface_material_at(0, dir);
+        counts[usize::from(m.0)] += 1;
+        found[usize::from(m.0)].get_or_insert(dir);
+    }
+    let shares: Vec<String> = (1..Material::COUNT)
+        .map(|id| {
+            format!(
+                "{} {:.2} %",
+                Material(id as u8).name(),
+                100.0 * counts[id] as f64 / total as f64
+            )
+        })
+        .collect();
+    println!("surface material shares: {}", shares.join(", "));
+    // Soil and rock lie under every surface; the fills show them, and only solid materials.
     let mut seen = [false; Material::COUNT];
-    for (_, dir) in [highest, lowest, steepest, flat] {
-        let key = surface_key(&s, dir, 0);
-        for dy in [-1, 0, 1] {
+    for dir in found.iter().flatten().take(4) {
+        let key = surface_key(&s, *dir, 0);
+        for dy in [-1, 0] {
             for v in fast_fill(&s, key.offset(0, dy, 0)).samples() {
                 if v.is_inside() {
                     seen[usize::from(v.material.0)] = true;
@@ -614,16 +988,83 @@ fn all_six_materials_appear_at_the_defaults() {
             }
         }
     }
-    for m in [
-        Material::ROCK,
-        Material::SOIL,
-        Material::GRASS,
-        Material::SAND,
-        Material::SNOW,
-    ] {
-        assert!(seen[usize::from(m.0)], "{} never appears", m.name());
-    }
+    assert!(seen[usize::from(Material::SOIL.0)] && seen[usize::from(Material::ROCK.0)]);
     assert!(!seen[usize::from(Material::AIR.0)], "air inside the solid");
+    for (id, &count) in counts.iter().enumerate().skip(1) {
+        let m = Material(id as u8);
+        if m == Material::SOIL {
+            continue;
+        }
+        assert!(count > 0, "{} never appears at the surface", m.name());
+    }
+}
+
+/// Snow follows the temperature at the surface's height (D32, D34): at the poles it covers land
+/// at the sea level, near the equator only peaks above the snow line.
+#[test]
+fn snow_at_the_poles_and_only_on_peaks_near_the_equator() {
+    let s = sampler();
+    let a = &s.params().atlas;
+    // The placeholder's coldest sea level temperature within the equatorial band (a node beyond
+    // it included), and the height of its snow line there.
+    let coldest_c = a.pole_temperature_c
+        + (a.equator_temperature_c - a.pole_temperature_c) * (1.0 - 0.23 * 0.23);
+    let snow_line_m = (coldest_c - a.snow_temperature_c) / a.lapse_rate_c_per_km * 1000.0;
+    let mut polar_land = 0;
+    let mut polar_snow = 0;
+    let mut equatorial_snow = 0;
+    for k in 0..20_000u64 {
+        let dir = direction(200_000 + k);
+        let (m, h, slope) = s.surface_material_at(0, dir);
+        let water = s.atlas().water_level_m(dir);
+        if dir.y.abs() > 0.97 && h > 0.0 && slope < s.params().terrain.rock_slope && water < -1e30 {
+            polar_land += 1;
+            polar_snow += usize::from(m == Material::SNOW);
+        }
+        if dir.y.abs() < 0.2 && m == Material::SNOW {
+            equatorial_snow += 1;
+            // The atlas climate adds about 2 degrees of noise to the temperature.
+            assert!(
+                h > snow_line_m - 2.5 / a.lapse_rate_c_per_km * 1000.0,
+                "snow at {h} m"
+            );
+        }
+    }
+    println!("polar land {polar_land}, snow {polar_snow}; equatorial snow {equatorial_snow}");
+    assert!(polar_land > 10, "{polar_land}");
+    assert_eq!(polar_snow, polar_land, "bare polar land");
+}
+
+/// A gentle coast has a beach: sand within `beach_height_m` above the sea, grass or another
+/// biome surface above it.
+#[test]
+fn a_gentle_coast_has_a_beach() {
+    let s = sampler();
+    let t = s.params().terrain;
+    let mut beaches = 0;
+    let mut above = 0;
+    for k in 0..200_000u64 {
+        let dir = direction(300_000 + k);
+        if dir.y.abs() > 0.6 {
+            continue;
+        }
+        let (m, h, slope) = s.surface_material_at(0, dir);
+        if slope > 0.5 * t.rock_slope || s.atlas().water_level_m(dir) < -1e30 {
+            continue;
+        }
+        if h > 0.0 && h < t.beach_height_m {
+            assert_eq!(m, Material::SAND, "{h} m above the sea");
+            beaches += 1;
+        } else if h > t.beach_height_m + 1.0 && h < 50.0 {
+            assert_ne!(m, Material::SAND, "sand {h} m above the sea");
+            above += 1;
+        }
+        if beaches >= 5 && above >= 5 {
+            break;
+        }
+    }
+    println!("beach samples {beaches}, samples above the beach {above}");
+    assert!(beaches >= 5 && above >= 5);
 }
 
 /// A dig finds the layers: the surface material at the top, soil below `grass_depth_m` and rock
@@ -633,14 +1074,16 @@ fn all_six_materials_appear_at_the_defaults() {
 fn material_layers_start_at_the_true_surface() {
     let s = sampler();
     let t = s.params().terrain;
-    // A grassy, nearly flat spot: between the sand and snow lines, well under the rock slope, so
-    // the radial depth and the field's distance agree to within the detail noise.
+    // A grassy, nearly flat spot well inside its biome, so the radial depth and the field's
+    // distance agree to within the detail noise and both levels see grass.
     let dir = (0u64..)
         .map(|k| direction(90_000 + k))
         .find(|&d| {
-            let (h, slope) = s.grid_height_and_slope(0, d);
-            h > t.beach_height_m + 10.0
-                && h < 0.6 * t.relief_noise_m - 10.0
+            let (m0, h, slope) = s.surface_material_at(0, d);
+            let (m4, ..) = s.surface_material_at(4, d);
+            m0 == Material::GRASS
+                && m4 == Material::GRASS
+                && h > t.beach_height_m + 10.0
                 && slope < 0.3 * t.rock_slope
         })
         .expect("a grassy direction");
@@ -669,6 +1112,129 @@ fn material_layers_start_at_the_true_surface() {
     }
 }
 
+/// A chunk under the hand made river shows the carve (the channel floor at the river level less
+/// its depth, air where the uncarved ground was), and the river strips lie in the channel at the
+/// river level within a voxel, point downstream and stay within their tile's radius.
+#[test]
+fn a_river_carves_its_channel_and_its_strip_lies_in_it() {
+    let river = river_sampler();
+    let plain = sampler();
+    let r = river.radius_m();
+    let mut incised = 0;
+    for &(dir, level_m, _, depth_m) in river_centre_points(&river).iter().step_by(5) {
+        let carved = river.grid_height_m(0, dir);
+        let uncarved = plain.grid_height_m(0, dir);
+        assert!(
+            (carved - (level_m - depth_m)).abs() < 0.5,
+            "floor {carved} against {} (level {level_m}, depth {depth_m})",
+            level_m - depth_m
+        );
+        if uncarved > level_m + 1.0 {
+            incised += 1;
+            // Half the depth above the floor is open water in the carved chunk, ground without it
+            // (the detail noise reaches about 1.5 m here).
+            let p = dir * (r + level_m - 0.5 * depth_m);
+            let key = ChunkKey::containing_at(WorldPos::body_fixed(p), 0, &config());
+            let local = (p / BASE_VOXEL_M).round().as_ivec3() - key.world_sample(IVec3::ZERO);
+            let get = |c: &Chunk| c.get(local.x as isize, local.y as isize, local.z as isize);
+            let near = |c: &Chunk| {
+                let v = get(c);
+                v.distance_voxels()
+            };
+            assert!(
+                near(&fast_fill(&river, key)) > 0.0,
+                "the channel is not open"
+            );
+            assert!(near(&fast_fill(&plain, key)) < 0.0, "no ground to carve");
+        }
+    }
+    assert!(incised >= 3, "{incised}");
+
+    let params = river.params();
+    for cells_per_tile in [1u32, 4, 64] {
+        let tiles = river_tiles(river.atlas(), params, cells_per_tile);
+        assert!(!tiles.is_empty());
+        let mut vertices = 0;
+        for tile in &tiles {
+            let (east, north) = tile.axes();
+            for v in &tile.vertices {
+                let p = DVec3::new(
+                    f64::from(v.position_m[0]),
+                    f64::from(v.position_m[1]),
+                    f64::from(v.position_m[2]),
+                );
+                assert!(
+                    p.length() <= tile.radius_m,
+                    "vertex outside the tile radius"
+                );
+                let flow = east * f64::from(v.flow[0]) + north * f64::from(v.flow[1]);
+                assert!(
+                    (flow.length() - 1.0).abs() < 1e-3,
+                    "flow is not a unit vector"
+                );
+            }
+            assert_eq!(tile.indices.len() % 6, 0);
+            // Each piece (two triangles l0 r0 r1, l0 r1 l1) runs downstream: the flow at its
+            // start points from the start section to the end section, whose level is not higher.
+            for quad in tile.indices.chunks_exact(6) {
+                let at = |i: u32| {
+                    let v = tile.vertices[i as usize];
+                    let p = tile.origin_m
+                        + DVec3::new(
+                            f64::from(v.position_m[0]),
+                            f64::from(v.position_m[1]),
+                            f64::from(v.position_m[2]),
+                        );
+                    (p, v.flow)
+                };
+                let (l0, flow) = at(quad[0]);
+                let (r0, _) = at(quad[1]);
+                let (r1, _) = at(quad[2]);
+                let (l1, _) = at(quad[5]);
+                let start = 0.5 * (l0 + r0);
+                let end = 0.5 * (l1 + r1);
+                let flow = east * f64::from(flow[0]) + north * f64::from(flow[1]);
+                assert!(flow.dot(end - start) > 0.0, "flow against the strip");
+                // f32 positions round by a few millimetres at the tile's extent.
+                assert!(
+                    end.length() <= start.length() + 0.02,
+                    "level rises downstream"
+                );
+            }
+            for (k, v) in tile.vertices.iter().enumerate() {
+                vertices += 1;
+                if cells_per_tile != 4 || k % 3 != 0 {
+                    continue;
+                }
+                let p = tile.origin_m
+                    + DVec3::new(
+                        f64::from(v.position_m[0]),
+                        f64::from(v.position_m[1]),
+                        f64::from(v.position_m[2]),
+                    );
+                let dir = p.normalize();
+                let level_m = p.length() - r;
+                // The ground under the strip vertex is no higher than the strip (within a voxel)
+                // and no lower than the deepest floor.
+                let ground = river.grid_height_m(0, dir);
+                assert!(
+                    ground <= level_m + BASE_VOXEL_M,
+                    "strip vertex buried: ground {ground}, level {level_m}"
+                );
+                assert!(
+                    ground >= level_m - 8.0 - BASE_VOXEL_M,
+                    "ground {ground} under the floor"
+                );
+            }
+        }
+        println!(
+            "river tiles of {cells_per_tile} cells: {} tiles, {vertices} vertices",
+            tiles.len()
+        );
+    }
+    assert!(river_tiles(plain.atlas(), plain.params(), 4).is_empty());
+}
+
 #[test]
 fn sampling_the_centre_is_finite_rock() {
     let s = sampler();
@@ -686,17 +1252,26 @@ fn sampling_the_centre_is_finite_rock() {
 #[test]
 fn range_ends_fill_like_sample() {
     let d = test_params();
+    let small_atlas = AtlasParams {
+        relief_m: *AtlasParams::RELIEF_RANGE_M.start(),
+        ocean_depth_m: *AtlasParams::OCEAN_DEPTH_RANGE_M.start(),
+        ..d.atlas
+    };
     let rough = PlanetParams {
         radius_km: *PlanetParams::RADIUS_RANGE_KM.start(),
         terrain: TerrainParams {
-            relief_noise_m: 400.0,
+            relief_noise_m: 100.0,
             wavelength_m: *TerrainParams::WAVELENGTH_RANGE_M.start() * 8.0,
             octaves: *TerrainParams::OCTAVES_RANGE.end(),
+            plains_roughness: *TerrainParams::UNIT_RANGE.end(),
             detail_amplitude_m: *TerrainParams::DETAIL_AMPLITUDE_RANGE_M.end(),
             detail_wavelength_m: *TerrainParams::DETAIL_WAVELENGTH_RANGE_M.start(),
+            beach_height_m: *TerrainParams::BEACH_HEIGHT_RANGE_M.end(),
             rock_slope: *TerrainParams::ROCK_SLOPE_RANGE.start(),
+            valley_width_factor: *TerrainParams::VALLEY_WIDTH_FACTOR_RANGE.start(),
             ..d.terrain
         },
+        atlas: small_atlas,
         ..d
     };
     let smooth = PlanetParams {
@@ -704,9 +1279,17 @@ fn range_ends_fill_like_sample() {
         terrain: TerrainParams {
             relief_noise_m: *TerrainParams::AMPLITUDE_RANGE_M.start(),
             octaves: *TerrainParams::OCTAVES_RANGE.start(),
+            plains_roughness: *TerrainParams::UNIT_RANGE.start(),
             detail_amplitude_m: *TerrainParams::DETAIL_AMPLITUDE_RANGE_M.start(),
             detail_wavelength_m: *TerrainParams::DETAIL_WAVELENGTH_RANGE_M.end(),
+            beach_height_m: *TerrainParams::BEACH_HEIGHT_RANGE_M.start(),
+            valley_width_factor: *TerrainParams::VALLEY_WIDTH_FACTOR_RANGE.end(),
             ..d.terrain
+        },
+        atlas: AtlasParams {
+            relief_m: 1000.0,
+            ocean_depth_m: 800.0,
+            ..d.atlas
         },
         ..d
     };
@@ -715,53 +1298,124 @@ fn range_ends_fill_like_sample() {
         .enumerate()
     {
         params.validate().unwrap();
-        let s = new_sampler(SEED + i as u64, &params, base);
-        for (label, dir) in special_directions().into_iter().take(3) {
-            for level in [0u8, 3] {
-                let p = dir * (s.radius_m() + s.grid_height_m(level, dir));
-                let size = ChunkKey::at_level(level, 0, 0, 0).extent_m(base);
-                let f = |v: f64| (v / size).floor() as i32;
-                let key = ChunkKey::at_level(level, f(p.x), f(p.y), f(p.z));
-                let mut fast = Chunk::new(key, base);
-                s.fill_chunk(&mut fast);
-                let mut slow = Chunk::new(key, base);
-                slow.fill_from_with_material(|q| s.sample(q, level));
-                assert_same(
-                    fast.samples(),
-                    slow.samples(),
-                    &format!("case {i} {label} level {level}"),
-                );
+        for with_river in [false, true] {
+            let atlas = if with_river {
+                river_atlas(&params)
+            } else {
+                atlas_for(SEED, &params)
+            };
+            let s = PlanetSampler::new(SEED, &params, base, atlas);
+            let mut dirs: Vec<(&str, DVec3)> = special_directions().into_iter().take(3).collect();
+            if with_river {
+                dirs.push(("river", s.atlas().rivers()[0].points[3].dir));
+            }
+            for (label, dir) in dirs {
+                for level in [0u8, 3] {
+                    let p = dir * (s.radius_m() + s.grid_height_m(level, dir));
+                    let size = ChunkKey::at_level(level, 0, 0, 0).extent_m(base);
+                    let f = |v: f64| (v / size).floor() as i32;
+                    let key = ChunkKey::at_level(level, f(p.x), f(p.y), f(p.z));
+                    let mut fast = Chunk::new(key, base);
+                    s.fill_chunk(&mut fast);
+                    let mut slow = Chunk::new(key, base);
+                    slow.fill_from_with_material(|q| s.sample(q, level));
+                    assert_same(
+                        fast.samples(),
+                        slow.samples(),
+                        &format!("case {i} river {with_river} {label} level {level}"),
+                    );
+                    if level == 0 {
+                        assert_ne!(s.classify(key), ChunkClass::Air, "case {i} {label}");
+                    }
+                }
             }
         }
     }
 }
 
+/// Generate (the chunk and its transition slabs, saturated faces skipped as the game does) and
+/// mesh of eight surface chunks per level with a cold height cache, at levels 0, 3 and 6, on the
+/// placeholder and along the river: the median is under the 4 ms budget in a release build, as
+/// `vx_tools bench-chunk` measures it. Load sensitive: run alone on a quiet machine.
 #[test]
+#[cfg_attr(debug_assertions, ignore = "timing needs a release build")]
 fn planet_fill_timing() {
-    let s = sampler();
-    let runs = if cfg!(debug_assertions) { 2 } else { 20 };
-    for level in [0u8, 3, 6] {
-        let key = surface_key(&s, special_directions()[0].1, level);
-        let mut chunk = Chunk::new(key, BASE_VOXEL_M);
-        let mut cold = Vec::new();
-        let mut warm = Vec::new();
-        for _ in 0..runs {
-            s.clear_height_cache();
-            let t0 = Instant::now();
-            s.fill_chunk(&mut chunk);
-            cold.push(t0.elapsed().as_secs_f64() * 1e3);
-            let t0 = Instant::now();
-            s.fill_chunk(&mut chunk);
-            warm.push(t0.elapsed().as_secs_f64() * 1e3);
+    let plain = sampler();
+    let river = river_sampler();
+    let along: Vec<DVec3> = river_centre_points(&river).iter().map(|p| p.0).collect();
+    let runs = 5;
+    for (name, s) in [("placeholder", &plain), ("river", &river)] {
+        for level in [0u8, 3, 6] {
+            let mut keys: Vec<ChunkKey> = Vec::new();
+            for k in 0..400u64 {
+                let dir = if name == "river" {
+                    along[(k as usize * 7) % along.len()]
+                } else {
+                    direction(600_000 + k)
+                };
+                let key = surface_key(s, dir, level);
+                if !keys.contains(&key) && fast_fill(s, key).has_surface() {
+                    keys.push(key);
+                }
+                if keys.len() == 8 {
+                    break;
+                }
+            }
+            let mut cold = Vec::new();
+            let mut warm = Vec::new();
+            let mut fill_only = Vec::new();
+            for &key in &keys {
+                let mut chunk = Chunk::new(key, BASE_VOXEL_M);
+                for _ in 0..runs {
+                    for (warm_cache, out) in [(false, &mut cold), (true, &mut warm)] {
+                        if !warm_cache {
+                            s.clear_height_cache();
+                        }
+                        let t0 = Instant::now();
+                        s.fill_chunk(&mut chunk);
+                        let t1 = Instant::now();
+                        let skip = s.level_gap_m(level) < 2.0 * chunk.voxel_size_m();
+                        let slabs = Face::ALL.map(|face| {
+                            if skip && chunk.face_is_saturated(face) {
+                                return None;
+                            }
+                            let mut slab = transition_slab(key, face, BASE_VOXEL_M)?;
+                            s.fill_block(&mut slab);
+                            Some(slab)
+                        });
+                        let mesh = mesh_chunk_lod(&chunk, &slabs);
+                        std::hint::black_box(mesh.triangle_count());
+                        out.push(t0.elapsed().as_secs_f64() * 1e3);
+                        if !warm_cache {
+                            fill_only.push((t1 - t0).as_secs_f64() * 1e3);
+                        }
+                    }
+                }
+            }
+            for v in [&mut cold, &mut warm, &mut fill_only] {
+                v.sort_by(f64::total_cmp);
+            }
+            let median = |v: &[f64]| v[v.len() / 2];
+            let p95 = |v: &[f64]| v[(v.len() - 1) * 95 / 100];
+            println!(
+                "{name} level {level}, {} chunks: cold median {:.3} ms p95 {:.3} ms (fill_chunk {:.3} ms), warm median {:.3} ms",
+                keys.len(),
+                median(&cold),
+                p95(&cold),
+                median(&fill_only),
+                median(&warm)
+            );
+            assert!(
+                keys.len() >= 4,
+                "{name} level {level}: {} surface chunks",
+                keys.len()
+            );
+            assert!(
+                median(&cold) < Budgets::CHUNK_GENERATE_MESH_MS,
+                "{name} level {level}: {} ms",
+                median(&cold)
+            );
         }
-        cold.sort_by(f64::total_cmp);
-        warm.sort_by(f64::total_cmp);
-        println!(
-            "fill_chunk level {level} {key:?}: cold {:.3} ms, warm {:.3} ms (median of {runs}, has_surface {})",
-            cold[runs / 2],
-            warm[runs / 2],
-            chunk.has_surface()
-        );
     }
 }
 
@@ -811,14 +1465,18 @@ fn catmull_rom_bounds_hold() {
 
 #[test]
 fn level_gap_allows_the_slab_skip_at_the_defaults_but_not_at_rough_range_ends() {
-    let s = sampler();
-    for level in 1..8u8 {
-        let voxel = s.base_voxel_size_m() * f64::from(1u32 << level);
-        let gap = s.level_gap_m(level);
-        println!("level {level}: gap {gap:.3} m, {:.3} voxels", gap / voxel);
-        assert!(gap < 2.0 * voxel, "level {level} gap {gap} m");
+    for (name, s) in [("placeholder", sampler()), ("river", river_sampler())] {
+        for level in 1..10u8 {
+            let voxel = s.base_voxel_size_m() * f64::from(1u32 << level);
+            let gap = s.level_gap_m(level);
+            println!(
+                "{name} level {level}: gap {gap:.3} m, {:.3} voxels",
+                gap / voxel
+            );
+            assert!(gap < 2.0 * voxel, "{name} level {level} gap {gap} m");
+        }
+        assert_eq!(s.level_gap_m(0), 0.0);
     }
-    assert_eq!(s.level_gap_m(0), 0.0);
     let rough_params = PlanetParams {
         terrain: vx_core::TerrainParams {
             relief_noise_m: 2000.0,
