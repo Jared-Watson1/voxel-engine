@@ -205,7 +205,10 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                             row(
                                 ui,
                                 "edits",
-                                format!("{} strokes, {} log entries", w.edits, w.edit_log_entries),
+                                format!(
+                                    "{} strokes, {} log entries, {} held, {} rejected",
+                                    w.edits, w.edit_log_entries, w.edit_held, w.edits_rejected
+                                ),
                             );
                         });
                     }

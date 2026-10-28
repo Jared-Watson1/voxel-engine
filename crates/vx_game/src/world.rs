@@ -4,7 +4,7 @@
 //! (D23), and replays the edit log at every level so an edit shows from the ground to orbit.
 //!
 //! The main thread only schedules, drains result channels, uploads and answers picking rays. The
-//! octree's own update does bounded work per frame.
+//! octree's own update does bounded work per frame, and nothing here walks every node per frame.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -19,10 +19,12 @@ use vx_core::{
 };
 use vx_render::{ChunkPlacement, MATERIAL_TILE_M, MeshHandle, MeshUpload, Renderer};
 use vx_voxel::{
-    Brush, Chunk, ChunkKey, ChunkStore, Face, LodParams, LodStats, LodTree, PackedMesh, Voxel,
-    mesh_chunk_lod, transition_slab,
+    Brush, BrushShape, Chunk, ChunkKey, ChunkStore, DISTANCE_UNITS_PER_VOXEL, Face, LodParams,
+    LodStats, LodTree, Material, PackedMesh, Voxel, mesh_chunk_lod, transition_slab,
 };
 use vx_worldgen::{ChunkClass, PlanetSampler};
+
+use crate::edits::{EditBatches, EditLog};
 
 pub const STAGE_GENERATE: Stage = Stage(0);
 pub const STAGE_MESH: Stage = Stage(1);
@@ -40,11 +42,17 @@ const UPLOAD_RETRY_FRAMES: u32 = 120;
 const MAX_GAP_FOR_SLAB_SKIP_VOXELS: f64 = 2.0;
 /// Coarsest level whose resident samples a picking ray reads before falling back to the sampler.
 const PICK_MAX_LEVEL: u8 = 3;
+/// Frames an edit's remeshes may wait for the slowest of them before the ones that arrived upload
+/// anyway, so a starved job delays an edit by at most this long.
+const EDIT_BATCH_MAX_FRAMES: u64 = 60;
+/// Frames between the debug build's full walks that check the pending and meshed counters.
+const COUNTER_CHECK_FRAMES: u64 = 256;
 
 enum Message {
     Generated {
         key: ChunkKey,
         generation: u64,
+        priority: Priority,
         store: ChunkStore,
         has_surface: bool,
         generate_ms: f64,
@@ -64,7 +72,14 @@ struct Upload {
     key: ChunkKey,
     generation: u64,
     retries: u32,
+    /// Empty when the regenerated chunk has no surface: the upload frees the old mesh.
     mesh: PackedMesh,
+}
+
+impl Upload {
+    fn bytes(&self) -> usize {
+        self.mesh.vertex_bytes() + self.mesh.index_bytes()
+    }
 }
 
 impl PartialEq for Upload {
@@ -96,6 +111,9 @@ struct Node {
     /// Compressed samples once generated; `None` while pending or when the key was classified
     /// as all air or all rock from its bounds.
     store: Option<ChunkStore>,
+    /// Every sample of a key classified as all air or all rock (exact, and no brush reaches it
+    /// because brushes stay inside every level's shell).
+    uniform: Option<Voxel>,
     mesh: Option<MeshHandle>,
     /// A job for the current generation is in flight.
     pending: bool,
@@ -133,6 +151,9 @@ pub struct WorldStats {
     pub rebase_ms_max: f64,
     pub edits: u64,
     pub edit_log_entries: usize,
+    /// Remeshes held until the rest of their edit's batch arrives.
+    pub edit_held: usize,
+    pub edits_rejected: u64,
     pub queued_peak: usize,
     pub stages: Vec<StageStats>,
     pub lod: LodStats,
@@ -145,10 +166,17 @@ pub struct World {
     jobs: JobSystem,
     lod: LodTree,
     nodes: HashMap<ChunkKey, Node>,
-    /// Every brush applied this session, in order. A generate or mesh job replays the brushes
-    /// whose bounds reach its samples, at its own level, so edits survive eviction and show at
-    /// every level (D16, D20).
-    edits: Arc<Vec<Brush>>,
+    /// Every brush applied this session. A generate or mesh job replays the brushes that reach
+    /// its samples, at its own level, so edits survive eviction and show at every level (D16, D20).
+    edits: EditLog,
+    batches: EditBatches<Upload>,
+    /// The union of the per level shells, which the octree covers.
+    shell_m: (f64, f64),
+    /// The intersection of the per level shells, inside which a brush must stay so every level
+    /// meshes it and classification stays exact.
+    edit_shell_m: (f64, f64),
+    frame: u64,
+    counts: Counts,
     /// The render origin in body fixed metres (D23).
     origin: DVec3,
     next_generation: u64,
@@ -156,9 +184,8 @@ pub struct World {
     rx: Receiver<Message>,
     uploads: BinaryHeap<Reverse<Upload>>,
     upload_seq: u64,
-    /// Meshes of chunks an edit emptied, freed at the next upload stage.
-    removed_meshes: Vec<MeshHandle>,
     last_pool_full_log: Option<Instant>,
+    last_edit_reject_log: Option<Instant>,
     stats: WorldStats,
 }
 
@@ -171,11 +198,26 @@ impl World {
         ));
         // The union of the per level shells is tighter than `shell_m`, which covers every level
         // the configuration range allows.
-        let shell = (0..config.lod_levels as u8)
+        let shells: Vec<(f64, f64)> = (0..config.lod_levels as u8)
             .map(|level| sampler.shell_at_m(level))
-            .fold((f64::INFINITY, 0.0f64), |(lo, hi), (a, b)| {
+            .collect();
+        let shell = shells
+            .iter()
+            .fold((f64::INFINITY, 0.0f64), |(lo, hi), &(a, b)| {
                 (lo.min(a), hi.max(b))
             });
+        let edit_shell = shells
+            .iter()
+            .fold((0.0f64, f64::INFINITY), |(lo, hi), &(a, b)| {
+                (lo.max(a), hi.min(b))
+            });
+        tracing::info!(
+            "shell {:.0} m to {:.0} m above the mean radius, editable {:.0} m to {:.0} m",
+            shell.0 - sampler.radius_m(),
+            shell.1 - sampler.radius_m(),
+            edit_shell.0 - sampler.radius_m(),
+            edit_shell.1 - sampler.radius_m()
+        );
         let lod = LodTree::new(LodParams::new(&config, shell));
         let (tx, rx) = channel();
         Self {
@@ -185,15 +227,20 @@ impl World {
             jobs,
             lod,
             nodes: HashMap::new(),
-            edits: Arc::new(Vec::new()),
+            edits: EditLog::default(),
+            batches: EditBatches::default(),
+            shell_m: shell,
+            edit_shell_m: edit_shell,
+            frame: 0,
+            counts: Counts::default(),
             origin: snap_to_voxel_grid(camera, config.voxel_size_m),
             next_generation: 1,
             tx,
             rx,
             uploads: BinaryHeap::new(),
             upload_seq: 0,
-            removed_meshes: Vec::new(),
             last_pool_full_log: None,
+            last_edit_reject_log: None,
             stats: WorldStats::default(),
         }
     }
@@ -246,9 +293,10 @@ impl World {
     pub fn is_settled(&self) -> bool {
         self.lod.is_settled()
             && self.uploads.is_empty()
+            && self.batches.is_empty()
             && self.jobs.queued_total() == 0
             && self.jobs.all_stats().iter().all(|s| s.running == 0)
-            && self.nodes.values().all(|n| !n.pending)
+            && self.counts.pending == 0
     }
 
     /// Runs the main thread part of the pipeline for one frame: the render origin, the octree,
@@ -256,6 +304,7 @@ impl World {
     pub fn update(&mut self, camera: WorldPos, renderer: &mut Renderer) {
         profiling::scope!("World::update");
         let start = Instant::now();
+        self.frame += 1;
         self.rebase_if_needed(camera.m, renderer);
         let lod_start = Instant::now();
         let update = self.lod.update(camera.m);
@@ -346,6 +395,7 @@ impl World {
             generation,
             token: CancelToken::new(),
             store: None,
+            uniform: None,
             mesh: None,
             pending: false,
             reported: false,
@@ -353,13 +403,21 @@ impl World {
             mask: 0,
             bytes: 0,
         };
-        if self.sampler.classify(key) == ChunkClass::Surface {
-            node.pending = true;
-            self.spawn_generate(key, generation, node.token.clone(), priority);
-        } else {
-            node.reported = true;
-            self.stats.classified_empty_total += 1;
-            self.lod.mark_ready(key);
+        match self.sampler.classify(key) {
+            ChunkClass::Surface => {
+                set_pending(&mut self.counts, &mut node, true);
+                self.spawn_generate(key, generation, node.token.clone(), priority);
+            }
+            class => {
+                node.uniform = Some(if class == ChunkClass::Air {
+                    Voxel::AIR
+                } else {
+                    Voxel::solid(Material::ROCK)
+                });
+                node.reported = true;
+                self.stats.classified_empty_total += 1;
+                self.lod.mark_ready(key);
+            }
         }
         self.nodes.insert(key, node);
     }
@@ -374,7 +432,7 @@ impl World {
         token: CancelToken,
         priority: Priority,
     ) {
-        let edits = self.edits.clone();
+        let edits = self.edits.for_key(key);
         let sampler = self.sampler.clone();
         let base_voxel_size_m = self.config.voxel_size_m;
         let tx = self.tx.clone();
@@ -400,6 +458,7 @@ impl World {
                 let _ = tx.send(Message::Generated {
                     key,
                     generation,
+                    priority,
                     store,
                     has_surface,
                     generate_ms: start.elapsed().as_secs_f64() * 1.0e3,
@@ -426,6 +485,7 @@ impl World {
                 Message::Generated {
                     key,
                     generation,
+                    priority,
                     store,
                     has_surface,
                     generate_ms,
@@ -443,14 +503,9 @@ impl World {
                     node.bytes = bytes;
                     node.store = Some(store);
                     if !has_surface {
-                        node.pending = false;
-                        if let Some(handle) = node.mesh.take() {
-                            self.removed_meshes.push(handle);
-                        }
-                        if !node.reported {
-                            node.reported = true;
-                            self.lod.mark_ready(key);
-                        }
+                        // No mesh job follows: an empty upload frees the old mesh and reports the
+                        // key, in step with the rest of an edit's batch.
+                        self.queue_upload(key, generation, priority, empty_mesh(key));
                     }
                 }
                 Message::Meshed {
@@ -468,91 +523,54 @@ impl World {
                     }
                     self.stats.meshed_total += 1;
                     self.stats.last_mesh_ms = mesh_ms;
-                    self.upload_seq += 1;
-                    self.uploads.push(Reverse(Upload {
-                        priority,
-                        seq: self.upload_seq,
-                        key,
-                        generation,
-                        retries: 0,
-                        mesh,
-                    }));
+                    self.queue_upload(key, generation, priority, mesh);
                 }
             }
         }
     }
 
-    /// Uploads queued meshes in priority order until the frame's byte budget is spent (at least
-    /// one mesh per frame so a mesh larger than the budget still lands).
+    /// Queues a result for upload, or holds it while its edit's batch waits for other keys.
+    fn queue_upload(
+        &mut self,
+        key: ChunkKey,
+        generation: u64,
+        priority: Priority,
+        mesh: PackedMesh,
+    ) {
+        self.upload_seq += 1;
+        let upload = Upload {
+            priority,
+            seq: self.upload_seq,
+            key,
+            generation,
+            retries: 0,
+            mesh,
+        };
+        if let Some(upload) = self.batches.arrive(key, upload) {
+            self.uploads.push(Reverse(upload));
+        }
+    }
+
+    /// Uploads every edit batch that completed this frame whole, whatever its size, so an edit's
+    /// levels change together; then queued meshes in priority order until the frame's byte budget
+    /// is spent (at least one mesh per frame so a mesh larger than the budget still lands).
     fn upload(&mut self, renderer: &mut Renderer) {
         profiling::scope!("World::upload");
-        for handle in self.removed_meshes.drain(..) {
-            renderer.free_mesh(handle);
-        }
         let start = Instant::now();
         let mut bytes = 0;
         let mut retry = Vec::new();
-        while let Some(Reverse(mut upload)) = self.uploads.pop() {
-            let size = upload.mesh.vertex_bytes() + upload.mesh.index_bytes();
-            if bytes > 0 && bytes + size > Budgets::UPLOAD_BYTES_PER_FRAME {
+        let mut released = Vec::new();
+        self.batches
+            .release(self.frame, EDIT_BATCH_MAX_FRAMES, &mut released);
+        for upload in released {
+            bytes += self.upload_one(upload, renderer, &mut retry);
+        }
+        while let Some(Reverse(upload)) = self.uploads.pop() {
+            if bytes > 0 && bytes + upload.bytes() > Budgets::UPLOAD_BYTES_PER_FRAME {
                 self.uploads.push(Reverse(upload));
                 break;
             }
-            let key = upload.key;
-            let Some(node) = self.nodes.get(&key) else {
-                continue;
-            };
-            if node.generation != upload.generation {
-                continue;
-            }
-            bytes += size;
-            let result = if upload.mesh.is_empty() {
-                None
-            } else {
-                let mesh = MeshUpload {
-                    vertices: &upload.mesh.vertices,
-                    indices: &upload.mesh.indices,
-                    regular_index_count: upload.mesh.regular_index_count,
-                    transition_index_counts: upload.mesh.transition_index_counts,
-                };
-                Some(renderer.upload_mesh(&mesh, self.placement(key, node)))
-            };
-            let Some(node) = self.nodes.get_mut(&key) else {
-                continue;
-            };
-            match result {
-                Some(Err(e)) => {
-                    let due = self
-                        .last_pool_full_log
-                        .is_none_or(|t| t.elapsed().as_secs_f64() > POOL_FULL_LOG_INTERVAL_S);
-                    if due {
-                        tracing::error!("mesh upload failed for {key:?}: {e}");
-                        self.last_pool_full_log = Some(Instant::now());
-                    }
-                    upload.retries += 1;
-                    if upload.retries == UPLOAD_RETRY_FRAMES {
-                        self.stats.upload_failures += 1;
-                    }
-                    retry.push(upload);
-                    continue;
-                }
-                Some(Ok(handle)) => {
-                    if let Some(old) = node.mesh.replace(handle) {
-                        renderer.free_mesh(old);
-                    }
-                    self.stats.uploaded_total += 1;
-                }
-                None => {
-                    if let Some(old) = node.mesh.take() {
-                        renderer.free_mesh(old);
-                    }
-                }
-            }
-            node.pending = false;
-            if !node.reported {
-                node.reported = true;
-                self.lod.mark_ready(key);
-            }
+            bytes += self.upload_one(upload, renderer, &mut retry);
         }
         for upload in retry {
             self.uploads.push(Reverse(upload));
@@ -562,24 +580,100 @@ impl World {
         self.stats.upload_ms_frame = start.elapsed().as_secs_f64() * 1.0e3;
     }
 
+    /// Uploads one result (an empty one frees the old mesh) and returns its bytes; a stale result
+    /// is dropped and a failed upload goes to `retry`.
+    fn upload_one(
+        &mut self,
+        mut upload: Upload,
+        renderer: &mut Renderer,
+        retry: &mut Vec<Upload>,
+    ) -> usize {
+        let key = upload.key;
+        let Some(node) = self.nodes.get(&key) else {
+            return 0;
+        };
+        if node.generation != upload.generation {
+            return 0;
+        }
+        let size = upload.bytes();
+        let result = if upload.mesh.is_empty() {
+            None
+        } else {
+            let mesh = MeshUpload {
+                vertices: &upload.mesh.vertices,
+                indices: &upload.mesh.indices,
+                regular_index_count: upload.mesh.regular_index_count,
+                transition_index_counts: upload.mesh.transition_index_counts,
+            };
+            Some(renderer.upload_mesh(&mesh, self.placement(key, node)))
+        };
+        let Some(node) = self.nodes.get_mut(&key) else {
+            return size;
+        };
+        let old = match result {
+            Some(Err(e)) => {
+                let due = self
+                    .last_pool_full_log
+                    .is_none_or(|t| t.elapsed().as_secs_f64() > POOL_FULL_LOG_INTERVAL_S);
+                if due {
+                    tracing::error!("mesh upload failed for {key:?}: {e}");
+                    self.last_pool_full_log = Some(Instant::now());
+                }
+                upload.retries += 1;
+                if upload.retries == UPLOAD_RETRY_FRAMES {
+                    self.stats.upload_failures += 1;
+                }
+                retry.push(upload);
+                return size;
+            }
+            Some(Ok(handle)) => {
+                self.stats.uploaded_total += 1;
+                set_mesh(&mut self.counts, node, Some(handle))
+            }
+            None => set_mesh(&mut self.counts, node, None),
+        };
+        if let Some(old) = old {
+            renderer.free_mesh(old);
+        }
+        set_pending(&mut self.counts, node, false);
+        if !node.reported {
+            node.reported = true;
+            self.lod.mark_ready(key);
+        }
+        size
+    }
+
     fn remove(&mut self, key: ChunkKey, renderer: &mut Renderer) {
-        if let Some(node) = self.nodes.remove(&key) {
+        if let Some(mut node) = self.nodes.remove(&key) {
             node.token.cancel();
-            if let Some(handle) = node.mesh {
+            set_pending(&mut self.counts, &mut node, false);
+            if let Some(handle) = set_mesh(&mut self.counts, &mut node, None) {
                 renderer.free_mesh(handle);
             }
             self.stats.voxel_bytes -= node.bytes;
+            self.batches.forget(key);
         }
     }
 
     fn refresh_stats(&mut self) {
+        if cfg!(debug_assertions) && self.frame.is_multiple_of(COUNTER_CHECK_FRAMES) {
+            let walked = Counts {
+                pending: self.nodes.values().filter(|n| n.pending).count(),
+                meshed: self.nodes.values().filter(|n| n.mesh.is_some()).count(),
+            };
+            debug_assert_eq!(
+                walked, self.counts,
+                "node counters out of step with the nodes"
+            );
+        }
         let s = &mut self.stats;
         s.nodes = self.nodes.len();
-        s.meshed = self.nodes.values().filter(|n| n.mesh.is_some()).count();
-        s.pending = self.nodes.values().filter(|n| n.pending).count();
+        s.meshed = self.counts.meshed;
+        s.pending = self.counts.pending;
         s.upload_queued = self.uploads.len();
         s.voxel_bytes_peak = s.voxel_bytes_peak.max(s.voxel_bytes);
         s.edit_log_entries = self.edits.len();
+        s.edit_held = self.batches.held();
         s.stages = self.jobs.all_stats();
         s.queued_peak = s.queued_peak.max(self.jobs.queued_total());
         s.lod = self.lod.stats();
@@ -595,15 +689,29 @@ impl World {
             ws.y.div_euclid(n),
             ws.z.div_euclid(n),
         );
+        let node = self.nodes.get(&key)?;
+        if let Some(voxel) = node.uniform {
+            return Some(voxel);
+        }
         let local = ws - key.as_ivec3() * n;
-        let store = self.nodes.get(&key)?.store.as_ref()?;
+        let store = node.store.as_ref()?;
         Some(store.get(local.x as isize, local.y as isize, local.z as isize))
     }
 
     /// Signed distance in metres at `p`, trilinear between the eight surrounding samples of the
     /// finest level resident there (the surface the mesher draws), or from the sampler beyond
-    /// the resident levels (edits ignored there).
+    /// the resident levels (edits ignored there). Outside the shell, which holds every surface
+    /// and every edit, the distance to the shell is the answer: a lower bound on the distance to
+    /// the surface that costs no sample, for picking and the fly clearance at altitude.
     pub fn distance_m_at(&self, p: DVec3) -> f64 {
+        let r = p.length();
+        let (inner, outer) = self.shell_m;
+        if r > outer {
+            return r - outer;
+        }
+        if r < inner {
+            return r - inner;
+        }
         for level in 0..=PICK_MAX_LEVEL {
             let voxel = self.config.level_voxel_size_m(level);
             let f = p / voxel;
@@ -672,45 +780,77 @@ impl World {
     }
 
     /// Appends the brush to the edit log and regenerates every resident chunk it reaches at any
-    /// level, plus the coarse chunks whose transition slabs it reaches (D22: a slab sample of key
-    /// `K` lies in the stored block of a child of `K` or of a face neighbour of `K`), at edit
-    /// priority. The old meshes stay drawn until the new ones upload. Returns how many chunks
-    /// regenerate.
+    /// level, plus the coarse chunks whose transition slabs it reaches, at edit priority. The old
+    /// meshes stay drawn until every new one has arrived, then all upload in one frame. A brush
+    /// that leaves the intersection of the level shells is rejected: outside it some level would
+    /// classify the edited chunk as empty and never mesh it. Returns how many chunks regenerate.
     pub fn apply_brush(&mut self, brush: &Brush) -> usize {
         profiling::scope!("World::apply_brush");
-        Arc::make_mut(&mut self.edits).push(*brush);
-        let mut keys = Vec::new();
-        for level in 0..self.config.lod_levels as u8 {
-            for key in brush.affected_chunks_at(&self.config, level) {
-                keys.push(key);
-                let parent = key.parent();
-                keys.push(parent);
-                keys.extend(Face::ALL.map(|face| parent.neighbour(face)));
+        if !self.brush_fits_shell(brush) {
+            self.stats.edits_rejected += 1;
+            let due = self
+                .last_edit_reject_log
+                .is_none_or(|t| t.elapsed().as_secs_f64() > POOL_FULL_LOG_INTERVAL_S);
+            if due {
+                let (inner, outer) = self.edit_shell_m;
+                tracing::warn!(
+                    "edit rejected: it leaves the editable shell {:.0} m to {:.0} m from the centre",
+                    inner,
+                    outer
+                );
+                self.last_edit_reject_log = Some(Instant::now());
             }
+            return 0;
         }
-        keys.sort();
-        keys.dedup();
+        let keys = self.edits.push(*brush, &self.config);
+        let mut batch = Vec::new();
         let mut changed = 0;
         for key in keys {
-            let Some(node) = self.nodes.get(&key) else {
+            let Some(node) = self.nodes.get_mut(&key) else {
                 continue;
             };
+            // A key classified empty stays exact: the brush lies inside its level's shell by more
+            // than the saturated band, so it changes none of the key's samples.
             if node.store.is_none() && !node.pending {
                 continue;
             }
-            let generation = self.take_generation();
+            let generation = self.next_generation;
+            self.next_generation += 1;
             let token = CancelToken::new();
-            if let Some(node) = self.nodes.get_mut(&key) {
-                node.token.cancel();
-                node.token = token.clone();
-                node.generation = generation;
-                node.pending = true;
+            node.token.cancel();
+            node.token = token.clone();
+            node.generation = generation;
+            set_pending(&mut self.counts, node, true);
+            // Only drawn keys can show a seam; a key not yet reported lands with its octree split.
+            if node.reported {
+                batch.push(key);
             }
             self.spawn_generate(key, generation, token, Priority::EDIT);
             changed += 1;
         }
+        self.batches.open(&batch, self.frame);
         self.stats.edits += 1;
         changed
+    }
+
+    /// True when the brush's shape padded by the level 0 saturated band lies inside every level's
+    /// shell.
+    fn brush_fits_shell(&self, brush: &Brush) -> bool {
+        let (inner, outer) = self.edit_shell_m;
+        let pad =
+            f64::from(i8::MAX) / f64::from(DISTANCE_UNITS_PER_VOXEL) * self.config.voxel_size_m;
+        let (nearest, farthest) = match brush.shape {
+            BrushShape::Sphere { centre, radius_m } => {
+                let r = centre.m.length();
+                (r - radius_m, r + radius_m)
+            }
+            BrushShape::Box { min, max } => {
+                let nearest = DVec3::ZERO.clamp(min.m, max.m).length();
+                let farthest = min.m.abs().max(max.m.abs()).length();
+                (nearest, farthest)
+            }
+        };
+        nearest - pad >= inner && farthest + pad <= outer
     }
 
     /// Clears the peak values so a measurement window reports only its own peaks.
@@ -730,9 +870,41 @@ impl World {
         for key in keys {
             self.remove(key, renderer);
         }
-        for handle in self.removed_meshes.drain(..) {
-            renderer.free_mesh(handle);
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Counts {
+    pending: usize,
+    meshed: usize,
+}
+
+/// Sets `node.pending`, keeping the world's pending count in step.
+fn set_pending(counts: &mut Counts, node: &mut Node, pending: bool) {
+    if node.pending != pending {
+        node.pending = pending;
+        if pending {
+            counts.pending += 1;
+        } else {
+            counts.pending -= 1;
         }
+    }
+}
+
+/// Replaces `node.mesh`, keeping the world's meshed count in step; returns the old handle.
+fn set_mesh(counts: &mut Counts, node: &mut Node, mesh: Option<MeshHandle>) -> Option<MeshHandle> {
+    let old = std::mem::replace(&mut node.mesh, mesh);
+    counts.meshed = counts.meshed + usize::from(node.mesh.is_some()) - usize::from(old.is_some());
+    old
+}
+
+fn empty_mesh(key: ChunkKey) -> PackedMesh {
+    PackedMesh {
+        key,
+        vertices: Vec::new(),
+        indices: Vec::new(),
+        regular_index_count: 0,
+        transition_index_counts: [0; 6],
     }
 }
 
@@ -744,7 +916,7 @@ struct MeshJob {
     priority: Priority,
     chunk: Chunk,
     sampler: Arc<PlanetSampler>,
-    edits: Arc<Vec<Brush>>,
+    edits: Arc<[Brush]>,
     tx: Sender<Message>,
 }
 
