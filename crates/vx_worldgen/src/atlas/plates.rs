@@ -684,9 +684,9 @@ pub(crate) fn crust_and_uplift(
     let boundary: Vec<u8> = fields.iter().map(|f| f.3).collect();
     let mut interior: Vec<f64> = fields.iter().map(|f| f.5).collect();
     let mut subsidence_m: Vec<f64> = fields.iter().map(|f| f.6).collect();
-    // The nearest boundary switches along lines inside a plate; smoothing over a fixed distance
-    // (passes in proportion to the cells) hides them.
-    let passes = (graph.cells / 128).max(1);
+    // The nearest boundary switches along lines inside a plate; smoothing hides them. The passes
+    // grow with the cells up to the design default's, so finer grids stay affordable.
+    let passes = (graph.cells / 128).clamp(1, 4);
     graph.smooth(&mut crust, 3 * passes, 0.5, None, threads);
     graph.smooth(&mut uplift, 2 * passes, 0.5, None, threads);
     graph.smooth(&mut interior, 2 * passes, 0.5, None, threads);
