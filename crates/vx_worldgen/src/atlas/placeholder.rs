@@ -145,6 +145,9 @@ pub(crate) fn noise_reach_m(terrain: &TerrainParams, roughness: f32) -> f32 {
 /// equalises the nodes that cube edges share, fills the ghost rings, builds the elevation mips,
 /// the river lists of every cell and the surface range pyramid (with the carve of the rivers
 /// and the noise reach), and the GPU water layers. Shared by the placeholder and the pipeline.
+///
+/// `biome` has the layout of [`FaceGrids::data`] (`6 (n + 3)^2` entries). The climate comes from
+/// `Climate::compute` and the biome ids from `biomes::classify`, both on the final elevation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish(
     seed: u64,
@@ -235,8 +238,6 @@ pub(crate) fn finish(
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::FRAC_PI_2;
-
     use glam::DVec3;
     use vx_core::AtlasParams;
 
@@ -283,6 +284,31 @@ mod tests {
                     depth_m,
                 })
                 .collect(),
+        }
+    }
+
+    #[test]
+    fn odd_and_tiny_grid_sizes_work_end_to_end() {
+        for n in [2u32, 3, 5, 9, 21] {
+            let p = params(n);
+            let atlas = PlanetAtlas::placeholder(1, &p);
+            assert_eq!(atlas.cells_per_face(), n);
+            let mut bytes = Vec::new();
+            atlas.write_to(&mut bytes).unwrap();
+            let back = PlanetAtlas::read_from(&mut bytes.as_slice(), atlas.key()).unwrap();
+            assert!(back == atlas, "round trip at {n} cells");
+            let stats = atlas.stats();
+            assert!(
+                stats.land_fraction > 0.0 && stats.land_fraction < 1.0,
+                "{stats:?}"
+            );
+            let d = DVec3::new(0.2, -0.5, 0.7);
+            let s = atlas.sample(d);
+            assert!(s.elevation_m.is_finite());
+            assert!(atlas.nearest_land(d, 0.0).is_finite());
+            let (lo, hi) = atlas.global_bounds_m();
+            assert!(lo < hi);
+            assert!(refinish(&atlas, &p, Vec::new()) == atlas);
         }
     }
 
@@ -387,13 +413,36 @@ mod tests {
         assert!(f64::from(lo) < s.min_elevation_m && f64::from(hi) > s.max_elevation_m);
     }
 
+    /// An atlas of flat high ground at 1,000 m with no noise reach beyond the plains share, so
+    /// the bounds show nothing but the rivers.
+    fn flat_atlas(base: &PlanetAtlas, p: &PlanetParams, rivers: Vec<River>) -> PlanetAtlas {
+        let n = base.cells;
+        finish(
+            2,
+            p,
+            base.radius_m,
+            n,
+            FaceGrids::new(n, 1000.0),
+            FaceGrids::new(n, PlanetAtlas::NO_WATER),
+            FaceGrids::new(n, 0.0),
+            base.hardness.clone(),
+            base.temperature.clone(),
+            base.moisture.clone(),
+            base.coast_distance.clone(),
+            vec![Biome::Temperate as u8; base.biome.len()],
+            rivers,
+            0,
+        )
+    }
+
     #[test]
     fn rivers_widen_the_bounds_downwards_and_list_the_cells_their_valley_crosses() {
         let p = params(64);
-        let base = PlanetAtlas::placeholder(2, &p);
+        let template = PlanetAtlas::placeholder(2, &p);
+        let base = flat_atlas(&template, &p, Vec::new());
         assert!(base.river_cell_offsets.is_empty());
         let river = straight_river(0.1, 12, 0.01, 1_000.0, 30.0);
-        let atlas = refinish(&base, &p, vec![river.clone()]);
+        let atlas = flat_atlas(&template, &p, vec![river.clone()]);
         let n = atlas.cells as i32;
         // The river runs along face 0; its segments are listed in the cells around them and
         // nowhere far away.
@@ -421,29 +470,33 @@ mod tests {
             total >= 11,
             "every segment lists at least its own cell: {total}"
         );
-        // The bounds below a river's cells reach the channel floor; cells away from it keep the
-        // bounds of the riverless atlas.
-        let (lo, _) = atlas.bounds_m(face, 0, ci, cj);
-        let (base_lo, _) = base.bounds_m(face, 0, ci, cj);
+        // Over flat ground the bounds of a listed cell reach the channel floor less the noise
+        // reach, and cells away from the river keep the bounds of the riverless atlas.
+        let reach = noise_reach_m(&p.terrain, 0.0);
+        let (base_lo, base_hi) = base.bounds_m(face, 0, ci, cj);
+        assert_eq!((base_lo, base_hi), (1000.0 - reach, 1000.0 + reach));
+        let (lo, hi) = atlas.bounds_m(face, 0, ci, cj);
         let floor = river.points[5].level_m - river.points[5].depth_m;
-        let reach = noise_reach_m(&p.terrain, atlas.roughness.get(face, ci, cj));
-        assert!(
-            lo <= floor - reach.min(1.0) || lo <= base_lo,
-            "{lo} {floor} {base_lo}"
+        assert!(lo <= floor - reach, "{lo} {floor} {reach}");
+        assert!(lo < base_lo - 800.0);
+        assert_eq!(hi, base_hi);
+        let far = (ci + 30).min(n - 1);
+        assert_eq!(
+            atlas.bounds_m(face, 0, far, cj),
+            base.bounds_m(face, 0, far, cj)
         );
-        assert!(lo <= base_lo);
-        let (far_lo, far_hi) = atlas.bounds_m(face, 0, (ci + 30).min(n - 1), cj);
-        let (base_far_lo, base_far_hi) = base.bounds_m(face, 0, (ci + 30).min(n - 1), cj);
-        assert_eq!((far_lo, far_hi), (base_far_lo, base_far_hi));
-        // A deep channel in a high valley pulls the bounds down to its floor.
+        // The coarser levels and the global bounds carry the channel too.
+        assert!(atlas.bounds_m(face, 3, ci >> 3, cj >> 3).0 <= lo);
+        assert!(atlas.global_bounds_m().0 <= floor - reach);
+        // A deep channel below the sea level pulls the bounds down to its floor.
         let mut deep = river.clone();
         for point in &mut deep.points {
             point.depth_m = 400.0;
             point.level_m = -900.0;
         }
-        let deep_atlas = refinish(&base, &p, vec![deep]);
+        let deep_atlas = flat_atlas(&template, &p, vec![deep]);
         let (deep_lo, _) = deep_atlas.bounds_m(face, 0, ci, cj);
-        assert!(deep_lo <= -1300.0 - reach, "{deep_lo}");
+        assert_eq!(deep_lo, -1300.0 - reach);
     }
 
     #[test]
@@ -537,7 +590,6 @@ mod tests {
             (stats.land_fraction - (1.0 - p.atlas.ocean_fraction)).abs() < 0.03,
             "{stats:?}"
         );
-        let _ = FRAC_PI_2;
     }
 
     /// Prints the land moisture deciles and the biome shares of the placeholder, for tuning the
@@ -632,6 +684,27 @@ mod tests {
         let again = refinish(&base, &p, Vec::new());
         println!("finish at 512 cells without rivers: {:?}", t.elapsed());
         assert!(again == base);
+        let small = params(64);
+        let t = Instant::now();
+        let _ = PlanetAtlas::placeholder(1, &small);
+        println!("placeholder at 64 cells: {:?}", t.elapsed());
+        let dir = std::env::temp_dir().join(format!("vx_atlas_bench_{}", std::process::id()));
+        let progress = super::super::AtlasProgress::default();
+        let (built, first) = PlanetAtlas::load_or_build(Some(&dir), 1, &p, 7, &progress);
+        let file = std::fs::metadata(super::super::file::cache_path(&dir, built.key())).unwrap();
+        println!(
+            "load_or_build at 512 cells: build {:.0} ms (cached {}), file {} bytes",
+            first.total_ms,
+            first.cached,
+            file.len()
+        );
+        let (loaded, second) = PlanetAtlas::load_or_build(Some(&dir), 1, &p, 7, &progress);
+        println!(
+            "load_or_build at 512 cells: load {:.0} ms (cached {})",
+            second.total_ms, second.cached
+        );
+        assert!(second.cached && loaded == built);
+        let _ = std::fs::remove_dir_all(&dir);
         let mut bytes = Vec::new();
         let t = Instant::now();
         with_rivers.write_to(&mut bytes).unwrap();

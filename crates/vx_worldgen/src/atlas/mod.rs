@@ -28,12 +28,11 @@ use glam::DVec3;
 use vx_core::PlanetParams;
 
 use crate::cubemap::{
-    CubeFace, face_axes, face_of, gnomonic_from_grid, grid_from_gnomonic, map_inv_denominator,
+    CubeFace, face_of, gnomonic_from_grid, grid_from_gnomonic, map_inv_denominator,
     node_direction_from, node_grid_coordinate,
 };
 
 pub(crate) use pyramid::FaceGrids;
-use pyramid::NodeIdentity;
 
 /// Bumped whenever the pipeline changes what it writes, so cached files of an older pipeline are
 /// rebuilt (D31).
@@ -479,7 +478,21 @@ impl PlanetAtlas {
         let n = self.cells as i32;
         let (home, x, y) = locate(p);
         let (ci, cj) = self.elevation.nearest_node(x, y);
-        let min_step = NEAREST_RING_STEP * std::f64::consts::FRAC_PI_2 / f64::from(n);
+        // Nodes of a ring step are at least this fraction of the mean node spacing apart, with
+        // margin for the sheared cells near the cube corners.
+        const RING_STEP: f64 = 0.5;
+        // A lower bound of the distance from `p` to any direction on `face`: how far `p` lies
+        // outside the four planes that bound the face's pyramid.
+        fn face_distance_bound(face: CubeFace, p: DVec3) -> f64 {
+            let (major, sign, u, v) = crate::cubemap::face_axes(face);
+            let m = sign * p[major];
+            let outside = |t: f64| (-t * std::f64::consts::FRAC_1_SQRT_2).max(0.0);
+            outside(m - p[u])
+                .max(outside(m + p[u]))
+                .max(outside(m - p[v]))
+                .max(outside(m + p[v]))
+        }
+        let min_step = RING_STEP * std::f64::consts::FRAC_PI_2 / f64::from(n);
         let mut best = (f64::MAX, p);
         let visit = |best: &mut (f64, DVec3), face: CubeFace, i: i32, j: i32| {
             if f64::from(self.elevation.get(face, i, j)) <= above_m {
@@ -537,7 +550,7 @@ impl PlanetAtlas {
     }
 
     pub fn stats(&self) -> AtlasStats {
-        let identity = NodeIdentity::new(self.cells);
+        let identity = pyramid::NodeIdentity::new(self.cells);
         let total = identity.vertex_count();
         let mut land = 0usize;
         let mut min = f64::MAX;
@@ -556,7 +569,7 @@ impl PlanetAtlas {
         let total_f = total.max(1) as f64;
         AtlasStats {
             land_fraction: land as f64 / total_f,
-            continents: self.count_continents(&identity),
+            continents: self.count_continents(),
             rivers: self.rivers.len(),
             lakes: self.lakes,
             min_elevation_m: min,
@@ -567,7 +580,8 @@ impl PlanetAtlas {
 
     /// Connected components of land nodes (four neighbours within a face, faces joined through
     /// the shared edge vertices) over 1 % of the vertices, by a union find in vertex order.
-    fn count_continents(&self, identity: &NodeIdentity) -> usize {
+    fn count_continents(&self) -> usize {
+        let identity = pyramid::NodeIdentity::new(self.cells);
         let n = self.cells as i32;
         let total = identity.vertex_count();
         let land = |slot: usize| self.elevation.data[identity.data_index(slot)] > 0.0;
@@ -610,22 +624,6 @@ impl PlanetAtlas {
         }
         sizes.iter().filter(|&&s| s as usize * 100 > total).count()
     }
-}
-
-/// How much of the mean node spacing one ring step of [`PlanetAtlas::nearest_land`] is assumed
-/// to span at least, with margin for the sheared cells near the cube corners.
-const NEAREST_RING_STEP: f64 = 0.5;
-
-/// A lower bound of the distance from the unit direction `p` to any direction on `face`: how far
-/// `p` lies outside the four planes that bound the face's pyramid.
-fn face_distance_bound(face: CubeFace, p: DVec3) -> f64 {
-    let (major, sign, u, v) = face_axes(face);
-    let m = sign * p[major];
-    let outside = |t: f64| (-t * std::f64::consts::FRAC_1_SQRT_2).max(0.0);
-    outside(m - p[u])
-        .max(outside(m + p[u]))
-        .max(outside(m - p[v]))
-        .max(outside(m + p[v]))
 }
 
 /// The face and gnomonic coordinates of `dir`.

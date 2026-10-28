@@ -776,6 +776,52 @@ mod tests {
     }
 
     #[test]
+    fn the_ends_of_every_range_stay_finite_and_bounded() {
+        let none = |n| FaceGrids::new(n, PlanetAtlas::NO_WATER);
+        for n in [2u32, 3, 5, 16] {
+            let elevation = field(n, |d| {
+                if d.x * 3.0 + d.y * 0.5 > 0.3 {
+                    (d.z * 4000.0) as f32 + 10.0
+                } else {
+                    -500.0
+                }
+            });
+            let all_land = field(n, |d| 1.0 + (d.x * 100.0) as f32);
+            let all_sea = field(n, |_| -10.0);
+            for (equator, pole, lapse, range_km, radius_km) in [
+                (30.0, -25.0, 6.5, 600.0, 600.0),
+                (100.0, 100.0, 0.0, 1.0, 10.0),
+                (-150.0, -150.0, 20.0, 100_000.0, 6000.0),
+                (100.0, -150.0, 20.0, 1.0, 600.0),
+            ] {
+                let mut p = params(n.max(64));
+                p.atlas.equator_temperature_c = equator;
+                p.atlas.pole_temperature_c = pole;
+                p.atlas.lapse_rate_c_per_km = lapse;
+                p.atlas.moisture_range_km = range_km;
+                p.radius_km = radius_km;
+                for e in [&elevation, &all_land, &all_sea] {
+                    let c = Climate::compute(e, &none(n), &[], &p, 1);
+                    for (name, grid, lo, hi) in [
+                        ("temperature", &c.temperature, -400.0, 300.0),
+                        ("moisture", &c.moisture, 0.0, 1.0),
+                        ("coast distance", &c.coast_distance, 0.0, 1e8),
+                    ] {
+                        let id = NodeIdentity::new(n);
+                        for slot in 0..id.vertex.len() {
+                            let v = grid.data[id.data_index(slot)];
+                            assert!(
+                                v.is_finite() && (lo..=hi).contains(&v),
+                                "n {n} {name} {v} for {equator} {pole} {lapse} {range_km}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn climate_is_deterministic_and_equal_across_shared_edges() {
         let n = 32;
         let p = params(n);

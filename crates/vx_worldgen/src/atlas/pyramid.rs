@@ -799,6 +799,57 @@ mod tests {
     }
 
     #[test]
+    fn ghosts_equal_the_neighbouring_faces_interpolant_at_the_ghost_direction() {
+        // The ghost value is the neighbouring face's Catmull-Rom interpolant from its interior
+        // nodes. Evaluating the public interpolant on a copy whose own ghost ring repeats the
+        // edge nodes (the clamp that building the ghosts applies) must agree to rounding.
+        let n = 24u32;
+        let mut g = FaceGrids::new(n, 0.0);
+        for face in 0..6u8 {
+            for j in 0..=n as i32 {
+                for i in 0..=n as i32 {
+                    let h = crate::seed::splitmix64(
+                        (face as u64) << 40 | ((i + 2) as u64) << 20 | (j + 2) as u64,
+                    );
+                    g.set(face, i, j, (h & 0xffff) as f32 / 65535.0 * 100.0);
+                }
+            }
+        }
+        let mut clamped = g.clone();
+        let m = n as i32;
+        for face in 0..6u8 {
+            for k in -1..=m + 1 {
+                let c = k.clamp(0, m);
+                clamped.set(face, k, -1, g.get(face, c, 0));
+                clamped.set(face, k, m + 1, g.get(face, c, m));
+                clamped.set(face, -1, k, g.get(face, 0, c));
+                clamped.set(face, m + 1, k, g.get(face, m, c));
+            }
+        }
+        g.fill_ghosts();
+        let mut checked = 0;
+        for face in 0..6u8 {
+            for (gi, gj) in ghost_ring(m) {
+                let d = node_direction(face, m, gi, gj);
+                let (other, x, y) = locate(d);
+                if other == face {
+                    continue;
+                }
+                let want = clamped.interpolate(other, x, y);
+                let got = f64::from(g.get(face, gi, gj));
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "face {face} ghost ({gi}, {gj}): {got} vs {want}"
+                );
+                // The ghost holds the f32 rounding of that interpolant exactly.
+                assert_eq!(g.get(face, gi, gj), want as f32);
+                checked += 1;
+            }
+        }
+        assert!(checked > 6 * 4 * m as usize / 2, "{checked}");
+    }
+
+    #[test]
     fn bounds_contain_every_interpolated_value() {
         let n = 16;
         let mut g = FaceGrids::new(n, 0.0);
