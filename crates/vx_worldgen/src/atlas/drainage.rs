@@ -1,11 +1,11 @@
 //! The final surface (D31): the sea level at the `ocean_fraction` quantile, the land scaled to
 //! `relief_m` and the sea floor to a mean depth of `ocean_depth_m`, lakes from the fill level, the
-//! drainage network on the filled surface, the distance to the coast and the roughness channel.
+//! drainage network on the filled surface and the roughness channel.
 
 use vx_core::PlanetParams;
 
 use super::erosion::{Network, network, priority_flood};
-use super::graph::{NONE, SphereGraph, distances_from, par_chunks};
+use super::graph::{NONE, SphereGraph, par_chunks};
 use super::plates::{fbm4, for_lanes};
 use crate::seed::derive_seed;
 use crate::simplex::LANES;
@@ -32,8 +32,6 @@ pub(crate) struct Surface {
     /// Water level per lake id.
     pub(crate) lake_level_m: Vec<f64>,
     pub(crate) network: Network,
-    /// Distance to the nearest sea vertex along the graph, 0 on the sea.
-    pub(crate) coast_m: Vec<f64>,
 }
 
 /// The value at or under which `round(fraction * len)` (at least one) of `values` lie.
@@ -53,7 +51,6 @@ pub(crate) fn finalise(
     threads: usize,
 ) -> Surface {
     let atlas = &params.atlas;
-    let count = graph.len();
 
     let sea_level = quantile_level(&h, atlas.ocean_fraction);
     for x in &mut h {
@@ -83,17 +80,6 @@ pub(crate) fn finalise(
     let fill = priority_flood(graph, &h, &sea);
     let (lake, lake_level_m) = lakes(graph, &mut h, &fill, &sea);
     let network = network(graph, &fill, &sea, threads);
-
-    let coast_sources: Vec<u32> = (0..count)
-        .filter(|&v| sea[v] && graph.neighbours_of(v).0.iter().any(|&u| !sea[u as usize]))
-        .map(|v| v as u32)
-        .collect();
-    let (mut coast_m, _) = distances_from(graph, &coast_sources, f64::INFINITY, |_, b| !sea[b]);
-    for (c, &s) in coast_m.iter_mut().zip(&sea) {
-        if s || !c.is_finite() {
-            *c = if s { 0.0 } else { graph.radius_m };
-        }
-    }
     Surface {
         elevation: h,
         sea,
@@ -101,7 +87,6 @@ pub(crate) fn finalise(
         lake,
         lake_level_m,
         network,
-        coast_m,
     }
 }
 

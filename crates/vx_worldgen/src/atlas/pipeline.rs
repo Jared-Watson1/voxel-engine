@@ -9,7 +9,7 @@ use vx_core::PlanetParams;
 
 use super::drainage::{self, Surface, quantile_level};
 use super::erosion::{self, ErosionSettings};
-use super::graph::{NONE, SphereGraph, par_chunks};
+use super::graph::{NONE, SphereGraph, distances_from, par_chunks};
 use super::placeholder::{self, biome_of};
 use super::{
     AtlasProgress, AtlasReport, AtlasStage, Biome, FaceGrids, PlanetAtlas, locate, plates, rivers,
@@ -156,25 +156,26 @@ fn build(
     progress.set(AtlasStage::Climate, 0);
     let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
     let elevation = graph.to_face_grids(&to_f32(&surface.elevation), 0.0, threads);
-    let coast = graph.to_face_grids(&to_f32(&surface.coast_m), 0.0, threads);
-    let (temperature, moisture) = {
+    let water_level = graph.to_face_grids(&water_levels(&surface), PlanetAtlas::NO_WATER, threads);
+    // Climate and biomes: a latitude stand in with the shape of M3 workstream A2's
+    // `climate::Climate::compute(&elevation, &water_level, &rivers, params, seed)` and
+    // `biomes::classify(&elevation, &temperature, &moisture, params)`, which replace these calls.
+    let climate = {
         profiling::scope!("atlas climate");
-        interim_climate(&elevation, &coast, params, threads)
+        InterimClimate::compute(&graph, &surface, &elevation, params, threads)
     };
     end_stage(AtlasStage::Climate, &mut lap);
 
     progress.set(AtlasStage::Biomes, 0);
     let biome = {
         profiling::scope!("atlas biomes");
-        interim_biomes(&elevation, &temperature, &moisture, params)
+        interim_biomes(&elevation, &climate.temperature, &climate.moisture, params)
     };
     end_stage(AtlasStage::Biomes, &mut lap);
 
     progress.set(AtlasStage::Finishing, 0);
     let atlas = {
         profiling::scope!("atlas finish");
-        let water = water_levels(&surface);
-        let water_level = graph.to_face_grids(&water, PlanetAtlas::NO_WATER, threads);
         let roughness = graph.to_face_grids(&to_f32(&roughness), 0.0, threads);
         let hardness = graph.to_face_grids(&to_f32(&fields.hardness), 0.0, threads);
         let lakes = surface.lake_level_m.len();
@@ -189,9 +190,9 @@ fn build(
             water_level,
             roughness,
             hardness,
-            temperature,
-            moisture,
-            coast,
+            climate.temperature,
+            climate.moisture,
+            climate.coast_distance,
             biome,
             rivers,
             lakes,
@@ -225,50 +226,85 @@ fn water_levels(surface: &Surface) -> Vec<f32> {
         .collect()
 }
 
-/// Temperature and moisture from the latitude, the lapse rate and the distance to the coast, on
-/// the interior nodes of the face grids. A stand in until M3 workstream A2's climate stage
-/// (temperature with noise, upwind moisture with rain shadow) replaces it.
-fn interim_climate(
-    elevation: &FaceGrids,
-    coast: &FaceGrids,
-    params: &PlanetParams,
-    threads: usize,
-) -> (FaceGrids, FaceGrids) {
-    let a = &params.atlas;
-    let n = elevation.cells as i32;
-    let mut temperature = FaceGrids::new(elevation.cells, 0.0);
-    let mut moisture = FaceGrids::new(elevation.cells, 1.0);
-    let stride = elevation.stride();
-    let face_len = stride * stride;
-    let range_m = a.moisture_range_km * 1000.0;
-    for (grid, is_temperature) in [(&mut temperature, true), (&mut moisture, false)] {
-        par_chunks(threads.min(6), &mut grid.data, face_len, |start, out| {
-            for (fo, data) in out.chunks_mut(face_len).enumerate() {
-                let face = (start / face_len + fo) as u8;
-                for j in 0..=n {
-                    for i in 0..=n {
-                        let d = super::node_direction(face, n, i, j);
-                        let e = f64::from(elevation.get(face, i, j));
-                        let lat_sin = d.y.clamp(-1.0, 1.0);
-                        let cos2 = 1.0 - lat_sin * lat_sin;
-                        let k = (j + 1) as usize * stride + (i + 1) as usize;
-                        data[k] = if is_temperature {
-                            let sea_level_c = a.pole_temperature_c
-                                + (a.equator_temperature_c - a.pole_temperature_c) * cos2;
-                            (sea_level_c - a.lapse_rate_c_per_km * e.max(0.0) / 1000.0) as f32
-                        } else if e <= 0.0 {
-                            1.0
-                        } else {
-                            let band = 0.35 + 0.65 * cos2 * (1.0 - 0.5 * lat_sin.abs());
-                            let inland = f64::from(coast.get(face, i, j)) / range_m;
-                            (band * (0.45 + 0.55 / (1.0 + inland))).clamp(0.0, 1.0) as f32
-                        };
+/// The latitude climate standing in for M3 workstream A2's climate stage, in its layout (interior
+/// nodes set, ghosts left for `finish`).
+struct InterimClimate {
+    temperature: FaceGrids,
+    moisture: FaceGrids,
+    coast_distance: FaceGrids,
+}
+
+impl InterimClimate {
+    /// Temperature from the latitude and the lapse rate, moisture from the latitude and the
+    /// distance to the coast (along the graph from the sea vertices).
+    fn compute(
+        graph: &SphereGraph,
+        surface: &Surface,
+        elevation: &FaceGrids,
+        params: &PlanetParams,
+        threads: usize,
+    ) -> Self {
+        let sea = &surface.sea;
+        let sources: Vec<u32> = (0..graph.len())
+            .filter(|&v| sea[v] && graph.neighbours_of(v).0.iter().any(|&u| !sea[u as usize]))
+            .map(|v| v as u32)
+            .collect();
+        let (dist, _) = distances_from(graph, &sources, f64::INFINITY, |_, b| !sea[b]);
+        let coast: Vec<f32> = dist
+            .iter()
+            .zip(sea)
+            .map(|(&d, &s)| {
+                if s {
+                    0.0
+                } else if d.is_finite() {
+                    d as f32
+                } else {
+                    graph.radius_m as f32
+                }
+            })
+            .collect();
+        let coast_distance = graph.to_face_grids(&coast, 0.0, threads);
+
+        let a = &params.atlas;
+        let n = elevation.cells as i32;
+        let mut temperature = FaceGrids::new(elevation.cells, 0.0);
+        let mut moisture = FaceGrids::new(elevation.cells, 1.0);
+        let stride = elevation.stride();
+        let face_len = stride * stride;
+        let range_m = a.moisture_range_km * 1000.0;
+        for (grid, is_temperature) in [(&mut temperature, true), (&mut moisture, false)] {
+            par_chunks(threads.min(6), &mut grid.data, face_len, |start, out| {
+                for (fo, data) in out.chunks_mut(face_len).enumerate() {
+                    let face = (start / face_len + fo) as u8;
+                    for j in 0..=n {
+                        for i in 0..=n {
+                            let d = super::node_direction(face, n, i, j);
+                            let e = f64::from(elevation.get(face, i, j));
+                            let lat_sin = d.y.clamp(-1.0, 1.0);
+                            let cos2 = 1.0 - lat_sin * lat_sin;
+                            let k = (j + 1) as usize * stride + (i + 1) as usize;
+                            data[k] = if is_temperature {
+                                let sea_level_c = a.pole_temperature_c
+                                    + (a.equator_temperature_c - a.pole_temperature_c) * cos2;
+                                (sea_level_c - a.lapse_rate_c_per_km * e.max(0.0) / 1000.0) as f32
+                            } else if e <= 0.0 {
+                                1.0
+                            } else {
+                                let band = 0.35 + 0.65 * cos2 * (1.0 - 0.5 * lat_sin.abs());
+                                let inland = f64::from(coast_distance.get(face, i, j)) / range_m;
+                                (band * (0.45 + 0.55 / (1.0 + inland))).clamp(0.0, 1.0) as f32
+                            };
+                        }
                     }
                 }
-            }
-        });
+            });
+        }
+        Self {
+            temperature,
+            moisture,
+            coast_distance,
+        }
     }
-    (temperature, moisture)
 }
 
 /// Biome ids in the ghost inclusive face grid layout from the placeholder's table (A2 replaces

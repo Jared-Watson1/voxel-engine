@@ -19,10 +19,9 @@
 //! All loops run in vertex or stack order; the receivers, the sea uplift and the diffusion are
 //! parallel over fixed index ranges (rule 2).
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, VecDeque};
+use std::collections::VecDeque;
 
-use super::graph::{NONE, SphereGraph, order_key, par_chunks};
+use super::graph::{NONE, RadixHeap, SphereGraph, order_key, par_chunks};
 use super::plates::CrustFields;
 use super::{AtlasProgress, AtlasStage};
 
@@ -66,13 +65,13 @@ pub(crate) fn priority_flood(graph: &SphereGraph, h: &[f64], sea: &[bool]) -> Ve
     let count = graph.len();
     let mut fill = vec![0.0f64; count];
     let mut closed = sea.to_vec();
-    let mut heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::new();
+    let mut heap = RadixHeap::default();
     let mut pit: VecDeque<u32> = VecDeque::new();
     for v in 0..count {
         if sea[v] {
             let (nbrs, _) = graph.neighbours_of(v);
             if nbrs.iter().any(|&u| !sea[u as usize]) {
-                heap.push(Reverse((order_key(0.0), v as u32)));
+                heap.push(order_key(0.0), v as u32);
             }
         }
     }
@@ -84,13 +83,13 @@ pub(crate) fn priority_flood(graph: &SphereGraph, h: &[f64], sea: &[bool]) -> Ve
         if !closed[lowest] {
             closed[lowest] = true;
             fill[lowest] = h[lowest];
-            heap.push(Reverse((order_key(h[lowest]), lowest as u32)));
+            heap.push(order_key(h[lowest]), lowest as u32);
         }
     }
     loop {
         let c = if let Some(c) = pit.pop_front() {
             c as usize
-        } else if let Some(Reverse((_, c))) = heap.pop() {
+        } else if let Some((_, c)) = heap.pop() {
             c as usize
         } else {
             break;
@@ -108,7 +107,7 @@ pub(crate) fn priority_flood(graph: &SphereGraph, h: &[f64], sea: &[bool]) -> Ve
                 pit.push_back(u as u32);
             } else {
                 fill[u] = h[u];
-                heap.push(Reverse((order_key(h[u]), u as u32)));
+                heap.push(order_key(h[u]), u as u32);
             }
         }
     }

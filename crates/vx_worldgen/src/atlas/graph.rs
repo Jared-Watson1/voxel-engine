@@ -4,9 +4,6 @@
 //! order), the distance to each neighbour and the area each vertex stands for. Also the scoped
 //! thread helpers and the graph searches the pipeline stages share.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
 use glam::DVec3;
 
 use crate::cubemap::{gnomonic_from_grid, node_direction_from};
@@ -371,15 +368,76 @@ impl SphereGraph {
 }
 
 /// A key whose unsigned order is the numeric order of `x` (for any finite or infinite `x`), so
-/// heaps order floats by their bits with ties broken by vertex index.
+/// the radix heap orders floats by their bits.
 #[inline(always)]
 pub(crate) fn order_key(x: f64) -> u64 {
     let b = x.to_bits();
     if b >> 63 == 1 { !b } else { b | (1 << 63) }
 }
 
-/// Distances from a set of source vertices along the graph (multi source Dijkstra with ties broken
-/// by vertex index), not beyond `max_m`, crossing only edges `passable(from, to)` allows. Returns
+/// A monotone priority queue of (key, vertex) for searches whose pushed keys are never below the
+/// last popped key (Dijkstra, the priority flood): the radix heap of Ahuja, Mehlhorn, Orlin and
+/// Tarjan 1990 over 64 bit keys, with buckets by the highest bit in which a key differs from the
+/// last popped one. Equal keys pop in a fixed order given the same operations, so searches built
+/// on it are deterministic.
+pub(crate) struct RadixHeap {
+    last: u64,
+    len: usize,
+    buckets: [Vec<(u64, u32)>; 65],
+}
+
+impl Default for RadixHeap {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            len: 0,
+            buckets: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+}
+
+impl RadixHeap {
+    #[inline(always)]
+    fn bucket(last: u64, key: u64) -> usize {
+        (64 - (key ^ last).leading_zeros()) as usize
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, key: u64, v: u32) {
+        debug_assert!(
+            key >= self.last,
+            "a radix heap key below the last popped key"
+        );
+        self.buckets[Self::bucket(self.last, key)].push((key, v));
+        self.len += 1;
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<(u64, u32)> {
+        if self.len == 0 {
+            return None;
+        }
+        if self.buckets[0].is_empty() {
+            let i = (1..65)
+                .find(|&i| !self.buckets[i].is_empty())
+                .expect("a non empty heap has a non empty bucket");
+            let mut items = std::mem::take(&mut self.buckets[i]);
+            self.last = items.iter().map(|e| e.0).min().unwrap_or(self.last);
+            for &e in &items {
+                self.buckets[Self::bucket(self.last, e.0)].push(e);
+            }
+            items.clear();
+            self.buckets[i] = items;
+        }
+        self.len -= 1;
+        self.buckets[0].pop()
+    }
+}
+
+/// Distances from a set of source vertices along the graph (multi source Dijkstra), not beyond `max_m`, crossing only edges `passable(from, to)` allows. Returns
 /// the distance (infinite where unreached) and the nearest source per vertex (`NONE` unreached).
 pub(crate) fn distances_from(
     graph: &SphereGraph,
@@ -390,13 +448,13 @@ pub(crate) fn distances_from(
     let count = graph.len();
     let mut dist = vec![f64::INFINITY; count];
     let mut nearest = vec![NONE; count];
-    let mut heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::with_capacity(sources.len() * 2);
+    let mut heap = RadixHeap::default();
     for &s in sources {
         dist[s as usize] = 0.0;
         nearest[s as usize] = s;
-        heap.push(Reverse((order_key(0.0), s)));
+        heap.push(order_key(0.0), s);
     }
-    while let Some(Reverse((key, v))) = heap.pop() {
+    while let Some((key, v)) = heap.pop() {
         let v = v as usize;
         if key != order_key(dist[v]) {
             continue;
@@ -409,7 +467,7 @@ pub(crate) fn distances_from(
             if nd < dist[u] && nd <= max_m && passable(v, u) {
                 dist[u] = nd;
                 nearest[u] = nearest[v];
-                heap.push(Reverse((order_key(nd), u as u32)));
+                heap.push(order_key(nd), u as u32);
             }
         }
     }
