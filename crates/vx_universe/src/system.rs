@@ -75,13 +75,14 @@ pub struct PlanetConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MoonConfig {
-    /// Design default 3 km. Range [`MoonConfig::RADIUS_RANGE_KM`].
+    /// Design default 100 km for the 600 km planet (D30; 3 km for the 10 km slice).
+    /// Range [`MoonConfig::RADIUS_RANGE_KM`].
     pub radius_km: f64,
     /// Bond albedo for its brightness. Design default 0.12. Range [`MoonConfig::ALBEDO_RANGE`].
     pub albedo: f64,
-    /// Design default 200 km, near circular, a period near 5 h around the default planet. The
-    /// periapsis must clear the planet's atmosphere and the apoapsis must stay inside the planet's
-    /// Hill sphere at its own periapsis.
+    /// Design default 6,000 km, near circular, a period near 13.7 h around the default planet
+    /// (D30). The periapsis must clear the planet's atmosphere and the apoapsis must stay inside
+    /// the planet's Hill sphere at its own periapsis.
     pub orbit: OrbitConfig,
 }
 
@@ -306,10 +307,10 @@ impl Default for PlanetConfig {
 impl Default for MoonConfig {
     fn default() -> Self {
         Self {
-            radius_km: 3.0,
+            radius_km: 100.0,
             albedo: 0.12,
             orbit: OrbitConfig {
-                semi_major_axis_km: 200.0,
+                semi_major_axis_km: 6000.0,
                 eccentricity: 0.01,
                 inclination_deg: 5.0,
                 ..OrbitConfig::default()
@@ -613,13 +614,19 @@ mod tests {
     }
 
     #[test]
-    fn default_moon_period_is_near_five_hours() {
+    fn default_moon_period_is_near_fourteen_hours() {
+        // The 600 km planet of D30: `g R^2` and a 6,000 km orbit give about 13.65 h.
         let system = StarSystem::new(SystemConfig::default());
         let gm = system.config().planet.params.gm_m3_s2();
-        assert_eq!(gm, 9.81e8);
+        assert!((gm - 9.81 * 3.6e11).abs() < 1.0e3, "{gm}");
         let period_s = system.moon_orbit().unwrap().period_s(gm);
-        assert!((period_s - 17_942.8).abs() < 1.0, "{period_s}");
-        assert!((period_s / 3600.0 - 5.0).abs() < 0.1);
+        let a_m = 6.0e6;
+        let expected = 2.0 * PI * (a_m * a_m * a_m / gm).sqrt();
+        assert!(
+            (period_s - expected).abs() < 1.0,
+            "{period_s} vs {expected}"
+        );
+        assert!((period_s / 3600.0 - 13.65).abs() < 0.1, "{period_s}");
     }
 
     #[test]
@@ -630,12 +637,12 @@ mod tests {
         for t_s in [0.0, 1000.0, 7777.7, 1.0e7] {
             let s = system.snapshot(t_s);
             let (moon_body, radius_m) = s.moon.unwrap();
-            assert_eq!(radius_m, 3000.0);
+            assert_eq!(radius_m, 100_000.0);
             let (moon_inertial, _) = orbit.state_at(gm, t_s);
-            assert!((s.planet_rotation * moon_body - moon_inertial).length() < 1.0e-6);
+            assert!((s.planet_rotation * moon_body - moon_inertial).length() < 1.0e-5);
             let r = moon_body.length();
             assert!(
-                (198_000.0 - 1.0e-6..=202_000.0 + 1.0e-6).contains(&r),
+                (5_940_000.0 - 1.0e-5..=6_060_000.0 + 1.0e-5).contains(&r),
                 "{r}"
             );
         }
@@ -719,7 +726,7 @@ mod tests {
             Box::new(|c| c.moon.as_mut().unwrap().orbit.eccentricity = 0.0),
             Box::new(|c| {
                 let moon = c.moon.as_mut().unwrap();
-                moon.orbit.semi_major_axis_km = 2000.0;
+                moon.orbit.semi_major_axis_km = 80_000.0;
                 moon.orbit.eccentricity = 0.99;
             }),
             Box::new(|c| {
@@ -801,7 +808,7 @@ mod tests {
             ),
             (
                 "moon.orbit apoapsis",
-                Box::new(|c| c.moon.as_mut().unwrap().orbit.semi_major_axis_km = 50_000.0),
+                Box::new(|c| c.moon.as_mut().unwrap().orbit.semi_major_axis_km = 400_000.0),
             ),
             (
                 "planet.orbit periapsis",

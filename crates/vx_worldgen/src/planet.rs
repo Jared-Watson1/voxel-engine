@@ -6,6 +6,7 @@ use vx_voxel::{
     Chunk, ChunkKey, DISTANCE_UNITS_PER_VOXEL, Material, SAMPLES_PER_AXIS, SampleBlock, Voxel,
 };
 
+use crate::atlas::PlanetAtlas;
 use crate::cache::{DEFAULT_CAPACITY_TILES, HeightCacheStats, TILE, Tile, TileCache, TileKey};
 use crate::cubemap::{
     CubeFace, SPACING_MAX_OVER_MEAN, cells_per_edge, face_of, gnomonic_from_grid, gnomonic_on,
@@ -79,6 +80,9 @@ pub struct PlanetSampler {
     params: PlanetParams,
     base_voxel_size_m: f64,
     radius_m: f64,
+    /// The planet atlas the node function reads (D32). The interface commit keeps the M2 noise
+    /// node function; workstream B makes the atlas elevation its base.
+    atlas: Arc<PlanetAtlas>,
     noise: HeightNoise,
     cache: TileCache,
     /// Bounds of the interpolated height at every level, overshoot and rounding slack included.
@@ -364,8 +368,19 @@ struct Footprint {
 }
 
 impl PlanetSampler {
-    pub fn new(seed: u64, params: &PlanetParams, base_voxel_size_m: f64) -> Self {
-        Self::with_cache_capacity(seed, params, base_voxel_size_m, DEFAULT_CAPACITY_TILES)
+    pub fn new(
+        seed: u64,
+        params: &PlanetParams,
+        base_voxel_size_m: f64,
+        atlas: Arc<PlanetAtlas>,
+    ) -> Self {
+        Self::with_cache_capacity(
+            seed,
+            params,
+            base_voxel_size_m,
+            atlas,
+            DEFAULT_CAPACITY_TILES,
+        )
     }
 
     /// A sampler whose height cache holds at most `capacity_tiles` tiles of 4 x 4 nodes
@@ -374,9 +389,15 @@ impl PlanetSampler {
         seed: u64,
         params: &PlanetParams,
         base_voxel_size_m: f64,
+        atlas: Arc<PlanetAtlas>,
         capacity_tiles: usize,
     ) -> Self {
         assert!(base_voxel_size_m > 0.0, "voxel size must be positive");
+        debug_assert_eq!(
+            atlas.key(),
+            PlanetAtlas::cache_key(seed, params),
+            "the atlas was built for another seed or planet"
+        );
         let terrain = &params.terrain;
         let radius_m = params.radius_m();
         let noise = HeightNoise::new(seed, terrain, radius_m);
@@ -389,6 +410,7 @@ impl PlanetSampler {
             params: *params,
             base_voxel_size_m,
             radius_m,
+            atlas,
             noise,
             cache: TileCache::new(capacity_tiles),
             h_lo_m: base - amplitude - overshoot - slack_m,
@@ -409,6 +431,23 @@ impl PlanetSampler {
 
     pub fn base_voxel_size_m(&self) -> f64 {
         self.base_voxel_size_m
+    }
+
+    pub fn atlas(&self) -> &Arc<PlanetAtlas> {
+        &self.atlas
+    }
+
+    /// Level of standing water (the ocean or a lake) along `dir`, metres relative to the mean
+    /// radius, or `None` where there is none (D33).
+    pub fn water_level_m(&self, dir: DVec3) -> Option<f64> {
+        let w = self.atlas.water_level_m(dir);
+        (w > f64::from(PlanetAtlas::NO_WATER) * 0.5).then_some(w)
+    }
+
+    /// True when `key` may hold the surface (`classify` says `Surface`); the octree's shell test
+    /// (D32), so keys the atlas bounds exclude are never requested.
+    pub fn may_hold_surface(&self, key: ChunkKey) -> bool {
+        self.classify(key) == ChunkClass::Surface
     }
 
     pub fn radius_m(&self) -> f64 {
@@ -694,18 +733,20 @@ impl PlanetSampler {
         -distance_m - lv.material_shift_m
     }
 
-    /// Material of a solid sample `depth_m` below the true surface: the surface layer (grass,
-    /// or sand below `sand_below_m`, rock on slopes over `rock_slope`, snow above
-    /// `snow_above_m`) down to `grass_depth_m`, soil down to `soil_depth_m`, rock below.
+    /// Material of a solid sample `depth_m` below the true surface: the surface layer down to
+    /// `grass_depth_m`, soil down to `soil_depth_m`, rock below. Interface stub for the surface
+    /// layer (sand under the beach height, rock on slopes over `rock_slope`, snow on the highest
+    /// fifth of the noise relief); workstream B reads the biome, the temperature and the water
+    /// level from the atlas (D32, D34).
     #[inline(always)]
     fn material(&self, e: &Evaluated, depth_m: f64) -> Material {
         let t = &self.params.terrain;
         if depth_m < t.grass_depth_m {
-            if e.h_m < t.sand_below_m {
+            if e.h_m < t.beach_height_m {
                 Material::SAND
             } else if e.slope_sq > self.rock_slope_sq {
                 Material::ROCK
-            } else if e.h_m > t.snow_above_m {
+            } else if e.h_m > 0.6 * t.relief_noise_m {
                 Material::SNOW
             } else {
                 Material::GRASS

@@ -18,6 +18,8 @@ impl Budgets {
     /// GPU time for the atmosphere LUTs, the lighting pass and the sky (design document: atmosphere
     /// and sky under 1.5 ms).
     pub const SKY_AND_LIGHTING_MS: f64 = 1.5;
+    /// GPU time of the river depth and water passes at 1080p (D33).
+    pub const WATER_MS: f64 = 0.75;
     /// Generate plus mesh of one 32^3 chunk on one worker.
     pub const CHUNK_GENERATE_MESH_MS: f64 = 4.0;
     /// Compressed voxel data resident in RAM, apron included: 1.5 GB (decimal, as in the design

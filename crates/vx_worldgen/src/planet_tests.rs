@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use vx_core::{CHUNK_SIZE, TerrainParams, WorldConfig, WorldPos};
+use vx_core::{AtlasParams, CHUNK_SIZE, TerrainParams, WorldConfig, WorldPos};
 use vx_voxel::{Face, transition_slab};
 
 use super::*;
@@ -11,8 +11,28 @@ use crate::seed::splitmix64;
 const SEED: u64 = 1;
 const BASE_VOXEL_M: f64 = 1.0;
 
+/// The design defaults with a 64 cell atlas: the placeholder at 512 cells costs seconds in a
+/// debug build, and the sampler tests check the sampler, not the atlas.
+fn test_params() -> PlanetParams {
+    PlanetParams {
+        atlas: AtlasParams {
+            cells_per_face: 64,
+            ..AtlasParams::default()
+        },
+        ..PlanetParams::default()
+    }
+}
+
+fn atlas_for(seed: u64, params: &PlanetParams) -> Arc<PlanetAtlas> {
+    Arc::new(PlanetAtlas::placeholder(seed, params))
+}
+
+fn new_sampler(seed: u64, params: &PlanetParams, base: f64) -> PlanetSampler {
+    PlanetSampler::new(seed, params, base, atlas_for(seed, params))
+}
+
 fn sampler() -> PlanetSampler {
-    PlanetSampler::new(SEED, &PlanetParams::default(), BASE_VOXEL_M)
+    new_sampler(SEED, &test_params(), BASE_VOXEL_M)
 }
 
 fn config() -> WorldConfig {
@@ -198,7 +218,14 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
     }
 
     // A cache of four tiles evicts constantly inside every fill.
-    let tiny = PlanetSampler::with_cache_capacity(SEED, &PlanetParams::default(), BASE_VOXEL_M, 4);
+    let params = test_params();
+    let tiny = PlanetSampler::with_cache_capacity(
+        SEED,
+        &params,
+        BASE_VOXEL_M,
+        atlas_for(SEED, &params),
+        4,
+    );
     for (k, &expected) in keys.iter().zip(&reference).rev() {
         assert_eq!(
             checksum(fast_fill(&tiny, *k).samples()),
@@ -235,7 +262,7 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
         }
     });
 
-    let reseeded = PlanetSampler::new(SEED + 1, &PlanetParams::default(), BASE_VOXEL_M);
+    let reseeded = new_sampler(SEED + 1, &test_params(), BASE_VOXEL_M);
     assert!(
         keys.iter()
             .zip(&reference)
@@ -246,6 +273,9 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
 
 /// Bytes of a few chunks at the design defaults, fixed so a change of the generator, the noise
 /// crate or the platform shows up as a failure. Update only with a deliberate change of the world.
+/// Re-pinned 2026-10-28 at the M3 interface commit: the defaults moved to the 600 km planet and
+/// the M3 terrain parameters (D30, D32); workstream B re-pins it once the atlas elevation becomes
+/// the base of the node function.
 #[test]
 fn golden_checksum_at_the_defaults() {
     let s = sampler();
@@ -262,7 +292,7 @@ fn golden_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_CHECKSUM: u64 = 0x8c0a_7463_2039_22f9;
+const GOLDEN_CHECKSUM: u64 = 0x6e03_a22e_039e_fa46;
 
 #[test]
 fn classify_is_exact_and_every_surface_lies_in_the_shell() {
@@ -365,7 +395,7 @@ fn shell_is_ordered_and_honest() {
     let s = sampler();
     let (inner, outer) = s.shell_m();
     let r = s.radius_m();
-    let a = s.params().terrain.amplitude_m;
+    let a = s.params().terrain.relief_noise_m;
     assert!(inner < r - a && outer > r + a, "{inner} {outer}");
     // Not absurdly loose at level 0: amplitude, overshoot, detail over the floor, slack.
     let (inner0, outer0) = s.shell_at_m(0);
@@ -423,7 +453,7 @@ fn grid_height_follows_the_full_detail_height() {
     }
     println!("level 0 grid against full detail height: max difference {worst:.4} m");
     assert!(worst < 0.25, "{worst}");
-    assert_eq!(s.height_m(DVec3::ZERO), s.params().terrain.base_height_m);
+    assert_eq!(s.height_m(DVec3::ZERO), 0.0);
     assert_eq!(s.height_m(DVec3::X * 5.0), s.height_m(DVec3::X));
 }
 
@@ -519,6 +549,9 @@ fn cube_edge_step_is_small() {
 fn all_six_materials_appear_at_the_defaults() {
     let s = sampler();
     let t = s.params().terrain;
+    // The interface stub's surface rule (workstream B replaces it with the atlas biomes).
+    let sand_below_m = t.beach_height_m;
+    let snow_above_m = 0.6 * t.relief_noise_m;
     let mut highest = (f64::MIN, DVec3::Y);
     let mut lowest = (f64::MAX, DVec3::Y);
     let mut steepest = (f64::MIN, DVec3::Y);
@@ -536,10 +569,10 @@ fn all_six_materials_appear_at_the_defaults() {
         if h < lowest.0 {
             lowest = (h, dir);
         }
-        if slope > steepest.0 && h > t.sand_below_m && h < t.snow_above_m {
+        if slope > steepest.0 && h > sand_below_m && h < snow_above_m {
             steepest = (slope, dir);
         }
-        if slope < flat.0 && h > t.sand_below_m + 5.0 && h < t.snow_above_m - 5.0 {
+        if slope < flat.0 && h > sand_below_m + 5.0 && h < snow_above_m - 5.0 {
             flat = (slope, dir);
         }
     }
@@ -561,8 +594,8 @@ fn all_six_materials_appear_at_the_defaults() {
     );
     let rock_share =
         slopes.iter().filter(|&&x| x > t.rock_slope).count() as f64 / slopes.len() as f64;
-    let snow_share = hs.iter().filter(|&&h| h > t.snow_above_m).count() as f64 / hs.len() as f64;
-    let sand_share = hs.iter().filter(|&&h| h < t.sand_below_m).count() as f64 / hs.len() as f64;
+    let snow_share = hs.iter().filter(|&&h| h > snow_above_m).count() as f64 / hs.len() as f64;
+    let sand_share = hs.iter().filter(|&&h| h < sand_below_m).count() as f64 / hs.len() as f64;
     println!(
         "surface shares: rock slopes {:.1} %, snow {:.1} %, sand {:.1} %",
         100.0 * rock_share,
@@ -606,7 +639,9 @@ fn material_layers_start_at_the_true_surface() {
         .map(|k| direction(90_000 + k))
         .find(|&d| {
             let (h, slope) = s.grid_height_and_slope(0, d);
-            h > t.sand_below_m + 10.0 && h < t.snow_above_m - 10.0 && slope < 0.3 * t.rock_slope
+            h > t.beach_height_m + 10.0
+                && h < 0.6 * t.relief_noise_m - 10.0
+                && slope < 0.3 * t.rock_slope
         })
         .expect("a grassy direction");
     for level in [0u8, 4] {
@@ -650,11 +685,11 @@ fn sampling_the_centre_is_finite_rock() {
 
 #[test]
 fn range_ends_fill_like_sample() {
-    let d = PlanetParams::default();
+    let d = test_params();
     let rough = PlanetParams {
         radius_km: *PlanetParams::RADIUS_RANGE_KM.start(),
         terrain: TerrainParams {
-            amplitude_m: 400.0,
+            relief_noise_m: 400.0,
             wavelength_m: *TerrainParams::WAVELENGTH_RANGE_M.start() * 8.0,
             octaves: *TerrainParams::OCTAVES_RANGE.end(),
             detail_amplitude_m: *TerrainParams::DETAIL_AMPLITUDE_RANGE_M.end(),
@@ -667,7 +702,7 @@ fn range_ends_fill_like_sample() {
     let smooth = PlanetParams {
         radius_km: 50.0,
         terrain: TerrainParams {
-            amplitude_m: *TerrainParams::AMPLITUDE_RANGE_M.start(),
+            relief_noise_m: *TerrainParams::AMPLITUDE_RANGE_M.start(),
             octaves: *TerrainParams::OCTAVES_RANGE.start(),
             detail_amplitude_m: *TerrainParams::DETAIL_AMPLITUDE_RANGE_M.start(),
             detail_wavelength_m: *TerrainParams::DETAIL_WAVELENGTH_RANGE_M.end(),
@@ -680,7 +715,7 @@ fn range_ends_fill_like_sample() {
         .enumerate()
     {
         params.validate().unwrap();
-        let s = PlanetSampler::new(SEED + i as u64, &params, base);
+        let s = new_sampler(SEED + i as u64, &params, base);
         for (label, dir) in special_directions().into_iter().take(3) {
             for level in [0u8, 3] {
                 let p = dir * (s.radius_m() + s.grid_height_m(level, dir));
@@ -784,17 +819,14 @@ fn level_gap_allows_the_slab_skip_at_the_defaults_but_not_at_rough_range_ends() 
         assert!(gap < 2.0 * voxel, "level {level} gap {gap} m");
     }
     assert_eq!(s.level_gap_m(0), 0.0);
-    let rough = PlanetSampler::new(
-        1,
-        &PlanetParams {
-            terrain: vx_core::TerrainParams {
-                amplitude_m: 2000.0,
-                wavelength_m: 16.0,
-                ..vx_core::TerrainParams::planet_default()
-            },
-            ..PlanetParams::default()
+    let rough_params = PlanetParams {
+        terrain: vx_core::TerrainParams {
+            relief_noise_m: 2000.0,
+            wavelength_m: 16.0,
+            ..vx_core::TerrainParams::default()
         },
-        1.0,
-    );
+        ..test_params()
+    };
+    let rough = new_sampler(1, &rough_params, 1.0);
     assert!(rough.level_gap_m(4) > 2.0 * 16.0);
 }

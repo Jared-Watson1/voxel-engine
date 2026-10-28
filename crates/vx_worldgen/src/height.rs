@@ -81,8 +81,8 @@ impl HeightNoise {
             } else {
                 0.0
             },
-            base_height_m: terrain.base_height_m,
-            amplitude_m: terrain.amplitude_m,
+            base_height_m: 0.0,
+            amplitude_m: terrain.relief_noise_m,
             detail_seed: derive_seed(seed, STREAM_DETAIL),
             inv_detail_wavelength: 1.0 / terrain.detail_wavelength_m,
             detail_wavelength_m: terrain.detail_wavelength_m,

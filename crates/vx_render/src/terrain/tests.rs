@@ -104,6 +104,7 @@ fn frame_input(view_proj: Mat4, camera_offset_m: Vec3, planet: PlanetView) -> Fr
         planet,
         sun: SunLight::default(),
         moon: None,
+        water: crate::WaterView::default(),
         exposure_ev: 0.0,
         egui: None,
     }

@@ -1,0 +1,690 @@
+//! The planet atlas (D5, D31): the once per planet pipeline on the cube sphere grid of D21 that
+//! shapes continents, mountain belts, rivers, lakes and climate, cached on disk and sampled at
+//! runtime by the planet sampler (D32).
+//!
+//! Grid: `cells` cells per face edge, `cells + 1` nodes per edge at grid coordinate
+//! `a = (2 i - cells) / cells`, the nodes on an edge shared between faces (the same direction),
+//! plus one ghost ring per face (indices -1 and `cells + 1`) holding the neighbouring face's
+//! interpolant at the ghost direction, so a runtime stencil never crosses a face. Channels are
+//! face major, row major (`j` rows of `i`), `(cells + 3)^2` values per face.
+//!
+//! Every value is a pure function of (seed, planet parameters, `ATLAS_VERSION`) and bit identical
+//! across machines and thread counts (rule 2): loops run in vertex index order, parallel stages
+//! partition fixed index ranges and reduce in index order, and nothing uses a hash map, a float
+//! atomic or a transcendental function (D13). Elevations are metres relative to the sea level at
+//! the mean radius.
+
+mod file;
+mod placeholder;
+mod pyramid;
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use glam::DVec3;
+use vx_core::PlanetParams;
+
+use crate::cubemap::{
+    CubeFace, face_of, gnomonic_from_grid, grid_from_gnomonic, map_inv_denominator,
+    node_direction_from, node_grid_coordinate,
+};
+
+pub(crate) use pyramid::FaceGrids;
+
+/// Bumped whenever the pipeline changes what it writes, so cached files of an older pipeline are
+/// rebuilt (D31).
+pub const ATLAS_VERSION: u32 = 1;
+
+/// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
+/// the cache file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AtlasKey(pub u64);
+
+/// The stages of a build, in order, for progress reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum AtlasStage {
+    Plates = 0,
+    Uplift,
+    Erosion,
+    Drainage,
+    Climate,
+    Biomes,
+    Finishing,
+    Done,
+}
+
+impl AtlasStage {
+    pub const ALL: [Self; 8] = [
+        Self::Plates,
+        Self::Uplift,
+        Self::Erosion,
+        Self::Drainage,
+        Self::Climate,
+        Self::Biomes,
+        Self::Finishing,
+        Self::Done,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Plates => "plates",
+            Self::Uplift => "uplift",
+            Self::Erosion => "erosion",
+            Self::Drainage => "drainage",
+            Self::Climate => "climate",
+            Self::Biomes => "biomes",
+            Self::Finishing => "finishing",
+            Self::Done => "done",
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        Self::ALL.get(usize::from(v)).copied().unwrap_or(Self::Done)
+    }
+}
+
+/// Progress of a build in flight, written by the build thread and read by the HUD.
+#[derive(Debug, Default)]
+pub struct AtlasProgress {
+    stage: AtomicU8,
+    percent: AtomicU8,
+}
+
+impl AtlasProgress {
+    pub fn stage(&self) -> AtlasStage {
+        AtlasStage::from_u8(self.stage.load(Ordering::Relaxed))
+    }
+
+    /// Percent of the current stage, 0 to 100.
+    pub fn percent(&self) -> u8 {
+        self.percent.load(Ordering::Relaxed)
+    }
+
+    pub fn set(&self, stage: AtlasStage, percent: u8) {
+        self.percent.store(percent.min(100), Ordering::Relaxed);
+        self.stage.store(stage as u8, Ordering::Relaxed);
+    }
+}
+
+/// How an atlas was obtained and what it cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AtlasReport {
+    /// Loaded from the disk cache rather than built.
+    pub cached: bool,
+    pub total_ms: f64,
+    /// Build stages and their wall times; empty when loaded.
+    pub stage_ms: Vec<(AtlasStage, f64)>,
+}
+
+/// Summary statistics of an atlas, for the viewer, the tests and the BENCH line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AtlasStats {
+    /// Share of the nodes above the sea level.
+    pub land_fraction: f64,
+    /// Connected land components covering over 1 % of the surface.
+    pub continents: usize,
+    pub rivers: usize,
+    pub lakes: usize,
+    pub min_elevation_m: f64,
+    pub max_elevation_m: f64,
+    /// Share of the nodes in each biome, indexed by `Biome as usize`.
+    pub biome_fractions: [f64; Biome::COUNT],
+}
+
+/// Whittaker style biome classes (D31). The `u8` value is the stored channel value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Biome {
+    Ocean = 0,
+    Ice,
+    Tundra,
+    Boreal,
+    Temperate,
+    Grassland,
+    Desert,
+    Savanna,
+    Tropical,
+    Alpine,
+}
+
+impl Biome {
+    pub const COUNT: usize = 10;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Ocean,
+        Self::Ice,
+        Self::Tundra,
+        Self::Boreal,
+        Self::Temperate,
+        Self::Grassland,
+        Self::Desert,
+        Self::Savanna,
+        Self::Tropical,
+        Self::Alpine,
+    ];
+
+    pub fn from_u8(v: u8) -> Self {
+        Self::ALL
+            .get(usize::from(v))
+            .copied()
+            .unwrap_or(Self::Ocean)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ocean => "ocean",
+            Self::Ice => "ice",
+            Self::Tundra => "tundra",
+            Self::Boreal => "boreal",
+            Self::Temperate => "temperate",
+            Self::Grassland => "grassland",
+            Self::Desert => "desert",
+            Self::Savanna => "savanna",
+            Self::Tropical => "tropical",
+            Self::Alpine => "alpine",
+        }
+    }
+}
+
+/// The scalar channels of the atlas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtlasChannel {
+    /// Metres relative to the sea level; negative on the sea floor.
+    Elevation,
+    /// Level of standing water at the node: 0 over the ocean, the fill level over a lake,
+    /// [`PlanetAtlas::NO_WATER`] elsewhere.
+    WaterLevel,
+    /// 0 (plains) to 1 (mountains): scales the shape noise of the sampler (D32).
+    Roughness,
+    /// Rock hardness, 0 to 1.
+    Hardness,
+    /// Annual mean temperature in degrees Celsius at the node's elevation.
+    Temperature,
+    /// 0 (dry) to 1 (saturated).
+    Moisture,
+    /// Metres to the nearest ocean node.
+    CoastDistance,
+}
+
+/// Every channel interpolated at one direction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AtlasSample {
+    pub elevation_m: f64,
+    pub water_level_m: f64,
+    pub roughness: f64,
+    pub hardness: f64,
+    pub temperature_c: f64,
+    pub moisture: f64,
+    pub biome: Biome,
+    pub coast_distance_m: f64,
+}
+
+/// One river, from its source to the sea, a lake or a confluence.
+#[derive(Debug, Clone, PartialEq)]
+pub struct River {
+    pub points: Vec<RiverPoint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RiverPoint {
+    /// Unit direction of the point.
+    pub dir: DVec3,
+    /// Water surface level, metres relative to the sea level; non increasing downstream.
+    pub level_m: f32,
+    pub width_m: f32,
+    pub depth_m: f32,
+}
+
+/// The segment from `points[from]` to `points[from + 1]` of river `river`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RiverSegment {
+    pub river: u32,
+    pub from: u32,
+}
+
+/// The planet atlas: channels on the cube sphere grid, their mips and bounds, the rivers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanetAtlas {
+    pub(crate) key: AtlasKey,
+    pub(crate) radius_m: f64,
+    pub(crate) cells: u32,
+    pub(crate) elevation: FaceGrids,
+    pub(crate) water_level: FaceGrids,
+    pub(crate) roughness: FaceGrids,
+    pub(crate) hardness: FaceGrids,
+    pub(crate) temperature: FaceGrids,
+    pub(crate) moisture: FaceGrids,
+    pub(crate) coast_distance: FaceGrids,
+    /// Biome ids, same layout as the scalar channels (nearest, never interpolated).
+    pub(crate) biome: Vec<u8>,
+    /// Box filtered elevation, mip 0 the channel itself, each further mip half the cells.
+    pub(crate) elevation_mips: Vec<FaceGrids>,
+    /// Lowest and highest surface a cell can hold (elevation less the carve and the noise reach
+    /// to elevation plus the noise reach, Catmull-Rom overshoot included), per cell without ghosts,
+    /// level 0 at `cells` per face edge, halving down to one cell per face.
+    pub(crate) bounds: pyramid::BoundsPyramid,
+    pub(crate) rivers: Vec<River>,
+    /// CSR lists per cell (face major, `cells^2` per face) of the segments whose valley reaches
+    /// the cell.
+    pub(crate) river_cell_offsets: Vec<u32>,
+    pub(crate) river_cell_segments: Vec<RiverSegment>,
+    pub(crate) lakes: usize,
+    /// Water levels for the GPU: six faces of `(cells + 1)^2` nodes without the ghost ring.
+    pub(crate) water_level_layers: Vec<f32>,
+}
+
+impl PlanetAtlas {
+    /// The water level channel's value where there is no standing water.
+    pub const NO_WATER: f32 = f32::MIN;
+
+    /// Builds the atlas with `threads` worker threads (at least one), reporting progress. The
+    /// result does not depend on `threads` (D31). Never called on the main thread (rule 3).
+    pub fn build(
+        seed: u64,
+        params: &PlanetParams,
+        threads: usize,
+        progress: &AtlasProgress,
+    ) -> PlanetAtlas {
+        // Interface stub (M3 workstream A1 replaces it): the synthetic placeholder stands in for
+        // the pipeline so the game, the sampler and the tools run end to end.
+        let _ = threads;
+        let atlas = Self::placeholder(seed, params);
+        progress.set(AtlasStage::Done, 100);
+        atlas
+    }
+
+    /// A cheap synthetic atlas (fBm elevation with the sea level at the ocean fraction, climate
+    /// from latitude, biomes from the table, no rivers), for tests and tools: milliseconds at 64
+    /// cells per face.
+    pub fn placeholder(seed: u64, params: &PlanetParams) -> PlanetAtlas {
+        placeholder::build(seed, params)
+    }
+
+    /// The cache key of (seed, [`ATLAS_VERSION`], the planet parameters the atlas reads), hashed
+    /// by bit pattern.
+    pub fn cache_key(seed: u64, params: &PlanetParams) -> AtlasKey {
+        file::cache_key(seed, params)
+    }
+
+    pub fn write_to(&self, writer: &mut impl Write) -> std::io::Result<()> {
+        file::write_to(self, writer)
+    }
+
+    /// Reads an atlas file and checks its magic, version and key.
+    pub fn read_from(reader: &mut impl Read, expected: AtlasKey) -> std::io::Result<PlanetAtlas> {
+        file::read_from(reader, expected)
+    }
+
+    /// Loads `<cache_dir>/<key>.atlas` when it exists and matches, builds and writes it
+    /// otherwise; with no directory, builds. Never panics on a missing or unwritable directory.
+    pub fn load_or_build(
+        cache_dir: Option<&Path>,
+        seed: u64,
+        params: &PlanetParams,
+        threads: usize,
+        progress: &AtlasProgress,
+    ) -> (PlanetAtlas, AtlasReport) {
+        file::load_or_build(cache_dir, seed, params, threads, progress)
+    }
+
+    /// `$VX_ATLAS_DIR`, else `~/.cache/voxel-engine/atlas`, else `None`.
+    pub fn default_cache_dir() -> Option<PathBuf> {
+        file::default_cache_dir()
+    }
+
+    pub fn key(&self) -> AtlasKey {
+        self.key
+    }
+
+    pub fn radius_m(&self) -> f64 {
+        self.radius_m
+    }
+
+    pub fn cells_per_face(&self) -> u32 {
+        self.cells
+    }
+
+    /// Mips of the elevation, mip 0 included.
+    pub fn mip_count(&self) -> u8 {
+        self.elevation_mips.len() as u8
+    }
+
+    /// Cells per face edge of elevation mip `mip`.
+    pub fn mip_cells(&self, mip: u8) -> u32 {
+        self.elevation_mips[usize::from(mip)].cells
+    }
+
+    fn channel(&self, channel: AtlasChannel) -> &FaceGrids {
+        match channel {
+            AtlasChannel::Elevation => &self.elevation,
+            AtlasChannel::WaterLevel => &self.water_level,
+            AtlasChannel::Roughness => &self.roughness,
+            AtlasChannel::Hardness => &self.hardness,
+            AtlasChannel::Temperature => &self.temperature,
+            AtlasChannel::Moisture => &self.moisture,
+            AtlasChannel::CoastDistance => &self.coast_distance,
+        }
+    }
+
+    /// The Catmull-Rom stencil (nodes `i - 1` to `i + 2`, `j - 1` to `j + 2`, row major) of a
+    /// channel on `face` at `mip` (mips exist for the elevation only; other channels take mip 0).
+    /// `i` and `j` are cell indices in `0..cells` of that mip.
+    pub fn stencil(&self, channel: AtlasChannel, mip: u8, face: u8, i: i32, j: i32) -> [f32; 16] {
+        let grid = match channel {
+            AtlasChannel::Elevation => &self.elevation_mips[usize::from(mip)],
+            other => self.channel(other),
+        };
+        grid.stencil(face, i, j)
+    }
+
+    /// Lowest and highest surface over the cell `(i, j)` of `face` at pyramid level `mip`.
+    pub fn bounds_m(&self, face: u8, mip: u8, i: i32, j: i32) -> (f32, f32) {
+        self.bounds.cell(face, mip, i, j)
+    }
+
+    /// Lowest and highest surface over the inclusive cell range of `face` at pyramid level 0,
+    /// through the coarsest pyramid cells that cover it.
+    pub fn bounds_over(&self, face: u8, i_lo: i32, i_hi: i32, j_lo: i32, j_hi: i32) -> (f32, f32) {
+        self.bounds.over(face, i_lo, i_hi, j_lo, j_hi)
+    }
+
+    /// Lowest and highest surface anywhere on the planet.
+    pub fn global_bounds_m(&self) -> (f32, f32) {
+        self.bounds.global()
+    }
+
+    /// Catmull-Rom interpolant of a channel at `dir` (any nonzero length).
+    pub fn interpolate(&self, channel: AtlasChannel, dir: DVec3) -> f64 {
+        let grid = self.channel(channel);
+        let (face, x, y) = locate(dir);
+        grid.interpolate(face, x, y)
+    }
+
+    /// Elevation relative to the sea level at `dir`, from mip 0.
+    pub fn elevation_m(&self, dir: DVec3) -> f64 {
+        self.interpolate(AtlasChannel::Elevation, dir)
+    }
+
+    /// Elevation at `dir` from mip `mip`.
+    pub fn elevation_mip_m(&self, dir: DVec3, mip: u8) -> f64 {
+        let (face, x, y) = locate(dir);
+        self.elevation_mips[usize::from(mip)].interpolate(face, x, y)
+    }
+
+    /// Water level at `dir` (nearest node), [`PlanetAtlas::NO_WATER`] as `f64` without water.
+    pub fn water_level_m(&self, dir: DVec3) -> f64 {
+        let (face, x, y) = locate(dir);
+        f64::from(self.water_level.nearest(face, x, y))
+    }
+
+    pub fn biome_at(&self, dir: DVec3) -> Biome {
+        let (face, x, y) = locate(dir);
+        let (i, j) = self.elevation.nearest_node(x, y);
+        Biome::from_u8(self.biome[self.elevation.index(face, i, j)])
+    }
+
+    /// Every channel at `dir`.
+    pub fn sample(&self, dir: DVec3) -> AtlasSample {
+        let (face, x, y) = locate(dir);
+        let at = |grid: &FaceGrids| grid.interpolate(face, x, y);
+        let (i, j) = self.elevation.nearest_node(x, y);
+        AtlasSample {
+            elevation_m: at(&self.elevation),
+            water_level_m: f64::from(self.water_level.nearest(face, x, y)),
+            roughness: at(&self.roughness).clamp(0.0, 1.0),
+            hardness: at(&self.hardness).clamp(0.0, 1.0),
+            temperature_c: at(&self.temperature),
+            moisture: at(&self.moisture).clamp(0.0, 1.0),
+            biome: Biome::from_u8(self.biome[self.elevation.index(face, i, j)]),
+            coast_distance_m: at(&self.coast_distance).max(0.0),
+        }
+    }
+
+    pub fn rivers(&self) -> &[River] {
+        &self.rivers
+    }
+
+    /// Segments whose valley reaches cell `(i, j)` of `face` (cells of mip 0).
+    pub fn rivers_near(&self, face: u8, i: i32, j: i32) -> &[RiverSegment] {
+        let n = self.cells as i32;
+        if i < 0 || j < 0 || i >= n || j >= n || self.river_cell_offsets.len() < 2 {
+            return &[];
+        }
+        let cell = (usize::from(face) * (n as usize) + j as usize) * (n as usize) + i as usize;
+        let from = self.river_cell_offsets[cell] as usize;
+        let to = self.river_cell_offsets[cell + 1] as usize;
+        &self.river_cell_segments[from..to]
+    }
+
+    /// Six face grids of `(cells + 1)^2` water levels without the ghost ring, face major, for the
+    /// GPU water level map (D33).
+    pub fn water_level_layers(&self) -> &[f32] {
+        &self.water_level_layers
+    }
+
+    /// The direction of the nearest node above the sea level (and above the beach height when
+    /// the parameters are given), `dir` itself when it is land. Deterministic ring search.
+    pub fn nearest_land(&self, dir: DVec3, above_m: f64) -> DVec3 {
+        let (face, _, _) = locate(dir);
+        let n = self.cells as i32;
+        if self.elevation_m(dir) > above_m {
+            return dir.normalize();
+        }
+        // Rings on the same face first, then every face at growing rings; whole face scans stay
+        // deterministic and bounded.
+        let mut best: Option<(f64, DVec3)> = None;
+        for f in [face].into_iter().chain((0..6u8).filter(|&f| f != face)) {
+            for j in 0..=n {
+                for i in 0..=n {
+                    if f64::from(self.elevation.get(f, i, j)) <= above_m {
+                        continue;
+                    }
+                    let d = node_direction(f, n, i, j);
+                    let dist = (d - dir.normalize()).length_squared();
+                    if best.is_none_or(|(b, _)| dist < b) {
+                        best = Some((dist, d));
+                    }
+                }
+            }
+            if best.is_some() {
+                break;
+            }
+        }
+        best.map_or(dir.normalize(), |(_, d)| d)
+    }
+
+    pub fn stats(&self) -> AtlasStats {
+        let n = self.cells as i32;
+        let mut land = 0usize;
+        let mut total = 0usize;
+        let mut min = f64::MAX;
+        let mut max = f64::MIN;
+        let mut biomes = [0usize; Biome::COUNT];
+        for face in 0..6u8 {
+            for j in 0..=n {
+                for i in 0..=n {
+                    let e = f64::from(self.elevation.get(face, i, j));
+                    total += 1;
+                    if e > 0.0 {
+                        land += 1;
+                    }
+                    min = min.min(e);
+                    max = max.max(e);
+                    biomes[usize::from(self.biome[self.elevation.index(face, i, j)])
+                        % Biome::COUNT] += 1;
+                }
+            }
+        }
+        let total_f = total.max(1) as f64;
+        AtlasStats {
+            land_fraction: land as f64 / total_f,
+            continents: self.count_continents(),
+            rivers: self.rivers.len(),
+            lakes: self.lakes,
+            min_elevation_m: min,
+            max_elevation_m: max,
+            biome_fractions: biomes.map(|c| c as f64 / total_f),
+        }
+    }
+
+    /// Connected components of land nodes (four neighbours within a face, edges joined through
+    /// the shared edge nodes) over 1 % of the nodes, by a deterministic flood fill.
+    fn count_continents(&self) -> usize {
+        let n = self.cells as i32;
+        let stride = (n + 1) as usize;
+        let per_face = stride * stride;
+        let mut label = vec![0u32; 6 * per_face];
+        let index =
+            |f: u8, i: i32, j: i32| usize::from(f) * per_face + j as usize * stride + i as usize;
+        let is_land = |f: u8, i: i32, j: i32| self.elevation.get(f, i, j) > 0.0;
+        let mut next = 1u32;
+        let mut sizes: Vec<usize> = vec![0];
+        let mut stack: Vec<(u8, i32, i32)> = Vec::new();
+        for face in 0..6u8 {
+            for j in 0..=n {
+                for i in 0..=n {
+                    if !is_land(face, i, j) || label[index(face, i, j)] != 0 {
+                        continue;
+                    }
+                    let id = next;
+                    next += 1;
+                    let mut size = 0;
+                    stack.push((face, i, j));
+                    label[index(face, i, j)] = id;
+                    while let Some((f, ci, cj)) = stack.pop() {
+                        size += 1;
+                        for (ni, nj) in [(ci - 1, cj), (ci + 1, cj), (ci, cj - 1), (ci, cj + 1)] {
+                            let targets: Vec<(u8, i32, i32)> =
+                                if (0..=n).contains(&ni) && (0..=n).contains(&nj) {
+                                    vec![(f, ni, nj)]
+                                } else {
+                                    // Across an edge: the neighbouring face's node at the same
+                                    // direction, found by locating the ghost direction.
+                                    let d = node_direction(f, n, ni, nj);
+                                    let (nf, x, y) = locate(d);
+                                    let (ii, jj) = self.elevation.nearest_node(x, y);
+                                    vec![(nf, ii, jj)]
+                                };
+                            for (tf, ti, tj) in targets {
+                                if is_land(tf, ti, tj) && label[index(tf, ti, tj)] == 0 {
+                                    label[index(tf, ti, tj)] = id;
+                                    stack.push((tf, ti, tj));
+                                }
+                            }
+                        }
+                    }
+                    sizes.push(size);
+                }
+            }
+        }
+        let total = 6 * per_face;
+        sizes.iter().filter(|&&s| s * 100 > total).count()
+    }
+}
+
+/// The face and gnomonic coordinates of `dir`.
+#[inline]
+pub(crate) fn locate(dir: DVec3) -> (CubeFace, f64, f64) {
+    let (face, major, pu, pv) = face_of(dir);
+    let inv = if major > 0.0 { 1.0 / major } else { 0.0 };
+    (face, pu * inv, pv * inv)
+}
+
+/// Grid coordinate in nodes (0 to `cells`) of gnomonic `x` on a grid of `cells` cells; ghost
+/// nodes fall just outside.
+#[inline]
+pub(crate) fn grid_u(x: f64, cells: u32) -> f64 {
+    (grid_from_gnomonic(x, map_inv_denominator(x)) + 1.0) * 0.5 * f64::from(cells)
+}
+
+/// Unit direction of node `(i, j)` of `face` on a grid of `cells` cells (ghost nodes included).
+#[inline]
+pub(crate) fn node_direction(face: CubeFace, cells: i32, i: i32, j: i32) -> DVec3 {
+    node_direction_from(
+        face,
+        gnomonic_from_grid(node_grid_coordinate(i, cells)),
+        gnomonic_from_grid(node_grid_coordinate(j, cells)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vx_core::AtlasParams;
+
+    fn small_params() -> PlanetParams {
+        PlanetParams {
+            atlas: AtlasParams {
+                cells_per_face: 64,
+                ..AtlasParams::default()
+            },
+            ..PlanetParams::default()
+        }
+    }
+
+    #[test]
+    fn placeholder_has_the_ocean_fraction_and_every_lookup_works() {
+        let params = small_params();
+        let atlas = PlanetAtlas::placeholder(1, &params);
+        assert_eq!(atlas.cells_per_face(), 64);
+        let stats = atlas.stats();
+        assert!(
+            (stats.land_fraction - (1.0 - params.atlas.ocean_fraction)).abs() < 0.03,
+            "{stats:?}"
+        );
+        assert!(stats.min_elevation_m < 0.0 && stats.max_elevation_m > 0.0);
+        assert!(atlas.mip_count() >= 2);
+        let (lo, hi) = atlas.global_bounds_m();
+        assert!(f64::from(lo) <= stats.min_elevation_m && f64::from(hi) >= stats.max_elevation_m);
+        for k in 0..200u64 {
+            let d = crate::seed::splitmix64(k);
+            let dir = DVec3::new(
+                (d & 0xffff) as f64 / 65535.0 - 0.5,
+                ((d >> 16) & 0xffff) as f64 / 65535.0 - 0.5,
+                ((d >> 32) & 0xffff) as f64 / 65535.0 - 0.5,
+            );
+            if dir.length_squared() < 1e-6 {
+                continue;
+            }
+            let s = atlas.sample(dir);
+            assert!(s.elevation_m.is_finite());
+            assert!((0.0..=1.0).contains(&s.moisture));
+            let land = atlas.nearest_land(dir, 0.0);
+            assert!(
+                atlas.elevation_m(land) > -1.0,
+                "nearest land is not under water"
+            );
+        }
+        // At a node the biome and the water level agree with the elevation (between nodes the
+        // interpolated elevation can cross zero before the nearest node changes).
+        for face in 0..6u8 {
+            for (i, j) in [(0, 0), (17, 40), (64, 64), (33, 2)] {
+                let dir = node_direction(face, 64, i, j);
+                let s = atlas.sample(dir);
+                let e = f64::from(atlas.elevation.get(face, i, j));
+                assert!((s.elevation_m - e).abs() < 1e-3, "{s:?} vs {e}");
+                if e <= 0.0 {
+                    assert_eq!(s.biome, Biome::Ocean);
+                    assert_eq!(s.water_level_m, 0.0);
+                } else {
+                    assert_ne!(s.biome, Biome::Ocean);
+                }
+            }
+        }
+        let layers = atlas.water_level_layers();
+        assert_eq!(layers.len(), 6 * 65 * 65);
+    }
+
+    #[test]
+    fn placeholder_is_deterministic_and_seed_dependent() {
+        let params = small_params();
+        let a = PlanetAtlas::placeholder(7, &params);
+        let b = PlanetAtlas::placeholder(7, &params);
+        assert!(a == b);
+        let c = PlanetAtlas::placeholder(8, &params);
+        assert!(a != c);
+        assert_eq!(a.key(), PlanetAtlas::cache_key(7, &params));
+        assert_ne!(a.key(), c.key());
+    }
+}

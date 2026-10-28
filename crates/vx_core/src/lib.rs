@@ -14,7 +14,8 @@ pub mod watch;
 
 pub use budget::{BudgetMonitor, BudgetUse, Budgets};
 pub use config::{
-    AtmosphereParams, CHUNK_SIZE, ConfigError, PlanetParams, TerrainParams, WorldConfig,
+    AtlasParams, AtmosphereParams, CHUNK_SIZE, ConfigError, PlanetParams, TerrainParams,
+    WorldConfig,
 };
 pub use frame::{Frame, WorldPos, camera_relative};
 pub use job::{CancelToken, JobSystem, Priority, Stage, StageStats};

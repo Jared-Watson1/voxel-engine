@@ -69,9 +69,67 @@ struct Recipe {
 }
 
 /// Albedo recipes after the Lay of the Land art direction (design document, Art direction): lush
-/// saturated grass, pale cream grey limestone, warm brown soil, light sand and bright snow.
+/// saturated grass, pale cream grey limestone, warm brown soil, light sand and bright snow, and
+/// the biome palette of D34 (yellow green savanna grass, warm red desert rock, grey green tundra
+/// moss, white blue ice, dark basalt, brown mud, grey scree).
 fn recipe(material: Material) -> Recipe {
     match material {
+        Material::ICE => Recipe {
+            base: [206.0, 226.0, 240.0],
+            variation: [6.0, 6.0, 5.0],
+            tint: [-10.0, -4.0, 4.0],
+            speckle: 2.0,
+            mosaic: 6.0,
+            veins: 12.0,
+        },
+        Material::GRAVEL => Recipe {
+            base: [150.0, 146.0, 136.0],
+            variation: [16.0, 15.0, 14.0],
+            tint: [8.0, 6.0, 2.0],
+            speckle: 6.0,
+            mosaic: 12.0,
+            veins: 0.0,
+        },
+        Material::BASALT => Recipe {
+            base: [58.0, 56.0, 60.0],
+            variation: [8.0, 8.0, 9.0],
+            tint: [6.0, 4.0, 2.0],
+            speckle: 4.0,
+            mosaic: 8.0,
+            veins: 14.0,
+        },
+        Material::DRY_GRASS => Recipe {
+            base: [164.0, 150.0, 70.0],
+            variation: [14.0, 14.0, 8.0],
+            tint: [10.0, 18.0, -6.0],
+            speckle: 5.0,
+            mosaic: 12.0,
+            veins: 0.0,
+        },
+        Material::TUNDRA => Recipe {
+            base: [122.0, 134.0, 104.0],
+            variation: [12.0, 12.0, 10.0],
+            tint: [10.0, 6.0, -4.0],
+            speckle: 5.0,
+            mosaic: 10.0,
+            veins: 0.0,
+        },
+        Material::RED_ROCK => Recipe {
+            base: [176.0, 108.0, 72.0],
+            variation: [16.0, 12.0, 10.0],
+            tint: [12.0, 4.0, -2.0],
+            speckle: 4.0,
+            mosaic: 12.0,
+            veins: 26.0,
+        },
+        Material::MUD => Recipe {
+            base: [96.0, 78.0, 58.0],
+            variation: [10.0, 8.0, 6.0],
+            tint: [8.0, 6.0, 2.0],
+            speckle: 4.0,
+            mosaic: 8.0,
+            veins: 0.0,
+        },
         Material::SOIL => Recipe {
             base: [128.0, 88.0, 56.0],
             variation: [16.0, 12.0, 8.0],
@@ -312,14 +370,22 @@ mod tests {
         ]
     }
 
-    /// Mean luminance per material after the art direction: soil darkest, then grass, pale
-    /// limestone, light sand and bright snow.
+    /// Mean luminance per material after the art direction: basalt and mud darkest, then soil,
+    /// grass, moss and red rock, dry grass and scree, pale limestone, light sand, ice and snow
+    /// (D34).
     fn expected_luminance(material: Material) -> std::ops::RangeInclusive<f64> {
         match material {
+            Material::BASALT => 0.15..=0.3,
+            Material::MUD => 0.25..=0.42,
             Material::SOIL => 0.3..=0.45,
             Material::GRASS => 0.42..=0.6,
+            Material::TUNDRA => 0.42..=0.6,
+            Material::RED_ROCK => 0.42..=0.6,
+            Material::DRY_GRASS => 0.5..=0.7,
+            Material::GRAVEL => 0.5..=0.7,
             Material::ROCK => 0.62..=0.8,
             Material::SAND => 0.7..=0.85,
+            Material::ICE => 0.8..=0.95,
             Material::SNOW => 0.85..=0.97,
             _ => 0.0..=1.0,
         }
@@ -347,7 +413,7 @@ mod tests {
         let spread = rock.iter().cloned().fold(f64::MIN, f64::max)
             - rock.iter().cloned().fold(f64::MAX, f64::min);
         assert!(spread < 30.0 && rock[0] > rock[2], "{rock:?}");
-        assert_eq!(set.layer_count(), 6, "air, rock, soil, grass, sand, snow");
+        assert_eq!(set.layer_count(), Material::COUNT as u32);
     }
 
     fn mean_luminance(layer: &[u8]) -> f64 {

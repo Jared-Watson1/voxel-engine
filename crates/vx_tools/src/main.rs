@@ -3,16 +3,21 @@
 
 use std::time::Instant;
 
+use std::sync::Arc;
+
 use glam::DVec3;
 use vx_core::{Budgets, CHUNK_SIZE, PlanetParams, WorldConfig, WorldPos};
 use vx_voxel::{Chunk, ChunkKey, ChunkStore, Face, mesh_chunk_lod, transition_slab};
-use vx_worldgen::PlanetSampler;
+use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler};
 
 const USAGE: &str = "\
 vx_tools: Voxel Engine headless tools
 
 USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [--level <n>]
                             [--runs <n>] [--chunks <n>] [--threads <n>] [--faces]
+                            [--atlas-cells <n>] [--placeholder]
+       vx_tools atlas [--radius-km <km>] [--seed <n>] [--cells <n>] [--threads <n>] [--out <dir>]
+                      [--channel <name|all>] [--no-cache] [--placeholder]
 
 Generates and meshes surface chunks of the default planet on one thread and prints, per level
 (0, 3 and 6 unless --level picks one) and per height cache state (cold: the cache is cleared before
@@ -24,7 +29,12 @@ chunks and the compression of a surface chunk. --faces prints, per chunk with a 
 chunk's own fill and then every face's slab fill (saturated or not), with the height grid nodes
 each computed and the slab's inside sample count. --threads <n> measures the chunks on n threads
 at once against one shared sampler, as the game's workers do (the cache is cleared once per run,
-every chunk's first measurement of a run is cold); nodes are not reported then.";
+every chunk's first measurement of a run is cold); nodes are not reported then. --atlas-cells
+sets the atlas resolution (default from the planet parameters) and --placeholder uses the
+synthetic placeholder atlas instead of the pipeline and the cache (D31).
+
+atlas builds (or loads from the cache) the planet atlas, prints its stage times, statistics and a
+BENCH-ATLAS line, and writes equirectangular PNGs of the channels into --out (M3 workstream A1).";
 
 struct Options {
     radius_km: Option<f64>,
@@ -35,6 +45,8 @@ struct Options {
     chunks: usize,
     threads: usize,
     faces: bool,
+    atlas_cells: Option<u32>,
+    placeholder: bool,
 }
 
 fn main() {
@@ -43,6 +55,11 @@ fn main() {
         println!("{USAGE}");
         return;
     };
+    if command == "atlas" {
+        // Interface stub: M3 workstream A1 writes the viewer.
+        eprintln!("the atlas viewer is not implemented yet (M3 workstream A1)");
+        std::process::exit(2);
+    }
     if command != "bench-chunk" {
         eprintln!("unknown command {command}\n\n{USAGE}");
         std::process::exit(2);
@@ -56,10 +73,16 @@ fn main() {
         chunks: 8,
         threads: 1,
         faces: false,
+        atlas_cells: None,
+        placeholder: false,
     };
     while let Some(flag) = args.next() {
         if flag == "--faces" {
             options.faces = true;
+            continue;
+        }
+        if flag == "--placeholder" {
+            options.placeholder = true;
             continue;
         }
         let value = args.next();
@@ -91,6 +114,10 @@ fn main() {
             ("--threads", Some(v)) => v
                 .parse()
                 .map(|v| options.threads = v)
+                .map_err(|e| e.to_string()),
+            ("--atlas-cells", Some(v)) => v
+                .parse()
+                .map(|v| options.atlas_cells = Some(v))
                 .map_err(|e| e.to_string()),
             _ => {
                 eprintln!("bad option {flag}\n\n{USAGE}");
@@ -145,8 +172,43 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
     if let Some(r) = options.radius_km {
         planet.radius_km = r;
     }
+    if let Some(cells) = options.atlas_cells {
+        planet.atlas.cells_per_face = cells;
+    }
     planet.validate().map_err(|e| e.to_string())?;
-    let sampler = PlanetSampler::new(config.seed, &planet, config.voxel_size_m);
+    let progress = AtlasProgress::default();
+    let atlas_start = Instant::now();
+    let (atlas, atlas_report) = if options.placeholder {
+        (PlanetAtlas::placeholder(config.seed, &planet), None)
+    } else {
+        let dir = PlanetAtlas::default_cache_dir();
+        let (atlas, report) = PlanetAtlas::load_or_build(
+            dir.as_deref(),
+            config.seed,
+            &planet,
+            std::thread::available_parallelism().map_or(1, |n| n.get()),
+            &progress,
+        );
+        (atlas, Some(report))
+    };
+    let stats = atlas.stats();
+    println!(
+        "atlas: {} cells per face, {:.0} ms ({}), land {:.1} %, {} continents, {} rivers, {} lakes, elevation {:.0} to {:.0} m",
+        atlas.cells_per_face(),
+        atlas_start.elapsed().as_secs_f64() * 1.0e3,
+        match &atlas_report {
+            Some(r) if r.cached => "cached",
+            Some(_) => "built",
+            None => "placeholder",
+        },
+        100.0 * stats.land_fraction,
+        stats.continents,
+        stats.rivers,
+        stats.lakes,
+        stats.min_elevation_m,
+        stats.max_elevation_m
+    );
+    let sampler = PlanetSampler::new(config.seed, &planet, config.voxel_size_m, Arc::new(atlas));
     let load = std::process::Command::new("uptime")
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())

@@ -22,7 +22,7 @@ use vx_voxel::{
     Brush, BrushShape, Chunk, ChunkKey, ChunkStore, DISTANCE_UNITS_PER_VOXEL, Face, LodParams,
     LodStats, LodTree, Material, PackedMesh, Voxel, mesh_chunk_lod, transition_slab,
 };
-use vx_worldgen::{ChunkClass, PlanetSampler};
+use vx_worldgen::{ChunkClass, PlanetAtlas, PlanetSampler};
 
 use crate::edits::{EditBatches, EditLog};
 
@@ -190,11 +190,18 @@ pub struct World {
 }
 
 impl World {
-    pub fn new(config: WorldConfig, planet: PlanetParams, jobs: JobSystem, camera: DVec3) -> Self {
+    pub fn new(
+        config: WorldConfig,
+        planet: PlanetParams,
+        atlas: Arc<PlanetAtlas>,
+        jobs: JobSystem,
+        camera: DVec3,
+    ) -> Self {
         let sampler = Arc::new(PlanetSampler::new(
             config.seed,
             &planet,
             config.voxel_size_m,
+            atlas,
         ));
         // The union of the per level shells is tighter than `shell_m`, which covers every level
         // the configuration range allows.
@@ -218,7 +225,13 @@ impl World {
             edit_shell.0 - sampler.radius_m(),
             edit_shell.1 - sampler.radius_m()
         );
-        let lod = LodTree::new(LodParams::new(&config, shell));
+        // The octree asks the sampler before requesting a key, so keys the atlas bounds exclude
+        // (deep under or high above the local surface) are never generated (D32).
+        let shell_test = {
+            let sampler = Arc::clone(&sampler);
+            Arc::new(move |key: ChunkKey| sampler.may_hold_surface(key))
+        };
+        let lod = LodTree::with_shell_test(LodParams::new(&config, shell), shell_test);
         let (tx, rx) = channel();
         Self {
             config,

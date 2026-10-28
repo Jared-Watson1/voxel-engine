@@ -45,9 +45,10 @@ pub struct WorldConfig {
     /// World seed (D5). Every generated value is a pure function of position and this seed.
     /// Design default 1.
     pub seed: u64,
-    /// Levels of the planet octree (D20); the top level's chunks are the roots. Design default 8,
-    /// enough for a 10 km planet from the ground to 100 km (level 7 chunks are 4,096 m at 1 m
-    /// voxels); 10 for the 50 km run. Supported range [`WorldConfig::LOD_LEVELS_RANGE`].
+    /// Levels of the planet octree (D20); the top level's chunks are the roots. Design default 14
+    /// for the 600 km planet (level 13 chunks are 262 km at 1 m voxels, about 150 roots); 8 for
+    /// the 10 km parameter run and 10 for 50 km. Supported range
+    /// [`WorldConfig::LOD_LEVELS_RANGE`].
     pub lod_levels: u32,
     /// A node splits when the camera is within this many of its own chunk extents of the node's
     /// box. Design default 4.0 (the design document's level 0 radius of four chunks): at 1080p
@@ -70,8 +71,9 @@ pub struct WorldConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlanetParams {
-    /// Mean radius (the zero of `TerrainParams::base_height_m`). Design default 10 km for the M2
-    /// slice, 600 km for generated worlds (M7). Range [`PlanetParams::RADIUS_RANGE_KM`].
+    /// Mean radius, the sea level of the atlas (D31). Design default 600 km from M3 on (D30, the
+    /// generated world default of D11); the M2 slice used 10 km, which stays the parameter run.
+    /// Range [`PlanetParams::RADIUS_RANGE_KM`].
     pub radius_km: f64,
     /// Gravity at the mean radius; with the radius it fixes the gravitational parameter
     /// `g R^2`. Design default 9.81. Range [`PlanetParams::SURFACE_GRAVITY_RANGE_M_S2`].
@@ -82,9 +84,59 @@ pub struct PlanetParams {
     /// Angle between the rotation axis and the orbit normal. Design default 15 degrees.
     /// Range [`PlanetParams::AXIAL_TILT_RANGE_DEG`].
     pub axial_tilt_deg: f64,
-    /// Terrain shape and materials; heights are radial, relative to the mean radius.
+    /// Terrain shape and materials below the atlas scale; heights are radial, relative to the sea
+    /// level at the mean radius.
     pub terrain: TerrainParams,
+    /// The planet atlas pipeline (D31): plates, erosion, rivers, climate and biomes.
+    pub atlas: AtlasParams,
     pub atmosphere: AtmosphereParams,
+}
+
+/// Parameters of the planet atlas (D31), the once per planet pipeline that shapes continents,
+/// mountain belts, rivers, lakes and climate on a cube sphere grid. Lengths in the names' units;
+/// elevations relative to the sea level at the mean radius. Each field carries its design default
+/// and supported range.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AtlasParams {
+    /// Cells per cube face edge. Design default 512 (1.84 km per cell at 600 km; the smallest
+    /// coherent atlas feature). Range [`AtlasParams::CELLS_PER_FACE_RANGE`].
+    pub cells_per_face: u32,
+    /// Tectonic plates. Design default 12. Range [`AtlasParams::PLATE_COUNT_RANGE`].
+    pub plate_count: u32,
+    /// Share of the surface under the sea level, exact by construction. Design default 0.62.
+    /// Range [`AtlasParams::OCEAN_FRACTION_RANGE`].
+    pub ocean_fraction: f64,
+    /// Height the tallest mountain belts reach above the sea level, the target of the uplift
+    /// scaling. Design default 4,000. Range [`AtlasParams::RELIEF_RANGE_M`].
+    pub relief_m: f64,
+    /// Mean depth of the ocean basins. Design default 3,000. Range
+    /// [`AtlasParams::OCEAN_DEPTH_RANGE_M`].
+    pub ocean_depth_m: f64,
+    /// Steps of the implicit stream power erosion solve. Design default 120. Range
+    /// [`AtlasParams::EROSION_STEPS_RANGE`].
+    pub erosion_steps: u32,
+    /// Erosion rate relative to the uplift, 0 keeps the raw uplift and 1 erodes to low rolling
+    /// relief. Design default 0.5. Range [`AtlasParams::UNIT_RANGE`].
+    pub erosion_strength: f64,
+    /// Drainage area at which a stream becomes a river. Design default 40 km^2. Range
+    /// [`AtlasParams::RIVER_AREA_RANGE_KM2`].
+    pub river_area_km2: f64,
+    /// Annual mean temperature at the sea level on the equator. Design default 30.
+    /// Range [`AtlasParams::TEMPERATURE_RANGE_C`].
+    pub equator_temperature_c: f64,
+    /// Annual mean temperature at the sea level at the poles. Design default -25.
+    /// Range [`AtlasParams::TEMPERATURE_RANGE_C`].
+    pub pole_temperature_c: f64,
+    /// Temperature fall per kilometre of elevation. Design default 6.5. Range
+    /// [`AtlasParams::LAPSE_RATE_RANGE_C_PER_KM`].
+    pub lapse_rate_c_per_km: f64,
+    /// Distance inland over which moisture falls by a factor of e along the prevailing wind.
+    /// Design default 600. Range [`AtlasParams::MOISTURE_RANGE_RANGE_KM`].
+    pub moisture_range_km: f64,
+    /// Temperature under which the surface is snow or ice. Design default -2. Range
+    /// [`AtlasParams::TEMPERATURE_RANGE_C`].
+    pub snow_temperature_c: f64,
 }
 
 /// Atmosphere of one planet for the Hillaire sky (D8, D25), given as zenith optical depths and
@@ -129,44 +181,52 @@ pub struct AtmosphereParams {
     pub ground_albedo: [f64; 3],
 }
 
-/// Shape and material parameters of the noise terrain. On a planet every height is radial and
-/// relative to the mean radius. All lengths in metres. Each field carries its design default and
-/// supported range.
+/// Shape and material parameters of the terrain below the atlas scale (D32). Every height is
+/// radial and relative to the sea level at the mean radius. All lengths in metres. Each field
+/// carries its design default and supported range.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TerrainParams {
-    /// Mean surface height. Design default 0.0. Range [`TerrainParams::HEIGHT_RANGE_M`].
-    pub base_height_m: f64,
-    /// Largest deviation of the heightfield from the base height. Design default 96.0.
+    /// Amplitude of the shape noise added to the atlas elevation where the atlas roughness is 1
+    /// (mountains); plains get `plains_roughness` of it. Design default 500.0.
     /// Range [`TerrainParams::AMPLITUDE_RANGE_M`].
-    pub amplitude_m: f64,
-    /// Wavelength of the largest heightfield feature. Design default 1024.0.
+    pub relief_noise_m: f64,
+    /// Wavelength of the largest shape noise feature. Design default 6000.0.
     /// Range [`TerrainParams::WAVELENGTH_RANGE_M`].
     pub wavelength_m: f64,
-    /// Heightfield fractal octaves. Design default 6. Range [`TerrainParams::OCTAVES_RANGE`].
+    /// Shape noise fractal octaves. Design default 9. Range [`TerrainParams::OCTAVES_RANGE`].
     pub octaves: u32,
+    /// Share of `relief_noise_m` on flat lowland (atlas roughness 0). Design default 0.08.
+    /// Range [`TerrainParams::UNIT_RANGE`].
+    pub plains_roughness: f64,
     /// Amplitude of the 3D detail noise added to the signed distance (roughness, small overhangs).
     /// Design default 3.0. Range [`TerrainParams::DETAIL_AMPLITUDE_RANGE_M`].
     pub detail_amplitude_m: f64,
     /// Wavelength of the 3D detail noise. Design default 40.0.
     /// Range [`TerrainParams::DETAIL_WAVELENGTH_RANGE_M`].
     pub detail_wavelength_m: f64,
-    /// Surfaces below this height are sand (beaches). Design default -6.0.
-    /// Range [`TerrainParams::HEIGHT_RANGE_M`].
-    pub sand_below_m: f64,
+    /// Gentle surfaces within this height above the local water level are sand (beaches).
+    /// Design default 3.0. Range [`TerrainParams::BEACH_HEIGHT_RANGE_M`].
+    pub beach_height_m: f64,
     /// Thickness of the grass (or sand) layer at the surface; soil lies beneath it. Design default
     /// 1.5. Range [`TerrainParams::SOIL_DEPTH_RANGE_M`].
     pub grass_depth_m: f64,
     /// Depth below the surface at which soil gives way to rock. Design default 4.0.
     /// Range [`TerrainParams::SOIL_DEPTH_RANGE_M`].
     pub soil_depth_m: f64,
-    /// Slopes steeper than this (rise over run) are bare rock. Design default 1.0 (45 degrees).
-    /// Range [`TerrainParams::ROCK_SLOPE_RANGE`].
+    /// Slopes steeper than this (rise over run) are bare rock. Design default 0.6 (about 31
+    /// degrees, about 3 % of the M2 surface). Range [`TerrainParams::ROCK_SLOPE_RANGE`].
     pub rock_slope: f64,
-    /// Surfaces above this height are snow. Design default 2000.0, above the default amplitude so
-    /// the M1 terrain has none; the planet configuration sets its own. Range
-    /// [`TerrainParams::HEIGHT_RANGE_M`].
-    pub snow_above_m: f64,
+    /// Width of a river where its drainage area equals `AtlasParams::river_area_km2`; it grows
+    /// with the square root of the area. Design default 60.0.
+    /// Range [`TerrainParams::RIVER_WIDTH_RANGE_M`].
+    pub river_width_m: f64,
+    /// Channel depth of a river at the same reference area, growing likewise. Design default 6.0.
+    /// Range [`TerrainParams::RIVER_DEPTH_RANGE_M`].
+    pub river_depth_m: f64,
+    /// Width of the carved valley over the river's width. Design default 8.0.
+    /// Range [`TerrainParams::VALLEY_WIDTH_FACTOR_RANGE`].
+    pub valley_width_factor: f64,
 }
 
 impl Default for WorldConfig {
@@ -174,7 +234,7 @@ impl Default for WorldConfig {
         Self {
             voxel_size_m: 1.0,
             seed: 1,
-            lod_levels: 8,
+            lod_levels: 14,
             lod_radius_chunks: 4.0,
             lod_hysteresis_chunks: 1.0,
             origin_rebase_m: 4000.0,
@@ -185,13 +245,113 @@ impl Default for WorldConfig {
 impl Default for PlanetParams {
     fn default() -> Self {
         Self {
-            radius_km: 10.0,
+            radius_km: 600.0,
             surface_gravity_m_s2: 9.81,
             rotation_period_s: 3600.0,
             axial_tilt_deg: 15.0,
-            terrain: TerrainParams::planet_default(),
+            terrain: TerrainParams::default(),
+            atlas: AtlasParams::default(),
             atmosphere: AtmosphereParams::default(),
         }
+    }
+}
+
+impl Default for AtlasParams {
+    fn default() -> Self {
+        Self {
+            cells_per_face: 512,
+            plate_count: 12,
+            ocean_fraction: 0.62,
+            relief_m: 4000.0,
+            ocean_depth_m: 3000.0,
+            erosion_steps: 120,
+            erosion_strength: 0.5,
+            river_area_km2: 40.0,
+            equator_temperature_c: 30.0,
+            pole_temperature_c: -25.0,
+            lapse_rate_c_per_km: 6.5,
+            moisture_range_km: 600.0,
+            snow_temperature_c: -2.0,
+        }
+    }
+}
+
+impl AtlasParams {
+    pub const CELLS_PER_FACE_RANGE: RangeInclusive<u32> = 64..=2048;
+    pub const PLATE_COUNT_RANGE: RangeInclusive<u32> = 4..=64;
+    pub const OCEAN_FRACTION_RANGE: RangeInclusive<f64> = 0.0..=0.95;
+    pub const RELIEF_RANGE_M: RangeInclusive<f64> = 100.0..=12_000.0;
+    pub const OCEAN_DEPTH_RANGE_M: RangeInclusive<f64> = 100.0..=10_000.0;
+    pub const EROSION_STEPS_RANGE: RangeInclusive<u32> = 0..=2000;
+    pub const UNIT_RANGE: RangeInclusive<f64> = 0.0..=1.0;
+    pub const RIVER_AREA_RANGE_KM2: RangeInclusive<f64> = 1.0..=1.0e6;
+    pub const TEMPERATURE_RANGE_C: RangeInclusive<f64> = -150.0..=100.0;
+    pub const LAPSE_RATE_RANGE_C_PER_KM: RangeInclusive<f64> = 0.0..=20.0;
+    pub const MOISTURE_RANGE_RANGE_KM: RangeInclusive<f64> = 1.0..=1.0e5;
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let u32_range = |r: &RangeInclusive<u32>| f64::from(*r.start())..=f64::from(*r.end());
+        check(
+            "atlas.cells_per_face",
+            f64::from(self.cells_per_face),
+            &u32_range(&Self::CELLS_PER_FACE_RANGE),
+        )?;
+        check(
+            "atlas.plate_count",
+            f64::from(self.plate_count),
+            &u32_range(&Self::PLATE_COUNT_RANGE),
+        )?;
+        check(
+            "atlas.ocean_fraction",
+            self.ocean_fraction,
+            &Self::OCEAN_FRACTION_RANGE,
+        )?;
+        check("atlas.relief_m", self.relief_m, &Self::RELIEF_RANGE_M)?;
+        check(
+            "atlas.ocean_depth_m",
+            self.ocean_depth_m,
+            &Self::OCEAN_DEPTH_RANGE_M,
+        )?;
+        check(
+            "atlas.erosion_steps",
+            f64::from(self.erosion_steps),
+            &u32_range(&Self::EROSION_STEPS_RANGE),
+        )?;
+        check(
+            "atlas.erosion_strength",
+            self.erosion_strength,
+            &Self::UNIT_RANGE,
+        )?;
+        check(
+            "atlas.river_area_km2",
+            self.river_area_km2,
+            &Self::RIVER_AREA_RANGE_KM2,
+        )?;
+        check(
+            "atlas.equator_temperature_c",
+            self.equator_temperature_c,
+            &Self::TEMPERATURE_RANGE_C,
+        )?;
+        check(
+            "atlas.pole_temperature_c",
+            self.pole_temperature_c,
+            &Self::TEMPERATURE_RANGE_C,
+        )?;
+        check(
+            "atlas.lapse_rate_c_per_km",
+            self.lapse_rate_c_per_km,
+            &Self::LAPSE_RATE_RANGE_C_PER_KM,
+        )?;
+        check(
+            "atlas.moisture_range_km",
+            self.moisture_range_km,
+            &Self::MOISTURE_RANGE_RANGE_KM,
+        )?;
+        check(
+            "atlas.snow_temperature_c",
+            self.snow_temperature_c,
+            &Self::TEMPERATURE_RANGE_C,
+        )
     }
 }
 
@@ -214,60 +374,53 @@ impl Default for AtmosphereParams {
 }
 
 impl Default for TerrainParams {
+    /// Design defaults for the 600 km M3 planet (D30, D32): shape noise of up to 500 m over 6 km
+    /// wavelengths on rough ground and 40 m on plains, pale rock outcrops on slopes steeper than
+    /// 0.6 (the Lay of the Land reference), 3 m beaches, rivers 60 m wide and 6 m deep at the
+    /// reference drainage area in valleys eight times their width.
     fn default() -> Self {
         Self {
-            base_height_m: 0.0,
-            amplitude_m: 96.0,
-            wavelength_m: 1024.0,
-            octaves: 6,
+            relief_noise_m: 500.0,
+            wavelength_m: 6000.0,
+            octaves: 9,
+            plains_roughness: 0.08,
             detail_amplitude_m: 3.0,
             detail_wavelength_m: 40.0,
-            sand_below_m: -6.0,
+            beach_height_m: 3.0,
             grass_depth_m: 1.5,
             soil_depth_m: 4.0,
-            rock_slope: 1.0,
-            snow_above_m: 2000.0,
+            rock_slope: 0.6,
+            river_width_m: 60.0,
+            river_depth_m: 6.0,
+            valley_width_factor: 8.0,
         }
     }
 }
 
 impl TerrainParams {
-    /// Design defaults for the 10 km M2 planet: rolling hills of up to 260 m over 1.5 km
-    /// wavelengths with pale rock outcrops on slopes steeper than 0.6 (about 3 % of the surface,
-    /// the Lay of the Land reference), sand in the lowest basins (about 5 %) and snow only on the
-    /// highest peaks (about 2 %). Shares measured by `vx_worldgen` over 20,000 directions at seed 1.
-    /// Heights are radial, relative to the mean radius.
-    pub fn planet_default() -> Self {
-        Self {
-            amplitude_m: 260.0,
-            wavelength_m: 1500.0,
-            octaves: 7,
-            sand_below_m: -65.0,
-            rock_slope: 0.6,
-            snow_above_m: 85.0,
-            ..Self::default()
-        }
-    }
-
-    pub const HEIGHT_RANGE_M: RangeInclusive<f64> = -2000.0..=2000.0;
-    pub const AMPLITUDE_RANGE_M: RangeInclusive<f64> = 0.0..=2000.0;
+    pub const AMPLITUDE_RANGE_M: RangeInclusive<f64> = 0.0..=5000.0;
     pub const WAVELENGTH_RANGE_M: RangeInclusive<f64> = 16.0..=100_000.0;
     pub const OCTAVES_RANGE: RangeInclusive<u32> = 1..=12;
+    pub const UNIT_RANGE: RangeInclusive<f64> = 0.0..=1.0;
     pub const DETAIL_AMPLITUDE_RANGE_M: RangeInclusive<f64> = 0.0..=64.0;
     pub const DETAIL_WAVELENGTH_RANGE_M: RangeInclusive<f64> = 1.0..=1000.0;
+    pub const BEACH_HEIGHT_RANGE_M: RangeInclusive<f64> = 0.0..=100.0;
     pub const SOIL_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=64.0;
     pub const ROCK_SLOPE_RANGE: RangeInclusive<f64> = 0.1..=10.0;
+    pub const RIVER_WIDTH_RANGE_M: RangeInclusive<f64> = 1.0..=2000.0;
+    pub const RIVER_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=200.0;
+    pub const VALLEY_WIDTH_FACTOR_RANGE: RangeInclusive<f64> = 1.0..=100.0;
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         check(
-            "terrain.base_height_m",
-            self.base_height_m,
-            &Self::HEIGHT_RANGE_M,
+            "terrain.relief_noise_m",
+            self.relief_noise_m,
+            &Self::AMPLITUDE_RANGE_M,
         )?;
         check(
-            "terrain.amplitude_m",
-            self.amplitude_m,
-            &Self::AMPLITUDE_RANGE_M,
+            "terrain.plains_roughness",
+            self.plains_roughness,
+            &Self::UNIT_RANGE,
         )?;
         check(
             "terrain.wavelength_m",
@@ -290,9 +443,9 @@ impl TerrainParams {
             &Self::DETAIL_WAVELENGTH_RANGE_M,
         )?;
         check(
-            "terrain.sand_below_m",
-            self.sand_below_m,
-            &Self::HEIGHT_RANGE_M,
+            "terrain.beach_height_m",
+            self.beach_height_m,
+            &Self::BEACH_HEIGHT_RANGE_M,
         )?;
         check(
             "terrain.grass_depth_m",
@@ -310,11 +463,20 @@ impl TerrainParams {
             &Self::ROCK_SLOPE_RANGE,
         )?;
         check(
-            "terrain.snow_above_m",
-            self.snow_above_m,
-            &Self::HEIGHT_RANGE_M,
+            "terrain.river_width_m",
+            self.river_width_m,
+            &Self::RIVER_WIDTH_RANGE_M,
         )?;
-        Ok(())
+        check(
+            "terrain.river_depth_m",
+            self.river_depth_m,
+            &Self::RIVER_DEPTH_RANGE_M,
+        )?;
+        check(
+            "terrain.valley_width_factor",
+            self.valley_width_factor,
+            &Self::VALLEY_WIDTH_FACTOR_RANGE,
+        )
     }
 }
 
@@ -351,6 +513,7 @@ impl PlanetParams {
             &Self::AXIAL_TILT_RANGE_DEG,
         )?;
         self.terrain.validate()?;
+        self.atlas.validate()?;
         self.atmosphere.validate()
     }
 }
@@ -573,14 +736,15 @@ mod tests {
         assert_eq!(c.voxel_size_m, 1.0);
         assert_eq!(c.chunk_extent_m(), 32.0);
         assert_eq!(c.seed, 1);
-        assert_eq!(c.lod_levels, 8);
-        assert_eq!(c.top_level(), 7);
-        assert_eq!(c.level_voxel_size_m(7), 128.0);
+        assert_eq!(c.lod_levels, 14);
+        assert_eq!(c.top_level(), 13);
+        assert_eq!(c.level_voxel_size_m(13), 8192.0);
         assert_eq!(c.origin_rebase_m, 4000.0);
         c.validate().unwrap();
         let p = PlanetParams::default();
-        assert_eq!(p.radius_m(), 10_000.0);
-        assert!((p.gm_m3_s2() - 9.81e8).abs() < 1.0);
+        assert_eq!(p.radius_m(), 600_000.0);
+        assert!((p.gm_m3_s2() - 9.81 * 3.6e11).abs() < 1.0e3);
+        assert_eq!(p.atlas.cells_per_face, 512);
         p.validate().unwrap();
     }
 
@@ -674,8 +838,8 @@ mod tests {
             }
         }
         for (field, range) in [
-            ("base_height_m", TerrainParams::HEIGHT_RANGE_M),
-            ("amplitude_m", TerrainParams::AMPLITUDE_RANGE_M),
+            ("relief_noise_m", TerrainParams::AMPLITUDE_RANGE_M),
+            ("plains_roughness", TerrainParams::UNIT_RANGE),
             ("wavelength_m", TerrainParams::WAVELENGTH_RANGE_M),
             (
                 "detail_amplitude_m",
@@ -685,14 +849,49 @@ mod tests {
                 "detail_wavelength_m",
                 TerrainParams::DETAIL_WAVELENGTH_RANGE_M,
             ),
-            ("sand_below_m", TerrainParams::HEIGHT_RANGE_M),
-            ("snow_above_m", TerrainParams::HEIGHT_RANGE_M),
+            ("beach_height_m", TerrainParams::BEACH_HEIGHT_RANGE_M),
             ("grass_depth_m", TerrainParams::SOIL_DEPTH_RANGE_M),
             ("soil_depth_m", TerrainParams::SOIL_DEPTH_RANGE_M),
             ("rock_slope", TerrainParams::ROCK_SLOPE_RANGE),
+            ("river_width_m", TerrainParams::RIVER_WIDTH_RANGE_M),
+            ("river_depth_m", TerrainParams::RIVER_DEPTH_RANGE_M),
+            (
+                "valley_width_factor",
+                TerrainParams::VALLEY_WIDTH_FACTOR_RANGE,
+            ),
         ] {
             for v in [*range.start(), *range.end()] {
                 planet(&format!("(terrain: ({field}: {v:?}))"))
+                    .unwrap_or_else(|e| panic!("{field} = {v}: {e}"));
+            }
+        }
+        for (field, range) in [
+            ("ocean_fraction", AtlasParams::OCEAN_FRACTION_RANGE),
+            ("relief_m", AtlasParams::RELIEF_RANGE_M),
+            ("ocean_depth_m", AtlasParams::OCEAN_DEPTH_RANGE_M),
+            ("erosion_strength", AtlasParams::UNIT_RANGE),
+            ("river_area_km2", AtlasParams::RIVER_AREA_RANGE_KM2),
+            ("equator_temperature_c", AtlasParams::TEMPERATURE_RANGE_C),
+            ("pole_temperature_c", AtlasParams::TEMPERATURE_RANGE_C),
+            (
+                "lapse_rate_c_per_km",
+                AtlasParams::LAPSE_RATE_RANGE_C_PER_KM,
+            ),
+            ("moisture_range_km", AtlasParams::MOISTURE_RANGE_RANGE_KM),
+            ("snow_temperature_c", AtlasParams::TEMPERATURE_RANGE_C),
+        ] {
+            for v in [*range.start(), *range.end()] {
+                planet(&format!("(atlas: ({field}: {v:?}))"))
+                    .unwrap_or_else(|e| panic!("{field} = {v}: {e}"));
+            }
+        }
+        for (field, range) in [
+            ("cells_per_face", AtlasParams::CELLS_PER_FACE_RANGE),
+            ("plate_count", AtlasParams::PLATE_COUNT_RANGE),
+            ("erosion_steps", AtlasParams::EROSION_STEPS_RANGE),
+        ] {
+            for v in [*range.start(), *range.end()] {
+                planet(&format!("(atlas: ({field}: {v}))"))
                     .unwrap_or_else(|e| panic!("{field} = {v}: {e}"));
             }
         }
@@ -740,7 +939,13 @@ mod tests {
             "(terrain: (octaves: 13))",
             "(terrain: (wavelength_m: 1.0))",
             "(terrain: (rock_slope: 0.0))",
-            "(terrain: (amplitude_m: -1.0))",
+            "(terrain: (relief_noise_m: -1.0))",
+            "(terrain: (plains_roughness: 1.5))",
+            "(terrain: (valley_width_factor: 0.5))",
+            "(atlas: (cells_per_face: 32))",
+            "(atlas: (cells_per_face: 4096))",
+            "(atlas: (ocean_fraction: 0.99))",
+            "(atlas: (plate_count: 2))",
             "(terrain: (grass_depth_m: -5.0))",
             "(terrain: (grass_depth_m: 1e300))",
             "(atmosphere: (height_fraction: 0.0))",

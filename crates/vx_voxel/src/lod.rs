@@ -43,6 +43,7 @@
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::{DVec3, IVec3};
@@ -300,6 +301,7 @@ fn fine_far_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
 }
 
 pub struct LodTree {
+    shell_test: ShellTest,
     params: LodParams,
     top_level: u8,
     nodes: Vec<Option<Node>>,
@@ -327,12 +329,23 @@ pub struct LodTree {
     residency_dirty: Vec<ChunkKey>,
 }
 
+/// A per key test the tree asks before requesting a key, beyond the radii of the shell: true when
+/// the key may hold a surface (the sampler's classification from the atlas bounds, D32).
+pub type ShellTest = Arc<dyn Fn(ChunkKey) -> bool + Send + Sync>;
+
 impl LodTree {
     pub fn new(params: LodParams) -> Self {
+        Self::with_shell_test(params, Arc::new(|_| true))
+    }
+
+    /// A tree that requests only keys inside the radii of `params.shell_m` that also pass `test`;
+    /// keys failing either count as ready and empty, like keys outside the radii.
+    pub fn with_shell_test(params: LodParams, test: ShellTest) -> Self {
         let levels = params.levels.clamp(1, 31);
         let top_level = levels - 1;
         let mut tree = Self {
             params,
+            shell_test: test,
             top_level,
             nodes: Vec::new(),
             free: Vec::new(),
@@ -365,7 +378,7 @@ impl LodTree {
                 for y in lo..=hi {
                     for z in lo..=hi {
                         let key = ChunkKey::at_level(top_level, x, y, z);
-                        if params.intersects_shell(key) {
+                        if tree.intersects(key) {
                             let slot = tree.alloc(Node::new(key, NONE));
                             tree.roots.push(slot);
                         }
@@ -378,6 +391,11 @@ impl LodTree {
 
     pub fn params(&self) -> &LodParams {
         &self.params
+    }
+
+    /// The radii test of [`LodParams::intersects_shell`] and the shell test given at construction.
+    fn intersects(&self, key: ChunkKey) -> bool {
+        self.params.intersects_shell(key) && (self.shell_test)(key)
     }
 
     /// Advances the tree towards the structure the camera at `camera_m` (body fixed metres) wants.
@@ -718,7 +736,7 @@ impl LodTree {
         let mut slots = [NONE; 8];
         let mut count = 0;
         for (i, child) in children.into_iter().enumerate() {
-            if !self.params.intersects_shell(child) {
+            if !self.intersects(child) {
                 continue;
             }
             let s = self.alloc(Node::new(child, slot));

@@ -20,8 +20,10 @@ mod cull;
 mod materials;
 mod pool;
 mod post;
+mod river;
 mod terrain;
 mod timing;
+mod water;
 
 use std::sync::Arc;
 
@@ -30,7 +32,9 @@ use vx_core::{AtmosphereParams, Budgets, PackedVertex};
 use winit::window::Window;
 
 pub use capture::CapturedImage;
+pub use river::{RiverMeshHandle, RiverPlacement, RiverStats, RiverVertex};
 pub use terrain::FrameUniform;
+pub use water::{WaterLevelMap, WaterView};
 
 /// Sizes of the pooled terrain buffers. The sum, plus material textures, stays under
 /// [`Budgets::GPU_TERRAIN_BYTES`].
@@ -223,6 +227,17 @@ impl GpuTimings {
         "aerial perspective lut",
         "lighting",
     ];
+    /// Names of the passes that count against [`Budgets::WATER_MS`] (D33).
+    pub const WATER_PASSES: [&'static str; 2] = ["river depth", "water"];
+
+    /// GPU time of the river depth and water passes, the water budget.
+    pub fn water_ms(&self) -> f64 {
+        self.passes
+            .iter()
+            .filter(|(n, _)| Self::WATER_PASSES.contains(n))
+            .map(|(_, ms)| ms)
+            .sum()
+    }
 
     pub fn total_ms(&self) -> f64 {
         self.passes.iter().map(|(_, ms)| ms).sum()
@@ -284,11 +299,13 @@ pub const GBUFFER_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba
 /// Lit scene radiance before tonemapping.
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Every shader file the renderer compiles, for hot reload through [`Renderer::reload_shader`].
-pub const SHADER_FILES: [&str; 5] = [
+pub const SHADER_FILES: [&str; 7] = [
     "terrain.wgsl",
     "terrain_cull.wgsl",
     "atmosphere.wgsl",
     "lighting.wgsl",
+    "water.wgsl",
+    "river.wgsl",
     "tonemap.wgsl",
 ];
 /// Depth clear value for reverse-Z: 0.0 is infinitely far.
@@ -336,6 +353,8 @@ pub struct FrameInput<'a> {
     pub planet: PlanetView,
     pub sun: SunLight,
     pub moon: Option<MoonLight>,
+    /// The water surface this frame (D33).
+    pub water: WaterView,
     /// Exposure in stops applied before the tonemap curve.
     pub exposure_ev: f32,
     pub egui: Option<EguiFrame<'a>>,
@@ -597,6 +616,40 @@ impl Renderer {
         self.passes.terrain.pool_stats()
     }
 
+    /// Uploads the planet's water level map (six faces of `(cells + 1)^2` nodes, D33). Until
+    /// called, no analytic water is drawn.
+    pub fn set_water_level_map(&mut self, map: &WaterLevelMap) {
+        self.passes
+            .water
+            .set_level_map(&self.device, &self.queue, map);
+    }
+
+    /// Copies a river strip mesh into the river pools with its placement and returns its handle;
+    /// fails without side effects when a pool is full.
+    pub fn upload_river_mesh(
+        &mut self,
+        vertices: &[RiverVertex],
+        indices: &[u32],
+        placement: RiverPlacement,
+    ) -> Result<RiverMeshHandle, PoolError> {
+        self.passes
+            .river
+            .upload_mesh(&self.queue, vertices, indices, placement)
+    }
+
+    /// Replaces a river mesh's placement (offset after a rebase, visibility after culling).
+    pub fn set_river_placement(&mut self, handle: RiverMeshHandle, placement: RiverPlacement) {
+        self.passes.river.set_placement(handle, placement);
+    }
+
+    pub fn free_river_mesh(&mut self, handle: RiverMeshHandle) {
+        self.passes.river.free_mesh(handle);
+    }
+
+    pub fn river_stats(&self) -> RiverStats {
+        self.passes.river.stats()
+    }
+
     /// Latest culling results, read back without blocking; `None` until the first readback.
     /// Readbacks are polled at the start of [`Renderer::render`], so the values describe a frame
     /// one or two renders ago (`frames_old`).
@@ -613,6 +666,8 @@ impl Renderer {
             "terrain_cull.wgsl" => self.passes.terrain.reload_cull(&self.device, source),
             "atmosphere.wgsl" => self.passes.atmosphere.reload_luts(&self.device, source),
             "lighting.wgsl" => self.passes.atmosphere.reload_lighting(&self.device, source),
+            "water.wgsl" => self.passes.water.reload(&self.device, source),
+            "river.wgsl" => self.passes.river.reload(&self.device, source),
             "tonemap.wgsl" => self.passes.post.reload(&self.device, source),
             other => Err(format!("{other} is not a renderer shader")),
         }
@@ -765,7 +820,9 @@ impl Renderer {
 pub(crate) struct FramePasses {
     targets: FrameTargets,
     terrain: terrain::TerrainPass,
+    river: river::RiverPass,
     atmosphere: atmosphere::AtmospherePass,
+    water: water::WaterPass,
     post: post::PostPass,
     timer: timing::GpuTimer,
 }
@@ -781,7 +838,9 @@ impl FramePasses {
         Self {
             targets: FrameTargets::new(device, width, height),
             terrain: terrain::TerrainPass::new(device, queue, pools),
+            river: river::RiverPass::new(device, queue),
             atmosphere: atmosphere::AtmospherePass::new(device, queue),
+            water: water::WaterPass::new(device, queue),
             post: post::PostPass::new(device, scene_format),
             timer: timing::GpuTimer::new(device, queue),
         }
@@ -799,7 +858,9 @@ impl FramePasses {
     ) {
         let (width, height) = self.targets.size;
         self.terrain.prepare_frame(device, queue, frame);
+        self.river.prepare_frame(queue, frame);
         self.atmosphere.prepare_frame(queue, frame, width, height);
+        self.water.prepare_frame(queue, frame, width, height);
         self.post.prepare_frame(queue, frame);
 
         // The cull pass opens its own untimed compute passes; it is timed from a marker pass to
@@ -845,9 +906,13 @@ impl FramePasses {
             self.terrain.draw(&mut pass);
         }
         self.terrain.encode_readback(encoder);
+        self.river
+            .encode_depth(device, encoder, &self.targets, &mut self.timer);
         self.atmosphere.encode_luts(encoder, &mut self.timer);
         self.atmosphere
             .encode_lighting(device, encoder, &self.targets, &mut self.timer);
+        self.water
+            .encode(device, encoder, &self.targets, &mut self.timer);
         self.post
             .encode_tonemap(device, encoder, &self.targets, scene_view, &mut self.timer);
     }
@@ -859,7 +924,14 @@ pub(crate) struct FrameTargets {
     pub(crate) albedo: wgpu::TextureView,
     pub(crate) normal: wgpu::TextureView,
     pub(crate) depth: wgpu::TextureView,
+    /// Depth of the river strips (reverse-Z), read by the water pass (D33).
+    #[allow(dead_code)]
+    pub(crate) river_depth: wgpu::TextureView,
     pub(crate) hdr: wgpu::TextureView,
+    /// The water pass writes here from `hdr`; the tonemap reads whichever the water pass names
+    /// through [`FramePasses`] (the interface commit keeps the tonemap on `hdr`).
+    #[allow(dead_code)]
+    pub(crate) hdr_water: wgpu::TextureView,
     /// Unique per instance, so passes caching bind groups of these views rebuild them on resize.
     pub(crate) generation: u64,
     pub(crate) size: (u32, u32),
@@ -891,8 +963,10 @@ impl FrameTargets {
             albedo: view("gbuffer albedo", GBUFFER_ALBEDO_FORMAT, none),
             normal: view("gbuffer normal", GBUFFER_NORMAL_FORMAT, none),
             depth: view("depth", DEPTH_FORMAT, none),
+            river_depth: view("river depth", DEPTH_FORMAT, none),
             // Copyable for readbacks of the lit frame in tests and debugging.
             hdr: view("hdr", HDR_FORMAT, wgpu::TextureUsages::COPY_SRC),
+            hdr_water: view("hdr water", HDR_FORMAT, wgpu::TextureUsages::COPY_SRC),
             generation: atmosphere::next_targets_generation(),
             size: (width, height),
         }

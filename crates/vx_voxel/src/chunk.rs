@@ -22,13 +22,27 @@ impl Material {
     pub const SOIL: Self = Self(2);
     pub const GRASS: Self = Self(3);
     pub const SAND: Self = Self(4);
-    /// Snow above the snow line (M2).
+    /// Snow under the snow temperature (M2, M3).
     pub const SNOW: Self = Self(5);
+    /// Sea ice and ice caps (D34).
+    pub const ICE: Self = Self(6);
+    /// Scree on alpine slopes.
+    pub const GRAVEL: Self = Self(7);
+    /// The deep sea floor and volcanic rock.
+    pub const BASALT: Self = Self(8);
+    /// Savanna grass.
+    pub const DRY_GRASS: Self = Self(9);
+    /// Tundra moss and lichen.
+    pub const TUNDRA: Self = Self(10);
+    /// Desert rock.
+    pub const RED_ROCK: Self = Self(11);
+    /// River beds, lake beds and the shallow sea floor below the sand.
+    pub const MUD: Self = Self(12);
     /// Largest id the vertex format carries.
     pub const MAX_ID: u8 = vx_core::mesh::MAX_MATERIAL_ID;
     /// Number of material ids with a texture layer, air included; texture arrays have this many
-    /// layers.
-    pub const COUNT: usize = 6;
+    /// layers. Ids 13 to 15 stay free (D34).
+    pub const COUNT: usize = 13;
 
     pub fn name(self) -> &'static str {
         match self {
@@ -38,6 +52,13 @@ impl Material {
             Self::GRASS => "grass",
             Self::SAND => "sand",
             Self::SNOW => "snow",
+            Self::ICE => "ice",
+            Self::GRAVEL => "gravel",
+            Self::BASALT => "basalt",
+            Self::DRY_GRASS => "dry grass",
+            Self::TUNDRA => "tundra",
+            Self::RED_ROCK => "red rock",
+            Self::MUD => "mud",
             _ => "unknown",
         }
     }

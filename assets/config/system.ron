@@ -1,8 +1,9 @@
-// Star system (D24) and the planet the voxel world belongs to (D11, D21, D25). Values here are the
-// design defaults; see SystemConfig in crates/vx_universe/src/system.rs and PlanetParams in
-// crates/vx_core/src/config.rs for each supported range. Missing fields take the design default.
-// Axes: the system frame has +Y at the ecliptic north and the ecliptic in the XZ plane; a body
-// fixed frame has +Y at the north pole and +X through the prime meridian.
+// Star system (D24) and the planet the voxel world belongs to (D11, D21, D25, D30, D31). Values
+// here are the design defaults; see SystemConfig in crates/vx_universe/src/system.rs, PlanetParams,
+// TerrainParams and AtlasParams in crates/vx_core/src/config.rs for each supported range. Missing
+// fields take the design default. Axes: the system frame has +Y at the ecliptic north and the
+// ecliptic in the XZ plane; a body fixed frame has +Y at the north pole and +X through the prime
+// meridian. The 10 km parameter run is `--radius-km 10 --lod-levels 8`.
 (
     star: (
         gm_m3_s2: 1.32712440018e20,
@@ -11,22 +12,43 @@
     ),
     planet: (
         params: (
-            radius_km: 10.0,
+            radius_km: 600.0,
             surface_gravity_m_s2: 9.81,
             rotation_period_s: 3600.0,
             axial_tilt_deg: 15.0,
+            // Terrain below the atlas scale (D32): shape noise scaled by the atlas roughness,
+            // beaches, soil layers, river channels and valleys.
             terrain: (
-                base_height_m: 0.0,
-                amplitude_m: 260.0,
-                wavelength_m: 1500.0,
-                octaves: 7,
+                relief_noise_m: 500.0,
+                wavelength_m: 6000.0,
+                octaves: 9,
+                plains_roughness: 0.08,
                 detail_amplitude_m: 3.0,
                 detail_wavelength_m: 40.0,
-                sand_below_m: -65.0,
+                beach_height_m: 3.0,
                 grass_depth_m: 1.5,
                 soil_depth_m: 4.0,
                 rock_slope: 0.6,
-                snow_above_m: 85.0,
+                river_width_m: 60.0,
+                river_depth_m: 6.0,
+                valley_width_factor: 8.0,
+            ),
+            // The planet atlas (D31): plates, erosion, rivers, climate and biomes on a cube
+            // sphere grid, cached under ~/.cache/voxel-engine/atlas.
+            atlas: (
+                cells_per_face: 512,
+                plate_count: 12,
+                ocean_fraction: 0.62,
+                relief_m: 4000.0,
+                ocean_depth_m: 3000.0,
+                erosion_steps: 120,
+                erosion_strength: 0.5,
+                river_area_km2: 40.0,
+                equator_temperature_c: 30.0,
+                pole_temperature_c: -25.0,
+                lapse_rate_c_per_km: 6.5,
+                moisture_range_km: 600.0,
+                snow_temperature_c: -2.0,
             ),
             atmosphere: (
                 height_fraction: 0.1,
@@ -52,11 +74,12 @@
         ),
         prime_meridian_at_epoch_deg: 0.0,
     ),
+    // A 100 km moon at ten planet radii, a period near 13.7 h (D30).
     moon: Some((
-        radius_km: 3.0,
+        radius_km: 100.0,
         albedo: 0.12,
         orbit: (
-            semi_major_axis_km: 200.0,
+            semi_major_axis_km: 6000.0,
             eccentricity: 0.01,
             inclination_deg: 5.0,
             longitude_of_ascending_node_deg: 0.0,

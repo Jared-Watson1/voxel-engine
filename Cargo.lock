@@ -3039,6 +3039,7 @@ name = "vx_tools"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "png",
  "vx_core",
  "vx_voxel",
  "vx_worldgen",
@@ -3070,6 +3071,7 @@ dependencies = [
 name = "vx_worldgen"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "fastnoise-lite",
  "glam",
  "profiling",

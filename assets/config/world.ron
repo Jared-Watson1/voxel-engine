@@ -7,8 +7,9 @@
     voxel_size_m: 1.0,
     // World seed (D5): every generated value is a pure function of position and this seed.
     seed: 1,
-    // Levels of the planet octree (D20); level 7 chunks are 4,096 m at 1 m voxels. Supported 4 to 14.
-    lod_levels: 8,
+    // Levels of the planet octree (D20); level 13 chunks are 262 km at 1 m voxels, about 150 roots
+    // around the 600 km planet (D30). 8 for the 10 km parameter run, 10 for 50 km. Supported 4 to 14.
+    lod_levels: 14,
     // A node splits within this many of its own chunk extents of the camera. Supported 2 to 16.
     lod_radius_chunks: 4.0,
     // Extra extents before a split node merges again. Supported 0 to 4.

@@ -13,7 +13,7 @@ use vx_render::{
 };
 use vx_universe::SystemConfig;
 use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
-use vx_worldgen::material_textures;
+use vx_worldgen::{AtlasProgress, AtlasReport, PlanetAtlas, material_textures};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{
@@ -94,6 +94,9 @@ struct Startup {
     config: WorldConfig,
     system: SystemConfig,
     textures: PreparedMaterialTextures,
+    /// The planet atlas, loaded from the cache or built on the startup thread (D31).
+    atlas: Arc<PlanetAtlas>,
+    atlas_report: AtlasReport,
     load_ms: f64,
 }
 
@@ -179,6 +182,7 @@ struct Running {
     shader_dir: PathBuf,
     watcher: Option<FileWatcher>,
     jobs: JobSystem,
+    startup_tx: Sender<Result<Startup, String>>,
     startup_rx: Receiver<Result<Startup, String>>,
     world: Option<World>,
     sky: Option<Sky>,
@@ -404,7 +408,7 @@ impl Running {
         tracing::info!("job system with {workers} workers");
 
         let (startup_tx, startup_rx) = channel();
-        spawn_startup(args, &world_path, &system_path, startup_tx);
+        spawn_startup(args, &world_path, &system_path, startup_tx.clone());
         let (capture_tx, capture_rx) = channel();
 
         let (w, h) = renderer.surface_size();
@@ -432,6 +436,7 @@ impl Running {
             shader_dir,
             watcher,
             jobs,
+            startup_tx,
             startup_rx,
             world: None,
             sky: None,
@@ -677,6 +682,7 @@ impl Running {
                 planet,
                 sun,
                 moon,
+                water: vx_render::WaterView::default(),
                 exposure_ev: self.exposure_ev,
                 egui: Some(EguiFrame {
                     primitives: &primitives,
@@ -1027,25 +1033,29 @@ impl Running {
             {
                 let result = self.renderer.reload_shader(file, &contents);
                 self.reload_shader(file, result);
-            } else if event.path == self.world_path {
-                let system = self.sky.as_ref().map(|s| *s.config());
-                match (parse_config(&contents, args), system) {
-                    (Ok(config), Some(system)) => self.replace_world(config, system),
-                    (Err(e), _) => {
-                        tracing::error!("world config rejected, keeping the current world: {e}");
+            } else if event.path == self.world_path || event.path == self.system_path {
+                // A changed planet needs its atlas (loaded or built off the main thread, D9), so
+                // a config edit runs the startup thread again; it delivers through `poll_startup`
+                // and an unchanged world or planet is kept there.
+                let parsed = if event.path == self.world_path {
+                    parse_config(&contents, args).map(|_| ())
+                } else {
+                    parse_system(&contents, args).map(|_| ())
+                };
+                match parsed {
+                    Ok(()) => {
+                        tracing::info!("config changed, reloading on the startup thread");
+                        spawn_startup(
+                            args,
+                            &self.world_path,
+                            &self.system_path,
+                            self.startup_tx.clone(),
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!("config rejected, keeping the current world: {e}");
                         self.world_error = Some(e);
                     }
-                    (Ok(_), None) => {}
-                }
-            } else if event.path == self.system_path {
-                let config = self.world.as_ref().map(|w| *w.config());
-                match (parse_system(&contents, args), config) {
-                    (Ok(system), Some(config)) => self.replace_world(config, system),
-                    (Err(e), _) => {
-                        tracing::error!("system config rejected, keeping the current world: {e}");
-                        self.world_error = Some(e);
-                    }
-                    (Ok(_), None) => {}
                 }
             }
         }
@@ -1074,8 +1084,18 @@ impl Running {
                         startup.textures.bytes() as f64 / 1.0e6,
                         startup.load_ms
                     );
+                    tracing::info!(
+                        "planet atlas {} in {:.0} ms ({} cells per face)",
+                        if startup.atlas_report.cached {
+                            "loaded"
+                        } else {
+                            "built"
+                        },
+                        startup.atlas_report.total_ms,
+                        startup.atlas.cells_per_face()
+                    );
                     self.renderer.set_material_textures(&startup.textures);
-                    self.replace_world(startup.config, startup.system);
+                    self.replace_world(startup.config, startup.system, startup.atlas);
                     // Automated runs hold the sun where --time-of-day put it, so screenshots and
                     // GPU measurements do not depend on how long streaming took.
                     let warp = args.warp.or(args.automated().then_some(0.0));
@@ -1118,7 +1138,12 @@ impl Running {
         }
     }
 
-    fn replace_world(&mut self, config: WorldConfig, system: SystemConfig) {
+    fn replace_world(
+        &mut self,
+        config: WorldConfig,
+        system: SystemConfig,
+        atlas: Arc<PlanetAtlas>,
+    ) {
         let planet = system.planet.params;
         // The star system can change on its own (a hot edit of the orbit or the moon); the new
         // sky keeps the running clock and warp so the sun does not jump.
@@ -1141,7 +1166,13 @@ impl Running {
         }
         self.renderer
             .set_atmosphere(&planet.atmosphere, planet.radius_m());
-        let mut world = World::new(config, planet, self.jobs.clone(), self.camera.position.m);
+        let mut world = World::new(
+            config,
+            planet,
+            atlas,
+            self.jobs.clone(),
+            self.camera.position.m,
+        );
         if !self.camera_placed {
             self.place_camera(&mut world);
         }
@@ -1493,10 +1524,21 @@ fn spawn_startup(
                     layers: generated.layers,
                 }
                 .prepare()?;
+                let progress = AtlasProgress::default();
+                let cache_dir = PlanetAtlas::default_cache_dir();
+                let (atlas, atlas_report) = PlanetAtlas::load_or_build(
+                    cache_dir.as_deref(),
+                    config.seed,
+                    &system.planet.params,
+                    std::thread::available_parallelism().map_or(1, |n| n.get()),
+                    &progress,
+                );
                 Ok(Startup {
                     config,
                     system,
                     textures,
+                    atlas: Arc::new(atlas),
+                    atlas_report,
                     load_ms: start.elapsed().as_secs_f64() * 1.0e3,
                 })
             })();

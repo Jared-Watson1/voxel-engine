@@ -1173,6 +1173,7 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             moon: None,
+            water: crate::WaterView::default(),
             exposure_ev: 0.0,
             egui: None,
         }
