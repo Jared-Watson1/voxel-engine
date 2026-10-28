@@ -552,7 +552,7 @@ mod tests {
     #[test]
     fn range_ends_build() {
         type Edit = fn(&mut AtlasParams);
-        let cases: [(&str, Edit); 9] = [
+        let cases: [(&str, Edit); 13] = [
             ("4 plates", |a| a.plate_count = 4),
             ("64 plates", |a| a.plate_count = 64),
             ("no ocean", |a| a.ocean_fraction = 0.0),
@@ -562,6 +562,10 @@ mod tests {
             ("full erosion", |a| a.erosion_strength = 1.0),
             ("small rivers", |a| a.river_area_km2 = 1.0),
             ("huge rivers", |a| a.river_area_km2 = 1.0e6),
+            ("low relief", |a| a.relief_m = 100.0),
+            ("high relief", |a| a.relief_m = 12_000.0),
+            ("shallow ocean", |a| a.ocean_depth_m = 100.0),
+            ("deep ocean", |a| a.ocean_depth_m = 10_000.0),
         ];
         for (name, edit) in cases {
             let mut p = params(64);
@@ -577,6 +581,7 @@ mod tests {
             );
             assert!(atlas.elevation.data.iter().all(|x| x.is_finite()), "{name}");
             assert!(stats.max_elevation_m <= p.atlas.relief_m + 1.0, "{name}");
+            assert!(stats.max_elevation_m > 0.5 * p.atlas.relief_m, "{name}");
         }
         for radius_km in [10.0, 6000.0] {
             let mut p = params(64);
@@ -586,6 +591,20 @@ mod tests {
             println!("radius {radius_km} km: {stats:?}");
             assert!((stats.land_fraction - 0.38).abs() < 0.02);
         }
+    }
+
+    /// The top of the step range: the diffusion share per step and the network refresh at a tiny
+    /// step size.
+    #[test]
+    fn most_erosion_steps_build() {
+        let mut p = params(64);
+        p.atlas.erosion_steps = 2000;
+        let atlas = PlanetAtlas::build(5, &p, 3, &AtlasProgress::default());
+        let stats = atlas.stats();
+        println!("2000 steps: {stats:?}");
+        assert!((stats.land_fraction - 0.38).abs() < 0.02, "{stats:?}");
+        assert!(atlas.elevation.data.iter().all(|x| x.is_finite()));
+        assert!(stats.rivers > 0 && stats.continents >= 1);
     }
 
     #[test]

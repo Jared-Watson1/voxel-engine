@@ -20,6 +20,7 @@ USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [
                             [--atlas-cells <n>] [--placeholder]
        vx_tools atlas [--radius-km <km>] [--seed <n>] [--cells <n>] [--threads <n>] [--out <dir>]
                       [--channel <name|all>] [--no-cache] [--placeholder]
+                      [--view <lon>,<lat>,<width degrees>]
 
 Generates and meshes surface chunks of the default planet on one thread and prints, per level
 (0, 3 and 6 unless --level picks one) and per height cache state (cold: the cache is cleared before
@@ -35,8 +36,13 @@ every chunk's first measurement of a run is cold); nodes are not reported then. 
 sets the atlas resolution (default from the planet parameters) and --placeholder uses the
 synthetic placeholder atlas instead of the pipeline and the cache (D31).
 
-atlas builds (or loads from the cache) the planet atlas, prints its stage times, statistics and a
-BENCH-ATLAS line, and writes equirectangular PNGs of the channels into --out (M3 workstream A1).";
+atlas builds (or loads from the cache, unless --no-cache) the planet atlas (D31) at the default
+planet (seed 1, --threads up to 7), prints its stage times, statistics, land hypsometry and a
+BENCH-ATLAS line, and writes 2048 x 1024 equirectangular PNGs into --out (default atlas-out) of
+--channel: elevation, rivers (over the elevation), water, biome, temperature, moisture,
+roughness, hardness, coast, plates, boundaries (convergent red, divergent green, transform
+yellow), uplift, or all (the default). --view centres the image on a longitude and latitude
+and spans the given width in degrees (360 by default).";
 
 struct Options {
     radius_km: Option<f64>,
