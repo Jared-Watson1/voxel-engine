@@ -35,10 +35,6 @@ const CATMULL_ROM_SLOPE_PER_DIFFERENCE: f64 = 1.5 * 1.25;
 /// Samples per brick edge: the unit of the local early outs inside a chunk or block.
 const BRICK: u32 = 8;
 
-/// Node indices added on each side of a footprint, covering rounding differences between the
-/// corner projections and the per sample projection.
-const FOOTPRINT_PAD: i32 = 1;
-
 /// Largest node window gathered per fill; larger footprints (coarse chunks spanning a large part
 /// of a face) read nodes through the cache per sample instead.
 const MAX_WINDOW_NODES: i64 = 1 << 18;
@@ -310,7 +306,10 @@ fn box_corners(lo: DVec3, hi: DVec3) -> [DVec3; 8] {
 }
 
 /// Footprint of a box on one face: node index ranges (inclusive) holding the 4 x 4 stencil of
-/// every sample of the box that lies on the face, with the gnomonic coordinate ranges.
+/// every sample of the box that lies on the face, with the gnomonic coordinate ranges. The
+/// ranges come from the box's corners, which are sample positions projected with the sample
+/// arithmetic; a sample whose rounded projection still lands one node outside reads its stencil
+/// through the cache (`stencil_from_cache`), which is exact, so no padding is needed.
 #[derive(Debug, Clone, Copy)]
 struct Footprint {
     i_lo: i32,
@@ -328,8 +327,8 @@ impl PlanetSampler {
         Self::with_cache_capacity(seed, params, base_voxel_size_m, DEFAULT_CAPACITY_TILES)
     }
 
-    /// A sampler whose height cache holds at most `capacity_tiles` tiles of 8 x 8 nodes
-    /// (512 bytes each); the default is 16,384 tiles (8 MiB). The capacity changes speed only.
+    /// A sampler whose height cache holds at most `capacity_tiles` tiles of 4 x 4 nodes
+    /// (128 bytes each); the default is 65,536 tiles (8 MiB). The capacity changes speed only.
     pub fn with_cache_capacity(
         seed: u64,
         params: &PlanetParams,
@@ -750,10 +749,10 @@ impl PlanetSampler {
         };
         let ghost = |i: i32| i.clamp(-1, lv.cells + 1);
         Some(Footprint {
-            i_lo: ghost(index(x_lo) - 1 - FOOTPRINT_PAD),
-            i_hi: ghost(index(x_hi) + 2 + FOOTPRINT_PAD),
-            j_lo: ghost(index(y_lo) - 1 - FOOTPRINT_PAD),
-            j_hi: ghost(index(y_hi) + 2 + FOOTPRINT_PAD),
+            i_lo: ghost(index(x_lo) - 1),
+            i_hi: ghost(index(x_hi) + 2),
+            j_lo: ghost(index(y_lo) - 1),
+            j_hi: ghost(index(y_hi) + 2),
             x_lo,
             x_hi,
             y_lo,
