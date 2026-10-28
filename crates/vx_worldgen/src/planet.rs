@@ -381,7 +381,11 @@ struct CarveMemo {
 /// Centrelines a [`CarveMemo`] keeps.
 const CARVE_MEMO_LINES: usize = 16;
 
-/// Dense node heights of one face over an index range, gathered once per fill.
+/// Dense node heights of one face over an index range of a fill. Tiles are copied in when a
+/// brick's footprint or a sample's stencil first reads them ([`Window::ensure`]), so a fill
+/// computes only the tiles under its bricks rather than the whole bounding rectangle of its
+/// footprint (an oblique slab's image on the face is a slanted strip). Nodes outside the filled
+/// tiles are never read.
 struct Window {
     face: CubeFace,
     i0: i32,
@@ -389,6 +393,11 @@ struct Window {
     width: i32,
     height: i32,
     nodes: Vec<f64>,
+    /// First tile and tiles per row of the tile range covering the window.
+    ti0: i32,
+    tj0: i32,
+    tiles_w: i32,
+    filled: Vec<bool>,
 }
 
 impl Window {
@@ -397,6 +406,57 @@ impl Window {
             && j_lo >= self.j0
             && i_hi < self.i0 + self.width
             && j_hi < self.j0 + self.height
+    }
+
+    /// Copies in every tile meeting the inclusive node range, which [`Window::holds`], that is
+    /// not filled yet.
+    #[inline(always)]
+    fn ensure(
+        &mut self,
+        sampler: &PlanetSampler,
+        lv: &Level,
+        (i_lo, i_hi, j_lo, j_hi): (i32, i32, i32, i32),
+        memo: &mut CarveMemo,
+    ) {
+        for tj in j_lo.div_euclid(TILE)..=j_hi.div_euclid(TILE) {
+            for ti in i_lo.div_euclid(TILE)..=i_hi.div_euclid(TILE) {
+                let k = ((tj - self.tj0) * self.tiles_w + (ti - self.ti0)) as usize;
+                if !self.filled[k] {
+                    self.fill_tile(sampler, lv, ti, tj, memo);
+                    self.filled[k] = true;
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn fill_tile(
+        &mut self,
+        sampler: &PlanetSampler,
+        lv: &Level,
+        ti: i32,
+        tj: i32,
+        memo: &mut CarveMemo,
+    ) {
+        let tile = sampler.tile(
+            lv,
+            TileKey {
+                level: lv.level,
+                face: self.face,
+                ti,
+                tj,
+            },
+            memo,
+        );
+        let i_from = (ti * TILE).max(self.i0);
+        let i_to = (ti * TILE + TILE - 1).min(self.i0 + self.width - 1);
+        let j_to = (tj * TILE + TILE - 1).min(self.j0 + self.height - 1);
+        for j in (tj * TILE).max(self.j0)..=j_to {
+            let src = ((j - tj * TILE) * TILE + (i_from - ti * TILE)) as usize;
+            let dst = ((j - self.j0) * self.width + (i_from - self.i0)) as usize;
+            let len = (i_to - i_from + 1) as usize;
+            self.nodes[dst..dst + len].copy_from_slice(&tile[src..src + len]);
+        }
     }
 
     #[inline(always)]
@@ -1819,49 +1879,49 @@ impl PlanetSampler {
         })
     }
 
-    fn gather_window(
-        &self,
-        lv: &Level,
-        face: CubeFace,
-        f: &Footprint,
-        memo: &mut CarveMemo,
-    ) -> Option<Window> {
+    /// An empty window over footprint `f` of `face`; `None` over more than [`MAX_WINDOW_NODES`].
+    fn new_window(face: CubeFace, f: &Footprint) -> Option<Window> {
         let width = f.i_hi - f.i_lo + 1;
         let height = f.j_hi - f.j_lo + 1;
         if i64::from(width) * i64::from(height) > MAX_WINDOW_NODES {
             return None;
         }
-        let mut nodes = vec![0.0; (width * height) as usize];
-        for tj in f.j_lo.div_euclid(TILE)..=f.j_hi.div_euclid(TILE) {
-            for ti in f.i_lo.div_euclid(TILE)..=f.i_hi.div_euclid(TILE) {
-                let tile = self.tile(
-                    lv,
-                    TileKey {
-                        level: lv.level,
-                        face,
-                        ti,
-                        tj,
-                    },
-                    memo,
-                );
-                let i_from = (ti * TILE).max(f.i_lo);
-                let i_to = (ti * TILE + TILE - 1).min(f.i_hi);
-                for j in (tj * TILE).max(f.j_lo)..=(tj * TILE + TILE - 1).min(f.j_hi) {
-                    let src = ((j - tj * TILE) * TILE + (i_from - ti * TILE)) as usize;
-                    let dst = ((j - f.j_lo) * width + (i_from - f.i_lo)) as usize;
-                    let len = (i_to - i_from + 1) as usize;
-                    nodes[dst..dst + len].copy_from_slice(&tile[src..src + len]);
-                }
-            }
-        }
+        let (ti0, tj0) = (f.i_lo.div_euclid(TILE), f.j_lo.div_euclid(TILE));
+        let tiles_w = f.i_hi.div_euclid(TILE) - ti0 + 1;
+        let tiles_h = f.j_hi.div_euclid(TILE) - tj0 + 1;
         Some(Window {
             face,
             i0: f.i_lo,
             j0: f.j_lo,
             width,
             height,
-            nodes,
+            nodes: vec![0.0; (width * height) as usize],
+            ti0,
+            tj0,
+            tiles_w,
+            filled: vec![false; (tiles_w * tiles_h) as usize],
         })
+    }
+
+    /// The stencil of cell `(i, j)` of `face` from the fill's window on that face when the window
+    /// holds it, else through the cache; the same nodes either way.
+    #[inline(always)]
+    fn window_stencil(
+        &self,
+        lv: &Level,
+        windows: &mut [Window],
+        memo: &mut CarveMemo,
+        face: CubeFace,
+        i: i32,
+        j: i32,
+    ) -> [f64; 16] {
+        if let Some(w) = windows.iter_mut().find(|w| w.face == face)
+            && w.holds(i - 1, i + 2, j - 1, j + 2)
+        {
+            w.ensure(self, lv, (i - 1, i + 2, j - 1, j + 2), memo);
+            return w.stencil(i, j);
+        }
+        self.stencil_from_cache(lv, face, i, j, memo)
     }
 
     /// Thresholds for a brick from its own footprint when it lies on one face inside a window:
@@ -1870,7 +1930,8 @@ impl PlanetSampler {
     fn brick_thresholds(
         &self,
         lv: &Level,
-        windows: &[Window],
+        windows: &mut [Window],
+        memo: &mut CarveMemo,
         box_bounds: (f64, f64),
         lo: DVec3,
         hi: DVec3,
@@ -1881,7 +1942,7 @@ impl PlanetSampler {
         if corners.iter().any(|&c| face_of(c).0 != face) {
             return fallback();
         }
-        let Some(window) = windows.iter().find(|w| w.face == face) else {
+        let Some(window) = windows.iter_mut().find(|w| w.face == face) else {
             return fallback();
         };
         let Some(f) = self.footprint(lv, face, &corners) else {
@@ -1890,6 +1951,7 @@ impl PlanetSampler {
         if !window.holds(f.i_lo, f.i_hi, f.j_lo, f.j_hi) {
             return fallback();
         }
+        window.ensure(self, lv, (f.i_lo, f.i_hi, f.j_lo, f.j_hi), memo);
         let (lo_n, hi_n, du, dv) = window.range_stats(f.i_lo, f.i_hi, f.j_lo, f.j_hi);
         let overshoot = CATMULL_ROM_OVERSHOOT * (hi_n - lo_n);
         let h_lo = lo_n - overshoot - self.slack_m;
@@ -1965,19 +2027,11 @@ impl PlanetSampler {
             }
             if let Some(w) = self
                 .footprint(lv, face, &corners)
-                .and_then(|f| self.gather_window(lv, face, &f, &mut carve))
+                .and_then(|f| Self::new_window(face, &f))
             {
                 windows.push(w);
             }
         }
-        let mut stencil = |face: CubeFace, i: i32, j: i32| -> [f64; 16] {
-            if let Some(w) = windows.iter().find(|w| w.face == face)
-                && w.holds(i - 1, i + 2, j - 1, j + 2)
-            {
-                return w.stencil(i, j);
-            }
-            self.stencil_from_cache(lv, face, i, j, &mut carve)
-        };
 
         let (nx, ny) = (dims.x as usize, dims.y as usize);
         let mut pending = PendingDetail::default();
@@ -1990,7 +2044,11 @@ impl PlanetSampler {
                     let (x1, y1, z1) = (end.x as usize, end.y as usize, end.z as usize);
                     let b_lo = DVec3::new(xs[x0], ys[y0], zs[z0]);
                     let b_hi = DVec3::new(xs[x1 - 1], ys[y1 - 1], zs[z1 - 1]);
-                    let t = self.brick_thresholds(lv, &windows, box_bounds, b_lo, b_hi);
+                    let t =
+                        self.brick_thresholds(lv, &mut windows, &mut carve, box_bounds, b_lo, b_hi);
+                    let mut stencil = |face: CubeFace, i: i32, j: i32| {
+                        self.window_stencil(lv, &mut windows, &mut carve, face, i, j)
+                    };
                     let (r_min, r_max) = radial_range(b_lo, b_hi);
                     let uniform = if r_min >= t.air_m {
                         Some(Voxel::AIR)
