@@ -898,7 +898,8 @@ impl FramePasses {
         self.terrain.prepare_frame(device, queue, frame);
         self.river.prepare_frame(device, queue, frame);
         self.atmosphere.prepare_frame(queue, frame, width, height);
-        self.water.prepare_frame(queue, frame, height, rivers);
+        self.water
+            .prepare_frame(queue, frame, height, rivers, &self.atmosphere);
         self.post.prepare_frame(queue, frame);
 
         // The cull pass opens its own untimed compute passes; it is timed from a marker pass to

@@ -1,6 +1,8 @@
 use super::*;
 use crate::atmosphere::tests::wgsl_struct_layout;
 
+mod frames;
+
 fn water_source() -> String {
     format!("{ATMOSPHERE_WGSL}\n{LIGHTING_WGSL}\n{WATER_WGSL}")
 }
@@ -13,21 +15,38 @@ fn uniform_layout_matches_the_wgsl() {
         offsets,
         [
             std::mem::offset_of!(WaterUniform, params),
+            std::mem::offset_of!(WaterUniform, camera),
+            std::mem::offset_of!(WaterUniform, ray_centre),
+            std::mem::offset_of!(WaterUniform, ray_dx),
+            std::mem::offset_of!(WaterUniform, ray_dy),
+            std::mem::offset_of!(WaterUniform, forward),
+            std::mem::offset_of!(WaterUniform, sky_up),
+            std::mem::offset_of!(WaterUniform, sky_sun),
+            std::mem::offset_of!(WaterUniform, air),
             std::mem::offset_of!(WaterUniform, wave_origin),
             std::mem::offset_of!(WaterUniform, absorption_shallow),
             std::mem::offset_of!(WaterUniform, absorption_deep),
             std::mem::offset_of!(WaterUniform, scattering),
             std::mem::offset_of!(WaterUniform, foam),
             std::mem::offset_of!(WaterUniform, waves),
-            std::mem::offset_of!(WaterUniform, wave_k),
-            std::mem::offset_of!(WaterUniform, wave_s),
+            std::mem::offset_of!(WaterUniform, wave_layers),
+            std::mem::offset_of!(WaterUniform, wave_drift),
         ]
         .map(|o| o as u32)
     );
-    let count = format!("const WAVE_COUNT: u32 = {WAVE_COUNT}u;");
+    let size = format!("const WAVE_PATTERN_SIZE: u32 = {WAVE_PATTERN_SIZE}u;");
     assert!(
-        WATER_WGSL.contains(&count),
-        "WAVE_COUNT mirrored in water.wgsl"
+        WATER_WGSL.contains(&size),
+        "WAVE_PATTERN_SIZE mirrored in water.wgsl"
+    );
+    let lengths = format!(
+        "mix({}, {}",
+        2.0 * PATTERN_MEAN_CYCLES - PATTERN_MAX_CYCLES,
+        PATTERN_MAX_CYCLES
+    );
+    assert!(
+        WATER_WGSL.contains(&lengths),
+        "pattern lengths mirrored in water.wgsl: {lengths}"
     );
 }
 
@@ -110,8 +129,11 @@ fn the_mirror_is_the_mapping_in_water_wgsl() {
     }
 }
 
+/// Every layer is a whole number of pattern periods over the wave period and drifts a whole
+/// number of periods over the time period, so the waves neither move with a rebase of the render
+/// origin nor jump when the caller wraps the time; the slopes add up to the amplitude.
 #[test]
-fn wave_vectors_are_whole_cycles_over_the_periods() {
+fn wave_layers_tile_the_wave_and_time_periods() {
     for look in [
         WaterLook::default(),
         WaterLook {
@@ -121,35 +143,36 @@ fn wave_vectors_are_whole_cycles_over_the_periods() {
         },
         WaterLook {
             wave_scale_m: 120.0,
+            wave_amplitude: 0.3,
             ..WaterLook::default()
         },
     ] {
-        let (k, s) = wave_set(&look);
-        for i in 0..WAVE_COUNT {
-            for c in 0..3 {
-                let cycles = f64::from(k[i][c]) * WAVE_PERIOD_M;
-                assert!(
-                    (cycles - cycles.round()).abs() < 1.0e-3,
-                    "wave {i} axis {c}: {cycles} cycles over the period"
-                );
-            }
-            assert_eq!(k[i][3], k[i][3].round(), "whole cycles in time");
-            let k_len = Vec3::from_slice(&k[i][..3]).length();
-            assert!(k_len > 0.0);
-            let dir = Vec3::from_slice(&s[i][..3]).normalize();
+        let (layers, drifts) = wave_layers(&look);
+        let mut slope_sq = 0.0;
+        for (i, (layer, drift)) in layers.iter().zip(&drifts).enumerate() {
+            let periods = f64::from(layer[0]) * WAVE_PERIOD_M;
             assert!(
-                dir.dot(Vec3::from_slice(&k[i][..3]) / k_len) > 0.9999,
-                "slope along the wave vector"
+                periods >= 1.0 - 1.0e-6 && (periods - periods.round()).abs() < 1.0e-4,
+                "layer {i}: {periods} periods over the wave period"
+            );
+            for c in drift {
+                assert_eq!(*c, c.round(), "layer {i}: whole periods of drift");
+            }
+            assert!(
+                layer[2] > layer[0],
+                "the highest frequency is above the period's"
+            );
+            slope_sq += layer[1] * layer[1];
+        }
+        assert!((slope_sq.sqrt() - look.wave_amplitude).abs() < 1.0e-5);
+        // The largest layer's mean wavelength is the scale, to the rounding of its period.
+        let mean = 1.0 / (layers[0][0] * PATTERN_MEAN_CYCLES as f32);
+        if look.wave_scale_m * PATTERN_MEAN_CYCLES as f32 <= WAVE_PERIOD_M as f32 {
+            assert!(
+                (mean - look.wave_scale_m).abs() < 0.25 * look.wave_scale_m,
+                "{mean} m for a {} m scale",
+                look.wave_scale_m
             );
         }
-        // The largest waves are near the scale.
-        let longest = (0..WAVE_COUNT)
-            .map(|i| 1.0 / Vec3::from_slice(&k[i][..3]).length())
-            .fold(0.0f32, f32::max);
-        assert!(
-            (longest - 1.17 * look.wave_scale_m).abs() < 0.25 * look.wave_scale_m,
-            "{longest} m for a {} m scale",
-            look.wave_scale_m
-        );
     }
 }
