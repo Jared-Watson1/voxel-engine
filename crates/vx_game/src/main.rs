@@ -12,6 +12,7 @@ mod nav;
 mod overlay;
 mod player;
 mod profiler;
+mod rivers;
 mod sky;
 mod stats;
 mod world;

@@ -56,6 +56,11 @@ pub struct Args {
     pub no_hud: bool,
     /// Save a screenshot here after warm up (after the benchmark when both are given) and exit.
     pub screenshot: Option<PathBuf>,
+    /// Directory of the planet atlas cache (default `$VX_ATLAS_DIR` or
+    /// `~/.cache/voxel-engine/atlas`).
+    pub atlas_dir: Option<PathBuf>,
+    /// Build the atlas without reading or writing the cache.
+    pub no_atlas_cache: bool,
 }
 
 /// Exposure at startup in stops: half a stop over the physical sun keeps the bright skies and
@@ -101,6 +106,9 @@ OPTIONS:
     --no-overlay            hide the debug overlay (shown by default in automated runs, F3 otherwise)
     --no-hud                hide the HUD (with --no-overlay, the terrain alone)
     --screenshot <path>     save a PNG after warm up (and after any benchmark), exit
+    --atlas-dir <dir>       planet atlas cache directory (default $VX_ATLAS_DIR or
+                            ~/.cache/voxel-engine/atlas)
+    --no-atlas-cache        build the planet atlas without reading or writing the cache
     -h, --help              print this help
 
 CONTROLS: a left click captures the mouse (Esc releases it; Esc quits when it is free), or
@@ -156,6 +164,8 @@ impl Args {
             no_overlay: false,
             no_hud: false,
             screenshot: None,
+            atlas_dir: None,
+            no_atlas_cache: false,
         };
         while let Some(flag) = it.next() {
             let mut value = || it.next().with_context(|| format!("{flag} needs a value"));
@@ -195,6 +205,8 @@ impl Args {
                 "--no-overlay" => args.no_overlay = true,
                 "--no-hud" => args.no_hud = true,
                 "--screenshot" => args.screenshot = Some(PathBuf::from(value()?)),
+                "--atlas-dir" => args.atlas_dir = Some(PathBuf::from(value()?)),
+                "--no-atlas-cache" => args.no_atlas_cache = true,
                 other => bail!("unknown option {other}\n\n{USAGE}"),
             }
         }
@@ -229,10 +241,12 @@ mod tests {
              --flight-km 2 --flight-speed 50 --edit-test --lod-radius 6 --seed 7 --workers 3 \
              --brush-radius 6 --no-overlay --radius-km 50 --lod-levels 10 --descent \
              --descent-top 80 --descent-climb 20 --time-of-day 0.25 --warp 60 --exposure -1 \
-             --pitch -30 --walk --no-hud",
+             --pitch -30 --walk --no-hud --atlas-dir /tmp/atlas --no-atlas-cache",
         )
         .unwrap()
         .unwrap();
+        assert_eq!(a.atlas_dir, Some(PathBuf::from("/tmp/atlas")));
+        assert!(a.no_atlas_cache);
         assert_eq!(a.voxel_size_m, Some(0.5));
         assert!(!a.vsync);
         assert_eq!((a.width, a.height), (1280, 720));

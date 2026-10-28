@@ -45,12 +45,15 @@ pub struct TerrainPoolConfig {
 }
 
 impl Default for TerrainPoolConfig {
-    /// 256 MiB of vertices (16 M packed vertices) and 128 MiB of indices: about 5,000 surface
-    /// chunks of 3,000 vertices at the design defaults, with room for the compacted index copy.
+    /// 512 MiB of vertices (32 M packed vertices) and 256 MiB of indices, 1 GiB with the
+    /// compacted index copy: about 6,000 resident meshes of 5,000 vertices. The 600 km planet
+    /// (D30) keeps about 300 meshes per octree level resident (drawn leaves and their hidden
+    /// parents) over 14 levels, which overflowed the 256 and 128 MiB pools of M2 (the index pool
+    /// filled at about 3,300 meshes); the 10 km planet used 59 and 81 MB of them.
     fn default() -> Self {
         Self {
-            vertex_bytes: 256 << 20,
-            index_bytes: 128 << 20,
+            vertex_bytes: 512 << 20,
+            index_bytes: 256 << 20,
         }
     }
 }
@@ -63,7 +66,7 @@ impl TerrainPoolConfig {
 }
 
 const _: () = assert!(
-    (256 << 20) + 2 * (128 << 20) <= Budgets::GPU_TERRAIN_BYTES,
+    (512 << 20) + 2 * (256 << 20) <= Budgets::GPU_TERRAIN_BYTES,
     "default pools exceed the GPU terrain budget"
 );
 

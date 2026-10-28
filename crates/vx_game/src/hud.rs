@@ -42,6 +42,9 @@ pub struct HudData {
     pub cursor_captured: bool,
     /// Pixels per egui point, to place markers computed in physical pixels.
     pub pixels_per_point: f32,
+    /// A line shown in the middle of the screen while the world is not ready (the planet atlas
+    /// building, D31).
+    pub status: Option<String>,
 }
 
 pub fn draw(ctx: &egui::Context, d: &HudData) {
@@ -217,6 +220,14 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         mono.clone(),
         text,
     );
+
+    if let Some(status) = &d.status {
+        let p = screen.center() + Vec2::Y * 40.0;
+        let galley = painter.layout_no_wrap(status.clone(), font.clone(), text);
+        let rect = galley.rect.translate(p - galley.rect.center()).expand(6.0);
+        painter.rect_filled(rect, 4.0, back);
+        painter.galley(rect.min + Vec2::splat(6.0), galley, text);
+    }
 
     // Bottom left: mode, speed, altitude. Bottom right: time and warp, brush.
     let line_h = 18.0;

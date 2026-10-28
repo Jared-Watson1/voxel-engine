@@ -13,7 +13,9 @@ use vx_render::{
 };
 use vx_universe::SystemConfig;
 use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
-use vx_worldgen::{AtlasProgress, AtlasReport, PlanetAtlas, material_textures};
+use vx_worldgen::{
+    AtlasProgress, AtlasReport, AtlasStage, PlanetAtlas, RiverTile, material_textures, river_tiles,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{
@@ -31,6 +33,7 @@ use crate::hud::{self, HudData, HudWaypoint};
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
+use crate::rivers::{RIVER_TILE_CELLS, RiverSet};
 use crate::sky::{Sky, clock_text};
 use crate::stats::{FrameSamples, Summary};
 use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, World};
@@ -97,6 +100,8 @@ struct Startup {
     /// The planet atlas, loaded from the cache or built on the startup thread (D31).
     atlas: Arc<PlanetAtlas>,
     atlas_report: AtlasReport,
+    /// River strips from the atlas (D33), built on the startup thread too.
+    river_tiles: Vec<RiverTile>,
     load_ms: f64,
 }
 
@@ -138,8 +143,10 @@ struct BenchPeaks {
     gpu_total_ms_sum: f64,
     gpu_terrain_ms_sum: f64,
     gpu_sky_ms_sum: f64,
+    gpu_water_ms_sum: f64,
     gpu_total_ms_max: f64,
     gpu_sky_ms_max: f64,
+    gpu_water_ms_max: f64,
     /// Frames over `LONG_FRAME_MS` during the measurement, and where the longest one went.
     long_frames: u32,
     long_frame_cpu_ms_sum: f64,
@@ -184,6 +191,11 @@ struct Running {
     jobs: JobSystem,
     startup_tx: Sender<Result<Startup, String>>,
     startup_rx: Receiver<Result<Startup, String>>,
+    /// Progress of the atlas build on the startup thread, for the HUD.
+    atlas_progress: Arc<AtlasProgress>,
+    atlas_report: Option<AtlasReport>,
+    atlas_stats: Option<String>,
+    rivers: RiverSet,
     world: Option<World>,
     sky: Option<Sky>,
     exposure_ev: f32,
@@ -408,7 +420,14 @@ impl Running {
         tracing::info!("job system with {workers} workers");
 
         let (startup_tx, startup_rx) = channel();
-        spawn_startup(args, &world_path, &system_path, startup_tx.clone());
+        let atlas_progress = Arc::new(AtlasProgress::default());
+        spawn_startup(
+            args,
+            &world_path,
+            &system_path,
+            startup_tx.clone(),
+            Arc::clone(&atlas_progress),
+        );
         let (capture_tx, capture_rx) = channel();
 
         let (w, h) = renderer.surface_size();
@@ -438,6 +457,10 @@ impl Running {
             jobs,
             startup_tx,
             startup_rx,
+            atlas_progress,
+            atlas_report: None,
+            atlas_stats: None,
+            rivers: RiverSet::default(),
             world: None,
             sky: None,
             exposure_ev: args.exposure_ev,
@@ -625,7 +648,15 @@ impl Running {
             self.update_camera(dt_s);
             self.record_walk(args);
             if let Some(world) = &mut self.world {
+                let rebases_before = world.stats().rebases;
                 world.update(self.camera.position, &mut self.renderer);
+                let rebased = world.stats().rebases != rebases_before;
+                self.rivers.update(
+                    self.camera.position.m,
+                    world.origin(),
+                    rebased,
+                    &mut self.renderer,
+                );
             }
             self.scripted_edit(args);
         }
@@ -682,7 +713,14 @@ impl Running {
                 planet,
                 sun,
                 moon,
-                water: vx_render::WaterView::default(),
+                water: vx_render::WaterView {
+                    enabled: self.world.is_some(),
+                    // Wrapped to a day so the f32 keeps millisecond precision for the waves.
+                    time_s: self
+                        .sky
+                        .as_ref()
+                        .map_or(0.0, |s| s.time_s().rem_euclid(86_400.0) as f32),
+                },
                 exposure_ev: self.exposure_ev,
                 egui: Some(EguiFrame {
                     primitives: &primitives,
@@ -751,8 +789,11 @@ impl Running {
                     p.gpu_total_ms_sum += total;
                     p.gpu_terrain_ms_sum += t.pass_ms("terrain").unwrap_or(0.0);
                     p.gpu_sky_ms_sum += sky;
+                    let water = t.water_ms();
+                    p.gpu_water_ms_sum += water;
                     p.gpu_total_ms_max = p.gpu_total_ms_max.max(total);
                     p.gpu_sky_ms_max = p.gpu_sky_ms_max.max(sky);
+                    p.gpu_water_ms_max = p.gpu_water_ms_max.max(water);
                 }
             }
         }
@@ -910,7 +951,28 @@ impl Running {
             waypoints,
             cursor_captured: self.cursor_captured,
             pixels_per_point: self.egui_ctx.pixels_per_point(),
+            status: self.startup_status(),
         }
+    }
+
+    /// What the startup thread is doing while there is no world yet.
+    fn startup_status(&self) -> Option<String> {
+        if self.world.is_some() {
+            return None;
+        }
+        if let Some(e) = &self.world_error {
+            return Some(format!("startup failed: {e}"));
+        }
+        let stage = self.atlas_progress.stage();
+        Some(if stage == AtlasStage::Done {
+            "Loading the planet".to_string()
+        } else {
+            format!(
+                "Generating the planet atlas: {} {} %",
+                stage.name(),
+                self.atlas_progress.percent()
+            )
+        })
     }
 
     /// `--walk-test`: walk forward along the view, sprinting on alternate spans and jumping
@@ -1014,6 +1076,17 @@ impl Running {
                 Budgets::TERRAIN_TRIANGLES_ON_SCREEN,
             ));
         }
+        if let Some(t) = &self.last_gpu_timings {
+            if let Some(ms) = t.pass_ms("terrain") {
+                uses.push(BudgetUse::ms("gpu terrain", ms, Budgets::TERRAIN_DRAW_MS));
+            }
+            uses.push(BudgetUse::ms(
+                "gpu sky + lighting",
+                t.sky_and_lighting_ms(),
+                Budgets::SKY_AND_LIGHTING_MS,
+            ));
+            uses.push(BudgetUse::ms("gpu water", t.water_ms(), Budgets::WATER_MS));
+        }
         uses
     }
 
@@ -1050,6 +1123,7 @@ impl Running {
                             &self.world_path,
                             &self.system_path,
                             self.startup_tx.clone(),
+                            Arc::clone(&self.atlas_progress),
                         );
                     }
                     Err(e) => {
@@ -1095,7 +1169,30 @@ impl Running {
                         startup.atlas.cells_per_face()
                     );
                     self.renderer.set_material_textures(&startup.textures);
-                    self.replace_world(startup.config, startup.system, startup.atlas);
+                    let stats = startup.atlas.stats();
+                    self.atlas_stats = Some(format!(
+                        "atlas {} cells, {} in {:.0} ms: land {:.0} %, {} continents, {} rivers, {} lakes, {:.0} to {:.0} m",
+                        startup.atlas.cells_per_face(),
+                        if startup.atlas_report.cached {
+                            "loaded"
+                        } else {
+                            "built"
+                        },
+                        startup.atlas_report.total_ms,
+                        100.0 * stats.land_fraction,
+                        stats.continents,
+                        stats.rivers,
+                        stats.lakes,
+                        stats.min_elevation_m,
+                        stats.max_elevation_m
+                    ));
+                    self.atlas_report = Some(startup.atlas_report.clone());
+                    self.replace_world(
+                        startup.config,
+                        startup.system,
+                        startup.atlas,
+                        &startup.river_tiles,
+                    );
                     // Automated runs hold the sun where --time-of-day put it, so screenshots and
                     // GPU measurements do not depend on how long streaming took.
                     let warp = args.warp.or(args.automated().then_some(0.0));
@@ -1143,6 +1240,7 @@ impl Running {
         config: WorldConfig,
         system: SystemConfig,
         atlas: Arc<PlanetAtlas>,
+        river_tiles: &[RiverTile],
     ) {
         let planet = system.planet.params;
         // The star system can change on its own (a hot edit of the orbit or the moon); the new
@@ -1157,15 +1255,21 @@ impl Running {
             self.sky = Some(sky);
         }
         if let Some(mut old) = self.world.take() {
-            if *old.config() == config && *old.planet() == planet {
+            if old.config_matches(&config) && *old.planet() == planet {
                 self.world = Some(old);
                 return;
             }
             old.release(&mut self.renderer);
+            self.rivers.release(&mut self.renderer);
             tracing::info!("world or planet config changed, rebuilding the world");
         }
         self.renderer
             .set_atmosphere(&planet.atmosphere, planet.radius_m());
+        self.renderer
+            .set_water_level_map(&vx_render::WaterLevelMap {
+                cells_per_face: atlas.cells_per_face(),
+                layers: atlas.water_level_layers(),
+            });
         let mut world = World::new(
             config,
             planet,
@@ -1176,6 +1280,12 @@ impl Running {
         if !self.camera_placed {
             self.place_camera(&mut world);
         }
+        self.rivers = RiverSet::upload(river_tiles, world.origin(), &mut self.renderer);
+        tracing::info!(
+            "{} river tiles with {} vertices uploaded",
+            self.rivers.tile_count(),
+            self.rivers.vertex_count()
+        );
         self.world = Some(world);
         self.world_error = None;
     }
@@ -1193,6 +1303,19 @@ impl Running {
             let time_of_day = self.start_time_of_day.unwrap_or(START_TIME_OF_DAY);
             sky.set_local_time(dir, time_of_day);
             dir = dir.normalize();
+        }
+        // The requested point may be at sea on the atlas planet: spawn at the nearest land above
+        // the beach (D32); the orbit view keeps the requested direction.
+        if self.start_altitude_km.is_none() {
+            let above_m = world.planet().terrain.beach_height_m + 1.0;
+            let land = world.sampler().atlas().nearest_land(dir, above_m);
+            if (land - dir).length() > 1.0e-9 {
+                tracing::info!(
+                    "start moved from sea to the nearest land, {:.1} km away",
+                    (land - dir).length() * world.planet().radius_m() / 1000.0
+                );
+                dir = land;
+            }
         }
         let radius = world.planet().radius_m();
         let ground = radius + world.sampler().height_m(dir);
@@ -1273,6 +1396,18 @@ impl Running {
             pool: Some(self.renderer.pool_stats()),
             cull: self.renderer.cull_stats(),
             budgets: self.budget_uses(self.samples.mean_cpu_ms()),
+            atlas: self.atlas_stats.clone(),
+            rivers: Some(format!(
+                "rivers: {} tiles, {} drawn, {} vertices{}",
+                self.rivers.tile_count(),
+                self.rivers.visible_count(),
+                self.rivers.vertex_count(),
+                if self.rivers.upload_failures() > 0 {
+                    format!(", {} tiles did not fit", self.rivers.upload_failures())
+                } else {
+                    String::new()
+                }
+            )),
             brush,
             flight_progress: self.flight.as_ref().map(Flight::progress),
             adapter: format!("{} ({})", info.adapter, info.backend),
@@ -1417,7 +1552,9 @@ impl Running {
              gpu_ms_mean={:.3} gpu_ms_max={:.3} gpu_terrain_ms_mean={:.3} \
              gpu_sky_lighting_ms_mean={:.3} gpu_sky_lighting_ms_max={:.3} gpu_spikes={} \
              long_frames={} long_frame_cpu_ms_mean={:.1} long_frame_acquire_ms_mean={:.1} \
-             walk_m={:.1} walk_grounded_pct={:.1} walk_penetration_m_max={:.3}",
+             walk_m={:.1} walk_grounded_pct={:.1} walk_penetration_m_max={:.3} \
+             atlas_cells={} atlas_ms={:.0} atlas_cached={} gpu_water_ms_mean={:.3} \
+             gpu_water_ms_max={:.3} river_tiles={} river_tiles_drawn={}",
             config.map_or(f64::NAN, |c| c.voxel_size_m),
             planet.map_or(f64::NAN, |p| p.radius_km),
             config.map_or(0, |c| c.lod_levels),
@@ -1491,6 +1628,13 @@ impl Running {
             100.0 * f64::from(self.peaks.walk_grounded_frames)
                 / f64::from(self.peaks.walk_frames.max(1)),
             self.peaks.walk_penetration_m_max,
+            planet.map_or(0, |p| p.atlas.cells_per_face),
+            self.atlas_report.as_ref().map_or(0.0, |r| r.total_ms),
+            self.atlas_report.as_ref().is_some_and(|r| r.cached),
+            gpu_mean(self.peaks.gpu_water_ms_sum),
+            self.peaks.gpu_water_ms_max,
+            self.rivers.tile_count(),
+            self.rivers.visible_count(),
         );
         println!("{line}");
     }
@@ -1503,6 +1647,7 @@ fn spawn_startup(
     world_path: &std::path::Path,
     system_path: &std::path::Path,
     tx: Sender<Result<Startup, String>>,
+    progress: Arc<AtlasProgress>,
 ) {
     let args = args.clone();
     let world_path = world_path.to_path_buf();
@@ -1524,8 +1669,14 @@ fn spawn_startup(
                     layers: generated.layers,
                 }
                 .prepare()?;
-                let progress = AtlasProgress::default();
-                let cache_dir = PlanetAtlas::default_cache_dir();
+                progress.set(AtlasStage::Plates, 0);
+                let cache_dir = if args.no_atlas_cache {
+                    None
+                } else {
+                    args.atlas_dir
+                        .clone()
+                        .or_else(PlanetAtlas::default_cache_dir)
+                };
                 let (atlas, atlas_report) = PlanetAtlas::load_or_build(
                     cache_dir.as_deref(),
                     config.seed,
@@ -1533,12 +1684,15 @@ fn spawn_startup(
                     std::thread::available_parallelism().map_or(1, |n| n.get()),
                     &progress,
                 );
+                progress.set(AtlasStage::Done, 100);
+                let river_tiles = river_tiles(&atlas, &system.planet.params, RIVER_TILE_CELLS);
                 Ok(Startup {
                     config,
                     system,
                     textures,
                     atlas: Arc::new(atlas),
                     atlas_report,
+                    river_tiles,
                     load_ms: start.elapsed().as_secs_f64() * 1.0e3,
                 })
             })();

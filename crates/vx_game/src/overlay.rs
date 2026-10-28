@@ -32,6 +32,10 @@ pub struct OverlayData {
     pub adapter: String,
     pub present_mode: String,
     pub resolution: (u32, u32),
+    /// The planet atlas: cells, how it was obtained and its cost, continents, rivers.
+    pub atlas: Option<String>,
+    /// River tiles resident and drawn, the water pass time.
+    pub rivers: Option<String>,
     pub shader_error: Option<String>,
     pub world_error: Option<String>,
     pub last_capture: Option<String>,
@@ -292,6 +296,9 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                         });
                     }
                 });
+            for line in [&d.atlas, &d.rivers].into_iter().flatten() {
+                ui.monospace(line);
+            }
             for error in [&d.shader_error, &d.world_error].into_iter().flatten() {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }

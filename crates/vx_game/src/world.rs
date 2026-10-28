@@ -47,6 +47,9 @@ const PICK_MAX_LEVEL: u8 = 3;
 const EDIT_BATCH_MAX_FRAMES: u64 = 60;
 /// Frames between the debug build's full walks that check the pending and meshed counters.
 const COUNTER_CHECK_FRAMES: u64 = 256;
+/// Most roots the octree may start from: a radius and level count that would give more are
+/// raised to a coarser top level (D30), since every root is generated and meshed at startup.
+const MAX_ROOTS: usize = 4096;
 
 enum Message {
     Generated {
@@ -231,6 +234,7 @@ impl World {
             let sampler = Arc::clone(&sampler);
             Arc::new(move |key: ChunkKey| sampler.may_hold_surface(key))
         };
+        let config = with_lod_levels_for_shell(config, shell);
         let lod = LodTree::with_shell_test(LodParams::new(&config, shell), shell_test);
         let (tx, rx) = channel();
         Self {
@@ -258,8 +262,16 @@ impl World {
         }
     }
 
+    /// The configuration the world runs with (`lod_levels` may be higher than asked, see
+    /// [`World::config_matches`]).
     pub fn config(&self) -> &WorldConfig {
         &self.config
+    }
+
+    /// True when `requested` would give this same world: equal after the root count guard
+    /// against this world's shell.
+    pub fn config_matches(&self, requested: &WorldConfig) -> bool {
+        with_lod_levels_for_shell(*requested, self.shell_m) == self.config
     }
 
     pub fn planet(&self) -> &PlanetParams {
@@ -968,6 +980,48 @@ impl MeshJob {
             });
         });
     }
+}
+
+/// Roots the octree would start from: the top level keys whose box intersects the shell radii.
+fn root_count(config: &WorldConfig, shell_m: (f64, f64)) -> usize {
+    let params = LodParams::new(config, shell_m);
+    let extent = ChunkKey::at_level(config.top_level(), 0, 0, 0).extent_m(config.voxel_size_m);
+    let n = (shell_m.1 / extent).floor() as i64 + 1;
+    if n > 64 {
+        // Over 2 million candidate keys: certainly far too many roots.
+        return usize::MAX;
+    }
+    let (lo, hi) = (-(n as i32), n as i32);
+    let mut count = 0;
+    for x in lo..=hi {
+        for y in lo..=hi {
+            for z in lo..=hi {
+                if params.intersects_shell(ChunkKey::at_level(config.top_level(), x, y, z)) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
+/// `config` with `lod_levels` raised, within its range, until the octree has at most
+/// `MAX_ROOTS` roots around `shell_m` (D30: `--radius-km 600` with eight levels would request
+/// hundreds of thousands of 4 km chunks). Logs when it changes anything.
+fn with_lod_levels_for_shell(mut config: WorldConfig, shell_m: (f64, f64)) -> WorldConfig {
+    let asked = config.lod_levels;
+    while root_count(&config, shell_m) > MAX_ROOTS
+        && config.lod_levels < *WorldConfig::LOD_LEVELS_RANGE.end()
+    {
+        config.lod_levels += 1;
+    }
+    if config.lod_levels != asked {
+        tracing::warn!(
+            "lod_levels {asked} gives over {MAX_ROOTS} roots at this radius; using {}",
+            config.lod_levels
+        );
+    }
+    config
 }
 
 /// `p` rounded to the level 0 voxel grid (see `World::set_origin`).
