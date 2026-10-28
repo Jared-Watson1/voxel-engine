@@ -822,11 +822,23 @@ fn water_previews() {
                 0.0,
             ),
         ),
+        (
+            "orbit-dry",
+            at(
+                Vec3::new(0.0, 1.5e6, 0.0),
+                Vec3::new(0.5, 0.8, 0.3),
+                Vec3::new(0.0, -1.0, 0.1),
+                0.0,
+            ),
+        ),
     ];
     let only = std::env::var("VX_PREVIEW_ONLY").ok();
     for (name, frame) in views {
         if only.as_deref().is_some_and(|o| !name.contains(o)) {
             continue;
+        }
+        if name.ends_with("dry") {
+            s.set_level_map(64, |_, _, _| f32::MIN);
         }
         s.render(&frame, 3);
         let rgb = s.read_display();

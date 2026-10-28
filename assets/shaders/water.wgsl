@@ -197,6 +197,11 @@ fn wave_layer(layer: vec4<f32>, drift: vec4<f32>, q: vec3<f32>, footprint: f32, 
     return vec4<f32>(s.xyz * (layer.y * fade), s.w * fade);
 }
 
+// Share of the wave slope kept at grazing incidence. Near the horizon the waves of a low camera
+// turn into streaks of sky and deep water; the stylised sea stays calm there, with enough left
+// for a glint path under a low sun.
+const GRAZING_CALM: f32 = 0.35;
+
 // The wave normal's slope (xyz, body fixed) and crest height (w, about -1 to 1) at `q`: two
 // layers of one periodic pattern at different scales drifting in different directions. Each
 // layer's scale is a whole number of periods over the wave period and its drift a whole number
@@ -211,7 +216,8 @@ fn waves_at(q: vec3<f32>, distance: f32, cos_incidence: f32) -> vec4<f32> {
     let footprint = distance * water.ray_centre.w / max(cos_incidence, 0.05);
     let w0 = wave_layer(water.wave_layers[0], water.wave_drift[0], q, footprint, flat);
     let w1 = wave_layer(water.wave_layers[1], water.wave_drift[1], q, footprint, flat);
-    return vec4<f32>(w0.xyz + w1.xyz, 0.5 * (w0.w + w1.w));
+    let calm = mix(GRAZING_CALM, 1.0, smoothstep(0.03, 0.4, cos_incidence));
+    return vec4<f32>((w0.xyz + w1.xyz) * calm, 0.5 * (w0.w + w1.w));
 }
 
 struct AirPath {
@@ -492,11 +498,12 @@ fn water_fs(in: WaterVertex) -> @location(0) vec4<f32> {
     let own = vec3<f32>(1.0) - exp(-water.absorption_deep.rgb * path);
     surface += (1.0 - fresnel) * lambert(water.scattering.rgb, up, up, light) * own;
 
-    // Foam where the water is shallow, its soft edge wandering with the waves.
+    // Foam where the water is shallow: a solid line along the shore whose soft outer edge
+    // wanders a little with the waves, gone by the foam depth.
     let foam_depth = water.foam.w;
     var foam = 0.0;
-    if foam_depth > 0.0 && depth_m < 2.0 * foam_depth {
-        foam = 1.0 - smoothstep(0.55, 1.0, depth_m / foam_depth + 0.3 * wave.w);
+    if foam_depth > 0.0 && depth_m < 1.5 * foam_depth {
+        foam = 1.0 - smoothstep(0.4, 0.85, depth_m / foam_depth + 0.12 * wave.w);
         surface = mix(surface, lambert(water.foam.rgb, n, up, light), foam);
     }
 

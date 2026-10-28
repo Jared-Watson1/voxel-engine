@@ -61,7 +61,7 @@ const PATTERN_MAX_CYCLES: f64 = 6.5;
 /// Per wave layer: wavelength over the wave scale, share of the rms slope, and the direction the
 /// layer drifts in (body fixed; its part along the local up makes the pattern change in place).
 const WAVE_LAYERS: [(f64, f64, [f64; 3]); 2] =
-    [(1.0, 1.0, [0.8, 0.1, -0.6]), (0.3, 0.7, [-0.5, 0.7, 0.5])];
+    [(1.0, 0.8, [0.8, 0.1, -0.6]), (0.3, 1.0, [-0.5, 0.7, 0.5])];
 
 /// Standard gravity for the deep water phase speed `sqrt(g lambda / 2 pi)` of the drift.
 const GRAVITY_M_S2: f64 = 9.81;
@@ -136,7 +136,7 @@ impl Default for WaterLook {
             scattering: Vec3::new(0.01, 0.07, 0.36),
             foam_albedo: Vec3::new(0.85, 0.88, 0.9),
             foam_depth_m: 0.6,
-            wave_amplitude: 0.08,
+            wave_amplitude: 0.06,
             wave_scale_m: 8.0,
             wave_speed: 0.6,
             far_field_m: 1_500.0,
