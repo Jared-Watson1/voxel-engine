@@ -1334,10 +1334,20 @@ impl Running {
             None => (sun - dir * sun.dot(dir)).normalize_or(tangent_axes(dir).0),
         };
         let (eye, target) = match self.start_altitude_km {
-            // High up, looking at a point beside the planet centre so the lit limb is in view.
+            // High up, looking at a point beside the planet centre so the lit limb is in view,
+            // or along the heading at the given pitch when one is asked for (a low aerial view).
             Some(km) => {
                 let eye = dir * (ground + km * 1000.0);
-                (eye, heading * (0.6 * radius))
+                match self.start_pitch_deg {
+                    Some(pitch_deg) => {
+                        let pitch = pitch_deg.to_radians();
+                        (
+                            eye,
+                            eye + heading * (100.0 * pitch.cos()) + dir * (100.0 * pitch.sin()),
+                        )
+                    }
+                    None => (eye, heading * (0.6 * radius)),
+                }
             }
             None => {
                 let eye = dir * (ground + EYE_HEIGHT_M);

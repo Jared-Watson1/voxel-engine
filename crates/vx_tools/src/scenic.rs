@@ -5,9 +5,11 @@
 //! river). `--shore` lists coasts instead, facing the sea. With a start position it also prints
 //! the distance to the nearest river point.
 
+use std::sync::Arc;
+
 use glam::DVec3;
 use vx_core::PlanetParams;
-use vx_worldgen::{AtlasProgress, PlanetAtlas};
+use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler};
 
 const USAGE: &str = "\
 USAGE: vx_tools scenic [--radius-km <km>] [--seed <n>] [--cells <n>] [--count <n>] [--shore]
@@ -21,8 +23,10 @@ viewpoints facing the sea. With a start position, the distance to the nearest ri
 const RING_M: f64 = 15_000.0;
 /// Candidates closer than this to a better one are left out.
 const SPACING_M: f64 = 100_000.0;
-/// Shore viewpoints stand this high above the sea level at most.
-const SHORE_MAX_M: f64 = 12.0;
+/// Shore viewpoints stand between these atlas elevations: the shape noise on plains moves the
+/// ground by tens of metres, so a node at a few metres can lie under the sea in the game.
+const SHORE_MIN_M: f64 = 25.0;
+const SHORE_MAX_M: f64 = 70.0;
 
 struct Options {
     radius_km: Option<f64>,
@@ -116,7 +120,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
 
     if options.shore {
-        shores(&atlas, radius_m, options.count);
+        let sampler = PlanetSampler::new(options.seed, &planet, 1.0, Arc::new(atlas));
+        shores(&sampler, radius_m, options.count);
     } else {
         valleys(&atlas, &planet, radius_m, options.count);
     }
@@ -124,7 +129,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
 }
 
 /// River points scored by the relief within [`RING_M`] and the river's width; the viewpoint
-/// stands on the valley side towards the highest ground, facing the river.
+/// stands on the valley side away from the highest ground and faces it, so the river crosses
+/// the foreground under the peaks.
 fn valleys(atlas: &PlanetAtlas, planet: &PlanetParams, radius_m: f64, count: usize) {
     let mut candidates: Vec<(f64, DVec3, DVec3, f32, f64, f64)> = Vec::new();
     for river in atlas.rivers() {
@@ -148,17 +154,18 @@ fn valleys(atlas: &PlanetAtlas, planet: &PlanetParams, radius_m: f64, count: usi
             let here = f64::from(p.level_m);
             let relief = highest.0 - here;
             let score = relief + 10.0 * f64::from(p.width_m).sqrt();
-            // Stand on the valley side, past the channel, towards the high ground.
+            // Stand on the valley side opposite the high ground, past the channel.
             let stand_m = 0.5 * f64::from(p.width_m) * planet.terrain.valley_width_factor * 0.6;
-            let stand = (p.dir + highest.1 * (stand_m / radius_m)).normalize();
-            candidates.push((score, stand, p.dir, p.width_m, here, highest.0));
+            let stand = (p.dir - highest.1 * (stand_m / radius_m)).normalize();
+            let peaks = (p.dir + highest.1 * (RING_M / radius_m)).normalize();
+            candidates.push((score, stand, peaks, p.width_m, here, highest.0));
         }
     }
     candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-    println!("river valley viewpoints (standing on the valley side, facing the river):");
+    println!("river valley viewpoints (on the valley side, the river in front, facing the peaks):");
     let mut shown = 0;
     let mut taken: Vec<DVec3> = Vec::new();
-    for (score, stand, river, width, here, highest) in candidates {
+    for (score, stand, peaks, width, here, highest) in candidates {
         if taken
             .iter()
             .any(|t| (*t - stand).length() * radius_m < SPACING_M)
@@ -167,7 +174,7 @@ fn valleys(atlas: &PlanetAtlas, planet: &PlanetParams, radius_m: f64, count: usi
         }
         taken.push(stand);
         let (lat, lon) = lat_lon(stand);
-        let heading = heading_deg(stand, river);
+        let heading = heading_deg(stand, peaks);
         println!(
             "--latitude {lat:.4} --longitude {lon:.4} --heading {heading:.0}   river {width:.0} m wide at {here:.0} m, ground to {highest:.0} m within {:.0} km (score {score:.0})",
             RING_M / 1000.0
@@ -179,9 +186,10 @@ fn valleys(atlas: &PlanetAtlas, planet: &PlanetParams, radius_m: f64, count: usi
     }
 }
 
-/// Coast viewpoints: land nodes a few metres above the sea with the sea within two cells,
-/// scored by how much sea the view holds, facing it.
-fn shores(atlas: &PlanetAtlas, radius_m: f64, count: usize) {
+/// Coast viewpoints: atlas land nodes near the sea, then walked towards the sea on the true
+/// terrain (noise included) until the water's edge, standing a little back from it, facing it.
+fn shores(sampler: &PlanetSampler, radius_m: f64, count: usize) {
+    let atlas = sampler.atlas();
     let n = atlas.cells_per_face() as i32;
     let step = (n / 128).max(1);
     let mut candidates: Vec<(f64, DVec3, DVec3)> = Vec::new();
@@ -190,7 +198,7 @@ fn shores(atlas: &PlanetAtlas, radius_m: f64, count: usize) {
             for i in (0..=n).step_by(step as usize) {
                 let dir = node_direction(face, n, i, j);
                 let e = atlas.elevation_m(dir);
-                if !(1.0..=SHORE_MAX_M).contains(&e) {
+                if !(SHORE_MIN_M..=SHORE_MAX_M).contains(&e) {
                     continue;
                 }
                 let (east, north) = tangent_axes(dir);
@@ -209,9 +217,28 @@ fn shores(atlas: &PlanetAtlas, radius_m: f64, count: usize) {
                     }
                 }
                 if sea >= 8.0 && towards.length_squared() > 0.0 {
-                    let target =
-                        (dir + towards.normalize() * (2.0 * cell_m / radius_m)).normalize();
-                    candidates.push((sea, dir, target));
+                    // Walk towards the sea on the true terrain in 25 m steps; the viewpoint is
+                    // up to a kilometre back from the first point under the water, on ground
+                    // above 1.5 m.
+                    let towards = towards.normalize();
+                    let at = |step: i32| {
+                        (dir + towards * (f64::from(step) * 25.0 / radius_m)).normalize()
+                    };
+                    let Some(edge) = (1..=600).find(|&step| sampler.height_m(at(step)) < 0.0)
+                    else {
+                        continue;
+                    };
+                    let Some(stand) = (4..=40)
+                        .step_by(2)
+                        .map(|back| edge - back)
+                        .take_while(|&s| s > 0)
+                        .map(at)
+                        .find(|&d| sampler.height_m(d) > 1.5)
+                    else {
+                        continue;
+                    };
+                    let target = (stand + towards * (2000.0 / radius_m)).normalize();
+                    candidates.push((sea, stand, target));
                 }
             }
         }
