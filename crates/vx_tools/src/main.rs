@@ -18,7 +18,7 @@ vx_tools: Voxel Engine headless tools
 
 USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [--level <n>]
                             [--runs <n>] [--chunks <n>] [--threads <n>] [--faces] [--rivers]
-                            [--atlas-cells <n>] [--placeholder]
+                            [--atlas-cells <n>] [--placeholder] [--cold-only]
        vx_tools scenic [--radius-km <km>] [--seed <n>] [--count <n>] [--latitude <deg> --longitude <deg>]
        vx_tools atlas [--radius-km <km>] [--seed <n>] [--cells <n>] [--threads <n>] [--out <dir>]
                       [--channel <name|all>] [--no-cache] [--placeholder]
@@ -41,6 +41,9 @@ synthetic placeholder atlas instead of the pipeline and the cache (D31); the atl
 cached, the stage times) is printed first, then the river strip totals (river_tiles at 2, 4 and 8
 cells per tile) when the atlas has rivers. Chunks are spread over the whole sphere; --rivers takes
 them along the atlas rivers instead, where the carve of D32 applies (the placeholder has none).
+--cold-only measures cold only and skips the classification and uniform chunk timings, so the
+process's instruction count (`/usr/bin/time -l`) over two run counts gives a load independent
+cost of the cold path per chunk.
 
 atlas builds (or loads from the cache, unless --no-cache) the planet atlas (D31) at the default
 planet (seed 1, --threads up to 7), prints its stage times, statistics, land hypsometry and a
@@ -62,6 +65,7 @@ struct Options {
     atlas_cells: Option<u32>,
     placeholder: bool,
     rivers: bool,
+    cold_only: bool,
 }
 
 fn main() {
@@ -100,6 +104,7 @@ fn main() {
         atlas_cells: None,
         placeholder: false,
         rivers: false,
+        cold_only: false,
     };
     while let Some(flag) = args.next() {
         if flag == "--faces" {
@@ -112,6 +117,10 @@ fn main() {
         }
         if flag == "--rivers" {
             options.rivers = true;
+            continue;
+        }
+        if flag == "--cold-only" {
+            options.cold_only = true;
             continue;
         }
         let value = args.next();
@@ -315,7 +324,9 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
                 for _ in 0..runs {
                     sampler.clear_height_cache();
                     measure(&sampler, &config, *key, &mut cold, true);
-                    measure(&sampler, &config, *key, &mut warm, true);
+                    if !options.cold_only {
+                        measure(&sampler, &config, *key, &mut warm, true);
+                    }
                 }
             }
         } else {
@@ -328,6 +339,7 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
                             let keys: Vec<ChunkKey> =
                                 keys.iter().skip(t).step_by(threads).copied().collect();
                             let (sampler, config, barrier) = (&sampler, &config, &barrier);
+                            let cold_only = options.cold_only;
                             scope.spawn(move || {
                                 let mut cold = Samples::default();
                                 let mut warm = Samples::default();
@@ -335,7 +347,7 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
                                 for key in &keys {
                                     measure(sampler, config, *key, &mut cold, false);
                                 }
-                                for key in &keys {
+                                for key in keys.iter().filter(|_| !cold_only) {
                                     measure(sampler, config, *key, &mut warm, false);
                                 }
                                 (cold, warm)
@@ -360,6 +372,9 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
             }
         }
         for (label, samples) in [("cold", &mut cold), ("warm", &mut warm)] {
+            if samples.total.is_empty() {
+                continue;
+            }
             report(&planet, &config, level, label, threads, samples);
         }
     }
@@ -374,6 +389,9 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
         stats.misses
     );
 
+    if options.cold_only {
+        return Ok(());
+    }
     measure_classify(&sampler, &config, &planet, runs);
 
     // Uniform chunks: classification decides them without noise.
