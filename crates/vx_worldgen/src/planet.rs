@@ -16,7 +16,7 @@ use crate::cubemap::{
     node_grid_coordinate,
 };
 use crate::height::HeightNoise;
-use crate::rivers::{Centreline, MAX_PIECES, centreline};
+use crate::rivers::{Centreline, MAX_PIECES, centreline, controls};
 use crate::simplex::LANES;
 
 /// Lower limit of the slope factor `1 / sqrt(1 + slope^2)`, reached at slopes of sqrt(3) (60
@@ -94,6 +94,8 @@ const COOL_BELOW_C: f64 = 10.0;
 const TEMPERATE_BELOW_C: f64 = 20.0;
 
 const N: u32 = SAMPLES_PER_AXIS as u32;
+
+const _: () = assert!(TILE as usize == LANES, "a tile row is one lane group");
 
 /// What a chunk can hold, decided from its bounds and the surface bounds of the atlas, before
 /// any noise.
@@ -350,6 +352,21 @@ impl ClimateMemo {
     }
 }
 
+/// River lists and centrelines one fill has already built: the tiles of a fill mostly share
+/// their atlas cells and segments. Exact copies of pure results, so they change speed only.
+#[derive(Default)]
+struct CarveMemo {
+    /// The cell ranges of the last gather and the sorted, unique segments listed around them.
+    ranges: Vec<(CubeFace, i32, i32, i32, i32)>,
+    listed: Vec<RiverSegment>,
+    /// Recently built centrelines, replaced in turn.
+    lines: Vec<(RiverSegment, Centreline)>,
+    next: usize,
+}
+
+/// Centrelines a [`CarveMemo`] keeps.
+const CARVE_MEMO_LINES: usize = 16;
+
 /// Dense node heights of one face over an index range, gathered once per fill.
 struct Window {
     face: CubeFace,
@@ -543,6 +560,16 @@ fn box_corners(lo: DVec3, hi: DVec3) -> [DVec3; 8] {
     })
 }
 
+#[inline(always)]
+fn boxes_meet(a_lo: DVec3, a_hi: DVec3, b_lo: DVec3, b_hi: DVec3) -> bool {
+    a_lo.x <= b_hi.x
+        && a_lo.y <= b_hi.y
+        && a_lo.z <= b_hi.z
+        && a_hi.x >= b_lo.x
+        && a_hi.y >= b_lo.y
+        && a_hi.z >= b_lo.z
+}
+
 /// False only when no point of the box lies in `face`'s cone (`sign * p[major] >= |p[u]|` and
 /// `>= |p[v]|`); conservative.
 fn box_may_touch_face(face: CubeFace, lo: DVec3, hi: DVec3) -> bool {
@@ -608,50 +635,62 @@ struct CarveSegment {
     line: Centreline,
     /// `1 / |b - a|^2` per piece, 0 for a degenerate piece.
     inv_len_sq: [f64; MAX_PIECES],
-    /// Bounding box of the centreline widened by the valley's half width (unit directions).
+    /// The pieces whose valley box reaches the query box: the nearest piece of any node there
+    /// that lies in the valley is among them, so the carve is the same as over every piece.
+    first: usize,
+    last: usize,
+    /// Bounding box of those pieces widened by the valley's half width (unit directions).
     lo: DVec3,
     hi: DVec3,
 }
 
 impl CarveSegment {
-    fn new(line: Centreline, reach_rad: f64) -> Self {
+    /// The segment's pieces whose box widened by `reach_rad` (the widest valley's half width)
+    /// meets the box of directions `query_lo` to `query_hi`; `None` when no piece does.
+    fn new(line: Centreline, reach_rad: f64, query_lo: DVec3, query_hi: DVec3) -> Option<Self> {
         let mut inv_len_sq = [0.0; MAX_PIECES];
-        let mut lo = line.dirs[0];
-        let mut hi = line.dirs[0];
-        for (inv, pair) in inv_len_sq
+        let pad = DVec3::splat(reach_rad);
+        let mut kept: Option<(usize, usize)> = None;
+        let mut lo = DVec3::splat(f64::MAX);
+        let mut hi = DVec3::splat(f64::MIN);
+        for (k, (inv, pair)) in inv_len_sq
             .iter_mut()
             .zip(line.dirs[..=line.pieces].windows(2))
+            .enumerate()
         {
             let len_sq = length_sq(pair[1] - pair[0]);
             *inv = if len_sq > 0.0 { 1.0 / len_sq } else { 0.0 };
-            lo = lo.min(pair[1]);
-            hi = hi.max(pair[1]);
+            let piece_lo = pair[0].min(pair[1]) - pad;
+            let piece_hi = pair[0].max(pair[1]) + pad;
+            if boxes_meet(piece_lo, piece_hi, query_lo, query_hi) {
+                kept = Some(kept.map_or((k, k), |(first, _)| (first, k)));
+                lo = lo.min(piece_lo);
+                hi = hi.max(piece_hi);
+            }
         }
-        Self {
+        let (first, last) = kept?;
+        Some(Self {
             line,
             inv_len_sq,
-            lo: lo - DVec3::splat(reach_rad),
-            hi: hi + DVec3::splat(reach_rad),
-        }
+            first,
+            last,
+            lo,
+            hi,
+        })
     }
 
     #[inline(always)]
-    fn may_reach(&self, lo: DVec3, hi: DVec3) -> bool {
-        lo.x <= self.hi.x
-            && lo.y <= self.hi.y
-            && lo.z <= self.hi.z
-            && hi.x >= self.lo.x
-            && hi.y >= self.lo.y
-            && hi.z >= self.lo.z
+    fn may_reach(&self, n: DVec3) -> bool {
+        boxes_meet(self.lo, self.hi, n, n)
     }
 
-    /// Squared chord distance (unit sphere) from `n` to the centreline and the spline parameter
-    /// of the nearest point; the first nearest piece wins ties.
+    /// Squared chord distance (unit sphere) from `n` to the kept pieces of the centreline and
+    /// the spline parameter of the nearest point; the first nearest piece wins ties.
     #[inline(always)]
     fn nearest(&self, n: DVec3) -> (f64, f64) {
         let mut best = (f64::MAX, 0.0);
         let pieces = self.line.pieces;
-        for k in 0..pieces {
+        for k in self.first..=self.last {
             let a = self.line.dirs[k];
             let ab = self.line.dirs[k + 1] - a;
             let t = ((n - a).dot(ab) * self.inv_len_sq[k]).clamp(0.0, 1.0);
@@ -844,12 +883,11 @@ impl PlanetSampler {
         }
         let unit = dir * (1.0 / len_sq.sqrt());
         let lv = self.level(0);
-        let noise = self.noise.height(unit, self.noise.octave_count());
         let (face, x, y) = locate(unit);
         let gx = grid_from_gnomonic(x, map_inv_denominator(x));
         let gy = grid_from_gnomonic(y, map_inv_denominator(y));
         let (elevation, scale) = self.atlas_base(&lv, face, gx, gy, &mut StencilMemo::new());
-        let noise = noise * scale;
+        let noise = self.noise.height(unit, self.noise.octave_count()) * scale;
         if !lv.rivers.carves {
             return elevation + noise;
         }
@@ -857,7 +895,15 @@ impl PlanetSampler {
         let (i, _) = atlas_cell(gx, f64::from(n0));
         let (j, _) = atlas_cell(gy, f64::from(n0));
         let mut segments: Vec<CarveSegment> = Vec::new();
-        self.gather_segments(&lv, &[(face, i, i, j, j)], unit, unit, &mut segments);
+        let mut memo = CarveMemo::default();
+        self.gather_segments(
+            &lv,
+            &[(face, i, i, j, j)],
+            unit,
+            unit,
+            &mut segments,
+            &mut memo,
+        );
         self.carve_node(&lv, &segments, unit, elevation, noise)
     }
 
@@ -867,8 +913,9 @@ impl PlanetSampler {
     pub fn sample(&self, p: DVec3, level: u8) -> (f64, Material) {
         let lv = self.level(level);
         let mut memo = ClimateMemo::new();
+        let mut carve = CarveMemo::default();
         let mut e = self.evaluate(&lv, p, &mut |face, i, j| {
-            self.stencil_from_cache(&lv, face, i, j)
+            self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
         let distance_m = if lv.detail {
             e.detail_scale = self.detail_scale(&e.point, &mut memo);
@@ -1391,11 +1438,11 @@ impl PlanetSampler {
         (elevation_m, plains + (1.0 - plains) * r)
     }
 
-    /// Computes a tile's nodes: the shape noise `LANES` at a time along each row, then the atlas
-    /// elevation and roughness per node, then the river carve. Nodes beyond the ghost ring are
-    /// never read: they stay zero, and their lanes evaluate the face centre instead, which keeps
-    /// the inverse map away from its pole at |a| = 5.
-    fn compute_tile(&self, lv: &Level, key: TileKey) -> Tile {
+    /// Computes a tile's nodes: the atlas elevation and roughness per node, the shape noise one
+    /// tile row (one lane group) at a time scaled by the roughness share, then the river carve. Nodes beyond the ghost ring are never read: they stay zero, and their lanes
+    /// evaluate the face centre instead, which keeps the inverse map away from its pole at
+    /// |a| = 5.
+    fn compute_tile(&self, lv: &Level, key: TileKey, carve: &mut CarveMemo) -> Tile {
         let mut tile = [0.0; TILE_NODES];
         let ghost = -1..=lv.cells + 1;
         let gnomonic = |k: i32| gnomonic_from_grid(node_grid_coordinate(k, lv.cells));
@@ -1406,31 +1453,17 @@ impl PlanetSampler {
             std::array::from_fn(|ii| ghost.contains(&(key.ti * TILE + ii as i32)));
         let mut dirs = [centre; TILE_NODES];
         let mut valid = [false; TILE_NODES];
-        let mut noise = [0.0; TILE_NODES];
         for jj in 0..TILE as usize {
             let j = key.tj * TILE + jj as i32;
             if !ghost.contains(&j) {
                 continue;
             }
             let y = gnomonic(j);
-            for ii0 in (0..TILE as usize).step_by(LANES) {
-                let lanes: [DVec3; LANES] = std::array::from_fn(|l| {
-                    let ii = ii0 + l;
-                    if ii < TILE as usize && valid_i[ii] {
-                        node_direction_from(key.face, xs[ii], y)
-                    } else {
-                        centre
-                    }
-                });
-                let heights = self.noise.height_lanes(lanes, lv.octaves);
-                for (l, h) in heights.into_iter().enumerate() {
-                    let ii = ii0 + l;
-                    if ii < TILE as usize && valid_i[ii] {
-                        let k = jj * TILE as usize + ii;
-                        dirs[k] = lanes[l];
-                        valid[k] = true;
-                        noise[k] = h;
-                    }
+            for ii in 0..TILE as usize {
+                if valid_i[ii] {
+                    let k = jj * TILE as usize + ii;
+                    dirs[k] = node_direction_from(key.face, xs[ii], y);
+                    valid[k] = true;
                 }
             }
         }
@@ -1439,12 +1472,10 @@ impl PlanetSampler {
         // nodes lie on a neighbouring face and are located there.
         let mut places = [(key.face, 0.0, 0.0); TILE_NODES];
         let mut elevation = [0.0; TILE_NODES];
+        let mut scale = [0.0; TILE_NODES];
         let mut memo = StencilMemo::new();
         let interior = 0..=lv.cells;
-        for k in 0..TILE_NODES {
-            if !valid[k] {
-                continue;
-            }
+        for k in (0..TILE_NODES).filter(|&k| valid[k]) {
             let (i, j) = (
                 key.ti * TILE + (k % TILE as usize) as i32,
                 key.tj * TILE + (k / TILE as usize) as i32,
@@ -1464,13 +1495,26 @@ impl PlanetSampler {
                 )
             };
             let (face, gx, gy) = places[k];
-            let (e, scale) = self.atlas_base(lv, face, gx, gy, &mut memo);
-            elevation[k] = e;
-            noise[k] *= scale;
-            tile[k] = e + noise[k];
+            (elevation[k], scale[k]) = self.atlas_base(lv, face, gx, gy, &mut memo);
+        }
+
+        let mut noise = [0.0; TILE_NODES];
+        for row in (0..TILE_NODES).step_by(LANES) {
+            if !valid[row..row + LANES].iter().any(|&v| v) {
+                continue;
+            }
+            let lanes: [DVec3; LANES] = std::array::from_fn(|l| dirs[row + l]);
+            let heights = self.noise.height_lanes(lanes, lv.octaves);
+            for l in (0..LANES).filter(|&l| valid[row + l]) {
+                let k = row + l;
+                noise[k] = heights[l] * scale[k];
+                tile[k] = elevation[k] + noise[k];
+            }
         }
         if lv.rivers.carves {
-            self.carve_tile(lv, &dirs, &valid, &places, &elevation, &noise, &mut tile);
+            self.carve_tile(
+                lv, &dirs, &valid, &places, &elevation, &noise, &mut tile, carve,
+            );
         }
         tile
     }
@@ -1486,34 +1530,66 @@ impl PlanetSampler {
         lo: DVec3,
         hi: DVec3,
         out: &mut Vec<CarveSegment>,
+        memo: &mut CarveMemo,
     ) {
-        let last = self.atlas.cells_per_face() as i32 - 1;
-        let mut listed: Vec<RiverSegment> = Vec::new();
-        for &(face, i_lo, i_hi, j_lo, j_hi) in ranges {
-            for j in (j_lo - 1).max(0)..=(j_hi + 1).min(last) {
-                for i in (i_lo - 1).max(0)..=(i_hi + 1).min(last) {
-                    listed.extend_from_slice(self.atlas.rivers_near(face, i, j));
+        if memo.ranges != ranges {
+            let last = self.atlas.cells_per_face() as i32 - 1;
+            memo.listed.clear();
+            for &(face, i_lo, i_hi, j_lo, j_hi) in ranges {
+                for j in (j_lo - 1).max(0)..=(j_hi + 1).min(last) {
+                    for i in (i_lo - 1).max(0)..=(i_hi + 1).min(last) {
+                        memo.listed
+                            .extend_from_slice(self.atlas.rivers_near(face, i, j));
+                    }
                 }
             }
+            memo.listed.sort_unstable_by_key(|s| (s.river, s.from));
+            memo.listed.dedup();
+            memo.ranges.clear();
+            memo.ranges.extend_from_slice(ranges);
         }
-        if listed.is_empty() {
-            return;
-        }
-        listed.sort_unstable_by_key(|s| (s.river, s.from));
-        listed.dedup();
         let factor = self.params.terrain.valley_width_factor;
-        for s in listed {
+        let CarveMemo {
+            listed,
+            lines,
+            next,
+            ..
+        } = memo;
+        for &s in listed.iter() {
             let points = &self.atlas.rivers()[s.river as usize].points;
-            let (a, b) = (points[s.from as usize], points[s.from as usize + 1]);
+            let from = s.from as usize;
+            let (a, b) = (points[from], points[from + 1]);
             let widest = f64::from(a.width_m.max(b.width_m));
             if carve_strength(factor * widest, lv.spacing_m) <= 0.0 {
                 continue;
             }
-            let line = centreline(points, s.from as usize, self.radius_m);
-            let segment = CarveSegment::new(line, 0.5 * factor * widest / self.radius_m);
-            if segment.may_reach(lo, hi) {
-                out.push(segment);
+            let reach_rad = 0.5 * factor * widest / self.radius_m;
+            // The spline lies within `4/54 (|p0 - p1| + |p3 - p2|)` of its chord (the outer
+            // Catmull-Rom weights never exceed 4/54 in magnitude), and normalising moves it by
+            // that again plus the chord's sag, so a segment whose widened chord box misses the
+            // query needs no centreline.
+            let c = controls(points, from);
+            let bulge = 0.15 * ((c[0] - c[1]).length() + (c[3] - c[2]).length())
+                + 0.125 * length_sq(c[2] - c[1])
+                + 1e-12;
+            let pad = DVec3::splat(reach_rad + bulge);
+            if !boxes_meet(c[1].min(c[2]) - pad, c[1].max(c[2]) + pad, lo, hi) {
+                continue;
             }
+            let line = match lines.iter().find(|(key, _)| *key == s) {
+                Some((_, line)) => *line,
+                None => {
+                    let line = centreline(points, from, self.radius_m);
+                    if lines.len() < CARVE_MEMO_LINES {
+                        lines.push((s, line));
+                    } else {
+                        lines[*next] = (s, line);
+                        *next = (*next + 1) % CARVE_MEMO_LINES;
+                    }
+                    line
+                }
+            };
+            out.extend(CarveSegment::new(line, reach_rad, lo, hi));
         }
     }
 
@@ -1528,6 +1604,7 @@ impl PlanetSampler {
         elevation: &[f64; TILE_NODES],
         noise: &[f64; TILE_NODES],
         tile: &mut Tile,
+        memo: &mut CarveMemo,
     ) {
         let n0 = f64::from(self.atlas.cells_per_face());
         let mut ranges: [(CubeFace, i32, i32, i32, i32); TILE_NODES] =
@@ -1555,7 +1632,7 @@ impl PlanetSampler {
             hi = hi.max(dirs[k]);
         }
         let mut segments = Vec::new();
-        self.gather_segments(lv, &ranges[..range_count], lo, hi, &mut segments);
+        self.gather_segments(lv, &ranges[..range_count], lo, hi, &mut segments, memo);
         if segments.is_empty() {
             return;
         }
@@ -1612,7 +1689,7 @@ impl PlanetSampler {
     /// valley or where the level drops the valley.
     #[inline(always)]
     fn carve_profile(&self, lv: &Level, segment: &CarveSegment, n: DVec3) -> Option<(f64, f64)> {
-        if !segment.may_reach(n, n) {
+        if !segment.may_reach(n) {
             return None;
         }
         let (d_sq, u) = segment.nearest(n);
@@ -1635,9 +1712,9 @@ impl PlanetSampler {
         Some((valley_strength * v, target))
     }
 
-    fn tile(&self, lv: &Level, key: TileKey) -> Arc<Tile> {
+    fn tile(&self, lv: &Level, key: TileKey, memo: &mut CarveMemo) -> Arc<Tile> {
         self.cache
-            .get_or_compute(key, || self.compute_tile(lv, key))
+            .get_or_compute(key, || self.compute_tile(lv, key, memo))
     }
 
     fn tile_key(lv: &Level, face: CubeFace, i: i32, j: i32) -> TileKey {
@@ -1649,7 +1726,14 @@ impl PlanetSampler {
         }
     }
 
-    fn stencil_from_cache(&self, lv: &Level, face: CubeFace, i: i32, j: i32) -> [f64; 16] {
+    fn stencil_from_cache(
+        &self,
+        lv: &Level,
+        face: CubeFace,
+        i: i32,
+        j: i32,
+        memo: &mut CarveMemo,
+    ) -> [f64; 16] {
         let mut out = [0.0; 16];
         let mut last: Option<(TileKey, Arc<Tile>)> = None;
         for jj in 0..4 {
@@ -1659,7 +1743,7 @@ impl PlanetSampler {
                 let tile = match &last {
                     Some((k, t)) if *k == key => Arc::clone(t),
                     _ => {
-                        let t = self.tile(lv, key);
+                        let t = self.tile(lv, key, memo);
                         last = Some((key, Arc::clone(&t)));
                         t
                     }
@@ -1690,7 +1774,13 @@ impl PlanetSampler {
         })
     }
 
-    fn gather_window(&self, lv: &Level, face: CubeFace, f: &Footprint) -> Option<Window> {
+    fn gather_window(
+        &self,
+        lv: &Level,
+        face: CubeFace,
+        f: &Footprint,
+        memo: &mut CarveMemo,
+    ) -> Option<Window> {
         let width = f.i_hi - f.i_lo + 1;
         let height = f.j_hi - f.j_lo + 1;
         if i64::from(width) * i64::from(height) > MAX_WINDOW_NODES {
@@ -1707,6 +1797,7 @@ impl PlanetSampler {
                         ti,
                         tj,
                     },
+                    memo,
                 );
                 let i_from = (ti * TILE).max(f.i_lo);
                 let i_to = (ti * TILE + TILE - 1).min(f.i_hi);
@@ -1820,6 +1911,7 @@ impl PlanetSampler {
             zs[dims.z as usize - 1],
         );
         let corners = box_corners(lo, hi);
+        let mut carve = CarveMemo::default();
         let mut windows: Vec<Window> = Vec::new();
         for c in corners {
             let face = face_of(c).0;
@@ -1828,7 +1920,7 @@ impl PlanetSampler {
             }
             if let Some(w) = self
                 .footprint(lv, face, &corners)
-                .and_then(|f| self.gather_window(lv, face, &f))
+                .and_then(|f| self.gather_window(lv, face, &f, &mut carve))
             {
                 windows.push(w);
             }
@@ -1839,7 +1931,7 @@ impl PlanetSampler {
             {
                 return w.stencil(i, j);
             }
-            self.stencil_from_cache(lv, face, i, j)
+            self.stencil_from_cache(lv, face, i, j, &mut carve)
         };
 
         let (nx, ny) = (dims.x as usize, dims.y as usize);
@@ -2004,8 +2096,9 @@ impl PlanetSampler {
         let lv = self.level(level);
         let (x, y) = gnomonic_on(face, p)?;
         let at = Self::locate_on(&lv, face, x, y);
+        let mut carve = CarveMemo::default();
         let e = self.evaluate_at(&lv, p, &at, &mut |face, i, j| {
-            self.stencil_from_cache(&lv, face, i, j)
+            self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
         Some((e.h_m, e.base_m))
     }
@@ -2014,8 +2107,9 @@ impl PlanetSampler {
     #[cfg(test)]
     pub(crate) fn grid_height_m(&self, level: u8, dir: DVec3) -> f64 {
         let lv = self.level(level);
+        let mut carve = CarveMemo::default();
         let e = self.evaluate(&lv, dir * self.radius_m, &mut |face, i, j| {
-            self.stencil_from_cache(&lv, face, i, j)
+            self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
         e.h_m
     }
@@ -2031,8 +2125,9 @@ impl PlanetSampler {
     #[cfg(test)]
     pub(crate) fn surface_material_at(&self, level: u8, dir: DVec3) -> (Material, f64, f64) {
         let lv = self.level(level);
+        let mut carve = CarveMemo::default();
         let e = self.evaluate(&lv, dir * self.radius_m, &mut |face, i, j| {
-            self.stencil_from_cache(&lv, face, i, j)
+            self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
         let m = self.surface_material(&e, &mut ClimateMemo::new());
         (m, e.h_m, e.slope_sq.sqrt())
@@ -2049,11 +2144,12 @@ impl PlanetSampler {
         j: i32,
     ) -> (f64, f64) {
         let lv = self.level(level);
-        let tile = self.tile(&lv, Self::tile_key(&lv, face, i, j));
+        let mut carve = CarveMemo::default();
+        let tile = self.tile(&lv, Self::tile_key(&lv, face, i, j), &mut carve);
         let node = tile[(j.rem_euclid(TILE) * TILE + i.rem_euclid(TILE)) as usize];
         let mut uncarved = lv;
         uncarved.rivers.carves = false;
-        let plain = self.compute_tile(&uncarved, Self::tile_key(&lv, face, i, j));
+        let plain = self.compute_tile(&uncarved, Self::tile_key(&lv, face, i, j), &mut carve);
         (
             node,
             plain[(j.rem_euclid(TILE) * TILE + i.rem_euclid(TILE)) as usize],

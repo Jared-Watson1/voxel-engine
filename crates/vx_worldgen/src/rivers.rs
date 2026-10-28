@@ -45,7 +45,7 @@ impl Centreline {
 
 /// The four Catmull-Rom control directions of the segment from `points[from]`: its neighbours,
 /// or the end points reflected where the river starts or ends.
-fn controls(points: &[RiverPoint], from: usize) -> [DVec3; 4] {
+pub(crate) fn controls(points: &[RiverPoint], from: usize) -> [DVec3; 4] {
     let p1 = points[from].dir;
     let p2 = points[from + 1].dir;
     let p0 = if from > 0 {
