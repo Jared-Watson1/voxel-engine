@@ -159,6 +159,8 @@ struct RiverLevel {
     carves: bool,
     /// Deepest river floor (level less depth) of the rivers that carve here; `f64::MAX` if none.
     floor_m: f64,
+    /// Largest depth of the rivers that carve here: the most their banks raise the ground.
+    depth_m: f64,
     /// Estimate of how far the carve of this level can differ from the next finer level's.
     gap_m: f64,
 }
@@ -1096,7 +1098,7 @@ impl PlanetSampler {
     fn global_surface_bounds(&self, lv: &Level) -> (f64, f64) {
         let (lo, hi) =
             self.pyramid_node_bounds(lv, self.atlas_lo_m.min(lv.rivers.floor_m), self.atlas_hi_m);
-        self.sample_bounds(lo, hi)
+        self.sample_bounds(lo, hi + lv.rivers.depth_m)
     }
 
     /// Interpolated height bounds of every sample of a level inside the box `lo` to `hi` (D32):
@@ -1118,6 +1120,7 @@ impl PlanetSampler {
         let mut node_lo = f64::MAX;
         let mut node_hi = f64::MIN;
         let mut floor = f64::MAX;
+        let mut raise = 0.0f64;
         for face in 0..6u8 {
             if !box_may_touch_face(face, lo, hi) {
                 continue;
@@ -1152,11 +1155,14 @@ impl PlanetSampler {
                 let count = i64::from(i_hi - i_lo + 1) * i64::from(j_hi - j_lo + 1);
                 if count > MAX_RIVER_LIST_CELLS {
                     floor = floor.min(lv.rivers.floor_m);
+                    raise = raise.max(lv.rivers.depth_m);
                 } else {
                     for j in j_lo..=j_hi {
                         for i in i_lo..=i_hi {
                             for s in self.atlas.rivers_near(face, i, j) {
-                                floor = floor.min(self.segment_floor_m(s));
+                                let (lowest, deepest) = self.segment_reach_m(s);
+                                floor = floor.min(lowest);
+                                raise = raise.max(deepest);
                             }
                         }
                     }
@@ -1166,15 +1172,17 @@ impl PlanetSampler {
         if node_lo > node_hi {
             return self.global_surface_bounds(lv);
         }
-        self.sample_bounds(node_lo.min(floor), node_hi)
+        self.sample_bounds(node_lo.min(floor), node_hi + raise)
     }
 
-    /// The lowest a segment's carve reaches: its level less its depth at either end.
-    fn segment_floor_m(&self, s: &RiverSegment) -> f64 {
+    /// The lowest a segment's carve reaches (its level less its depth at either end) and the most
+    /// its banks raise the ground (its larger depth).
+    fn segment_reach_m(&self, s: &RiverSegment) -> (f64, f64) {
         let points = &self.atlas.rivers()[s.river as usize].points;
         let (a, b) = (points[s.from as usize], points[s.from as usize + 1]);
-        (f64::from(a.level_m) - f64::from(a.depth_m))
-            .min(f64::from(b.level_m) - f64::from(b.depth_m))
+        let floor = (f64::from(a.level_m) - f64::from(a.depth_m))
+            .min(f64::from(b.level_m) - f64::from(b.depth_m));
+        (floor, f64::from(a.depth_m.max(b.depth_m)))
     }
 
     /// The class of a box of samples and the interpolated height bounds it was decided from.
@@ -1642,9 +1650,11 @@ impl PlanetSampler {
     }
 
     /// The node height with the carve of `segments` applied: the shape noise faded towards the
-    /// rivers, then for each segment `h - weight * max(0, h - target)`, the deepest result kept.
-    /// Segments whose valley misses the node have weight 0 and change nothing, so extra
-    /// segments in the list do not change the result.
+    /// rivers, then for each segment whose valley holds the node `h + weight * change`, where
+    /// `change` lowers ground above the profile's target to it and raises ground under the fill
+    /// target towards it by at most the river's depth ([`Profile`]); the lowest result over the
+    /// segments wins, so a carve beats a fill where valleys meet. Segments whose valley misses
+    /// the node give no profile, so extra segments in the list do not change the result.
     fn carve_node(
         &self,
         lv: &Level,
@@ -1653,15 +1663,15 @@ impl PlanetSampler {
         elevation_m: f64,
         noise_m: f64,
     ) -> f64 {
-        let mut kept = [(0.0f64, 0.0f64); NODE_SEGMENTS];
+        let mut kept = [Profile::default(); NODE_SEGMENTS];
         let mut count = 0;
         let mut overflow = false;
         let mut fade = 0.0f64;
         for segment in segments {
-            if let Some((weight, target)) = self.carve_profile(lv, segment, n) {
-                fade = fade.max(weight);
+            if let Some(profile) = self.carve_profile(lv, segment, n) {
+                fade = fade.max(profile.weight);
                 if count < NODE_SEGMENTS {
-                    kept[count] = (weight, target);
+                    kept[count] = profile;
                     count += 1;
                 } else {
                     overflow = true;
@@ -1669,26 +1679,43 @@ impl PlanetSampler {
             }
         }
         let h = elevation_m + noise_m * (1.0 - fade);
-        let carve = |h_now: f64, (weight, target): (f64, f64)| {
-            h_now.min(h - weight * (h - target).max(0.0))
+        if count == 0 {
+            return h;
+        }
+        let shaped = |p: Profile| {
+            let change = if h > p.target {
+                p.target - h
+            } else if h < p.fill_target {
+                (p.fill_target - h).min(p.cap)
+            } else {
+                0.0
+            };
+            h + p.weight * change
         };
-        let mut out = kept[..count].iter().copied().fold(h, carve);
+        let mut out = kept[..count]
+            .iter()
+            .map(|&p| shaped(p))
+            .fold(f64::MAX, f64::min);
         if overflow {
             out = segments
                 .iter()
                 .filter_map(|s| self.carve_profile(lv, s, n))
-                .fold(out, carve);
+                .map(shaped)
+                .fold(out, f64::min);
         }
         out
     }
 
-    /// The carve of one segment at unit direction `n`: the weight (the valley strength times a
-    /// smooth fall from 1 at the waterline to 0 at the valley edge) and the target height, a
+    /// The carve of one segment at unit direction `n` (D32): the weight (the valley strength
+    /// times a smooth fall from 1 at the waterline to 0 at the valley edge), the target height, a
     /// parabola through the floor (the level less the depth) and the level at the waterline
-    /// (half the river's width), rising beyond it to the valley's edge (D32). `None` outside the
-    /// valley or where the level drops the valley.
+    /// (half the river's width), rising beyond it to the valley's edge, and the fill target: the
+    /// channel's parabola inside the waterline, the level outside it, so ground under the river's
+    /// level is built up to banks at the level (by at most the depth, the cap) and the strip of
+    /// D33 never hangs over a low bank. `None` outside the valley or where the level drops the
+    /// valley.
     #[inline(always)]
-    fn carve_profile(&self, lv: &Level, segment: &CarveSegment, n: DVec3) -> Option<(f64, f64)> {
+    fn carve_profile(&self, lv: &Level, segment: &CarveSegment, n: DVec3) -> Option<Profile> {
         if !segment.may_reach(n) {
             return None;
         }
@@ -1704,12 +1731,18 @@ impl PlanetSampler {
         }
         let x = d / a;
         let rise = depth * (x * x - 1.0);
-        let (v, target) = if d <= a {
-            (1.0, level + rise * carve_strength(width, lv.spacing_m))
+        let (v, target, fill_target) = if d <= a {
+            let target = level + rise * carve_strength(width, lv.spacing_m);
+            (1.0, target, target)
         } else {
-            (1.0 - smoothstep((d - a) / (b - a)), level + rise)
+            (1.0 - smoothstep((d - a) / (b - a)), level + rise, level)
         };
-        Some((valley_strength * v, target))
+        Some(Profile {
+            weight: valley_strength * v,
+            target,
+            fill_target,
+            cap: depth,
+        })
     }
 
     fn tile(&self, lv: &Level, key: TileKey, memo: &mut CarveMemo) -> Arc<Tile> {
@@ -2193,6 +2226,16 @@ struct Thresholds {
     slope_factor_min: f64,
 }
 
+/// One segment's carve at a node: ground above `target` is lowered to it, ground under
+/// `fill_target` (never above `target`) raised towards it by at most `cap`, both by `weight`.
+#[derive(Debug, Clone, Copy, Default)]
+struct Profile {
+    weight: f64,
+    target: f64,
+    fill_target: f64,
+    cap: f64,
+}
+
 /// The last atlas stencils a tile read, per channel: neighbouring nodes mostly share a cell.
 struct StencilMemo {
     elevation_key: (u8, CubeFace, i32, i32),
@@ -2302,16 +2345,19 @@ fn river_level(
     let mut out = RiverLevel {
         carves: false,
         floor_m: f64::MAX,
+        depth_m: 0.0,
         gap_m: 0.0,
     };
     for river in atlas.rivers() {
         let mut carves = false;
         let mut floor = f64::MAX;
+        let mut deepest = 0.0f64;
         for p in &river.points {
             let (width, depth) = (f64::from(p.width_m), f64::from(p.depth_m));
             let valley = factor * width;
             carves |= carve_strength(valley, spacing_m) > 0.0;
             floor = floor.min(f64::from(p.level_m) - depth);
+            deepest = deepest.max(depth);
             if let Some(fine) = finer_spacing_m {
                 let dv = carve_strength(valley, fine) - carve_strength(valley, spacing_m);
                 let dc = carve_strength(width, fine) - carve_strength(width, spacing_m);
@@ -2321,6 +2367,7 @@ fn river_level(
         if carves {
             out.carves = true;
             out.floor_m = out.floor_m.min(floor);
+            out.depth_m = out.depth_m.max(deepest);
         }
     }
     out

@@ -1596,6 +1596,10 @@ fn the_real_atlas_rivers_carve_exactly() {
     let tiles = river_tiles(s.atlas(), s.params(), 4);
     let mut buried = 0;
     let mut vertices = 0;
+    // How far each strip vertex lies above the ground (where the ground under a river's level
+    // stays below it, the strip floats), for the report.
+    let mut above: Vec<f64> = Vec::new();
+    let mut over_water = 0;
     for tile in tiles.iter().step_by(37) {
         for v in tile.vertices.iter().step_by(5) {
             let p = tile.origin_m
@@ -1608,11 +1612,23 @@ fn the_real_atlas_rivers_carve_exactly() {
             let ground = s.grid_height_m(0, p.normalize());
             vertices += 1;
             buried += usize::from(ground > level_m + BASE_VOXEL_M);
+            // Over standing water the strip lies on the water surface (a mouth, a lake shore).
+            if s.water_level_m(p.normalize()).is_none() {
+                above.push(level_m - ground);
+            } else {
+                over_water += 1;
+            }
         }
     }
+    above.sort_by(f64::total_cmp);
+    let at = |q: f64| above[((above.len() - 1) as f64 * q) as usize];
     println!(
-        "real atlas: {} rivers, {surfaces} surface chunks, {checked} uniform keys checked, {buried} of {vertices} strip vertices buried",
-        s.atlas().rivers().len()
+        "real atlas: {} rivers, {surfaces} surface chunks, {checked} uniform keys checked, {buried} of {vertices} strip vertices buried, {over_water} over standing water; on land the strip lies above the ground by median {:.2} m, p90 {:.2} m, p99 {:.2} m, max {:.2} m",
+        s.atlas().rivers().len(),
+        at(0.5),
+        at(0.9),
+        at(0.99),
+        at(1.0)
     );
     assert!(vertices > 100, "{vertices}");
     assert_eq!(buried, 0, "strip vertices buried in the ground");
