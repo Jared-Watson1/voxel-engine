@@ -150,8 +150,9 @@ pub fn project(
         }
         return edge(ndc, to_px);
     }
-    // Behind the camera: the projected direction flips, so point the other way.
-    let dir = -Vec2::new(clip.x, clip.y);
+    // Behind the camera: the clip x and y do not depend on depth, so they still point where the
+    // target lies on screen; only the division by w would flip them.
+    let dir = Vec2::new(clip.x, clip.y);
     let dir = if dir.length_squared() > 0.0 {
         dir
     } else {
@@ -241,6 +242,20 @@ mod tests {
         match project(view_proj, camera, DVec3::new(0.0, 0.0, 10.0), 1920, 1080) {
             Marker::OffScreen { y_px, .. } => assert!(y_px > 1000.0),
             m => panic!("behind the camera should be on the bottom edge: {m:?}"),
+        }
+        match project(view_proj, camera, DVec3::new(5.0, 2.0, 1.0), 1920, 1080) {
+            Marker::OffScreen {
+                x_px,
+                y_px,
+                angle_rad,
+            } => {
+                assert!(
+                    x_px > 1800.0 && y_px < 540.0,
+                    "behind and right: {x_px}, {y_px}"
+                );
+                assert!(angle_rad < 0.0 && angle_rad > -std::f32::consts::FRAC_PI_2);
+            }
+            m => panic!("behind and to the right should be on the right edge: {m:?}"),
         }
     }
 

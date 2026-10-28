@@ -28,11 +28,17 @@ pub const JUMP_SPEED_M_S: f64 = 5.0;
 const GROUND_SLOPE_LIMIT_COS: f64 = 0.642_787_61;
 /// The fall speed is capped here: a real body has drag, and a voxel one must not tunnel.
 const TERMINAL_SPEED_M_S: f64 = 60.0;
-/// Acceleration from the movement keys in the air, as a fraction of the walk speed per second.
-const AIR_CONTROL_PER_S: f64 = 2.0;
+/// Acceleration from the movement keys in the air, as a fraction of the walk speed per second;
+/// small, so a body pressed against a slope past the limit slides down it instead of up.
+const AIR_CONTROL_PER_S: f64 = 0.5;
 /// The feet snap down to ground this close below them, so walking over a bump or down a step
 /// does not launch the body; at least the step height plus a margin.
 const GROUND_SNAP_M: f64 = 0.45;
+/// A body in the air lands once the floor is this close under the feet, so a landing never snaps.
+const LANDING_RANGE_M: f64 = 0.08;
+/// After a step up the body stays lifted this long while it walks over the ledge; a sphere can
+/// only rest on a ledge once its centre is past the edge, which takes several fixed steps.
+const STEP_HOLD_S: f64 = 0.5;
 /// Height of a ledge the walker steps up without jumping; under the body radius so the lifted
 /// retry of a blocked move starts clear of the ledge.
 const STEP_HEIGHT_M: f64 = 0.35;
@@ -71,6 +77,8 @@ pub struct Player {
     pub grounded: bool,
     ground_normal: DVec3,
     jump_held: bool,
+    /// Time left of a step up's hold (see `STEP_HOLD_S`).
+    step_hold_s: f64,
     step: FixedStep,
 }
 
@@ -83,6 +91,7 @@ impl Player {
             grounded: false,
             ground_normal: feet.m.normalize_or(DVec3::Y),
             jump_held: false,
+            step_hold_s: 0.0,
             step: FixedStep::new(STEP_S, MAX_STEPS_PER_FRAME),
         }
     }
@@ -148,8 +157,11 @@ impl Player {
         self.jump_held = input.up;
 
         if self.grounded {
-            let n = self.ground_normal;
-            let along = (wish - n * wish.dot(n)).normalize_or_zero();
+            // Walk level with the horizon: the push out carries the body up walkable slopes and
+            // the ground snap down them. A velocity along the probed ground plane would gain a
+            // radial part at the foot of a wall, where the gradient blends the floor and the
+            // wall, and launch the body.
+            let along = (wish - up * wish.dot(up)).normalize_or_zero();
             self.velocity_m_s = along * speed;
             if jump {
                 self.velocity_m_s += up * JUMP_SPEED_M_S;
@@ -170,61 +182,105 @@ impl Player {
 
         let delta = self.velocity_m_s * dt_s;
         let start = self.feet.m;
-        let (mut pos, mut velocity, wall) = sweep(start, delta, self.velocity_m_s, field);
-        // A wall at the feet while walking: retry the move from a step height up and let the
-        // ground probe below settle the body on the ledge. A real wall blocks the lifted move too.
-        if wall.is_some() && self.grounded {
+        let mut moved = sweep(start, delta, self.velocity_m_s, field);
+        // A wall at the feet while walking: retry the move from a step height up. Only a ledge
+        // passes: the lifted move touches no wall and the ground under the front of the lifted
+        // body is within the slope limit, so a tall wall and a steep slope (whose ground ahead
+        // is the slope itself) both fail.
+        if moved.wall.is_some() && self.grounded {
             let lifted = start + up * STEP_HEIGHT_M;
             let clear = |p: DVec3| field(p) >= BODY_RADIUS_M;
             if clear(lifted) && clear(lifted + up * HEAD_ABOVE_FEET_M) {
-                let (pos2, velocity2, wall2) = sweep(lifted, delta, self.velocity_m_s, field);
-                if wall2.is_none() {
-                    (pos, velocity) = (pos2, velocity2);
+                let retry = sweep(lifted, delta, self.velocity_m_s, field);
+                let front = retry.pos + delta.normalize_or_zero() * BODY_RADIUS_M;
+                let range_m = STEP_HEIGHT_M + GROUND_SNAP_M;
+                if retry.wall.is_none() && ground_probe(front, range_m, field).is_some() {
+                    moved = retry;
+                    self.step_hold_s = STEP_HOLD_S;
                 }
             }
         }
-        self.velocity_m_s = velocity;
+        if self.grounded && moved.wall.is_some() {
+            // The legs cannot push the body up a wall or a slope past the limit: the velocity
+            // redirected along the contact keeps only its level part.
+            let v_up = moved.velocity.dot(up);
+            if v_up > 0.0 {
+                moved.velocity -= up * v_up;
+            }
+        }
+        let mut pos = moved.pos;
+        self.velocity_m_s = moved.velocity;
+        self.step_hold_s = (self.step_hold_s - dt_s).max(0.0);
 
         // Ground probe at the feet: resting on ground within the slope limit zeroes the speed
-        // into it; a small gap below closes so bumps do not launch the body.
+        // into it. A gap below closes so bumps do not launch the body, unless something holds
+        // the body up: a slope contact carries it uphill, a step up keeps it over a ledge.
         let up = pos.normalize_or(DVec3::Y);
-        let (d, n) = distance_and_normal(pos, field);
         let rising = self.velocity_m_s.dot(up) > 0.0 && !self.grounded;
-        if !rising && d < BODY_RADIUS_M + GROUND_SNAP_M && n.dot(up) >= GROUND_SLOPE_LIMIT_COS {
-            if d > BODY_RADIUS_M {
-                pos -= n * (d - BODY_RADIUS_M);
-            }
-            let into = self.velocity_m_s.dot(n);
-            if into < 0.0 {
-                self.velocity_m_s -= n * into;
-            }
-            self.grounded = true;
-            self.ground_normal = n;
+        let range_m = if self.grounded {
+            GROUND_SNAP_M
         } else {
-            self.grounded = false;
+            LANDING_RANGE_M
+        };
+        match (rising, ground_probe(pos, range_m, field)) {
+            (false, Some((gap_m, n))) => {
+                let held = moved.touched || (self.step_hold_s > 0.0 && gap_m > LANDING_RANGE_M);
+                if gap_m > 0.0 && !held {
+                    pos -= up * gap_m;
+                    self.step_hold_s = 0.0;
+                }
+                let into = self.velocity_m_s.dot(n);
+                if into < 0.0 {
+                    self.velocity_m_s -= n * into;
+                }
+                let v_up = self.velocity_m_s.dot(up);
+                if v_up > 0.0 {
+                    self.velocity_m_s -= up * v_up;
+                }
+                self.grounded = true;
+                self.ground_normal = n;
+            }
+            _ => self.grounded = false,
         }
         self.feet.m = pos;
     }
 }
 
+/// Ground under the feet at `pos`: the gap between the bottom of the feet sphere and the field
+/// straight below it (negative when the sphere rests on a slope), and the surface normal there,
+/// when the ground is within `range_m` and the slope limit. The gap and the normal are read at
+/// the bottom of the sphere rather than at its centre, where a touching wall holds the distance
+/// at the body radius and the gradient blends the floor with the wall.
+fn ground_probe(pos: DVec3, range_m: f64, field: &impl Fn(DVec3) -> f64) -> Option<(f64, DVec3)> {
+    let up = pos.normalize_or(DVec3::Y);
+    let (gap_m, n) = distance_and_normal(pos - up * BODY_RADIUS_M, field);
+    (gap_m < range_m && n.dot(up) >= GROUND_SLOPE_LIMIT_COS).then_some((gap_m, n))
+}
+
+/// The outcome of a swept move.
+struct Moved {
+    pos: DVec3,
+    velocity: DVec3,
+    /// The normal of the last contact steeper than the slope limit (a wall), if any.
+    wall: Option<DVec3>,
+    /// Whether any contact pushed the body during the move.
+    touched: bool,
+}
+
 /// Moves from `start` by `delta` in pieces no longer than `MAX_MOVE_M`, pushing the body out of
 /// the field after each and taking the speed into every contact, so the body slides along walls
-/// instead of pressing harder every step. Returns the end position, the velocity, and the normal
-/// of the last contact steeper than the slope limit (a wall), if any.
-fn sweep(
-    start: DVec3,
-    delta: DVec3,
-    mut velocity: DVec3,
-    field: &impl Fn(DVec3) -> f64,
-) -> (DVec3, DVec3, Option<DVec3>) {
+/// instead of pressing harder every step.
+fn sweep(start: DVec3, delta: DVec3, mut velocity: DVec3, field: &impl Fn(DVec3) -> f64) -> Moved {
     let pieces = (delta.length() / MAX_MOVE_M).ceil().max(1.0);
     let mut pos = start;
     let mut wall = None;
+    let mut touched = false;
     for _ in 0..pieces as u32 {
         pos += delta / pieces;
         let contact;
         (pos, contact) = push_out(pos, field);
         if let Some(n) = contact {
+            touched = true;
             let into = velocity.dot(n);
             if into < 0.0 {
                 velocity -= n * into;
@@ -234,7 +290,12 @@ fn sweep(
             }
         }
     }
-    (pos, velocity, wall)
+    Moved {
+        pos,
+        velocity,
+        wall,
+        touched,
+    }
 }
 
 /// Moves a point out of the field until both body spheres are clear of it, and returns the
@@ -401,6 +462,73 @@ mod tests {
         run(&mut p, input, 30.0, &stepped);
         let along = along_m(p.feet.m);
         assert!(along < 52.0, "walked through the wall, {along} m");
+    }
+
+    /// Flat ground meeting a plane rising at `angle_deg` 10 m north of the start column.
+    fn sloped(angle_deg: f64) -> impl Fn(DVec3) -> f64 {
+        move |p: DVec3| {
+            let along = along_m(p) - 10.0;
+            let height = p.length() - R;
+            let (sin, cos) = angle_deg.to_radians().sin_cos();
+            let plane = height * cos - along * sin;
+            height.min((-along).max(plane))
+        }
+    }
+
+    #[test]
+    fn walking_into_a_wall_stays_on_the_ground() {
+        let mut p = at_surface(45.0, 0.0);
+        run(&mut p, MoveInput::default(), 0.5, &stepped);
+        let input = MoveInput {
+            forward: true,
+            ..Default::default()
+        };
+        let heading = tangent_axes(p.up()).0;
+        let rest = p.feet.m.length();
+        let mut airborne = 0;
+        let mut highest: f64 = 0.0;
+        for _ in 0..60 * 6 {
+            p.advance(input, heading, 1.0 / 60.0, G, &stepped);
+            airborne += u32::from(!p.grounded);
+            highest = highest.max(p.feet.m.length() - rest);
+        }
+        assert_eq!(airborne, 0, "left the ground at the wall");
+        // The gradient blends the floor and the wall within a gradient step of the corner, so
+        // the body may ride up that far and no further.
+        assert!(highest < BODY_RADIUS_M, "hopped {highest} m at the wall");
+        assert!(along_m(p.feet.m) < 50.0);
+    }
+
+    #[test]
+    fn a_steep_slope_is_not_climbed_and_a_gentle_one_is() {
+        for (angle_deg, climbs) in [(60.0, false), (40.0, true)] {
+            let field = sloped(angle_deg);
+            let mut p = at_surface(5.0, 0.0);
+            run(&mut p, MoveInput::default(), 0.5, &field);
+            let input = MoveInput {
+                forward: true,
+                ..Default::default()
+            };
+            let heading = tangent_axes(p.up()).0;
+            let mut highest: f64 = 0.0;
+            for _ in 0..60 * 6 {
+                p.advance(input, heading, 1.0 / 60.0, G, &field);
+                highest = highest.max(p.feet.m.length() - (R + BODY_RADIUS_M));
+            }
+            let along = along_m(p.feet.m) - 10.0;
+            if climbs {
+                assert!(
+                    along > 4.0 && highest > 3.0,
+                    "{angle_deg} deg: {along} m, {highest} m"
+                );
+            } else {
+                assert!(
+                    highest < 0.6,
+                    "climbed {highest} m up a {angle_deg} degree slope"
+                );
+                assert!(along < 1.0, "{angle_deg} deg: {along} m along");
+            }
+        }
     }
 
     #[test]

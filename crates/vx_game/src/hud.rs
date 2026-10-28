@@ -102,7 +102,8 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
                 angle_rad,
             } => {
                 let p = Pos2::new(x_px / d.pixels_per_point, y_px / d.pixels_per_point);
-                let dir = Vec2::new(angle_rad.cos(), -angle_rad.sin());
+                // `angle_rad` is already in the screen's y down frame.
+                let dir = Vec2::new(angle_rad.cos(), angle_rad.sin());
                 let side = Vec2::new(-dir.y, dir.x);
                 let s = MARKER_SIZE_PT;
                 painter.add(Shape::convex_polygon(

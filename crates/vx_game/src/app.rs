@@ -12,7 +12,7 @@ use vx_render::{
     PreparedMaterialTextures, RenderSettings, Renderer, SHADER_FILES,
 };
 use vx_universe::SystemConfig;
-use vx_voxel::{Brush, BrushOp, BrushShape, Material};
+use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
 use vx_worldgen::material_textures;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -170,6 +170,7 @@ struct Running {
     cursor_captured: bool,
     show_hud: bool,
     show_overlay: bool,
+    fly_clearance: bool,
     world_path: PathBuf,
     system_path: PathBuf,
     shader_dir: PathBuf,
@@ -257,6 +258,15 @@ impl ApplicationHandler for App {
 
 impl Running {
     fn input_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
+        // egui consumes every Tab for focus navigation, so the waypoint key is read before it.
+        if let WindowEvent::KeyboardInput { event: key, .. } = &event
+            && key.physical_key == PhysicalKey::Code(KeyCode::Tab)
+        {
+            if key.state == ElementState::Pressed && !key.repeat {
+                self.waypoints.cycle();
+            }
+            return;
+        }
         let response = self.egui_state.on_window_event(&self.window, &event);
         match event {
             WindowEvent::KeyboardInput { event, .. } if !response.consumed => {
@@ -272,7 +282,6 @@ impl Running {
                         }
                         KeyCode::KeyV if pressed && !event.repeat => self.toggle_mode(),
                         KeyCode::KeyN if pressed && !event.repeat => self.drop_waypoint(),
-                        KeyCode::Tab if pressed && !event.repeat => self.waypoints.cycle(),
                         KeyCode::Backspace if pressed && !event.repeat => {
                             self.waypoints.remove_active();
                         }
@@ -468,6 +477,7 @@ impl Running {
             ),
             waypoints: Waypoints::default(),
             cursor_captured: false,
+            fly_clearance: !args.automated(),
             show_hud: !args.no_hud,
             show_overlay: args.automated() && !args.no_overlay,
         })
@@ -496,7 +506,14 @@ impl Running {
         } else {
             CursorGrabMode::None
         };
-        if let Err(e) = self.window.set_cursor_grab(mode) {
+        // Locked is what macOS and Wayland support, Confined what Windows and X11 support (D1).
+        if let Err(e) = self.window.set_cursor_grab(mode)
+            && (!captured
+                || self
+                    .window
+                    .set_cursor_grab(CursorGrabMode::Confined)
+                    .is_err())
+        {
             tracing::warn!("cursor grab {mode:?} unavailable: {e}");
             return;
         }
@@ -695,7 +712,9 @@ impl Running {
                 if let Some(t) = self.renderer.gpu_timings() {
                     let p = &mut self.peaks;
                     let (total, sky) = (t.total_ms(), t.sky_and_lighting_ms());
-                    let fresh = self.last_gpu_timings.as_ref() != Some(&t);
+                    // `frames_old` changes every frame a readback is served; the passes do not.
+                    let fresh =
+                        self.last_gpu_timings.as_ref().map(|l| &l.passes) != Some(&t.passes);
                     if total > Budgets::FRAME_MS && fresh {
                         p.gpu_spikes += 1;
                         if p.gpu_spike_logs < GPU_SPIKE_LOG_LIMIT {
@@ -803,8 +822,14 @@ impl Running {
                 PlayerMode::Fly => {
                     let altitude = world.altitude_m(self.camera.position.m);
                     self.camera.update(self.input, dt_s, altitude);
-                    self.camera.position.m =
-                        player::keep_clear(self.camera.position.m, player::FLY_CLEARANCE_M, &field);
+                    // Automated runs keep the M2 start pose for comparable numbers and captures.
+                    if self.fly_clearance {
+                        self.camera.position.m = player::keep_clear(
+                            self.camera.position.m,
+                            player::FLY_CLEARANCE_M,
+                            &field,
+                        );
+                    }
                 }
             }
         }
@@ -843,12 +868,19 @@ impl Running {
             grounded: self.player.grounded,
             heading_deg: nav::heading_deg(camera_m, self.camera.forward()),
             speed_m_s: self.camera.speed_m_s,
-            // Clearance from the eye to the nearest terrain, which reads as the height above the
-            // ground on foot and as the altitude in flight.
-            altitude_m: self
-                .world
-                .as_ref()
-                .map_or(0.0, |w| w.distance_m_at(camera_m)),
+            altitude_m: self.world.as_ref().map_or(0.0, |w| {
+                // On foot the eye's clearance from the nearest terrain, while the resident field
+                // can measure it (its samples saturate a few voxels out); in flight, or beyond
+                // that, the height over the sampler's surface.
+                let clearance_m = w.distance_m_at(camera_m);
+                let saturation_m = (f64::from(i8::MAX) - 1.0) / f64::from(DISTANCE_UNITS_PER_VOXEL)
+                    * w.config().voxel_size_m;
+                if self.player.mode == PlayerMode::Walk && clearance_m < saturation_m {
+                    clearance_m
+                } else {
+                    w.altitude_m(camera_m)
+                }
+            }),
             elevation_m: camera_m.length() - radius_m,
             time_text: self
                 .sky
