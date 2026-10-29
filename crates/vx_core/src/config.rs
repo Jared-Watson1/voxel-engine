@@ -504,10 +504,12 @@ impl PlanetParams {
     /// These parameters at another radius, keeping the planet's proportions rather than its
     /// metres (the one run `--radius-km` override of D11 and the parameter runs): the river
     /// threshold is a drainage area and scales with the surface; the relief, the ocean depth,
-    /// the shape noise and the river channels scale with the square root of the radius (4 km of
-    /// relief on a 10 km planet would be two fifths of its radius and triple the chunk cost, and
-    /// 60 m rivers would fill its 30 m atlas cells); the moisture range is a distance across the
-    /// surface and scales with the radius. Every value stays inside its range.
+    /// the shape noise and the river depth scale with the square root of the radius (4 km of
+    /// relief on a 10 km planet would be two fifths of its radius and triple the chunk cost);
+    /// the river width and the moisture range are distances across the surface and scale with
+    /// the radius, so the river network covers the same share of the atlas cells at any radius
+    /// (a width scaled like the relief made the 10 km valleys span eight times as many cells and
+    /// the carve cost of a coarse chunk grow with them). Every value stays inside its range.
     pub fn with_radius_km(&self, radius_km: f64) -> Self {
         let ratio = radius_km / self.radius_km;
         let height = ratio.sqrt();
@@ -527,7 +529,7 @@ impl PlanetParams {
         );
         let t = &mut out.terrain;
         t.river_width_m = clamp(
-            t.river_width_m * height,
+            t.river_width_m * ratio,
             &TerrainParams::RIVER_WIDTH_RANGE_M,
         );
         t.river_depth_m = clamp(
@@ -804,7 +806,7 @@ mod tests {
         assert!((p.terrain.wavelength_m - 6000.0 * height).abs() < 1e-9);
         assert!((p.atlas.river_area_km2 - 40.0 / 3600.0).abs() < 1e-9);
         assert!((p.atlas.moisture_range_km - 800.0 / 60.0).abs() < 1e-9);
-        assert!((p.terrain.river_width_m - 60.0 * height).abs() < 1e-9);
+        assert!((p.terrain.river_width_m - 60.0 / 60.0).abs() < 1e-9);
         assert!((p.terrain.river_depth_m - 6.0 * height).abs() < 1e-9);
         let same = PlanetParams::default().with_radius_km(600.0);
         assert_eq!(same, PlanetParams::default());
