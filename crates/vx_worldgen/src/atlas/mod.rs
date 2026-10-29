@@ -514,6 +514,36 @@ impl PlanetAtlas {
                 }
             }
         }
+        // A lake's outlet node sits at the lake level (the fill spills there), so its allowance
+        // is zero and the ramp from the deep allowance of the wet nodes beside it stays positive
+        // over the channel the river carves below the level. Minus the deepest wet allowance
+        // around it brings the ramp to zero halfway to the outlet, where the river strip takes
+        // over.
+        for river in &self.rivers {
+            // The first dry node of the river, a few points in at most (a river leaving a lake
+            // can start on the lake's last wet node).
+            let Some((face, i, j)) = river.points.iter().take(4).find_map(|p| {
+                let (face, x, y) = locate(p.dir);
+                let (i, j) = self.elevation.nearest_node(x, y);
+                wet(face, i, j).is_none().then_some((face, i, j))
+            }) else {
+                continue;
+            };
+            let mut deepest = None::<f32>;
+            for nj in (j - 1).max(0)..=(j + 1).min(n) {
+                for ni in (i - 1).max(0)..=(i + 1).min(n) {
+                    if wet(face, ni, nj).is_some() {
+                        let d =
+                            out[usize::from(face) * side * side + nj as usize * side + ni as usize];
+                        deepest = Some(deepest.map_or(d, |o| o.max(d)));
+                    }
+                }
+            }
+            if let Some(d) = deepest {
+                let k = usize::from(face) * side * side + j as usize * side + i as usize;
+                out[k] = out[k].min(-d);
+            }
+        }
         out
     }
 

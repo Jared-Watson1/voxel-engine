@@ -528,10 +528,7 @@ impl PlanetParams {
             &AtlasParams::MOISTURE_RANGE_RANGE_KM,
         );
         let t = &mut out.terrain;
-        t.river_width_m = clamp(
-            t.river_width_m * ratio,
-            &TerrainParams::RIVER_WIDTH_RANGE_M,
-        );
+        t.river_width_m = clamp(t.river_width_m * ratio, &TerrainParams::RIVER_WIDTH_RANGE_M);
         t.river_depth_m = clamp(
             t.river_depth_m * height,
             &TerrainParams::RIVER_DEPTH_RANGE_M,
