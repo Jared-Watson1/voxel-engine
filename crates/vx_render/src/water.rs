@@ -9,9 +9,10 @@
 //! target, the level map and the wave pattern. A hot reload of either of the two other files
 //! rebuilds this pipeline too ([`WaterPass::reload_prelude`]).
 //!
-//! The level map is a `texture_2d_array` of six `R32Float` faces read with `textureLoad` and
-//! blended in the shader: `R32Float` is filterable only with an optional feature, and a filtered
-//! blend would mix the no water sentinel into the levels along every coast.
+//! The level map is a `texture_2d_array` of six `Rg32Float` faces (the level and the depth
+//! allowance) gathered and blended in the shader: 32 bit floats are filterable only with an
+//! optional feature, and a filtered blend would mix the no water sentinel into the levels along
+//! every coast.
 //!
 //! The wave normal comes from three layers of one periodic 3D pattern texture (written once by a
 //! compute entry point of water.wgsl): each layer's scale is a whole number of pattern periods
@@ -22,6 +23,7 @@
 //! to the ground while the camera moves and wrap with the time without a seam.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
@@ -66,13 +68,36 @@ const WAVE_LAYERS: [(f64, f64, [f64; 3]); 2] =
 /// Standard gravity for the deep water phase speed `sqrt(g lambda / 2 pi)` of the drift.
 const GRAVITY_M_S2: f64 = 9.81;
 
-/// The planet's water levels for the GPU: six faces of `(cells_per_face + 1)^2` nodes, face
-/// major, row major, metres relative to the mean radius; a value under -1e30 means no water
-/// (`PlanetAtlas::NO_WATER` in `vx_worldgen`). Sampled through the cube sphere mapping of D21.
-#[derive(Debug, Clone, Copy)]
-pub struct WaterLevelMap<'a> {
+/// The planet's water for the GPU: six faces of `(cells_per_face + 1)^2` nodes, face major, row
+/// major, each the water level in metres relative to the mean radius (under -1e30: no water,
+/// `PlanetAtlas::NO_WATER` in `vx_worldgen`) and the depth allowance of
+/// `PlanetAtlas::water_depth_layers` (how far under the level the water may reach there). Sampled
+/// through the cube sphere mapping of D21. Built with [`WaterLevelMap::new`] off the main thread
+/// (millions of nodes); shared, not copied, by the renderer.
+#[derive(Debug, Clone)]
+pub struct WaterLevelMap {
     pub cells_per_face: u32,
-    pub layers: &'a [f32],
+    /// `[level, depth allowance]` per node.
+    pub nodes: Arc<[[f32; 2]]>,
+    /// Highest level on the map, `f32::MIN` without water.
+    pub max_level_m: f32,
+}
+
+impl WaterLevelMap {
+    /// Interleaves the levels and the depth allowances and finds the highest level.
+    pub fn new(cells_per_face: u32, levels: &[f32], depths: &[f32]) -> Self {
+        let nodes: Arc<[[f32; 2]]> = levels.iter().zip(depths).map(|(&l, &d)| [l, d]).collect();
+        let max_level_m = levels
+            .iter()
+            .copied()
+            .filter(|&l| l > -1.0e30)
+            .fold(f32::MIN, f32::max);
+        Self {
+            cells_per_face,
+            nodes,
+            max_level_m,
+        }
+    }
 }
 
 /// Per frame water inputs.
@@ -83,6 +108,10 @@ pub struct WaterView {
     /// Simulation time for the wave pattern, seconds (wrapped by the caller to keep f32 exact,
     /// see [`WATER_TIME_PERIOD_S`]).
     pub time_s: f32,
+    /// Camera altitude above the mean radius in metres from the caller's f64 position; `None`
+    /// takes it from the f32 planet centre of the frame, which is off by centimetres far from the
+    /// origin and moves the foam line on a gentle beach by metres.
+    pub camera_altitude_m: Option<f64>,
 }
 
 impl Default for WaterView {
@@ -90,6 +119,7 @@ impl Default for WaterView {
         Self {
             enabled: false,
             time_s: 0.0,
+            camera_altitude_m: None,
         }
     }
 }
@@ -171,7 +201,8 @@ pub(crate) struct WaterUniform {
     /// xyz: unit horizontal direction towards the sun there. w: 1 when the sun is off the zenith.
     pub sky_sun: [f32; 4],
     /// x: 1 when the camera is inside the atmosphere. y: angular radius of the atmosphere seen
-    /// from the camera (pi inside it). zw: unused.
+    /// from the camera (pi inside it). z: water level over the camera ([`water_at`]), `NO_LEVEL`
+    /// without water or beyond the depth allowance. w: unused.
     pub air: [f32; 4],
     /// xyz: camera position modulo [`WAVE_PERIOD_M`] along each body fixed axis. w: 1 when river
     /// strips were drawn into the river depth target this frame.
@@ -328,6 +359,8 @@ pub(crate) struct WaterPass {
     level_view: wgpu::TextureView,
     /// Cells per face of the uploaded map, 0 before any upload.
     level_cells: u32,
+    /// The uploaded map's nodes, for the water over the camera ([`water_at`]).
+    level_nodes: Arc<[[f32; 2]]>,
     max_level_m: f32,
     level_generation: u64,
     /// Group 3, with the targets generation and the level map generation it was built for.
@@ -505,8 +538,9 @@ impl WaterPass {
             pattern_stale: true,
             wave_sampler,
             level_sampler,
-            level_view: level_texture(device, queue, 0, &[f32::MIN; 6]),
+            level_view: level_texture(device, queue, 0, &[[f32::MIN, 0.0]; 6]),
             level_cells: 0,
+            level_nodes: Arc::from([]),
             max_level_m: f32::MIN,
             level_generation: 0,
             inputs: None,
@@ -528,10 +562,10 @@ impl WaterPass {
     ) {
         let edge = map.cells_per_face as usize + 1;
         let nodes = edge * edge * 6;
-        if map.cells_per_face == 0 || map.layers.len() != nodes {
+        if map.cells_per_face == 0 || map.nodes.len() != nodes {
             tracing::error!(
-                "water level map has {} values, expected {nodes} for {} cells per face",
-                map.layers.len(),
+                "water level map has {} nodes, expected {nodes} for {} cells per face",
+                map.nodes.len(),
                 map.cells_per_face
             );
             return;
@@ -544,14 +578,10 @@ impl WaterPass {
             );
             return;
         }
-        self.level_view = level_texture(device, queue, map.cells_per_face, map.layers);
+        self.level_view = level_texture(device, queue, map.cells_per_face, &map.nodes);
         self.level_cells = map.cells_per_face;
-        self.max_level_m = map
-            .layers
-            .iter()
-            .copied()
-            .filter(|&l| l > -1.0e30)
-            .fold(f32::MIN, f32::max);
+        self.level_nodes = Arc::clone(&map.nodes);
+        self.max_level_m = map.max_level_m;
         self.level_generation += 1;
     }
 
@@ -603,7 +633,15 @@ impl WaterPass {
             }
         };
         let phase = (origin + camera_offset).map(|c| c.rem_euclid(WAVE_PERIOD_M));
-        let altitude_m = centre.length() - f64::from(frame.planet.radius_m);
+        let altitude_m = frame
+            .water
+            .camera_altitude_m
+            .unwrap_or_else(|| centre.length() - f64::from(frame.planet.radius_m));
+        // Whether the camera is under water is decided here, in f64, from the water the pass
+        // draws over the camera's direction: under the level and within the depth allowance.
+        let camera_level = water_at(&self.level_nodes, self.level_cells, -centre)
+            .filter(|&(level, allowance)| level - altitude_m <= allowance)
+            .map_or(NO_LEVEL, |(level, _)| level as f32);
         let time = (f64::from(frame.water.time_s) / WATER_TIME_PERIOD_S).rem_euclid(1.0);
         let view = ViewTerms::new(frame, bottom_m, top_m);
         let look = &self.look;
@@ -630,7 +668,7 @@ impl WaterPass {
             air: [
                 if view.inside_atmosphere { 1.0 } else { 0.0 },
                 view.atmosphere_radius_rad,
-                0.0,
+                camera_level,
                 0.0,
             ],
             wave_origin: phase
@@ -776,13 +814,13 @@ impl WaterPass {
     }
 }
 
-/// The level map as a six layer `R32Float` array of `(cells + 1)^2` texels per layer, texel
-/// `(i, j)` of layer `face` holding node `(i, j)` of that face.
+/// The level map as a six layer `Rg32Float` array of `(cells + 1)^2` texels per layer, texel
+/// `(i, j)` of layer `face` holding node `(i, j)` of that face (level, depth allowance).
 fn level_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     cells: u32,
-    layers: &[f32],
+    nodes: &[[f32; 2]],
 ) -> wgpu::TextureView {
     let edge = cells + 1;
     let size = wgpu::Extent3d {
@@ -796,16 +834,16 @@ fn level_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::R32Float,
+        format: wgpu::TextureFormat::Rg32Float,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     queue.write_texture(
         texture.as_image_copy(),
-        bytemuck::cast_slice(layers),
+        bytemuck::cast_slice(nodes),
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(edge * 4),
+            bytes_per_row: Some(edge * 8),
             rows_per_image: Some(edge),
         },
         size,
@@ -870,6 +908,57 @@ fn build_pipelines(
         None => Ok(Pipelines { water, pattern }),
         Some(error) => Err(error.to_string()),
     }
+}
+
+/// `NO_LEVEL` of `water.wgsl`: no water over the camera.
+const NO_LEVEL: f32 = -3.0e38;
+
+/// The water `water_at` of `water.wgsl` draws at the direction of `p` (relative to the planet
+/// centre) on a map of `cells` cells per face: the level, the bilinear blend of the four
+/// surrounding nodes renormalised over those holding water, and the depth allowance, their plain
+/// bilinear blend; `None` without water. The same cube sphere mapping in f64 (D21).
+fn water_at(nodes: &[[f32; 2]], cells: u32, p: DVec3) -> Option<(f64, f64)> {
+    let edge = cells as usize + 1;
+    if cells == 0 || nodes.len() != 6 * edge * edge {
+        return None;
+    }
+    let a = p.abs();
+    let (face, major, minor) = if a.x >= a.y && a.x >= a.z {
+        (usize::from(p.x < 0.0), a.x, [p.y, p.z])
+    } else if a.y >= a.z {
+        (2 + usize::from(p.y < 0.0), a.y, [p.z, p.x])
+    } else {
+        (4 + usize::from(p.z < 0.0), a.z, [p.x, p.y])
+    };
+    let n = f64::from(cells);
+    let t = minor.map(|m| {
+        let x = m / major.max(1.0e-30);
+        (5.0 * x / (4.0 + x.abs()) + 1.0) * (0.5 * n)
+    });
+    let base = t.map(|t| t.floor().clamp(0.0, n - 1.0));
+    let f = [
+        (t[0] - base[0]).clamp(0.0, 1.0),
+        (t[1] - base[1]).clamp(0.0, 1.0),
+    ];
+    let (i, j) = (base[0] as usize, base[1] as usize);
+    let node = |di: usize, dj: usize| nodes[face * edge * edge + (j + dj) * edge + i + di];
+    let mut sum = 0.0;
+    let mut total = 0.0;
+    let mut allowance = 0.0;
+    for (di, dj, w) in [
+        (0, 0, (1.0 - f[0]) * (1.0 - f[1])),
+        (1, 0, f[0] * (1.0 - f[1])),
+        (0, 1, (1.0 - f[0]) * f[1]),
+        (1, 1, f[0] * f[1]),
+    ] {
+        let [l, d] = node(di, dj);
+        allowance += w * f64::from(d);
+        if l > -1.0e30 {
+            sum += w * f64::from(l);
+            total += w;
+        }
+    }
+    (total > 0.0).then(|| (sum / total, allowance))
 }
 
 #[cfg(test)]

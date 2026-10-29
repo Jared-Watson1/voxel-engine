@@ -130,7 +130,18 @@ impl Scene {
         self.terrain(corner, size_m, 1, |_, _| 0.0, |_| material);
     }
 
+    /// A level map without a depth limit: every wet node allows any depth.
     pub fn set_level_map(&mut self, cells: u32, level: impl Fn(u8, u32, u32) -> f32) {
+        self.set_water_map(cells, level, |l| if l > -1.0e30 { 1.0e9 } else { 0.0 });
+    }
+
+    /// A level map with the depth allowance of each node from its level.
+    pub fn set_water_map(
+        &mut self,
+        cells: u32,
+        level: impl Fn(u8, u32, u32) -> f32,
+        depth: impl Fn(f32) -> f32,
+    ) {
         let mut layers = Vec::new();
         for face in 0..6u8 {
             for j in 0..=cells {
@@ -139,13 +150,11 @@ impl Scene {
                 }
             }
         }
+        let depths: Vec<f32> = layers.iter().map(|&l| depth(l)).collect();
         self.passes.water.set_level_map(
             &self.device,
             &self.queue,
-            &WaterLevelMap {
-                cells_per_face: cells,
-                layers: &layers,
-            },
+            &WaterLevelMap::new(cells, &layers, &depths),
         );
     }
 
@@ -222,7 +231,7 @@ fn enabled(frame: &FrameInput<'static>) -> FrameInput<'static> {
     FrameInput {
         water: WaterView {
             enabled: true,
-            time_s: 0.0,
+            ..WaterView::default()
         },
         egui: None,
         ..*frame
@@ -257,7 +266,9 @@ fn red_over_blue(c: [u8; 3]) -> bool {
 /// map of zeros draws water over it and the ocean to the horizon; a map without water leaves
 /// every pixel as the frame without water; a map wet only on the +Y face where the gnomonic
 /// coordinate along x is positive draws water on the right half only, which pins the face order,
-/// the (z, x) axes of the Y faces and the row major layout in j then i. At both radii.
+/// the (z, x) axes of the Y faces and the row major layout in j then i; a depth allowance of 2 m
+/// leaves the floor 3 m down dry and one of 4 m covers it, which pins the second channel. At both
+/// radii.
 #[test]
 fn water_shows_where_the_level_map_holds_it_and_nowhere_else() {
     let Some(mut s) = Scene::new(160, 96) else {
@@ -299,6 +310,22 @@ fn water_shows_where_the_level_map_holds_it_and_nowhere_else() {
         assert_eq!(s.pixel(&sea, cx, 2), sky, "{radius_m} m: the sky is copied");
         let open = s.pixel(&sea, cx, s.height / 4);
         assert!(blue_over_red(open), "{radius_m} m: open sea: {open:?}");
+
+        s.set_water_map(cells, |_, _, _| 0.0, |_| 2.0);
+        s.render(&enabled(&frame), 3);
+        let shallow = s.read_display();
+        assert_eq!(
+            s.pixel(&shallow, cx, cy),
+            floor,
+            "{radius_m} m: the floor 3 m down lies beyond a 2 m allowance"
+        );
+        s.set_water_map(cells, |_, _, _| 0.0, |_| 4.0);
+        s.render(&enabled(&frame), 3);
+        let deep = s.read_display();
+        assert!(
+            blue_over_red(s.pixel(&deep, cx, cy)),
+            "{radius_m} m: the floor 3 m down lies within a 4 m allowance"
+        );
 
         s.set_level_map(cells, |face, _, j| {
             if face == 2 && j > cells / 2 {

@@ -499,6 +499,29 @@ mod tests {
         assert_eq!(deep_lo, -1300.0 - reach);
     }
 
+    /// A lake on land: a direction over its bed is moved off it to a dry node, even though the
+    /// bed lies above the beach height.
+    #[test]
+    fn nearest_land_is_never_a_lake_bed() {
+        let p = params(64);
+        let mut atlas = PlanetAtlas::placeholder(4, &p);
+        let (face, i, j) = (0..6u8)
+            .flat_map(|f| (8..56).flat_map(move |j| (8..56).map(move |i| (f, i, j))))
+            .find(|&(f, i, j)| atlas.elevation.get(f, i, j) > 200.0)
+            .expect("land at 200 m");
+        for (di, dj) in (-1..=1).flat_map(|dj| (-1..=1).map(move |di| (di, dj))) {
+            let level = atlas.elevation.get(face, i + di, j + dj) + 20.0;
+            atlas.water_level.set(face, i + di, j + dj, level);
+        }
+        let bed = node_direction(face, 64, i, j);
+        assert!(atlas.elevation_m(bed) > 3.0);
+        let found = atlas.nearest_land(bed, 3.0);
+        let (f, x, y) = locate(found);
+        let (fi, fj) = atlas.elevation.nearest_node(x, y);
+        assert_eq!(atlas.water_level.get(f, fi, fj), PlanetAtlas::NO_WATER);
+        assert!((fi - i).abs() == 2 || (fj - j).abs() == 2, "({fi}, {fj})");
+    }
+
     #[test]
     fn nearest_land_returns_land_and_the_direction_itself_on_land() {
         let p = params(64);
@@ -516,7 +539,8 @@ mod tests {
             for above in [0.0, 3.0] {
                 let found = atlas.nearest_land(d, above);
                 assert!((found.length() - 1.0).abs() < 1e-12);
-                if atlas.elevation_m(d) > above {
+                let dry = atlas.water_level_m(d) == f64::from(PlanetAtlas::NO_WATER);
+                if atlas.elevation_m(d) > above && dry {
                     assert_eq!(found, d.normalize());
                 } else {
                     let (face, x, y) = locate(found);
@@ -529,7 +553,10 @@ mod tests {
                     let want = d.normalize();
                     let best = (0..6u8)
                         .flat_map(|f| (0..=n).flat_map(move |j| (0..=n).map(move |i| (f, i, j))))
-                        .filter(|&(f, i, j)| f64::from(atlas.elevation.get(f, i, j)) > above)
+                        .filter(|&(f, i, j)| {
+                            f64::from(atlas.elevation.get(f, i, j)) > above
+                                && atlas.water_level.get(f, i, j) == PlanetAtlas::NO_WATER
+                        })
                         .map(|(f, i, j)| (node_direction(f, n, i, j) - want).length())
                         .fold(f64::MAX, f64::min);
                     assert!(

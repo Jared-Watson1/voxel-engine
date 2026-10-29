@@ -14,7 +14,8 @@ use vx_render::{
 use vx_universe::SystemConfig;
 use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
 use vx_worldgen::{
-    AtlasProgress, AtlasReport, AtlasStage, PlanetAtlas, RiverTile, material_textures, river_tiles,
+    AtlasProgress, AtlasReport, AtlasStage, AtlasStats, PlanetAtlas, PlanetSampler, RiverTile,
+    material_textures, river_tiles,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -33,7 +34,7 @@ use crate::hud::{self, HudData, HudWaypoint};
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
-use crate::rivers::{RIVER_TILE_CELLS, RiverSet};
+use crate::rivers::{RIVER_TILE_CELLS, RiverSet, order_for_streaming};
 use crate::sky::{Sky, clock_text};
 use crate::stats::{FrameSamples, Summary};
 use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, World};
@@ -100,7 +101,14 @@ struct Startup {
     /// The planet atlas, loaded from the cache or built on the startup thread (D31).
     atlas: Arc<PlanetAtlas>,
     atlas_report: AtlasReport,
-    /// River strips from the atlas (D33), built on the startup thread too.
+    atlas_stats: AtlasStats,
+    /// Everything else derived from the atlas is built on the startup thread too, so the world
+    /// swap does no heavy work on the main thread (rule 3): the sampler (its constructor walks
+    /// every river), the GPU water map, the spawn direction (a ring search when the start is at
+    /// sea) and the river strips (D33), ordered to stream nearest the spawn first.
+    sampler: Arc<PlanetSampler>,
+    water_map: vx_render::WaterLevelMap,
+    spawn_dir: DVec3,
     river_tiles: Vec<RiverTile>,
     load_ms: f64,
 }
@@ -201,7 +209,6 @@ struct Running {
     exposure_ev: f32,
     start_time_of_day: Option<f64>,
     start_altitude_km: Option<f64>,
-    start_lat_lon_deg: (f64, f64),
     start_pitch_deg: Option<f64>,
     start_heading_deg: Option<f64>,
     world_error: Option<String>,
@@ -467,10 +474,6 @@ impl Running {
             exposure_ev: args.exposure_ev,
             start_time_of_day: args.time_of_day,
             start_altitude_km: args.altitude_km,
-            start_lat_lon_deg: (
-                args.latitude_deg.unwrap_or(START_LATITUDE_DEG),
-                args.longitude_deg.unwrap_or(0.0),
-            ),
             world_error: None,
             shader_error: None,
             brush: BrushSettings {
@@ -722,6 +725,10 @@ impl Running {
                     time_s: self.sky.as_ref().map_or(0.0, |s| {
                         s.time_s().rem_euclid(vx_render::WATER_TIME_PERIOD_S) as f32
                     }),
+                    camera_altitude_m: self
+                        .world
+                        .as_ref()
+                        .map(|w| camera_m.length() - w.planet().radius_m()),
                 },
                 exposure_ev: self.exposure_ev,
                 egui: Some(EguiFrame {
@@ -966,13 +973,17 @@ impl Running {
             return Some(format!("startup failed: {e}"));
         }
         let stage = self.atlas_progress.stage();
+        let percent = self.atlas_progress.percent();
         Some(if stage == AtlasStage::Done {
             "Loading the planet".to_string()
+        } else if stage == AtlasStage::Plates && percent == 0 {
+            // The cache is read before a build starts; a build leaves this state within moments.
+            "Loading the planet atlas".to_string()
         } else {
             format!(
                 "Generating the planet atlas: {} {} %",
                 stage.name(),
-                self.atlas_progress.percent()
+                percent
             )
         })
     }
@@ -1171,7 +1182,7 @@ impl Running {
                         startup.atlas.cells_per_face()
                     );
                     self.renderer.set_material_textures(&startup.textures);
-                    let stats = startup.atlas.stats();
+                    let stats = &startup.atlas_stats;
                     self.atlas_stats = Some(format!(
                         "atlas {} cells, {} in {:.0} ms: land {:.0} %, {} continents, {} rivers, {} lakes, {:.0} to {:.0} m",
                         startup.atlas.cells_per_face(),
@@ -1189,12 +1200,8 @@ impl Running {
                         stats.max_elevation_m
                     ));
                     self.atlas_report = Some(startup.atlas_report.clone());
-                    self.replace_world(
-                        startup.config,
-                        startup.system,
-                        startup.atlas,
-                        &startup.river_tiles,
-                    );
+                    let (config, system) = (startup.config, startup.system);
+                    self.replace_world(startup);
                     // Automated runs hold the sun where --time-of-day put it, so screenshots and
                     // GPU measurements do not depend on how long streaming took.
                     let warp = args.warp.or(args.automated().then_some(0.0));
@@ -1203,7 +1210,7 @@ impl Running {
                     {
                         sky.set_warp(warp);
                     }
-                    let radius_m = startup.system.planet.params.radius_m();
+                    let radius_m = system.planet.params.radius_m();
                     let up = self.camera.up();
                     let flight = if args.descent {
                         Some(Flight::Descent(Descent::new(
@@ -1220,7 +1227,7 @@ impl Running {
                                 up,
                                 km * 1000.0,
                                 args.flight_speed_m_s,
-                                startup.config.chunk_extent_m(),
+                                config.chunk_extent_m(),
                             ))
                         })
                     };
@@ -1237,13 +1244,16 @@ impl Running {
         }
     }
 
-    fn replace_world(
-        &mut self,
-        config: WorldConfig,
-        system: SystemConfig,
-        atlas: Arc<PlanetAtlas>,
-        river_tiles: &[RiverTile],
-    ) {
+    fn replace_world(&mut self, startup: Startup) {
+        let Startup {
+            config,
+            system,
+            sampler,
+            water_map,
+            spawn_dir,
+            river_tiles,
+            ..
+        } = startup;
         let planet = system.planet.params;
         // The star system can change on its own (a hot edit of the orbit or the moon); the new
         // sky keeps the running clock and warp so the sun does not jump.
@@ -1267,58 +1277,22 @@ impl Running {
         }
         self.renderer
             .set_atmosphere(&planet.atmosphere, planet.radius_m());
-        self.renderer
-            .set_water_level_map(&vx_render::WaterLevelMap {
-                cells_per_face: atlas.cells_per_face(),
-                layers: atlas.water_level_layers(),
-            });
-        let mut world = World::new(
-            config,
-            planet,
-            atlas,
-            self.jobs.clone(),
-            self.camera.position.m,
-        );
+        self.renderer.set_water_level_map(&water_map);
+        let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);
         if !self.camera_placed {
-            self.place_camera(&mut world);
+            self.place_camera(&mut world, spawn_dir);
         }
-        self.rivers = RiverSet::upload(river_tiles, world.origin(), &mut self.renderer);
-        tracing::info!(
-            "{} river tiles with {} vertices uploaded",
-            self.rivers.tile_count(),
-            self.rivers.vertex_count()
-        );
+        self.rivers = RiverSet::new(river_tiles);
         self.world = Some(world);
         self.world_error = None;
     }
 
-    /// Stands on the surface at the start latitude, at the requested local time, facing the sun
-    /// along the horizon (in the morning, the sunrise).
-    fn place_camera(&mut self, world: &mut World) {
-        // Body fixed axes: +Y north, +X the prime meridian, east towards -Z (vx_universe).
-        let (lat, lon) = (
-            self.start_lat_lon_deg.0.to_radians(),
-            self.start_lat_lon_deg.1.to_radians(),
-        );
-        let mut dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), -lat.cos() * lon.sin());
+    /// Stands on the surface at `dir` (from [`spawn_direction`]), at the requested local time,
+    /// facing the sun along the horizon (in the morning, the sunrise).
+    fn place_camera(&mut self, world: &mut World, dir: DVec3) {
         if let Some(sky) = &mut self.sky {
             let time_of_day = self.start_time_of_day.unwrap_or(START_TIME_OF_DAY);
             sky.set_local_time(dir, time_of_day);
-            dir = dir.normalize();
-        }
-        // The requested point may be under the sea: spawn at the nearest atlas land above the
-        // beach (D32) when the true ground there is under water; the orbit view keeps the
-        // requested direction.
-        if self.start_altitude_km.is_none() && world.sampler().height_m(dir) < 1.0 {
-            let above_m = world.planet().terrain.beach_height_m + 1.0;
-            let land = world.sampler().atlas().nearest_land(dir, above_m);
-            if (land - dir).length() > 1.0e-9 {
-                tracing::info!(
-                    "start moved from sea to the nearest land, {:.1} km away",
-                    (land - dir).length() * world.planet().radius_m() / 1000.0
-                );
-                dir = land;
-            }
         }
         let radius = world.planet().radius_m();
         let ground = radius + world.sampler().height_m(dir);
@@ -1461,7 +1435,8 @@ impl Running {
         }
         match self.automation {
             Automation::WaitingForWorld => {
-                let settled = self.world.as_ref().is_some_and(World::is_settled);
+                let settled =
+                    self.world.as_ref().is_some_and(World::is_settled) && self.rivers.is_complete();
                 let timed_out = self.started.elapsed().as_secs_f64() > SETTLE_TIMEOUT_S;
                 if settled || timed_out {
                     if timed_out {
@@ -1704,13 +1679,33 @@ fn spawn_startup(
                     &progress,
                 );
                 progress.set(AtlasStage::Done, 100);
-                let river_tiles = river_tiles(&atlas, &system.planet.params, RIVER_TILE_CELLS);
+                let atlas = Arc::new(atlas);
+                let params = system.planet.params;
+                let atlas_stats = atlas.stats();
+                let sampler = Arc::new(PlanetSampler::new(
+                    config.seed,
+                    &params,
+                    config.voxel_size_m,
+                    Arc::clone(&atlas),
+                ));
+                let water_map = vx_render::WaterLevelMap::new(
+                    atlas.cells_per_face(),
+                    atlas.water_level_layers(),
+                    &atlas.water_depth_layers(),
+                );
+                let spawn_dir = spawn_direction(&args, &sampler);
+                let mut river_tiles = river_tiles(&atlas, &params, RIVER_TILE_CELLS);
+                order_for_streaming(&mut river_tiles, spawn_dir * params.radius_m());
                 Ok(Startup {
                     config,
                     system,
                     textures,
-                    atlas: Arc::new(atlas),
+                    atlas,
                     atlas_report,
+                    atlas_stats,
+                    sampler,
+                    water_map,
+                    spawn_dir,
                     river_tiles,
                     load_ms: start.elapsed().as_secs_f64() * 1.0e3,
                 })
@@ -1721,6 +1716,36 @@ fn spawn_startup(
     if let Err(e) = spawned {
         tracing::error!("could not spawn the startup thread: {e}");
     }
+}
+
+/// The direction the game starts over: the requested latitude and longitude, moved to the
+/// nearest dry atlas land above the beach (D32) when the true ground there is under the sea or a
+/// lake; the orbit view (`--altitude`) keeps the requested direction. Runs on the startup thread
+/// (the land search can visit every node of a face).
+fn spawn_direction(args: &Args, sampler: &PlanetSampler) -> DVec3 {
+    // Body fixed axes: +Y north, +X the prime meridian, east towards -Z (vx_universe).
+    let lat = args.latitude_deg.unwrap_or(START_LATITUDE_DEG).to_radians();
+    let lon = args.longitude_deg.unwrap_or(0.0).to_radians();
+    let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), -lat.cos() * lon.sin()).normalize();
+    if args.altitude_km.is_some() {
+        return dir;
+    }
+    let ground_m = sampler.height_m(dir);
+    let flooded = sampler
+        .water_level_m(dir)
+        .is_some_and(|w| w > ground_m - 1.0);
+    if ground_m >= 1.0 && !flooded {
+        return dir;
+    }
+    let above_m = sampler.params().terrain.beach_height_m + 1.0;
+    let land = sampler.atlas().nearest_land(dir, above_m);
+    if (land - dir).length() > 1.0e-9 {
+        tracing::info!(
+            "start moved from the water to the nearest land, {:.1} km away",
+            (land - dir).length() * sampler.radius_m() / 1000.0
+        );
+    }
+    land
 }
 
 /// Parses the world config text and applies the one run overrides, validating the result.

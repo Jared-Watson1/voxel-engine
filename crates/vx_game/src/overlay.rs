@@ -161,8 +161,8 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                                 ui,
                                 "chunks",
                                 format!(
-                                    "{} resident, {} meshed, {} pending, {} empty by bounds",
-                                    w.nodes, w.meshed, w.pending, w.classified_empty_total
+                                    "{} resident, {} meshed, {} pending",
+                                    w.nodes, w.meshed, w.pending
                                 ),
                             );
                             let drawn: Vec<String> = w

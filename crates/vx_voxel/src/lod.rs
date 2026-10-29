@@ -41,7 +41,7 @@
 //! split child is a grandparent and is released; it is requested again when its last split child
 //! merges. Children of a merged node are released with it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
@@ -302,6 +302,8 @@ fn fine_far_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
 
 pub struct LodTree {
     shell_test: ShellTest,
+    /// Keys that pass the shell test whatever `shell_test` says, closed under `parent`.
+    included: HashSet<ChunkKey, BuildHasherDefault<KeyHasher>>,
     params: LodParams,
     top_level: u8,
     nodes: Vec<Option<Node>>,
@@ -346,6 +348,7 @@ impl LodTree {
         let mut tree = Self {
             params,
             shell_test: test,
+            included: HashSet::default(),
             top_level,
             nodes: Vec::new(),
             free: Vec::new(),
@@ -393,9 +396,66 @@ impl LodTree {
         &self.params
     }
 
-    /// The radii test of [`LodParams::intersects_shell`] and the shell test given at construction.
+    /// The radii test of [`LodParams::intersects_shell`] and the shell test given at construction
+    /// or [`LodTree::include`].
     fn intersects(&self, key: ChunkKey) -> bool {
-        self.params.intersects_shell(key) && (self.shell_test)(key)
+        self.params.intersects_shell(key)
+            && (self.included.contains(&key) || (self.shell_test)(key))
+    }
+
+    /// True when `key` was given to [`LodTree::include`] or is an ancestor of such a key.
+    pub fn is_included(&self, key: ChunkKey) -> bool {
+        self.included.contains(&key)
+    }
+
+    /// Makes `keys` and their ancestors pass the shell test from now on, whatever the test given
+    /// at construction says: an edit can put a surface into a key the test excluded (D32). A key
+    /// whose parent is already split without it becomes a late child, requested now and shown
+    /// once ready; a key under a leaf joins when the leaf splits. A root the test excluded stays
+    /// out (a root spans most of the shell, so the test rarely excludes one).
+    pub fn include(&mut self, keys: &[ChunkKey]) {
+        let mut added = Vec::new();
+        for &key in keys {
+            let mut k = key;
+            while k.level <= self.top_level && self.included.insert(k) {
+                added.push(k);
+                k = k.parent();
+            }
+        }
+        // Coarse first, so a late parent is in place before its children are considered.
+        added.sort_unstable_by(|a, b| b.level.cmp(&a.level).then(a.cmp(b)));
+        for key in added {
+            self.adopt(key);
+        }
+    }
+
+    /// Adds `key` as a child of its parent when the parent is split or splitting without it.
+    fn adopt(&mut self, key: ChunkKey) {
+        if key.level >= self.top_level
+            || self.index.contains_key(&key)
+            || !self.params.intersects_shell(key)
+        {
+            return;
+        }
+        let Some(&parent) = self.index.get(&key.parent()) else {
+            return;
+        };
+        let p = self.node(parent);
+        let splitting = p.role == Role::Leaf && p.pending_split;
+        if p.role != Role::Split && !splitting {
+            return;
+        }
+        let i = child_position(key);
+        debug_assert_eq!(p.children[i], NONE);
+        let slot = self.alloc(Node::new(key, parent));
+        let p = self.node_mut(parent);
+        p.children[i] = slot;
+        // A splitting parent waits for the new child like the others; a split parent counts it
+        // once it is shown (`mark_ready`), so merges and residency see only drawn children.
+        if splitting {
+            p.child_count += 1;
+        }
+        self.request(slot, false);
     }
 
     /// Advances the tree towards the structure the camera at `camera_m` (body fixed metres) wants.
@@ -452,6 +512,14 @@ impl LodTree {
         if role == Role::Staged {
             if parent == NONE {
                 self.roots_ready += 1;
+            } else if self.node(parent).role == Role::Split {
+                // A late child of a split parent (`include`) is shown as soon as it is ready.
+                self.show(slot);
+                let p = self.node_mut(parent);
+                p.child_count += 1;
+                p.drawn_children += 1;
+                let pkey = p.key;
+                self.mark_face_neighbours_dirty(pkey);
             } else {
                 self.node_mut(parent).ready_children += 1;
             }
@@ -1010,6 +1078,12 @@ impl LodTree {
     }
 }
 
+/// Index of `key` in its parent's [`ChunkKey::children`].
+fn child_position(key: ChunkKey) -> usize {
+    let c = key.as_ivec3().rem_euclid(IVec3::splat(2));
+    (c.x | (c.y << 1) | (c.z << 2)) as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,8 +1190,13 @@ mod tests {
 
     impl Sim {
         fn new(params: LodParams, checks: bool) -> Self {
+            Self::with_tree(LodTree::new(params), checks)
+        }
+
+        fn with_tree(tree: LodTree, checks: bool) -> Self {
+            let params = *tree.params();
             Self {
-                tree: LodTree::new(params),
+                tree,
                 params,
                 roots: top_keys_in_shell(&params),
                 rng: Rng(7),
@@ -1302,21 +1381,32 @@ mod tests {
                     }
                 }
             }
+            // A key failing the tree's shell test is a hole by design, and so is a late child
+            // of a split parent until it is ready (the region held no surface until the edit).
+            fn late_child_pending(tree: &LodTree, k: ChunkKey) -> bool {
+                tree.index.get(&k).is_some_and(|&s| {
+                    let n = tree.node(s);
+                    n.role == Role::Staged
+                        && n.parent != NONE
+                        && tree.node(n.parent).role == Role::Split
+                })
+            }
             fn covered(
                 k: ChunkKey,
-                p: &LodParams,
+                tree: &LodTree,
                 drawn: &HashMap<ChunkKey, u8>,
                 ancestors: &HashSet<ChunkKey>,
             ) -> bool {
                 drawn.contains_key(&k)
-                    || !p.intersects_shell(k)
+                    || !tree.intersects(k)
+                    || late_child_pending(tree, k)
                     || (ancestors.contains(&k)
                         && k.children()
-                            .is_some_and(|c| c.iter().all(|&c| covered(c, p, drawn, ancestors))))
+                            .is_some_and(|c| c.iter().all(|&c| covered(c, tree, drawn, ancestors))))
             }
             for &root in &self.roots {
                 assert!(
-                    covered(root, &p, &self.drawn, &ancestors),
+                    covered(root, &self.tree, &self.drawn, &ancestors),
                     "hole under {root:?}"
                 );
             }
@@ -1340,7 +1430,13 @@ mod tests {
                 let hits = (0..p.levels)
                     .filter(|&l| self.drawn.contains_key(&containing(&p, point, l)))
                     .count();
-                assert_eq!(hits, 1, "point {point} covered {hits} times");
+                // The shell test is monotone (a key passing it has a parent passing it), so a
+                // point whose level 0 key passes lies under no hole.
+                if self.tree.intersects(containing(&p, point, 0)) {
+                    assert_eq!(hits, 1, "point {point} covered {hits} times");
+                } else {
+                    assert!(hits <= 1, "point {point} covered {hits} times");
+                }
             }
 
             // 2:1 balance over faces, edges and corners.
@@ -1629,6 +1725,43 @@ mod tests {
             log
         };
         assert!(run() == run());
+    }
+
+    /// A shell test that excludes keys lying wholly more than 40 m under the 10 km surface (like
+    /// the atlas bounds), then an edit 100 m down under the camera: the included keys are adopted
+    /// by their split parents, the edit's level 0 key is drawn and the tree stays exact.
+    #[test]
+    fn included_keys_are_adopted_under_split_parents() {
+        let params = defaults_10km();
+        let deep = |key: ChunkKey| {
+            let (min, max) = key.bounds_m(1.0);
+            min.abs().max(max.abs()).length() >= 9_960.0
+        };
+        let tree = LodTree::with_shell_test(params, Arc::new(deep));
+        let mut sim = Sim::with_tree(tree, true);
+        sim.check_every = 1;
+        let dir = descent_dir();
+        let camera = dir * 10_002.0;
+        sim.settle(camera, 400);
+        let target = dir * 9_900.0;
+        let keys: Vec<ChunkKey> = (0..params.levels)
+            .map(|l| containing(&params, target, l))
+            .collect();
+        assert!(!sim.tree.intersects(keys[0]) && !sim.tree.is_drawn(keys[0]));
+        let before = sim.tree.stats().nodes;
+        sim.tree.include(&keys[..1]);
+        assert!(keys.iter().all(|&k| sim.tree.is_included(k)));
+        let n = sim.settle(camera, 400);
+        assert!(sim.tree.is_drawn(keys[0]), "the edited key is not drawn");
+        println!(
+            "settled {n} updates after the include, nodes {before} to {}",
+            sim.tree.stats().nodes
+        );
+        // Away and back: the merge drops the late children, the next split takes them again.
+        sim.settle(dir * 60_000.0, 400);
+        assert!(!sim.tree.is_drawn(keys[0]));
+        sim.settle(camera, 400);
+        assert!(sim.tree.is_drawn(keys[0]));
     }
 
     /// Update time at the design defaults; meaningful with `cargo test --release`.

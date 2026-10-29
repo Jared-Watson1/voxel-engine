@@ -20,9 +20,9 @@ use vx_core::{
 use vx_render::{ChunkPlacement, MATERIAL_TILE_M, MeshHandle, MeshUpload, Renderer};
 use vx_voxel::{
     Brush, BrushShape, Chunk, ChunkKey, ChunkStore, DISTANCE_UNITS_PER_VOXEL, Face, LodParams,
-    LodStats, LodTree, Material, PackedMesh, Voxel, mesh_chunk_lod, transition_slab,
+    LodStats, LodTree, PackedMesh, Voxel, mesh_chunk_lod, transition_slab,
 };
-use vx_worldgen::{ChunkClass, PlanetAtlas, PlanetSampler};
+use vx_worldgen::{ChunkClass, PlanetSampler};
 
 use crate::edits::{EditBatches, EditLog};
 
@@ -114,9 +114,6 @@ struct Node {
     /// Compressed samples once generated; `None` while pending or when the key was classified
     /// as all air or all rock from its bounds.
     store: Option<ChunkStore>,
-    /// Every sample of a key classified as all air or all rock (exact, and no brush reaches it
-    /// because brushes stay inside every level's shell).
-    uniform: Option<Voxel>,
     mesh: Option<MeshHandle>,
     /// A job for the current generation is in flight.
     pending: bool,
@@ -140,7 +137,6 @@ pub struct WorldStats {
     pub voxel_bytes: usize,
     pub voxel_bytes_peak: usize,
     pub generated_total: u64,
-    pub classified_empty_total: u64,
     pub meshed_total: u64,
     pub uploaded_total: u64,
     pub upload_failures: u64,
@@ -193,34 +189,18 @@ pub struct World {
 }
 
 impl World {
+    /// A world on `sampler`, which the caller builds off the main thread (its constructor walks
+    /// every river of the atlas, D9).
     pub fn new(
         config: WorldConfig,
-        planet: PlanetParams,
-        atlas: Arc<PlanetAtlas>,
+        sampler: Arc<PlanetSampler>,
         jobs: JobSystem,
         camera: DVec3,
     ) -> Self {
-        let sampler = Arc::new(PlanetSampler::new(
-            config.seed,
-            &planet,
-            config.voxel_size_m,
-            atlas,
-        ));
-        // The union of the per level shells is tighter than `shell_m`, which covers every level
-        // the configuration range allows.
-        let shells: Vec<(f64, f64)> = (0..config.lod_levels as u8)
-            .map(|level| sampler.shell_at_m(level))
-            .collect();
-        let shell = shells
-            .iter()
-            .fold((f64::INFINITY, 0.0f64), |(lo, hi), &(a, b)| {
-                (lo.min(a), hi.max(b))
-            });
-        let edit_shell = shells
-            .iter()
-            .fold((0.0f64, f64::INFINITY), |(lo, hi), &(a, b)| {
-                (lo.max(a), hi.min(b))
-            });
+        let planet = *sampler.params();
+        let config = with_lod_levels_for_shell(config, level_shells(&sampler, config.lod_levels).0);
+        // The shells of the levels the root count guard settled on.
+        let (shell, edit_shell) = level_shells(&sampler, config.lod_levels);
         tracing::info!(
             "shell {:.0} m to {:.0} m above the mean radius, editable {:.0} m to {:.0} m",
             shell.0 - sampler.radius_m(),
@@ -234,7 +214,6 @@ impl World {
             let sampler = Arc::clone(&sampler);
             Arc::new(move |key: ChunkKey| sampler.may_hold_surface(key))
         };
-        let config = with_lod_levels_for_shell(config, shell);
         let lod = LodTree::with_shell_test(LodParams::new(&config, shell), shell_test);
         let (tx, rx) = channel();
         Self {
@@ -271,7 +250,8 @@ impl World {
     /// True when `requested` would give this same world: equal after the root count guard
     /// against this world's shell.
     pub fn config_matches(&self, requested: &WorldConfig) -> bool {
-        with_lod_levels_for_shell(*requested, self.shell_m) == self.config
+        let shell = level_shells(&self.sampler, requested.lod_levels).0;
+        with_lod_levels_for_shell(*requested, shell) == self.config
     }
 
     pub fn planet(&self) -> &PlanetParams {
@@ -409,8 +389,9 @@ impl World {
         g
     }
 
-    /// Starts making `key` ready: keys whose bounds lie outside the planet shell are ready at once
-    /// with no data; the rest get a generate job.
+    /// Starts making `key` ready with a generate job. The octree requests only keys its shell test
+    /// passes (`may_hold_surface` from the atlas bounds, or an edit reaches them), so a key
+    /// classified empty never gets here and the test is not repeated (D32).
     fn request(&mut self, key: ChunkKey, priority: Priority) {
         if self.nodes.contains_key(&key) {
             return;
@@ -420,7 +401,6 @@ impl World {
             generation,
             token: CancelToken::new(),
             store: None,
-            uniform: None,
             mesh: None,
             pending: false,
             reported: false,
@@ -428,22 +408,12 @@ impl World {
             mask: 0,
             bytes: 0,
         };
-        match self.sampler.classify(key) {
-            ChunkClass::Surface => {
-                set_pending(&mut self.counts, &mut node, true);
-                self.spawn_generate(key, generation, node.token.clone(), priority);
-            }
-            class => {
-                node.uniform = Some(if class == ChunkClass::Air {
-                    Voxel::AIR
-                } else {
-                    Voxel::solid(Material::ROCK)
-                });
-                node.reported = true;
-                self.stats.classified_empty_total += 1;
-                self.lod.mark_ready(key);
-            }
-        }
+        debug_assert!(
+            self.lod.is_included(key) || self.sampler.classify(key) == ChunkClass::Surface,
+            "{key:?} requested but classified empty"
+        );
+        set_pending(&mut self.counts, &mut node, true);
+        self.spawn_generate(key, generation, node.token.clone(), priority);
         self.nodes.insert(key, node);
     }
 
@@ -715,9 +685,6 @@ impl World {
             ws.z.div_euclid(n),
         );
         let node = self.nodes.get(&key)?;
-        if let Some(voxel) = node.uniform {
-            return Some(voxel);
-        }
         let local = ws - key.as_ivec3() * n;
         let store = node.store.as_ref()?;
         Some(store.get(local.x as isize, local.y as isize, local.z as isize))
@@ -806,9 +773,12 @@ impl World {
 
     /// Appends the brush to the edit log and regenerates every resident chunk it reaches at any
     /// level, plus the coarse chunks whose transition slabs it reaches, at edit priority. The old
-    /// meshes stay drawn until every new one has arrived, then all upload in one frame. A brush
-    /// that leaves the intersection of the level shells is rejected: outside it some level would
-    /// classify the edited chunk as empty and never mesh it. Returns how many chunks regenerate.
+    /// meshes stay drawn until every new one has arrived, then all upload in one frame. Every key
+    /// the brush reaches passes the octree's shell test from now on and is generated whatever the
+    /// atlas bounds say, so a dig below the local bounds opens no hole (D32); keys the octree had
+    /// left out are adopted by their split parents. A brush that leaves the intersection of the
+    /// level shells is rejected: the octree holds no key outside the shell of its level. Returns
+    /// how many chunks regenerate.
     pub fn apply_brush(&mut self, brush: &Brush) -> usize {
         profiling::scope!("World::apply_brush");
         if !self.brush_fits_shell(brush) {
@@ -828,17 +798,13 @@ impl World {
             return 0;
         }
         let keys = self.edits.push(*brush, &self.config);
+        self.lod.include(&keys);
         let mut batch = Vec::new();
         let mut changed = 0;
         for key in keys {
             let Some(node) = self.nodes.get_mut(&key) else {
                 continue;
             };
-            // A key classified empty stays exact: the brush lies inside its level's shell by more
-            // than the saturated band, so it changes none of the key's samples.
-            if node.store.is_none() && !node.pending {
-                continue;
-            }
             let generation = self.next_generation;
             self.next_generation += 1;
             let token = CancelToken::new();
@@ -1008,6 +974,25 @@ fn root_count(config: &WorldConfig, shell_m: (f64, f64)) -> usize {
 /// `config` with `lod_levels` raised, within its range, until the octree has at most
 /// `MAX_ROOTS` roots around `shell_m` (D30: `--radius-km 600` with eight levels would request
 /// hundreds of thousands of 4 km chunks). Logs when it changes anything.
+/// The union of the shells of levels `0..levels` (tighter than `shell_m`, which covers every level
+/// the configuration range allows) and their intersection (where an edit is seen by every level).
+fn level_shells(sampler: &PlanetSampler, levels: u32) -> ((f64, f64), (f64, f64)) {
+    let shells: Vec<(f64, f64)> = (0..levels as u8)
+        .map(|level| sampler.shell_at_m(level))
+        .collect();
+    let union = shells
+        .iter()
+        .fold((f64::INFINITY, 0.0f64), |(lo, hi), &(a, b)| {
+            (lo.min(a), hi.max(b))
+        });
+    let intersection = shells
+        .iter()
+        .fold((0.0f64, f64::INFINITY), |(lo, hi), &(a, b)| {
+            (lo.max(a), hi.min(b))
+        });
+    (union, intersection)
+}
+
 fn with_lod_levels_for_shell(mut config: WorldConfig, shell_m: (f64, f64)) -> WorldConfig {
     let asked = config.lod_levels;
     while root_count(&config, shell_m) > MAX_ROOTS

@@ -41,8 +41,10 @@ use crate::cubemap::{
 pub(crate) use pyramid::FaceGrids;
 
 /// Bumped whenever the pipeline changes what it writes, so cached files of an older pipeline are
-/// rebuilt (D31).
-pub const ATLAS_VERSION: u32 = 2;
+/// rebuilt (D31). The test `the_version_is_pinned_to_the_output` fails on any change of the output
+/// until the version and its fingerprints move together. Version 3: the elevation mips agree on
+/// the shared cube edge nodes.
+pub const ATLAS_VERSION: u32 = 3;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
 /// the cache file.
@@ -467,13 +469,63 @@ impl PlanetAtlas {
         &self.water_level_layers
     }
 
+    /// The deepest the water may lie under its level at each node, for the GPU water level map
+    /// (D33), in the layout of [`PlanetAtlas::water_level_layers`]: on a wet node the level less
+    /// the lowest the surface can reach in the four cells around it (noise and carve included);
+    /// on a dry node next to water, minus its height above the highest level among its wet
+    /// neighbours on the face (the lake fill keeps that height at or above zero); 0 elsewhere.
+    /// The water pass blends the levels of the four nodes around a direction over the wet ones,
+    /// so a level reaches a whole cell past the last wet node; this allowance, blended without
+    /// renormalising, falls to zero just past where the surface crosses the level, so the water
+    /// stops at the shore instead of covering every hollow under the level in that cell, such as
+    /// a lake's outlet valley (M3 review finding 3). Tens of milliseconds at 512 cells: compute
+    /// it off the main thread.
+    pub fn water_depth_layers(&self) -> Vec<f32> {
+        let n = self.cells as i32;
+        let side = (n + 1) as usize;
+        let wet = |face: CubeFace, i: i32, j: i32| {
+            let w = self.water_level.get(face, i, j);
+            (w > Self::NO_WATER * 0.5).then_some(w)
+        };
+        let mut out = vec![0.0f32; 6 * side * side];
+        for face in 0..6u8 {
+            for j in 0..=n {
+                for i in 0..=n {
+                    let k = usize::from(face) * side * side + j as usize * side + i as usize;
+                    if let Some(level) = wet(face, i, j) {
+                        let mut lowest = f32::MAX;
+                        for (ci, cj) in [(i - 1, j - 1), (i, j - 1), (i - 1, j), (i, j)] {
+                            lowest = lowest.min(self.bounds.cell(face, 0, ci, cj).0);
+                        }
+                        out[k] = (level - lowest).max(0.0);
+                        continue;
+                    }
+                    let mut over = None::<f32>;
+                    for nj in (j - 1).max(0)..=(j + 1).min(n) {
+                        for ni in (i - 1).max(0)..=(i + 1).min(n) {
+                            if let Some(w) = wet(face, ni, nj) {
+                                over = Some(over.map_or(w, |o| o.max(w)));
+                            }
+                        }
+                    }
+                    if let Some(level) = over {
+                        out[k] = (level - self.elevation.get(face, i, j)).min(0.0);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The direction of the nearest node whose elevation is above `above_m` (use 0 for the sea
-    /// level, the beach height for dry ground), `dir` itself when it is already higher.
+    /// level, the beach height for dry ground) and that holds no standing water (a lake bed can
+    /// lie above the sea), `dir` itself when it already qualifies.
     /// Deterministic: a growing square ring search around the nearest node on the face of `dir`,
     /// then the other faces whose region can hold a closer node, scanned in face order.
     pub fn nearest_land(&self, dir: DVec3, above_m: f64) -> DVec3 {
         let p = dir.normalize();
-        if self.elevation_m(p) > above_m {
+        let dry_marker = f64::from(Self::NO_WATER) * 0.5;
+        if self.elevation_m(p) > above_m && self.water_level_m(p) < dry_marker {
             return p;
         }
         let n = self.cells as i32;
@@ -496,7 +548,9 @@ impl PlanetAtlas {
         let min_step = RING_STEP * std::f64::consts::FRAC_PI_2 / f64::from(n);
         let mut best = (f64::MAX, p);
         let visit = |best: &mut (f64, DVec3), face: CubeFace, i: i32, j: i32| {
-            if f64::from(self.elevation.get(face, i, j)) <= above_m {
+            if f64::from(self.elevation.get(face, i, j)) <= above_m
+                || f64::from(self.water_level.get(face, i, j)) > dry_marker
+            {
                 return;
             }
             let d = node_direction(face, n, i, j);
@@ -718,6 +772,18 @@ mod tests {
         }
         let layers = atlas.water_level_layers();
         assert_eq!(layers.len(), 6 * 65 * 65);
+        // The depth allowance: positive and below the deepest surface on wet nodes, never
+        // positive on dry ones.
+        let depths = atlas.water_depth_layers();
+        assert_eq!(depths.len(), layers.len());
+        let (lo, _) = atlas.global_bounds_m();
+        for (&l, &d) in layers.iter().zip(&depths) {
+            if l > PlanetAtlas::NO_WATER * 0.5 {
+                assert!(d > 0.0 && d <= l - lo + 1e-3, "level {l} depth {d}");
+            } else {
+                assert!(d <= 0.0, "dry depth {d}");
+            }
+        }
     }
 
     #[test]

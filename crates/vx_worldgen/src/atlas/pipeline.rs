@@ -228,6 +228,7 @@ mod tests {
     use std::sync::OnceLock;
 
     use super::*;
+    use crate::atlas::ATLAS_VERSION;
     use crate::seed::splitmix64;
     use vx_core::AtlasParams;
 
@@ -316,6 +317,25 @@ mod tests {
         }
         let other = PlanetAtlas::build(2, &p, 7, &AtlasProgress::default());
         assert_ne!(fingerprint(&other), reference, "the seed changes the atlas");
+    }
+
+    /// The output of the pipeline (128 cells) and of the placeholder (64 cells) at seed 1 and the
+    /// defaults, per [`ATLAS_VERSION`]. A failure means the atlas changed: bump the version so
+    /// cached files are rebuilt, then add the printed fingerprints for it here.
+    #[test]
+    fn the_version_is_pinned_to_the_output() {
+        const PINNED: &[(u32, u64, u64)] = &[(3, 0x204a_6f12_e27f_18bf, 0x8b30_4943_d92a_c06b)];
+        let built = fingerprint(&shared().0);
+        let placeholder = fingerprint(&PlanetAtlas::placeholder(1, &params(64)));
+        println!(
+            "ATLAS_VERSION {ATLAS_VERSION}: build {built:#018x}, placeholder {placeholder:#018x}"
+        );
+        let pinned = PINNED.iter().find(|p| p.0 == ATLAS_VERSION);
+        assert_eq!(
+            pinned,
+            Some(&(ATLAS_VERSION, built, placeholder)),
+            "the atlas output changed: bump ATLAS_VERSION and pin the new fingerprints"
+        );
     }
 
     #[test]
@@ -434,7 +454,7 @@ mod tests {
             ("no erosion steps", |a| a.erosion_steps = 0),
             ("no erosion", |a| a.erosion_strength = 0.0),
             ("full erosion", |a| a.erosion_strength = 1.0),
-            ("small rivers", |a| a.river_area_km2 = 1.0),
+            ("small rivers", |a| a.river_area_km2 = 1.0e-4),
             ("huge rivers", |a| a.river_area_km2 = 1.0e6),
             ("low relief", |a| a.relief_m = 100.0),
             ("high relief", |a| a.relief_m = 12_000.0),

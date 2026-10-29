@@ -290,7 +290,7 @@ impl AtlasParams {
     pub const OCEAN_DEPTH_RANGE_M: RangeInclusive<f64> = 100.0..=10_000.0;
     pub const EROSION_STEPS_RANGE: RangeInclusive<u32> = 0..=2000;
     pub const UNIT_RANGE: RangeInclusive<f64> = 0.0..=1.0;
-    pub const RIVER_AREA_RANGE_KM2: RangeInclusive<f64> = 1.0..=1.0e6;
+    pub const RIVER_AREA_RANGE_KM2: RangeInclusive<f64> = 1.0e-4..=1.0e6;
     pub const TEMPERATURE_RANGE_C: RangeInclusive<f64> = -150.0..=100.0;
     pub const LAPSE_RATE_RANGE_C_PER_KM: RangeInclusive<f64> = 0.0..=20.0;
     pub const MOISTURE_RANGE_RANGE_KM: RangeInclusive<f64> = 1.0..=1.0e5;
@@ -503,10 +503,11 @@ impl PlanetParams {
 
     /// These parameters at another radius, keeping the planet's proportions rather than its
     /// metres (the one run `--radius-km` override of D11 and the parameter runs): the river
-    /// threshold is a drainage area and scales with the surface; the relief, the ocean depth
-    /// and the shape noise scale with the square root of the radius (4 km of relief on a 10 km
-    /// planet would be two fifths of its radius and triple the chunk cost). Every value stays
-    /// inside its range.
+    /// threshold is a drainage area and scales with the surface; the relief, the ocean depth,
+    /// the shape noise and the river channels scale with the square root of the radius (4 km of
+    /// relief on a 10 km planet would be two fifths of its radius and triple the chunk cost, and
+    /// 60 m rivers would fill its 30 m atlas cells); the moisture range is a distance across the
+    /// surface and scales with the radius. Every value stays inside its range.
     pub fn with_radius_km(&self, radius_km: f64) -> Self {
         let ratio = radius_km / self.radius_km;
         let height = ratio.sqrt();
@@ -520,7 +521,19 @@ impl PlanetParams {
         );
         a.relief_m = clamp(a.relief_m * height, &AtlasParams::RELIEF_RANGE_M);
         a.ocean_depth_m = clamp(a.ocean_depth_m * height, &AtlasParams::OCEAN_DEPTH_RANGE_M);
+        a.moisture_range_km = clamp(
+            a.moisture_range_km * ratio,
+            &AtlasParams::MOISTURE_RANGE_RANGE_KM,
+        );
         let t = &mut out.terrain;
+        t.river_width_m = clamp(
+            t.river_width_m * height,
+            &TerrainParams::RIVER_WIDTH_RANGE_M,
+        );
+        t.river_depth_m = clamp(
+            t.river_depth_m * height,
+            &TerrainParams::RIVER_DEPTH_RANGE_M,
+        );
         t.relief_noise_m = clamp(t.relief_noise_m * height, &TerrainParams::AMPLITUDE_RANGE_M);
         t.wavelength_m = clamp(t.wavelength_m * height, &TerrainParams::WAVELENGTH_RANGE_M);
         out
@@ -789,9 +802,10 @@ mod tests {
         assert!((p.atlas.ocean_depth_m - 3000.0 * height).abs() < 1e-9);
         assert!((p.terrain.relief_noise_m - 500.0 * height).abs() < 1e-9);
         assert!((p.terrain.wavelength_m - 6000.0 * height).abs() < 1e-9);
-        assert!(
-            (p.atlas.river_area_km2 - 40.0 / 3600.0).abs() < 1e-9 || p.atlas.river_area_km2 == 1.0
-        );
+        assert!((p.atlas.river_area_km2 - 40.0 / 3600.0).abs() < 1e-9);
+        assert!((p.atlas.moisture_range_km - 800.0 / 60.0).abs() < 1e-9);
+        assert!((p.terrain.river_width_m - 60.0 * height).abs() < 1e-9);
+        assert!((p.terrain.river_depth_m - 6.0 * height).abs() < 1e-9);
         let same = PlanetParams::default().with_radius_km(600.0);
         assert_eq!(same, PlanetParams::default());
         PlanetParams::default()

@@ -867,10 +867,31 @@ fn edge_direction(edge: usize, t: f64) -> (CubeFace, CubeFace, DVec3) {
 /// from each face's own nodes, so the slope factor and with it the distance away from the surface
 /// step by the difference of the two interpolation errors (D21 expects this step). Measured over
 /// the 12 edges and the 8 corners: within one voxel of the surface and over the saturated band
-/// (four voxels each side).
+/// (four voxels each side). The 10 km planet with a 512 cell atlas reads the elevation mips from
+/// level 5 on, so it also checks that every mip agrees on the shared edge nodes.
 #[test]
 fn cube_edge_step_is_small() {
-    let s = sampler();
+    let report = cube_edge_steps(&sampler());
+    println!(
+        "cube edge step at 600 km, 64 cells, max over the 12 edges and 8 corners:\n  {}",
+        report.join("\n  ")
+    );
+    let small = test_params().with_radius_km(10.0);
+    let small = PlanetParams {
+        atlas: AtlasParams {
+            cells_per_face: 512,
+            ..small.atlas
+        },
+        ..small
+    };
+    let report = cube_edge_steps(&new_sampler(SEED, &small, BASE_VOXEL_M));
+    println!(
+        "cube edge step at 10 km, 512 cells:\n  {}",
+        report.join("\n  ")
+    );
+}
+
+fn cube_edge_steps(s: &PlanetSampler) -> Vec<String> {
     let mut report = Vec::new();
     for level in 0..=7u8 {
         let voxel = ChunkKey::at_level(level, 0, 0, 0).voxel_size_m(BASE_VOXEL_M);
@@ -929,10 +950,7 @@ fn cube_edge_step_is_small() {
             "level {level}: {band_step} m over the band"
         );
     }
-    println!(
-        "cube edge step, max over the 12 edges and 8 corners:\n  {}",
-        report.join("\n  ")
-    );
+    report
 }
 
 /// The placeholder with a dry cap (moisture 0.1 towards -Z): the placeholder's own moisture never

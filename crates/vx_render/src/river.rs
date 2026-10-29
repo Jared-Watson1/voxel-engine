@@ -35,8 +35,11 @@ pub(crate) const RIVER_INDEX_POOL_BYTES: usize = 16 << 20;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct RiverVertex {
+    /// Metres from the placement offset, body fixed axes.
     pub position_m: [f32; 3],
+    /// Unit downstream direction along the tile's two tangent axes.
     pub flow: [f32; 2],
+    /// Zero; keeps the vertex at 32 bytes.
     pub pad: [f32; 3],
 }
 
@@ -46,11 +49,15 @@ const _: () = assert!(size_of::<RiverVertex>() == 32);
 /// radius for the caller's culling, and whether it is drawn this frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RiverPlacement {
+    /// The mesh origin minus the render origin, metres.
     pub offset_m: Vec3,
+    /// Bounding radius of the mesh around its origin, metres.
     pub radius_m: f32,
+    /// Drawn by the next frame's river depth pass.
     pub visible: bool,
 }
 
+/// A river mesh resident in the river pools, from [`crate::Renderer::upload_river_mesh`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RiverMeshHandle(pub u32);
 

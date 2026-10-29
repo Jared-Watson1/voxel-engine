@@ -47,7 +47,8 @@ struct Water {
     // xyz: unit horizontal direction towards the sun there. w: 1 when the sun is off the zenith.
     sky_sun: vec4<f32>,
     // x: 1 when the camera is inside the atmosphere. y: angular radius of the atmosphere seen
-    // from the camera (pi inside it). zw: unused.
+    // from the camera (pi inside it). z: water level over the camera, NO_LEVEL without water
+    // (decided on the CPU in f64). w: unused.
     air: vec4<f32>,
     // xyz: camera position modulo the wave period along each body fixed axis. w: 1 when river
     // strips were drawn into the river depth target this frame.
@@ -129,29 +130,35 @@ fn level_texel(p: vec3<f32>, cells: f32) -> vec3<f32> {
     return vec3<f32>((grid + 1.0) * (0.5 * cells), face);
 }
 
-// Water level at the direction of `p` (relative to the planet centre), NO_LEVEL without water:
-// the bilinear blend of the four surrounding nodes, renormalised over the nodes that hold water.
-// A blend with the no water sentinel would dry a whole cell along every coast; renormalised, the
-// level reaches one cell past the last wet node and the per pixel terrain test draws the shore.
-// One gather at the corner the four node texels share, so the hardware picks exactly them.
-fn water_level(p: vec3<f32>) -> f32 {
+// Water at the direction of `p` (relative to the planet centre): x the level, NO_LEVEL without
+// water, the bilinear blend of the four surrounding nodes renormalised over the nodes that hold
+// water; y the depth allowance, their plain bilinear blend. A blend with the no water sentinel
+// would dry a whole cell along every coast; renormalised, the level reaches one cell past the
+// last wet node and the per pixel terrain test draws the shore, while the allowance (negative on
+// dry nodes by their height above the water) stops it just past the shore instead of filling
+// every hollow under the level in that cell (`PlanetAtlas::water_depth_layers`). Two gathers at
+// the corner the four node texels share, so the hardware picks exactly them. Mirrored on the CPU
+// by `water_at` in water.rs.
+fn water_at(p: vec3<f32>) -> vec2<f32> {
     let cells = water.params.z;
     if cells < 1.0 {
-        return NO_LEVEL;
+        return vec2<f32>(NO_LEVEL, 0.0);
     }
     let t = level_texel(p, cells);
     let base = clamp(floor(t.xy), vec2<f32>(0.0), vec2<f32>(cells - 1.0));
     let f = clamp(t.xy - base, vec2<f32>(0.0), vec2<f32>(1.0));
     // Gather order: (i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j).
-    let levels = textureGather(0, level_map, level_sampler, (base + 1.0) / (cells + 1.0), i32(t.z));
+    let uv = (base + 1.0) / (cells + 1.0);
+    let levels = textureGather(0, level_map, level_sampler, uv, i32(t.z));
+    let depths = textureGather(1, level_map, level_sampler, uv, i32(t.z));
     let weights = vec4<f32>((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y));
     let wet = levels > vec4<f32>(NO_WATER_BELOW);
     let wet_weights = select(vec4<f32>(0.0), weights, wet);
     let total = dot(wet_weights, vec4<f32>(1.0));
     if total <= 0.0 {
-        return NO_LEVEL;
+        return vec2<f32>(NO_LEVEL, 0.0);
     }
-    return dot(wet_weights, select(vec4<f32>(0.0), levels, wet)) / total;
+    return vec2<f32>(dot(wet_weights, select(vec4<f32>(0.0), levels, wet)) / total, dot(weights, depths));
 }
 
 // Altitude above the mean radius of the point `t` along the unit ray with `b` = dot(camera,
@@ -376,8 +383,6 @@ struct WaterVertex {
     @builtin(position) clip: vec4<f32>,
     // The view ray at the near plane (not unit), linear across the screen.
     @location(0) ray: vec3<f32>,
-    // Water level at the camera's own direction, the same for every pixel.
-    @location(1) @interpolate(flat) camera_level: f32,
 };
 
 @vertex
@@ -386,7 +391,6 @@ fn water_vs(@builtin(vertex_index) i: u32) -> WaterVertex {
     var out: WaterVertex;
     out.clip = vec4<f32>(ndc, 0.0, 1.0);
     out.ray = water.ray_centre.xyz + ndc.x * water.ray_dx.xyz + ndc.y * water.ray_dy.xyz;
-    out.camera_level = water_level(water.camera.xyz);
     return out;
 }
 
@@ -409,8 +413,10 @@ fn water_fs(in: WaterVertex) -> @location(0) vec4<f32> {
         h_ground = altitude_along(t_ground, b);
     }
 
-    if in.camera_level > NO_WATER_BELOW && h_cam < in.camera_level {
-        return vec4<f32>(under_water(lit.rgb, ray, b, t_ground, in.camera_level), 1.0);
+    // The level over the camera comes from the CPU (`level_at` in water.rs), decided in f64.
+    let camera_level = water.air.z;
+    if camera_level > NO_WATER_BELOW && h_cam < camera_level {
+        return vec4<f32>(under_water(lit.rgb, ray, b, t_ground, camera_level), 1.0);
     }
 
     // The water surface: first where the ray meets the sea level sphere before the terrain at a
@@ -422,8 +428,12 @@ fn water_fs(in: WaterVertex) -> @location(0) vec4<f32> {
         if h_cam > 0.0 {
             let t_sea = sphere_root(0.0, b, true);
             if t_sea >= 0.0 && t_sea < t_ground {
-                let l = water_level(camera + t_sea * ray);
-                if l > NO_WATER_BELOW && h_cam > l {
+                let w = water_at(camera + t_sea * ray);
+                let l = w.x;
+                // Beyond the depth allowance the terrain behind lies too far under the level for
+                // this water to reach it (no terrain: the sea from far away).
+                let reaches = depth <= 0.0 || l - h_ground <= w.y;
+                if l > NO_WATER_BELOW && h_cam > l && reaches {
                     var t = t_sea;
                     if l != 0.0 {
                         t = sphere_root(l, b, true);
@@ -436,8 +446,9 @@ fn water_fs(in: WaterVertex) -> @location(0) vec4<f32> {
             }
         }
         if t_surface >= FAR && depth > 0.0 && h_ground < water.params.w {
-            let l = water_level(camera + t_ground * ray);
-            if l > NO_WATER_BELOW && h_ground < l && h_cam > l {
+            let w = water_at(camera + t_ground * ray);
+            let l = w.x;
+            if l > NO_WATER_BELOW && h_ground < l && l - h_ground <= w.y && h_cam > l {
                 let t = sphere_root(l, b, true);
                 if t >= 0.0 {
                     t_surface = min(t, t_ground);

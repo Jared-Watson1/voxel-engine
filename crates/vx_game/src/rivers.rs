@@ -1,8 +1,10 @@
 //! River surface strips in the game (D33): the tiles built from the atlas on the startup thread
-//! are uploaded once, placed relative to the render origin like chunks (D23), and culled on the
-//! CPU by distance each frame; the renderer draws the visible ones into the river depth target.
+//! stream to the GPU nearest first within a share of the frame's upload budget, are placed
+//! relative to the render origin like chunks (D23), and culled on the CPU by distance each frame;
+//! the renderer draws the visible ones into the river depth target.
 
 use glam::DVec3;
+use vx_core::Budgets;
 use vx_render::{PoolError, Renderer, RiverMeshHandle, RiverPlacement, RiverVertex};
 use vx_worldgen::RiverTile;
 
@@ -12,8 +14,25 @@ use vx_worldgen::RiverTile;
 pub const RIVER_TILE_CELLS: u32 = 8;
 
 /// River strips draw within this distance of the camera; farther out the carved valleys and the
-/// biome tint show the river systems (a 60 m river is under a pixel beyond about 60 km).
-pub const RIVER_DRAW_DISTANCE_M: f64 = 60_000.0;
+/// biome tint show the river systems. The terrain carves a 60 m river (a 480 m valley) only at
+/// levels whose node spacing resolves the valley, up to level 7, drawn to about 33 km at the
+/// defaults; beyond, a strip would lie under the uncarved ground (M3 review).
+pub const RIVER_DRAW_DISTANCE_M: f64 = 32_000.0;
+
+/// River strip bytes uploaded per frame while the set streams in: a quarter of the frame's upload
+/// budget, so chunk uploads keep the rest (rule 4). About 20 MB of strips at the defaults arrive
+/// in a third of a second.
+pub const RIVER_UPLOAD_BYTES_PER_FRAME: usize = Budgets::UPLOAD_BYTES_PER_FRAME / 4;
+
+/// Orders `tiles` for [`RiverSet::new`]: farthest from `point_m` first, so the set streams the
+/// nearest first. Run on the startup thread with the spawn point.
+pub fn order_for_streaming(tiles: &mut [RiverTile], point_m: DVec3) {
+    tiles.sort_by(|a, b| {
+        let da = (a.origin_m - point_m).length() - a.radius_m;
+        let db = (b.origin_m - point_m).length() - b.radius_m;
+        db.total_cmp(&da)
+    });
+}
 
 struct Placed {
     origin_m: DVec3,
@@ -26,16 +45,35 @@ struct Placed {
 #[derive(Default)]
 pub struct RiverSet {
     tiles: Vec<Placed>,
+    /// Tiles still to upload, the next one last.
+    pending: Vec<RiverTile>,
     upload_failures: usize,
     vertices: usize,
 }
 
 impl RiverSet {
-    /// Uploads every tile (static meshes, once per planet) with placements relative to `origin`.
-    /// A tile the pools cannot hold is counted, not fatal.
-    pub fn upload(tiles: &[RiverTile], origin: DVec3, renderer: &mut Renderer) -> Self {
-        let mut set = Self::default();
-        for tile in tiles {
+    /// A set that streams `tiles` (static meshes, once per planet) to the GPU from the next
+    /// [`RiverSet::update`] on, the last tile first: order them with [`order_for_streaming`].
+    pub fn new(tiles: Vec<RiverTile>) -> Self {
+        Self {
+            pending: tiles,
+            ..Self::default()
+        }
+    }
+
+    /// Uploads pending tiles within [`RIVER_UPLOAD_BYTES_PER_FRAME`] (at least one per frame) with
+    /// placements relative to `origin`. A tile the pools cannot hold is counted, not fatal.
+    fn stream(&mut self, origin: DVec3, renderer: &mut Renderer) {
+        let mut bytes = 0;
+        while let Some(tile) = self.pending.last() {
+            let size = tile.vertices.len() * size_of::<RiverVertex>() + tile.indices.len() * 4;
+            if bytes > 0 && bytes + size > RIVER_UPLOAD_BYTES_PER_FRAME {
+                break;
+            }
+            bytes += size;
+            let Some(tile) = self.pending.pop() else {
+                break;
+            };
             if tile.vertices.is_empty() || tile.indices.is_empty() {
                 continue;
             }
@@ -55,8 +93,8 @@ impl RiverSet {
             };
             match renderer.upload_river_mesh(&vertices, &tile.indices, placement) {
                 Ok(handle) => {
-                    set.vertices += vertices.len();
-                    set.tiles.push(Placed {
+                    self.vertices += vertices.len();
+                    self.tiles.push(Placed {
                         origin_m: tile.origin_m,
                         radius_m: tile.radius_m,
                         handle,
@@ -64,29 +102,39 @@ impl RiverSet {
                     });
                 }
                 Err(e @ (PoolError::VertexPoolFull { .. } | PoolError::IndexPoolFull { .. })) => {
-                    set.upload_failures += 1;
-                    if set.upload_failures == 1 {
+                    self.upload_failures += 1;
+                    if self.upload_failures == 1 {
                         tracing::error!("river tile upload failed: {e}");
                     }
                 }
                 Err(e) => {
-                    set.upload_failures += 1;
+                    self.upload_failures += 1;
                     tracing::error!("river tile upload failed: {e}");
                 }
             }
         }
-        if set.upload_failures > 0 {
-            tracing::error!(
-                "{} of {} river tiles did not fit the river pools",
-                set.upload_failures,
-                tiles.len()
+        if bytes > 0 && self.pending.is_empty() {
+            tracing::info!(
+                "{} river tiles with {} vertices uploaded",
+                self.tiles.len(),
+                self.vertices
             );
+            if self.upload_failures > 0 {
+                tracing::error!(
+                    "{} river tiles did not fit the river pools",
+                    self.upload_failures
+                );
+            }
         }
-        set
     }
 
-    /// Culls by distance and rewrites the placements that changed; `rebased` rewrites every
-    /// offset against the new render origin.
+    /// True once every tile is uploaded (or failed).
+    pub fn is_complete(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Streams pending tiles, culls by distance and rewrites the placements that changed;
+    /// `rebased` rewrites every offset against the new render origin.
     pub fn update(
         &mut self,
         camera_m: DVec3,
@@ -94,6 +142,7 @@ impl RiverSet {
         rebased: bool,
         renderer: &mut Renderer,
     ) {
+        self.stream(origin, renderer);
         for tile in &mut self.tiles {
             let visible =
                 (camera_m - tile.origin_m).length() < tile.radius_m + RIVER_DRAW_DISTANCE_M;
@@ -128,6 +177,7 @@ impl RiverSet {
     }
 
     pub fn release(&mut self, renderer: &mut Renderer) {
+        self.pending.clear();
         for tile in self.tiles.drain(..) {
             renderer.free_river_mesh(tile.handle);
         }

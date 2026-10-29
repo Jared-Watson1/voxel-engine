@@ -176,3 +176,32 @@ fn wave_layers_tile_the_wave_and_time_periods() {
         }
     }
 }
+
+/// The CPU water over the camera matches the cases of `the_level_map_blends_the_nodes_around_a_
+/// direction` (frames.rs), which the GPU draws: node (4, 4) of face 2 at the +Y pole, three
+/// quarters of it and a quarter of node (5, 4) a quarter cell towards +z, nothing on a dry face;
+/// the depth allowance is the plain blend of the four nodes.
+#[test]
+fn the_camera_water_is_the_blend_the_pass_draws() {
+    let cells = 8u32;
+    let edge = (cells + 1) as usize;
+    let mut nodes = vec![[f32::MIN, 0.0]; 6 * edge * edge];
+    for j in 0..edge {
+        for i in 0..edge {
+            nodes[2 * edge * edge + j * edge + i] = match (i, j) {
+                (4, 4) => [10.0, 40.0],
+                (5, 4) => [30.0, 80.0],
+                _ => [-100.0, 0.0],
+            };
+        }
+    }
+    let close = |a: Option<(f64, f64)>, l: f64, d: f64| {
+        a.is_some_and(|(al, ad)| (al - l).abs() < 1.0e-9 && (ad - d).abs() < 1.0e-9)
+    };
+    assert!(close(water_at(&nodes, cells, DVec3::Y * 6.0e5), 10.0, 40.0));
+    let a = 0.0625_f64;
+    let towards_z = DVec3::new(0.0, 1.0, 4.0 * a / (5.0 - a)).normalize();
+    assert!(close(water_at(&nodes, cells, towards_z), 15.0, 50.0));
+    assert_eq!(water_at(&nodes, cells, DVec3::X), None);
+    assert_eq!(water_at(&nodes, 0, DVec3::Y), None);
+}

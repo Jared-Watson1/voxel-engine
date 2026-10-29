@@ -172,7 +172,9 @@ impl FaceGrids {
     }
 
     /// The next mip: half the cells, each node the box filter of the 3 x 3 (edges 2 x 3, corners
-    /// 2 x 2) nodes around its position on the finer grid, ghosts refilled.
+    /// 2 x 2) nodes around its position on the finer grid, the copies of every shared cube edge
+    /// node set to their mean (each face filters alone, so the copies differ and the surface would
+    /// step along the cube edges, rule 6), ghosts refilled.
     pub(crate) fn half(&self) -> FaceGrids {
         let n = self.cells as i32;
         let m = (n / 2).max(1);
@@ -197,6 +199,7 @@ impl FaceGrids {
                 }
             }
         }
+        NodeIdentity::new(m as u32).sync_mean(&mut out.data);
         out.fill_ghosts();
         out
     }
@@ -379,6 +382,23 @@ impl NodeIdentity {
         for &(v, s) in &self.extra {
             let from = self.data_index(self.rep[v as usize] as usize);
             data[self.data_index(s as usize)] = data[from];
+        }
+    }
+
+    /// Sets every slot of every shared node to the mean of the node's copies, in a channel in the
+    /// layout of [`FaceGrids`]; the sum runs in slot order, so the result is deterministic.
+    pub(crate) fn sync_mean(&self, data: &mut [f32]) {
+        for group in self.extra.chunk_by(|a, b| a.0 == b.0) {
+            let rep = self.data_index(self.rep[group[0].0 as usize] as usize);
+            let mut sum = f64::from(data[rep]);
+            for &(_, s) in group {
+                sum += f64::from(data[self.data_index(s as usize)]);
+            }
+            let mean = (sum / (group.len() + 1) as f64) as f32;
+            data[rep] = mean;
+            for &(_, s) in group {
+                data[self.data_index(s as usize)] = mean;
+            }
         }
     }
 }
@@ -933,6 +953,31 @@ mod tests {
             for slot in 0..id.vertex.len() {
                 let rep = id.rep[id.vertex[slot] as usize] as usize;
                 assert_eq!(g.data[id.data_index(slot)], g.data[id.data_index(rep)]);
+            }
+        }
+    }
+
+    #[test]
+    fn every_elevation_mip_agrees_on_the_shared_edge_nodes() {
+        let n = 32u32;
+        let mut g = FaceGrids::new(n, 0.0);
+        // A field that differs per face, so a per face box filter would split the copies.
+        for (k, v) in g.data.iter_mut().enumerate() {
+            *v = (k % 97) as f32 * 10.0;
+        }
+        NodeIdentity::new(n).sync(&mut g.data);
+        let mut mip = g;
+        while mip.cells >= 4 {
+            mip = mip.half();
+            let id = NodeIdentity::new(mip.cells);
+            for slot in 0..id.vertex.len() {
+                let rep = id.rep[id.vertex[slot] as usize] as usize;
+                assert_eq!(
+                    mip.data[id.data_index(slot)],
+                    mip.data[id.data_index(rep)],
+                    "mip of {} cells, slot {slot}",
+                    mip.cells
+                );
             }
         }
     }
