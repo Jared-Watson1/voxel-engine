@@ -741,6 +741,13 @@ impl PostPass {
         self.readback.readout()
     }
 
+    /// Adapts by `dt_s` seconds per frame instead of the wall clock (tests), or by the wall
+    /// clock again with `None`.
+    #[cfg(test)]
+    pub(crate) fn set_adaptation_step(&mut self, dt_s: Option<f32>) {
+        self.dt_override = dt_s;
+    }
+
     /// Compiles new `tonemap.wgsl` source and replaces the pipeline when it builds.
     pub(crate) fn reload(&mut self, device: &wgpu::Device, source: &str) -> Result<(), String> {
         self.tonemap = fullscreen_pipeline(
@@ -1667,7 +1674,8 @@ mod tests {
         }
     }
 
-    /// Nearest f16 for the normal range, infinity above it, NaN kept, subnormals flushed to 0.
+    /// Nearest f16 (subnormals included, as the HDR target stores a night lit at a low
+    /// pre-exposure), infinity above the range, NaN kept, zero below half the smallest subnormal.
     fn f32_to_f16(x: f32) -> u16 {
         let bits = x.to_bits();
         let sign = ((bits >> 16) & 0x8000) as u16;
@@ -1679,7 +1687,15 @@ mod tests {
             return sign | 0x7c00;
         }
         if exponent <= 0 {
-            return sign;
+            if exponent < -10 {
+                return sign;
+            }
+            // The mantissa with its implicit bit, in units of the smallest subnormal (2^-24); a
+            // carry into bit 10 is the smallest normal, encoded by the same bits.
+            let mantissa = (bits & 0x7f_ffff) | 0x80_0000;
+            let shift = (14 - exponent) as u32;
+            let rounded = (mantissa >> shift) + ((mantissa >> (shift - 1)) & 1);
+            return sign | rounded as u16;
         }
         let mantissa = bits & 0x7f_ffff;
         let rounded = (((exponent as u32) << 10) | (mantissa >> 13)) + ((mantissa >> 12) & 1);
@@ -2466,14 +2482,12 @@ mod tests {
         }
     }
 
-    /// The renderer's own frame of a sunlit plane under the sky, 2 km across and 30 m below a
-    /// camera looking along it, as radiance: lit at a fixed 0 EV, so at a pre-exposure of 1
-    /// whether or not the lighting applies it, with the exposure pass's metered target.
-    fn lit_radiance(
+    /// The renderer's passes over a grass plane 2 km across, 30 m below the camera of
+    /// [`plane_frame`].
+    fn plane_passes(
         size: (u32, u32),
-        sun_elevation_deg: f32,
         test: &str,
-    ) -> Option<(Vec<[f32; 4]>, f32)> {
+    ) -> Option<(wgpu::Device, wgpu::Queue, crate::FramePasses)> {
         use vx_core::{PackedVertex, VertexAttributes};
         let (device, queue, mut passes) = frame_passes(size, test)?;
         let vertex = |x: f32, z: f32| {
@@ -2510,18 +2524,43 @@ mod tests {
                 },
             )
             .expect("upload");
-        let display = display_target(&device, size);
-        let view = display.create_view(&Default::default());
+        Some((device, queue, passes))
+    }
+
+    /// The camera over the plane of [`plane_passes`] on the 600 km planet, looking along it, with
+    /// the sun `sun_elevation_deg` up.
+    fn plane_frame(size: (u32, u32), sun_elevation_deg: f32) -> FrameInput<'static> {
         let e = sun_elevation_deg.to_radians();
         let sun = Vec3::new(0.5 * e.cos(), e.sin(), 0.85 * e.cos());
         let forward = Vec3::new(0.0, -0.12, -1.0);
-        let mut frame = frame_input(600_000.0, 30.0, sun, forward, size.0, size.1);
-        frame.exposure = ExposureControl::Fixed { ev: 0.0 };
-        // The static LUTs settle over the first two frames; the fourth has parity 1.
+        frame_input(600_000.0, 30.0, sun, forward, size.0, size.1)
+    }
+
+    /// The renderer's own frame of a sunlit plane under the sky, 2 km across and 30 m below a
+    /// camera looking along it, as radiance: lit at a fixed `ev` (the pre-exposure that keeps a
+    /// night out of the f16 subnormals, D41) and divided by it, with the exposure pass's metered
+    /// target.
+    fn lit_radiance(
+        size: (u32, u32),
+        sun_elevation_deg: f32,
+        ev: f32,
+        test: &str,
+    ) -> Option<(Vec<[f32; 4]>, f32)> {
+        let (device, queue, mut passes) = plane_passes(size, test)?;
+        let display = display_target(&device, size);
+        let view = display.create_view(&Default::default());
+        let mut frame = plane_frame(size, sun_elevation_deg);
+        frame.exposure = ExposureControl::Fixed { ev };
+        // The static LUTs settle over the first two frames, the second and later frames are lit
+        // at `2^ev`, and the fourth has parity 1.
         for _ in 0..4 {
             encode_frame(&device, &queue, &mut passes, &frame, &view);
         }
-        let hdr = read_rgba16(&device, &queue, passes.targets.hdr.texture(), 0);
+        let unscale = (-ev).exp2();
+        let hdr = read_rgba16(&device, &queue, passes.targets.hdr.texture(), 0)
+            .into_iter()
+            .map(|t| [t[0] * unscale, t[1] * unscale, t[2] * unscale, t[3]])
+            .collect();
         let target = read_exposure(&device, &queue, &passes.post.exposure[1]).target_ev;
         Some((hdr, target))
     }
@@ -2562,10 +2601,10 @@ mod tests {
     fn the_exposure_adapts_between_noon_and_night_inside_the_clamp() {
         let size = (320, 180);
         let test = "the_exposure_adapts_between_noon_and_night_inside_the_clamp";
-        let Some((noon, noon_ev)) = lit_radiance(size, 60.0, test) else {
+        let Some((noon, noon_ev)) = lit_radiance(size, 60.0, 0.0, test) else {
             return;
         };
-        let (night, night_ev) = lit_radiance(size, -30.0, test).expect("the same adapter");
+        let (night, night_ev) = lit_radiance(size, -30.0, 14.0, test).expect("the same adapter");
         let p = LightingParams::default();
         let range = p.exposure_range_ev[0] as f32..=p.exposure_range_ev[1] as f32;
         eprintln!("metered: noon {noon_ev:+.2} EV, night {night_ev:+.2} EV");
@@ -2616,6 +2655,69 @@ mod tests {
         );
         // Adapted, the night reads darker than the noon but not black.
         assert!(night_display < noon_display && night_display > 0.01);
+    }
+
+    /// A moonlit night at the real scale through the whole frame (D41, D43): the plane of
+    /// [`plane_passes`] under a full moon 40 degrees up with the sun 30 degrees down, the moon
+    /// the dominant light, the night floor at `AtmosphereParams::night_radiance`, the automatic
+    /// exposure adapted over 40 frames of one second. The metered exposure stays inside the
+    /// range, and the moonlit plane reads on the display, brighter than the sky's floor alone.
+    #[test]
+    fn a_moonlit_night_meters_inside_the_range_and_reads() {
+        let size = (320, 180);
+        let test = "a_moonlit_night_meters_inside_the_range_and_reads";
+        let display_of = |moon: Option<crate::MoonLight>| {
+            let (device, queue, mut passes) = plane_passes(size, test)?;
+            let display = display_target(&device, size);
+            let view = display.create_view(&Default::default());
+            let mut frame = plane_frame(size, -30.0);
+            frame.moon = moon;
+            frame.exposure = ExposureControl::Auto { bias_ev: 0.0 };
+            passes.post.set_adaptation_step(Some(1.0));
+            // An even count: the last frame has parity 1 and writes buffer 1.
+            for _ in 0..40 {
+                encode_frame(&device, &queue, &mut passes, &frame, &view);
+            }
+            let state = read_exposure(&device, &queue, &passes.post.exposure[1]);
+            let rgba = read_rgba8(&device, &queue, &display);
+            // The plane fills the lower half of the view.
+            let lower = &rgba[rgba.len() / 2..];
+            let green = lower.chunks_exact(4).map(|p| f32::from(p[1])).sum::<f32>()
+                / (lower.len() / 4) as f32;
+            Some((state, green))
+        };
+        let moon_direction = Vec3::new(-0.3, 0.643, -0.7).normalize();
+        let full_moon = crate::MoonLight {
+            centre_m: moon_direction * 3.8e8,
+            radius_m: 1.7e6,
+            albedo: 0.12,
+            illuminance: Vec3::splat(2.2e-5),
+            phase_angle_rad: 0.0,
+            light_blend: 1.0,
+        };
+        let Some((moonlit, moonlit_green)) = display_of(Some(full_moon)) else {
+            return;
+        };
+        let (moonless, moonless_green) = display_of(None).expect("the same adapter");
+        let p = LightingParams::default();
+        let range = p.exposure_range_ev[0] as f32..=p.exposure_range_ev[1] as f32;
+        eprintln!(
+            "moonlit night: metered {:+.2} EV, adapted {:+.2} EV, plane green {moonlit_green:.1}; \
+             moonless: metered {:+.2} EV, plane green {moonless_green:.1}",
+            moonlit.target_ev, moonlit.ev, moonless.target_ev
+        );
+        assert!(range.contains(&moonlit.target_ev) && range.contains(&moonless.target_ev));
+        assert!((moonlit.ev - moonlit.target_ev).abs() < 0.05, "{moonlit:?}");
+        assert!(
+            moonlit.target_ev < moonless.target_ev,
+            "the moon lowers the exposure"
+        );
+        // sRGB levels of 255: the moonlit grass reads, and above the moonless floor.
+        assert!(moonlit_green > 20.0, "moonlit plane {moonlit_green}");
+        assert!(
+            moonlit_green > moonless_green,
+            "{moonlit_green} {moonless_green}"
+        );
     }
 
     #[test]

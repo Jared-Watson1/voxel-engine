@@ -49,7 +49,8 @@ struct View {
     sun_illuminance: vec4<f32>,
     // xyz: moon centre relative to the camera. w: moon radius, 0 when there is no moon.
     moon: vec4<f32>,
-    // rgb: night sky radiance floor. w: moon albedo.
+    // rgb: zero, unused (the night sky's radiance is `AtmosphereFrame::night_radiance`). w: moon
+    // albedo.
     night: vec4<f32>,
     // x, y: render target size in pixels. z: sky ambient scale. w: angular size of a froxel.
     params: vec4<f32>,
@@ -91,7 +92,7 @@ struct AtmosphereFrame {
     // w: unused.
     second_illuminance: vec4<f32>,
     // rgb: the night sky's radiance per unit sun illuminance (`AtmosphereParams::night_radiance`,
-    // D41, D44), the physical successor of `View::night`. w: unused.
+    // D41, D44): the night floor of the sky, the terrain and the water. w: unused.
     night_radiance: vec4<f32>,
 };
 

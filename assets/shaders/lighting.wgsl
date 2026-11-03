@@ -317,10 +317,10 @@ fn sky_shapes(n: vec3<f32>, r: vec3<f32>, up: vec3<f32>, sky: SkyFrame) -> SkySh
 // shadow light is negligible beside the other, so both take it), through the BRDF; the sky
 // ambient with the sky's directional shape, the ground bounce on the lower hemisphere of the
 // normal and the specular sky ambient, all three times the ambient occlusion `ao` and the cavity
-// (never the direct light, D39, D40); and the night floor. The sky irradiance and the ground the
-// bounce sees add the moon's share by `second_light_weight` (D43, additive), as the sky view and
-// SH do, so moon shadowed ground is filled by the moonlit sky; at weight 0 the terms are skipped
-// and the result is the sun's alone, bit for bit.
+// (never the direct light, D39, D40); and the night floor (`night_radiance`, D41). The sky
+// irradiance and the ground the bounce sees add the moon's share by `second_light_weight` (D43,
+// additive), as the sky view and SH do, so moon shadowed ground is filled by the moonlit sky; at
+// weight 0 the terms are skipped and the result is the sun's alone, bit for bit.
 fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial, vis: f32, ao: f32, sky: SkyFrame) -> vec3<f32> {
     let r = max(length(p), bottom_radius() + ground_offset());
     let up = normalize(p);
@@ -371,7 +371,7 @@ fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial
         radiance += env * (env_brdf(F0_DIELECTRIC, m.roughness, n_v) * specular_occlusion(n_v, occlusion, m.roughness));
     }
 
-    return radiance + m.albedo * frame.night.rgb * hemisphere;
+    return radiance + m.albedo * atmosphere_frame.night_radiance.rgb * hemisphere;
 }
 
 // How wet the terrain is at `h_ground` above the mean radius (D39): in a band up to `WET_BAND_M`
@@ -699,5 +699,5 @@ fn sky_radiance(
     let lowest_m = length(camera + t_lowest * ray) - bottom_radius();
     let fade = 1.0 - smoothstep(0.5 * depth_m, depth_m, lowest_m);
     let glow = clamp(path / depth_m, 0.0, 1.0) * fade;
-    return sky + view_transmittance * behind + frame.night.rgb * glow;
+    return sky + view_transmittance * behind + atmosphere_frame.night_radiance.rgb * glow;
 }

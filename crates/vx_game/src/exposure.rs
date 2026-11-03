@@ -15,8 +15,8 @@ const KEY_LIMIT_EV: f32 = 20.0;
 /// capture.
 const SETTLED_EV: f32 = 0.1;
 /// Longest an automated run with `--auto-exposure` waits for the exposure to settle after the
-/// warm up, in seconds: a 3 s darkening time constant needs about 12 s from 0 EV to a night
-/// under the old night floor.
+/// warm up, in seconds: a 3 s darkening time constant needs about 15 s from 0 EV to within
+/// 0.1 EV of a night at the top of the range (14 EV).
 pub const SETTLE_TIMEOUT_S: f64 = 30.0;
 
 /// The mode and the stops the player or the command line chose, and whether bloom is drawn.

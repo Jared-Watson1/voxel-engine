@@ -268,7 +268,7 @@ fn lambert(albedo: vec3<f32>, n: vec3<f32>, up: vec3<f32>, light: SurfaceLight) 
     if frame.moon.w > 0.0 {
         irradiance += light.moon * max(dot(n, light.moon_direction), 0.0);
     }
-    return albedo / PI * irradiance + albedo * frame.night.rgb * hemisphere;
+    return albedo / PI * irradiance + albedo * atmosphere_frame.night_radiance.rgb * hemisphere;
 }
 
 // The sky view LUT along `dir` above the horizon, as `sky_view_radiance` in lighting.wgsl with the
@@ -315,7 +315,7 @@ fn sky_reflection(dir: vec3<f32>, light: SurfaceLight, fresnel: f32) -> vec3<f32
         }
         radiance = mix(radiance, lut, detail);
     }
-    return radiance + frame.night.rgb;
+    return radiance + atmosphere_frame.night_radiance.rgb;
 }
 
 // Schlick's approximation of the Fresnel reflectance for the cosine `c`.

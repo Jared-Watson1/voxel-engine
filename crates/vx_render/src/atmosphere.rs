@@ -49,18 +49,6 @@ const SKY_SH_ROWS_BYTES: u64 = SKY_VIEW_SIZE[1] as u64 * 9 * 16;
 #[cfg(test)]
 pub(crate) const TRANSMITTANCE_STEPS: u32 = 128;
 
-/// Night floor: radiance of a uniform dim blue sky added to the sky and, as irradiance, to the
-/// terrain, per unit of sun illuminance. Starlight and airglow are about 1e-8 of daylight and
-/// moonlight about 1e-6, invisible at a fixed exposure, so this floor stands in for the adapted
-/// eye (with the bluish cast of scotopic vision) until auto exposure exists. Artistic, not
-/// physical: about a sixth of the noon zenith's blue, the least that survives the toe of the
-/// tonemap as a dark navy sky over near black terrain at an exposure of 0 EV. To be replaced by
-/// `AtmosphereParams::night_radiance` (D41): that reaches the GPU in
-/// [`AtmosphereFrame::night_radiance`], but the lighting, the water and the sky still read only
-/// this constant (`View::night`), so the parameter changes nothing until the switch, which waits
-/// for the night screenshot's tuning.
-pub(crate) const NIGHT_SKY_RADIANCE: [f32; 3] = [0.0012, 0.0020, 0.0045];
-
 /// Matches `struct Atmosphere` in `assets/shaders/atmosphere.wgsl` (engineering rule 9).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -101,7 +89,9 @@ pub(crate) struct AtmosphereFrame {
     /// w: unused.
     pub second_illuminance: [f32; 4],
     /// rgb: the night sky's radiance per unit sun illuminance,
-    /// `AtmosphereParams::night_radiance` (D41, D44). w: unused.
+    /// `AtmosphereParams::night_radiance` (D41, D44): the floor the lighting adds to the sky (as
+    /// airglow along the ray), the terrain and the water, which the exposure adapts to at night.
+    /// w: unused.
     pub night_radiance: [f32; 4],
 }
 
@@ -145,7 +135,8 @@ pub(crate) struct ViewUniform {
     pub sun_illuminance: [f32; 4],
     /// xyz: moon centre relative to the camera in metres. w: radius, 0 without a moon.
     pub moon: [f32; 4],
-    /// rgb: night sky radiance floor. w: moon albedo.
+    /// rgb: zero, unused since the night floor moved to [`AtmosphereFrame::night_radiance`]
+    /// (D41); kept so the 224 byte layout stays frozen. w: moon albedo.
     pub night: [f32; 4],
     /// x, y: target size in pixels. z: sky ambient scale. w: angular size of a froxel in
     /// radians (the larger of its width and height).
@@ -192,7 +183,6 @@ impl ViewUniform {
             ),
             None => ([0.0; 4], 0.0, [0.0; 4]),
         };
-        let [nr, ng, nb] = NIGHT_SKY_RADIANCE;
         let rotation = frame.night.celestial_to_body;
         Self {
             inv_view_proj: frame.view_proj.inverse().to_cols_array_2d(),
@@ -207,7 +197,7 @@ impl ViewUniform {
                 .to_array(),
             sun_illuminance: frame.sun.illuminance.extend(0.0).to_array(),
             moon,
-            night: [nr, ng, nb, albedo],
+            night: [0.0, 0.0, 0.0, albedo],
             params: [
                 width as f32,
                 height as f32,
@@ -2413,7 +2403,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         );
         assert!(ground[1] > 40, "grass is lit: {ground:?}");
 
-        let night = ground_view(h.width, h.height, -30.0, forward);
+        // The night floor is the physical `night_radiance` (D41), so the night reads at the top
+        // of the exposure range rather than at the noon exposure.
+        let mut night = ground_view(h.width, h.height, -30.0, forward);
+        night.exposure = crate::ExposureControl::Fixed { ev: 14.0 };
         h.render(&night, Surface::Sphere);
         let display = h.read_display();
         let sky = [display[8], display[9], display[10]];
