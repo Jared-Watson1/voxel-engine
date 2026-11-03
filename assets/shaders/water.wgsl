@@ -225,27 +225,49 @@ fn waves_at(q: vec3<f32>, distance: f32, cos_incidence: f32) -> vec4<f32> {
     return vec4<f32>((w0.xyz + w1.xyz) * calm, 0.5 * (w0.w + w1.w));
 }
 
-// Light at a point of the water at radius `r` with sun zenith cosine `mu_sun`, as the terms of
-// `surface_radiance` in lighting.wgsl: the sun through the atmosphere (its visibility applied by
-// the caller) and the sky irradiance on a horizontal surface.
+// Light at a point of the water at radius `r` with unit up `up`, as the terms of
+// `surface_radiance` in lighting.wgsl: the sun and the moon (D43) through the atmosphere on
+// surfaces facing them (their visibility applied by the caller), and the sky irradiance on a
+// horizontal surface with the moon's share by `second_light_weight`. Without a moon and at weight
+// 0 the moon's terms are skipped.
 struct SurfaceLight {
     sun: vec3<f32>,
     sky: vec3<f32>,
+    // Zero without a moon in the sky.
+    moon: vec3<f32>,
+    // Unit direction towards the moon.
+    moon_direction: vec3<f32>,
 };
 
-fn surface_light(r: f32, mu_sun: f32) -> SurfaceLight {
+fn surface_light(r: f32, up: vec3<f32>) -> SurfaceLight {
     let e_sun = frame.sun_illuminance.rgb;
+    let mu_sun = dot(up, frame.sun_direction.xyz);
     var light: SurfaceLight;
     light.sun = e_sun * transmittance_to_top(r, mu_sun) * planet_shadow(r, mu_sun);
     light.sky = sky_irradiance(r, mu_sun) * e_sun * frame.params.z;
+    light.moon = vec3<f32>(0.0);
+    light.moon_direction = up;
+    if frame.moon.w > 0.0 {
+        light.moon_direction = normalize(frame.moon.xyz);
+        light.moon = moon_light(up * r, light.moon_direction);
+    }
+    let blend = second_light_weight();
+    if blend > 0.0 {
+        let second = atmosphere_frame.second_light.xyz;
+        light.sky += sky_irradiance(r, dot(up, second)) * atmosphere_frame.second_illuminance.rgb * blend * frame.params.z;
+    }
     return light;
 }
 
 // Radiance of a Lambert surface of `albedo` facing `n` under `light` at the point whose up is
-// `up`: direct sun, the sky on the upper hemisphere of the normal and the night floor.
+// `up`: the direct sun and moon, the sky on the upper hemisphere of the normal and the night
+// floor.
 fn lambert(albedo: vec3<f32>, n: vec3<f32>, up: vec3<f32>, light: SurfaceLight) -> vec3<f32> {
     let hemisphere = 0.5 + 0.5 * dot(n, up);
-    let irradiance = light.sun * max(dot(n, frame.sun_direction.xyz), 0.0) + light.sky * hemisphere;
+    var irradiance = light.sun * max(dot(n, frame.sun_direction.xyz), 0.0) + light.sky * hemisphere;
+    if frame.moon.w > 0.0 {
+        irradiance += light.moon * max(dot(n, light.moon_direction), 0.0);
+    }
     return albedo / PI * irradiance + albedo * frame.night.rgb * hemisphere;
 }
 
@@ -274,16 +296,24 @@ const REFLECTION_DETAIL_FROM: f32 = 0.04;
 const REFLECTION_DETAIL_TO: f32 = 0.1;
 
 // Sky radiance the water reflects along `dir` with the Fresnel reflectance `fresnel`, the mean
-// sky radiance over the water (its irradiance over pi) or the sky view LUT. The LUT holds the
-// sky seen from the camera, which stands for the sky over the water while the camera is low;
-// higher up the reflection stays the mean sky, so the sea seen from orbit does not reflect space.
+// sky radiance over the water (its irradiance over pi) or the sky view LUTs, the second light's
+// by `second_light_weight` (D43). The LUTs hold the sky seen from the camera, which stands for
+// the sky over the water while the camera is low; higher up the reflection stays the mean sky,
+// so the sea seen from orbit does not reflect space.
 fn sky_reflection(dir: vec3<f32>, light: SurfaceLight, fresnel: f32) -> vec3<f32> {
     let height = water.view.y;
     let low = 1.0 - smoothstep(REFLECTION_LUT_BELOW * height, REFLECTION_MEAN_ABOVE * height, water.camera.w);
     let detail = low * smoothstep(REFLECTION_DETAIL_FROM, REFLECTION_DETAIL_TO, fresnel);
     var radiance = light.sky / PI;
     if detail > 0.0 {
-        radiance = mix(radiance, sky_lut(dir) * frame.sun_illuminance.rgb, detail);
+        var lut = sky_lut(dir) * frame.sun_illuminance.rgb;
+        let blend = second_light_weight();
+        if blend > 0.0 {
+            let camera = lift_above_ground(frame.camera.xyz);
+            let second = sky_view_lookup(sky_view_lut_second, camera, dir, atmosphere_frame.second_light.xyz, false);
+            lut += second * atmosphere_frame.second_illuminance.rgb * blend;
+        }
+        radiance = mix(radiance, lut, detail);
     }
     return radiance + frame.night.rgb;
 }
@@ -296,13 +326,22 @@ fn schlick(c: f32) -> f32 {
     return f0 + (1.0 - f0) * (m2 * m2 * m);
 }
 
+// The glint's lobe for a light from unit `l` at the cosine `n_l` with the wave normal `n`, seen
+// from unit `v`: normalised Blinn-Phong with Schlick's Fresnel.
+fn glint(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, n_l: f32) -> f32 {
+    let half_vector = normalize(l + v);
+    let shininess = water.waves.w;
+    return schlick(dot(v, half_vector)) * (shininess + 8.0) / (8.0 * PI)
+        * pow(max(dot(n, half_vector), 0.0), shininess) * n_l;
+}
+
 // The view from under the water at the camera's own direction over `lit`, the radiance the
 // lighting computed for the pixel as if in air: the bottom, or the surface from below, through
 // the water with the same absorption and no Fresnel. Inside Snell's window the surface shows what
 // is above it, dimmed; outside it mirrors the water.
 fn under_water(lit: vec3<f32>, ray: vec3<f32>, b: f32, t_ground: f32, camera_level: f32) -> vec3<f32> {
     let up = normalize(frame.camera.xyz);
-    let light = surface_light(bottom_radius() + camera_level, dot(up, frame.sun_direction.xyz));
+    let light = surface_light(bottom_radius() + camera_level, up);
     // The water's own light at the camera's depth: the light over the surface, dimmed on the way
     // down.
     let below = max(camera_level - water.camera.w, 0.0);
@@ -419,8 +458,11 @@ fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> W
     let p = frame.camera.xyz + hit.t * ray;
     let up = normalize(p);
     let sun = frame.sun_direction.xyz;
-    var light = surface_light(bottom_radius() + max(hit.level, ground_offset()), dot(up, sun));
-    light.sun *= sun_visibility(hit.t * ray, up, hit.t);
+    var light = surface_light(bottom_radius() + max(hit.level, ground_offset()), up);
+    // The shadow light's visibility, which both lights take, as on the terrain.
+    let visibility = sun_visibility(hit.t * ray, up, hit.t);
+    light.sun *= visibility;
+    light.moon *= visibility;
 
     var path = DEEP_M;
     var depth_m = DEEP_M;
@@ -441,10 +483,11 @@ fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> W
     var surface = fresnel * sky_reflection(reflected, light, fresnel);
     let sun_n = dot(n, sun);
     if sun_n > 0.0 {
-        let half_vector = normalize(sun + v);
-        let shininess = water.waves.w;
-        surface += light.sun * (schlick(dot(v, half_vector)) * (shininess + 8.0) / (8.0 * PI)
-            * pow(max(dot(n, half_vector), 0.0), shininess) * sun_n);
+        surface += light.sun * glint(n, v, sun, sun_n);
+    }
+    let moon_n = dot(n, light.moon_direction);
+    if frame.moon.w > 0.0 && moon_n > 0.0 {
+        surface += light.moon * glint(n, v, light.moon_direction, moon_n);
     }
 
     // The bottom fades with the shallow absorption while the water's own colour builds up with

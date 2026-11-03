@@ -2254,6 +2254,76 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
         pub(crate) fn read_hdr(&self) -> Vec<[f32; 4]> {
             read_lut(&self.device, &self.queue, &self.targets.hdr)
         }
+
+        /// The G-buffer normals of the last frame (xyz, zero where the sky shows), read by a
+        /// compute pass (the G-buffer targets are not copyable).
+        pub(crate) fn read_normals(&self) -> Vec<[f32; 4]> {
+            const SOURCE: &str = r"
+@group(0) @binding(0) var normal: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<vec4<f32>>;
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(normal);
+    if id.x < size.x && id.y < size.y {
+        out[id.y * size.x + id.x] = textureLoad(normal, id.xy, 0);
+    }
+}
+";
+            let device = &self.device;
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("normal readback"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SOURCE)),
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("normal readback"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            let bytes = u64::from(self.width * self.height) * 16;
+            let out = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("normal readback out"),
+                size: bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("normal readback"),
+                size: bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("normal readback"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&self.targets.normal),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: out.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+            }
+            encoder.copy_buffer_to_buffer(&out, 0, &readback, 0, bytes);
+            self.queue.submit([encoder.finish()]);
+            readback.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+            bytemuck::pod_collect_to_vec(&readback.get_mapped_range(..).expect("mapped"))
+        }
     }
 
     /// Ground at 30 m, sky and terrain, sun 50 degrees up behind the right shoulder.

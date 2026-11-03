@@ -667,7 +667,13 @@ fn show(t: Option<Times>) -> String {
 /// A frame whose render origin is on the sea level at the north pole, with the camera at `camera`
 /// relative to it (y is the altitude to within the curvature), so terrain placed relative to the
 /// origin keeps its altitude whatever the camera does.
-fn sea_frame(camera: Vec3, sun: Vec3, forward: Vec3, w: u32, h: u32) -> FrameInput<'static> {
+pub(crate) fn sea_frame(
+    camera: Vec3,
+    sun: Vec3,
+    forward: Vec3,
+    w: u32,
+    h: u32,
+) -> FrameInput<'static> {
     let mut f = enabled(&frame_input(RADIUS_M, camera.y, sun, forward, w, h));
     f.camera_offset_m = camera;
     f.planet.centre_m = -(Vec3::new(0.0, RADIUS_M, 0.0) + camera);
@@ -686,7 +692,7 @@ fn beach_height(x: f32, z: f32) -> f32 {
 }
 
 /// The beach as four chunks of 256 m around the origin, sand under 1 m and grass above.
-fn beach(s: &mut Scene) {
+pub(crate) fn beach(s: &mut Scene) {
     for (cx, cz) in [(-256.0, -256.0), (0.0, -256.0), (-256.0, 0.0), (0.0, 0.0)] {
         s.terrain(
             Vec3::new(cx, 0.0, cz),
@@ -1091,8 +1097,9 @@ fn water_cost_breakdown() {
         (
             "no surface light",
             cut(
-                "fn surface_light(r: f32, mu_sun: f32) -> SurfaceLight {",
-                "var l: SurfaceLight; l.sun = vec3<f32>(1.0); l.sky = vec3<f32>(0.2); return l;",
+                "fn surface_light(r: f32, up: vec3<f32>) -> SurfaceLight {",
+                "var l: SurfaceLight; l.sun = vec3<f32>(1.0); l.sky = vec3<f32>(0.2); \
+                 l.moon = vec3<f32>(0.0); l.moon_direction = up; return l;",
             ),
         ),
     ];

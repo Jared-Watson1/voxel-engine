@@ -13,14 +13,15 @@
 // material model of D39 from the G-buffer (albedo and GGX roughness, normal and cavity): the sun
 // and the moon through a Lambert diffuse and a GGX specular lobe, the sun through the
 // transmittance at the pixel's altitude and sun angle; the directional sky ambient (the sky SH's
-// shape scaled by the irradiance LUT), the ground bounce and the specular sky ambient, all three
-// under the ambient occlusion and the cavity; the night floor; and a wet band just above the
-// water. Where the pixel lies under the water the water surface is shaded over the terrain
-// radiance, and the aerial perspective from the froxel volume is applied once, at the water
-// surface or the terrain. A per pixel march replaces the LUTs where
-// they fall short: surfaces beyond the froxel range, and from outside the atmosphere a planet
-// small on screen (a sharp limb over few pixels) and the rim of the froxels. Positions are camera
-// relative (D4); the camera's position relative to the planet centre comes from the uniform.
+// shape scaled by the irradiance LUT for the sun plus the moon by its weight, D43), the ground
+// bounce and the specular sky ambient, all three under the ambient occlusion and the cavity; the
+// night floor; and a wet band just above the water. Where the pixel lies under the water the
+// water surface is shaded over the terrain radiance, and the aerial perspective from the froxel
+// volume is applied once, at the water surface or the terrain. A per pixel march replaces the
+// LUTs where they fall short: surfaces beyond the froxel range, and from outside the atmosphere
+// a planet small on screen (a sharp limb over few pixels) and the rim of the froxels. Positions
+// are camera relative (D4); the camera's position relative to the planet centre comes from the
+// uniform.
 //
 // Group 3 (frozen at the M4 interface commit): 0 shadow array, 1 its comparison sampler, 2 far
 // shadow map, 3 AO, 4 water uniform, 5 river depth, 6 water level map, 7 its sampler, 8 wave
@@ -316,7 +317,10 @@ fn sky_shapes(n: vec3<f32>, r: vec3<f32>, up: vec3<f32>, sky: SkyFrame) -> SkySh
 // shadow light is negligible beside the other, so both take it), through the BRDF; the sky
 // ambient with the sky's directional shape, the ground bounce on the lower hemisphere of the
 // normal and the specular sky ambient, all three times the ambient occlusion `ao` and the cavity
-// (never the direct light, D39, D40); and the night floor.
+// (never the direct light, D39, D40); and the night floor. The sky irradiance and the ground the
+// bounce sees add the moon's share by `second_light_weight` (D43, additive), as the sky view and
+// SH do, so moon shadowed ground is filled by the moonlit sky; at weight 0 the terms are skipped
+// and the result is the sun's alone, bit for bit.
 fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial, vis: f32, ao: f32, sky: SkyFrame) -> vec3<f32> {
     let r = max(length(p), bottom_radius() + ground_offset());
     let up = normalize(p);
@@ -332,9 +336,16 @@ fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial
         }
     }
 
-    let e_horizontal = sky_irradiance(r, mu_sun) * e_sun * frame.params.z;
+    var e_horizontal = sky_irradiance(r, mu_sun) * e_sun * frame.params.z;
+    var ground_irradiance = e_sun * sun_transmittance * max(mu_sun, 0.0);
+    let blend = second_light_weight();
+    if blend > 0.0 {
+        let second = atmosphere_frame.second_light.xyz;
+        e_horizontal += sky_irradiance(r, dot(up, second)) * atmosphere_frame.second_illuminance.rgb * blend * frame.params.z;
+        ground_irradiance += moon_light(p, up) * blend;
+    }
     let hemisphere = 0.5 + 0.5 * dot(n, up);
-    let ground_irradiance = e_horizontal + e_sun * sun_transmittance * max(mu_sun, 0.0);
+    ground_irradiance = e_horizontal + ground_irradiance;
     let bounce = atmosphere.ground.rgb * ground_irradiance * (1.0 - hemisphere);
     let occlusion = ao * (1.0 - m.cavity);
     // Reflected rays under the horizon are lifted onto it.
@@ -347,14 +358,14 @@ fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial
     radiance += m.albedo / PI * (e_horizontal * shapes.n + bounce) * occlusion;
 
     // The sky the GGX lobe reflects: the mean sky radiance over the hemisphere around the
-    // reflected ray (its irradiance over pi), sharpening to the sky view LUT along the ray for
-    // smooth surfaces seen from a low camera.
+    // reflected ray (its irradiance over pi), sharpening to the sky view LUTs of both lights
+    // along the ray for smooth surfaces seen from a low camera.
     if m.glossy {
         let n_v = max(dot(n, v), 1.0e-4);
         var env = e_horizontal * shapes.r / PI;
         let sharp = sky.sharp * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, m.roughness));
         if sharp > 0.0 {
-            let lut = sky_view_radiance(sky.lut_camera, rotate_onto(reflected, up, sky.up), false) * e_sun * frame.params.z;
+            let lut = sky_view_lights(sky_view_lut, sky.lut_camera, rotate_onto(reflected, up, sky.up), false) * frame.params.z;
             env = mix(env, lut, sharp);
         }
         radiance += env * (env_brdf(F0_DIELECTRIC, m.roughness, n_v) * specular_occlusion(n_v, occlusion, m.roughness));

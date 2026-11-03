@@ -1,9 +1,13 @@
 //! Night preview images (D43): `VX_PREVIEW_DIR=<dir> cargo test -p vx_render night_preview --
-//! --ignored` writes binary PPMs of a moonlit night on the 600 km planet, its night side from
-//! orbit and the moon's phases close up. The night views take the moon as the dominant light
-//! (`MoonLight::light_blend` 1, as the game sets it once the sun is 18 degrees down), so the
-//! sky, the froxels and the marches add the moon's LUT pair to the sun's (D43, additive); the
-//! `sunluts` views repeat two of them with the sun's LUTs alone (a blend of 0) for comparison.
+//! --ignored --nocapture` writes binary PPMs of a moonlit night on the 600 km planet, the moon low
+//! over the sea of the water tests' beach, its night side from orbit and the moon's phases close
+//! up, and prints the bands the night look is judged by: the terrain turned from the moon (lit
+//! only by the sky fill, the bounce and the night floor) against the terrain facing it, and the
+//! sea under the moon (its glint path) against the sea beside it. The night views take the moon
+//! as the dominant light (`MoonLight::light_blend` 1, as the game sets it once the sun is 18
+//! degrees down), so the sky, the froxels, the marches and the sky irradiance add the moon's to
+//! the sun's (D43, additive); the `sunluts` views repeat three of them with the sun's LUTs alone
+//! (a blend of 0) for comparison.
 //!
 //! The harness runs no exposure pass, so the HDR target holds radiance at a pre-exposure of 1,
 //! where a moonlit night (about 2e-6) sits in f16 subnormals, and the lighting still adds the M3
@@ -14,6 +18,7 @@
 
 use super::*;
 use crate::ExposureControl;
+use crate::water::tests::frames::{Scene, beach, sea_frame};
 
 /// Stops added to every light and taken off the exposure: the M3 floor's green (2.0e-3) over
 /// the default `night_radiance` green (1.33e-6) is about 2^10.5.
@@ -29,6 +34,46 @@ fn scaled(mut frame: FrameInput<'static>, ev: f32) -> FrameInput<'static> {
         ev: ev - LIGHT_STOPS,
     };
     frame
+}
+
+/// Mean sRGB and count of the display pixels by the cosine of their G-buffer normal with unit
+/// `moon`: at most 0 (turned from the moon, its shadow on the terrain: no direct moonlight), up
+/// to 0.3 (grazing), above 0.3 (facing it); sky pixels (a zero normal) are left out.
+fn moon_bands(rgba: &[u8], normals: &[[f32; 4]], moon: Vec3) -> [([f32; 3], usize); 3] {
+    let mut sums = [([0.0f32; 3], 0usize); 3];
+    for (px, n) in rgba.chunks_exact(4).zip(normals) {
+        let n = Vec3::new(n[0], n[1], n[2]);
+        if n.length_squared() < 0.25 {
+            continue;
+        }
+        let facing = n.normalize().dot(moon);
+        let band = if facing <= 0.0 {
+            0
+        } else if facing <= 0.3 {
+            1
+        } else {
+            2
+        };
+        for (sum, &value) in sums[band].0.iter_mut().zip(px) {
+            *sum += f32::from(value);
+        }
+        sums[band].1 += 1;
+    }
+    sums.map(|(sum, count)| (sum.map(|c| c / count.max(1) as f32), count))
+}
+
+/// Mean sRGB of `rgb` over the pixels `x0..x1` by `y0..y1` of a `width` wide image.
+fn box_mean(rgb: &[[u8; 3]], width: u32, (x0, x1): (u32, u32), (y0, y1): (u32, u32)) -> [f32; 3] {
+    let mut sum = [0.0f32; 3];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            for (total, &value) in sum.iter_mut().zip(&rgb[(y * width + x) as usize]) {
+                *total += f32::from(value);
+            }
+        }
+    }
+    let n = ((x1 - x0) * (y1 - y0)) as f32;
+    sum.map(|c| c / n)
 }
 
 fn write_ppm(dir: &str, name: &str, (w, h): (u32, u32), rgba: &[u8]) {
@@ -135,6 +180,80 @@ fn night_preview() {
         // Two frames, so the static LUTs after the parameter change are both done.
         h.render(frame, *surface);
         h.render(frame, *surface);
-        write_ppm(&dir, name, size, &h.read_display());
+        let rgba = h.read_display();
+        if name.starts_with("night-ground") {
+            let [(away, n_away), (grazing, n_grazing), (facing, n_facing)] =
+                moon_bands(&rgba, &h.read_normals(), moon_dir);
+            eprintln!(
+                "{name}: terrain sRGB turned from the moon {away:.1?} ({n_away} px), grazing \
+                 {grazing:.1?} ({n_grazing} px), facing it {facing:.1?} ({n_facing} px)"
+            );
+        }
+        write_ppm(&dir, name, size, &rgba);
+    }
+    night_shore(&dir, size);
+}
+
+/// The moon low over the sea of the water tests' beach (`water::tests::frames`) through the
+/// renderer's own passes, its glint path on the waves, at the scaled lights of the module
+/// documentation; the same with the sun's LUTs alone (a blend of 0) for comparison.
+fn night_shore(dir: &str, (width, height): (u32, u32)) {
+    let Some(mut s) = Scene::new(width, height) else {
+        return;
+    };
+    beach(&mut s);
+    s.set_level_map(64, |_, _, _| 0.0);
+    let moon_dir = Vec3::new(0.1, 0.15, -1.0).normalize();
+    let phase = 30.0_f32.to_radians();
+    let down = (Vec3::NEG_Y - moon_dir * moon_dir.dot(Vec3::NEG_Y)).normalize();
+    let sun = (moon_dir * (std::f32::consts::PI - phase).cos()
+        + down * (std::f32::consts::PI - phase).sin())
+    .normalize();
+    let lambert =
+        (phase.sin() + (std::f32::consts::PI - phase) * phase.cos()) / std::f32::consts::PI;
+    let camera = Vec3::new(0.0, 25.0, 20.0);
+    for (name, light_blend) in [("night-shore-ev13", 1.0), ("night-shore-sunluts-ev13", 0.0)] {
+        let mut frame = sea_frame(camera, sun, Vec3::new(0.0, -0.15, -1.0), width, height);
+        frame.moon = Some(crate::MoonLight {
+            illuminance: Vec3::splat(2.2e-5 * lambert),
+            phase_angle_rad: phase,
+            light_blend,
+            ..moon::moon_at(moon_dir * 6.0e6 - camera, 1.0e5, 0.0)
+        });
+        let frame = scaled(frame, 13.0);
+        s.render(&frame, 3);
+        let rgb = s.read_display();
+        // The sea 1 to 4 degrees below the horizon under the moon (its glint path) and 25
+        // degrees to its left, located by projecting those directions.
+        let pixel = |d: Vec3| {
+            let clip = frame.view_proj * d.extend(0.0);
+            let ndc = clip.truncate().truncate() / clip.w;
+            (
+                ((ndc.x * 0.5 + 0.5) * width as f32) as u32,
+                ((0.5 - ndc.y * 0.5) * height as f32) as u32,
+            )
+        };
+        let at = |azimuth_deg: f32, elevation_deg: f32| {
+            let (a, e) = (azimuth_deg.to_radians(), elevation_deg.to_radians());
+            let flat = Vec3::new(moon_dir.x, 0.0, moon_dir.z).normalize();
+            let side = Vec3::Y.cross(flat);
+            pixel((flat * a.cos() + side * a.sin()) * e.cos() + Vec3::Y * e.sin())
+        };
+        let band = |azimuth_deg: f32| {
+            let (x, y0) = at(azimuth_deg, -1.0);
+            let (_, y1) = at(azimuth_deg, -4.0);
+            box_mean(&rgb, width, (x - width / 80, x + width / 80), (y0, y1))
+        };
+        let (under, beside) = (band(0.0), band(25.0));
+        eprintln!(
+            "{name}: the sea under the moon sRGB {under:.1?}, 25 degrees beside it {beside:.1?}"
+        );
+        let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+        for px in rgb {
+            ppm.extend_from_slice(&px);
+        }
+        let path = std::path::Path::new(dir).join(format!("{name}.ppm"));
+        std::fs::write(&path, ppm).expect("write preview");
+        eprintln!("wrote {}", path.display());
     }
 }
