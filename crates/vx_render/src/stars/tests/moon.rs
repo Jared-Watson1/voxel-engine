@@ -11,6 +11,7 @@ pub(super) fn moon_at(centre_m: Vec3, radius_m: f32, illuminance: f32) -> crate:
         albedo: 0.12,
         illuminance: Vec3::splat(illuminance),
         phase_angle_rad: 0.0,
+        light_blend: 0.0,
     }
 }
 
