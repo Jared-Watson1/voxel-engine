@@ -724,6 +724,140 @@ fn cull_and_compact_mixed_levels_masks_and_hidden_chunks() {
     check_compacted(&pass, &result, &meshes);
 }
 
+/// A shadow cascade whose casters overflow its region (D19, D37): 40 chunks of 60 to 237
+/// indices, about 6,000, culled into a cascade region of 4,095. Ranges past the region's end are
+/// dropped, the drawn count stays inside the region, and every index it covers was written this
+/// frame by a visible chunk (the region is filled with a marker first), the visible chunks'
+/// ranges tiling it from its start. Twenty repeats vary the order of the atomic adds; the
+/// shader's comment gives the invariant for any order.
+#[test]
+fn an_overflowing_cascade_draws_no_unwritten_index() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no GPU adapter available, skipping the cascade overflow test");
+        return;
+    };
+    let mut pass = TerrainPass::new(&device, &queue, TEST_POOLS);
+    let camera = Vec3::new(0.0, 0.0, 0.0);
+    let mut meshes = Vec::new();
+    for k in 0..40u32 {
+        let regular = 3 * (20 + (k * 37) % 60);
+        let (vertices, indices) = ranged_mesh(regular, [0; 6]);
+        let handle = upload(
+            &mut pass,
+            &queue,
+            &vertices,
+            &indices,
+            Vec3::new(40.0 * k as f32, 0.0, -100.0),
+        )
+        .expect("upload");
+        meshes.push((handle, indices));
+    }
+    let total: usize = meshes.iter().map(|(_, i)| i.len()).sum();
+    let view_proj = Projection::reverse_z_infinite(std::f32::consts::FRAC_PI_3, 1.0, 0.05);
+    let frame = frame_input(view_proj, camera, NO_PLANET);
+    let cascade = 1;
+    let region = pass.cull().region(cascade);
+    let (start, size) = (region[1] as usize, region[2] as usize);
+    assert!(
+        total > size + 500,
+        "{total} indices overflow a region of {size}"
+    );
+    // Planes every box passes, no horizon test: every chunk is a caster.
+    let everything = CullView::new([[0.0, 0.0, 0.0, 1.0]; 6], false);
+    let marker = u32::MAX;
+    let mut dropped_any = false;
+    for repeat in 0..20 {
+        pass.prepare_frame(&device, &queue, &frame);
+        pass.cull().write_view(&queue, cascade, &everything);
+        queue.write_buffer(
+            pass.cull().compacted(),
+            (start * 4) as u64,
+            bytemuck::cast_slice(&vec![marker; size]),
+        );
+        let counters_bytes = size_of::<Counters>() as u64;
+        let visible_bytes = (MAX_SLOTS * size_of::<VisibleEntry>()) as u64;
+        let counters_copy = readback_buffer(&device, counters_bytes);
+        let visible_copy = readback_buffer(&device, visible_bytes);
+        let region_copy = readback_buffer(&device, (size * 4) as u64);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let cull = pass.cull();
+        cull.encode_views(&mut encoder, pass.slot_count(), &[cascade]);
+        encoder.copy_buffer_to_buffer(
+            cull.counters(),
+            CullPass::draw_args_offset(cascade),
+            &counters_copy,
+            0,
+            counters_bytes,
+        );
+        encoder.copy_buffer_to_buffer(
+            cull.visible(),
+            u64::from(cascade) * visible_bytes,
+            &visible_copy,
+            0,
+            visible_bytes,
+        );
+        encoder.copy_buffer_to_buffer(
+            cull.compacted(),
+            (start * 4) as u64,
+            &region_copy,
+            0,
+            (size * 4) as u64,
+        );
+        queue.submit([encoder.finish()]);
+        let counters: Counters = *bytemuck::from_bytes(&read_buffer(&device, &counters_copy));
+        let visible: Vec<VisibleEntry> = bytemuck::cast_slice(&read_buffer(&device, &visible_copy))
+            [..counters.group_count_x as usize]
+            .to_vec();
+        let compacted: Vec<u32> =
+            bytemuck::cast_slice(&read_buffer(&device, &region_copy)).to_vec();
+        let drawn = counters.index_count as usize;
+        assert_eq!(counters.first_index as usize, start);
+        assert!(
+            drawn <= size,
+            "repeat {repeat}: {drawn} past the region's {size}"
+        );
+        assert!(
+            drawn.is_multiple_of(3) && drawn > size / 2,
+            "repeat {repeat}: {drawn}"
+        );
+        assert!(
+            compacted[..drawn].iter().all(|&i| i != marker),
+            "repeat {repeat}: an unwritten index inside the drawn count"
+        );
+        // The visible chunks' ranges tile the drawn count from the region's start, each holding
+        // that chunk's indices.
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for v in &visible {
+            let (handle, indices) = meshes
+                .iter()
+                .find(|(h, _)| u32::from(h.0) == v.slot)
+                .expect("a visible slot belongs to a test mesh");
+            let expected = expected_indices(&pass, handle.0, indices);
+            let dst = v.dst as usize - start;
+            assert!(
+                dst + expected.len() <= drawn,
+                "repeat {repeat}: a range past the count"
+            );
+            assert_eq!(
+                &compacted[dst..dst + expected.len()],
+                &expected[..],
+                "slot {}",
+                v.slot
+            );
+            ranges.push((dst, expected.len()));
+        }
+        ranges.sort_unstable();
+        let mut covered = 0;
+        for (dst, len) in ranges {
+            assert_eq!(dst, covered, "repeat {repeat}: ranges tile the count");
+            covered += len;
+        }
+        assert_eq!(covered, drawn, "repeat {repeat}");
+        dropped_any |= visible.len() < meshes.len();
+    }
+    assert!(dropped_any, "the region overflowed");
+}
+
 /// The horizon test against an occluder 10 km in radius, 20 km ahead of the camera.
 #[test]
 fn horizon_culls_behind_the_planet_and_keeps_the_limb() {

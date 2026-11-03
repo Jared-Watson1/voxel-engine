@@ -581,7 +581,7 @@ impl CullPass {
 
     /// The region of the compacted buffer of view slot `index`: the whole buffer for the main
     /// view, one of `CULL_VIEWS - 1` equal parts for a cascade, in whole triangles.
-    fn region(&self, index: u32) -> [u32; 4] {
+    pub(crate) fn region(&self, index: u32) -> [u32; 4] {
         if index == MAIN_VIEW {
             return [index, 0, self.compacted_indices / 3 * 3, 0];
         }
@@ -988,5 +988,95 @@ mod tests {
         let bytes = bytemuck::bytes_of(&Counters::RESET);
         assert_eq!(&bytes[..20], draw.as_bytes());
         assert_eq!(&bytes[20..], dispatch.as_bytes());
+    }
+
+    /// How an overflowing range gives its reservation up in the model of
+    /// [`a_region_overflow_leaves_no_unwritten_index_in_any_order`].
+    #[derive(Clone, Copy, PartialEq)]
+    enum Overflow {
+        /// `terrain_cull.wgsl`: the range crossing the end clamps the count to its start.
+        ClampAtTheCrossing,
+        /// Before the review fix: every overflowing range subtracts its count again.
+        Subtract,
+    }
+
+    /// The final count and the written ranges of one schedule of `counts` reserving a region of
+    /// `capacity` indices: each thread's add, then its finish (a write when its range fits, else
+    /// `overflow`), interleaved in the order a seeded generator picks.
+    fn reserve(
+        counts: &[u32],
+        capacity: u32,
+        overflow: Overflow,
+        seed: u64,
+    ) -> (u32, Vec<(u32, u32)>) {
+        let mut state = seed | 1;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut counter = 0u32;
+        let mut reserved: Vec<Option<u32>> = vec![None; counts.len()];
+        let mut pending: Vec<usize> = (0..counts.len()).collect();
+        let mut written = Vec::new();
+        while !pending.is_empty() {
+            let k = next(pending.len());
+            let t = pending[k];
+            match reserved[t] {
+                None => {
+                    reserved[t] = Some(counter);
+                    counter += counts[t];
+                }
+                Some(dst) => {
+                    pending.swap_remove(k);
+                    if dst + counts[t] <= capacity {
+                        written.push((dst, dst + counts[t]));
+                    } else {
+                        match overflow {
+                            Overflow::ClampAtTheCrossing if dst <= capacity => {
+                                counter = counter.min(dst);
+                            }
+                            Overflow::ClampAtTheCrossing => {}
+                            Overflow::Subtract => counter -= counts[t],
+                        }
+                    }
+                }
+            }
+        }
+        (counter, written)
+    }
+
+    /// Whether `[0, count)` is covered by `written` with no index written twice.
+    fn tiled(count: u32, written: &[(u32, u32)]) -> bool {
+        let mut hits =
+            vec![0u8; written.iter().map(|w| w.1).max().unwrap_or(0).max(count) as usize];
+        for &(a, b) in written {
+            for i in a..b {
+                hits[i as usize] += 1;
+            }
+        }
+        hits.iter().all(|&h| h <= 1) && hits[..count as usize].iter().all(|&h| h == 1)
+    }
+
+    /// The cull's reservation of a cascade's region of the compacted buffer (D19, D37), modelled
+    /// on the CPU over 20,000 random orders of its atomics: with the clamp at the crossing range
+    /// the drawn count never passes the region and every index under it is written exactly once;
+    /// the subtraction it replaced leaves an unwritten index under the count in some order (the
+    /// GPU test `an_overflowing_cascade_draws_no_unwritten_index` checks the shader itself).
+    #[test]
+    fn a_region_overflow_leaves_no_unwritten_index_in_any_order() {
+        let counts = [6, 12, 3, 3, 9, 6, 3, 12];
+        let capacity = 15;
+        let mut gaps = 0;
+        for seed in 0..20_000u64 {
+            let (count, written) = reserve(&counts, capacity, Overflow::ClampAtTheCrossing, seed);
+            assert!(count <= capacity, "seed {seed}: {count}");
+            assert!(tiled(count, &written), "seed {seed}: {count} {written:?}");
+            let (count, written) = reserve(&counts, capacity, Overflow::Subtract, seed);
+            gaps += usize::from(!tiled(count.min(capacity), &written));
+        }
+        assert!(gaps > 0, "the subtraction left a gap in no order");
+        eprintln!("the subtraction left an unwritten index in {gaps} of 20000 orders");
     }
 }

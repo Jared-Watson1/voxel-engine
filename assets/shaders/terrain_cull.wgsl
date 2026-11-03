@@ -193,10 +193,21 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let view = cull_view.region.x;
     let dst = atomicAdd(&counters[view].index_count, count);
-    // A cascade whose casters overflow its region drops the rest (a region holds a quarter of
-    // the index pool). Concurrent overflows can leave a short unwritten gap for the frame.
-    if dst + count > cull_view.region.z {
-        atomicSub(&counters[view].index_count, count);
+    // A cascade's region holds a quarter of the index pool and casters past its end are dropped
+    // (D37). Reserved ranges are never handed back, so in the order of the adds they tile the
+    // counter from 0. The one range that crosses the end (starting at or before it, ending past
+    // it) clamps the count back to its own start, the last end that fit. While the count is past
+    // the end every add starts past it too and drops without clamping, so no range is reserved
+    // twice; after the clamp the adds tile on from that start. The drawn count is therefore
+    // always the end of a run of written ranges from the region's start, with no unwritten gap
+    // (D19), which handing an overflowing range back with a subtraction could leave when a later
+    // range had already been reserved past it. The main view's region is the whole pool, which
+    // the visible chunks never exceed.
+    let end = cull_view.region.z;
+    if dst + count > end {
+        if dst <= end {
+            atomicMin(&counters[view].index_count, dst);
+        }
         return;
     }
     let v = atomicAdd(&counters[view].group_count_x, 1u);
