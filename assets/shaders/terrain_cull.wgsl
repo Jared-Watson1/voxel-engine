@@ -68,15 +68,23 @@ struct CullView {
     // y above 1 only the slots s with s % y == z, a part of the far cascade's back layer (D37).
     // w: 0.
     flags: vec4<u32>,
+    // x: the view's slot, which picks its counters and visible list. y: first index of its
+    // region of the compacted buffer. z: indices the region holds.
+    region: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> chunks: array<ChunkEntry>;
 @group(0) @binding(2) var<storage, read_write> visible: array<Visible>;
-@group(1) @binding(0) var<storage, read_write> counters: Counters;
+// One per view slot, the main view's first.
+@group(1) @binding(0) var<storage, read_write> counters: array<Counters>;
 @group(1) @binding(1) var<uniform> cull_view: CullView;
 @group(2) @binding(0) var<storage, read> index_pool: array<u32>;
 @group(2) @binding(1) var<storage, read_write> compacted: array<u32>;
+
+// Entries of one view's visible list (crates/vx_render/src/cull.rs MAX_SLOTS); the lists of the
+// view slots follow each other in `visible`.
+const VISIBLE_PER_VIEW: u32 = 65535u;
 
 const CULL_WORKGROUP_SIZE: u32 = 64u;
 const COMPACT_WORKGROUP_SIZE: u32 = 256u;
@@ -135,19 +143,20 @@ fn horizon_hidden(min_m: vec3<f32>, max_m: vec3<f32>) -> bool {
     return true;
 }
 
-// `Counters::RESET` in `crates/vx_render/src/cull.rs`: no indices, one instance, one workgroup
-// row. Dispatched first in each view's compute pass, so views culled one after another in one
-// encoder each start from an empty list (D37).
+// `Counters::RESET` in `crates/vx_render/src/cull.rs` for the view's counters, with the first
+// index at the view's region: no indices, one instance, one workgroup row. Dispatched before
+// each view's cull, so views culled in one encoder each start from an empty list (D37).
 @compute @workgroup_size(1)
 fn reset() {
-    atomicStore(&counters.index_count, 0u);
-    counters.instance_count = 1u;
-    counters.first_index = 0u;
-    counters.base_vertex = 0;
-    counters.first_instance = 0u;
-    atomicStore(&counters.group_count_x, 0u);
-    counters.group_count_y = 1u;
-    counters.group_count_z = 1u;
+    let v = cull_view.region.x;
+    atomicStore(&counters[v].index_count, 0u);
+    counters[v].instance_count = 1u;
+    counters[v].first_index = cull_view.region.y;
+    counters[v].base_vertex = 0;
+    counters[v].first_instance = 0u;
+    atomicStore(&counters[v].group_count_x, 0u);
+    counters[v].group_count_y = 1u;
+    counters[v].group_count_z = 1u;
 }
 
 @compute @workgroup_size(CULL_WORKGROUP_SIZE)
@@ -182,9 +191,16 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     if cull_view.flags.x != 0u && horizon_hidden(min_m, max_m) {
         return;
     }
-    let dst = atomicAdd(&counters.index_count, count);
-    let v = atomicAdd(&counters.group_count_x, 1u);
-    visible[v] = Visible(slot, dst);
+    let view = cull_view.region.x;
+    let dst = atomicAdd(&counters[view].index_count, count);
+    // A cascade whose casters overflow its region drops the rest (a region holds a quarter of
+    // the index pool). Concurrent overflows can leave a short unwritten gap for the frame.
+    if dst + count > cull_view.region.z {
+        atomicSub(&counters[view].index_count, count);
+        return;
+    }
+    let v = atomicAdd(&counters[view].group_count_x, 1u);
+    visible[view * VISIBLE_PER_VIEW + v] = Visible(slot, cull_view.region.y + dst);
 }
 
 fn copy_range(src: u32, dst: u32, count: u32, vertex_base: u32, lane: u32) {
@@ -197,7 +213,7 @@ fn copy_range(src: u32, dst: u32, count: u32, vertex_base: u32, lane: u32) {
 // masked face's transition range. In the pool the ranges follow each other in face order.
 @compute @workgroup_size(COMPACT_WORKGROUP_SIZE)
 fn compact(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let entry = visible[group.x];
+    let entry = visible[cull_view.region.x * VISIBLE_PER_VIEW + group.x];
     let chunk = chunks[entry.slot];
     let mask = chunk_mask(chunk);
     copy_range(chunk.index_base, entry.dst, chunk.regular_count, chunk.vertex_base, lane);

@@ -101,6 +101,11 @@ fn cascade_visibility(i: u32, p: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
     // One texel across the map is 1 / size of the sphere's diameter, the depth range.
     let bias = c.z + SHADOW_SLOPE_BIAS_TEXELS * tan_t / size.x;
     let layer = (shadow.layers >> (4u * i)) & 0xfu;
+    // The far cascade covers most of the screen with texels about the size of its pixels: one
+    // bilinear comparison is soft enough there and a quarter of the tent's taps.
+    if i > 0u && i + 1u >= shadow.count {
+        return textureSampleCompareLevel(shadow_maps, shadow_sampler, uv, layer, q.z - bias);
+    }
     return shadow_tent(uv * size, size, layer, q.z - bias);
 }
 

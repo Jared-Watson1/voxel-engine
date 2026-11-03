@@ -5,6 +5,12 @@
 //! while reserving their regular range plus the transition ranges of their masked faces with one
 //! atomic add; `compact` runs one workgroup per visible chunk and copies those ranges, rebased by
 //! the chunk's vertex base, into the compacted index buffer.
+//!
+//! Several views cull in one compute pass (D37: the main view, or the shadow cascades of a
+//! frame): each view has its own counters, visible list and region of the compacted buffer, so
+//! the cascades' culls and compactions run back to back and their depth passes follow, one pass
+//! boundary for all of them. The main view's region is the whole buffer; the cascades' regions
+//! split it into equal parts and are drawn before the main view culls over them.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -95,9 +101,13 @@ pub(crate) struct CullView {
     /// the slots `s` with `s % y == z` are culled when y is above 1, a part of the far
     /// cascade's back layer (D37); every slot with y 0 or 1. w: 0.
     pub flags: [u32; 4],
+    /// x: the view's slot, which picks its counters and visible list. y: first index of its
+    /// region of the compacted buffer. z: indices the region holds. w: 0. Written by
+    /// [`CullPass::write_view`].
+    pub region: [u32; 4],
 }
 
-const _: () = assert!(size_of::<CullView>() == 112);
+const _: () = assert!(size_of::<CullView>() == 128);
 
 impl CullView {
     /// The view of `planes` over every slot, with the horizon test when `horizon` is set.
@@ -105,6 +115,7 @@ impl CullView {
         Self {
             planes,
             flags: [u32::from(horizon), 0, 0, 0],
+            region: [0; 4],
         }
     }
 
@@ -331,19 +342,27 @@ pub(crate) struct CullPass {
     shared_layout: wgpu::BindGroupLayout,
     cull_pipeline_layout: wgpu::PipelineLayout,
     compact_pipeline_layout: wgpu::PipelineLayout,
-    /// Writes [`Counters::RESET`] at the start of each view's compute pass: several views cull
-    /// in one encoder (D37), and queue writes all land before it.
+    /// Writes [`Counters::RESET`] (with the view's region as the first index) at the start of a
+    /// view's cull: several views cull in one encoder (D37), and queue writes all land before
+    /// it.
     reset_pipeline: wgpu::ComputePipeline,
     cull_pipeline: wgpu::ComputePipeline,
     compact_pipeline: wgpu::ComputePipeline,
+    /// [`CULL_VIEWS`] counters, the main view's first.
     counters: wgpu::Buffer,
+    /// [`CULL_VIEWS`] visible lists of [`MAX_SLOTS`] entries, the main view's first.
     visible: wgpu::Buffer,
     compacted: wgpu::Buffer,
+    /// Indices of the compacted buffer, the main view's region.
+    compacted_indices: u32,
     /// [`CULL_VIEWS`] views at [`CULL_VIEW_STRIDE`], bound at group 1 binding 1 with a dynamic
     /// offset.
     views: wgpu::Buffer,
     shared_bind_group: wgpu::BindGroup,
     counters_bind_group: wgpu::BindGroup,
+    /// The view buffer alone, the compaction's group 1: the compaction dispatches indirectly
+    /// from the counters, which its usage scope cannot also hold as storage.
+    view_bind_group: wgpu::BindGroup,
     compact_bind_group: wgpu::BindGroup,
     readback: ReadbackRing,
 }
@@ -403,6 +422,20 @@ impl CullPass {
                 },
             ],
         });
+        let view_entry = wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: wgpu::BufferSize::new(size_of::<CullView>() as u64),
+            },
+            count: None,
+        };
+        let view_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("terrain compact view"),
+            entries: &[view_entry],
+        });
         let compact_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain compact"),
             entries: &[storage_entry(0, true), storage_entry(1, false)],
@@ -412,12 +445,16 @@ impl CullPass {
             bind_group_layouts: &[Some(&shared_layout), Some(&counters_layout)],
             immediate_size: 0,
         });
-        // The compact pass dispatches indirectly from the counters buffer, which a pass cannot
-        // also bind as storage, so its layout leaves group 1 empty.
+        // The compaction dispatches indirectly from the counters buffer, which its usage scope
+        // cannot also bind as storage, so its group 1 holds the view alone.
         let compact_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("terrain compact"),
-                bind_group_layouts: &[Some(&shared_layout), None, Some(&compact_layout)],
+                bind_group_layouts: &[
+                    Some(&shared_layout),
+                    Some(&view_layout),
+                    Some(&compact_layout),
+                ],
                 immediate_size: 0,
             });
         let (reset_pipeline, cull_pipeline, compact_pipeline) = build_pipelines(
@@ -430,7 +467,7 @@ impl CullPass {
 
         let counters = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("terrain counters"),
-            size: size_of::<Counters>() as u64,
+            size: CULL_VIEWS * size_of::<Counters>() as u64,
             usage: wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
@@ -438,8 +475,8 @@ impl CullPass {
             mapped_at_creation: false,
         });
         let visible = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("terrain visible list"),
-            size: (MAX_SLOTS * size_of::<VisibleEntry>()) as u64,
+            label: Some("terrain visible lists"),
+            size: CULL_VIEWS * (MAX_SLOTS * size_of::<VisibleEntry>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -480,6 +517,18 @@ impl CullPass {
                 },
             ],
         });
+        let view_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain compact view"),
+            layout: &view_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &views,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size_of::<CullView>() as u64),
+                }),
+            }],
+        });
         let compact_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain compact"),
             layout: &compact_layout,
@@ -504,23 +553,46 @@ impl CullPass {
             counters,
             visible,
             compacted,
+            compacted_indices: u32::try_from(index_bytes / size_of::<u32>()).unwrap_or(u32::MAX),
             views,
             shared_bind_group,
             counters_bind_group,
+            view_bind_group,
             compact_bind_group,
             readback: ReadbackRing::new(device),
         }
     }
 
     /// Queues `view` into slot `index` of the view buffer ([`MAIN_VIEW`] for the camera, one per
-    /// shadow cascade after it); lands before the frame's commands.
+    /// shadow cascade after it) with the slot's region of the compacted buffer; lands before the
+    /// frame's commands.
     pub(crate) fn write_view(&self, queue: &wgpu::Queue, index: u32, view: &CullView) {
         debug_assert!(u64::from(index) < CULL_VIEWS);
+        let view = CullView {
+            region: self.region(index),
+            ..*view
+        };
         queue.write_buffer(
             &self.views,
             u64::from(index) * CULL_VIEW_STRIDE,
-            bytemuck::bytes_of(view),
+            bytemuck::bytes_of(&view),
         );
+    }
+
+    /// The region of the compacted buffer of view slot `index`: the whole buffer for the main
+    /// view, one of `CULL_VIEWS - 1` equal parts for a cascade, in whole triangles.
+    fn region(&self, index: u32) -> [u32; 4] {
+        if index == MAIN_VIEW {
+            return [index, 0, self.compacted_indices / 3 * 3, 0];
+        }
+        let part = self.compacted_indices / (CULL_VIEWS as u32 - 1) / 3 * 3;
+        [index, (index - 1) * part, part, 0]
+    }
+
+    /// Byte offset of view slot `index`'s indexed indirect draw arguments in
+    /// [`CullPass::counters`].
+    pub(crate) fn draw_args_offset(index: u32) -> u64 {
+        u64::from(index) * size_of::<Counters>() as u64
     }
 
     /// Rebuilds the bind group that references the chunk table after the table buffer grew.
@@ -571,29 +643,50 @@ impl CullPass {
     }
 
     /// Culls the chunk table against view slot `view` (written by [`CullPass::write_view`]) and
-    /// compacts the visible indices, from reset counters: views encoded in sequence each start
-    /// from an empty list and overwrite the compacted buffer of the one before (D37). One
-    /// compute pass of three dispatches (reset, cull, compaction), each its own usage scope: on
-    /// the M1 every pass boundary between dependent passes costs about a tenth of a millisecond,
-    /// which the shadow cascades pay once per layer (measured at workstream S's gate).
+    /// compacts the visible indices.
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, slot_count: u32, view: u32) {
+        self.encode_views(encoder, slot_count, &[view]);
+    }
+
+    /// Culls the chunk table against each of the view slots `views` and compacts each view's
+    /// indices into its region, all in one compute pass: per view a reset and a cull dispatch,
+    /// then per view a compaction, each dispatch its own usage scope. On the M1 a boundary
+    /// between dependent passes costs about a quarter of a millisecond (measured with the
+    /// shadow cascades, D37), so the cascades of a frame share one.
+    pub(crate) fn encode_views(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slot_count: u32,
+        views: &[u32],
+    ) {
         profiling::scope!("terrain cull");
+        if views.is_empty() {
+            return;
+        }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("terrain cull"),
             timestamp_writes: None,
         });
-        let offset = u64::from(view) * CULL_VIEW_STRIDE;
         pass.set_bind_group(0, &self.shared_bind_group, &[]);
-        pass.set_bind_group(1, &self.counters_bind_group, &[offset as u32]);
-        pass.set_pipeline(&self.reset_pipeline);
-        pass.dispatch_workgroups(1, 1, 1);
-        pass.set_pipeline(&self.cull_pipeline);
-        pass.dispatch_workgroups(slot_count.div_ceil(CULL_WORKGROUP_SIZE), 1, 1);
-        // The compaction's layout leaves group 1 empty, so the counters are only its indirect
-        // arguments in this dispatch's usage scope.
+        for &view in views {
+            debug_assert!(u64::from(view) < CULL_VIEWS);
+            let offset = (u64::from(view) * CULL_VIEW_STRIDE) as u32;
+            pass.set_bind_group(1, &self.counters_bind_group, &[offset]);
+            pass.set_pipeline(&self.reset_pipeline);
+            pass.dispatch_workgroups(1, 1, 1);
+            pass.set_pipeline(&self.cull_pipeline);
+            pass.dispatch_workgroups(slot_count.div_ceil(CULL_WORKGROUP_SIZE), 1, 1);
+        }
         pass.set_pipeline(&self.compact_pipeline);
         pass.set_bind_group(2, &self.compact_bind_group, &[]);
-        pass.dispatch_workgroups_indirect(&self.counters, DISPATCH_ARGS_OFFSET);
+        for &view in views {
+            let offset = (u64::from(view) * CULL_VIEW_STRIDE) as u32;
+            pass.set_bind_group(1, &self.view_bind_group, &[offset]);
+            pass.dispatch_workgroups_indirect(
+                &self.counters,
+                Self::draw_args_offset(view) + DISPATCH_ARGS_OFFSET,
+            );
+        }
     }
 
     /// Encoded after the draw so the copy sees the frame's final counters.
@@ -858,11 +951,13 @@ mod tests {
             [
                 std::mem::offset_of!(CullView, planes),
                 std::mem::offset_of!(CullView, flags),
+                std::mem::offset_of!(CullView, region),
             ]
             .map(|o| o as u32)
         );
         let main = CullView::new(planes(), true);
         assert_eq!(main.flags, [1, 0, 0, 0]);
+        assert_eq!(main.region, [0; 4], "written by CullPass::write_view");
         assert_eq!(CullView::new(planes(), false).flags[0], 0);
         assert_eq!(
             CullView::new(planes(), false).with_slots(8, 3).flags,

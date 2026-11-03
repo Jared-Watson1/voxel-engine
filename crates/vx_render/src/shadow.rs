@@ -6,18 +6,20 @@
 //!
 //! Every matrix arrives camera relative (D4): `vx_core::shadow` fits the cascades in f64 and
 //! [`ShadowView::from_fit`] turns the fit into [`ShadowCascade::lookup_view_proj`], the matrix
-//! the cascade's front layer was rendered with, so a layer filling over two frames never changes
-//! what the lighting reads. Light space: right handed, `w` towards the light, depth 0 on the
-//! light's side to 1 far in [`SHADOW_FORMAT`] compared with `LessEqual` (not reverse-Z).
+//! the cascade's front layer was rendered with, so a layer filling over several frames never
+//! changes what the lighting reads. Light space: right handed, `w` towards the light, depth 0
+//! on the light's side to 1 far in [`SHADOW_FORMAT`] compared with `LessEqual` (not reverse-Z).
 //!
-//! The cascade passes run serially before the main view's cull (D37): per layer rendered this
-//! frame a cull of the chunk table through its own `CullView` slot (light box planes with the
-//! near plane pushed `caster_reach_m` towards the light, no horizon test, the slot half of the
-//! far cascade's back layer) into the one compacted index buffer, then a depth only draw of
-//! the compacted list with the terrain's vertex stage (`shadow.wgsl`), timed together as
-//! `"shadow 0"` to `"shadow 3"`. The array holds one layer per cascade plus the far cascade's
-//! back layer; which physical layer is the far cascade's front flips when its back layer is
-//! complete, and the uniform tells the lookup.
+//! The cascade passes run before the main view's cull (D37): one compute pass culls the chunk
+//! table once per layer rendered this frame, each through its own `CullView` slot (light box
+//! planes with the near plane pushed `caster_reach_m` towards the light, no horizon test, the
+//! slot part of the far cascade's back layer), and compacts each layer's casters into its own
+//! region of the one compacted index buffer; the depth only draws follow with the terrain's
+//! vertex stage (`shadow.wgsl`), timed as `"shadow 0"` to `"shadow 3"`, the first holding the
+//! culls. Sharing one compute pass matters on the M1, where each boundary between dependent
+//! passes costs about a quarter of a millisecond. The array holds one layer per cascade plus
+//! the far cascade's back layer; which physical layer is the far cascade's front flips when its
+//! back layer is complete, and the uniform tells the lookup.
 //!
 //! The pipeline culls front faces: what reaches the map is the depth where light leaves the
 //! terrain, so a lit surface never compares against itself (no acne on lit ground, on chunk
@@ -404,7 +406,7 @@ struct PlannedPass {
     cascade: usize,
     /// Physical array layer written.
     layer: u32,
-    /// Keep the layer's content: the second half of a back layer.
+    /// Keep the layer's content: a part of a back layer after the first.
     load: bool,
 }
 
@@ -763,17 +765,28 @@ impl ShadowPass {
             self.encode_gate(encoder, terrain, timer, &pipelines.gate);
             return;
         }
+        if self.passes.is_empty() {
+            return;
+        }
+        // One compute pass culls and compacts every layer of the frame into its own region,
+        // then the depth passes follow; the first pass's span holds the culls.
+        let views: Vec<u32> = (0..self.passes.len()).map(|k| 1 + k as u32).collect();
+        let start = timer.marker(encoder);
+        terrain
+            .cull()
+            .encode_views(encoder, terrain.slot_count(), &views);
         for (k, planned) in self.passes.iter().enumerate() {
-            let start = timer.marker(encoder);
-            terrain
-                .cull()
-                .encode(encoder, terrain.slot_count(), 1 + k as u32);
+            let writes = if k == 0 {
+                timer.render_writes_since(PASS_NAMES[planned.cascade], start)
+            } else {
+                timer.render_writes(PASS_NAMES[planned.cascade])
+            };
             let mut pass = encoder.begin_render_pass(&depth_pass(
                 &self.maps.layers[planned.layer as usize],
                 planned.load,
-                timer.render_writes_since(PASS_NAMES[planned.cascade], start),
+                writes,
             ));
-            self.draw(&mut pass, &pipelines.cascade, terrain, k);
+            self.draw(&mut pass, &pipelines.cascade, terrain, k, views[k]);
         }
     }
 
@@ -802,15 +815,17 @@ impl ShadowPass {
         timer.span_to_next("shadow 1", start);
         let mut pass =
             encoder.begin_render_pass(&depth_pass(layer, false, timer.render_writes("shadow 0")));
-        self.draw(&mut pass, pipeline, terrain, 0);
+        self.draw(&mut pass, pipeline, terrain, 0, crate::cull::MAIN_VIEW);
     }
 
+    /// Draws the compacted list of cull view `view` with pass view `slot`.
     fn draw(
         &self,
         pass: &mut wgpu::RenderPass,
         pipeline: &wgpu::RenderPipeline,
         terrain: &TerrainPass,
         slot: usize,
+        view: u32,
     ) {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, terrain.frame_bind_group(), &[]);
@@ -823,7 +838,10 @@ impl ShadowPass {
             terrain.cull().compacted().slice(..),
             wgpu::IndexFormat::Uint32,
         );
-        pass.draw_indexed_indirect(terrain.cull().counters(), 0);
+        pass.draw_indexed_indirect(
+            terrain.cull().counters(),
+            crate::cull::CullPass::draw_args_offset(view),
+        );
     }
 
     /// The far shadow pass over the elevation map, timed as `"far shadow"` (D38, stretch, not
