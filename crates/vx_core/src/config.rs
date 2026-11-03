@@ -284,9 +284,10 @@ pub struct AtmosphereParams {
     /// Colour of the aerosols: a per channel factor on the grey Mie optical depths (D44).
     /// Design default 1, 1, 1 (grey). Range [`AtmosphereParams::FRACTION_RANGE`].
     pub mie_tint: [f64; 3],
-    /// Radiance of the night sky's airglow per unit of sun illuminance, replacing the artistic
-    /// night floor once auto exposure exists (D41, D43). Design default 8e-7, 1.33e-6, 3e-6,
-    /// the hue of the M2 floor at 3e-6 in blue, to be tuned on the night screenshot. Range
+    /// Radiance of the night sky's airglow per unit of sun illuminance, to replace the artistic
+    /// night floor (D41, D43). The renderer uploads it but still draws the M2 floor, so it has no
+    /// effect yet; the switch waits for the night screenshot's tuning. Design default 8e-7,
+    /// 1.33e-6, 3e-6, the hue of the M2 floor at 3e-6 in blue. Range
     /// [`AtmosphereParams::NIGHT_RADIANCE_RANGE`].
     pub night_radiance: [f64; 3],
     /// Factor on the physical sky irradiance of the ambient term (D44). Design default 1.0.

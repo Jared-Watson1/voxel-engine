@@ -54,9 +54,11 @@ pub(crate) const TRANSMITTANCE_STEPS: u32 = 128;
 /// moonlight about 1e-6, invisible at a fixed exposure, so this floor stands in for the adapted
 /// eye (with the bluish cast of scotopic vision) until auto exposure exists. Artistic, not
 /// physical: about a sixth of the noon zenith's blue, the least that survives the toe of the
-/// tonemap as a dark navy sky over near black terrain at an exposure of 0 EV. Replaced by
-/// `AtmosphereParams::night_radiance` (in [`AtmosphereFrame::night_radiance`]) once the auto
-/// exposure exists (D41); the lighting reads both until it switches.
+/// tonemap as a dark navy sky over near black terrain at an exposure of 0 EV. To be replaced by
+/// `AtmosphereParams::night_radiance` (D41): that reaches the GPU in
+/// [`AtmosphereFrame::night_radiance`], but the lighting, the water and the sky still read only
+/// this constant (`View::night`), so the parameter changes nothing until the switch, which waits
+/// for the night screenshot's tuning.
 pub(crate) const NIGHT_SKY_RADIANCE: [f32; 3] = [0.0012, 0.0020, 0.0045];
 
 /// Matches `struct Atmosphere` in `assets/shaders/atmosphere.wgsl` (engineering rule 9).
