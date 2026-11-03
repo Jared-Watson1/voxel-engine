@@ -4,8 +4,8 @@
 //
 // Ported from XeGTAO 1.30 (`Source/Rendering/Shaders/XeGTAO.hlsli` and `XeGTAO.h`,
 // https://github.com/GameTechDev/XeGTAO): the depth MIP filter, the edges and their packing, the
-// main pass (Algorithm 1 of the paper with XeGTAO's falloff and heuristics), the spatial noise
-// (Hilbert index and R2 sequence) and the edge aware denoiser. The notice of the original:
+// main pass (Algorithm 1 of the paper with XeGTAO's falloff, radius multiplier and mip choice)
+// and the edge aware denoiser. The notice of the original:
 //
 //   MIT License
 //
@@ -31,15 +31,15 @@
 // pixel of its 2 x 2 quad (its depth, normal and screen position), so the lighting's upsample
 // (`ao_sample.wgsl`) finds an exact match at every even pixel; depths are reverse-Z with an
 // infinite far plane (D4) and stored in f32; the normal comes from the G-buffer (body fixed axes)
-// rotated into the view; two slices of two steps per side (XeGTAO Medium); the radius multiplier
-// and the final power are 1, so `LightingParams::ao_radius_m` is the radius beyond which nothing
-// occludes and the result is the cosine weighted visibility itself (XeGTAO's power of 2.2
-// darkens a 90 degree crease from 0.5 to 0.22, against the art direction's gentle creases); the
-// screen radius is clamped near the camera; the occlusion fades out to none by
-// `LightingParams::ao_fade_m`, and texels beyond the fade skip the search; the noise has no
-// temporal index (there is no TAA before M8), so the pattern is stable frame to frame; two
-// denoise passes (XeGTAO's "medium", a 5 x 5 footprint), the last also writing each texel's
-// distance from the camera for the bilateral upsample.
+// rotated into the view; two slices of two steps per side (XeGTAO Medium); slices spaced evenly
+// about the view vector instead of in screen angle; the exact acos; an angle bias against
+// samples on the centre's tangent plane; the final power calibrated against the analytic
+// visibility of an inside corner at two by two (`FINAL_POWER`); the screen radius clamped near the
+// camera; the occlusion faded out to none by `LightingParams::ao_fade_m`, texels beyond the fade
+// skipping the search; slice and step noise interleaved over 3 x 3 texels with no temporal
+// index (there is no TAA before M8), so the pattern is stable frame to frame; two denoise passes
+// (XeGTAO's "medium", a 5 x 5 footprint), the first an even 3 x 3, the last also writing each
+// texel's distance from the camera for the bilateral upsample.
 //
 // Passes, in order (`crates/vx_render/src/ao.rs`): `prefilter` (compute, view depth with four
 // mips), `gtao_fs` (visibility and edges), `denoise_fs` and `denoise_final_fs`. View space here
@@ -71,11 +71,15 @@ struct AoView {
 // Main pass inputs: the view depth mips and the full resolution G-buffer normal.
 @group(2) @binding(0) var gtao_depth: texture_2d<f32>;
 @group(2) @binding(1) var normal_full: texture_2d<f32>;
+// Nearest, clamped to the edge: `textureGather` reads a texel's 2 x 2 neighbourhoods in one
+// instruction (XeGTAO's `GatherRed`).
+@group(2) @binding(2) var gtao_gather: sampler;
 
 // Denoise inputs: the visibility to filter, the edges, and the view depth for the distance.
 @group(3) @binding(0) var denoise_ao: texture_2d<f32>;
 @group(3) @binding(1) var denoise_edges: texture_2d<f32>;
 @group(3) @binding(2) var denoise_depth: texture_2d<f32>;
+@group(3) @binding(3) var denoise_gather: sampler;
 
 const PI: f32 = 3.141592653589793;
 const HALF_PI: f32 = 1.5707963267948966;
@@ -206,9 +210,14 @@ fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(uv * 2.0 - 1.0, 0.0, 1.0);
 }
 
+// The last texel of each half resolution target, and of mip `mip` of the view depth, from the
+// uniform rather than a texture query per load.
+fn last_texel(mip: u32) -> vec2<i32> {
+    return max(vec2<i32>(ao.size.zw) >> vec2<u32>(mip), vec2<i32>(1)) - 1;
+}
+
 fn gtao_z(texel: vec2<i32>, mip: u32) -> f32 {
-    let size = vec2<i32>(textureDimensions(gtao_depth, mip));
-    return textureLoad(gtao_depth, clamp(texel, vec2<i32>(0), size - 1), i32(mip)).x;
+    return textureLoad(gtao_depth, clamp(texel, vec2<i32>(0), last_texel(mip)), i32(mip)).x;
 }
 
 // 1 where the neighbour on that side (left, right, top, bottom) continues the surface, 0 across
@@ -273,7 +282,12 @@ fn gtao_fs(@builtin(position) frag: vec4<f32>) -> GtaoOut {
     out.visibility = 1.0 / TERM_SCALE;
     out.edges = 1.0;
 
-    let z_raw = gtao_z(texel, 0u);
+    // Gathers at the texel's top left and bottom right corners: (left, centre, top, top left)
+    // and (bottom, bottom right, right, centre).
+    let inv_half = 1.0 / ao.size.zw;
+    let upper = textureGather(0, gtao_depth, gtao_gather, centre_texel * inv_half);
+    let lower = textureGather(0, gtao_depth, gtao_gather, (centre_texel + 1.0) * inv_half);
+    let z_raw = upper.y;
     let distance = length(view_position(centre_texel, z_raw));
     let fade = smoothstep(ao.params.z, ao.params.w, distance);
     if fade >= 1.0 {
@@ -285,11 +299,7 @@ fn gtao_fs(@builtin(position) frag: vec4<f32>) -> GtaoOut {
     }
     let n = normalize(n_world * ao.axes);
 
-    let left = gtao_z(texel + vec2<i32>(-1, 0), 0u);
-    let right = gtao_z(texel + vec2<i32>(1, 0), 0u);
-    let top = gtao_z(texel + vec2<i32>(0, -1), 0u);
-    let bottom = gtao_z(texel + vec2<i32>(0, 1), 0u);
-    out.edges = pack_edges(calculate_edges(z_raw, left, right, top, bottom));
+    out.edges = pack_edges(calculate_edges(z_raw, upper.x, lower.z, upper.z, lower.x));
 
     // The centre moves slightly towards the camera against depth imprecision (XeGTAO's value for
     // f32 depths).
@@ -314,6 +324,7 @@ fn gtao_fs(@builtin(position) frag: vec4<f32>) -> GtaoOut {
     var visibility = saturate((10.0 - radius_px) / 100.0) * 0.5;
     let min_s = PIXEL_TOO_CLOSE / radius_px;
     let noise = spatial_noise(vec2<u32>(texel));
+    let last = vec2<f32>(last_texel(0u));
 
     // Slices are spaced evenly in rotation about the view vector, as the paper's integral is,
     // rather than in screen angle as in XeGTAO: off axis the two differ, and screen spaced slices
@@ -372,9 +383,13 @@ fn gtao_fs(@builtin(position) frag: vec4<f32>) -> GtaoOut {
             // with XeGTAO's falloff), and so do samples within `ANGLE_BIAS` of the tangent plane
             // (the angle bias of Bavoil and Sainz 2008, "Image-Space Horizon-Based Ambient
             // Occlusion"): a sample on a plane but off the slice after the snap, or on terrain
-            // whose interpolated vertex normal tilts from its triangles, is no occluder.
-            let weight0 = saturate(falloff_add - falloff_slope / inv0) * saturate(dot(delta0, n) * inv0 / ANGLE_BIAS);
-            let weight1 = saturate(falloff_add - falloff_slope / inv1) * saturate(dot(delta1, n) * inv1 / ANGLE_BIAS);
+            // whose interpolated vertex normal tilts from its triangles, is no occluder. So is a
+            // sample off the screen: the clamped load returns the edge's depth, which on ground
+            // receding past the edge stands above the ground and darkened a band along it.
+            let on0 = f32(all(t0 >= vec2<f32>(0.0)) && all(t0 <= last));
+            let on1 = f32(all(t1 >= vec2<f32>(0.0)) && all(t1 <= last));
+            let weight0 = on0 * saturate(falloff_add - falloff_slope / inv0) * saturate(dot(delta0, n) * inv0 / ANGLE_BIAS);
+            let weight1 = on1 * saturate(falloff_add - falloff_slope / inv1) * saturate(dot(delta1, n) * inv1 / ANGLE_BIAS);
             horizon0 = max(horizon0, mix(low0, dot(delta0, v) * inv0, weight0));
             horizon1 = max(horizon1, mix(low1, dot(delta1, v) * inv1, weight1));
         }
@@ -397,29 +412,32 @@ fn gtao_fs(@builtin(position) frag: vec4<f32>) -> GtaoOut {
     return out;
 }
 
-fn denoise_tap(texel: vec2<i32>) -> f32 {
-    let size = vec2<i32>(textureDimensions(denoise_ao));
-    return textureLoad(denoise_ao, clamp(texel, vec2<i32>(0), size - 1), 0).x;
-}
-
-fn edges_tap(texel: vec2<i32>) -> vec4<f32> {
-    let size = vec2<i32>(textureDimensions(denoise_edges));
-    return unpack_edges(textureLoad(denoise_edges, clamp(texel, vec2<i32>(0), size - 1), 0).x);
-}
-
 // The 3 x 3 edge aware filter of `XeGTAO_Denoise`, one texel per invocation, with the centre's
-// weight `blur` and the diagonals' weight `diagonal`.
+// weight `blur` and the diagonals' weight `diagonal`. Gathers at the texel's four corners read
+// the 3 x 3 neighbourhood: each returns (bottom left, bottom right, top right, top left) of the
+// 2 x 2 texels around its corner.
 fn denoise(texel: vec2<i32>, blur: f32, diagonal: f32) -> f32 {
-    let l = texel + vec2<i32>(-1, 0);
-    let r = texel + vec2<i32>(1, 0);
-    let t = texel + vec2<i32>(0, -1);
-    let b = texel + vec2<i32>(0, 1);
-    let edges_l = edges_tap(l);
-    let edges_r = edges_tap(r);
-    let edges_t = edges_tap(t);
-    let edges_b = edges_tap(b);
+    let c = vec2<f32>(texel);
+    let inv_half = 1.0 / ao.size.zw;
+    let tl = c * inv_half;
+    let br = (c + 1.0) * inv_half;
+    let tr = vec2<f32>(c.x + 1.0, c.y) * inv_half;
+    let bl = vec2<f32>(c.x, c.y + 1.0) * inv_half;
+    // (left, centre, top, top left) and (bottom, bottom right, right, centre).
+    let edges_upper = textureGather(0, denoise_edges, denoise_gather, tl);
+    let edges_lower = textureGather(0, denoise_edges, denoise_gather, br);
+    let ao_upper = textureGather(0, denoise_ao, denoise_gather, tl);
+    let ao_lower = textureGather(0, denoise_ao, denoise_gather, br);
+    // (centre, right, top right, top) and (bottom left, bottom, centre, left).
+    let ao_right = textureGather(0, denoise_ao, denoise_gather, tr);
+    let ao_left = textureGather(0, denoise_ao, denoise_gather, bl);
+
+    let edges_l = unpack_edges(edges_upper.x);
+    let edges_r = unpack_edges(edges_lower.z);
+    let edges_t = unpack_edges(edges_upper.z);
+    let edges_b = unpack_edges(edges_lower.x);
     // Edges are made symmetric: a neighbour's edge towards this texel counts too.
-    var edges = edges_tap(texel) * vec4<f32>(edges_l.y, edges_r.x, edges_t.w, edges_b.z);
+    var edges = unpack_edges(edges_upper.y) * vec4<f32>(edges_l.y, edges_r.x, edges_t.w, edges_b.z);
     let edginess = saturate(4.0 - LEAK_THRESHOLD - dot(edges, vec4<f32>(1.0))) / (4.0 - LEAK_THRESHOLD) * LEAK_STRENGTH;
     edges = saturate(edges + edginess);
     let w_tl = diagonal * (edges.x * edges_l.z + edges.z * edges_t.x);
@@ -427,12 +445,11 @@ fn denoise(texel: vec2<i32>, blur: f32, diagonal: f32) -> f32 {
     let w_bl = diagonal * (edges.w * edges_b.x + edges.x * edges_l.w);
     let w_br = diagonal * (edges.y * edges_r.w + edges.w * edges_b.y);
 
-    var sum = blur * denoise_tap(texel);
+    var sum = blur * ao_upper.y;
     var weight = blur;
-    sum += edges.x * denoise_tap(l) + edges.y * denoise_tap(r) + edges.z * denoise_tap(t) + edges.w * denoise_tap(b);
+    sum += edges.x * ao_upper.x + edges.y * ao_lower.z + edges.z * ao_upper.z + edges.w * ao_lower.x;
     weight += edges.x + edges.y + edges.z + edges.w;
-    sum += w_tl * denoise_tap(texel + vec2<i32>(-1, -1)) + w_tr * denoise_tap(texel + vec2<i32>(1, -1));
-    sum += w_bl * denoise_tap(texel + vec2<i32>(-1, 1)) + w_br * denoise_tap(texel + vec2<i32>(1, 1));
+    sum += w_tl * ao_upper.w + w_tr * ao_right.z + w_bl * ao_left.x + w_br * ao_lower.y;
     weight += w_tl + w_tr + w_bl + w_br;
     return sum / weight;
 }
@@ -449,8 +466,7 @@ fn denoise_fs(@builtin(position) frag: vec4<f32>) -> @location(0) f32 {
 fn denoise_final_fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec2<f32> {
     let texel = vec2<i32>(frag.xy);
     let visibility = saturate(denoise(texel, DENOISE_BLUR_BETA, DIAGONAL_WEIGHT) * TERM_SCALE);
-    let size = vec2<i32>(textureDimensions(denoise_depth));
-    let z = textureLoad(denoise_depth, clamp(texel, vec2<i32>(0), size - 1), 0).x;
+    let z = textureLoad(denoise_depth, clamp(texel, vec2<i32>(0), last_texel(0u)), 0).x;
     let distance = min(length(view_position(vec2<f32>(texel), z)), MAX_STORED_DISTANCE_M);
     return vec2<f32>(visibility, distance);
 }

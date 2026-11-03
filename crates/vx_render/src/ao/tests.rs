@@ -56,6 +56,7 @@ fn look(forward: Vec3, up: Vec3) -> Mat4 {
 fn view_positions_reconstruct_from_reverse_z_depth() {
     let size = (1920, 1080);
     for near_m in [0.05, 0.1] {
+        let mut worst = [0.0_f32; 2];
         let projection = Projection {
             fov_y_rad: 60.0_f32.to_radians(),
             aspect: 1920.0 / 1080.0,
@@ -78,6 +79,8 @@ fn view_positions_reconstruct_from_reverse_z_depth() {
                         (1.0 - clip.y / clip.w) * 0.5 * size.1 as f32,
                     );
                     let error = (uniform.reconstruct(pixel, depth) - point).length();
+                    worst[usize::from(distance > 100.0)] =
+                        worst[usize::from(distance > 100.0)].max(error);
                     assert!(
                         error <= tolerance,
                         "near {near_m} m, {distance} m at ({sx}, {sy}): error {error} m"
@@ -85,6 +88,10 @@ fn view_positions_reconstruct_from_reverse_z_depth() {
                 }
             }
         }
+        eprintln!(
+            "near {near_m} m: worst error {:.2e} m at 10 m, {:.2e} m at 10 km",
+            worst[0], worst[1]
+        );
     }
 }
 
@@ -909,6 +916,7 @@ fn the_view_depth_mips_hold_the_plane_distance() {
                     .map(bytemuck::pod_read_unaligned)
                     .collect();
                 let worst = z.iter().map(|z| (z - distance).abs()).fold(0.0, f32::max);
+                eprintln!("near {near_m} m, plane at {distance} m, mip {mip}: worst {worst:.2e} m");
                 assert!(
                     worst <= tolerance,
                     "near {near_m}, {distance} m, mip {mip}: error {worst} m"
@@ -1361,9 +1369,13 @@ fn ao_pass_times_at_1080p() {
             .reload_shader(&g.device, "ao_sample.wgsl", &stub)
             .expect("the stub lookup");
         let without = pass_medians(&mut g, frame, 30);
+        g.passes.ao.set_enabled(false);
+        let off_without = pass_medians(&mut g, frame, 30);
         g.passes
             .reload_shader(&g.device, "ao_sample.wgsl", AO_SAMPLE_WGSL)
             .expect("the lookup");
+        let off_with = pass_medians(&mut g, frame, 30);
+        g.passes.ao.set_enabled(true);
         let get = |m: &[(&str, f64)], n: &str| {
             m.iter()
                 .find(|(p, _)| *p == n)
@@ -1374,6 +1386,21 @@ fn ao_pass_times_at_1080p() {
             .chain(["ao sum"].iter())
             .map(|n| format!("{n} {:.3}", get(&with, n)))
             .collect();
+        let total = |m: &[(&str, f64)]| {
+            m.iter()
+                .filter(|(n, _)| *n != "ao sum")
+                .map(|(_, ms)| ms)
+                .sum::<f64>()
+        };
+        eprintln!(
+            "    AO off: lighting {:.3} with the lookup on the 1 x 1 target, {:.3} with the stub; pass sums {:.3} / {:.3} on, {:.3} / {:.3} off",
+            get(&off_with, "lighting"),
+            get(&off_without, "lighting"),
+            total(&with),
+            total(&without),
+            total(&off_with),
+            total(&off_without),
+        );
         eprintln!(
             "  {name}: {}; lighting {:.3} with the lookup, {:.3} without (delta {:.3}); terrain {:.3}",
             ao.join(", "),

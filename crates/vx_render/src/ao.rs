@@ -13,7 +13,8 @@
 //! 2. `gtao_fs`: two slices of two steps per side within `LightingParams::ao_radius_m`, fading
 //!    to no occlusion by `LightingParams::ao_fade_m`, into the visibility and the packed edges.
 //! 3. `denoise_fs`, `denoise_final_fs`: XeGTAO's 3 x 3 edge aware filter twice (a 5 x 5
-//!    footprint), the second into the final target with each texel's distance from the camera.
+//!    footprint; the first weighs connected texels alike, averaging the 3 x 3 interleave of slice
+//!    rotations), the second into the final target with each texel's distance from the camera.
 //!
 //! Targets at half resolution: the view depth (`R32Float`, four mips; f32 because f16 errs by up
 //! to 4 mm at 10 m), the visibility, the edges and the first denoise (`R8Unorm`, XeGTAO's
@@ -219,9 +220,19 @@ fn layouts(device: &wgpu::Device) -> Layouts {
             storage(4),
         ],
     );
+    let nearest = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: S::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+        count: None,
+    };
     let gtao = layout(
         "ao main",
-        &[unfilterable(0, S::FRAGMENT), unfilterable(1, S::FRAGMENT)],
+        &[
+            unfilterable(0, S::FRAGMENT),
+            unfilterable(1, S::FRAGMENT),
+            nearest(2),
+        ],
     );
     let denoise = layout(
         "ao denoise",
@@ -229,6 +240,7 @@ fn layouts(device: &wgpu::Device) -> Layouts {
             unfilterable(0, S::FRAGMENT),
             unfilterable(1, S::FRAGMENT),
             unfilterable(2, S::FRAGMENT),
+            nearest(3),
         ],
     );
     let pipeline = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
@@ -352,7 +364,12 @@ struct Targets {
 }
 
 impl Targets {
-    fn new(device: &wgpu::Device, layouts: &Layouts, frame: &FrameTargets) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        layouts: &Layouts,
+        gather: &wgpu::Sampler,
+        frame: &FrameTargets,
+    ) -> Self {
         let half = half_size(frame.size);
         let texture = |label, format, mips, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -392,8 +409,9 @@ impl Targets {
             })
         };
         let mips = [mip(0), mip(1), mip(2), mip(3)];
-        let group = |label, layout, views: &[&wgpu::TextureView]| {
-            let entries: Vec<_> = views
+        // The views at bindings 0 onwards, then the gather sampler where the layout has one.
+        let group = |label, layout, views: &[&wgpu::TextureView], sampler: bool| {
+            let mut entries: Vec<_> = views
                 .iter()
                 .enumerate()
                 .map(|(i, &v)| wgpu::BindGroupEntry {
@@ -401,6 +419,12 @@ impl Targets {
                     resource: wgpu::BindingResource::TextureView(v),
                 })
                 .collect();
+            if sampler {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: views.len() as u32,
+                    resource: wgpu::BindingResource::Sampler(gather),
+                });
+            }
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
                 layout,
@@ -414,17 +438,20 @@ impl Targets {
                 "ao prefilter",
                 &layouts.prefilter,
                 &[&frame.depth, &mips[0], &mips[1], &mips[2], &mips[3]],
+                false,
             ),
-            gtao_group: group("ao main", &layouts.gtao, &[&depth_all, &frame.normal]),
+            gtao_group: group("ao main", &layouts.gtao, &[&depth_all, &frame.normal], true),
             denoise_group: group(
                 "ao denoise",
                 &layouts.denoise,
                 &[&visibility, &edges, &depth_all],
+                true,
             ),
             finish_group: group(
                 "ao final",
                 &layouts.denoise,
                 &[&denoised, &edges, &depth_all],
+                true,
             ),
             #[cfg(test)]
             depth,
@@ -442,6 +469,8 @@ pub(crate) struct AoPass {
     pipelines: Pipelines,
     uniform: wgpu::Buffer,
     shared_group: wgpu::BindGroup,
+    /// Nearest and clamped to the edge, for the gathers of the main and denoise passes.
+    gather: wgpu::Sampler,
     /// 1 x 1, visibility 1: bound until the passes first run and whenever AO is off.
     unoccluded: wgpu::TextureView,
     targets: Option<Targets>,
@@ -500,11 +529,16 @@ impl AoPass {
             size,
         );
         let defaults = LightingParams::default();
+        let gather = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ao gather"),
+            ..Default::default()
+        });
         Self {
             layouts,
             pipelines,
             uniform,
             shared_group,
+            gather,
             unoccluded: texture.create_view(&Default::default()),
             targets: None,
             radius_m: defaults.ao_radius_m as f32,
@@ -569,7 +603,7 @@ impl AoPass {
             .as_ref()
             .is_none_or(|t| t.frame_generation != frame.generation)
         {
-            self.targets = Some(Targets::new(device, &self.layouts, frame));
+            self.targets = Some(Targets::new(device, &self.layouts, &self.gather, frame));
             self.generation += 1;
         }
         let Some(targets) = &self.targets else {
