@@ -14,7 +14,7 @@
 //! optional feature, and a filtered blend would mix the no water sentinel into the levels along
 //! every coast.
 //!
-//! The wave normal comes from three layers of one periodic 3D pattern texture (written once by a
+//! The wave normal comes from two layers of one periodic 3D pattern texture (written once by a
 //! compute entry point of water.wgsl): each layer's scale is a whole number of pattern periods
 //! over [`WAVE_PERIOD_M`] along each body fixed axis and its drift a whole number of periods over
 //! [`WATER_TIME_PERIOD_S`]. The pattern's origin is the render origin modulo the period,

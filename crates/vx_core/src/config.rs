@@ -551,7 +551,7 @@ impl PlanetParams {
     /// These parameters at another radius, keeping the planet's proportions rather than its
     /// metres (the one run `--radius-km` override of D11 and the parameter runs): the river
     /// threshold is a drainage area and scales with the surface; the relief, the ocean depth,
-    /// the shape noise and the river depth scale with the square root of the radius (4 km of
+    /// the shape noise (its amplitude and its wavelength) and the river depth scale with the square root of the radius (4 km of
     /// relief on a 10 km planet would be two fifths of its radius and triple the chunk cost);
     /// the river width and the moisture range are distances across the surface and scale with
     /// the radius, so the river network covers the same share of the atlas cells at any radius
