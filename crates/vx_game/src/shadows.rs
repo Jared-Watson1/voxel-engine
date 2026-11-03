@@ -1,7 +1,7 @@
-//! The sun's shadow cascades on the game side (D37): each frame the cascade fit of
-//! `vx_core::shadow` from the camera, its height above the ground and the shadow light, turned
-//! into the renderer's camera relative [`ShadowView`]; and the BENCH-SHADOW line with the shadow
-//! passes' means and p95.
+//! The shadow cascades on the game side (D37): each frame the cascade fit of `vx_core::shadow`
+//! from the camera, its height above the ground and the dominant light of D43 (the sun by day,
+//! the moon at night), turned into the renderer's camera relative [`ShadowView`]; and the
+//! BENCH-SHADOW line with the shadow passes' means and p95.
 //!
 //! The fit advances its cascade states only for frames the renderer drew: a frame the surface
 //! skips encodes no pass, so its states are dropped and the next frame plans from the last drawn
@@ -16,24 +16,22 @@ use crate::camera::FlyCamera;
 use crate::sky::Sky;
 use crate::world::World;
 
-/// The sun casts the cascades while it stands above this elevation at the camera, in degrees;
-/// below it the terrain is lit by the sky alone (D43 hands the cascades to the moon below -18).
-pub const SUN_SHADOW_ELEVATION_DEG: f64 = -12.0;
-
-/// The light the cascades follow this frame: the sun above [`SUN_SHADOW_ELEVATION_DEG`] at the
-/// camera (body fixed `camera_m`), else none. The moon's turn (D43, workstream N) slots in here.
+/// The light the cascades follow this frame at body fixed `camera_m`: the dominant light's
+/// shadow light (D43: the sun, or the moon once it outweighs the sun's twilight; none when that
+/// light is too far below the horizon or dark), with its direction in f64 for the fit, taken
+/// from the sun or the moon, whichever the renderer's f32 direction is.
 pub fn shadow_light(sky: &Sky, camera_m: DVec3) -> Option<(DVec3, ShadowLight)> {
-    let sun = sky.sun_light();
-    let direction = sky.snapshot().sun_direction.normalize_or_zero();
-    let up = camera_m.normalize_or(DVec3::Y);
-    let elevation_deg = direction.dot(up).clamp(-1.0, 1.0).asin().to_degrees();
-    (direction != DVec3::ZERO && elevation_deg > SUN_SHADOW_ELEVATION_DEG).then_some((
-        direction,
-        ShadowLight {
-            direction: direction.as_vec3(),
-            illuminance: sun.illuminance,
-        },
-    ))
+    let light = sky.dominant_light(camera_m).shadow?;
+    let rounded = light.direction.as_dvec3();
+    let snapshot = sky.snapshot();
+    let moon = snapshot
+        .moon
+        .map(|(centre, _)| (centre - camera_m).normalize_or_zero());
+    let direction = [Some(snapshot.sun_direction.normalize_or_zero()), moon]
+        .into_iter()
+        .flatten()
+        .max_by(|a, b| a.dot(rounded).total_cmp(&b.dot(rounded)))?;
+    Some((direction, light))
 }
 
 /// The shadow array's shape for `params`.

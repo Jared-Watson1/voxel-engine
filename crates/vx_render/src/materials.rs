@@ -1,8 +1,35 @@
-//! Material albedo texture array for the triplanar terrain shader (D19). Layers arrive as RGBA8
-//! sRGB images; the mip chain is generated on the CPU and every level is uploaded, so the GPU
-//! never runs a blit pass for materials.
+//! Material albedo texture array for the triplanar terrain shader (D19) and the per material
+//! GGX roughness (D39). Layers arrive as RGBA8 sRGB images whose alpha is the openness the
+//! terrain shader turns into the cavity; the mip chain is generated on the CPU and every level is
+//! uploaded, so the GPU never runs a blit pass for materials. The roughness of each layer goes
+//! into a small uniform the terrain fragment stage blends by the material weights into the
+//! G-buffer's albedo alpha.
+
+use bytemuck::{Pod, Zeroable};
 
 use crate::{MaterialTextures, PreparedMaterialTextures, TERRAIN_MATERIAL_IDS};
+
+/// Matches `struct Materials` in `assets/shaders/terrain.wgsl` (engineering rule 9): the GGX
+/// roughness of material id `i` at `roughness[i / 4][i % 4]`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct MaterialUniform {
+    pub roughness: [[f32; 4]; 4],
+}
+
+const _: () = assert!(size_of::<MaterialUniform>() == 64);
+const _: () = assert!(TERRAIN_MATERIAL_IDS <= 16);
+
+impl MaterialUniform {
+    /// The roughness of each layer, 1 for the ids without a layer.
+    pub(crate) fn new(roughness: &[f32]) -> Self {
+        let mut out = [[1.0; 4]; 4];
+        for (i, &r) in roughness.iter().take(16).enumerate() {
+            out[i / 4][i % 4] = r;
+        }
+        Self { roughness: out }
+    }
+}
 
 /// Size of the built in debug layers.
 const DEBUG_SIZE: u32 = 16;
@@ -21,32 +48,47 @@ pub(crate) struct MaterialArray {
     layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
     sampler: wgpu::Sampler,
+    /// [`MaterialUniform`] at binding 2.
+    uniform: wgpu::Buffer,
     bytes: usize,
 }
 
 impl MaterialArray {
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("terrain materials"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
+        let layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("terrain materials"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                size_of::<MaterialUniform>() as u64
+                            ),
+                        },
+                        count: None,
+                    },
+                ],
+            });
         // Anisotropy needs linear filters on all three axes; four samples is enough for terrain
         // viewed at grazing angles without the cost of sixteen on an M1.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -65,11 +107,23 @@ impl MaterialArray {
             panic!("the built in material textures must prepare: {e}")
         });
         let (view, bytes) = upload(device, queue, &debug, "terrain materials debug");
-        let bind_group = make_bind_group(device, &layout, &view, &sampler);
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain materials roughness"),
+            size: size_of::<MaterialUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &uniform,
+            0,
+            bytemuck::bytes_of(&MaterialUniform::new(&debug.roughness)),
+        );
+        let bind_group = make_bind_group(device, &layout, &view, &sampler, &uniform);
         Self {
             layout,
             bind_group,
             sampler,
+            uniform,
             bytes,
         }
     }
@@ -83,7 +137,13 @@ impl MaterialArray {
     ) -> Result<(), String> {
         validate_limits(device, textures)?;
         let (view, bytes) = upload(device, queue, textures, "terrain materials");
-        self.bind_group = make_bind_group(device, &self.layout, &view, &self.sampler);
+        queue.write_buffer(
+            &self.uniform,
+            0,
+            bytemuck::bytes_of(&MaterialUniform::new(&textures.roughness)),
+        );
+        self.bind_group =
+            make_bind_group(device, &self.layout, &view, &self.sampler, &self.uniform);
         self.bytes = bytes;
         Ok(())
     }
@@ -96,9 +156,9 @@ impl MaterialArray {
         &self.bind_group
     }
 
-    /// Bytes of every level of every layer.
+    /// Bytes of every level of every layer and of the roughness uniform.
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes + size_of::<MaterialUniform>()
     }
 }
 
@@ -191,6 +251,7 @@ fn make_bind_group(
     layout: &wgpu::BindGroupLayout,
     view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
+    uniform: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("terrain materials"),
@@ -203,6 +264,10 @@ fn make_bind_group(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: uniform.as_entire_binding(),
             },
         ],
     })
@@ -455,5 +520,158 @@ mod tests {
             assert_eq!(layer.len(), (DEBUG_SIZE * DEBUG_SIZE * 4) as usize);
         }
         assert_eq!(&debug.layers[0][..4], &[255, 0, 255, 255]);
+    }
+
+    #[test]
+    fn the_roughness_uniform_matches_the_wgsl() {
+        let (size, offsets) =
+            crate::atmosphere::tests::wgsl_struct_layout(crate::terrain::TERRAIN_WGSL, "Materials");
+        assert_eq!(size as usize, size_of::<MaterialUniform>());
+        assert_eq!(
+            offsets,
+            [std::mem::offset_of!(MaterialUniform, roughness) as u32]
+        );
+        let uniform = MaterialUniform::new(&[0.8, 0.9, 0.85, 0.7, 0.55, 0.15]);
+        assert_eq!(uniform.roughness[0], [0.8, 0.9, 0.85, 0.7]);
+        assert_eq!(uniform.roughness[1], [0.55, 0.15, 1.0, 1.0]);
+        assert_eq!(uniform.roughness[3], [1.0; 4]);
+    }
+
+    /// The G-buffer texel at `(x, y)` of the albedo and normal targets, read by a compute pass
+    /// (the targets are not copyable).
+    fn read_gbuffer(s: &crate::water::tests::frames::Scene, x: u32, y: u32) -> [[f32; 4]; 2] {
+        let source = format!(
+            r"
+@group(0) @binding(0) var albedo: texture_2d<f32>;
+@group(0) @binding(1) var normal: texture_2d<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<vec4<f32>, 2>;
+@compute @workgroup_size(1)
+fn main() {{
+    out[0] = textureLoad(albedo, vec2<i32>({x}, {y}), 0);
+    out[1] = textureLoad(normal, vec2<i32>({x}, {y}), 0);
+}}
+"
+        );
+        let device = &s.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gbuffer readback"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gbuffer readback"),
+            layout: None,
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gbuffer readback out"),
+            size: 32,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gbuffer readback"),
+            size: 32,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let targets = &s.passes.targets;
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gbuffer readback"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&targets.albedo),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&targets.normal),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: out.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out, 0, &readback, 0, 32);
+        s.queue.submit([encoder.finish()]);
+        readback.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let data = readback.get_mapped_range(..).expect("mapped");
+        let v: &[[f32; 4]] = bytemuck::cast_slice(&data);
+        [v[0], v[1]]
+    }
+
+    /// The terrain pass writes the roughness of the drawn material into the albedo alpha and one
+    /// minus the texture's alpha (the openness) into the normal's w (D39), read back from the
+    /// G-buffer for two materials of different roughness and openness.
+    #[test]
+    fn the_gbuffer_carries_the_roughness_and_the_cavity() {
+        let Some(mut s) = crate::water::tests::frames::Scene::new(64, 48) else {
+            eprintln!("no GPU adapter available, skipping the_gbuffer_carries_the_roughness");
+            return;
+        };
+        let layer = |rgb: [u8; 3], alpha: u8| -> Vec<u8> {
+            rgb.iter()
+                .chain(&[alpha])
+                .copied()
+                .cycle()
+                .take(4 * 4 * 4)
+                .collect()
+        };
+        let textures = MaterialTextures {
+            size: 4,
+            layers: vec![
+                layer([255, 0, 255], 255),
+                layer([150, 150, 145], 255),
+                layer([120, 80, 50], 102),
+            ],
+            roughness: vec![1.0, 0.8, 0.15],
+        };
+        let prepared = prepare(&textures).expect("textures");
+        s.passes
+            .terrain
+            .set_material_textures(&s.device, &s.queue, &prepared);
+        let frame = crate::atmosphere::tests::frame_input(
+            600_000.0,
+            2.0,
+            glam::Vec3::new(0.0, 0.7, 0.7),
+            glam::Vec3::new(0.0, -0.5, -1.0),
+            s.width,
+            s.height,
+        );
+        s.flat(glam::Vec3::new(-64.0, -5.0, -42.0), 64.0, 1);
+        s.flat(glam::Vec3::new(0.0, -5.0, -42.0), 64.0, 2);
+        s.render(&frame, 1);
+        let cy = s.height / 2;
+        for (x, material, roughness, cavity) in [
+            (s.width / 4, 1, 0.8f32, 0.0f32),
+            (3 * s.width / 4, 2, 0.15, 1.0 - 0.4),
+        ] {
+            let [albedo, normal] = read_gbuffer(&s, x, cy);
+            assert!(
+                (albedo[3] - roughness).abs() < 1.5 / 255.0,
+                "material {material}: roughness {} for {roughness}",
+                albedo[3]
+            );
+            assert!(
+                (normal[3] - cavity).abs() < 1.0e-2,
+                "material {material}: cavity {} for {cavity}",
+                normal[3]
+            );
+            assert!(normal[1] > 0.99, "the floor faces up: {normal:?}");
+        }
     }
 }

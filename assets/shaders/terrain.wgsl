@@ -3,10 +3,13 @@
 // secondary positions on faces next to a finer level (D22). Vertices arrive packed (vx_core::mesh)
 // and chunk local; the chunk table supplies each chunk's offset from the render origin and the
 // frame uniform the camera's, so no world position ever reaches this shader (D4). Units are
-// metres unless a name says voxels. Lighting happens in lighting.wgsl.
+// metres unless a name says voxels. Lighting happens in lighting.wgsl; the fragment stage writes
+// the material model of D39 into the G-buffer: albedo with the GGX roughness in alpha, the normal
+// with the cavity in w.
 //
 // The struct layouts match `FrameUniform`, `PackedVertex` and `ChunkEntry` in
-// `crates/vx_render/src/terrain.rs` (engineering rule 9) and are repeated in `terrain_cull.wgsl`.
+// `crates/vx_render/src/terrain.rs` and `Materials` in `crates/vx_render/src/materials.rs`
+// (engineering rule 9), and the first three are repeated in `terrain_cull.wgsl`.
 
 struct Frame {
     // Projection times the rotation only view matrix (reverse-Z, infinite far plane).
@@ -52,8 +55,17 @@ struct ChunkEntry {
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> vertices: array<PackedVertex>;
 @group(0) @binding(2) var<storage, read> chunks: array<ChunkEntry>;
+// Per material id (D39): the GGX roughness of id `i` is `roughness[i / 4][i % 4]`, from
+// `MaterialTextures::roughness` (`vx_worldgen::material_roughness`).
+struct Materials {
+    roughness: array<vec4<f32>, 4>,
+};
+
+// RGB: albedo. A: openness, 1 on open surface and lower in the small scale hollows the
+// procedural recipes draw (D39); the G-buffer stores one minus it as the cavity.
 @group(1) @binding(0) var material_albedo: texture_2d_array<f32>;
 @group(1) @binding(1) var material_sampler: sampler;
+@group(1) @binding(2) var<uniform> materials: Materials;
 
 const TRIPLANAR_SHARPNESS: f32 = 4.0;
 const CHUNK_MASK_SHIFT: u32 = 8u;
@@ -211,26 +223,33 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
 // Explicit gradients let the samples sit inside per slot branches, which textureSample forbids
 // because it needs uniform control flow for its implicit derivatives. A projection is sampled only
 // where its blend weight is above 0; written this way the pass measured about 0.3 ms faster in the
-// M3 flight on the M1 than with three unconditional samples summed at the end.
-fn triplanar(layer: u32, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, blend: vec3<f32>) -> vec3<f32> {
+// M3 flight on the M1 than with three unconditional samples summed at the end. Returns the albedo
+// and the openness of the alpha, which the same samples fetch.
+fn triplanar(layer: u32, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, blend: vec3<f32>) -> vec4<f32> {
     let l = min(layer, textureNumLayers(material_albedo) - 1u);
-    var c = vec3<f32>(0.0);
+    var c = vec4<f32>(0.0);
     if blend.x > 0.0 {
-        c += textureSampleGrad(material_albedo, material_sampler, p.zy, l, dx.zy, dy.zy).rgb * blend.x;
+        c += textureSampleGrad(material_albedo, material_sampler, p.zy, l, dx.zy, dy.zy) * blend.x;
     }
     if blend.y > 0.0 {
-        c += textureSampleGrad(material_albedo, material_sampler, p.xz, l, dx.xz, dy.xz).rgb * blend.y;
+        c += textureSampleGrad(material_albedo, material_sampler, p.xz, l, dx.xz, dy.xz) * blend.y;
     }
     if blend.z > 0.0 {
-        c += textureSampleGrad(material_albedo, material_sampler, p.xy, l, dx.xy, dy.xy).rgb * blend.z;
+        c += textureSampleGrad(material_albedo, material_sampler, p.xy, l, dx.xy, dy.xy) * blend.z;
     }
     return c;
 }
 
+fn roughness_of(id: u32) -> f32 {
+    return materials.roughness[id / 4u][id % 4u];
+}
+
 struct GBuffer {
-    // Linear albedo (the target stores sRGB), alpha 1 where terrain was drawn.
+    // Linear albedo (the target stores sRGB) and the GGX roughness, both blended by the material
+    // weights (D39).
     @location(0) albedo: vec4<f32>,
-    // Unit normal in body fixed axes, w reserved (0).
+    // Unit normal in body fixed axes and the cavity: the share of the ambient light the small
+    // scale hollows block, 0 for none (D39).
     @location(1) normal: vec4<f32>,
 };
 
@@ -252,21 +271,25 @@ fn fs_main(in: VertexOut) -> GBuffer {
     let ones = vec4<f32>(1.0);
     let total = dot(in.weights0, ones) + dot(in.weights1, ones) + dot(in.weights2, ones)
         + in.weight12;
-    var albedo = vec3<f32>(0.0);
+    var albedo = vec4<f32>(0.0);
+    var roughness = 0.0;
     if total > 0.0 {
         for (var i = 0u; i <= MAX_WEIGHTED_ID; i++) {
             let weight = weights[i / 4u][i % 4u];
             if weight > 0.0 {
-                albedo += triplanar(i, p, dx, dy, blend) * (weight / total);
+                let share = weight / total;
+                albedo += triplanar(i, p, dx, dy, blend) * share;
+                roughness += roughness_of(i) * share;
             }
         }
     } else {
         // A vertex without materials renders layer 0, the debug colour.
         albedo = triplanar(0u, p, dx, dy, blend);
+        roughness = roughness_of(0u);
     }
 
     var out: GBuffer;
-    out.albedo = vec4<f32>(albedo, 1.0);
-    out.normal = vec4<f32>(n, 0.0);
+    out.albedo = vec4<f32>(albedo.rgb, roughness);
+    out.normal = vec4<f32>(n, 1.0 - albedo.a);
     return out;
 }

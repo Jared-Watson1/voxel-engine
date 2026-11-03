@@ -1,7 +1,8 @@
 //! Headless frames through the renderer's own passes ([`FramePasses`]) with terrain, water level
-//! maps and river strips: where water shows, that a map without water changes nothing, the
-//! view from under the water and from orbit, the pass times at 1080p, broken shaders, and
-//! preview images for judging the look.
+//! maps and river strips, the water shaded inside the lighting pass (D42): where water shows,
+//! that a map without water changes nothing, the view from under the water and from orbit, the
+//! lighting pass times at 1080p with the water on and off, broken shaders, and preview images
+//! for judging the look.
 
 use glam::{DVec3, Vec3};
 use vx_core::{Budgets, PackedVertex, VertexAttributes};
@@ -19,7 +20,7 @@ const RADIUS_M: f32 = 600_000.0;
 const BROWN: u8 = 2;
 const YELLOW: u8 = 4;
 
-pub(super) struct Scene {
+pub(crate) struct Scene {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub passes: FramePasses,
@@ -37,7 +38,13 @@ impl Scene {
             vertex_bytes: 4 << 20,
             index_bytes: 4 << 20,
         };
-        let passes = FramePasses::new(&device, &queue, (width, height), pools, format);
+        let mut passes = FramePasses::new(&device, &queue, (width, height), pools, format);
+        // Without bloom, which spreads every bright pixel a little (D41), a frame with water
+        // differs from the dry frame only where water shows.
+        passes.post.set_params(&vx_core::LightingParams {
+            bloom_intensity: 0.0,
+            ..Default::default()
+        });
         let display = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("display"),
             size: wgpu::Extent3d {
@@ -538,8 +545,10 @@ fn broken_water_shaders_keep_the_previous_pipelines() {
     let reload =
         |s: &mut Scene, file: &str, source: &str| s.passes.reload_shader(&device, file, source);
     assert!(reload(&mut s, "water.wgsl", "fn broken(").is_err());
-    let renamed = super::WATER_WGSL.replace("fn water_fs(", "fn water_fs_renamed(");
+    let renamed = super::WATER_WGSL.replace("fn shade_water(", "fn shade_water_renamed(");
     assert!(reload(&mut s, "water.wgsl", &renamed).is_err());
+    let no_pattern = super::WATER_WGSL.replace("fn wave_pattern_main(", "fn wave_pattern_gone(");
+    assert!(reload(&mut s, "water.wgsl", &no_pattern).is_err());
     let bad_binding = super::WATER_WGSL.replace(
         "var level_map: texture_2d_array<f32>",
         "var level_map: texture_3d<f32>",
@@ -600,7 +609,6 @@ impl std::fmt::Display for Times {
 
 struct Measurement {
     river: Option<Times>,
-    water: Option<Times>,
     lighting: Option<Times>,
 }
 
@@ -637,19 +645,17 @@ fn measure(s: &mut Scene, frame: &FrameInput, frames: usize) -> Measurement {
     {
         seen.push(t.passes);
     }
-    let (mut river, mut water, mut lighting) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut river, mut lighting) = (Vec::new(), Vec::new());
     for passes in seen {
         let t = GpuTimings {
             passes,
             frames_old: 0,
         };
         river.extend(t.pass_ms("river depth"));
-        water.extend(t.pass_ms("water"));
         lighting.extend(t.pass_ms("lighting"));
     }
     Measurement {
         river: Times::of(river),
-        water: Times::of(water),
         lighting: Times::of(lighting),
     }
 }
@@ -692,18 +698,21 @@ fn beach(s: &mut Scene) {
     }
 }
 
-/// Times the river depth and water passes at 1920x1080 in the views that cost them most: the
-/// shore with half the screen water, straight down into the sea, under water, the ocean filling
-/// the view from orbit, and a wide river in view. Prints the medians against
-/// `Budgets::WATER_MS` without asserting (the machine may be shared).
+/// Times the lighting pass at 1920x1080 on the 600 km planet with the water on and off (D42),
+/// in the views that cost the water most and the plain ones: orbit at 1,500 and 300 km, the
+/// shore with half the screen water, straight down into the sea, under water, a wide river in
+/// view, the descent at 20 km and the 10 km planet from 100 km. The water's share is the
+/// difference of the two medians plus the river depth pass. Prints the medians against
+/// `Budgets::SKY_AND_LIGHTING_MS` and `Budgets::WATER_MS` without asserting (the machine may be
+/// shared). `cargo test -p vx_render gpu_pass_times_at_1080p -- --nocapture`.
 #[test]
-fn water_pass_times_at_1080p() {
+fn gpu_pass_times_at_1080p() {
     let Some(mut s) = Scene::new(1920, 1080) else {
-        eprintln!("no GPU adapter available, skipping water_pass_times_at_1080p");
+        eprintln!("no GPU adapter available, skipping gpu_pass_times_at_1080p");
         return;
     };
     if !s.passes.timer.supported() {
-        eprintln!("no timestamp queries on this adapter, skipping water_pass_times_at_1080p");
+        eprintln!("no timestamp queries on this adapter, skipping gpu_pass_times_at_1080p");
         return;
     }
     let (w, h) = (s.width, s.height);
@@ -739,29 +748,34 @@ fn water_pass_times_at_1080p() {
         h,
     ));
     small.camera_offset_m = Vec3::new(0.0, 1.0e5, 0.0);
-    let scenes: [(&str, FrameInput, bool); 8] = [
+    let scenes: [(&str, FrameInput, bool); 9] = [
         (
-            "100 km over a 10 km planet of ocean (per pixel march)",
-            small,
+            "orbit 1,500 km over the ocean, disc fills the view",
+            view(Vec3::new(0.0, 1.5e6, 0.0), Vec3::new(0.0, -1.0, 0.0)),
             false,
         ),
         (
-            "shore at 2 m, half water",
+            "orbit 300 km, the limb and the ocean",
+            view(Vec3::new(0.0, 3.0e5, 0.0), Vec3::new(0.0, -0.6, 0.8)),
+            false,
+        ),
+        (
+            "ground: shore at 2 m, half water",
             view(Vec3::new(0.0, 3.7, 5.0), Vec3::new(0.0, -0.08, -1.0)),
             false,
         ),
         (
-            "straight down from 30 m, all water",
+            "all water, straight down from 30 m",
             view(Vec3::new(0.0, 30.0, -80.0), Vec3::new(0.0, -1.0, -0.3)),
             false,
         ),
         (
-            "down from 300 m, all water",
+            "all water, down from 300 m",
             view(Vec3::new(0.0, 300.0, -400.0), Vec3::new(0.0, -1.0, -0.5)),
             false,
         ),
         (
-            "down from 20 km, all water (descent)",
+            "down from 20 km (descent)",
             view(Vec3::new(0.0, 2.0e4, 0.0), Vec3::new(0.0, -1.0, -0.4)),
             false,
         ),
@@ -771,20 +785,20 @@ fn water_pass_times_at_1080p() {
             false,
         ),
         (
-            "1,500 km over the ocean, disc fills the view",
-            view(Vec3::new(0.0, 1.5e6, 0.0), Vec3::new(0.0, -1.0, 0.0)),
-            false,
-        ),
-        (
             "a 40 m river in view",
             view(Vec3::new(0.0, 6.0, 5.0), Vec3::new(0.0, -0.3, -1.0)),
             true,
         ),
+        (
+            "100 km over a 10 km planet of ocean (per pixel march)",
+            small,
+            false,
+        ),
     ];
-    let mut worst: f64 = 0.0;
+    let (mut worst_dry, mut worst_share): (f64, f64) = (0.0, 0.0);
     eprintln!(
-        "water pass medians (and fastest frames) at {w}x{h}, 600 km planet, 64 cells per face, \
-         default look, render passes exclusive:"
+        "lighting pass medians (and fastest frames) at {w}x{h}, 600 km planet, 64 cells per \
+         face, default look, render passes exclusive; water off, water on, share:"
     );
     for (name, frame, rivers) in &scenes {
         s.passes.river.set_placement(
@@ -795,35 +809,48 @@ fn water_pass_times_at_1080p() {
                 visible: *rivers,
             },
         );
-        let m = measure(&mut s, frame, 30);
-        let total =
-            m.river.map_or(0.0, |t| t.median_ms) + m.water.map_or(f64::NAN, |t| t.median_ms);
-        worst = worst.max(total);
-        eprintln!(
-            "  {name}: river depth {}, water {}, sum {total:.3} ms (lighting {})",
-            show(m.river),
-            show(m.water),
-            show(m.lighting),
+        let dry_frame = FrameInput {
+            water: WaterView {
+                enabled: false,
+                ..frame.water
+            },
+            egui: None,
+            ..*frame
+        };
+        let dry = measure(&mut s, &dry_frame, 30);
+        let wet = measure(&mut s, frame, 30);
+        assert!(
+            dry.lighting.is_some() && wet.lighting.is_some(),
+            "the lighting pass is timed in {name}"
         );
-        assert!(m.water.is_some(), "the water pass is timed in {name}");
+        assert!(dry.river.is_none(), "no river depth pass without water");
         assert_eq!(
-            m.river.is_some(),
+            wet.river.is_some(),
             *rivers,
             "river depth timed only with strips"
         );
+        let off = dry.lighting.map_or(f64::NAN, |t| t.median_ms);
+        let share = wet.lighting.map_or(f64::NAN, |t| t.median_ms) - off
+            + wet.river.map_or(0.0, |t| t.median_ms);
+        worst_dry = worst_dry.max(off);
+        worst_share = worst_share.max(share);
+        eprintln!(
+            "  {name}: lighting {} off, {} on, river depth {}, water share {share:.3} ms",
+            show(dry.lighting),
+            show(wet.lighting),
+            show(wet.river),
+        );
     }
     eprintln!(
-        "worst median water passes {worst:.3} ms against the {} ms budget{}",
+        "worst median lighting without water {worst_dry:.3} ms (the {} ms sky and lighting row \
+         includes the LUTs); worst water share {worst_share:.3} ms against the {} ms budget{}",
+        Budgets::SKY_AND_LIGHTING_MS,
         Budgets::WATER_MS,
-        if worst > Budgets::WATER_MS {
+        if worst_share > Budgets::WATER_MS {
             " (OVER)"
         } else {
             ""
         }
-    );
-    assert!(
-        GpuTimings::WATER_PASSES.contains(&"water")
-            && GpuTimings::WATER_PASSES.contains(&"river depth")
     );
 }
 
@@ -854,7 +881,8 @@ fn water_previews() {
         .iter()
         .map(|c| c.iter().chain(&[255]).copied().cycle().take(64).collect())
         .collect(),
-        roughness: vec![1.0; 6],
+        // The D39 table for air, rock, soil, grass, sand and snow.
+        roughness: vec![1.0, 0.8, 0.9, 0.85, 0.7, 0.55],
     };
     let prepared = sand_and_grass.prepare().expect("textures");
     s.passes
@@ -992,8 +1020,9 @@ fn water_previews() {
     }
 }
 
-/// Times the water pass with parts of the shader cut out by an early return, to show where its
-/// time goes. `cargo test -p vx_render water_cost_breakdown -- --ignored --nocapture`.
+/// Times the lighting pass over water with parts of the water shading cut out by an early
+/// return, to show where its time goes. `cargo test -p vx_render water_cost_breakdown --
+/// --ignored --nocapture`.
 #[test]
 #[ignore]
 fn water_cost_breakdown() {
@@ -1039,35 +1068,17 @@ fn water_cost_breakdown() {
     let variants = [
         ("baseline", base.to_owned()),
         (
-            "copy only",
-            cut(
-                "    let lit = textureLoad(lit_tex, coord, 0);",
-                "return lit;",
-            ),
-        ),
-        (
             "detection only",
             cut(
-                "    if t_surface >= FAR {\n        return lit;\n    }",
-                "return vec4<f32>(0.0, 0.0, t_surface, 1.0);",
+                "fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> WaterShade {",
+                "var o: WaterShade; o.surface = vec3<f32>(0.0, 0.0, 0.1); o.through = vec3<f32>(0.0); return o;",
             ),
-        ),
-        (
-            "no level map",
-            cut("fn water_level(p: vec3<f32>) -> f32 {", "return 0.0;"),
         ),
         (
             "no waves",
             cut(
                 "fn waves_at(q: vec3<f32>, distance: f32, cos_incidence: f32) -> vec4<f32> {",
                 "return vec4<f32>(0.0);",
-            ),
-        ),
-        (
-            "no air",
-            cut(
-                "fn air_path(uv: vec2<f32>, dir: vec3<f32>, distance: f32) -> AirPath {",
-                "var o: AirPath; o.transmittance = vec3<f32>(1.0); o.luminance = vec3<f32>(0.0); return o;",
             ),
         ),
         (
@@ -1084,21 +1095,6 @@ fn water_cost_breakdown() {
                 "var l: SurfaceLight; l.sun = vec3<f32>(1.0); l.sky = vec3<f32>(0.2); return l;",
             ),
         ),
-        (
-            "no rim march",
-            base.replacen(
-                "        froxel_weight *= smoothstep(1.0, 2.0, margin);\n",
-                "",
-                1,
-            ),
-        ),
-        (
-            "no under water",
-            cut(
-                "fn under_water(lit: vec3<f32>, ray: vec3<f32>, b: f32, t_ground: f32, camera_level: f32) -> vec3<f32> {",
-                "return lit;",
-            ),
-        ),
     ];
     let device = s.device.clone();
     for (name, source) in variants {
@@ -1107,7 +1103,105 @@ fn water_cost_breakdown() {
             .expect(name);
         for (view, frame) in &frames {
             let m = measure(&mut s, frame, 20);
-            eprintln!("{name}, {view}: water {} ms", show(m.water));
+            eprintln!("{name}, {view}: lighting {} ms", show(m.lighting));
+        }
+    }
+}
+
+/// Times the lighting pass with parts of the material model of D39 cut out, with the water off
+/// and on, to show where its time goes. `cargo test -p vx_render lighting_cost_breakdown --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn lighting_cost_breakdown() {
+    let Some(mut s) = Scene::new(1920, 1080) else {
+        return;
+    };
+    let (w, h) = (s.width, s.height);
+    beach(&mut s);
+    s.set_level_map(64, |_, _, _| 0.0);
+    let sun = Vec3::new(0.4, 0.6, -0.7);
+    let frames = [
+        (
+            "all terrain or water from 30 m",
+            sea_frame(
+                Vec3::new(0.0, 30.0, -80.0),
+                sun,
+                Vec3::new(0.0, -1.0, -0.3),
+                w,
+                h,
+            ),
+        ),
+        (
+            "orbit",
+            sea_frame(
+                Vec3::new(0.0, 1.5e6, 0.0),
+                sun,
+                Vec3::new(0.0, -1.0, 0.0),
+                w,
+                h,
+            ),
+        ),
+    ];
+    let base = crate::lighting::LIGHTING_WGSL;
+    let cut = |pairs: &[(&str, &str)]| {
+        let mut source = base.to_owned();
+        for (from, to) in pairs {
+            assert!(source.contains(from), "{from}");
+            source = source.replacen(from, to, 1);
+        }
+        source
+    };
+    let no_sh = (
+        "out.sh = dot(sky_sh.coefficients[0].rgb,",
+        "out.sh = dot(vec3<f32>(0.0),",
+    );
+    let no_env = (
+        "        radiance += env * (env_brdf(F0_DIELECTRIC, m.roughness, n_v) * specular_occlusion(n_v, occlusion, m.roughness));",
+        "",
+    );
+    let no_ggx = (
+        "    out.specular = ggx_lobe(n, v, l, m.roughness) * fresnel_schlick(F0_DIELECTRIC, dot(v, normalize(v + l)));",
+        "    out.specular = 0.0;",
+    );
+    let variants = [
+        ("baseline", cut(&[])),
+        (
+            "a sky SH written",
+            cut(&[(
+                "out.sh = dot(sky_sh.coefficients[0].rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) > SH_MIN;",
+                "out.sh = frame.params.z > -1.0;",
+            )]),
+        ),
+        ("no sky SH code", cut(&[no_sh])),
+        ("no specular ambient", cut(&[no_env])),
+        ("no GGX direct", cut(&[no_ggx])),
+        (
+            "Lambert only, no sky SH code",
+            cut(&[no_sh, no_env, no_ggx]),
+        ),
+    ];
+    let device = s.device.clone();
+    for (name, source) in variants {
+        s.passes
+            .reload_shader(&device, "lighting.wgsl", &source)
+            .expect(name);
+        for (view, frame) in &frames {
+            let dry_frame = FrameInput {
+                water: WaterView {
+                    enabled: false,
+                    ..frame.water
+                },
+                egui: None,
+                ..*frame
+            };
+            let dry = measure(&mut s, &dry_frame, 20);
+            let wet = measure(&mut s, frame, 20);
+            eprintln!(
+                "{name}, {view}: lighting {} off, {} on",
+                show(dry.lighting),
+                show(wet.lighting)
+            );
         }
     }
 }

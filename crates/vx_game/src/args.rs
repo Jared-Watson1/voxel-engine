@@ -33,8 +33,11 @@ pub struct Args {
     pub time_of_day: Option<f64>,
     /// Simulation seconds per real second at startup.
     pub warp: Option<f64>,
-    /// Exposure in stops.
-    pub exposure_ev: f32,
+    /// `--exposure`: a fixed exposure in stops, or with `--auto-exposure` the starting bias of
+    /// the automatic one (D41, `crate::exposure`).
+    pub exposure_ev: Option<f32>,
+    /// Run the automatic exposure in an automated run too.
+    pub auto_exposure: bool,
     /// Start this high above the terrain, looking down at the planet, instead of standing.
     pub altitude_km: Option<f64>,
     /// Start position in degrees (longitude east positive from the prime meridian).
@@ -67,14 +70,14 @@ pub struct Args {
     pub no_shadows: bool,
     /// Draw without ambient occlusion (M4, D40). Parsed; the AO arrives with workstream A.
     pub no_ao: bool,
-    /// Draw without bloom (M4, D41). Parsed; the bloom arrives with workstream P.
+    /// Draw without bloom (M4, D41); the first bloom level still runs for the exposure.
     pub no_bloom: bool,
     /// Draw without the ocean, lakes and rivers: the A/B of the water share (D42).
     pub no_water: bool,
 }
 
-/// Exposure at startup in stops: half a stop over the physical sun keeps the bright skies and
-/// greens of the art direction.
+/// Fixed exposure of automated runs in stops: half a stop over the physical sun keeps the bright
+/// skies and greens of the art direction.
 pub const DEFAULT_EXPOSURE_EV: f32 = 0.5;
 
 /// Length of a `--walk-test` measurement when `--bench-seconds` is not given.
@@ -105,7 +108,10 @@ OPTIONS:
     --descent-climb <s>     seconds for the climb and for the way down (default 30)
     --time-of-day <f>       local solar time at the start, fraction of a day (0.25 sunrise)
     --warp <x>              simulation seconds per real second at startup (default 1)
-    --exposure <ev>         exposure in stops (default 0.5)
+    --exposure <ev>         a fixed exposure in stops (default: automatic, but fixed at 0.5 in
+                            automated runs); with --auto-exposure, the bias of the automatic one
+    --auto-exposure         the automatic exposure in an automated run too (automated runs are
+                            fixed so BENCH lines and screenshots are reproducible)
     --altitude <km>         start this high above the terrain looking down at the planet
     --latitude <deg>        start latitude (default 25)
     --longitude <deg>       start longitude, east positive (default 0)
@@ -124,7 +130,7 @@ OPTIONS:
     --no-atlas-cache        build the planet atlas without reading or writing the cache
     --no-shadows            draw without the sun's shadow cascades
     --no-ao                 draw without ambient occlusion (M4, not built yet)
-    --no-bloom              draw without bloom (M4, not built yet)
+    --no-bloom              draw without bloom (the first level still feeds the exposure)
     --no-water              draw without the ocean, lakes and rivers (the water share's A/B)
     -h, --help              print this help
 
@@ -169,7 +175,8 @@ impl Args {
             descent_climb_s: 30.0,
             time_of_day: None,
             warp: None,
-            exposure_ev: DEFAULT_EXPOSURE_EV,
+            exposure_ev: None,
+            auto_exposure: false,
             altitude_km: None,
             latitude_deg: None,
             longitude_deg: None,
@@ -203,7 +210,8 @@ impl Args {
                 "--descent-climb" => args.descent_climb_s = value()?.parse()?,
                 "--time-of-day" => args.time_of_day = Some(value()?.parse()?),
                 "--warp" => args.warp = Some(value()?.parse()?),
-                "--exposure" => args.exposure_ev = value()?.parse()?,
+                "--exposure" => args.exposure_ev = Some(value()?.parse()?),
+                "--auto-exposure" => args.auto_exposure = true,
                 "--altitude" => args.altitude_km = Some(value()?.parse()?),
                 "--latitude" => args.latitude_deg = Some(value()?.parse()?),
                 "--longitude" => args.longitude_deg = Some(value()?.parse()?),
@@ -289,7 +297,12 @@ mod tests {
         assert_eq!((a.descent_top_km, a.descent_climb_s), (80.0, 20.0));
         assert_eq!(a.time_of_day, Some(0.25));
         assert_eq!(a.warp, Some(60.0));
-        assert_eq!(a.exposure_ev, -1.0);
+        assert_eq!(a.exposure_ev, Some(-1.0));
+        assert!(!a.auto_exposure);
+        let auto = parse("--screenshot a.png --auto-exposure")
+            .unwrap()
+            .unwrap();
+        assert!(auto.auto_exposure && auto.exposure_ev.is_none());
         assert_eq!(a.pitch_deg, Some(-30.0));
         assert_eq!(a.heading_deg, Some(45.0));
         assert!(a.walk && !a.walk_test);

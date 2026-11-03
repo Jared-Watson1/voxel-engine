@@ -9,11 +9,10 @@
 //! origin; a compute pass culls every resident chunk and compacts the visible indices, including
 //! the transition ranges of masked faces, and one indexed indirect draw renders them into a
 //! G-buffer. Lighting and the sky (D25): the atmosphere LUTs, one fullscreen lighting pass into an
-//! HDR target and a tonemap pass into the swapchain, with egui on top. Water (D33): river strips
-//! in their own pools drawn depth only ([`Renderer::upload_river_mesh`]), and a fullscreen water
-//! pass after lighting that finds the ocean and lakes analytically from the water level map
-//! ([`Renderer::set_water_level_map`]) and shades them into a second HDR target, which the
-//! tonemap then reads.
+//! HDR target and a tonemap pass into the swapchain, with egui on top. Water (D33, D42): river
+//! strips in their own pools drawn depth only ([`Renderer::upload_river_mesh`]), and the ocean
+//! and lakes found analytically from the water level map ([`Renderer::set_water_level_map`]) and
+//! shaded inside the lighting pass over the terrain.
 //!
 //! M4 (D37 to D46) adds the sun's shadow cascades ([`ShadowView`], D37, D38), screen space
 //! ambient occlusion (D40), bloom and histogram auto exposure ([`ExposureControl`], D41), the
@@ -23,7 +22,7 @@
 //! image; each workstream fills its own module.
 //!
 //! Frame order: shadow cascades, cull, terrain G-buffer, river depth, AO, far shadow,
-//! atmosphere LUTs, sky SH, lighting, water, bloom, exposure, tonemap, egui. Each pass is timed
+//! atmosphere LUTs, sky SH, lighting with the water, bloom, exposure, tonemap, egui. Each pass is timed
 //! with timestamp queries at its boundaries when the adapter has them ([`GpuTimings`]).
 
 mod ao;
@@ -45,12 +44,12 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
-use vx_core::{AtmosphereParams, Budgets, PackedVertex};
+use vx_core::{AtmosphereParams, Budgets, LightingParams, PackedVertex};
 use winit::window::Window;
 
 pub use capture::CapturedImage;
 pub use cull::frustum_planes;
-pub use post::ExposureControl;
+pub use post::{ExposureControl, ExposureReadout};
 pub use river::{RiverMeshHandle, RiverPlacement, RiverStats, RiverVertex};
 pub use shadow::{
     CascadeRender, ElevationMap, RenderPart, SHADOW_FORMAT, ShadowCascade, ShadowLayer,
@@ -242,8 +241,9 @@ pub struct SunLight {
     pub angular_radius_rad: f32,
 }
 
-/// The moon: drawn by the sky pass as a lit sphere, and from M4 a second directional light on
-/// the terrain (D43).
+/// The moon: its disc drawn by the sky branch of the lighting (Lommel-Seeliger with a seeded
+/// albedo pattern and planetshine) and its light a second directional light on the terrain
+/// (D43).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MoonLight {
     /// Moon centre relative to the camera in metres (body fixed axes).
@@ -257,6 +257,10 @@ pub struct MoonLight {
     pub illuminance: Vec3,
     /// Phase angle seen from the planet in radians: 0 full, pi new.
     pub phase_angle_rad: f32,
+    /// Weight of the sky view and aerial perspective LUTs built for the moon, a crossfade with
+    /// the sun's in the band where the dominant light changes (D43): 0 the sun alone (the LUT
+    /// pair passes are skipped), 1 the moon alone.
+    pub light_blend: f32,
 }
 
 impl Default for PlanetView {
@@ -291,13 +295,16 @@ pub struct GpuTimings {
 
 impl GpuTimings {
     /// Names of the passes that count against [`Budgets::SKY_AND_LIGHTING_MS`]: the four LUT
-    /// passes (the static two only on frames after a parameter change), the sky SH projection
-    /// (D39) and the lighting pass.
-    pub const SKY_AND_LIGHTING_PASSES: [&'static str; 6] = [
+    /// passes (the static two only on frames after a parameter change), the second light's sky
+    /// view and aerial perspective LUTs (only where the dominant light changes, D43), the sky SH
+    /// projection (D39) and the lighting pass.
+    pub const SKY_AND_LIGHTING_PASSES: [&'static str; 8] = [
         "transmittance lut",
         "multiple scattering lut",
         "sky view lut",
         "aerial perspective lut",
+        "sky view lut (second light)",
+        "aerial perspective lut (second light)",
         "sky sh",
         "lighting",
     ];
@@ -436,8 +443,11 @@ pub struct GpuMemory {
     /// G-buffer, depth and both HDR targets at the surface size, against
     /// [`Budgets::GPU_FRAME_TARGET_BYTES`].
     pub frame_target_bytes: usize,
-    /// The shadow array (D37), one of the frame resources of
-    /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`] (D46).
+    /// The bloom chains and the two exposure buffers at the surface size (D41), part of
+    /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 6.9 MB at 1920x1080.
+    pub post_bytes: usize,
+    /// The shadow array (D37), part of [`Budgets::GPU_FRAME_RESOURCES_BYTES`] (D46): 33.6 MB at
+    /// the defaults.
     pub shadow_bytes: usize,
 }
 
@@ -454,9 +464,10 @@ pub struct CullStats {
 
 /// Depth format for every 3D pass: 32 bit float with reverse-Z (D4).
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-/// G-buffer albedo: linear albedo stored as sRGB, alpha 1 where terrain was drawn (D25).
+/// G-buffer albedo: linear albedo stored as sRGB (D25), the GGX roughness in alpha (D39).
 pub const GBUFFER_ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
-/// G-buffer normal: unit normal in body fixed axes in xyz, w reserved (0).
+/// G-buffer normal: unit normal in body fixed axes in xyz, the cavity in w: the share of the
+/// ambient light the surface's small scale hollows block, 0 for none (D39).
 pub const GBUFFER_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Material ids the terrain shader blends, 0 to 12: one weight varying each in
 /// `assets/shaders/terrain.wgsl` (`MAX_WEIGHTED_ID` there is this minus one). The material array
@@ -466,9 +477,9 @@ pub const TERRAIN_MATERIAL_IDS: usize = 13;
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Every shader file the renderer compiles, for hot reload through [`Renderer::reload_shader`].
 /// The six files of the lighting module (atmosphere, shadow_sample, ao_sample, night, water,
-/// lighting) rebuild the lighting and water pipelines together; `shadow.wgsl`, `ao.wgsl`,
-/// `bloom.wgsl` and `exposure.wgsl` are compiled at startup and on reload but used by no
-/// pipeline at the M4 interface commit.
+/// lighting) rebuild the lighting and the water's wave pattern pipelines together; `shadow.wgsl`
+/// and `ao.wgsl` are compiled at startup and on reload but used by no pipeline at the M4
+/// interface commit.
 pub const SHADER_FILES: [&str; 14] = [
     "terrain.wgsl",
     "terrain_cull.wgsl",
@@ -812,9 +823,22 @@ impl Renderer {
             .set_params(atmosphere, planet_radius_m);
     }
 
+    /// Takes the bloom and exposure fields of the lighting parameters (D41):
+    /// `bloom_intensity`, `exposure_range_ev`, `night_adaptation` and `adaptation_s`, validated by
+    /// [`LightingParams::validate`]. [`LightingParams::default`] until called.
+    pub fn set_post_params(&mut self, lighting: &LightingParams) {
+        self.passes.post.set_params(lighting);
+    }
+
+    /// The exposure the GPU chose for a recent frame, read back without blocking; `None` until
+    /// the first readback completes (D41).
+    pub fn exposure_readout(&self) -> Option<ExposureReadout> {
+        self.passes.post.readout()
+    }
+
     /// Uploads the star catalogue in celestial (system) axes, bucketed by the renderer on six
-    /// 32 x 32 face grids for the sky (D43). Interface commit: a stub that stores nothing (todo,
-    /// workstream N).
+    /// face grids for the sky (D43, the layout in `stars.rs`), replacing any earlier one. Builds
+    /// the buckets on the calling thread (about 3 entries per star, 666 KiB for 6,000 stars).
     pub fn set_star_catalogue(&mut self, stars: &[StarRecord]) {
         self.passes
             .stars
@@ -1115,7 +1139,7 @@ impl FramePasses {
         scene_format: wgpu::TextureFormat,
     ) -> Self {
         // The atmosphere's shared group binds the post pass's exposure buffers; the lighting
-        // binds the atmosphere's layouts and the water pass the lighting's.
+        // binds the atmosphere's layouts, and the water's pattern pipeline compiles its module.
         let post = post::PostPass::new(device, scene_format);
         let mut atmosphere = atmosphere::AtmospherePass::new(device, queue);
         atmosphere.set_exposure_buffers(device, post.exposure_buffers());
@@ -1156,13 +1180,14 @@ impl FramePasses {
                 wave_pattern_bytes: water::wave_pattern_bytes(),
             },
             frame_target_bytes: self.targets.bytes(),
+            post_bytes: post::post_bytes(self.targets.size),
             shadow_bytes: self.shadow.bytes(),
         }
     }
 
     /// See [`Renderer::reload_shader`]. A file of the lighting module rebuilds the lighting and
-    /// the water pipelines (and for `atmosphere.wgsl` the LUT pipelines) all or nothing: each is
-    /// built before any is replaced.
+    /// the water's wave pattern pipelines (and for `atmosphere.wgsl` the LUT pipelines) all or
+    /// nothing: each is built before any is replaced.
     fn reload_shader(
         &mut self,
         device: &wgpu::Device,
@@ -1189,7 +1214,7 @@ impl FramePasses {
                 let water = self
                     .water
                     .build(device, &sources)
-                    .map_err(|e| format!("the water pass kept its pipelines: {e}"))?;
+                    .map_err(|e| format!("the water kept its pattern pipeline: {e}"))?;
                 if other == "atmosphere.wgsl" {
                     self.atmosphere.reload_luts(device, source)?;
                 }
@@ -1214,10 +1239,8 @@ impl FramePasses {
         // The exposure pass writes buffer `parity`; the lighting reads the other (D41).
         let parity = (self.frame % 2) as usize;
         self.frame += 1;
-        // River strips matter only to the water pass; without it neither runs and the tonemap
-        // reads the lit frame.
+        // River strips matter only to the water; without it the river depth pass does not run.
         let rivers = frame.water.enabled && self.river.has_visible();
-        let water = self.water.runs(frame, rivers);
         self.terrain.prepare_frame(device, queue, frame);
         self.river.prepare_frame(device, queue, frame);
         self.atmosphere.prepare_frame(queue, frame, width, height);
@@ -1275,8 +1298,8 @@ impl FramePasses {
             self.terrain.draw(&mut pass);
         }
         self.terrain.encode_readback(encoder);
-        // The water pass reads the river depth target only on frames this pass wrote it (a
-        // flag in its uniform), so nothing stale shows on frames without strips.
+        // The water reads the river depth target only on frames this pass wrote it (a flag in
+        // its uniform), so nothing stale shows on frames without strips.
         self.river
             .encode_depth(encoder, &self.targets, &mut self.timer, rivers);
         self.ao
@@ -1284,6 +1307,7 @@ impl FramePasses {
         self.shadow.encode_far(device, encoder, &mut self.timer);
         self.atmosphere.encode_luts(encoder, &mut self.timer);
         self.atmosphere.encode_sky_sh(encoder, &mut self.timer);
+        self.water.encode_pattern(encoder);
         self.lighting.encode(
             device,
             encoder,
@@ -1298,29 +1322,20 @@ impl FramePasses {
             parity,
             &mut self.timer,
         );
-        let source = if water
-            && self.water.encode(
-                device,
-                encoder,
-                &self.targets,
-                &self.atmosphere,
-                &self.lighting,
-                parity,
-                &mut self.timer,
-            ) {
-            post::HdrSource::Water
-        } else {
-            post::HdrSource::Lit
-        };
-        self.post
-            .encode_bloom(device, encoder, &self.targets, &mut self.timer);
+        self.post.encode_bloom(
+            device,
+            encoder,
+            &self.targets,
+            post::HdrSource::Lit,
+            &mut self.timer,
+        );
         self.post
             .encode_exposure(device, encoder, &self.targets, parity, &mut self.timer);
         self.post.encode_tonemap_from(
             device,
             encoder,
             &self.targets,
-            source,
+            post::HdrSource::Lit,
             scene_view,
             parity,
             &mut self.timer,
@@ -1329,17 +1344,14 @@ impl FramePasses {
 }
 
 /// The screen sized textures every frame renders through: the G-buffer, depth, the river depth
-/// and the two HDR targets. Recreated on resize.
+/// and the HDR target. Recreated on resize.
 pub(crate) struct FrameTargets {
     pub(crate) albedo: wgpu::TextureView,
     pub(crate) normal: wgpu::TextureView,
     pub(crate) depth: wgpu::TextureView,
-    /// Depth of the river strips (reverse-Z), read by the water pass (D33).
+    /// Depth of the river strips (reverse-Z), read by the water in the lighting pass (D33).
     pub(crate) river_depth: wgpu::TextureView,
     pub(crate) hdr: wgpu::TextureView,
-    /// The water pass's copy of `hdr` with the water drawn; the tonemap reads it on frames where
-    /// the water pass ran ([`post::HdrSource`]).
-    pub(crate) hdr_water: wgpu::TextureView,
     /// Unique per instance, so passes caching bind groups of these views rebuild them on resize.
     pub(crate) generation: u64,
     pub(crate) size: (u32, u32),
@@ -1372,14 +1384,13 @@ fn target_bytes((width, height): (u32, u32), format: wgpu::TextureFormat) -> usi
     width as usize * height as usize * texel_bytes(format)
 }
 
-/// Nominal bytes of the G-buffer, depth and both HDR targets at `size`, the group of
+/// Nominal bytes of the G-buffer, depth and the HDR target at `size`, the group of
 /// [`Budgets::GPU_FRAME_TARGET_BYTES`]. The river depth target is counted with the water.
 fn frame_target_bytes(size: (u32, u32)) -> usize {
     [
         GBUFFER_ALBEDO_FORMAT,
         GBUFFER_NORMAL_FORMAT,
         DEPTH_FORMAT,
-        HDR_FORMAT,
         HDR_FORMAT,
     ]
     .into_iter()
@@ -1426,7 +1437,6 @@ impl FrameTargets {
             river_depth: view("river depth", DEPTH_FORMAT, wgpu::TextureUsages::COPY_SRC),
             // Copyable for readbacks of the lit frame in tests and debugging.
             hdr: view("hdr", HDR_FORMAT, wgpu::TextureUsages::COPY_SRC),
-            hdr_water: view("hdr water", HDR_FORMAT, wgpu::TextureUsages::COPY_SRC),
             generation: atmosphere::next_targets_generation(),
             size: (width, height),
         }
@@ -1718,8 +1728,8 @@ mod tests {
     fn nominal_gpu_bytes_at_the_design_defaults_fit_their_budgets() {
         let size = (1920, 1080);
         let frame_targets = frame_target_bytes(size);
-        assert_eq!(frame_targets, 32 * 1920 * 1080);
-        assert_eq!(frame_targets, 66_355_200);
+        assert_eq!(frame_targets, 24 * 1920 * 1080);
+        assert_eq!(frame_targets, 49_766_400);
         assert!(frame_targets <= Budgets::GPU_FRAME_TARGET_BYTES);
 
         let water = WaterMemory {
@@ -1758,7 +1768,7 @@ mod tests {
             wgpu::TextureFormat::Rgba8UnormSrgb,
         );
         let before = passes.gpu_memory();
-        assert_eq!(before.frame_target_bytes, 66_355_200);
+        assert_eq!(before.frame_target_bytes, 49_766_400);
         assert_eq!(
             before.terrain_bytes,
             passes.terrain.pool_stats().gpu_bytes()
