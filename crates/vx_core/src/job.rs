@@ -39,14 +39,17 @@ impl Priority {
 pub struct CancelToken(Arc<AtomicBool>);
 
 impl CancelToken {
+    /// A token that is not cancelled.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Tells every clone of the token to stop. A running job sees it at its next check.
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
 
+    /// Whether [`CancelToken::cancel`] was called on any clone.
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -55,11 +58,13 @@ impl CancelToken {
 /// Counters for one stage, read by the overlay every frame.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct StageStats {
+    /// Stage name given to [`JobSystem::new`].
     pub name: &'static str,
     /// Jobs waiting in the queue.
     pub queued: usize,
     /// Jobs currently executing on a worker.
     pub running: usize,
+    /// Jobs that ran to completion.
     pub completed: u64,
     /// Jobs dropped because their token was cancelled before they started.
     pub cancelled: u64,
@@ -67,6 +72,7 @@ pub struct StageStats {
     pub last_ms: f64,
     /// Mean duration over every completed job.
     pub mean_ms: f64,
+    /// Longest duration of a completed job in milliseconds.
     pub max_ms: f64,
 }
 
@@ -217,6 +223,7 @@ impl JobSystem {
             .clamp(1, 16)
     }
 
+    /// Number of worker threads.
     pub fn worker_count(&self) -> usize {
         self.inner.workers.len()
     }
@@ -249,10 +256,12 @@ impl JobSystem {
         shared.wake.notify_one();
     }
 
+    /// Counters of `stage`.
     pub fn stats(&self, stage: Stage) -> StageStats {
         lock_recover(self.stage_slot(stage)).stats
     }
 
+    /// Counters of every stage, in the order of the names given to [`JobSystem::new`].
     pub fn all_stats(&self) -> Vec<StageStats> {
         self.inner
             .shared

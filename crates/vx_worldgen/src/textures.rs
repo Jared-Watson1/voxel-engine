@@ -22,15 +22,19 @@ const AIR_RGBA: [u8; 4] = [255, 0, 255, 255];
 /// equal to the id (0 is air and gets a debug colour), all `size` by `size`, row major.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialTextureSet {
+    /// Edge of every layer in texels.
     pub size: u32,
+    /// RGBA8 sRGB pixels per layer, row major, `size * size * 4` bytes each.
     pub layers: Vec<Vec<u8>>,
 }
 
 impl MaterialTextureSet {
+    /// Number of layers, one per material id.
     pub fn layer_count(&self) -> u32 {
         self.layers.len() as u32
     }
 
+    /// Total bytes of all layers.
     pub fn bytes(&self) -> usize {
         self.layers.iter().map(Vec::len).sum()
     }

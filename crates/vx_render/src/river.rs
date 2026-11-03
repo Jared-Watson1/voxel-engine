@@ -17,6 +17,7 @@ use std::collections::BinaryHeap;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
+use vx_core::Budgets;
 
 use crate::pool::{Range, RangeAllocator};
 use crate::post::uniform_entry;
@@ -29,6 +30,11 @@ pub(crate) const RIVER_WGSL: &str = include_str!("../../../assets/shaders/river.
 pub(crate) const RIVER_VERTEX_POOL_BYTES: usize = 32 << 20;
 /// Bytes of the river index pool: 4 M indices.
 pub(crate) const RIVER_INDEX_POOL_BYTES: usize = 16 << 20;
+
+const _: () = assert!(
+    RIVER_VERTEX_POOL_BYTES + RIVER_INDEX_POOL_BYTES < Budgets::GPU_WATER_BYTES,
+    "the river pools exceed the GPU water budget"
+);
 
 /// A river strip vertex: position relative to the mesh's placement offset in metres (body fixed
 /// axes), the unit downstream direction in the local tangent plane. 32 bytes.
@@ -65,9 +71,13 @@ pub struct RiverMeshHandle(pub u32);
 /// meshes drawn by the last frame's river depth pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RiverStats {
+    /// Resident river meshes.
     pub meshes: usize,
+    /// Bytes of the river vertex pool in use.
     pub vertex_bytes: usize,
+    /// Bytes of the river index pool in use.
     pub index_bytes: usize,
+    /// Meshes drawn by the last river depth pass.
     pub drawn_last_frame: usize,
 }
 
@@ -337,6 +347,16 @@ impl RiverPass {
             index_bytes,
             drawn_last_frame: self.drawn_last_frame,
         }
+    }
+
+    /// Allocated bytes of the vertex and index pools (0 before the first upload creates them)
+    /// and of the placement storage buffer.
+    pub(crate) fn memory_bytes(&self) -> (usize, usize) {
+        let pools = self
+            .pools
+            .as_ref()
+            .map_or(0, |p| p.vertex_alloc.capacity() + p.index_alloc.capacity());
+        (pools, self.placement_buffer.size() as usize)
     }
 
     /// Whether any resident mesh is marked visible.

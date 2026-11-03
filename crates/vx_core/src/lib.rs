@@ -4,12 +4,17 @@
 //! Positions are f64 in an explicit frame; the GPU only ever sees camera relative f32 (D4).
 
 pub mod budget;
+/// World, planet, atlas, terrain and atmosphere parameters (D11) with their supported ranges.
 pub mod config;
+/// Explicit frames and f64 positions (D4).
 pub mod frame;
 pub mod job;
 pub mod mesh;
+/// The reverse-Z perspective projection with an infinite far plane (D4).
 pub mod projection;
+/// Fixed step time accumulation (engineering rule 8).
 pub mod time;
+/// File watching for shader and config hot reload.
 pub mod watch;
 
 pub use budget::{BudgetMonitor, BudgetUse, Budgets};

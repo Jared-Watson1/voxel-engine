@@ -18,15 +18,19 @@ pub enum Frame {
 /// An f64 position in metres in an explicit frame.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WorldPos {
+    /// The frame the position is expressed in.
     pub frame: Frame,
+    /// Position in metres.
     pub m: DVec3,
 }
 
 impl WorldPos {
+    /// A position in `frame`.
     pub const fn new(frame: Frame, m: DVec3) -> Self {
         Self { frame, m }
     }
 
+    /// A position in the body fixed frame.
     pub const fn body_fixed(m: DVec3) -> Self {
         Self::new(Frame::BodyFixed, m)
     }

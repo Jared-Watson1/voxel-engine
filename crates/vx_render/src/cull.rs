@@ -86,7 +86,9 @@ const _: () = assert!(size_of::<VisibleEntry>() == 8);
 /// (Gribb and Hartmann 2001, "Fast Extraction of Viewing Frustum Planes from the World-View-
 /// Projection Matrix"). With reverse-Z and an infinite far plane (D4) the clip condition
 /// `0 <= z` always holds, so the near plane is `z <= w` and the sixth plane always passes.
-pub(crate) fn frustum_planes(view_proj: Mat4) -> [[f32; 4]; 6] {
+/// The planes apply to camera relative positions in the axes of the rotation only view matrix
+/// that `view_proj` ends in, as the cull pass uses them.
+pub fn frustum_planes(view_proj: Mat4) -> [[f32; 4]; 6] {
     let r0 = view_proj.row(0);
     let r1 = view_proj.row(1);
     let r2 = view_proj.row(2);

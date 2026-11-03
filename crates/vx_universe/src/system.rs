@@ -9,18 +9,25 @@ use vx_core::PlanetParams;
 use crate::kepler::{OrbitElements, RotationState};
 
 #[derive(Debug, thiserror::Error)]
+/// Why a system configuration could not be loaded, or a value is outside its supported range.
 pub enum SystemError {
     #[error("reading {path}: {source}")]
+    /// The file could not be read.
     Io {
+        /// The path that was read.
         path: String,
         #[source]
+        /// The underlying I/O error.
         source: std::io::Error,
     },
     #[error("parsing system config: {0}")]
+    /// The RON text is malformed or does not match the fields.
     Parse(#[from] ron::error::SpannedError),
     #[error("planet parameters: {0}")]
+    /// The planet parameters are invalid.
     Planet(#[from] vx_core::ConfigError),
     #[error("{0}")]
+    /// A value or a combination of values is not supported; the text says which.
     Invalid(String),
 }
 
@@ -62,6 +69,7 @@ pub struct OrbitConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlanetConfig {
+    /// Radius, gravity, rotation, terrain, atlas and atmosphere of the planet.
     pub params: PlanetParams,
     /// Design default 1 AU, eccentricity 0.0167. The periapsis must clear the star's surface.
     pub orbit: OrbitConfig,
@@ -90,8 +98,11 @@ pub struct MoonConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SystemConfig {
+    /// The star at the system origin.
     pub star: StarConfig,
+    /// The planet the voxel world belongs to.
     pub planet: PlanetConfig,
+    /// The moon on rails around the planet, if any.
     pub moon: Option<MoonConfig>,
     /// Simulation time at startup, seconds since the epoch. Design default 0. Any finite value.
     pub start_time_s: f64,
@@ -100,9 +111,12 @@ pub struct SystemConfig {
 impl StarConfig {
     /// From a brown dwarf (about 1e-2 solar masses) to a massive star (about 100 solar masses).
     pub const GM_RANGE_M3_S2: RangeInclusive<f64> = 1.0e18..=1.0e22;
+    /// Supported range of `luminosity_w`.
     pub const LUMINOSITY_RANGE_W: RangeInclusive<f64> = 1.0e20..=1.0e31;
+    /// Supported range of `radius_km`.
     pub const RADIUS_RANGE_KM: RangeInclusive<f64> = 1.0e3..=1.0e7;
 
+    /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), SystemError> {
         check("star.gm_m3_s2", self.gm_m3_s2, &Self::GM_RANGE_M3_S2)?;
         check(
@@ -115,9 +129,14 @@ impl StarConfig {
 }
 
 impl OrbitConfig {
+    /// Supported range of `semi_major_axis_km`.
     pub const SEMI_MAJOR_AXIS_RANGE_KM: RangeInclusive<f64> = 1.0..=1.0e10;
+    /// Supported range of `eccentricity`; 1 and above are not elliptical orbits.
     pub const ECCENTRICITY_RANGE: RangeInclusive<f64> = 0.0..=0.99;
+    /// Supported range of `inclination_deg`.
     pub const INCLINATION_RANGE_DEG: RangeInclusive<f64> = 0.0..=180.0;
+    /// Supported range of `longitude_of_ascending_node_deg`, `argument_of_periapsis_deg`,
+    /// `mean_anomaly_at_epoch_deg` and `prime_meridian_at_epoch_deg`.
     pub const ANGLE_RANGE_DEG: RangeInclusive<f64> = -360.0..=360.0;
 
     /// Checks the ranges of every field; `which` prefixes the field names in errors.
@@ -167,21 +186,26 @@ impl OrbitConfig {
         }
     }
 
+    /// Closest distance to the parent in kilometres.
     pub fn periapsis_km(&self) -> f64 {
         self.semi_major_axis_km * (1.0 - self.eccentricity)
     }
 
+    /// Farthest distance from the parent in kilometres.
     pub fn apoapsis_km(&self) -> f64 {
         self.semi_major_axis_km * (1.0 + self.eccentricity)
     }
 }
 
 impl MoonConfig {
+    /// Supported range of `radius_km`.
     pub const RADIUS_RANGE_KM: RangeInclusive<f64> = 0.1..=3000.0;
+    /// Supported range of `albedo`.
     pub const ALBEDO_RANGE: RangeInclusive<f64> = 0.0..=1.0;
 }
 
 impl SystemConfig {
+    /// Parses RON text and validates it.
     pub fn from_ron_str(text: &str) -> Result<Self, SystemError> {
         let config: Self = ron::from_str(text)?;
         config.validate()?;
@@ -334,9 +358,11 @@ impl Default for SystemConfig {
 /// for rendering.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SystemSnapshot {
+    /// Simulation time in seconds since the system epoch.
     pub time_s: f64,
     /// Unit direction from the planet centre to the star, in body fixed axes.
     pub sun_direction: DVec3,
+    /// Distance from the planet centre to the star centre in metres.
     pub sun_distance_m: f64,
     /// Irradiance of the star at the planet's distance above the atmosphere, W/m^2 (1361 at 1 AU
     /// for the Sun).
@@ -349,6 +375,7 @@ pub struct SystemSnapshot {
     pub planet_rotation: DQuat,
     /// Planet centre in the system frame.
     pub planet_position_m: DVec3,
+    /// Planet velocity in the system frame in metres per second.
     pub planet_velocity_m_s: DVec3,
 }
 
@@ -388,18 +415,22 @@ impl StarSystem {
         }
     }
 
+    /// The configuration the rails were built from.
     pub fn config(&self) -> &SystemConfig {
         &self.config
     }
 
+    /// Orbit elements of the planet around the star.
     pub fn planet_orbit(&self) -> &OrbitElements {
         &self.planet_orbit
     }
 
+    /// Rotation of the planet about its axis.
     pub fn planet_rotation(&self) -> &RotationState {
         &self.planet_rotation
     }
 
+    /// Orbit elements of the moon around the planet, if there is a moon.
     pub fn moon_orbit(&self) -> Option<&OrbitElements> {
         self.moon_orbit.as_ref()
     }

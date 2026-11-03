@@ -3,8 +3,11 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 /// An RGBA8 copy of a presented frame (sRGB encoded when the surface is sRGB).
 pub struct CapturedImage {
+    /// Width in pixels.
     pub width: u32,
+    /// Height in pixels.
     pub height: u32,
+    /// Pixels row major from the top row, 4 bytes each in R, G, B, A order, without row padding.
     pub rgba: Vec<u8>,
 }
 

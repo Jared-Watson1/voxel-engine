@@ -30,6 +30,22 @@ impl Budgets {
     pub const RESIDENT_VOXEL_BYTES: usize = 1_500_000_000;
     /// Terrain vertex and index pools plus material textures in VRAM: 1.5 GB.
     pub const GPU_TERRAIN_BYTES: usize = 1_500_000_000;
+    /// Water system resources in VRAM (D33): the river vertex and index pools (48 MiB), the
+    /// river placement buffer, the river depth target, the water level map and the 3D wave
+    /// pattern texture. Nominal sizes from the formats at the design defaults and a 1920x1080
+    /// drawable: 50.3 MB of pools, 0.3 MB of placements for about 9,600 river tiles, 8.3 MB of
+    /// river depth, 12.6 MB of level map at 512 atlas cells per face (`AtlasParams::cells_per_face`,
+    /// 6 faces of (cells + 1)^2 nodes of 8 bytes, growing with the square of the cell count up
+    /// to 201.5 MB at the 2048 cell limit) and 1.0 MB of wave pattern, 72.6 MB in all. The river
+    /// depth target scales with the drawable; the other parts do not.
+    pub const GPU_WATER_BYTES: usize = 80_000_000;
+    /// Screen sized frame targets in VRAM for a 1920x1080 drawable: the G-buffer albedo
+    /// (`Rgba8UnormSrgb`, 4 bytes per pixel) and normal (`Rgba16Float`, 8), the `Depth32Float`
+    /// depth (4) and both HDR targets (`Rgba16Float`, 8 each), 32 bytes per pixel, 66.4 MB. The
+    /// river depth target is counted in [`Budgets::GPU_WATER_BYTES`]. A larger drawable exceeds
+    /// this by design (a 2560x1440 one needs 118 MB), which the overlay and the debug check then
+    /// report.
+    pub const GPU_FRAME_TARGET_BYTES: usize = 72_000_000;
     /// Mesh bytes copied to the GPU per frame; the upload stage stops for the frame once reached.
     pub const UPLOAD_BYTES_PER_FRAME: usize = 4_000_000;
     /// Terrain triangles on screen after culling.
@@ -39,14 +55,18 @@ impl Budgets {
 /// One measured value against its budget, for the overlay and the debug checks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BudgetUse {
+    /// Name shown in the overlay. The monitor rate limits its warnings per name, so each budget needs its own.
     pub name: &'static str,
+    /// Measured value in the unit of `unit`.
     pub used: f64,
+    /// Limit in the unit of `unit`.
     pub budget: f64,
     /// Unit shown after the numbers, for example "ms" or "MB".
     pub unit: &'static str,
 }
 
 impl BudgetUse {
+    /// A time in milliseconds against a budget in milliseconds.
     pub fn ms(name: &'static str, used_ms: f64, budget_ms: f64) -> Self {
         Self {
             name,
@@ -66,6 +86,7 @@ impl BudgetUse {
         }
     }
 
+    /// A count (triangles, uploads) against a budget count, without a unit.
     pub fn count(name: &'static str, used: u64, budget: u64) -> Self {
         Self {
             name,
@@ -75,6 +96,7 @@ impl BudgetUse {
         }
     }
 
+    /// `used / budget`, or 0 for a budget of zero.
     pub fn fraction(&self) -> f64 {
         if self.budget > 0.0 {
             self.used / self.budget
@@ -83,6 +105,7 @@ impl BudgetUse {
         }
     }
 
+    /// Whether `used` is over the budget. A value exactly at the budget is within it.
     pub fn exceeded(&self) -> bool {
         self.used > self.budget
     }
@@ -100,6 +123,7 @@ pub struct BudgetMonitor {
 }
 
 impl BudgetMonitor {
+    /// A monitor that has logged nothing yet.
     pub fn new() -> Self {
         Self::default()
     }

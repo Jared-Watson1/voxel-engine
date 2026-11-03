@@ -42,7 +42,11 @@ const CHUNK_VOXELS: f32 = crate::config::CHUNK_SIZE as f32;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Pod, Zeroable)]
+/// A 16 byte vertex (D14): 16 bit fixed point chunk local position, an octahedral normal,
+/// four material slots with weights, and the chunk slot and flags in the last word.
 pub struct PackedVertex {
+    /// Position x and y, then position z with the normal, then the materials, then the chunk slot
+    /// (low 16 bits) and the flags (high 16 bits).
     pub words: [u32; 4],
 }
 
@@ -84,6 +88,7 @@ impl PackedVertex {
         }
     }
 
+    /// The attributes this vertex encodes, with the quantisation error of the packing.
     pub fn unpack(self) -> VertexAttributes {
         let [w0, w1, w2, _] = self.words;
         let d = |u: u32| (u & 0xFFFF) as f32 / POSITION_UNITS_PER_VOXEL;
@@ -103,6 +108,7 @@ impl PackedVertex {
         }
     }
 
+    /// Slot of the vertex's chunk in the GPU chunk table (D14).
     pub fn chunk_slot(self) -> u16 {
         (self.words[3] & 0xFFFF) as u16
     }
@@ -113,6 +119,7 @@ impl PackedVertex {
         self
     }
 
+    /// Flag bits, such as [`FLAG_TRANSITION_FULL_RES`].
     pub fn flags(self) -> u16 {
         (self.words[3] >> 16) as u16
     }
@@ -182,6 +189,8 @@ pub fn encode_octahedral(n: Vec3) -> [i8; 2] {
     [q(p.x), q(p.y)]
 }
 
+/// Decodes a unit normal from the two signed bytes of the octahedral encoding. The inverse
+/// of the packing up to the quantisation.
 pub fn decode_octahedral(e: [i8; 2]) -> Vec3 {
     let p = Vec2::new(f32::from(e[0]), f32::from(e[1])) / 127.0;
     let z = 1.0 - p.x.abs() - p.y.abs();

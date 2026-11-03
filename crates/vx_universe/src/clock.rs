@@ -9,6 +9,7 @@ pub struct SimClock {
 }
 
 impl SimClock {
+    /// A clock at `start_s` seconds since the system epoch, running at warp 1 and not paused.
     pub fn new(start_s: f64) -> Self {
         Self {
             time_s: start_s,
@@ -17,14 +18,17 @@ impl SimClock {
         }
     }
 
+    /// Simulation time in seconds since the system epoch.
     pub fn time_s(&self) -> f64 {
         self.time_s
     }
 
+    /// Simulated seconds per real second.
     pub fn warp(&self) -> f64 {
         self.warp
     }
 
+    /// Whether time stands still regardless of the warp.
     pub fn is_paused(&self) -> bool {
         self.paused
     }
@@ -36,6 +40,7 @@ impl SimClock {
         self.warp = if warp.is_finite() { warp.max(0.0) } else { 0.0 };
     }
 
+    /// Pauses or resumes the clock.
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
     }

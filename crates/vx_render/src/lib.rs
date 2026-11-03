@@ -37,6 +37,7 @@ use vx_core::{AtmosphereParams, Budgets, PackedVertex};
 use winit::window::Window;
 
 pub use capture::CapturedImage;
+pub use cull::frustum_planes;
 pub use river::{RiverMeshHandle, RiverPlacement, RiverStats, RiverVertex};
 pub use terrain::FrameUniform;
 pub use water::{WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook, WaterView};
@@ -45,7 +46,9 @@ pub use water::{WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook, WaterView};
 /// [`Budgets::GPU_TERRAIN_BYTES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerrainPoolConfig {
+    /// Bytes of the vertex pool.
     pub vertex_bytes: usize,
+    /// Bytes of the index pool. The compacted index copy needs the same again.
     pub index_bytes: usize,
 }
 
@@ -80,14 +83,29 @@ const _: () = assert!(
 pub struct MeshHandle(pub u16);
 
 #[derive(Debug, thiserror::Error)]
+/// Why an upload to the pools failed. A failed upload has no side effects.
 pub enum PoolError {
     #[error("vertex pool full: {needed} bytes needed, largest free range {largest_free} bytes")]
-    VertexPoolFull { needed: usize, largest_free: usize },
+    /// No free range of the vertex pool holds the mesh.
+    VertexPoolFull {
+        /// Bytes the mesh needs.
+        needed: usize,
+        /// Bytes of the largest free range.
+        largest_free: usize,
+    },
     #[error("index pool full: {needed} bytes needed, largest free range {largest_free} bytes")]
-    IndexPoolFull { needed: usize, largest_free: usize },
+    /// No free range of the index pool holds the mesh.
+    IndexPoolFull {
+        /// Bytes the mesh needs.
+        needed: usize,
+        /// Bytes of the largest free range.
+        largest_free: usize,
+    },
     #[error("no free chunk slot (65536 resident meshes)")]
+    /// All 65,536 chunk table slots are in use.
     NoFreeSlot,
     #[error("an empty mesh cannot be uploaded")]
+    /// The mesh has no vertices or no indices, or its indices are not whole triangles of its vertices.
     EmptyMesh,
 }
 
@@ -95,7 +113,9 @@ pub enum PoolError {
 /// to the material id.
 #[derive(Debug, Clone)]
 pub struct MaterialTextures {
+    /// Edge of every layer in texels.
     pub size: u32,
+    /// RGBA8 sRGB pixels per layer, row major, `size * size * 4` bytes each. The layer index is the material id.
     pub layers: Vec<Vec<u8>>,
 }
 
@@ -117,10 +137,12 @@ pub struct PreparedMaterialTextures {
 }
 
 impl PreparedMaterialTextures {
+    /// Number of layers.
     pub fn layer_count(&self) -> usize {
         self.layers.len()
     }
 
+    /// Bytes of all layers with their mip levels.
     pub fn bytes(&self) -> usize {
         self.layers
             .iter()
@@ -139,9 +161,13 @@ pub const MATERIAL_TILE_M: f64 = 4.0;
 /// counts (D22); the counts sum to `indices.len()`.
 #[derive(Debug, Clone, Copy)]
 pub struct MeshUpload<'a> {
+    /// Packed vertices with chunk local positions in voxel units.
     pub vertices: &'a [PackedVertex],
+    /// Mesh local indices: the regular range, then the six transition ranges.
     pub indices: &'a [u32],
+    /// Indices in the regular range.
     pub regular_index_count: u32,
+    /// Indices in each transition range, in face order (D22).
     pub transition_index_counts: [u32; 6],
 }
 
@@ -192,7 +218,9 @@ pub struct SunLight {
 pub struct MoonLight {
     /// Moon centre relative to the camera in metres (body fixed axes).
     pub centre_m: Vec3,
+    /// Moon radius in metres.
     pub radius_m: f32,
+    /// Linear albedo of the surface, 0 to 1.
     pub albedo: f32,
 }
 
@@ -222,6 +250,7 @@ impl Default for SunLight {
 pub struct GpuTimings {
     /// Pass name and milliseconds, in frame order.
     pub passes: Vec<(&'static str, f64)>,
+    /// Frames since the readback that produced these values.
     pub frames_old: u32,
 }
 
@@ -247,6 +276,7 @@ impl GpuTimings {
             .sum()
     }
 
+    /// Sum of all timed passes in milliseconds.
     pub fn total_ms(&self) -> f64 {
         self.passes.iter().map(|(_, ms)| ms).sum()
     }
@@ -272,29 +302,82 @@ impl GpuTimings {
 /// Pool occupancy for the overlay and the GPU budget check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolStats {
+    /// Bytes of the vertex pool in use.
     pub vertex_bytes_used: usize,
+    /// Bytes of the vertex pool.
     pub vertex_bytes_capacity: usize,
+    /// Bytes of the index pool in use.
     pub index_bytes_used: usize,
+    /// Bytes of the index pool.
     pub index_bytes_capacity: usize,
     /// Largest allocatable range in each pool, which shows fragmentation.
     pub largest_free_vertex_bytes: usize,
+    /// Largest allocatable range of the index pool.
     pub largest_free_index_bytes: usize,
+    /// Resident meshes.
     pub meshes: usize,
     /// Material textures and other fixed terrain resources.
     pub texture_bytes: usize,
 }
 
 impl PoolStats {
+    /// Bytes the pools, the compacted index copy and the material textures occupy on the GPU.
     pub fn gpu_bytes(&self) -> usize {
         self.vertex_bytes_capacity + 2 * self.index_bytes_capacity + self.texture_bytes
     }
 }
 
+/// Nominal GPU bytes of the water system by part (D33), counted against
+/// [`Budgets::GPU_WATER_BYTES`]: textures at width times height times texel size with one mip
+/// and one sample, buffers at their allocated size. Capacity rather than occupancy, as in
+/// [`PoolStats::gpu_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WaterMemory {
+    /// River vertex and index pools; 0 until the first river mesh upload creates them.
+    pub river_pool_bytes: usize,
+    /// River placement storage buffer, which doubles with the mesh count.
+    pub river_placement_bytes: usize,
+    /// River depth target, screen sized.
+    pub river_depth_bytes: usize,
+    /// Water level map texture: six faces of `(cells + 1)^2` nodes of 8 bytes.
+    pub level_map_bytes: usize,
+    /// The 3D wave pattern texture.
+    pub wave_pattern_bytes: usize,
+}
+
+impl WaterMemory {
+    /// Sum of all parts.
+    pub fn total(&self) -> usize {
+        self.river_pool_bytes
+            + self.river_placement_bytes
+            + self.river_depth_bytes
+            + self.level_map_bytes
+            + self.wave_pattern_bytes
+    }
+}
+
+/// GPU bytes by budgeted group, from [`Renderer::gpu_memory`]. The groups do not overlap and
+/// leave out the atmosphere LUTs, the cull and readback buffers and egui.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuMemory {
+    /// Terrain pools, compacted index copy and material textures, against
+    /// [`Budgets::GPU_TERRAIN_BYTES`].
+    pub terrain_bytes: usize,
+    /// The water system, against [`Budgets::GPU_WATER_BYTES`].
+    pub water: WaterMemory,
+    /// G-buffer, depth and both HDR targets at the surface size, against
+    /// [`Budgets::GPU_FRAME_TARGET_BYTES`].
+    pub frame_target_bytes: usize,
+}
+
 /// Culling results read back from the GPU; `frames_old` says how stale they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CullStats {
+    /// Chunks that passed the frustum and horizon tests.
     pub visible_chunks: u32,
+    /// Triangles in the index ranges of the visible chunks.
     pub triangles: u32,
+    /// Frames since the readback that produced these values.
     pub frames_old: u32,
 }
 
@@ -322,33 +405,54 @@ pub const DEPTH_CLEAR: f32 = 0.0;
 pub const DEPTH_COMPARE: wgpu::CompareFunction = wgpu::CompareFunction::Greater;
 
 #[derive(Debug, thiserror::Error)]
+/// Why the renderer could not be created.
 pub enum RenderError {
     #[error("creating the surface: {0}")]
+    /// The window surface could not be created.
     Surface(#[from] wgpu::CreateSurfaceError),
     #[error("no compatible GPU adapter: {0}")]
+    /// No adapter is compatible with the surface.
     Adapter(#[from] wgpu::RequestAdapterError),
     #[error("requesting the device: {0}")]
+    /// The device request failed.
     Device(#[from] wgpu::RequestDeviceError),
     #[error("the surface is not supported by the adapter")]
+    /// The surface has no sRGB format or no default configuration with the adapter.
     UnsupportedSurface,
     #[error("terrain pools need {requested} bytes, over the {budget} byte GPU terrain budget")]
-    PoolBudget { requested: usize, budget: usize },
+    /// The configured pools do not fit [`Budgets::GPU_TERRAIN_BYTES`].
+    PoolBudget {
+        /// Bytes the pools and the compacted index copy need.
+        requested: usize,
+        /// The budget in bytes.
+        budget: usize,
+    },
     #[error("terrain pools need a {needed} byte storage binding, the adapter allows {supported}")]
-    PoolBindingTooLarge { needed: u64, supported: u64 },
+    /// The adapter cannot bind a storage buffer as large as the pools need.
+    PoolBindingTooLarge {
+        /// Bytes of the storage binding the pools need.
+        needed: u64,
+        /// Bytes of the largest storage binding the adapter allows.
+        supported: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Settings fixed at renderer creation.
 pub struct RenderSettings {
     /// Wait for vertical blank. Off gives uncapped frame times for measurements.
     pub vsync: bool,
+    /// Sizes of the terrain pools.
     pub pools: TerrainPoolConfig,
 }
 
 /// egui output for one frame, already tessellated.
 pub struct EguiFrame<'a> {
+    /// Tessellated egui primitives drawn on top of the scene.
     pub primitives: &'a [egui::ClippedPrimitive],
     /// Consumed by [`Renderer::render`]; egui asserts in debug builds that every delta is applied.
     pub textures_delta: egui::TexturesDelta,
+    /// Scale from egui points to pixels.
     pub pixels_per_point: f32,
 }
 
@@ -358,19 +462,24 @@ pub struct FrameInput<'a> {
     pub view_proj: Mat4,
     /// Camera position relative to the render origin in metres, within the rebase distance.
     pub camera_offset_m: Vec3,
+    /// Planet centre and radii relative to the camera.
     pub planet: PlanetView,
+    /// The star light at the planet.
     pub sun: SunLight,
+    /// The moon drawn in the sky, if any.
     pub moon: Option<MoonLight>,
     /// The water surface this frame (D33).
     pub water: WaterView,
     /// Exposure in stops applied before the tonemap curve.
     pub exposure_ev: f32,
+    /// The UI drawn after the scene, if any.
     pub egui: Option<EguiFrame<'a>>,
 }
 
 /// Outcome of one [`Renderer::render`] call.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameResult {
+    /// Whether the frame was presented.
     pub status: FrameStatus,
     /// Time spent waiting for a swapchain image. With vsync this is where the frame waits for the
     /// display, so it is excluded from CPU work time.
@@ -378,20 +487,29 @@ pub struct FrameResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What happened to a frame.
 pub enum FrameStatus {
+    /// The frame was drawn and queued for presentation.
     Presented,
     /// The surface was outdated, lost, occluded or timed out; nothing was drawn this frame.
     Skipped(&'static str),
 }
 
 #[derive(Debug, Clone)]
+/// The adapter and the surface configuration in use, for logs and benchmark lines.
 pub struct GpuInfo {
+    /// Adapter name.
     pub adapter: String,
+    /// Graphics API backend, such as Metal or Vulkan.
     pub backend: String,
+    /// Present mode of the swapchain.
     pub present_mode: String,
+    /// Format of the swapchain images.
     pub surface_format: String,
 }
 
+/// The wgpu device, the surface and every pass of the frame: cull, terrain, river depth,
+/// atmosphere, lighting, water, tonemap and egui.
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -531,7 +649,7 @@ impl Renderer {
             tracing::info!("no timestamp queries on this adapter; GPU pass timings disabled");
         }
 
-        Ok(Self {
+        let renderer = Self {
             surface,
             device,
             queue,
@@ -542,17 +660,22 @@ impl Renderer {
             egui,
             capture,
             info,
-        })
+        };
+        renderer.warn_if_over_budget("startup");
+        Ok(renderer)
     }
 
+    /// The adapter and the surface configuration in use.
     pub fn info(&self) -> &GpuInfo {
         &self.info
     }
 
+    /// Width and height of the surface in pixels.
     pub fn surface_size(&self) -> (u32, u32) {
         (self.config.width, self.config.height)
     }
 
+    /// Reconfigures the surface and recreates the screen sized targets. A zero size is ignored.
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
@@ -561,6 +684,7 @@ impl Renderer {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.passes.targets = FrameTargets::new(&self.device, width, height);
+        self.warn_if_over_budget("a resize");
     }
 
     /// Copies a packed mesh into the pools, writes its chunk table entry and returns its chunk
@@ -620,8 +744,34 @@ impl Renderer {
         }
     }
 
+    /// Terrain pool occupancy and the GPU bytes of the pools and material textures.
     pub fn pool_stats(&self) -> PoolStats {
         self.passes.terrain.pool_stats()
+    }
+
+    /// GPU bytes by budgeted group: terrain, water and frame targets.
+    pub fn gpu_memory(&self) -> GpuMemory {
+        self.passes.gpu_memory()
+    }
+
+    /// Warns when the water or frame target group is over its budget, after a change that can
+    /// grow it (the level map upload, a resize, startup).
+    fn warn_if_over_budget(&self, after: &str) {
+        let memory = self.gpu_memory();
+        for (group, bytes, budget) in [
+            ("water", memory.water.total(), Budgets::GPU_WATER_BYTES),
+            (
+                "frame target",
+                memory.frame_target_bytes,
+                Budgets::GPU_FRAME_TARGET_BYTES,
+            ),
+        ] {
+            if bytes > budget {
+                tracing::warn!(
+                    "GPU {group} memory {bytes} bytes exceeds the {budget} byte budget after {after}"
+                );
+            }
+        }
     }
 
     /// Uploads the planet's water level map (six faces of `(cells + 1)^2` nodes, D33). Until
@@ -630,6 +780,7 @@ impl Renderer {
         self.passes
             .water
             .set_level_map(&self.device, &self.queue, map);
+        self.warn_if_over_budget("the water level map upload");
     }
 
     /// Replaces the water's colours, foam and waves (D33); [`WaterLook::default`] until called.
@@ -655,10 +806,12 @@ impl Renderer {
         self.passes.river.set_placement(handle, placement);
     }
 
+    /// Releases a river mesh's pool ranges and placement slot. It is not drawn from the next frame on.
     pub fn free_river_mesh(&mut self, handle: RiverMeshHandle) {
         self.passes.river.free_mesh(handle);
     }
 
+    /// River pool occupancy and the meshes drawn by the last river depth pass.
     pub fn river_stats(&self) -> RiverStats {
         self.passes.river.stats()
     }
@@ -692,6 +845,8 @@ impl Renderer {
         self.capture.try_take(self.config.format)
     }
 
+    /// Encodes, submits and presents one frame in the pass order of the module docs, and applies the egui
+    /// texture deltas. A frame the surface cannot take is skipped.
     pub fn render(&mut self, mut frame: FrameInput) -> FrameResult {
         profiling::scope!("Renderer::render");
         // egui texture deltas arrive once; they must be applied and freed even when the surface
@@ -853,6 +1008,22 @@ impl FramePasses {
         }
     }
 
+    /// See [`Renderer::gpu_memory`].
+    fn gpu_memory(&self) -> GpuMemory {
+        let (river_pool_bytes, river_placement_bytes) = self.river.memory_bytes();
+        GpuMemory {
+            terrain_bytes: self.terrain.pool_stats().gpu_bytes(),
+            water: WaterMemory {
+                river_pool_bytes,
+                river_placement_bytes,
+                river_depth_bytes: self.targets.river_depth_bytes(),
+                level_map_bytes: self.water.level_map_bytes(),
+                wave_pattern_bytes: water::wave_pattern_bytes(),
+            },
+            frame_target_bytes: self.targets.bytes(),
+        }
+    }
+
     /// See [`Renderer::reload_shader`]. The water pipeline includes `atmosphere.wgsl` and
     /// `lighting.wgsl`, so a reload of either rebuilds it too; when only that rebuild fails the
     /// other pass has its new pipelines and the water keeps its previous one.
@@ -995,7 +1166,44 @@ pub(crate) struct FrameTargets {
     pub(crate) size: (u32, u32),
 }
 
+/// Bytes of one texel of a format with a fixed texel size, as the budgets count textures.
+pub(crate) fn texel_bytes(format: wgpu::TextureFormat) -> usize {
+    format
+        .block_copy_size(None)
+        .expect("budgeted texture formats have a fixed texel size") as usize
+}
+
+/// Nominal bytes of a `width` by `height` target of `format` (one mip, one sample).
+fn target_bytes((width, height): (u32, u32), format: wgpu::TextureFormat) -> usize {
+    width as usize * height as usize * texel_bytes(format)
+}
+
+/// Nominal bytes of the G-buffer, depth and both HDR targets at `size`, the group of
+/// [`Budgets::GPU_FRAME_TARGET_BYTES`]. The river depth target is counted with the water.
+fn frame_target_bytes(size: (u32, u32)) -> usize {
+    [
+        GBUFFER_ALBEDO_FORMAT,
+        GBUFFER_NORMAL_FORMAT,
+        DEPTH_FORMAT,
+        HDR_FORMAT,
+        HDR_FORMAT,
+    ]
+    .into_iter()
+    .map(|format| target_bytes(size, format))
+    .sum()
+}
+
 impl FrameTargets {
+    /// See [`frame_target_bytes`].
+    fn bytes(&self) -> usize {
+        frame_target_bytes(self.size)
+    }
+
+    /// Nominal bytes of the river depth target, counted in [`Budgets::GPU_WATER_BYTES`].
+    fn river_depth_bytes(&self) -> usize {
+        target_bytes(self.size, DEPTH_FORMAT)
+    }
+
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let view = |label, format, extra: wgpu::TextureUsages| {
@@ -1191,5 +1399,103 @@ mod tests {
         assert!(sky[2] > sky[0], "sky is blue: {sky:?}");
         assert_ne!(quad, sky, "the terrain quad is drawn and lit");
         assert!(quad.iter().any(|&c| c > 20), "the quad is lit: {quad:?}");
+    }
+    /// The nominal sizes the budgets were chosen from (1920x1080, 512 cells per face, about
+    /// 9,600 river tiles in 16,384 placement slots).
+    #[test]
+    fn nominal_gpu_bytes_at_the_design_defaults_fit_their_budgets() {
+        let size = (1920, 1080);
+        let frame_targets = frame_target_bytes(size);
+        assert_eq!(frame_targets, 32 * 1920 * 1080);
+        assert_eq!(frame_targets, 66_355_200);
+        assert!(frame_targets <= Budgets::GPU_FRAME_TARGET_BYTES);
+
+        let water = WaterMemory {
+            river_pool_bytes: river::RIVER_VERTEX_POOL_BYTES + river::RIVER_INDEX_POOL_BYTES,
+            river_placement_bytes: 16_384 * 16,
+            river_depth_bytes: target_bytes(size, DEPTH_FORMAT),
+            level_map_bytes: water::level_map_bytes(512),
+            wave_pattern_bytes: water::wave_pattern_bytes(),
+        };
+        assert_eq!(water.river_pool_bytes, 50_331_648);
+        assert_eq!(water.river_depth_bytes, 8_294_400);
+        assert_eq!(water.level_map_bytes, 12_632_112);
+        assert_eq!(water.wave_pattern_bytes, 1_048_576);
+        assert_eq!(water.total(), 72_568_880);
+        assert!(water.total() <= Budgets::GPU_WATER_BYTES);
+        assert_eq!(water::level_map_bytes(0), 6 * 8, "the placeholder map");
+    }
+
+    /// The renderer's own accounting on a device: the groups at 1080p, the lazily created river
+    /// pools and the level map upload.
+    #[test]
+    fn gpu_memory_reports_every_group_headless() {
+        let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+            eprintln!("no GPU adapter available, skipping gpu_memory_reports_every_group_headless");
+            return;
+        };
+        let pools = TerrainPoolConfig {
+            vertex_bytes: 1 << 16,
+            index_bytes: 1 << 16,
+        };
+        let mut passes = FramePasses::new(
+            &device,
+            &queue,
+            (1920, 1080),
+            pools,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let before = passes.gpu_memory();
+        assert_eq!(before.frame_target_bytes, 66_355_200);
+        assert_eq!(
+            before.terrain_bytes,
+            passes.terrain.pool_stats().gpu_bytes()
+        );
+        assert_eq!(
+            before.water.river_pool_bytes, 0,
+            "no pools before an upload"
+        );
+        assert_eq!(before.water.river_placement_bytes, 256 * 16);
+        assert_eq!(before.water.river_depth_bytes, 8_294_400);
+        assert_eq!(before.water.level_map_bytes, 48);
+        assert_eq!(before.water.wave_pattern_bytes, 1_048_576);
+
+        let vertex = RiverVertex {
+            position_m: [0.0; 3],
+            flow: [1.0, 0.0],
+            pad: [0.0; 3],
+        };
+        passes
+            .river
+            .upload_mesh(
+                &device,
+                &queue,
+                &[vertex; 3],
+                &[0, 1, 2],
+                RiverPlacement {
+                    offset_m: Vec3::ZERO,
+                    radius_m: 1.0,
+                    visible: false,
+                },
+            )
+            .expect("river upload");
+        let cells = 512;
+        let nodes = 6 * (cells as usize + 1).pow(2);
+        passes.water.set_level_map(
+            &device,
+            &queue,
+            &WaterLevelMap::new(cells, &vec![0.0; nodes], &vec![1.0; nodes]),
+        );
+        let after = passes.gpu_memory();
+        assert_eq!(
+            after.water.river_pool_bytes,
+            river::RIVER_VERTEX_POOL_BYTES + river::RIVER_INDEX_POOL_BYTES
+        );
+        assert_eq!(after.water.level_map_bytes, 12_632_112);
+        assert_eq!(
+            after.water.total(),
+            50_331_648 + 256 * 16 + 8_294_400 + 12_632_112 + 1_048_576
+        );
+        assert!(after.water.total() <= Budgets::GPU_WATER_BYTES);
     }
 }

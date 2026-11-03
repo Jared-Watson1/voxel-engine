@@ -43,6 +43,7 @@ pub struct TectonicsView {
 }
 
 impl TectonicsView {
+    /// Number of tectonic plates.
     pub fn plate_count(&self) -> usize {
         self.tectonics.plates.count()
     }
@@ -57,6 +58,7 @@ impl TectonicsView {
         self.tectonics.plates.plate[self.graph.vertex_near(dir) as usize]
     }
 
+    /// Whether `plate` is continental crust rather than oceanic.
     pub fn is_continental(&self, plate: u8) -> bool {
         self.tectonics.plates.continental[usize::from(plate)]
     }

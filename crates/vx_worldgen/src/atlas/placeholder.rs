@@ -195,8 +195,11 @@ pub(crate) fn finish(
     fill_ghosts_nearest(&mut biome, n);
 
     let mut mips = vec![elevation.clone()];
-    while mips.last().is_some_and(|m| m.cells / 2 >= MIN_MIP_CELLS) {
-        let next = mips.last().unwrap().half();
+    while let Some(next) = mips
+        .last()
+        .filter(|m| m.cells / 2 >= MIN_MIP_CELLS)
+        .map(FaceGrids::half)
+    {
         mips.push(next);
     }
 

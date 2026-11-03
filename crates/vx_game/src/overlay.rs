@@ -1,6 +1,6 @@
 use glam::DVec3;
-use vx_core::BudgetUse;
-use vx_render::{CullStats, GpuTimings, PoolStats};
+use vx_core::{BudgetUse, Budgets};
+use vx_render::{CullStats, GpuMemory, GpuTimings, PoolStats};
 
 use crate::app::FrameSections;
 use crate::world::WorldStats;
@@ -25,6 +25,8 @@ pub struct OverlayData {
     pub workers: usize,
     pub world: Option<WorldStats>,
     pub pool: Option<PoolStats>,
+    /// GPU bytes by budgeted group: terrain, water and frame targets.
+    pub gpu_memory: Option<GpuMemory>,
     pub cull: Option<CullStats>,
     pub budgets: Vec<BudgetUse>,
     pub brush: String,
@@ -249,6 +251,42 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                                     p.texture_bytes as f64 / 1.0e6
                                 ),
                             );
+                            if let Some(m) = &d.gpu_memory {
+                                let water = &m.water;
+                                row(
+                                    ui,
+                                    "terrain memory",
+                                    format!(
+                                        "{:.1} / {:.0} MB",
+                                        m.terrain_bytes as f64 / 1.0e6,
+                                        Budgets::GPU_TERRAIN_BYTES as f64 / 1.0e6
+                                    ),
+                                );
+                                row(
+                                    ui,
+                                    "water memory",
+                                    format!(
+                                        "{:.1} / {:.0} MB: river pools {:.1}, river depth {:.1}, \
+                                         level map {:.1}, waves {:.1}, placements {:.1}",
+                                        water.total() as f64 / 1.0e6,
+                                        Budgets::GPU_WATER_BYTES as f64 / 1.0e6,
+                                        water.river_pool_bytes as f64 / 1.0e6,
+                                        water.river_depth_bytes as f64 / 1.0e6,
+                                        water.level_map_bytes as f64 / 1.0e6,
+                                        water.wave_pattern_bytes as f64 / 1.0e6,
+                                        water.river_placement_bytes as f64 / 1.0e6
+                                    ),
+                                );
+                                row(
+                                    ui,
+                                    "frame targets",
+                                    format!(
+                                        "{:.1} / {:.0} MB",
+                                        m.frame_target_bytes as f64 / 1.0e6,
+                                        Budgets::GPU_FRAME_TARGET_BYTES as f64 / 1.0e6
+                                    ),
+                                );
+                            }
                             match d.cull {
                                 Some(c) => row(
                                     ui,
