@@ -124,12 +124,11 @@ pub(crate) struct PostPass {
     exposure: [wgpu::Buffer; 2],
 }
 
-/// The HDR target the tonemap reads: the lighting pass's, or on frames where the water pass ran
-/// its copy with the water drawn (D33).
+/// The HDR target the tonemap reads: the lighting pass's, which holds the water since the fold
+/// (D42).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HdrSource {
     Lit,
-    Water,
 }
 
 impl PostPass {
@@ -281,7 +280,6 @@ impl PostPass {
         profiling::scope!("tonemap pass");
         let (slot, hdr) = match source {
             HdrSource::Lit => (0, &targets.hdr),
-            HdrSource::Water => (1, &targets.hdr_water),
         };
         if self.bind_groups[slot]
             .as_ref()

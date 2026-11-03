@@ -1,17 +1,15 @@
-//! The water pass (D33): the ocean and lakes as an analytic surface per pixel from the planet's
-//! water level map, river strips from the river depth target, shaded over the lit frame into the
-//! second HDR target, and the view from under the water.
+//! The water (D33, D42): the ocean and lakes as an analytic surface per pixel from the planet's
+//! water level map, river strips from the river depth target, and the view from under the water,
+//! shaded inside the lighting pass over the terrain radiance before the aerial perspective, which
+//! is applied once at the water surface.
 //!
-//! `water.wgsl` is part of the lighting module ([`crate::lighting`]): this pass compiles the same
-//! six files with its own entry points, so it shares the atmosphere's structs, LUT functions and
-//! lighting helpers, and binds the atmosphere's group 0 and the lighting pass's input group 2
-//! (irradiance, sky view and aerial perspective LUTs, the G-buffer, the sky SH) as they are.
-//! Group 3 holds the [`WaterUniform`], the river depth target, the level map and the wave
-//! pattern at bindings 4 to 9, the numbers the lighting pass binds them at (D42), and the lit
-//! frame at 12; the wave pattern's storage view is binding 13 of the pattern pipeline. A hot
-//! reload of any of the six files rebuilds this pipeline and the lighting's together
-//! ([`WaterPass::build`], [`WaterPass::commit`]). Workstream L folds the shading into the
-//! lighting pass and removes this pass with `hdr_water`.
+//! `water.wgsl` is part of the lighting module ([`crate::lighting`]) and owns the lighting's group
+//! 3 bindings 4 to 9: the [`WaterUniform`], the river depth target, the level map and its sampler,
+//! the wave pattern and its sampler. This module owns those resources and the compute pipeline
+//! that writes the wave pattern (binding 13 of its own layout), built from the same six files so a
+//! hot reload of any of them rebuilds it with the lighting ([`WaterPass::build`],
+//! [`WaterPass::commit`]). [`WaterView::enabled`] false (`--no-water`) skips every water term in
+//! the lighting, the A/B that measures the water's share of the pass against `WATER_MS`.
 //!
 //! The level map is a `texture_2d_array` of six `Rg32Float` faces (the level and the depth
 //! allowance) gathered and blended in the shader: 32 bit floats are filterable only with an
@@ -34,9 +32,8 @@ use glam::{DVec3, Mat4, Vec3};
 use vx_core::Budgets;
 
 use crate::atmosphere::AtmospherePass;
-use crate::lighting::{LightingPass, LightingSources, water_entries};
-use crate::timing::GpuTimer;
-use crate::{FrameInput, FrameTargets, HDR_FORMAT, texel_bytes};
+use crate::lighting::{LightingPass, LightingSources};
+use crate::{FrameInput, texel_bytes};
 
 pub(crate) const WATER_WGSL: &str = include_str!("../../../assets/shaders/water.wgsl");
 
@@ -206,13 +203,9 @@ pub(crate) struct WaterUniform {
     /// xyz: camera position relative to the planet centre. w: camera altitude above the mean
     /// radius in metres, computed in f64.
     pub camera: [f32; 4],
-    /// xyz: the view ray through the screen centre at the near plane. w: angular size of a pixel.
-    pub ray_centre: [f32; 4],
-    /// xyz: the change of that ray per unit of x in normalised device coordinates. w: height of
-    /// the atmosphere.
-    pub ray_dx: [f32; 4],
-    /// xyz: its change per unit of y. w: unused.
-    pub ray_dy: [f32; 4],
+    /// x: angular size of a pixel. y: height of the atmosphere. z: 1 when the water is drawn this
+    /// frame ([`WaterView::enabled`]); 0 skips every water term of the lighting (D42). w: unused.
+    pub view: [f32; 4],
     /// xyz: unit camera forward. w: near plane distance of the reverse-Z projection.
     pub forward: [f32; 4],
     /// xyz: up at the camera the sky view LUT is computed for. w: zenith angle of its horizon.
@@ -243,12 +236,13 @@ pub(crate) struct WaterUniform {
     pub wave_drift: [[f32; 4]; 2],
 }
 
-const _: () = assert!(size_of::<WaterUniform>() == 304);
+const _: () = assert!(size_of::<WaterUniform>() == 272);
 const _: () = assert!(std::mem::offset_of!(WaterUniform, camera) == 16);
-const _: () = assert!(std::mem::offset_of!(WaterUniform, wave_origin) == 144);
-const _: () = assert!(std::mem::offset_of!(WaterUniform, waves) == 224);
-const _: () = assert!(std::mem::offset_of!(WaterUniform, wave_layers) == 240);
-const _: () = assert!(std::mem::offset_of!(WaterUniform, wave_drift) == 272);
+const _: () = assert!(std::mem::offset_of!(WaterUniform, view) == 32);
+const _: () = assert!(std::mem::offset_of!(WaterUniform, wave_origin) == 112);
+const _: () = assert!(std::mem::offset_of!(WaterUniform, waves) == 192);
+const _: () = assert!(std::mem::offset_of!(WaterUniform, wave_layers) == 208);
+const _: () = assert!(std::mem::offset_of!(WaterUniform, wave_drift) == 240);
 const _: () = assert!(Budgets::WATER_MS > 0.0);
 
 /// Scales and drifts of the wave layers, for [`WaterUniform::wave_layers`] and
@@ -299,12 +293,6 @@ fn pixel_angle_rad(view_proj: Mat4, height: u32) -> f32 {
 
 /// The terms of a frame that depend only on the camera, computed once on the CPU.
 struct ViewTerms {
-    /// The view ray at the near plane through the screen centre, and its change per unit of x
-    /// and y in normalised device coordinates. Points on the near plane are linear in those
-    /// coordinates, so the vertex stage interpolates the ray exactly.
-    ray_centre: Vec3,
-    ray_dx: Vec3,
-    ray_dy: Vec3,
     /// The reverse-Z projection of `vx_core::Projection` has `clip.z = near` and
     /// `clip.w = dot(forward, p)` for a camera relative `p`: rows 2 and 3 of the view projection.
     forward: Vec3,
@@ -323,9 +311,6 @@ struct ViewTerms {
 
 impl ViewTerms {
     fn new(frame: &FrameInput, bottom_m: f64, top_m: f64) -> Self {
-        let inverse = frame.view_proj.inverse();
-        let near_point = |x: f32, y: f32| inverse.project_point3(Vec3::new(x, y, 1.0));
-        let ray_centre = near_point(0.0, 0.0);
         let camera = (-frame.planet.centre_m).as_dvec3();
         // `lift_above_ground` in atmosphere.wgsl.
         let floor_m = bottom_m + 1.0e-4 * (top_m - bottom_m);
@@ -338,9 +323,6 @@ impl ViewTerms {
         let sun = frame.sun.direction.normalize_or(Vec3::Y).as_dvec3();
         let side = sun - up * sun.dot(up);
         Self {
-            ray_centre,
-            ray_dx: near_point(1.0, 0.0) - ray_centre,
-            ray_dy: near_point(0.0, 1.0) - ray_centre,
             forward: frame.view_proj.row(3).truncate(),
             near_m: frame.view_proj.row(2).w,
             sky_up: up.as_vec3(),
@@ -356,12 +338,6 @@ impl ViewTerms {
     }
 }
 
-/// The water pass's pipelines, built from the lighting module's sources.
-pub(crate) struct Pipelines {
-    water: wgpu::RenderPipeline,
-    pattern: wgpu::ComputePipeline,
-}
-
 /// The water resources the lighting pass binds in its group 3 (D42): the uniform at 4, the
 /// level map and its sampler at 6 and 7, the wave pattern and its sampler at 8 and 9.
 pub(crate) struct WaterBindings<'a> {
@@ -372,14 +348,13 @@ pub(crate) struct WaterBindings<'a> {
     pub wave_sampler: &'a wgpu::Sampler,
 }
 
+/// The water's resources and the wave pattern pipeline; the shading runs in the lighting pass.
 pub(crate) struct WaterPass {
     look: WaterLook,
     layers: WaveLayers,
     uniform: wgpu::Buffer,
-    inputs_layout: wgpu::BindGroupLayout,
-    pipeline_layout: wgpu::PipelineLayout,
     pattern_pipeline_layout: wgpu::PipelineLayout,
-    pipelines: Pipelines,
+    pattern_pipeline: wgpu::ComputePipeline,
     pattern_view: wgpu::TextureView,
     pattern_group: wgpu::BindGroup,
     /// The pattern texture is written by the next encoded frame: at creation and after a reload.
@@ -393,89 +368,38 @@ pub(crate) struct WaterPass {
     level_nodes: Arc<[[f32; 2]]>,
     max_level_m: f32,
     level_generation: u64,
-    /// Group 3, with the targets generation and the level map generation it was built for.
-    inputs: Option<(u64, u64, wgpu::BindGroup)>,
-    rivers: bool,
     /// The render origin recovered from the frame inputs, held until a rebase moves it.
     origin_m: Option<DVec3>,
 }
 
-fn entry(
-    binding: u32,
-    visibility: wgpu::ShaderStages,
-    ty: wgpu::BindingType,
-) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty,
-        count: None,
-    }
-}
-
-fn texture(
-    sample_type: wgpu::TextureSampleType,
-    view_dimension: wgpu::TextureViewDimension,
-) -> wgpu::BindingType {
-    wgpu::BindingType::Texture {
-        sample_type,
-        view_dimension,
-        multisampled: false,
-    }
-}
-
 impl WaterPass {
-    /// The pass's layouts share the atmosphere's group 0 and the lighting's group 2, and its
-    /// pipelines compile the lighting module the lighting pass was built from.
+    /// The wave pattern pipeline compiles the lighting module the lighting pass was built from.
+    /// The atmosphere is not read since the fold (D42); the parameter keeps the constructor the
+    /// test harnesses call unchanged.
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        atmosphere: &AtmospherePass,
+        _atmosphere: &AtmospherePass,
         lighting: &LightingPass,
     ) -> Self {
-        use wgpu::ShaderStages as S;
-        use wgpu::TextureViewDimension as D;
-        let unfilterable = wgpu::TextureSampleType::Float { filterable: false };
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("water uniform"),
             size: size_of::<WaterUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let [w4, w5, w6, w7, w8, w9] = water_entries();
-        let inputs_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("water inputs"),
-            entries: &[
-                w4,
-                w5,
-                w6,
-                w7,
-                w8,
-                w9,
-                entry(12, S::FRAGMENT, texture(unfilterable, D::D2)),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("water"),
-            bind_group_layouts: &[
-                Some(&atmosphere.layouts.shared),
-                None,
-                Some(lighting.inputs_layout()),
-                Some(&inputs_layout),
-            ],
-            immediate_size: 0,
-        });
         let pattern_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("water wave pattern out"),
-            entries: &[entry(
-                13,
-                S::COMPUTE,
-                wgpu::BindingType::StorageTexture {
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 13,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
                     access: wgpu::StorageTextureAccess::WriteOnly,
                     format: WAVE_PATTERN_FORMAT,
-                    view_dimension: D::D3,
+                    view_dimension: wgpu::TextureViewDimension::D3,
                 },
-            )],
+                count: None,
+            }],
         });
         let pattern_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -483,9 +407,8 @@ impl WaterPass {
                 bind_group_layouts: &[None, None, None, Some(&pattern_layout)],
                 immediate_size: 0,
             });
-        let pipelines = build_pipelines(
+        let pattern_pipeline = build_pattern_pipeline(
             device,
-            &pipeline_layout,
             &pattern_pipeline_layout,
             &lighting.sources().assembled(),
         )
@@ -532,10 +455,8 @@ impl WaterPass {
             layers: wave_layers(&look),
             look,
             uniform,
-            inputs_layout,
-            pipeline_layout,
             pattern_pipeline_layout,
-            pipelines,
+            pattern_pipeline,
             pattern_view,
             pattern_group,
             pattern_stale: true,
@@ -546,8 +467,6 @@ impl WaterPass {
             level_nodes: Arc::from([]),
             max_level_m: f32::MIN,
             level_generation: 0,
-            inputs: None,
-            rivers: false,
             origin_m: None,
         }
     }
@@ -612,14 +531,9 @@ impl WaterPass {
         self.layers = wave_layers(look);
     }
 
-    /// Whether the pass runs this frame: water enabled and either a level map or river strips
-    /// to draw. Otherwise the tonemap reads the lit frame directly.
-    pub(crate) fn runs(&self, frame: &FrameInput, rivers: bool) -> bool {
-        frame.water.enabled && (self.level_cells > 0 || rivers)
-    }
-
-    /// Writes the frame's uniform when the pass runs; `rivers` says whether the river depth pass
-    /// draws strips this frame. Runs after the atmosphere's `prepare_frame`, whose radii it reads.
+    /// Writes the frame's uniform, every frame: with [`WaterView::enabled`] false it tells the
+    /// lighting to skip the water. `rivers` says whether the river depth pass draws strips this
+    /// frame. Runs after the atmosphere's `prepare_frame`, whose radii it reads.
     pub(crate) fn prepare_frame(
         &mut self,
         queue: &wgpu::Queue,
@@ -628,12 +542,8 @@ impl WaterPass {
         rivers: bool,
         atmosphere: &AtmospherePass,
     ) {
-        self.rivers = rivers;
-        if !self.runs(frame, rivers) {
-            return;
-        }
         let k = atmosphere.coefficients();
-        let uniform = self.uniform(frame, height, k.bottom_m, k.top_m);
+        let uniform = self.uniform(frame, height, rivers, k.bottom_m, k.top_m);
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
     }
 
@@ -641,6 +551,7 @@ impl WaterPass {
         &mut self,
         frame: &FrameInput,
         height: u32,
+        rivers: bool,
         bottom_m: f64,
         top_m: f64,
     ) -> WaterUniform {
@@ -659,44 +570,48 @@ impl WaterPass {
             .water
             .camera_altitude_m
             .unwrap_or_else(|| centre.length() - f64::from(frame.planet.radius_m));
-        // Whether the camera is under water is decided here, in f64, from the water the pass
+        let enabled = frame.water.enabled;
+        let map = enabled && self.level_cells > 0;
+        // Whether the camera is under water is decided here, in f64, from the water the lighting
         // draws over the camera's direction: under the level and within the depth allowance.
-        let camera_level = water_at(&self.level_nodes, self.level_cells, -centre)
-            .filter(|&(level, allowance)| level - altitude_m <= allowance)
-            .map_or(NO_LEVEL, |(level, _)| level as f32);
+        let camera_level = if map {
+            water_at(&self.level_nodes, self.level_cells, -centre)
+                .filter(|&(level, allowance)| level - altitude_m <= allowance)
+                .map_or(NO_LEVEL, |(level, _)| level as f32)
+        } else {
+            NO_LEVEL
+        };
         let time = (f64::from(frame.water.time_s) / WATER_TIME_PERIOD_S).rem_euclid(1.0);
         let view = ViewTerms::new(frame, bottom_m, top_m);
         let look = &self.look;
         let rgb = |v: Vec3, w: f32| v.extend(w).to_array();
+        let flag = |b: bool| if b { 1.0 } else { 0.0 };
         WaterUniform {
             params: [
                 time as f32,
-                if self.level_cells > 0 { 1.0 } else { 0.0 },
+                flag(map),
                 self.level_cells as f32,
                 self.max_level_m,
             ],
             camera: (-frame.planet.centre_m)
                 .extend(altitude_m as f32)
                 .to_array(),
-            ray_centre: view
-                .ray_centre
-                .extend(pixel_angle_rad(frame.view_proj, height))
-                .to_array(),
-            ray_dx: view.ray_dx.extend((top_m - bottom_m) as f32).to_array(),
-            ray_dy: view.ray_dy.extend(0.0).to_array(),
+            view: [
+                pixel_angle_rad(frame.view_proj, height),
+                (top_m - bottom_m) as f32,
+                flag(enabled),
+                0.0,
+            ],
             forward: view.forward.extend(view.near_m).to_array(),
             sky_up: view.sky_up.extend(view.sky_horizon_zenith_rad).to_array(),
             sky_sun: view.sky_sun.map_or([0.0; 4], |s| s.extend(1.0).to_array()),
             air: [
-                if view.inside_atmosphere { 1.0 } else { 0.0 },
+                flag(view.inside_atmosphere),
                 view.atmosphere_radius_rad,
                 camera_level,
                 0.0,
             ],
-            wave_origin: phase
-                .as_vec3()
-                .extend(if self.rivers { 1.0 } else { 0.0 })
-                .to_array(),
+            wave_origin: phase.as_vec3().extend(flag(enabled && rivers)).to_array(),
             absorption_shallow: rgb(look.absorption_shallow_per_m, 0.0),
             absorption_deep: rgb(look.absorption_deep_per_m, 0.0),
             scattering: rgb(look.scattering, look.fresnel_f0),
@@ -712,112 +627,37 @@ impl WaterPass {
         }
     }
 
-    /// Shades the water from the lit frame into `targets.hdr_water`, writing the wave pattern
-    /// first when it is stale. Runs after the lighting pass, whose input group it binds; returns
-    /// false (nothing encoded) when that group does not exist yet. `parity` selects group 0 as
-    /// for the lighting ([`AtmospherePass::shared_full`], D41).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode(
-        &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        targets: &FrameTargets,
-        atmosphere: &AtmospherePass,
-        lighting: &LightingPass,
-        parity: usize,
-        timer: &mut GpuTimer,
-    ) -> bool {
-        let Some(lighting_inputs) = lighting.inputs() else {
-            return false;
-        };
-        profiling::scope!("water pass");
-        if std::mem::take(&mut self.pattern_stale) {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("water wave pattern"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.pipelines.pattern);
-            pass.set_bind_group(3, &self.pattern_group, &[]);
-            let groups = WAVE_PATTERN_SIZE.div_ceil(4);
-            pass.dispatch_workgroups(groups, groups, groups);
+    /// Writes the wave pattern texture when it is stale (the first frame and after a reload),
+    /// before the lighting pass samples it.
+    pub(crate) fn encode_pattern(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if !std::mem::take(&mut self.pattern_stale) {
+            return;
         }
-        if self.inputs.as_ref().is_none_or(|(generation, level, _)| {
-            *generation != targets.generation || *level != self.level_generation
-        }) {
-            let view = |binding, view| wgpu::BindGroupEntry {
-                binding,
-                resource: wgpu::BindingResource::TextureView(view),
-            };
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("water inputs"),
-                layout: &self.inputs_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: self.uniform.as_entire_binding(),
-                    },
-                    view(5, &targets.river_depth),
-                    view(6, &self.level_view),
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::Sampler(&self.level_sampler),
-                    },
-                    view(8, &self.pattern_view),
-                    wgpu::BindGroupEntry {
-                        binding: 9,
-                        resource: wgpu::BindingResource::Sampler(&self.wave_sampler),
-                    },
-                    view(12, &targets.hdr),
-                ],
-            });
-            self.inputs = Some((targets.generation, self.level_generation, group));
-        }
-        let Some((_, _, inputs)) = &self.inputs else {
-            return false;
-        };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("water"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.hdr_water,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: timer.render_writes("water"),
-            occlusion_query_set: None,
-            multiview_mask: None,
+        profiling::scope!("water wave pattern");
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("water wave pattern"),
+            timestamp_writes: None,
         });
-        pass.set_pipeline(&self.pipelines.water);
-        pass.set_bind_group(0, atmosphere.shared_full(parity), &[]);
-        pass.set_bind_group(2, lighting_inputs, &[]);
-        pass.set_bind_group(3, inputs, &[]);
-        pass.draw(0..3, 0..1);
-        true
+        pass.set_pipeline(&self.pattern_pipeline);
+        pass.set_bind_group(3, &self.pattern_group, &[]);
+        let groups = WAVE_PATTERN_SIZE.div_ceil(4);
+        pass.dispatch_workgroups(groups, groups, groups);
     }
 
-    /// Builds the pipelines from new lighting module sources without replacing anything, so a
-    /// reload can check every pipeline that includes a file before committing any.
+    /// Builds the wave pattern pipeline from new lighting module sources without replacing
+    /// anything, so a reload can check every pipeline that includes a file before committing any.
     pub(crate) fn build(
         &self,
         device: &wgpu::Device,
         sources: &LightingSources,
-    ) -> Result<Pipelines, String> {
-        build_pipelines(
-            device,
-            &self.pipeline_layout,
-            &self.pattern_pipeline_layout,
-            &sources.assembled(),
-        )
+    ) -> Result<wgpu::ComputePipeline, String> {
+        build_pattern_pipeline(device, &self.pattern_pipeline_layout, &sources.assembled())
     }
 
-    /// Replaces the pipelines with ones [`WaterPass::build`] made; the wave pattern is written
+    /// Replaces the pattern pipeline with one [`WaterPass::build`] made; the pattern is written
     /// again from the new source.
-    pub(crate) fn commit(&mut self, pipelines: Pipelines) {
-        self.pipelines = pipelines;
+    pub(crate) fn commit(&mut self, pipeline: wgpu::ComputePipeline) {
+        self.pattern_pipeline = pipeline;
         self.pattern_stale = true;
     }
 }
@@ -862,55 +702,28 @@ fn level_texture(
     })
 }
 
-/// The fullscreen water pipeline (`water_vs`, `water_fs`) and the wave pattern pipeline
-/// (`wave_pattern_main`) from the assembled lighting module, inside a validation error scope so
-/// a bad hot reload returns an error instead of aborting.
-fn build_pipelines(
+/// The wave pattern pipeline (`wave_pattern_main`) from the assembled lighting module, inside a
+/// validation error scope so a bad hot reload returns an error instead of aborting.
+fn build_pattern_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    pattern_layout: &wgpu::PipelineLayout,
     source: &str,
-) -> Result<Pipelines, String> {
+) -> Result<wgpu::ComputePipeline, String> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("water.wgsl"),
         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
     });
-    let water = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("water"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("water_vs"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("water_fs"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: HDR_FORMAT,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
     let pattern = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("water wave pattern"),
-        layout: Some(pattern_layout),
+        layout: Some(layout),
         module: &module,
         entry_point: Some("wave_pattern_main"),
         compilation_options: Default::default(),
         cache: None,
     });
     match pollster::block_on(scope.pop()) {
-        None => Ok(Pipelines { water, pattern }),
+        None => Ok(pattern),
         Some(error) => Err(error.to_string()),
     }
 }

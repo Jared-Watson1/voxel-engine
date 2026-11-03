@@ -1,12 +1,11 @@
-//! The lighting pass (D25, D39, D42): one fullscreen pass that lights the G-buffer, draws the
-//! sky and writes the HDR target, moved out of `atmosphere.rs` at the M4 interface commit.
+//! The lighting pass (D25, D39, D42): one fullscreen pass that lights the G-buffer, shades the
+//! water over it, draws the sky and writes the HDR target once, pre-exposed (D41).
 //!
 //! The shader is one module assembled from six files in [`LIGHTING_MODULES`] order: the
 //! atmosphere (structs, group 0, LUT functions), the shadow lookup (D37), the AO lookup (D40),
 //! the night sky (D43), the water (D33, D42) and the lighting itself, which calls the hooks the
-//! others own. Each workstream edits its own file; the separate water pass compiles the same
-//! module with its own entry points until the water folds into this pass. A hot reload of any of
-//! the six rebuilds both pipelines ([`crate::FramePasses`]).
+//! others own. Each workstream edits its own file; the water's wave pattern pipeline compiles the
+//! same module. A hot reload of any of the six rebuilds both pipelines ([`crate::FramePasses`]).
 //!
 //! Bind groups: 0 is the atmosphere's shared group (uniforms, LUT sampler, transmittance and
 //! multiple scattering LUTs, the exposure buffer); 2 the lighting inputs (irradiance, sky view
@@ -15,6 +14,10 @@
 //! map, 3 AO, 4 water uniform, 5 river depth, 6 water level map, 7 its sampler, 8 wave pattern,
 //! 9 its sampler, 10 star buckets, 11 shadow uniform. Fourteen sampled textures reach the
 //! fragment stage, under the default limit of 16.
+//!
+//! The G-buffer carries the material model of D39: albedo rgb with the GGX roughness in alpha,
+//! the unit normal with the cavity (the share of the ambient light the surface's small scale
+//! hollows block) in w.
 
 use crate::ao::{AO_SAMPLE_WGSL, AoPass};
 use crate::atmosphere::{ATMOSPHERE_WGSL, AtmospherePass, sampled_entry};
@@ -157,25 +160,23 @@ pub(crate) fn gbuffer_entry(binding: u32, depth: bool) -> wgpu::BindGroupLayoutE
     )
 }
 
-/// The water's entries of the lighting's group 3 (bindings 4 to 9), which the separate water
-/// pass binds at the same numbers.
-pub(crate) fn water_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+/// The water's entries of the lighting's group 3 (bindings 4 to 9, D42).
+fn water_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     use wgpu::ShaderStages as S;
     use wgpu::TextureViewDimension as D;
     let unfilterable = wgpu::TextureSampleType::Float { filterable: false };
     let filterable = wgpu::TextureSampleType::Float { filterable: true };
-    // The vertex stage of the water pass looks up the camera's own water level once.
     [
-        entry(4, S::VERTEX_FRAGMENT, uniform(size_of::<WaterUniform>())),
+        entry(4, S::FRAGMENT, uniform(size_of::<WaterUniform>())),
         entry(
             5,
             S::FRAGMENT,
             texture(wgpu::TextureSampleType::Depth, D::D2),
         ),
-        entry(6, S::VERTEX_FRAGMENT, texture(unfilterable, D::D2Array)),
+        entry(6, S::FRAGMENT, texture(unfilterable, D::D2Array)),
         entry(
             7,
-            S::VERTEX_FRAGMENT,
+            S::FRAGMENT,
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
         ),
         entry(8, S::FRAGMENT, texture(filterable, D::D3)),
@@ -266,16 +267,6 @@ impl LightingPass {
         }
     }
 
-    /// Group 2's layout, which the water pass shares.
-    pub(crate) fn inputs_layout(&self) -> &wgpu::BindGroupLayout {
-        &self.inputs_layout
-    }
-
-    /// Group 2 of the last encoded frame, `None` before the first.
-    pub(crate) fn inputs(&self) -> Option<&wgpu::BindGroup> {
-        self.inputs.as_ref().map(|(_, group)| group)
-    }
-
     /// The module sources the pipeline was built from.
     pub(crate) fn sources(&self) -> &LightingSources {
         &self.sources
@@ -313,8 +304,8 @@ impl LightingPass {
         Ok(())
     }
 
-    /// Lights the G-buffer into `targets.hdr`, building groups 2 and 3 when their resources
-    /// changed. `parity` is the frame's parity; group 0 then carries the exposure buffer the
+    /// Lights the G-buffer and shades the water over it into `targets.hdr`, building groups 2
+    /// and 3 when their resources changed. `parity` is the frame's parity; group 0 then carries the exposure buffer the
     /// previous frame wrote ([`AtmospherePass::shared_full`], D41).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
@@ -466,13 +457,7 @@ mod tests {
         )
         .validate(&module)
         .expect("validates");
-        for entry in [
-            "vs_main",
-            "fs_main",
-            "water_vs",
-            "water_fs",
-            "wave_pattern_main",
-        ] {
+        for entry in ["vs_main", "fs_main", "wave_pattern_main"] {
             assert!(
                 module.entry_points.iter().any(|e| e.name == entry),
                 "{entry}"
