@@ -45,12 +45,12 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
-use vx_core::{AtmosphereParams, Budgets, PackedVertex};
+use vx_core::{AtmosphereParams, Budgets, LightingParams, PackedVertex};
 use winit::window::Window;
 
 pub use capture::CapturedImage;
 pub use cull::frustum_planes;
-pub use post::ExposureControl;
+pub use post::{ExposureControl, ExposureReadout};
 pub use river::{RiverMeshHandle, RiverPlacement, RiverStats, RiverVertex};
 pub use shadow::{
     CascadeRender, ElevationMap, RenderPart, SHADOW_FORMAT, ShadowCascade, ShadowLayer,
@@ -436,6 +436,9 @@ pub struct GpuMemory {
     /// G-buffer, depth and both HDR targets at the surface size, against
     /// [`Budgets::GPU_FRAME_TARGET_BYTES`].
     pub frame_target_bytes: usize,
+    /// The bloom chains and the two exposure buffers at the surface size (D41), part of
+    /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 6.9 MB at 1920x1080.
+    pub post_bytes: usize,
 }
 
 /// Culling results read back from the GPU; `frames_old` says how stale they are.
@@ -463,9 +466,8 @@ pub const TERRAIN_MATERIAL_IDS: usize = 13;
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Every shader file the renderer compiles, for hot reload through [`Renderer::reload_shader`].
 /// The six files of the lighting module (atmosphere, shadow_sample, ao_sample, night, water,
-/// lighting) rebuild the lighting and water pipelines together; `shadow.wgsl`, `ao.wgsl`,
-/// `bloom.wgsl` and `exposure.wgsl` are compiled at startup and on reload but used by no
-/// pipeline at the M4 interface commit.
+/// lighting) rebuild the lighting and water pipelines together; `shadow.wgsl` and `ao.wgsl` are
+/// compiled at startup and on reload but used by no pipeline at the M4 interface commit.
 pub const SHADER_FILES: [&str; 14] = [
     "terrain.wgsl",
     "terrain_cull.wgsl",
@@ -807,6 +809,19 @@ impl Renderer {
             .set_params(atmosphere, planet_radius_m);
     }
 
+    /// Takes the bloom and exposure fields of the lighting parameters (D41):
+    /// `bloom_intensity`, `exposure_range_ev`, `night_adaptation` and `adaptation_s`, validated by
+    /// [`LightingParams::validate`]. [`LightingParams::default`] until called.
+    pub fn set_post_params(&mut self, lighting: &LightingParams) {
+        self.passes.post.set_params(lighting);
+    }
+
+    /// The exposure the GPU chose for a recent frame, read back without blocking; `None` until
+    /// the first readback completes (D41).
+    pub fn exposure_readout(&self) -> Option<ExposureReadout> {
+        self.passes.post.readout()
+    }
+
     /// Uploads the star catalogue in celestial (system) axes, bucketed by the renderer on six
     /// 32 x 32 face grids for the sky (D43). Interface commit: a stub that stores nothing (todo,
     /// workstream N).
@@ -1145,6 +1160,7 @@ impl FramePasses {
                 wave_pattern_bytes: water::wave_pattern_bytes(),
             },
             frame_target_bytes: self.targets.bytes(),
+            post_bytes: post::post_bytes(self.targets.size),
         }
     }
 
@@ -1300,7 +1316,7 @@ impl FramePasses {
             post::HdrSource::Lit
         };
         self.post
-            .encode_bloom(device, encoder, &self.targets, &mut self.timer);
+            .encode_bloom(device, encoder, &self.targets, source, &mut self.timer);
         self.post
             .encode_exposure(device, encoder, &self.targets, parity, &mut self.timer);
         self.post.encode_tonemap_from(

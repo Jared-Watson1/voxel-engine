@@ -20,7 +20,8 @@ pub struct OverlayData {
     pub seed: Option<u64>,
     /// Local solar time, warp and simulation time.
     pub time: String,
-    pub exposure_ev: f32,
+    /// The exposure mode and stops (`crate::exposure::Exposure::label`).
+    pub exposure: String,
     pub gpu_timings: Option<GpuTimings>,
     pub workers: usize,
     pub world: Option<WorldStats>,
@@ -99,7 +100,7 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                 row(
                     ui,
                     "time",
-                    format!("{}, exposure {:+.1} EV", d.time, d.exposure_ev),
+                    format!("{}, {}", d.time, d.exposure),
                 );
                 row(ui, "brush", d.brush.clone());
                 if let Some(p) = d.flight_progress {
