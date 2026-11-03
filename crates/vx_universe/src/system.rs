@@ -135,7 +135,8 @@ impl OrbitConfig {
     pub const ECCENTRICITY_RANGE: RangeInclusive<f64> = 0.0..=0.99;
     /// Supported range of `inclination_deg`.
     pub const INCLINATION_RANGE_DEG: RangeInclusive<f64> = 0.0..=180.0;
-    /// Supported range of the node, periapsis and mean anomaly angles.
+    /// Supported range of `longitude_of_ascending_node_deg`, `argument_of_periapsis_deg`,
+    /// `mean_anomaly_at_epoch_deg` and `prime_meridian_at_epoch_deg`.
     pub const ANGLE_RANGE_DEG: RangeInclusive<f64> = -360.0..=360.0;
 
     /// Checks the ranges of every field; `which` prefixes the field names in errors.

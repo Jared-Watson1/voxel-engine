@@ -78,7 +78,8 @@ mod tests {
     /// transcendentals, and `powi`, `hypot` and `mul_add`, which compilers and targets may expand
     /// or fuse differently) plus the conversions and glam rotation constructors that call them.
     /// Generation is bit identical on every machine (D5), so the crate computes with arithmetic,
-    /// `sqrt`, `floor`, `abs` and `clamp` only; transcendentals come from vendored kernels.
+    /// `sqrt`, `floor`, `abs` and `clamp` only; the few transcendentals it needs are vendored
+    /// kernels or short series of plain arithmetic.
     const PLATFORM_DEPENDENT_FLOAT_CALLS: &[&str] = &[
         "sin",
         "cos",
