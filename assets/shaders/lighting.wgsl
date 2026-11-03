@@ -612,7 +612,7 @@ fn sky_radiance(
         let t_moon = ray_sphere(-moon_centre, ray, frame.moon.w);
         if t_moon.x > 0.0 {
             let n = normalize(t_moon.x * ray - moon_centre);
-            behind += frame.night.w / PI * e_sun * max(dot(n, sun), 0.0);
+            behind += moon_disc(n, ray, pixel_rad);
             sun_visible = false;
         }
     }

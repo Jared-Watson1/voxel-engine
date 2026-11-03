@@ -24,7 +24,9 @@ const RGB_TEMPERATURE_RANGE_K: (f64, f64) = (1000.0, 100_000.0);
 ///
 /// A Lambert sphere: geometric albedo `2/3` of the configured Bond albedo (0.08 at the default
 /// 0.12, D41), so the full moon gives `p (R / d)^2` times the star's illuminance at the moon over
-/// that at the planet, and the phase law `(sin a + (pi - a) cos a) / pi`.
+/// that at the planet, and the phase law `(sin a + (pi - a) cos a) / pi`. Arithmetic and `sqrt`
+/// only (D43): the sine and cosine of the phase angle come from the cross and dot products and
+/// the angle from [`moon_phase_angle`].
 pub fn moon_illuminance(snapshot: &SystemSnapshot, moon: &MoonConfig) -> (f64, f64) {
     let Some((centre_m, _)) = snapshot.moon else {
         return (0.0, 0.0);
@@ -35,18 +37,58 @@ pub fn moon_illuminance(snapshot: &SystemSnapshot, moon: &MoonConfig) -> (f64, f
     }
     let to_sun = snapshot.sun_direction * snapshot.sun_distance_m - centre_m;
     let to_planet = -centre_m;
-    let phase = to_sun
-        .cross(to_planet)
-        .length()
-        .atan2(to_sun.dot(to_planet));
+    let sun_distance_m = to_sun.length();
+    if sun_distance_m <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let across = to_sun.cross(to_planet).length();
+    let along = to_sun.dot(to_planet);
+    let phase = moon_phase_angle(across, along);
+    let scale = sun_distance_m * distance_m;
+    let (sin_phase, cos_phase) = (across / scale, along / scale);
     let geometric_albedo = 2.0 / 3.0 * moon.albedo;
     let size = moon.radius_km * 1000.0 / distance_m;
-    let star_at_moon = snapshot.sun_distance_m / to_sun.length();
-    let phase_law = (phase.sin() + (PI - phase) * phase.cos()) / PI;
+    let star_at_moon = snapshot.sun_distance_m / sun_distance_m;
+    let phase_law = ((sin_phase + (PI - phase) * cos_phase) / PI).max(0.0);
     (
         star_at_moon * star_at_moon * geometric_albedo * size * size * phase_law,
         phase,
     )
+}
+
+/// The angle between two vectors from the length of their cross product `across` (not negative)
+/// and their dot product `along`, in `[0, pi]`, with arithmetic and `sqrt` only: the half angle
+/// identity brings the tangent into `[0, 1]`, [`moon_atan_unit`] does the rest.
+fn moon_phase_angle(across: f64, along: f64) -> f64 {
+    let hypotenuse = (across * across + along * along).sqrt();
+    if hypotenuse <= 0.0 {
+        return 0.0;
+    }
+    // tan(a / 2) = sin a / (1 + cos a) for a up to pi / 2, and the supplement beyond it, so the
+    // denominator never cancels.
+    if along >= 0.0 {
+        2.0 * moon_atan_unit(across / (hypotenuse + along))
+    } else {
+        PI - 2.0 * moon_atan_unit(across / (hypotenuse - along))
+    }
+}
+
+/// `atan(t)` for `t` in `[0, 1]` to f64 precision: two halvings `atan t = 2 atan(t / (1 +
+/// sqrt(1 + t^2)))` bring `t` under `tan(pi / 16)` (about 0.199), where sixteen terms of the
+/// odd series leave an error under 1e-22.
+fn moon_atan_unit(t: f64) -> f64 {
+    let mut x = t.clamp(0.0, 1.0);
+    for _ in 0..2 {
+        x /= 1.0 + (1.0 + x * x).sqrt();
+    }
+    let x2 = x * x;
+    let mut sum = 0.0;
+    for k in (0..16).rev() {
+        let odd = f64::from(2 * k + 1);
+        let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
+        sum = sign / odd + x2 * sum;
+    }
+    4.0 * x * sum
 }
 
 /// Effective temperature of the star from its luminosity and radius (Stefan-Boltzmann):
@@ -116,6 +158,23 @@ mod tests {
         let (new, phase) = moon_illuminance(&snapshot(DVec3::X * d), &moon);
         assert!((phase - PI).abs() < 1.0e-9);
         assert!(new.abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn the_arithmetic_phase_angle_matches_atan2() {
+        for i in 0..=720 {
+            let a = PI * f64::from(i) / 720.0;
+            for scale in [1.0e-3, 1.0, 9.0e17] {
+                let (across, along) = (a.sin().abs() * scale, a.cos() * scale);
+                let exact = across.atan2(along);
+                let got = moon_phase_angle(across, along);
+                assert!((got - exact).abs() < 4.0e-15, "{a}: {got} against {exact}");
+            }
+        }
+        assert_eq!(moon_phase_angle(0.0, 0.0), 0.0);
+        assert_eq!(moon_phase_angle(0.0, -5.0), PI);
+        assert_eq!(moon_phase_angle(0.0, 5.0), 0.0);
+        assert!((moon_atan_unit(1.0) - PI / 4.0).abs() < 2.0e-16);
     }
 
     #[test]

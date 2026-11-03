@@ -1981,7 +1981,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
         shadow: ShadowPass,
         ao: AoPass,
         water: WaterPass,
-        stars: StarBuffer,
+        pub stars: StarBuffer,
         pub timer: GpuTimer,
         targets: FrameTargets,
         display: wgpu::TextureView,
