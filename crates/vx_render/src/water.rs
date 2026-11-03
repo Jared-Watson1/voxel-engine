@@ -714,7 +714,9 @@ impl WaterPass {
 
     /// Shades the water from the lit frame into `targets.hdr_water`, writing the wave pattern
     /// first when it is stale. Runs after the lighting pass, whose input group it binds; returns
-    /// false (nothing encoded) when that group does not exist yet.
+    /// false (nothing encoded) when that group does not exist yet. `parity` selects group 0 as
+    /// for the lighting ([`AtmospherePass::shared_full`], D41).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &mut self,
         device: &wgpu::Device,
@@ -722,6 +724,7 @@ impl WaterPass {
         targets: &FrameTargets,
         atmosphere: &AtmospherePass,
         lighting: &LightingPass,
+        parity: usize,
         timer: &mut GpuTimer,
     ) -> bool {
         let Some(lighting_inputs) = lighting.inputs() else {
@@ -789,7 +792,7 @@ impl WaterPass {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipelines.water);
-        pass.set_bind_group(0, &atmosphere.shared_full, &[]);
+        pass.set_bind_group(0, atmosphere.shared_full(parity), &[]);
         pass.set_bind_group(2, lighting_inputs, &[]);
         pass.set_bind_group(3, inputs, &[]);
         pass.draw(0..3, 0..1);

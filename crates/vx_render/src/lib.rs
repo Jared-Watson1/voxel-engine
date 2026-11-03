@@ -1091,6 +1091,8 @@ pub(crate) struct FramePasses {
     stars: stars::StarBuffer,
     post: post::PostPass,
     timer: timing::GpuTimer,
+    /// Frames encoded; its parity picks the exposure buffers (D41, [`post::Exposure`]).
+    frame: u64,
 }
 
 impl FramePasses {
@@ -1101,10 +1103,11 @@ impl FramePasses {
         pools: TerrainPoolConfig,
         scene_format: wgpu::TextureFormat,
     ) -> Self {
-        // The atmosphere's shared group binds the post pass's exposure buffer; the lighting binds
-        // the atmosphere's layouts and the water pass the lighting's.
+        // The atmosphere's shared group binds the post pass's exposure buffers; the lighting
+        // binds the atmosphere's layouts and the water pass the lighting's.
         let post = post::PostPass::new(device, scene_format);
-        let atmosphere = atmosphere::AtmospherePass::new(device, queue, post.exposure_buffer());
+        let mut atmosphere = atmosphere::AtmospherePass::new(device, queue);
+        atmosphere.set_exposure_buffers(device, post.exposure_buffers());
         let lighting = lighting::LightingPass::new(device, &atmosphere);
         let water = water::WaterPass::new(device, queue, &atmosphere, &lighting);
         Self {
@@ -1119,6 +1122,7 @@ impl FramePasses {
             stars: stars::StarBuffer::new(device),
             post,
             timer: timing::GpuTimer::new(device, queue),
+            frame: 0,
         }
     }
 
@@ -1195,6 +1199,9 @@ impl FramePasses {
         scene_view: &wgpu::TextureView,
     ) {
         let (width, height) = self.targets.size;
+        // The exposure pass writes buffer `parity`; the lighting reads the other (D41).
+        let parity = (self.frame % 2) as usize;
+        self.frame += 1;
         // River strips matter only to the water pass; without it neither runs and the tonemap
         // reads the lit frame.
         let rivers = frame.water.enabled && self.river.has_visible();
@@ -1275,6 +1282,7 @@ impl FramePasses {
                 water: &self.water,
                 stars: &self.stars,
             },
+            parity,
             &mut self.timer,
         );
         let source = if water
@@ -1284,6 +1292,7 @@ impl FramePasses {
                 &self.targets,
                 &self.atmosphere,
                 &self.lighting,
+                parity,
                 &mut self.timer,
             ) {
             post::HdrSource::Water
@@ -1293,13 +1302,14 @@ impl FramePasses {
         self.post
             .encode_bloom(device, encoder, &self.targets, &mut self.timer);
         self.post
-            .encode_exposure(device, encoder, &self.targets, &mut self.timer);
+            .encode_exposure(device, encoder, &self.targets, parity, &mut self.timer);
         self.post.encode_tonemap_from(
             device,
             encoder,
             &self.targets,
             source,
             scene_view,
+            parity,
             &mut self.timer,
         );
     }

@@ -401,12 +401,13 @@ pub(crate) struct AtmospherePass {
     view_uniform: wgpu::Buffer,
     luts: Luts,
     pub(crate) layouts: Layouts,
+    /// What group 0 binds besides the LUTs, kept to rebuild it for new exposure buffers.
+    shared_inputs: SharedInputs,
     /// Group 0 for the transmittance pass (both sampled LUTs are placeholders), the multiple
-    /// scattering pass (the multiple scattering LUT is a placeholder) and every later pass. A
-    /// texture cannot be bound for sampling and storage in one dispatch.
-    shared_transmittance: wgpu::BindGroup,
-    shared_multi_scattering: wgpu::BindGroup,
-    pub(crate) shared_full: wgpu::BindGroup,
+    /// scattering pass (the multiple scattering LUT is a placeholder) and every later pass, the
+    /// last once per exposure buffer ([`AtmospherePass::shared_full`]). A texture cannot be bound
+    /// for sampling and storage in one dispatch.
+    shared: SharedGroups,
     out_transmittance: wgpu::BindGroup,
     out_multi_scattering: wgpu::BindGroup,
     out_sky_view: wgpu::BindGroup,
@@ -414,6 +415,89 @@ pub(crate) struct AtmospherePass {
     pipelines: LutPipelines,
     /// [`SkySh`] for the lighting's group 2 binding 6.
     sky_sh: wgpu::Buffer,
+}
+
+/// The resources of group 0 other than the LUTs and the exposure buffers.
+struct SharedInputs {
+    atmosphere_uniform: wgpu::Buffer,
+    view_uniform: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    /// Stands in for a LUT a pass writes while group 0 is bound.
+    placeholder: Lut,
+}
+
+/// The group 0 variants; see [`AtmospherePass::shared`].
+struct SharedGroups {
+    transmittance: wgpu::BindGroup,
+    multi_scattering: wgpu::BindGroup,
+    /// Index `i` binds exposure buffer `i` (D41).
+    full: [wgpu::BindGroup; 2],
+}
+
+/// Builds every group 0 variant with `exposure` at binding 5; the LUT passes never read it, so
+/// they bind the first buffer.
+fn shared_groups(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    inputs: &SharedInputs,
+    luts: &Luts,
+    exposure: [&wgpu::Buffer; 2],
+) -> SharedGroups {
+    let group = |label, transmittance: &wgpu::TextureView, multi, exposure: &wgpu::Buffer| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: inputs.atmosphere_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: inputs.view_uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&inputs.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(transmittance),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(multi),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: exposure.as_entire_binding(),
+                },
+            ],
+        })
+    };
+    let placeholder = &inputs.placeholder.view;
+    SharedGroups {
+        transmittance: group(
+            "atmosphere shared (transmittance pass)",
+            placeholder,
+            placeholder,
+            exposure[0],
+        ),
+        multi_scattering: group(
+            "atmosphere shared (multiple scattering pass)",
+            &luts.transmittance.view,
+            placeholder,
+            exposure[0],
+        ),
+        full: [0, 1].map(|i| {
+            group(
+                "atmosphere shared",
+                &luts.transmittance.view,
+                &luts.multi_scattering.view,
+                exposure[i],
+            )
+        }),
+    }
 }
 
 /// A LUT sampled with the filtering sampler of group 0.
@@ -556,13 +640,9 @@ fn lut_pipelines(
 }
 
 impl AtmospherePass {
-    /// The LUTs and their passes; `exposure` is the post pass's exposure buffer, bound in the
-    /// shared group 0 for every pass that writes the HDR target (D41).
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        _queue: &wgpu::Queue,
-        exposure: &wgpu::Buffer,
-    ) -> Self {
+    /// The LUTs and their passes. Group 0 binds a placeholder exposure buffer (a pre-exposure of
+    /// 1) until [`AtmospherePass::set_exposure_buffers`] hands it the post pass's pair (D41).
+    pub(crate) fn new(device: &wgpu::Device, _queue: &wgpu::Queue) -> Self {
         let atmosphere_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("atmosphere uniform"),
             size: size_of::<AtmosphereUniform>() as u64,
@@ -599,55 +679,24 @@ impl AtmospherePass {
                 true,
             ),
         };
-        let placeholder = Lut::new(device, "lut placeholder", [1, 1, 1], false);
         let layouts = layouts(device);
-
-        let shared = |label, transmittance: &wgpu::TextureView, multi: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &layouts.shared,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: atmosphere_uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: view_uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(transmittance),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(multi),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: exposure.as_entire_binding(),
-                    },
-                ],
-            })
+        let shared_inputs = SharedInputs {
+            atmosphere_uniform: atmosphere_uniform.clone(),
+            view_uniform: view_uniform.clone(),
+            sampler,
+            placeholder: Lut::new(device, "lut placeholder", [1, 1, 1], false),
         };
-        let shared_transmittance = shared(
-            "atmosphere shared (transmittance pass)",
-            &placeholder.view,
-            &placeholder.view,
-        );
-        let shared_multi_scattering = shared(
-            "atmosphere shared (multiple scattering pass)",
-            &luts.transmittance.view,
-            &placeholder.view,
-        );
-        let shared_full = shared(
-            "atmosphere shared",
-            &luts.transmittance.view,
-            &luts.multi_scattering.view,
+        let exposure = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("exposure placeholder"),
+            contents: bytemuck::bytes_of(&Exposure::INITIAL),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let shared = shared_groups(
+            device,
+            &layouts.shared,
+            &shared_inputs,
+            &luts,
+            [&exposure, &exposure],
         );
         let out = |label, layout: &wgpu::BindGroupLayout, entries: &[(u32, &Lut)]| {
             let entries: Vec<_> = entries
@@ -703,9 +752,8 @@ impl AtmospherePass {
             view_uniform,
             luts,
             layouts,
-            shared_transmittance,
-            shared_multi_scattering,
-            shared_full,
+            shared_inputs,
+            shared,
             out_transmittance,
             out_multi_scattering,
             out_sky_view,
@@ -713,6 +761,29 @@ impl AtmospherePass {
             pipelines,
             sky_sh,
         }
+    }
+
+    /// Prebuilds group 0 once per exposure buffer (D41): `exposure[i]` is the buffer the
+    /// exposure pass writes on frames of parity `i`. Called once with the post pass's pair; no
+    /// bind group is created per frame.
+    pub(crate) fn set_exposure_buffers(
+        &mut self,
+        device: &wgpu::Device,
+        exposure: [&wgpu::Buffer; 2],
+    ) {
+        self.shared = shared_groups(
+            device,
+            &self.layouts.shared,
+            &self.shared_inputs,
+            &self.luts,
+            exposure,
+        );
+    }
+
+    /// Group 0 for a pass of a frame of parity `parity` that reads the pre-exposure: the variant
+    /// binding the buffer the previous frame wrote, `1 - parity` (D41).
+    pub(crate) fn shared_full(&self, parity: usize) -> &wgpu::BindGroup {
+        &self.shared.full[1 - (parity & 1)]
     }
 
     /// The irradiance, sky view and aerial perspective LUTs, for the lighting's group 2.
@@ -793,7 +864,7 @@ impl AtmospherePass {
                 timestamp_writes: timer.compute_writes("transmittance lut"),
             });
             pass.set_pipeline(&self.pipelines.transmittance);
-            pass.set_bind_group(0, &self.shared_transmittance, &[]);
+            pass.set_bind_group(0, &self.shared.transmittance, &[]);
             pass.set_bind_group(1, &self.out_transmittance, &[]);
             pass.dispatch_workgroups(groups(tw, 8), groups(th, 8), 1);
             drop(pass);
@@ -804,7 +875,7 @@ impl AtmospherePass {
                 timestamp_writes: timer.compute_writes("multiple scattering lut"),
             });
             pass.set_pipeline(&self.pipelines.multi_scattering);
-            pass.set_bind_group(0, &self.shared_multi_scattering, &[]);
+            pass.set_bind_group(0, &self.shared.multi_scattering, &[]);
             pass.set_bind_group(1, &self.out_multi_scattering, &[]);
             pass.dispatch_workgroups(MULTI_SCATTERING_SIZE, MULTI_SCATTERING_SIZE, 1);
             drop(pass);
@@ -817,7 +888,7 @@ impl AtmospherePass {
             timestamp_writes: timer.compute_writes("sky view lut"),
         });
         pass.set_pipeline(&self.pipelines.sky_view);
-        pass.set_bind_group(0, &self.shared_full, &[]);
+        pass.set_bind_group(0, &self.shared.full[0], &[]);
         pass.set_bind_group(1, &self.out_sky_view, &[]);
         pass.dispatch_workgroups(groups(sw, 8), groups(sh, 8), 1);
         drop(pass);
@@ -827,7 +898,7 @@ impl AtmospherePass {
             timestamp_writes: timer.compute_writes("aerial perspective lut"),
         });
         pass.set_pipeline(&self.pipelines.aerial);
-        pass.set_bind_group(0, &self.shared_full, &[]);
+        pass.set_bind_group(0, &self.shared.full[0], &[]);
         pass.set_bind_group(1, &self.out_aerial, &[]);
         pass.dispatch_workgroups(groups(AERIAL_SIZE, 8), groups(AERIAL_SIZE, 8), 1);
     }
@@ -1211,8 +1282,7 @@ pub(crate) mod tests {
             return;
         };
         let radius_m = 10_000.0_f32;
-        let post = PostPass::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
-        let mut pass = AtmospherePass::new(&device, &queue, post.exposure_buffer());
+        let mut pass = AtmospherePass::new(&device, &queue);
         pass.set_params(&AtmosphereParams::default(), f64::from(radius_m));
 
         let noon = frame_input(radius_m, 2.0, Vec3::Y, Vec3::X, 64, 64);
@@ -1343,8 +1413,7 @@ pub(crate) mod tests {
             eprintln!("no GPU adapter available, skipping atmosphere_luts_across_the_radius_range");
             return;
         };
-        let post = PostPass::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
-        let mut pass = AtmospherePass::new(&device, &queue, post.exposure_buffer());
+        let mut pass = AtmospherePass::new(&device, &queue);
         let [tw, th] = TRANSMITTANCE_SIZE.map(|x| x as usize);
         for radius_m in [1_000.0_f32, 50_000.0, 6_371_000.0] {
             pass.set_params(&AtmosphereParams::default(), f64::from(radius_m));
@@ -1529,7 +1598,8 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
         pub(crate) fn new(width: u32, height: u32) -> Option<Self> {
             let (device, queue) = headless_device(wgpu::Features::TIMESTAMP_QUERY)?;
             let post = PostPass::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
-            let atmosphere = AtmospherePass::new(&device, &queue, post.exposure_buffer());
+            let mut atmosphere = AtmospherePass::new(&device, &queue);
+            atmosphere.set_exposure_buffers(&device, post.exposure_buffers());
             let lighting = LightingPass::new(&device, &atmosphere);
             let water = WaterPass::new(&device, &queue, &atmosphere, &lighting);
             let shadow = ShadowPass::new(&device);
@@ -1713,6 +1783,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
                     water: &self.water,
                     stars: &self.stars,
                 },
+                0,
                 &mut self.timer,
             );
             self.post.encode_tonemap(

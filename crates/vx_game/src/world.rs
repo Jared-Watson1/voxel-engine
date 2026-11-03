@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use glam::{DVec3, IVec3, Vec3};
 use vx_core::{
-    Budgets, CHUNK_SIZE, CancelToken, JobSystem, LightingParams, PlanetParams, Priority, Stage,
-    StageStats, WorldConfig, WorldPos,
+    AtmosphereParams, Budgets, CHUNK_SIZE, CancelToken, JobSystem, LightingParams, PlanetParams,
+    Priority, Stage, StageStats, WorldConfig, WorldPos,
 };
 use vx_render::{ChunkPlacement, MATERIAL_TILE_M, MeshHandle, MeshUpload, Renderer};
 use vx_voxel::{
@@ -254,10 +254,17 @@ impl World {
         shapes_same_world(&self.config, &with_lod_levels_for_shell(*requested, shell))
     }
 
-    /// Takes a new lighting block (a `world.ron` change that keeps the world, see
-    /// [`World::config_matches`]).
-    pub fn set_lighting(&mut self, lighting: LightingParams) {
+    /// True when `requested` gives this world's terrain: equal but for the atmosphere
+    /// ([`same_terrain`]).
+    pub fn planet_matches(&self, requested: &PlanetParams) -> bool {
+        same_terrain(&self.planet, requested)
+    }
+
+    /// Takes a new lighting block and atmosphere, the parts of the configuration that change only
+    /// how the world is drawn ([`World::config_matches`], [`World::planet_matches`]).
+    pub fn set_look(&mut self, lighting: LightingParams, atmosphere: AtmosphereParams) {
         self.config.lighting = lighting;
+        self.planet.atmosphere = atmosphere;
     }
 
     pub fn planet(&self) -> &PlanetParams {
@@ -965,6 +972,15 @@ fn shapes_same_world(current: &WorldConfig, requested: &WorldConfig) -> bool {
     } == *current
 }
 
+/// Whether `requested` gives the same terrain as `current`: every field but the atmosphere, which
+/// changes only how the planet is lit, so an atmosphere edit in `system.ron` never rebuilds it.
+fn same_terrain(current: &PlanetParams, requested: &PlanetParams) -> bool {
+    PlanetParams {
+        atmosphere: current.atmosphere,
+        ..*requested
+    } == *current
+}
+
 /// Roots the octree would start from: the top level keys whose box intersects the shell radii.
 fn root_count(config: &WorldConfig, shell_m: (f64, f64)) -> usize {
     let params = LodParams::new(config, shell_m);
@@ -1057,6 +1073,25 @@ mod tests {
             ..lighting
         };
         assert!(!shapes_same_world(&current, &both));
+    }
+
+    #[test]
+    fn an_atmosphere_change_keeps_the_terrain_and_any_other_change_does_not() {
+        let current = PlanetParams::default();
+        let mut sky = current;
+        sky.atmosphere.mie_tint = [1.0, 0.8, 0.6];
+        sky.atmosphere.night_radiance = [1.0e-6; 3];
+        sky.atmosphere.height_fraction = 0.2;
+        assert!(same_terrain(&current, &sky));
+        assert!(same_terrain(&current, &current));
+        let mut terrain = sky;
+        terrain.terrain.biome_band_c = 2.0;
+        assert!(!same_terrain(&current, &terrain));
+        let radius = PlanetParams {
+            radius_km: 10.0,
+            ..current
+        };
+        assert!(!same_terrain(&current, &radius));
     }
 
     /// The GPU's arithmetic for one vertex: local position times the chunk's voxel size, plus the

@@ -1305,8 +1305,13 @@ impl Running {
             self.sky = Some(sky);
         }
         if let Some(mut old) = self.world.take() {
-            if old.config_matches(&config) && *old.planet() == planet {
-                old.set_lighting(config.lighting);
+            if old.config_matches(&config) && old.planet_matches(&planet) {
+                // Lighting and atmosphere edits change only how the world is drawn.
+                if old.planet().atmosphere != planet.atmosphere {
+                    self.renderer
+                        .set_atmosphere(&planet.atmosphere, planet.radius_m());
+                }
+                old.set_look(config.lighting, planet.atmosphere);
                 self.world = Some(old);
                 return;
             }

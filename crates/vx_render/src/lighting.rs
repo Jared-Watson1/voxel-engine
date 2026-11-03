@@ -314,7 +314,9 @@ impl LightingPass {
     }
 
     /// Lights the G-buffer into `targets.hdr`, building groups 2 and 3 when their resources
-    /// changed.
+    /// changed. `parity` is the frame's parity; group 0 then carries the exposure buffer the
+    /// previous frame wrote ([`AtmospherePass::shared_full`], D41).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
         &mut self,
         device: &wgpu::Device,
@@ -322,6 +324,7 @@ impl LightingPass {
         targets: &FrameTargets,
         atmosphere: &AtmospherePass,
         resources: &LightResources,
+        parity: usize,
         timer: &mut GpuTimer,
     ) {
         profiling::scope!("lighting pass");
@@ -398,7 +401,7 @@ impl LightingPass {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &atmosphere.shared_full, &[]);
+        pass.set_bind_group(0, atmosphere.shared_full(parity), &[]);
         pass.set_bind_group(2, inputs, &[]);
         pass.set_bind_group(3, lights, &[]);
         pass.draw(0..3, 0..1);

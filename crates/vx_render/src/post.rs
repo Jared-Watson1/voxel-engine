@@ -12,12 +12,12 @@
 //! `tests::pbr_neutral_keeps_reference_colours` records the comparison.
 //!
 //! M4 (D41) adds, in this order after the lighting: bloom (`bloom.wgsl`), the histogram auto
-//! exposure (`exposure.wgsl`) writing the [`Exposure`] buffer every HDR pass reads its
-//! pre-exposure from (group 0 binding 5 of the atmosphere's shared group), then the tonemap.
-//! Interface commit: the bloom and exposure passes are encoded as no-ops, both shaders are
-//! compiled at startup and on hot reload but used by no pipeline yet, the buffer holds a
-//! pre-exposure of 1, and [`ExposureControl::Auto`] behaves as a fixed exposure at its bias
-//! (todo, workstream P).
+//! exposure (`exposure.wgsl`) writing the [`Exposure`] buffers every HDR pass reads its
+//! pre-exposure from (group 0 binding 5 of the atmosphere's shared group, by frame parity), then
+//! the tonemap. Interface commit: the bloom and exposure passes are encoded as no-ops, both
+//! shaders are compiled at startup and on hot reload but used by no pipeline yet, both buffers
+//! hold a pre-exposure of 1, and [`ExposureControl::Auto`] behaves as a fixed exposure at its
+//! bias (todo, workstream P).
 
 use std::borrow::Cow;
 
@@ -68,12 +68,14 @@ impl ExposureControl {
 /// Matches `struct Exposure` in `assets/shaders/atmosphere.wgsl` and `exposure.wgsl`
 /// (engineering rule 9): the exposure buffer at group 0 binding 5 (D41).
 ///
-/// Frame parity (D41): workstream P owns two buffers of this layout. The exposure pass of frame
-/// N writes the buffer of parity N; the lighting of frame N reads `pre` from the buffer of
-/// parity N - 1, so the post pass rebuilds the bind group that carries binding 5 each frame to
-/// point at that buffer; the tonemap scales by the ratio of the two. This struct's layout and the
-/// lighting's read of `exposure.pre` never change. The interface commit holds one buffer with a
-/// `pre` of 1.
+/// Frame parity (D41): the post pass owns two buffers of this layout
+/// ([`PostPass::exposure_buffers`]), and the renderer counts frames. On a frame of parity `N`
+/// the exposure pass writes buffer `N`, and the lighting (and the water pass until it folds
+/// into the lighting) reads `pre` from buffer `N - 1` (that is `1 - N`) through the group 0
+/// variant [`crate::atmosphere::AtmospherePass::shared_full`] selects; the tonemap scales by the
+/// ratio of the two. Both variants are built once, so no bind group is created per frame. This
+/// struct's layout and the lighting's read of `exposure.pre` never change. Until workstream P
+/// writes them, both buffers hold [`Exposure::INITIAL`].
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct Exposure {
@@ -88,6 +90,16 @@ pub(crate) struct Exposure {
 }
 
 const _: () = assert!(size_of::<Exposure>() == 1036);
+
+impl Exposure {
+    /// A pre-exposure of 1 at 0 EV with an empty histogram: the frame of an unexposed HDR target.
+    pub(crate) const INITIAL: Self = Self {
+        pre: 1.0,
+        ev: 0.0,
+        target_ev: 0.0,
+        histogram: [0; 256],
+    };
+}
 
 /// Matches `struct Tonemap` in `assets/shaders/tonemap.wgsl` (engineering rule 9).
 #[repr(C)]
@@ -107,8 +119,9 @@ pub(crate) struct PostPass {
     target_format: wgpu::TextureFormat,
     /// Bind group per [`HdrSource`], rebuilt when the targets are recreated.
     bind_groups: [Option<(u64, wgpu::BindGroup)>; 2],
-    /// [`Exposure`], bound by the atmosphere's shared group 0 at binding 5.
-    exposure: wgpu::Buffer,
+    /// The two [`Exposure`] buffers by frame parity, bound by the atmosphere's shared group 0 at
+    /// binding 5.
+    exposure: [wgpu::Buffer; 2],
 }
 
 /// The HDR target the tonemap reads: the lighting pass's, or on frames where the water pass ran
@@ -148,17 +161,14 @@ impl PostPass {
             .expect("the built in bloom shader must compile");
         check_shader(device, "exposure.wgsl", EXPOSURE_WGSL)
             .expect("the built in exposure shader must compile");
-        let exposure = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("exposure"),
-            contents: bytemuck::bytes_of(&Exposure {
-                pre: 1.0,
-                ev: 0.0,
-                target_ev: 0.0,
-                histogram: [0; 256],
-            }),
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
+        let exposure = ["exposure (even frames)", "exposure (odd frames)"].map(|label| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::bytes_of(&Exposure::INITIAL),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            })
         });
         Self {
             uniform,
@@ -171,9 +181,10 @@ impl PostPass {
         }
     }
 
-    /// The [`Exposure`] buffer, for the atmosphere's shared group 0.
-    pub(crate) fn exposure_buffer(&self) -> &wgpu::Buffer {
-        &self.exposure
+    /// The [`Exposure`] buffers, index `i` written on frames of parity `i`, for the atmosphere's
+    /// shared group 0 ([`crate::atmosphere::AtmospherePass::set_exposure_buffers`]).
+    pub(crate) fn exposure_buffers(&self) -> [&wgpu::Buffer; 2] {
+        [&self.exposure[0], &self.exposure[1]]
     }
 
     pub(crate) fn reload(&mut self, device: &wgpu::Device, source: &str) -> Result<(), String> {
@@ -228,13 +239,14 @@ impl PostPass {
     ) {
     }
 
-    /// The histogram and the adaptation into the [`Exposure`] buffer, timed as `"exposure"`
-    /// (D41). Interface commit: a no-op slot (todo, workstream P).
+    /// The histogram and the adaptation into exposure buffer `parity` (the frame's parity), timed
+    /// as `"exposure"` (D41). Interface commit: a no-op slot (todo, workstream P).
     pub(crate) fn encode_exposure(
         &mut self,
         _device: &wgpu::Device,
         _encoder: &mut wgpu::CommandEncoder,
         _targets: &FrameTargets,
+        _parity: usize,
         _timer: &mut GpuTimer,
     ) {
     }
@@ -249,10 +261,13 @@ impl PostPass {
         target: &wgpu::TextureView,
         timer: &mut GpuTimer,
     ) {
-        self.encode_tonemap_from(device, encoder, targets, HdrSource::Lit, target, timer);
+        self.encode_tonemap_from(device, encoder, targets, HdrSource::Lit, target, 0, timer);
     }
 
-    /// Tonemaps the HDR target `source` names into `target`.
+    /// Tonemaps the HDR target `source` names into `target`. `parity` is the frame's parity, so
+    /// the tonemap can find this frame's exposure buffer and the previous frame's (unused at the
+    /// interface commit, workstream P).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_tonemap_from(
         &mut self,
         device: &wgpu::Device,
@@ -260,6 +275,7 @@ impl PostPass {
         targets: &FrameTargets,
         source: HdrSource,
         target: &wgpu::TextureView,
+        _parity: usize,
         timer: &mut GpuTimer,
     ) {
         profiling::scope!("tonemap pass");
