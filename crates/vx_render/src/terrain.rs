@@ -46,11 +46,13 @@ pub struct FrameUniform {
     /// xyz: planet centre relative to the camera. w: occluder radius, 0 to disable the horizon
     /// test.
     pub planet: [f32; 4],
+    /// Chunk table slots the cull pass visits.
     pub slot_count: u32,
     /// Always 0. The vertex shader ORs it into the bits of every intermediate of the secondary
     /// position so Metal's fast math cannot fuse or reorder that arithmetic: a uniform is a value
     /// the shader compiler cannot fold (D22).
     pub zero: u32,
+    /// Pads the struct to 208 bytes. Always 0.
     pub padding: [u32; 2],
 }
 
@@ -62,6 +64,8 @@ const _: () = assert!(std::mem::offset_of!(FrameUniform, slot_count) == 192);
 const _: () = assert!(std::mem::offset_of!(FrameUniform, zero) == 196);
 
 impl FrameUniform {
+    /// The uniform for one frame: the matrix, its frustum planes, the camera offset and the planet
+    /// occluder, with `slot_count` chunk table slots to cull.
     pub fn new(
         view_proj: Mat4,
         camera_offset_m: Vec3,

@@ -2,7 +2,7 @@
 //! the lighting pass shares.
 //!
 //! The curve is Khronos PBR Neutral (Khronos 3D Commerce, 2024,
-//! https://github.com/KhronosGroup/ToneMapping): an identity with a small toe below the shoulder,
+//! <https://github.com/KhronosGroup/ToneMapping>): an identity with a small toe below the shoulder,
 //! so a lit albedo reaches the screen with its authored hue and saturation, and a hue preserving
 //! shoulder that desaturates only highlights towards white. On colours sampled from the
 //! reference images (Lay of the Land), at their own brightness and twice it, PBR Neutral keeps at

@@ -778,6 +778,8 @@ impl CarveSegment {
 }
 
 impl PlanetSampler {
+    /// A sampler for `seed` and `params` over `atlas` with the default tile cache capacity.
+    /// `base_voxel_size_m` is the voxel size of level 0 in metres.
     pub fn new(
         seed: u64,
         params: &PlanetParams,
@@ -838,18 +840,22 @@ impl PlanetSampler {
         }
     }
 
+    /// The seed the world is generated from.
     pub fn seed(&self) -> u64 {
         self.seed
     }
 
+    /// The planet parameters the sampler was built with.
     pub fn params(&self) -> &PlanetParams {
         &self.params
     }
 
+    /// Voxel size of level 0 in metres.
     pub fn base_voxel_size_m(&self) -> f64 {
         self.base_voxel_size_m
     }
 
+    /// The planet atlas the node function reads (D32).
     pub fn atlas(&self) -> &Arc<PlanetAtlas> {
         &self.atlas
     }
@@ -867,6 +873,7 @@ impl PlanetSampler {
         self.classify(key) == ChunkClass::Surface
     }
 
+    /// Planet mean radius in metres.
     pub fn radius_m(&self) -> f64 {
         self.radius_m
     }
@@ -1037,6 +1044,7 @@ impl PlanetSampler {
         self.cache.clear();
     }
 
+    /// Hit and miss counters of the shared height tile cache since the last clear.
     pub fn height_cache_stats(&self) -> HeightCacheStats {
         self.cache.stats()
     }

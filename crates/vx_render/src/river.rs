@@ -71,9 +71,13 @@ pub struct RiverMeshHandle(pub u32);
 /// meshes drawn by the last frame's river depth pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RiverStats {
+    /// Resident river meshes.
     pub meshes: usize,
+    /// Bytes of the river vertex pool in use.
     pub vertex_bytes: usize,
+    /// Bytes of the river index pool in use.
     pub index_bytes: usize,
+    /// Meshes drawn by the last river depth pass.
     pub drawn_last_frame: usize,
 }
 

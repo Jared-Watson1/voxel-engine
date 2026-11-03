@@ -55,17 +55,26 @@ pub struct AtlasKey(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum AtlasStage {
+    /// Plate assignment on the sphere graph.
     Plates = 0,
+    /// Crust, hardness and the uplift rate at plate boundaries and hotspots.
     Uplift,
+    /// Implicit stream power erosion of the uplifted crust.
     Erosion,
+    /// Priority flood lakes, drainage, traced rivers and the roughness channel.
     Drainage,
+    /// Temperature, moisture and the distance to the coast.
     Climate,
+    /// Biome classification from elevation, temperature and moisture.
     Biomes,
+    /// Mips, bounds, river cell lists and the GPU water levels.
     Finishing,
+    /// The atlas is complete.
     Done,
 }
 
 impl AtlasStage {
+    /// Every stage in build order.
     pub const ALL: [Self; 8] = [
         Self::Plates,
         Self::Uplift,
@@ -77,6 +86,7 @@ impl AtlasStage {
         Self::Done,
     ];
 
+    /// Lower case stage name for the HUD and logs.
     pub fn name(self) -> &'static str {
         match self {
             Self::Plates => "plates",
@@ -103,6 +113,7 @@ pub struct AtlasProgress {
 }
 
 impl AtlasProgress {
+    /// The stage being built.
     pub fn stage(&self) -> AtlasStage {
         AtlasStage::from_u8(self.stage.load(Ordering::Relaxed))
     }
@@ -112,6 +123,7 @@ impl AtlasProgress {
         self.percent.load(Ordering::Relaxed)
     }
 
+    /// Records the stage and its percent (clamped to 100). Called by the build thread.
     pub fn set(&self, stage: AtlasStage, percent: u8) {
         self.percent.store(percent.min(100), Ordering::Relaxed);
         self.stage.store(stage as u8, Ordering::Relaxed);
@@ -123,6 +135,7 @@ impl AtlasProgress {
 pub struct AtlasReport {
     /// Loaded from the disk cache rather than built.
     pub cached: bool,
+    /// Wall time of the load or the build in milliseconds.
     pub total_ms: f64,
     /// Build stages and their wall times; empty when loaded.
     pub stage_ms: Vec<(AtlasStage, f64)>,
@@ -135,9 +148,13 @@ pub struct AtlasStats {
     pub land_fraction: f64,
     /// Connected land components covering over 1 % of the surface.
     pub continents: usize,
+    /// Rivers traced from a source to the sea, a lake or a confluence.
     pub rivers: usize,
+    /// Standing water bodies other than the ocean.
     pub lakes: usize,
+    /// Lowest node elevation in metres relative to the sea level.
     pub min_elevation_m: f64,
+    /// Highest node elevation in metres relative to the sea level.
     pub max_elevation_m: f64,
     /// Share of the nodes in each biome, indexed by `Biome as usize`.
     pub biome_fractions: [f64; Biome::COUNT],
@@ -147,20 +164,32 @@ pub struct AtlasStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Biome {
+    /// Nodes at or under the sea level.
     Ocean = 0,
+    /// Ice cap: the temperature reduced to the sea level is under the snow temperature.
     Ice,
+    /// Cold, treeless land: just above the snow temperature, or cool and dry.
     Tundra,
+    /// Cool land with enough moisture for coniferous forest.
     Boreal,
+    /// Mild, moist land with broadleaf forest.
     Temperate,
+    /// Mild land with moisture for grass but not for forest.
     Grassland,
+    /// Dry land, mild or hot.
     Desert,
+    /// Hot land with moderate moisture.
     Savanna,
+    /// Hot, wet land with rainforest.
     Tropical,
+    /// Cold land that is cold mainly because of its elevation.
     Alpine,
 }
 
 impl Biome {
+    /// Number of biomes.
     pub const COUNT: usize = 10;
+    /// Every biome in id order.
     pub const ALL: [Self; Self::COUNT] = [
         Self::Ocean,
         Self::Ice,
@@ -174,6 +203,7 @@ impl Biome {
         Self::Alpine,
     ];
 
+    /// The biome stored as `v`; an unknown value reads as [`Biome::Ocean`].
     pub fn from_u8(v: u8) -> Self {
         Self::ALL
             .get(usize::from(v))
@@ -181,6 +211,7 @@ impl Biome {
             .unwrap_or(Self::Ocean)
     }
 
+    /// Lower case name for the viewer and logs.
     pub fn name(self) -> &'static str {
         match self {
             Self::Ocean => "ocean",
@@ -220,36 +251,50 @@ pub enum AtlasChannel {
 /// Every channel interpolated at one direction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AtlasSample {
+    /// Metres relative to the sea level, interpolated.
     pub elevation_m: f64,
+    /// Water level of the nearest node in metres relative to the sea level, [`PlanetAtlas::NO_WATER`] as `f64` where there is none.
     pub water_level_m: f64,
+    /// 0 (plains) to 1 (mountains), interpolated.
     pub roughness: f64,
+    /// Rock hardness, 0 to 1, interpolated.
     pub hardness: f64,
+    /// Annual mean temperature in degrees Celsius at the node elevation, interpolated.
     pub temperature_c: f64,
+    /// 0 (dry) to 1 (saturated), interpolated.
     pub moisture: f64,
+    /// Biome of the nearest node.
     pub biome: Biome,
+    /// Metres to the nearest ocean node, never negative.
     pub coast_distance_m: f64,
 }
 
 /// One river, from its source to the sea, a lake or a confluence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct River {
+    /// Points from the source downstream.
     pub points: Vec<RiverPoint>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+/// One point of a river centre line.
 pub struct RiverPoint {
     /// Unit direction of the point.
     pub dir: DVec3,
     /// Water surface level, metres relative to the sea level; non increasing downstream.
     pub level_m: f32,
+    /// Width of the water surface in metres.
     pub width_m: f32,
+    /// Depth of the channel under the water surface in metres.
     pub depth_m: f32,
 }
 
 /// The segment from `points[from]` to `points[from + 1]` of river `river`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RiverSegment {
+    /// Index of the river in [`PlanetAtlas::rivers`].
     pub river: u32,
+    /// Index of the first point of the segment in the river `points`.
     pub from: u32,
 }
 
@@ -312,6 +357,7 @@ impl PlanetAtlas {
         file::cache_key(seed, params)
     }
 
+    /// Writes the cache file format (a header, a channel table and the raw channel arrays with a checksum) to `writer`.
     pub fn write_to(&self, writer: &mut impl Write) -> std::io::Result<()> {
         file::write_to(self, writer)
     }
@@ -338,14 +384,17 @@ impl PlanetAtlas {
         file::default_cache_dir()
     }
 
+    /// The key the atlas was built for.
     pub fn key(&self) -> AtlasKey {
         self.key
     }
 
+    /// Planet mean radius in metres.
     pub fn radius_m(&self) -> f64 {
         self.radius_m
     }
 
+    /// Cells per face edge of mip 0; the grids hold one more node per edge.
     pub fn cells_per_face(&self) -> u32 {
         self.cells
     }
@@ -423,6 +472,7 @@ impl PlanetAtlas {
         f64::from(self.water_level.nearest(face, x, y))
     }
 
+    /// Biome of the node nearest to the unit direction `dir`.
     pub fn biome_at(&self, dir: DVec3) -> Biome {
         let (face, x, y) = locate(dir);
         let (i, j) = self.elevation.nearest_node(x, y);
@@ -447,6 +497,7 @@ impl PlanetAtlas {
         }
     }
 
+    /// Every river, indexed by [`RiverSegment::river`].
     pub fn rivers(&self) -> &[River] {
         &self.rivers
     }
@@ -634,6 +685,7 @@ impl PlanetAtlas {
         best.1
     }
 
+    /// Summary statistics over the nodes, computed on each call.
     pub fn stats(&self) -> AtlasStats {
         let identity = pyramid::NodeIdentity::new(self.cells);
         let total = identity.vertex_count();

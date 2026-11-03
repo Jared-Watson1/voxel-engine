@@ -2,7 +2,7 @@
 //!
 //! A river segment's centreline is the Catmull-Rom spline through the river's points (the end
 //! points reflected at the source and the mouth), normalised onto the unit sphere and sampled at
-//! up to [`MAX_PIECES`] points per segment, so the chord between two samples departs from the
+//! up to `MAX_PIECES` points per segment, so the chord between two samples departs from the
 //! spline by about an eighth of the river's width at most. The planet sampler carves the channel
 //! around that polyline and [`river_tiles`] lays the water strip along the same polyline, at the
 //! same level and width, so the strip sits inside the channel by construction.
@@ -127,6 +127,7 @@ pub(crate) fn centreline(points: &[RiverPoint], from: usize, radius_m: f64) -> C
 /// unit downstream direction in the tile's tangent plane.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RiverVertex {
+    /// Metres from the tile origin in body fixed axes.
     pub position_m: [f32; 3],
     /// Downstream direction along the tile's east and north axes ([`RiverTile::axes`]).
     pub flow: [f32; 2],
@@ -137,7 +138,9 @@ pub struct RiverVertex {
 pub struct RiverTile {
     /// The tile centre's direction times the planet radius, body fixed metres.
     pub origin_m: DVec3,
+    /// Bound on the distance in metres from `origin_m` to every vertex.
     pub radius_m: f64,
+    /// Strip vertices, indexed by `indices`.
     pub vertices: Vec<RiverVertex>,
     /// Two counter clockwise triangles (seen from above) per strip piece.
     pub indices: Vec<u32>,

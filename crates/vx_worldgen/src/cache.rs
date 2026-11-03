@@ -46,13 +46,18 @@ impl TileKey {
     }
 }
 
-/// Counters since the last [`TileCache::clear`].
+/// Counters since the last clear of the cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HeightCacheStats {
+    /// Tiles resident now.
     pub resident_tiles: usize,
+    /// Tiles the cache holds at most.
     pub capacity_tiles: usize,
+    /// Lookups served from the cache.
     pub hits: u64,
+    /// Lookups that computed a tile.
     pub misses: u64,
+    /// Bytes of the resident tiles.
     pub resident_bytes: usize,
     /// Nodes per tile: `misses * tile_nodes` is the number of nodes computed.
     pub tile_nodes: usize,

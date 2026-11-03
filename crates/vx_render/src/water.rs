@@ -89,6 +89,7 @@ const GRAVITY_M_S2: f64 = 9.81;
 /// (millions of nodes); shared, not copied, by the renderer.
 #[derive(Debug, Clone)]
 pub struct WaterLevelMap {
+    /// Cells per face edge of the grid; every face holds `cells_per_face + 1` nodes per edge.
     pub cells_per_face: u32,
     /// `[level, depth allowance]` per node.
     pub nodes: Arc<[[f32; 2]]>,
