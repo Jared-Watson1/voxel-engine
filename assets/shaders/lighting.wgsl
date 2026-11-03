@@ -61,6 +61,18 @@ const SHARP_REFLECTION_BELOW: f32 = 0.2;
 const MEAN_REFLECTION_ABOVE: f32 = 0.7;
 // Below this luminance the sky SH counts as not written yet (zeros until the sky SH pass runs).
 const SH_MIN: f32 = 1.0e-12;
+// The sky SH holds the sky seen from the camera, which stands for the sky over the terrain only
+// while the camera is low: by 3 km over the 600 km planet a sideways normal reads twice the
+// ground's shape, by 20 km the irradiance from above turns negative in the L2 fit. The
+// directional shape fades into the hemisphere weighting between these fractions of the
+// atmosphere's height (D39).
+const DIRECTIONAL_SKY_BELOW: f32 = 0.02;
+const HEMISPHERE_SKY_ABOVE: f32 = 0.06;
+// Floor of the SH's horizontal irradiance as a share of its mean over the sphere, and the
+// largest shape, so no fit can divide by a value near zero. The ground's largest shape is about
+// 2 (a vertical face towards a low sun).
+const SH_HORIZONTAL_FLOOR: f32 = 0.1;
+const SHAPE_MAX: f32 = 4.0;
 
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
@@ -274,6 +286,9 @@ struct SkyFrame {
     lut_camera: vec3<f32>,
     // Whether the sky SH has been written (all zeros before the sky SH pass runs).
     sh: bool,
+    // Share of the sky SH's directional shape against the hemisphere weighting, 1 near the
+    // ground and 0 from `HEMISPHERE_SKY_ABOVE` up.
+    directional: f32,
     // Share of the sharp sky view LUT in the specular sky: the LUT holds the sky seen from the
     // camera, which stands for the sky over the surface while the camera is low.
     sharp: f32,
@@ -287,14 +302,16 @@ fn sky_frame(lut_camera: vec3<f32>) -> SkyFrame {
     out.sh = dot(sky_sh.coefficients[0].rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) > SH_MIN;
     let height = top_radius() - bottom_radius();
     let altitude = length(frame.camera.xyz) - bottom_radius();
+    out.directional = 1.0 - smoothstep(DIRECTIONAL_SKY_BELOW * height, HEMISPHERE_SKY_ABOVE * height, altitude);
     out.sharp = 1.0 - smoothstep(REFLECTION_LUT_BELOW * height, REFLECTION_MEAN_ABOVE * height, altitude);
     return out;
 }
 
 // Sky irradiance on surfaces facing unit `n` and `r` at a point whose up is `up`, per unit of
 // the irradiance on a horizontal surface there: the sky SH's shape `sh(d) / sh(up)` with the
-// pixel's frame rotated onto the camera's (so a distant point sees its own zenith), or before the
-// SH is written the hemisphere weighting `0.5 + 0.5 d.up` of M3.
+// pixel's frame rotated onto the camera's (so a distant point sees its own zenith), blended by
+// `sky.directional` into the hemisphere weighting `0.5 + 0.5 d.up` of M3, which is also the
+// shape before the SH is written.
 struct SkyShapes {
     n: vec3<f32>,
     r: vec3<f32>,
@@ -304,11 +321,12 @@ fn sky_shapes(n: vec3<f32>, r: vec3<f32>, up: vec3<f32>, sky: SkyFrame) -> SkySh
     var out: SkyShapes;
     out.n = vec3<f32>(0.5 + 0.5 * dot(n, up));
     out.r = vec3<f32>(0.5 + 0.5 * dot(r, up));
-    if sky.sh {
+    if sky.sh && sky.directional > 0.0 {
         let e = sh_irradiance3(rotate_onto(n, up, sky.up), rotate_onto(r, up, sky.up), sky.up);
-        let horizontal = max(e.c, vec3<f32>(SH_MIN));
-        out.n = max(e.a, vec3<f32>(0.0)) / horizontal;
-        out.r = max(e.b, vec3<f32>(0.0)) / horizontal;
+        let mean = sky_sh.coefficients[0].rgb * 0.282095;
+        let horizontal = max(e.c, max(SH_HORIZONTAL_FLOOR * mean, vec3<f32>(SH_MIN)));
+        out.n = mix(out.n, clamp(e.a / horizontal, vec3<f32>(0.0), vec3<f32>(SHAPE_MAX)), sky.directional);
+        out.r = mix(out.r, clamp(e.b / horizontal, vec3<f32>(0.0), vec3<f32>(SHAPE_MAX)), sky.directional);
     }
     return out;
 }

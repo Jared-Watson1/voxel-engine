@@ -140,8 +140,8 @@ fn the_sky_sh_of_a_constant_sky_is_flat() {
 }
 
 /// A real daytime sky: more irradiance from above than from below, about the sky irradiance
-/// LUT's value on a horizontal surface (the two integrate the same sky differently), and from
-/// orbit only the band 0 term, so the shape is flat.
+/// LUT's value on a horizontal surface (the two integrate the same sky differently), and finite
+/// coefficients from orbit.
 #[test]
 fn the_sky_sh_of_a_day_sky_is_brighter_from_above() {
     let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
@@ -199,13 +199,17 @@ fn the_sky_sh_of_a_day_sky_is_brighter_from_above() {
     );
     pass.set_params(&AtmosphereParams::default(), f64::from(radius_m));
 
+    // From orbit the coefficients are the camera's sky (the lighting uses the hemisphere
+    // weighting there instead, `the_sky_shape_stays_bounded_at_every_altitude`).
     let orbit = frame_input(radius_m, 1.5e6, sun, Vec3::NEG_Y, 64, 64);
     run_luts(&device, &queue, &mut pass, &orbit);
     let sh = read_sky_sh(&device, &queue, &pass);
     assert!(sh.coefficients[0][2] > 0.0);
-    for c in &sh.coefficients[1..] {
-        assert_eq!(c[..3], [0.0; 3], "only band 0 from orbit");
-    }
+    assert!(
+        sh.coefficients
+            .iter()
+            .all(|c| c.iter().all(|v| v.is_finite()))
+    );
 }
 
 /// Inputs of the lookup kernel, one per sample.

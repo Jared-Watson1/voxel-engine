@@ -1130,8 +1130,9 @@ impl AtmospherePass {
     /// (2, 1), (2, 2), the clamped cosine convolution included, so `sh_irradiance(c, n)` is the
     /// irradiance from the sky at the camera on a surface facing `n` in the renderer's units with
     /// the lights' illuminance applied (the second light added by its weight, D43). The
-    /// lighting takes the shape `sh(n) / sh(up)`. Above half the atmosphere's height the bands
-    /// above 0 fade out by the top, so from orbit the shape is 1.
+    /// lighting takes the shape `sh(n) / sh(up)` near the ground and blends it into the
+    /// hemisphere weighting a few kilometres up, where the camera's sky no longer stands for the
+    /// sky over the terrain (`sky_shapes` in lighting.wgsl).
     pub(crate) fn encode_sky_sh(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,

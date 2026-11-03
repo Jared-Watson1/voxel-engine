@@ -969,9 +969,10 @@ fn aerial_froxel(lut: texture_3d<f32>, uv: vec2<f32>, dir: vec3<f32>, distance: 
 // plus the second light's by its weight, D43). The sky is the sky view LUT at the camera over the
 // whole sphere: below the horizon it holds the air between the camera and the ground, not the
 // ground's reflection, which the lighting adds as its bounce term. The lighting reads the shape
-// `sh_irradiance(c, n) / sh_irradiance(c, up)` against the irradiance LUT at the pixel. Above
-// half the atmosphere's height the camera's sky stops standing for the sky over the terrain, so
-// the bands above 0 fade out by the top and the shape tends to 1.
+// `sh_irradiance(c, n) / sh_irradiance(c, up)` against the irradiance LUT at the pixel. The
+// camera's sky stands for the sky over the terrain only while the camera is low, so the lighting
+// blends the shape into the hemisphere weighting a few kilometres up (`sky_shapes`, D39); the
+// coefficients here are the camera's sky at every height.
 // ---------------------------------------------------------------------------------------------
 
 // The SH pass's group 1, clear of every other group 1 binding of the module: the sun's sky view
@@ -1135,7 +1136,7 @@ fn project_sky_sh_rows(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
 }
 
 // Second dispatch: one thread per coefficient sums the rows and applies the clamped cosine's
-// band factors, the bands above 0 faded out between half the atmosphere's height and its top.
+// band factors.
 @compute @workgroup_size(16, 1, 1)
 fn project_sky_sh(@builtin(local_invocation_index) index: u32) {
     if index >= 9u {
@@ -1145,15 +1146,11 @@ fn project_sky_sh(@builtin(local_invocation_index) index: u32) {
     for (var j = 0u; j < u32(SKY_VIEW_SIZE.y); j++) {
         sum += sky_sh_rows[j * 9u + index].xyz;
     }
-    let camera = lift_above_ground(frame.camera.xyz);
-    let altitude = length(camera) - bottom_radius();
-    let height = top_radius() - bottom_radius();
-    let directional = 1.0 - smoothstep(0.5 * height, height, altitude);
     var band = PI;
     if index >= 4u {
-        band = 0.25 * PI * directional;
+        band = 0.25 * PI;
     } else if index >= 1u {
-        band = 2.0 / 3.0 * PI * directional;
+        band = 2.0 / 3.0 * PI;
     }
     sky_sh_out.coefficients[index] = vec4<f32>(sum * band, 0.0);
 }

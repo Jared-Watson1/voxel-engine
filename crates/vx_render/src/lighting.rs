@@ -705,6 +705,7 @@ fn sh_probe() {
     sky.up = vec3<f32>(0.0, 0.0, 1.0);
     sky.lut_camera = vec3<f32>(0.0, 0.0, 1.0);
     sky.sh = true;
+    sky.directional = 1.0;
     sky.sharp = 0.0;
     let ups = array<vec3<f32>, 2>(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0));
     let ns = array<vec3<f32>, 4>(
@@ -736,6 +737,142 @@ fn sh_probe() {
                     value[3]
                 );
             }
+        }
+    }
+
+    /// The sky ambient's shape from the real sky SH at every camera height (D39): the camera's
+    /// sky stands for the sky over the terrain only near the ground, and higher up its L2 fit
+    /// reads several times the horizontal irradiance on a sideways normal (3 times at 6 km over
+    /// the 600 km planet) and a negative one on an upward normal (20 to 32 km), which lit the
+    /// terrain under a 28 km camera at over 1e10 times its radiance. With the fade of
+    /// `sky_frame` (its constants, the formula restated here) no normal reads more than 2.5
+    /// times the horizontal, at the 600 km design default and the 10 km planet, under a high
+    /// and a low sun; with the shape forced fully directional the guard still bounds it.
+    #[test]
+    fn the_sky_shape_stays_bounded_at_every_altitude() {
+        let Some((device, queue)) =
+            crate::atmosphere::tests::headless_device(wgpu::Features::empty())
+        else {
+            eprintln!(
+                "no GPU adapter available, skipping the_sky_shape_stays_bounded_at_every_altitude"
+            );
+            return;
+        };
+        use crate::atmosphere::tests::{frame_input, run_luts};
+        use glam::Vec3;
+        let mut normals = Vec::new();
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    if (x, y, z) != (0, 0, 0) {
+                        normals.push(Vec3::new(x as f32, y as f32, z as f32).normalize());
+                    }
+                }
+            }
+        }
+        let list = normals
+            .iter()
+            .map(|n| format!("vec3<f32>({:?}, {:?}, {:?})", n.x, n.y, n.z))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for radius_m in [600_000.0_f32, 10_000.0] {
+            let mut pass = crate::atmosphere::AtmospherePass::new(&device, &queue);
+            let params = vx_core::AtmosphereParams::default();
+            pass.set_params(&params, f64::from(radius_m));
+            let height_m = radius_m * params.height_fraction as f32;
+            for sun in [Vec3::Y, Vec3::new(0.95, 0.31, 0.0)] {
+                for fraction in [
+                    0.0005_f32, 0.02, 0.04, 0.06, 0.1, 0.33, 0.47, 0.53, 1.0, 2.0,
+                ] {
+                    let altitude_m = fraction * height_m;
+                    let frame = frame_input(radius_m, altitude_m, sun, Vec3::X, 64, 64);
+                    run_luts(&device, &queue, &mut pass, &frame);
+                    let coefficients = read_sky_sh(&device, &queue, pass.sky_sh_buffer());
+                    for forced in [false, true] {
+                        let directional = if forced {
+                            "1.0".to_string()
+                        } else {
+                            format!(
+                                "1.0 - smoothstep(DIRECTIONAL_SKY_BELOW * {height_m:?}, \
+                                 HEMISPHERE_SKY_ABOVE * {height_m:?}, {altitude_m:?})"
+                            )
+                        };
+                        let probe = format!(
+                            r"
+@group(1) @binding(7) var<storage, read_write> probe_out: array<vec4<f32>>;
+
+@compute @workgroup_size(1)
+fn shape_probe() {{
+    var sky: SkyFrame;
+    sky.up = vec3<f32>(0.0, 1.0, 0.0);
+    sky.lut_camera = sky.up;
+    sky.sh = true;
+    sky.directional = {directional};
+    sky.sharp = 0.0;
+    let ns = array<vec3<f32>, {count}>({list});
+    for (var i = 0u; i < {count}u; i++) {{
+        let shapes = sky_shapes(ns[i], ns[i], sky.up, sky);
+        probe_out[i] = vec4<f32>(shapes.n, sky.directional);
+    }}
+}}
+",
+                            count = normals.len()
+                        );
+                        let v = run_probe(
+                            &device,
+                            &queue,
+                            &probe,
+                            "shape_probe",
+                            Some(&coefficients),
+                            normals.len(),
+                        );
+                        let limit = if forced { 4.0 } else { 2.5 };
+                        for (n, value) in normals.iter().zip(&v) {
+                            for c in 0..3 {
+                                assert!(
+                                    value[c].is_finite() && (0.0..=limit).contains(&value[c]),
+                                    "radius {radius_m} m, sun {sun}, altitude {altitude_m} m, \
+                                     directional {}: shape {value:?} on the normal {n}",
+                                    value[3]
+                                );
+                            }
+                        }
+                        if !forced && fraction >= 0.06 {
+                            let up = v[normals.iter().position(|n| *n == Vec3::Y).unwrap()];
+                            assert!(
+                                value_is(up, 1.0),
+                                "the hemisphere weighting up high: {up:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        fn value_is(v: [f32; 4], x: f32) -> bool {
+            (0..3).all(|c| (v[c] - x).abs() < 1.0e-6)
+        }
+
+        fn read_sky_sh(
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            source: &wgpu::Buffer,
+        ) -> [[f32; 4]; 9] {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sky sh readback"),
+                size: source.size(),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.copy_buffer_to_buffer(source, 0, &buffer, 0, source.size());
+            queue.submit([encoder.finish()]);
+            buffer.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+            let data = buffer.get_mapped_range(..).expect("mapped");
+            bytemuck::pod_read_unaligned(&data[..144])
         }
     }
 }
