@@ -31,7 +31,7 @@ use vx_core::Budgets;
 
 use crate::atmosphere::{ATMOSPHERE_WGSL, AtmospherePass, LIGHTING_WGSL};
 use crate::timing::GpuTimer;
-use crate::{FrameInput, FrameTargets, HDR_FORMAT};
+use crate::{FrameInput, FrameTargets, HDR_FORMAT, texel_bytes};
 
 pub(crate) const WATER_WGSL: &str = include_str!("../../../assets/shaders/water.wgsl");
 
@@ -54,6 +54,19 @@ pub(crate) const WAVE_PATTERN_SIZE: u32 = 64;
 /// Filterable and storage writable without optional features, a quarter of the bandwidth of
 /// `Rgba32Float`; the pattern is scaled into the snorm range (`PATTERN_SCALE` in water.wgsl).
 const WAVE_PATTERN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Snorm;
+/// Format of the water level map texture: level and depth allowance per node.
+const LEVEL_MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+
+/// Nominal bytes of the 3D wave pattern texture (one mip).
+pub(crate) fn wave_pattern_bytes() -> usize {
+    (WAVE_PATTERN_SIZE as usize).pow(3) * texel_bytes(WAVE_PATTERN_FORMAT)
+}
+
+/// Nominal bytes of the level map texture for `cells` cells per face: six layers of
+/// `(cells + 1)^2` texels (one mip).
+pub(crate) fn level_map_bytes(cells: u32) -> usize {
+    6 * (cells as usize + 1).pow(2) * texel_bytes(LEVEL_MAP_FORMAT)
+}
 
 /// Mean and largest length of the pattern's sines in cycles per pattern period (3.5 to 6.5 in
 /// `pattern_cycles` of water.wgsl).
@@ -585,6 +598,12 @@ impl WaterPass {
         self.level_generation += 1;
     }
 
+    /// Nominal bytes of the level map texture currently bound (a placeholder of six texels until
+    /// the first [`WaterPass::set_level_map`]).
+    pub(crate) fn level_map_bytes(&self) -> usize {
+        level_map_bytes(self.level_cells)
+    }
+
     pub(crate) fn set_look(&mut self, look: &WaterLook) {
         self.look = *look;
         self.layers = wave_layers(look);
@@ -834,7 +853,7 @@ fn level_texture(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rg32Float,
+        format: LEVEL_MAP_FORMAT,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });

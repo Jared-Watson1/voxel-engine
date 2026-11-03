@@ -1076,11 +1076,21 @@ impl Running {
                 Budgets::UPLOAD_BYTES_PER_FRAME,
             ));
         }
-        let pool = self.renderer.pool_stats();
+        let memory = self.renderer.gpu_memory();
         uses.push(BudgetUse::bytes(
-            "gpu terrain",
-            pool.gpu_bytes(),
+            "gpu terrain memory",
+            memory.terrain_bytes,
             Budgets::GPU_TERRAIN_BYTES,
+        ));
+        uses.push(BudgetUse::bytes(
+            "gpu water memory",
+            memory.water.total(),
+            Budgets::GPU_WATER_BYTES,
+        ));
+        uses.push(BudgetUse::bytes(
+            "gpu frame targets",
+            memory.frame_target_bytes,
+            Budgets::GPU_FRAME_TARGET_BYTES,
         ));
         if let Some(c) = self.renderer.cull_stats() {
             uses.push(BudgetUse::count(
@@ -1387,6 +1397,7 @@ impl Running {
             workers: self.jobs.worker_count(),
             world: self.world.as_ref().map(|w| w.stats().clone()),
             pool: Some(self.renderer.pool_stats()),
+            gpu_memory: Some(self.renderer.gpu_memory()),
             cull: self.renderer.cull_stats(),
             budgets: self.budget_uses(self.samples.mean_cpu_ms()),
             atlas: self.atlas_stats.clone(),
@@ -1518,6 +1529,7 @@ impl Running {
         let config = self.world.as_ref().map(|w| *w.config());
         let stats = self.world.as_ref().map(|w| w.stats().clone());
         let pool = self.renderer.pool_stats();
+        let memory = self.renderer.gpu_memory();
         let cull = self.renderer.cull_stats().unwrap_or_default();
         let generate = self.jobs.stats(STAGE_GENERATE);
         let mesh = self.jobs.stats(STAGE_MESH);
@@ -1548,7 +1560,8 @@ impl Running {
              long_frames={} long_frame_cpu_ms_mean={:.1} long_frame_acquire_ms_mean={:.1} \
              walk_m={:.1} walk_grounded_pct={:.1} walk_penetration_m_max={:.3} \
              atlas_cells={} atlas_ms={:.0} atlas_cached={} gpu_water_ms_mean={:.3} \
-             gpu_water_ms_max={:.3} river_tiles={} river_tiles_drawn={}",
+             gpu_water_ms_max={:.3} river_tiles={} river_tiles_drawn={} gpu_water_mb={:.1} \
+             gpu_frame_targets_mb={:.1}",
             config.map_or(f64::NAN, |c| c.voxel_size_m),
             planet.map_or(f64::NAN, |p| p.radius_km),
             config.map_or(0, |c| c.lod_levels),
@@ -1629,6 +1642,8 @@ impl Running {
             self.peaks.gpu_water_ms_max,
             self.rivers.tile_count(),
             self.rivers.visible_count(),
+            memory.water.total() as f64 / 1.0e6,
+            memory.frame_target_bytes as f64 / 1.0e6,
         );
         println!("{line}");
     }

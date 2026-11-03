@@ -290,6 +290,49 @@ impl PoolStats {
     }
 }
 
+/// Nominal GPU bytes of the water system by part (D33), counted against
+/// [`Budgets::GPU_WATER_BYTES`]: textures at width times height times texel size with one mip
+/// and one sample, buffers at their allocated size. Capacity rather than occupancy, as in
+/// [`PoolStats::gpu_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WaterMemory {
+    /// River vertex and index pools; 0 until the first river mesh upload creates them.
+    pub river_pool_bytes: usize,
+    /// River placement storage buffer, which doubles with the mesh count.
+    pub river_placement_bytes: usize,
+    /// River depth target, screen sized.
+    pub river_depth_bytes: usize,
+    /// Water level map texture: six faces of `(cells + 1)^2` nodes of 8 bytes.
+    pub level_map_bytes: usize,
+    /// The 3D wave pattern texture.
+    pub wave_pattern_bytes: usize,
+}
+
+impl WaterMemory {
+    /// Sum of all parts.
+    pub fn total(&self) -> usize {
+        self.river_pool_bytes
+            + self.river_placement_bytes
+            + self.river_depth_bytes
+            + self.level_map_bytes
+            + self.wave_pattern_bytes
+    }
+}
+
+/// GPU bytes by budgeted group, from [`Renderer::gpu_memory`]. The groups do not overlap and
+/// leave out the atmosphere LUTs, the cull and readback buffers and egui.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuMemory {
+    /// Terrain pools, compacted index copy and material textures, against
+    /// [`Budgets::GPU_TERRAIN_BYTES`].
+    pub terrain_bytes: usize,
+    /// The water system, against [`Budgets::GPU_WATER_BYTES`].
+    pub water: WaterMemory,
+    /// G-buffer, depth and both HDR targets at the surface size, against
+    /// [`Budgets::GPU_FRAME_TARGET_BYTES`].
+    pub frame_target_bytes: usize,
+}
+
 /// Culling results read back from the GPU; `frames_old` says how stale they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CullStats {
@@ -531,7 +574,7 @@ impl Renderer {
             tracing::info!("no timestamp queries on this adapter; GPU pass timings disabled");
         }
 
-        Ok(Self {
+        let renderer = Self {
             surface,
             device,
             queue,
@@ -542,7 +585,9 @@ impl Renderer {
             egui,
             capture,
             info,
-        })
+        };
+        renderer.warn_if_over_budget("startup");
+        Ok(renderer)
     }
 
     pub fn info(&self) -> &GpuInfo {
@@ -561,6 +606,7 @@ impl Renderer {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
         self.passes.targets = FrameTargets::new(&self.device, width, height);
+        self.warn_if_over_budget("a resize");
     }
 
     /// Copies a packed mesh into the pools, writes its chunk table entry and returns its chunk
@@ -624,12 +670,38 @@ impl Renderer {
         self.passes.terrain.pool_stats()
     }
 
+    /// GPU bytes by budgeted group: terrain, water and frame targets.
+    pub fn gpu_memory(&self) -> GpuMemory {
+        self.passes.gpu_memory()
+    }
+
+    /// Warns when the water or frame target group is over its budget, after a change that can
+    /// grow it (the level map upload, a resize, startup).
+    fn warn_if_over_budget(&self, after: &str) {
+        let memory = self.gpu_memory();
+        for (group, bytes, budget) in [
+            ("water", memory.water.total(), Budgets::GPU_WATER_BYTES),
+            (
+                "frame target",
+                memory.frame_target_bytes,
+                Budgets::GPU_FRAME_TARGET_BYTES,
+            ),
+        ] {
+            if bytes > budget {
+                tracing::warn!(
+                    "GPU {group} memory {bytes} bytes exceeds the {budget} byte budget after {after}"
+                );
+            }
+        }
+    }
+
     /// Uploads the planet's water level map (six faces of `(cells + 1)^2` nodes, D33). Until
     /// called, no analytic water is drawn.
     pub fn set_water_level_map(&mut self, map: &WaterLevelMap) {
         self.passes
             .water
             .set_level_map(&self.device, &self.queue, map);
+        self.warn_if_over_budget("the water level map upload");
     }
 
     /// Replaces the water's colours, foam and waves (D33); [`WaterLook::default`] until called.
@@ -853,6 +925,22 @@ impl FramePasses {
         }
     }
 
+    /// See [`Renderer::gpu_memory`].
+    fn gpu_memory(&self) -> GpuMemory {
+        let (river_pool_bytes, river_placement_bytes) = self.river.memory_bytes();
+        GpuMemory {
+            terrain_bytes: self.terrain.pool_stats().gpu_bytes(),
+            water: WaterMemory {
+                river_pool_bytes,
+                river_placement_bytes,
+                river_depth_bytes: self.targets.river_depth_bytes(),
+                level_map_bytes: self.water.level_map_bytes(),
+                wave_pattern_bytes: water::wave_pattern_bytes(),
+            },
+            frame_target_bytes: self.targets.bytes(),
+        }
+    }
+
     /// See [`Renderer::reload_shader`]. The water pipeline includes `atmosphere.wgsl` and
     /// `lighting.wgsl`, so a reload of either rebuilds it too; when only that rebuild fails the
     /// other pass has its new pipelines and the water keeps its previous one.
@@ -995,7 +1083,44 @@ pub(crate) struct FrameTargets {
     pub(crate) size: (u32, u32),
 }
 
+/// Bytes of one texel of a format with a fixed texel size, as the budgets count textures.
+pub(crate) fn texel_bytes(format: wgpu::TextureFormat) -> usize {
+    format
+        .block_copy_size(None)
+        .expect("budgeted texture formats have a fixed texel size") as usize
+}
+
+/// Nominal bytes of a `width` by `height` target of `format` (one mip, one sample).
+fn target_bytes((width, height): (u32, u32), format: wgpu::TextureFormat) -> usize {
+    width as usize * height as usize * texel_bytes(format)
+}
+
+/// Nominal bytes of the G-buffer, depth and both HDR targets at `size`, the group of
+/// [`Budgets::GPU_FRAME_TARGET_BYTES`]. The river depth target is counted with the water.
+fn frame_target_bytes(size: (u32, u32)) -> usize {
+    [
+        GBUFFER_ALBEDO_FORMAT,
+        GBUFFER_NORMAL_FORMAT,
+        DEPTH_FORMAT,
+        HDR_FORMAT,
+        HDR_FORMAT,
+    ]
+    .into_iter()
+    .map(|format| target_bytes(size, format))
+    .sum()
+}
+
 impl FrameTargets {
+    /// See [`frame_target_bytes`].
+    fn bytes(&self) -> usize {
+        frame_target_bytes(self.size)
+    }
+
+    /// Nominal bytes of the river depth target, counted in [`Budgets::GPU_WATER_BYTES`].
+    fn river_depth_bytes(&self) -> usize {
+        target_bytes(self.size, DEPTH_FORMAT)
+    }
+
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
         let view = |label, format, extra: wgpu::TextureUsages| {
@@ -1191,5 +1316,103 @@ mod tests {
         assert!(sky[2] > sky[0], "sky is blue: {sky:?}");
         assert_ne!(quad, sky, "the terrain quad is drawn and lit");
         assert!(quad.iter().any(|&c| c > 20), "the quad is lit: {quad:?}");
+    }
+    /// The nominal sizes the budgets were chosen from (1920x1080, 512 cells per face, about
+    /// 9,600 river tiles in 16,384 placement slots).
+    #[test]
+    fn nominal_gpu_bytes_at_the_design_defaults_fit_their_budgets() {
+        let size = (1920, 1080);
+        let frame_targets = frame_target_bytes(size);
+        assert_eq!(frame_targets, 32 * 1920 * 1080);
+        assert_eq!(frame_targets, 66_355_200);
+        assert!(frame_targets <= Budgets::GPU_FRAME_TARGET_BYTES);
+
+        let water = WaterMemory {
+            river_pool_bytes: river::RIVER_VERTEX_POOL_BYTES + river::RIVER_INDEX_POOL_BYTES,
+            river_placement_bytes: 16_384 * 16,
+            river_depth_bytes: target_bytes(size, DEPTH_FORMAT),
+            level_map_bytes: water::level_map_bytes(512),
+            wave_pattern_bytes: water::wave_pattern_bytes(),
+        };
+        assert_eq!(water.river_pool_bytes, 50_331_648);
+        assert_eq!(water.river_depth_bytes, 8_294_400);
+        assert_eq!(water.level_map_bytes, 12_632_112);
+        assert_eq!(water.wave_pattern_bytes, 1_048_576);
+        assert_eq!(water.total(), 72_568_880);
+        assert!(water.total() <= Budgets::GPU_WATER_BYTES);
+        assert_eq!(water::level_map_bytes(0), 6 * 8, "the placeholder map");
+    }
+
+    /// The renderer's own accounting on a device: the groups at 1080p, the lazily created river
+    /// pools and the level map upload.
+    #[test]
+    fn gpu_memory_reports_every_group_headless() {
+        let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+            eprintln!("no GPU adapter available, skipping gpu_memory_reports_every_group_headless");
+            return;
+        };
+        let pools = TerrainPoolConfig {
+            vertex_bytes: 1 << 16,
+            index_bytes: 1 << 16,
+        };
+        let mut passes = FramePasses::new(
+            &device,
+            &queue,
+            (1920, 1080),
+            pools,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        );
+        let before = passes.gpu_memory();
+        assert_eq!(before.frame_target_bytes, 66_355_200);
+        assert_eq!(
+            before.terrain_bytes,
+            passes.terrain.pool_stats().gpu_bytes()
+        );
+        assert_eq!(
+            before.water.river_pool_bytes, 0,
+            "no pools before an upload"
+        );
+        assert_eq!(before.water.river_placement_bytes, 256 * 16);
+        assert_eq!(before.water.river_depth_bytes, 8_294_400);
+        assert_eq!(before.water.level_map_bytes, 48);
+        assert_eq!(before.water.wave_pattern_bytes, 1_048_576);
+
+        let vertex = RiverVertex {
+            position_m: [0.0; 3],
+            flow: [1.0, 0.0],
+            pad: [0.0; 3],
+        };
+        passes
+            .river
+            .upload_mesh(
+                &device,
+                &queue,
+                &[vertex; 3],
+                &[0, 1, 2],
+                RiverPlacement {
+                    offset_m: Vec3::ZERO,
+                    radius_m: 1.0,
+                    visible: false,
+                },
+            )
+            .expect("river upload");
+        let cells = 512;
+        let nodes = 6 * (cells as usize + 1).pow(2);
+        passes.water.set_level_map(
+            &device,
+            &queue,
+            &WaterLevelMap::new(cells, &vec![0.0; nodes], &vec![1.0; nodes]),
+        );
+        let after = passes.gpu_memory();
+        assert_eq!(
+            after.water.river_pool_bytes,
+            river::RIVER_VERTEX_POOL_BYTES + river::RIVER_INDEX_POOL_BYTES
+        );
+        assert_eq!(after.water.level_map_bytes, 12_632_112);
+        assert_eq!(
+            after.water.total(),
+            50_331_648 + 256 * 16 + 8_294_400 + 12_632_112 + 1_048_576
+        );
+        assert!(after.water.total() <= Budgets::GPU_WATER_BYTES);
     }
 }
