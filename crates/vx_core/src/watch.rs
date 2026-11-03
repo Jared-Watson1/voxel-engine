@@ -10,6 +10,7 @@ pub struct FileEvent {
     /// The path exactly as passed to [`FileWatcher::new`], so callers compare without touching the
     /// file system.
     pub path: PathBuf,
+    /// The new contents, or the read error.
     pub contents: std::io::Result<String>,
 }
 
@@ -25,6 +26,7 @@ pub struct FileWatcher {
 }
 
 impl FileWatcher {
+    /// Watches `files` through their parent directories. Fails when the platform watcher cannot start.
     pub fn new(files: &[PathBuf]) -> notify::Result<Self> {
         let watched: HashMap<PathBuf, PathBuf> =
             files.iter().map(|f| (canonical(f), f.clone())).collect();

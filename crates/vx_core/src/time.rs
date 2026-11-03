@@ -8,6 +8,8 @@ pub struct FixedStep {
 }
 
 impl FixedStep {
+    /// An accumulator of steps of `step_s` seconds, at most `max_steps_per_frame` per frame. Panics
+    /// when either is zero.
     pub fn new(step_s: f64, max_steps_per_frame: u32) -> Self {
         assert!(step_s > 0.0 && max_steps_per_frame > 0);
         Self {
@@ -17,6 +19,7 @@ impl FixedStep {
         }
     }
 
+    /// Length of one step in seconds.
     pub fn step_s(&self) -> f64 {
         self.step_s
     }

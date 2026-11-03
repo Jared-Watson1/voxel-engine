@@ -35,6 +35,7 @@ impl SampleBlock {
         }
     }
 
+    /// Octree level of the samples; 0 is the finest.
     pub fn level(&self) -> u8 {
         self.level
     }
@@ -49,10 +50,12 @@ impl SampleBlock {
         self.min + self.dims.as_ivec3() - IVec3::ONE
     }
 
+    /// Number of samples along each axis.
     pub fn dims(&self) -> UVec3 {
         self.dims
     }
 
+    /// Sample spacing in metres at the block level.
     pub fn voxel_size_m(&self) -> f64 {
         self.voxel_size_m
     }
@@ -72,10 +75,12 @@ impl SampleBlock {
         Some((l.x + self.dims.x * (l.y + self.dims.y * l.z)) as usize)
     }
 
+    /// The sample at world sample coordinate `world`, or `None` outside the block.
     pub fn get(&self, world: IVec3) -> Option<Voxel> {
         self.index(world).map(|i| self.voxels[i])
     }
 
+    /// Stores `voxel` at world sample coordinate `world`. Panics outside the block.
     pub fn set(&mut self, world: IVec3, voxel: Voxel) {
         let i = self
             .index(world)
@@ -83,10 +88,12 @@ impl SampleBlock {
         self.voxels[i] = voxel;
     }
 
+    /// All samples in the order of [`SampleBlock::index`].
     pub fn voxels(&self) -> &[Voxel] {
         &self.voxels
     }
 
+    /// All samples, writable, in the order of [`SampleBlock::index`].
     pub fn voxels_mut(&mut self) -> &mut [Voxel] {
         &mut self.voxels
     }

@@ -20,26 +20,35 @@ use crate::transvoxel::{
 /// a face's range only while that face's mask bit is set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackedMesh {
+    /// The chunk the mesh belongs to.
     pub key: ChunkKey,
+    /// The packed vertices.
     pub vertices: Vec<PackedVertex>,
+    /// Triangle indices into `vertices`: the regular range, then the transition ranges.
     pub indices: Vec<u32>,
+    /// Indices of the regular cells.
     pub regular_index_count: u32,
+    /// Indices of the transition cells of each face, in [`crate::Face`] order.
     pub transition_index_counts: [u32; 6],
 }
 
 impl PackedMesh {
+    /// Triangles over all ranges.
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
     }
 
+    /// Whether the mesh has no indices.
     pub fn is_empty(&self) -> bool {
         self.indices.is_empty()
     }
 
+    /// Bytes of the packed vertices.
     pub fn vertex_bytes(&self) -> usize {
         self.vertices.len() * std::mem::size_of::<PackedVertex>()
     }
 
+    /// Bytes of the indices.
     pub fn index_bytes(&self) -> usize {
         self.indices.len() * std::mem::size_of::<u32>()
     }

@@ -17,12 +17,15 @@ use serde::{Deserialize, Serialize};
 /// textbook `R3(node) R1(i) R3(w)` of a Z up frame with Z mapped to +Y and Y mapped to -Z.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OrbitElements {
+    /// Semi-major axis in metres.
     pub semi_major_axis_m: f64,
     /// 0 for a circle, below 1 for an ellipse.
     pub eccentricity: f64,
     /// Tilt of the orbit plane from the reference plane (the system XZ plane).
     pub inclination_rad: f64,
+    /// Longitude of the ascending node in radians.
     pub longitude_of_ascending_node_rad: f64,
+    /// Argument of the periapsis in radians.
     pub argument_of_periapsis_rad: f64,
     /// Mean anomaly at the system epoch (time 0).
     pub mean_anomaly_at_epoch_rad: f64,

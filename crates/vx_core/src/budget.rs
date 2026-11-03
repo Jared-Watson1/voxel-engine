@@ -55,14 +55,18 @@ impl Budgets {
 /// One measured value against its budget, for the overlay and the debug checks.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BudgetUse {
+    /// Name shown in the overlay. The monitor rate limits its warnings per name, so each budget needs its own.
     pub name: &'static str,
+    /// Measured value in the unit of `unit`.
     pub used: f64,
+    /// Limit in the unit of `unit`.
     pub budget: f64,
     /// Unit shown after the numbers, for example "ms" or "MB".
     pub unit: &'static str,
 }
 
 impl BudgetUse {
+    /// A time in milliseconds against a budget in milliseconds.
     pub fn ms(name: &'static str, used_ms: f64, budget_ms: f64) -> Self {
         Self {
             name,
@@ -82,6 +86,7 @@ impl BudgetUse {
         }
     }
 
+    /// A count (triangles, uploads) against a budget count, without a unit.
     pub fn count(name: &'static str, used: u64, budget: u64) -> Self {
         Self {
             name,
@@ -91,6 +96,7 @@ impl BudgetUse {
         }
     }
 
+    /// `used / budget`, or 0 for a budget of zero.
     pub fn fraction(&self) -> f64 {
         if self.budget > 0.0 {
             self.used / self.budget
@@ -99,6 +105,7 @@ impl BudgetUse {
         }
     }
 
+    /// Whether `used` is over the budget. A value exactly at the budget is within it.
     pub fn exceeded(&self) -> bool {
         self.used > self.budget
     }
@@ -116,6 +123,7 @@ pub struct BudgetMonitor {
 }
 
 impl BudgetMonitor {
+    /// A monitor that has logged nothing yet.
     pub fn new() -> Self {
         Self::default()
     }

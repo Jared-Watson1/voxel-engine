@@ -7,9 +7,13 @@ use vx_core::{CHUNK_SIZE, WorldConfig, WorldPos};
 /// Level 0 is the finest. The derived order sorts by level, then x, y and z.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChunkKey {
+    /// Octree level, 0 is the finest.
     pub level: u8,
+    /// Chunk coordinate along x at the key level.
     pub x: i32,
+    /// Chunk coordinate along y at the key level.
     pub y: i32,
+    /// Chunk coordinate along z at the key level.
     pub z: i32,
 }
 
@@ -18,15 +22,22 @@ pub struct ChunkKey {
 /// (D22).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Face {
+    /// The face towards negative x.
     LowX = 0,
+    /// The face towards positive x.
     HighX = 1,
+    /// The face towards negative y.
     LowY = 2,
+    /// The face towards positive y.
     HighY = 3,
+    /// The face towards negative z.
     LowZ = 4,
+    /// The face towards positive z.
     HighZ = 5,
 }
 
 impl Face {
+    /// All six faces in discriminant order.
     pub const ALL: [Self; 6] = [
         Self::LowX,
         Self::HighX,
@@ -41,14 +52,17 @@ impl Face {
         self as usize / 2
     }
 
+    /// Whether the face lies towards positive coordinates.
     pub const fn is_high(self) -> bool {
         self as usize % 2 == 1
     }
 
+    /// The bit of the face in a transition mask.
     pub const fn bit(self) -> u8 {
         1 << self as u8
     }
 
+    /// The face on the other side of the chunk.
     pub const fn opposite(self) -> Self {
         Self::ALL[self as usize ^ 1]
     }
@@ -67,10 +81,12 @@ impl ChunkKey {
         Self { level: 0, x, y, z }
     }
 
+    /// A key at an explicit level.
     pub const fn at_level(level: u8, x: i32, y: i32, z: i32) -> Self {
         Self { level, x, y, z }
     }
 
+    /// The chunk coordinates without the level.
     pub const fn as_ivec3(self) -> IVec3 {
         IVec3::new(self.x, self.y, self.z)
     }
@@ -118,6 +134,7 @@ impl ChunkKey {
         Self::at_level(level, f(position.m.x), f(position.m.y), f(position.m.z))
     }
 
+    /// The key shifted by whole chunks at the same level.
     pub fn offset(self, dx: i32, dy: i32, dz: i32) -> Self {
         Self::at_level(self.level, self.x + dx, self.y + dy, self.z + dz)
     }

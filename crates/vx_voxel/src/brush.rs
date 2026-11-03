@@ -8,18 +8,24 @@ use crate::key::ChunkKey;
 /// Shape of an edit in the body fixed frame, in metres.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BrushShape {
+    /// A ball.
     Sphere {
+        /// Centre in the body fixed frame.
         centre: WorldPos,
+        /// Radius in metres.
         radius_m: f64,
     },
     /// Axis aligned box from `min` to `max`.
     Box {
+        /// Corner with the smallest coordinates.
         min: WorldPos,
+        /// Corner with the largest coordinates.
         max: WorldPos,
     },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a brush changes the solid.
 pub enum BrushOp {
     /// Removes the shape from the solid: `d = max(d, -shape)`; samples that leave the solid become
     /// air.
@@ -33,7 +39,9 @@ pub enum BrushOp {
 /// [`Brush::affected_chunks`] keeps all apron copies of each sample equal (D16).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Brush {
+    /// The shape the operation uses.
     pub shape: BrushShape,
+    /// Whether the shape digs or places.
     pub op: BrushOp,
 }
 

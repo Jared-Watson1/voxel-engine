@@ -17,10 +17,15 @@ pub const DISTANCE_UNITS_PER_VOXEL: f32 = 32.0;
 pub struct Material(pub u8);
 
 impl Material {
+    /// Empty space, the material of every sample outside the solid.
     pub const AIR: Self = Self(0);
+    /// Rock: deep ground and steep slopes.
     pub const ROCK: Self = Self(1);
+    /// Soil under the grass.
     pub const SOIL: Self = Self(2);
+    /// Grass on gentle ground.
     pub const GRASS: Self = Self(3);
+    /// Beaches and the shallow sea floor.
     pub const SAND: Self = Self(4);
     /// Snow under the snow temperature (M2, M3).
     pub const SNOW: Self = Self(5);
@@ -44,6 +49,7 @@ impl Material {
     /// layers. Ids 13 to 15 stay free (D34).
     pub const COUNT: usize = 13;
 
+    /// Lower case name for logs and the overlay, `unknown` for an unassigned id.
     pub fn name(self) -> &'static str {
         match self {
             Self::AIR => "air",
@@ -69,16 +75,20 @@ impl Material {
 /// The material of a sample outside the solid is always [`Material::AIR`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Voxel {
+    /// Quantised signed distance, negative inside the solid, with [`DISTANCE_UNITS_PER_VOXEL`] units per voxel.
     pub distance: i8,
+    /// Material of the solid, air outside it.
     pub material: Material,
 }
 
 impl Voxel {
+    /// A sample far outside the solid.
     pub const AIR: Self = Self {
         distance: i8::MAX,
         material: Material::AIR,
     };
 
+    /// A sample deep inside the solid, made of `material`.
     pub const fn solid(material: Material) -> Self {
         Self {
             distance: -i8::MAX,
@@ -102,6 +112,7 @@ impl Voxel {
         f32::from(self.distance) / DISTANCE_UNITS_PER_VOXEL
     }
 
+    /// Whether the sample is inside the solid, that is its distance is negative.
     pub fn is_inside(self) -> bool {
         self.distance < 0
     }
@@ -111,6 +122,7 @@ impl Voxel {
         u16::from(self.distance as u8) | (u16::from(self.material.0) << 8)
     }
 
+    /// The inverse of [`Voxel::to_u16`].
     pub fn from_u16(v: u16) -> Self {
         Self {
             distance: (v & 0xFF) as u8 as i8,
@@ -142,10 +154,12 @@ impl Chunk {
         }
     }
 
+    /// An all air chunk for `key` with the voxel size of `config`.
     pub fn for_key(key: ChunkKey, config: &WorldConfig) -> Self {
         Self::new(key, config.voxel_size_m)
     }
 
+    /// The octree key of the chunk.
     pub fn key(&self) -> ChunkKey {
         self.key
     }
@@ -233,6 +247,7 @@ impl Chunk {
         self.voxels[Self::linear(Self::offset(x), Self::offset(y), Self::offset(z))]
     }
 
+    /// Stores the sample at grid coordinates in -1 to `CHUNK_SIZE + 1` inclusive.
     pub fn set(&mut self, x: isize, y: isize, z: isize, voxel: Voxel) {
         self.voxels[Self::linear(Self::offset(x), Self::offset(y), Self::offset(z))] = voxel;
     }
@@ -242,6 +257,7 @@ impl Chunk {
         &self.voxels
     }
 
+    /// All samples, writable, in the order of [`Chunk::samples`].
     pub fn samples_mut(&mut self) -> &mut [Voxel] {
         &mut self.voxels
     }

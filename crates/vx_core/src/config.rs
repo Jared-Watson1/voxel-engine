@@ -8,22 +8,38 @@ use serde::{Deserialize, Serialize};
 pub const CHUNK_SIZE: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
+/// Why a configuration could not be loaded, or a value is outside its supported range.
 pub enum ConfigError {
     #[error("reading {path}: {source}")]
+    /// The file could not be read.
     Io {
+        /// The path that was read.
         path: String,
         #[source]
+        /// The underlying I/O error.
         source: std::io::Error,
     },
     #[error("parsing world config: {0}")]
+    /// The RON text is malformed or does not match the fields.
     Parse(#[from] ron::error::SpannedError),
     #[error("{field} = {value} must be a power of two")]
-    NotPowerOfTwo { field: &'static str, value: f64 },
-    #[error("{field} = {value} is outside the supported range {min} to {max}")]
-    OutOfRange {
+    /// A value that must be a power of two is not.
+    NotPowerOfTwo {
+        /// Dotted name of the field.
         field: &'static str,
+        /// The rejected value.
         value: f64,
+    },
+    #[error("{field} = {value} is outside the supported range {min} to {max}")]
+    /// A value is outside the range supported for its field.
+    OutOfRange {
+        /// Dotted name of the field.
+        field: &'static str,
+        /// The rejected value.
+        value: f64,
+        /// Lower bound of the supported range.
         min: f64,
+        /// Upper bound of the supported range.
         max: f64,
     },
 }
@@ -89,6 +105,7 @@ pub struct PlanetParams {
     pub terrain: TerrainParams,
     /// The planet atlas pipeline (D31): plates, erosion, rivers, climate and biomes.
     pub atlas: AtlasParams,
+    /// Scattering atmosphere shape and coefficients (D25).
     pub atmosphere: AtmosphereParams,
 }
 
@@ -283,18 +300,30 @@ impl Default for AtlasParams {
 }
 
 impl AtlasParams {
+    /// Supported range of `cells_per_face`.
     pub const CELLS_PER_FACE_RANGE: RangeInclusive<u32> = 64..=2048;
+    /// Supported range of `plate_count`.
     pub const PLATE_COUNT_RANGE: RangeInclusive<u32> = 4..=64;
+    /// Supported range of `ocean_fraction`.
     pub const OCEAN_FRACTION_RANGE: RangeInclusive<f64> = 0.0..=0.95;
+    /// Supported range of `relief_m`.
     pub const RELIEF_RANGE_M: RangeInclusive<f64> = 100.0..=12_000.0;
+    /// Supported range of `ocean_depth_m`.
     pub const OCEAN_DEPTH_RANGE_M: RangeInclusive<f64> = 100.0..=10_000.0;
+    /// Supported range of `erosion_steps`.
     pub const EROSION_STEPS_RANGE: RangeInclusive<u32> = 0..=2000;
+    /// Supported range of `erosion_strength`.
     pub const UNIT_RANGE: RangeInclusive<f64> = 0.0..=1.0;
+    /// Supported range of `river_area_km2`.
     pub const RIVER_AREA_RANGE_KM2: RangeInclusive<f64> = 1.0e-4..=1.0e6;
+    /// Supported range of `equator_temperature_c`, `pole_temperature_c` and `snow_temperature_c`.
     pub const TEMPERATURE_RANGE_C: RangeInclusive<f64> = -150.0..=100.0;
+    /// Supported range of `lapse_rate_c_per_km`.
     pub const LAPSE_RATE_RANGE_C_PER_KM: RangeInclusive<f64> = 0.0..=20.0;
+    /// Supported range of `moisture_range_km`.
     pub const MOISTURE_RANGE_RANGE_KM: RangeInclusive<f64> = 1.0..=1.0e5;
 
+    /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let u32_range = |r: &RangeInclusive<u32>| f64::from(*r.start())..=f64::from(*r.end());
         check(
@@ -404,19 +433,32 @@ impl Default for TerrainParams {
 }
 
 impl TerrainParams {
+    /// Supported range of `relief_noise_m`.
     pub const AMPLITUDE_RANGE_M: RangeInclusive<f64> = 0.0..=5000.0;
+    /// Supported range of `wavelength_m`.
     pub const WAVELENGTH_RANGE_M: RangeInclusive<f64> = 16.0..=100_000.0;
+    /// Supported range of `octaves`.
     pub const OCTAVES_RANGE: RangeInclusive<u32> = 1..=12;
+    /// Supported range of `plains_roughness`.
     pub const UNIT_RANGE: RangeInclusive<f64> = 0.0..=1.0;
+    /// Supported range of `detail_amplitude_m`.
     pub const DETAIL_AMPLITUDE_RANGE_M: RangeInclusive<f64> = 0.0..=64.0;
+    /// Supported range of `detail_wavelength_m`.
     pub const DETAIL_WAVELENGTH_RANGE_M: RangeInclusive<f64> = 1.0..=1000.0;
+    /// Supported range of `beach_height_m`.
     pub const BEACH_HEIGHT_RANGE_M: RangeInclusive<f64> = 0.0..=100.0;
+    /// Supported range of `grass_depth_m` and `soil_depth_m`.
     pub const SOIL_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=64.0;
+    /// Supported range of `rock_slope`.
     pub const ROCK_SLOPE_RANGE: RangeInclusive<f64> = 0.1..=10.0;
+    /// Supported range of `river_width_m`.
     pub const RIVER_WIDTH_RANGE_M: RangeInclusive<f64> = 1.0..=2000.0;
+    /// Supported range of `river_depth_m`.
     pub const RIVER_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=200.0;
+    /// Supported range of `valley_width_factor`.
     pub const VALLEY_WIDTH_FACTOR_RANGE: RangeInclusive<f64> = 1.0..=100.0;
 
+    /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
         check(
             "terrain.relief_noise_m",
@@ -487,11 +529,16 @@ impl TerrainParams {
 }
 
 impl PlanetParams {
+    /// Supported range of `radius_km`.
     pub const RADIUS_RANGE_KM: RangeInclusive<f64> = 1.0..=6371.0;
+    /// Supported range of `surface_gravity_m_s2`.
     pub const SURFACE_GRAVITY_RANGE_M_S2: RangeInclusive<f64> = 0.1..=30.0;
+    /// Supported range of `rotation_period_s`.
     pub const ROTATION_PERIOD_RANGE_S: RangeInclusive<f64> = 60.0..=1.0e8;
+    /// Supported range of `axial_tilt_deg`.
     pub const AXIAL_TILT_RANGE_DEG: RangeInclusive<f64> = 0.0..=180.0;
 
+    /// Mean radius in metres.
     pub fn radius_m(&self) -> f64 {
         self.radius_km * 1000.0
     }
@@ -538,6 +585,7 @@ impl PlanetParams {
         out
     }
 
+    /// Checks the planet fields and then the terrain, atlas and atmosphere parameters.
     pub fn validate(&self) -> Result<(), ConfigError> {
         check("planet.radius_km", self.radius_km, &Self::RADIUS_RANGE_KM)?;
         check(
@@ -562,10 +610,15 @@ impl PlanetParams {
 }
 
 impl AtmosphereParams {
+    /// Supported range of `height_fraction`.
     pub const HEIGHT_FRACTION_RANGE: RangeInclusive<f64> = 0.01..=0.5;
+    /// Supported range of every optical depth (Rayleigh, ozone, Mie scattering and Mie absorption).
     pub const OPTICAL_DEPTH_RANGE: RangeInclusive<f64> = 0.0..=10.0;
+    /// Supported range of `rayleigh_scale_height_fraction` and `mie_scale_height_fraction`.
     pub const SCALE_HEIGHT_FRACTION_RANGE: RangeInclusive<f64> = 0.001..=0.5;
+    /// Supported range of `mie_asymmetry`.
     pub const MIE_ASYMMETRY_RANGE: RangeInclusive<f64> = 0.0..=0.99;
+    /// Supported range of `ozone_centre_fraction`, `ozone_width_fraction` and `ground_albedo`.
     pub const FRACTION_RANGE: RangeInclusive<f64> = 0.0..=1.0;
 
     /// Height of the top of the atmosphere above the mean radius, in metres.
@@ -596,6 +649,7 @@ impl AtmosphereParams {
         self.ozone_optical_depth.map(|tau| tau / half_width)
     }
 
+    /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
         check(
             "atmosphere.height_fraction",
@@ -667,12 +721,18 @@ impl AtmosphereParams {
 }
 
 impl WorldConfig {
+    /// Supported range of `voxel_size_m`.
     pub const VOXEL_SIZE_RANGE_M: RangeInclusive<f64> = 0.25..=4.0;
+    /// Supported range of `lod_levels`.
     pub const LOD_LEVELS_RANGE: RangeInclusive<u32> = 4..=14;
+    /// Supported range of `lod_radius_chunks`.
     pub const LOD_RADIUS_RANGE_CHUNKS: RangeInclusive<f64> = 2.0..=16.0;
+    /// Supported range of `lod_hysteresis_chunks`.
     pub const LOD_HYSTERESIS_RANGE_CHUNKS: RangeInclusive<f64> = 0.0..=4.0;
+    /// Supported range of `origin_rebase_m`.
     pub const ORIGIN_REBASE_RANGE_M: RangeInclusive<f64> = 1000.0..=16000.0;
 
+    /// Parses RON text and validates it.
     pub fn from_ron_str(text: &str) -> Result<Self, ConfigError> {
         let config: Self = ron::from_str(text)?;
         config.validate()?;
@@ -688,6 +748,7 @@ impl WorldConfig {
         Self::from_ron_str(&text)
     }
 
+    /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
         check("voxel_size_m", self.voxel_size_m, &Self::VOXEL_SIZE_RANGE_M)?;
         check(

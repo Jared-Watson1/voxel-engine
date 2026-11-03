@@ -10,7 +10,9 @@ const KEY_BITMAP_WORDS: usize = (u16::MAX as usize + 1) / u64::BITS as usize;
 /// sample, using the smallest width that addresses the palette. Both are lossless.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChunkStore {
+    /// Every sample equals this value.
     Uniform(Voxel),
+    /// Distinct values with a bit packed index per sample.
     Palette(PaletteBlock),
 }
 
@@ -61,6 +63,7 @@ impl ChunkStore {
         }
     }
 
+    /// The shared value of a uniform block, `None` for a palette block.
     pub fn uniform(&self) -> Option<Voxel> {
         match self {
             Self::Uniform(v) => Some(*v),

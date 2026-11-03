@@ -7,12 +7,16 @@ use glam::{Mat4, Vec4};
 /// in log space (Reed 2015, "Depth Precision Visualized").
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Projection {
+    /// Vertical field of view in radians.
     pub fov_y_rad: f32,
+    /// Width over height.
     pub aspect: f32,
+    /// Distance of the near plane in metres.
     pub near_m: f32,
 }
 
 impl Projection {
+    /// The projection matrix, view space to clip space.
     pub fn matrix(&self) -> Mat4 {
         Self::reverse_z_infinite(self.fov_y_rad, self.aspect, self.near_m)
     }

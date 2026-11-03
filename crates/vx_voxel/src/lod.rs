@@ -77,6 +77,7 @@ pub struct LodParams {
 }
 
 impl LodParams {
+    /// Parameters from the world config and the (inner, outer) shell radii of the sampler.
     pub fn new(config: &WorldConfig, shell_m: (f64, f64)) -> Self {
         Self {
             base_voxel_size_m: config.voxel_size_m,
@@ -101,7 +102,9 @@ impl LodParams {
 /// report with [`LodTree::mark_ready`]. Lower priorities are more urgent (`vx_core::Priority`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LodRequest {
+    /// The chunk to make ready.
     pub key: ChunkKey,
+    /// Urgency, lower is more urgent.
     pub priority: Priority,
 }
 
@@ -140,7 +143,9 @@ pub struct LodStats {
     pub drawn_per_level: Vec<usize>,
     /// Requested keys not yet reported ready.
     pub pending: usize,
+    /// Splits since the tree was created.
     pub splits_total: u64,
+    /// Merges since the tree was created.
     pub merges_total: u64,
     /// Main thread time of the last update.
     pub update_ms: f64,
@@ -300,6 +305,8 @@ fn fine_far_first(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
         .then(a.key.cmp(&b.key))
 }
 
+/// The octree of chunk keys (D20): roots at the top level split towards the camera and merge
+/// away from it. [`LodTree::update`] returns the keys to request, release and show.
 pub struct LodTree {
     shell_test: ShellTest,
     /// Keys that pass the shell test whatever `shell_test` says, closed under `parent`.
@@ -336,6 +343,7 @@ pub struct LodTree {
 pub type ShellTest = Arc<dyn Fn(ChunkKey) -> bool + Send + Sync>;
 
 impl LodTree {
+    /// A tree that requests every key inside the shell radii of `params`.
     pub fn new(params: LodParams) -> Self {
         Self::with_shell_test(params, Arc::new(|_| true))
     }
@@ -392,6 +400,7 @@ impl LodTree {
         tree
     }
 
+    /// The parameters the tree was created with.
     pub fn params(&self) -> &LodParams {
         &self.params
     }
@@ -539,6 +548,7 @@ impl LodTree {
         }
     }
 
+    /// Whether `key` is a drawn leaf.
     pub fn is_drawn(&self, key: ChunkKey) -> bool {
         self.index
             .get(&key)
@@ -566,6 +576,7 @@ impl LodTree {
         drawn
     }
 
+    /// Counters for the overlay.
     pub fn stats(&self) -> LodStats {
         LodStats {
             nodes: self.index.len(),
