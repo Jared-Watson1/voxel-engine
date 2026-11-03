@@ -843,14 +843,22 @@ fn integrate_scattering_lights(origin: vec3<f32>, dir: vec3<f32>, t_limit: f32, 
 }
 
 // The band, in froxels inside the silhouette of the mean radius sphere, over which the froxels
-// seen from outside the atmosphere hand over to the per pixel march (D44). Against a 256 step
-// march at 1,500 km over the 600 km planet the froxels err by up to 42 % within half a froxel of
-// the silhouette (the in-scattering of a grazing path climbs faster than the lookup between
-// columns follows), 6.7 % at half to one, 1.3 % at one to one and a half, 0.4 % at one and a
-// half to two and 0.2 % beyond. The march then touches about a third more pixels than the band
-// at the atmosphere's silhouette did before.
+// seen from outside the atmosphere hand over to the per pixel march (D44): from START to END
+// froxels while the planet's angular radius is under SMALL_DISC_RAD, narrowing to START_WIDE to
+// END_WIDE by WIDE_DISC_RAD. Against a 256 step march the froxels err, by distance from the
+// silhouette in froxels (0 to 0.5, 0.5 to 1, 1 to 1.5, 1.5 to 2, beyond): at 1,500 km over the
+// 600 km planet (a 16.6 degree disc) by up to 42, 6.7, 1.3, 0.4 and 0.2 %, at 300 km (41.8
+// degrees) by 17, 0.7, 0.4, 0.4 and 0.3 %. The grazing path's in-scattering climbs faster than
+// the lookup between columns follows, more so on a small disc. The march costs about 4 ns a pixel
+// at 1080p on the M1, and on a large disc a froxel inside the silhouette is a wide strip of the
+// screen, so the band narrows there: from 300 km straight down the wide band would march 360,000
+// pixels (1.45 ms), the narrow one 140,000 (0.6 ms).
 const FROXEL_BAND_START: f32 = 1.0;
 const FROXEL_BAND_END: f32 = 2.0;
+const FROXEL_BAND_START_WIDE: f32 = 0.25;
+const FROXEL_BAND_END_WIDE: f32 = 0.75;
+const FROXEL_BAND_SMALL_DISC_RAD: f32 = 0.349;
+const FROXEL_BAND_WIDE_DISC_RAD: f32 = 0.698;
 
 // The quintic smoother step, flat to the second derivative at both ends.
 fn smootherstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -907,7 +915,10 @@ fn aerial_froxel(lut: texture_3d<f32>, uv: vec2<f32>, dir: vec3<f32>, distance: 
         let ground_rad = asin(min(bottom_radius() / camera_r, 1.0));
         let from_centre = acos(clamp(-dot(dir, camera / camera_r), -1.0, 1.0));
         let margin = (ground_rad - from_centre) / max(frame.params.w, 1.0e-4);
-        froxel_weight *= smootherstep(FROXEL_BAND_START, FROXEL_BAND_END, margin);
+        let wide = smoothstep(FROXEL_BAND_SMALL_DISC_RAD, FROXEL_BAND_WIDE_DISC_RAD, ground_rad);
+        let band_start = mix(FROXEL_BAND_START, FROXEL_BAND_START_WIDE, wide);
+        let band_end = mix(FROXEL_BAND_END, FROXEL_BAND_END_WIDE, wide);
+        froxel_weight *= smootherstep(band_start, band_end, margin);
         // Ground below the mean radius reads the segment's end.
         let fraction = clamp(along / max(segment.y, 1.0e-6), 0.0, 1.0);
         w_lookup = (froxel_outside_w(fraction) * (AERIAL_SIZE - 1.0) + 0.5) / AERIAL_SIZE;

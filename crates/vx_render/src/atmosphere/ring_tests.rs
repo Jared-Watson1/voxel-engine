@@ -217,7 +217,7 @@ pub(crate) struct Patch {
 /// The froxel weight from outside the atmosphere set to 0, so the march serves every pixel.
 pub(crate) const MARCH_EVERYWHERE: Patch = Patch {
     file: "atmosphere.wgsl",
-    from: "froxel_weight *= smootherstep(FROXEL_BAND_START, FROXEL_BAND_END, margin);",
+    from: "froxel_weight *= smootherstep(band_start, band_end, margin);",
     to: "froxel_weight = 0.0;",
 };
 
@@ -320,18 +320,10 @@ fn report(name: &str, m: &RingMetric) {
     );
 }
 
-/// The band of `aerial_froxel` in atmosphere.wgsl: the froxels hand over to the march between
-/// `FROXEL_BAND_END` and `FROXEL_BAND_START` froxels inside the view ground's silhouette.
+/// The band of `aerial_froxel` in atmosphere.wgsl, from its constants: the froxels hand over to
+/// the march between the band's end and start in froxels inside the mean radius silhouette, the
+/// band narrowing as the disc widens.
 fn froxel_band(s: Silhouettes) -> Band {
-    let (start, end) = froxel_band_froxels();
-    Band {
-        inner_rad: s.ground_rad - end * s.froxel_rad,
-        outer_rad: s.ground_rad - start * s.froxel_rad,
-    }
-}
-
-/// `FROXEL_BAND_START` and `FROXEL_BAND_END` read from atmosphere.wgsl.
-fn froxel_band_froxels() -> (f64, f64) {
     let constant = |name: &str| {
         let line = super::ATMOSPHERE_WGSL
             .lines()
@@ -342,7 +334,19 @@ fn froxel_band_froxels() -> (f64, f64) {
             .and_then(|v| v.trim_end_matches(';').parse::<f64>().ok())
             .unwrap_or_else(|| panic!("{line}"))
     };
-    (constant("FROXEL_BAND_START"), constant("FROXEL_BAND_END"))
+    let (small, wide) = (
+        constant("FROXEL_BAND_SMALL_DISC_RAD"),
+        constant("FROXEL_BAND_WIDE_DISC_RAD"),
+    );
+    let t = ((s.ground_rad - small) / (wide - small)).clamp(0.0, 1.0);
+    let w = t * t * (3.0 - 2.0 * t);
+    let mix = |a: &str, b: &str| constant(a) + (constant(b) - constant(a)) * w;
+    let start = mix("FROXEL_BAND_START", "FROXEL_BAND_START_WIDE");
+    let end = mix("FROXEL_BAND_END", "FROXEL_BAND_END_WIDE");
+    Band {
+        inner_rad: s.ground_rad - end * s.froxel_rad,
+        outer_rad: s.ground_rad - start * s.froxel_rad,
+    }
 }
 
 /// The scenes of the discriminating run of D44: the 600 km planet from 1,500 km and the 10 km
@@ -362,9 +366,9 @@ const SCENES: [(&str, f32, f32); 4] = [
 /// median at both radii (the slices were quadratic over the 550 km range, about ten kilometres
 /// apart where the rays meet the dense air), the same at both radii, so the ring was geometry;
 /// the froxels also erred by 1.3 % RMS across the disc. After: 0.70 and 0.71 times the median,
-/// 0.04 % RMS. From 300 km (and 5 km over the 10 km planet) the step is 15.6 times a median
-/// step ten times smaller (the disc fills the frame), 6.8e-5 in HDR luminance, against 198
-/// times before.
+/// 0.04 % RMS. From 300 km (and 5 km over the 10 km planet) the step is 3.7 times a median
+/// step ten times smaller (the disc fills the frame), 1.6e-5 in HDR luminance, against 198
+/// times before; the band is narrower there to keep the march's cost down.
 #[test]
 fn the_orbit_ring_is_under_twice_the_median_step() {
     let Some(mut h) = Harness::new(1920, 1080) else {
