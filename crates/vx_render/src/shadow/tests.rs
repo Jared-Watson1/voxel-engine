@@ -549,6 +549,71 @@ fn a_terrain_reload_rebuilds_the_cascade_pipelines() {
     );
 }
 
+/// The ends of `shadow_map_size` on the GPU (rule 11, D37): at 512 and 4096 the array is
+/// allocated at the size (four layers of two bytes a texel), the cascades render, and the
+/// lookup shadows what the default size shadows: receivers in shadow exist and at least 90 % are
+/// classified alike (lit or shadowed) at the default 2048; the coarse texels of 512 soften edges.
+#[test]
+fn the_cascades_work_at_both_ends_of_the_map_size_range() {
+    let Some((device, queue)) = scene::device() else {
+        eprintln!("no GPU adapter available, skipping the map size range test");
+        return;
+    };
+    let pose = Pose::above(CREST_X_M, 0.0, STAND_EYE_M, DVec3::new(1.0, -0.3, 0.35));
+    let terrain = Terrain::around(pose.camera);
+    let kernel = VisibilityKernel::new(&device);
+    let light = scene::sun(10.0, 100.0);
+    let receivers = scene::receivers(&terrain, &pose, 96, 54);
+    let visibility = |size: u32| {
+        let mut fit = Fit::new(LightingParams {
+            shadow_map_size: size,
+            ..LightingParams::default()
+        });
+        let maps = fit.maps();
+        let mut passes = scene::passes(&device, &queue, &terrain, (96, 54), maps);
+        assert_eq!(
+            passes.shadow.bytes(),
+            4 * (size * size) as usize * 2,
+            "{size}"
+        );
+        let mut v = Vec::new();
+        for _ in 0..17 {
+            let view = fit.next(&pose, light);
+            let input = scene::frame_input(&pose, light, view);
+            v = scene::shadow_frame(
+                &device,
+                &queue,
+                &mut passes,
+                &kernel,
+                &input,
+                &receivers,
+                pose.camera,
+            );
+        }
+        v
+    };
+    let reference = visibility(2048);
+    for size in [
+        *LightingParams::SHADOW_MAP_SIZE_RANGE.start(),
+        *LightingParams::SHADOW_MAP_SIZE_RANGE.end(),
+    ] {
+        let v = visibility(size);
+        let shadowed = v.iter().filter(|&&x| x < 0.5).count();
+        let alike = v
+            .iter()
+            .zip(&reference)
+            .filter(|(a, b)| (**a < 0.5) == (**b < 0.5))
+            .count();
+        eprintln!(
+            "shadow maps of {size}: {shadowed} of {} receivers in shadow, {alike} classified as at \
+             2048",
+            v.len()
+        );
+        assert!(shadowed > v.len() / 50, "{size}: {shadowed}");
+        assert!(alike * 10 >= v.len() * 9, "{size}: {alike} of {}", v.len());
+    }
+}
+
 /// Means and p95 of a series of milliseconds.
 fn mean_p95(values: &[f64]) -> (f64, f64) {
     if values.is_empty() {

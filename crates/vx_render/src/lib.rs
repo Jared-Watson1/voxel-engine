@@ -1920,6 +1920,35 @@ mod tests {
         assert!(qhd.frame_target_bytes > Budgets::GPU_FRAME_TARGET_BYTES);
     }
 
+    /// The ends of `shadow_map_size` in the accounting (rule 11, D46): four layers (three
+    /// cascades and the far one's back) of two bytes a texel, 2 MiB at 512 and 128 MiB at 4096.
+    /// The top of the range takes the frame resources at 1080p past
+    /// `Budgets::GPU_FRAME_RESOURCES_BYTES`, which the renderer logs; printed, not held.
+    #[test]
+    fn shadow_bytes_at_both_ends_of_the_map_size_range() {
+        let mb = |b: usize| b as f64 / 1.0e6;
+        for (size, bytes) in [(512, 2_097_152), (4096, 134_217_728)] {
+            let maps = ShadowMaps {
+                size,
+                cascades: 3,
+                caster_reach_m: 4000.0,
+            };
+            assert_eq!(maps.layers(), 4);
+            assert_eq!(maps.bytes(), bytes, "{size}");
+            let mut memory = nominal_gpu_memory((1920, 1080));
+            memory.shadow_bytes = maps.bytes();
+            eprintln!(
+                "shadow maps of {size}: {:.1} MB, frame resources at 1080p {:.1} MB of {:.1}",
+                mb(maps.bytes()),
+                mb(memory.frame_resources_bytes()),
+                mb(Budgets::GPU_FRAME_RESOURCES_BYTES)
+            );
+            if size == 512 {
+                assert!(memory.frame_resources_bytes() <= Budgets::GPU_FRAME_RESOURCES_BYTES);
+            }
+        }
+    }
+
     /// The renderer's own accounting on a device: the groups at 1080p, the lazily created river
     /// pools and the level map upload.
     #[test]

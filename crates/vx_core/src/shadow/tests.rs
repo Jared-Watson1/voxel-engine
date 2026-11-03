@@ -89,7 +89,36 @@ fn the_fit_keeps_its_radius_under_camera_rotation() {
 /// the camera walks, and every rendered layer holds the view up to its split.
 #[test]
 fn the_fit_moves_anchors_by_whole_texels_under_translation() {
-    let params = LightingParams::default();
+    walk_by_whole_texels(&LightingParams::default());
+}
+
+/// The same walk at both ends of `shadow_map_size` (rule 11): the texels are `2 r / size` and
+/// the anchors still move by whole ones, the layers still hold the view.
+#[test]
+fn the_fit_holds_at_both_ends_of_the_map_size_range() {
+    for size in [
+        *LightingParams::SHADOW_MAP_SIZE_RANGE.start(),
+        *LightingParams::SHADOW_MAP_SIZE_RANGE.end(),
+    ] {
+        let params = LightingParams {
+            shadow_map_size: size,
+            ..LightingParams::default()
+        };
+        let states = walk_by_whole_texels(&params);
+        for state in states {
+            let layer = state.front;
+            assert!(
+                (layer.texel_m * f64::from(size) - 2.0 * layer.radius_m).abs() < 1.0e-9,
+                "{size}: {layer:?}"
+            );
+        }
+    }
+}
+
+/// A camera walking 3,000 frames at 4 m/s across the light under `params`: asserts the anchors
+/// move by whole texels and the layers hold the view; returns the final states.
+fn walk_by_whole_texels(params: &LightingParams) -> [CascadeState; 3] {
+    let params = *params;
     let mut states = [CascadeState::default(); 3];
     let forward = DVec3::new(0.8, -0.2, 0.3).normalize();
     let mut previous: [Option<LayerState>; 3] = [None; 3];
@@ -157,6 +186,7 @@ fn the_fit_moves_anchors_by_whole_texels_under_translation() {
         moves.iter().all(|&m| m > 0),
         "every anchor moved: {moves:?}"
     );
+    states
 }
 
 #[test]

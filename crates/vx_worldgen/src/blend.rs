@@ -887,6 +887,60 @@ mod tests {
             .map(|d| ("land", d))
             .collect();
         dirs.push(("cube edge", cube_edge_land(s)));
+        let changed = shared_words_agree(s, dirs);
+        assert!(changed > 1000, "the blend rewrote only {changed} vertices");
+    }
+
+    /// The seams at the narrow end of the temperature band (rule 11): at 0.5 C, around land
+    /// within 0.2 C of a temperature threshold, where the narrow band still rewrites vertices,
+    /// and around the cube edge.
+    #[test]
+    fn shared_words_agree_at_a_narrow_temperature_band() {
+        let s = new_sampler(0.5, TerrainParams::default().biome_band_moisture);
+        let mut dirs: Vec<(&str, DVec3)> = temperature_border_directions(&s, 11, 0.2, 2)
+            .into_iter()
+            .map(|d| ("temperature border", d))
+            .collect();
+        dirs.push(("cube edge", cube_edge_land(&s)));
+        let changed = shared_words_agree(&s, dirs);
+        println!("a 0.5 C band rewrote {changed} vertices");
+        assert!(changed > 100, "the blend rewrote only {changed} vertices");
+    }
+
+    /// Land directions whose surface temperature lies within `within_c` of a temperature
+    /// threshold of the biome table, from the hashes `from..`.
+    fn temperature_border_directions(
+        s: &PlanetSampler,
+        from: u64,
+        within_c: f64,
+        count: usize,
+    ) -> Vec<DVec3> {
+        let snow_c = s.params().atlas.snow_temperature_c;
+        let thresholds = [
+            snow_c,
+            snow_c + TUNDRA_BAND_C,
+            COOL_BELOW_C,
+            TEMPERATE_BELOW_C,
+        ];
+        (from..)
+            .map(direction)
+            .filter(|&d| {
+                let h = s.atlas().elevation_m(d);
+                if h <= 150.0 {
+                    return false;
+                }
+                let climate = s.climate_at(d * (s.radius_m() + h), &mut ClimateMemo::new(2));
+                let t = climate.sea_level_c() - s.lapse_c_per_m() * h;
+                thresholds.iter().any(|&th| (t - th).abs() < within_c)
+            })
+            .take(count)
+            .collect()
+    }
+
+    /// The vertices shared across same level faces, a cube edge and transition faces around each
+    /// of `dirs` (a name and a direction) hold identical words in every chunk that holds them;
+    /// returns how many vertices the blend rewrote in the chunks checked.
+    fn shared_words_agree(s: &PlanetSampler, dirs: Vec<(&str, DVec3)>) -> usize {
         let mut changed = 0;
         for (name, dir) in dirs {
             let key = surface_key(s, dir, 1);
@@ -923,7 +977,7 @@ mod tests {
                 }
             }
         }
-        assert!(changed > 1000, "the blend rewrote only {changed} vertices");
+        changed
     }
 
     #[test]
@@ -1185,6 +1239,117 @@ mod tests {
             .blend_word(grass, &temperate(TEMPERATE_ABOVE + 0.015), || false, || 0.5)
             .expect("inside the band");
         assert_eq!(weights(out)[&Material::GRASS.0], 11);
+    }
+
+    /// The own share at the ends of the band ranges (rule 11, D45): with the temperature band at
+    /// 10 C (the top of its range) and at 0.5 C, and the moisture band at 0.5 (the top of its
+    /// range), a site swept across every threshold of the axis in steps of a 200th of a band
+    /// (the temperature sweeps at two moistures and at lifts half a band and more from the alpine
+    /// threshold, the moisture sweeps in the cool, temperate and warm windows) keeps the weight
+    /// of the material it decided within one step of the next site's: half and half at a
+    /// threshold from either side, the whole weight a band away, continuous where the nearest
+    /// threshold changes between two rewritable partners.
+    ///
+    /// Two kinds of step remain, counted and printed, and the test fails on any other: where the
+    /// nearest border's partner turns from rewritable to protected (alpine rock) or back, the
+    /// share changes formula (`0.5 + 0.5 d` against `d`) at the same distance; and at the edge of
+    /// a threshold's temperature window (`Threshold::window_c`, a T junction of the biome table)
+    /// a border can vanish while the temperature threshold there leaves the material unchanged,
+    /// so nothing holds the share at a half. Both also occur at the default bands, a D45 finding.
+    #[test]
+    fn the_own_share_at_the_ends_of_the_band_ranges_steps_only_where_the_table_does() {
+        let defaults = TerrainParams::default();
+        let base = Rules::new(sampler());
+        let snow_c = base.snow_c;
+        let window_edges = [
+            snow_c,
+            snow_c + TUNDRA_BAND_C,
+            COOL_BELOW_C,
+            TEMPERATE_BELOW_C,
+        ];
+        let cases = [
+            (10.0, defaults.biome_band_moisture, Axis::Temperature),
+            (0.5, defaults.biome_band_moisture, Axis::Temperature),
+            (defaults.biome_band_c, 0.5, Axis::Moisture),
+        ];
+        for (band_c, band_moisture, axis) in cases {
+            let mut rules = base;
+            rules.band_c = band_c;
+            rules.band_moisture = band_moisture;
+            let band = rules.band(axis);
+            // (from, to, the other climate value, lift)
+            let lines: Vec<(f64, f64, f64, f64)> = match axis {
+                Axis::Temperature => [0.2, 0.6]
+                    .into_iter()
+                    .flat_map(|m| {
+                        [0.5, (ALPINE_MIN_LIFT_C - 0.5 * band_c).max(0.0)].map(|lift| {
+                            (snow_c - 2.0 * band, TEMPERATE_BELOW_C + 2.0 * band, m, lift)
+                        })
+                    })
+                    .collect(),
+                _ => [snow_c + TUNDRA_BAND_C + 1.0, 15.0, 25.0]
+                    .map(|t| (0.0, 1.0, t, 0.5))
+                    .to_vec(),
+            };
+            let (mut blended, mut protected_steps, mut window_steps) = (0, 0, 0);
+            for (from, to, fixed, lift_c) in lines {
+                let steps = ((to - from) / (band / 200.0)).ceil() as usize;
+                let mut previous: Option<(f64, Material, u32, Option<bool>)> = None;
+                for k in 0..=steps {
+                    let x = from + (to - from) * k as f64 / steps as f64;
+                    let (temperature_c, moisture) = match axis {
+                        Axis::Temperature => (x, fixed),
+                        _ => (fixed, x),
+                    };
+                    let site = Site {
+                        temperature_c,
+                        lift_c,
+                        moisture,
+                        beach: false,
+                        sand_free: true,
+                    };
+                    let own = rules.decide(temperature_c, lift_c, moisture, false, &mut || false);
+                    let out = rules.blend_word(word(&[(own, 15)]), &site, || false, || 0.5);
+                    blended += usize::from(out.is_some());
+                    let mix = out.map_or(BTreeMap::from([(own.0, 15)]), weights);
+                    let partner_free = rules
+                        .border(&site, &mut || false)
+                        .map(|b| rules.rewritable(b.partner, &site));
+                    // The previous site's material keeps its weight within a step, whether this
+                    // site decides the same material or the one across a threshold.
+                    if let Some((x0, before, previous_weight, previous_free)) = previous {
+                        let now = mix.get(&before.0).copied().unwrap_or(0);
+                        if now.abs_diff(previous_weight) > 1 {
+                            let at_window_edge = axis == Axis::Temperature
+                                && window_edges.iter().any(|&e| x0 < e && e <= x);
+                            let partner_kind_changed = matches!(
+                                (previous_free, partner_free),
+                                (Some(a), Some(b)) if a != b
+                            );
+                            println!(
+                                "band {band} {axis:?} {x0:.4} to {x:.4} ({fixed}, lift {lift_c}): \
+                                 {before:?} {previous_weight} then {now} in {mix:?}"
+                            );
+                            assert!(
+                                at_window_edge || partner_kind_changed,
+                                "an unexplained step at {x} ({fixed}, lift {lift_c})"
+                            );
+                            protected_steps += usize::from(partner_kind_changed);
+                            window_steps += usize::from(!partner_kind_changed);
+                        }
+                    }
+                    previous = Some((x, own, mix.get(&own.0).copied().unwrap_or(0), partner_free));
+                }
+            }
+            println!(
+                "band {band} {axis:?}: {blended} sites blended; steps where the partner turns \
+                 protected: {protected_steps}, at a window edge: {window_steps}"
+            );
+            assert!(
+                blended > 100,
+                "band {band} {axis:?}: {blended} sites blended"
+            );
+        }
     }
 
     #[test]

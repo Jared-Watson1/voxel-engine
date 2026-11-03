@@ -2241,6 +2241,136 @@ mod tests {
         }
     }
 
+    /// The top of `bloom_intensity` (rule 11, D41): at 1 the frame the tonemap sees is all
+    /// bloom. A spot keeps its energy through the chain, a flat field displays as without bloom
+    /// (the energy ratio 1 everywhere), and a saturated frame with faults sprinkled in stays
+    /// finite.
+    #[test]
+    fn full_bloom_keeps_the_energy_and_stays_finite() {
+        let Some(mut rig) = rig(
+            (512, 512),
+            wgpu::TextureFormat::Rgba16Float,
+            "full_bloom_keeps_the_energy_and_stays_finite",
+        ) else {
+            return;
+        };
+        let full = LightingParams {
+            bloom_intensity: *LightingParams::UNIT_RANGE.end(),
+            ..LightingParams::default()
+        };
+        rig.post.set_params(&full);
+        rig.post.karis = false;
+        let ratio = bloom_energy_ratio(&mut rig, 1, 100.0);
+        assert!((ratio - 1.0).abs() < 0.02, "energy ratio {ratio}");
+        rig.post.karis = true;
+
+        rig.fill_uniform([0.05, 0.08, 0.03]);
+        rig.run(FIXED, 0, 0.0, false);
+        let bloomed = rig.display_rgba16();
+        rig.post.set_params(&LightingParams {
+            bloom_intensity: 0.0,
+            ..LightingParams::default()
+        });
+        rig.run(FIXED, 0, 0.0, false);
+        let plain = rig.display_rgba16();
+        for (b, p) in bloomed.iter().zip(&plain) {
+            for c in 0..3 {
+                assert!(
+                    (b[c] - p[c]).abs() <= 0.015 * p[c] + 1.0e-4,
+                    "flat field: {b:?} against {p:?}"
+                );
+            }
+        }
+
+        rig.post.set_params(&full);
+        let (w, h) = rig.size;
+        let texels: Vec<[f32; 4]> = (0..w * h)
+            .map(|i| match i % 97 {
+                0 => [f32::INFINITY; 4],
+                1 => [f32::NAN, 1.0, 1.0, 1.0],
+                2 => [65504.0; 4],
+                _ => [6.0e4, 6.0e4, 6.0e4, 1.0],
+            })
+            .collect();
+        rig.fill(&texels);
+        for (frame, control) in [
+            ExposureControl::Auto { bias_ev: 0.0 },
+            ExposureControl::Fixed { ev: 14.0 },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rig.run(control, frame % 2, 1.0 / 60.0, false);
+            assert!(all_finite(&rig.display_rgba16()), "the tonemapped frame");
+            let state = rig.exposure(frame % 2);
+            assert!(
+                [state.pre, state.ev, state.target_ev]
+                    .iter()
+                    .all(|v| v.is_finite()),
+                "{state:?}"
+            );
+        }
+    }
+
+    /// The ends of `adaptation_s` on the GPU (rule 11, D41): with time constants of 0.01 s and
+    /// 60 s, brightening and darkening, the exposure reaches 95 % of a four stop step after three
+    /// time constants, fed frames lit at its own pre-exposure.
+    #[test]
+    fn both_ends_of_the_adaptation_range_reach_95_percent_after_three_time_constants() {
+        let Some(mut rig) = rig(
+            (64, 32),
+            wgpu::TextureFormat::Rgba16Float,
+            "both_ends_of_the_adaptation_range_reach_95_percent_after_three_time_constants",
+        ) else {
+            return;
+        };
+        let (fast, slow) = (
+            *LightingParams::ADAPTATION_RANGE_S.start(),
+            *LightingParams::ADAPTATION_RANGE_S.end(),
+        );
+        let grey = 0.05_f32;
+        let radiance = vec![[grey, grey, grey, 1.0]; (rig.size.0 * rig.size.1) as usize];
+        let m = Metering::from_wgsl();
+        let target = m.target_ev(
+            &m.histogram([(f64::from(stored(grey)), 1)]),
+            &LightingParams::default(),
+            0.0,
+        ) as f32;
+        let mut parity = 0;
+        for adaptation_s in [[fast, slow], [slow, fast]] {
+            rig.post.set_params(&LightingParams {
+                adaptation_s,
+                ..LightingParams::default()
+            });
+            // From four stops above the target the exposure falls (the scene brightening, the
+            // first constant); from four below it rises (darkening, the second).
+            for (from, tau) in [
+                (target + 4.0, adaptation_s[0]),
+                (target - 4.0, adaptation_s[1]),
+            ] {
+                rig.set_previous(
+                    parity,
+                    Exposure {
+                        pre: from.exp2(),
+                        ev: from,
+                        target_ev: from,
+                        ..Exposure::INITIAL
+                    },
+                );
+                // Steps no longer than the adaptation's longest, 30 per three constants at most.
+                let dt = (3.0 * tau as f32 / 30.0).min(MAX_ADAPTATION_STEP_S);
+                let state = adapt_over(&mut rig, &radiance, 3.0 * tau as f32, dt, &mut parity);
+                let reached = (state.ev - from) / (state.target_ev - from);
+                eprintln!(
+                    "tau {tau} s from {from:+.2} EV: {:+.3} EV towards {:+.3}, {reached:.4} of the step",
+                    state.ev, state.target_ev
+                );
+                assert!((state.target_ev - target).abs() < 0.1, "{state:?}");
+                assert!((0.94..0.96).contains(&reached), "tau {tau}: {reached}");
+            }
+        }
+    }
+
     #[test]
     fn the_exposure_applies_once_whatever_the_pre_exposure() {
         let Some(mut rig) = rig(

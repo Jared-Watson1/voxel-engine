@@ -838,6 +838,69 @@ fn an_inside_corner_matches_the_analytic_visibility() {
     assert!(open.count > 1000 && open.min >= 0.99, "{open:?}");
 }
 
+/// The ends of `ao_radius_m` (rule 11, D40): at 0.25 m and at 16 m a plane facing the camera
+/// at 10 m and the ground plane from 2 m stay unoccluded (visibility 1 within 1 %), and the
+/// inside corner of `an_inside_corner_matches_the_analytic_visibility` still darkens within
+/// 0.1 m of its crease.
+#[test]
+fn both_ends_of_the_radius_range_keep_planes_open_and_darken_a_corner() {
+    let Some(mut h) = Harness::new(640, 360) else {
+        eprintln!("no GPU adapter available, skipping the AO radius range test");
+        return;
+    };
+    let (w, hh) = (h.width, h.height);
+    for radius in [
+        *LightingParams::AO_RADIUS_RANGE_M.start(),
+        *LightingParams::AO_RADIUS_RANGE_M.end(),
+    ] {
+        h.ao.set_params(&LightingParams {
+            ao_radius_m: radius,
+            ..LightingParams::default()
+        });
+        let ahead = h.frame(Vec3::new(0.0, 0.0, -1.0));
+        h.render(
+            Shape::Plane(plane(Vec3::Z, Vec3::new(0.0, 0.0, -10.0))),
+            &ahead,
+        );
+        let probe = h.probe(&ahead);
+        let facing = stats(interior(w, hh, 70).map(|(x, y)| probe[(y * w + x) as usize][0]));
+        let down = h.frame(Vec3::new(0.0, -0.4, -1.0));
+        h.render(
+            Shape::Plane(plane(Vec3::Y, Vec3::new(0.0, -2.0, 0.0))),
+            &down,
+        );
+        let probe = h.probe(&down);
+        let ground = stats(
+            interior(w, hh, 70)
+                .map(|(x, y)| probe[(y * w + x) as usize])
+                .filter(|p| p[0] >= 0.0 && p[1] < 75.0)
+                .map(|p| p[0]),
+        );
+        let corner = CornerBands::measure(&mut h, -4.24, -4.24, Vec3::new(0.1, -1.0, -1.0));
+        let crease = stats(
+            corner.bands[0][0]
+                .iter()
+                .chain(&corner.bands[1][0])
+                .map(|p| p.0),
+        );
+        eprintln!(
+            "radius {radius} m: facing plane {facing:?}, ground {ground:?}, crease {crease:?}"
+        );
+        assert!(
+            facing.min >= 0.99 && facing.mean >= 0.995,
+            "{radius}: {facing:?}"
+        );
+        assert!(
+            ground.count > 1000 && ground.min >= 0.99 && ground.mean >= 0.995,
+            "{radius}: {ground:?}"
+        );
+        assert!(
+            crease.count > 30 && crease.mean < 0.9,
+            "{radius}: {crease:?}"
+        );
+    }
+}
+
 /// The same corner beyond `ao_fade_m` (150 m) is unoccluded, and so is everything with AO off.
 #[test]
 fn beyond_the_fade_and_with_ao_off_nothing_is_occluded() {
