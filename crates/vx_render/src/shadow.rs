@@ -34,10 +34,10 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3, Vec4};
-use vx_core::shadow::{CascadeLayer, CascadePlan, CascadeState, MAX_CASCADES, SlotHalf};
+use vx_core::shadow::{CascadeLayer, CascadePlan, CascadeState, MAX_CASCADES, SlotPart};
 
 use crate::FrameInput;
-use crate::cull::{CullView, SLOTS_ALL, SLOTS_EVEN, SLOTS_ODD, light_planes};
+use crate::cull::{CullView, light_planes};
 use crate::terrain::TerrainPass;
 use crate::timing::GpuTimer;
 
@@ -106,10 +106,29 @@ impl Gate {
 pub enum RenderPart {
     /// Every visible caster.
     All,
-    /// The casters in even chunk slots, the first half of the far cascade's back layer.
-    EvenSlots,
-    /// The casters in odd chunk slots, the second half.
-    OddSlots,
+    /// The casters in the chunk slots `s` with `s % of == index`: part `index` of the far
+    /// cascade's back layer, which part 0 clears and the last part completes.
+    Slots {
+        /// Parts of the layer (`vx_core::shadow::FAR_PARTS`).
+        of: u32,
+        /// This part, 0 to `of - 1`.
+        index: u32,
+    },
+}
+
+impl RenderPart {
+    /// The pass keeps the layer's content: a part after the first.
+    fn loads(self) -> bool {
+        matches!(self, Self::Slots { index, .. } if index > 0)
+    }
+
+    /// The pass completes the layer.
+    fn completes(self) -> bool {
+        match self {
+            Self::All => true,
+            Self::Slots { of, index } => index + 1 >= of,
+        }
+    }
 }
 
 /// The layer of a cascade a pass renders into.
@@ -117,7 +136,7 @@ pub enum RenderPart {
 pub enum ShadowLayer {
     /// The layer the lighting reads.
     Front,
-    /// The far cascade's back layer, swapped with the front when both halves are in.
+    /// The far cascade's back layer, swapped with the front when its last part is in.
     Back,
 }
 
@@ -206,10 +225,9 @@ impl ShadowView {
                 };
                 CascadeRender {
                     view_proj: vx_core::shadow::cascade_view_proj(&layer, camera_m),
-                    part: match r.half {
-                        SlotHalf::All => RenderPart::All,
-                        SlotHalf::Even => RenderPart::EvenSlots,
-                        SlotHalf::Odd => RenderPart::OddSlots,
+                    part: match r.part {
+                        SlotPart::All => RenderPart::All,
+                        SlotPart::Slots { of, index } => RenderPart::Slots { of, index },
                     },
                     layer: match r.layer {
                         CascadeLayer::Front => ShadowLayer::Front,
@@ -417,7 +435,9 @@ impl Maps {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: SHADOW_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let array = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -674,7 +694,7 @@ impl ShadowPass {
                     ShadowLayer::Front => (self.front_layer(cascade), None),
                     ShadowLayer::Back => match self.far_cascade() {
                         Some((far, back)) if far == cascade => {
-                            (back, (render.part != RenderPart::EvenSlots).then_some(back))
+                            (back, render.part.completes().then_some(back))
                         }
                         _ => continue,
                     },
@@ -685,15 +705,15 @@ impl ShadowPass {
                 }
                 let view_proj = remap * render.view_proj;
                 let reach_depth = shape.caster_reach_m * view_proj.row(2).truncate().length();
-                let slots = match render.part {
-                    RenderPart::All => SLOTS_ALL,
-                    RenderPart::EvenSlots => SLOTS_EVEN,
-                    RenderPart::OddSlots => SLOTS_ODD,
+                let (of, index) = match render.part {
+                    RenderPart::All => (0, 0),
+                    RenderPart::Slots { of, index } => (of, index),
                 };
                 terrain.cull().write_view(
                     queue,
                     1 + k as u32,
-                    &CullView::new(light_planes(view_proj, reach_depth), false).with_slots(slots),
+                    &CullView::new(light_planes(view_proj, reach_depth), false)
+                        .with_slots(of, index),
                 );
                 queue.write_buffer(
                     &self.pass_views,
@@ -705,7 +725,7 @@ impl ShadowPass {
                 self.passes.push(PlannedPass {
                     cascade,
                     layer,
-                    load: render.part == RenderPart::OddSlots,
+                    load: render.part.loads(),
                 });
                 if let Some(front) = swap {
                     self.far_front = front;

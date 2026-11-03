@@ -401,11 +401,7 @@ impl Running {
                 pools: Default::default(),
             },
         )?;
-        for (flag, set) in [
-            ("--no-shadows", args.no_shadows),
-            ("--no-ao", args.no_ao),
-            ("--no-bloom", args.no_bloom),
-        ] {
+        for (flag, set) in [("--no-ao", args.no_ao), ("--no-bloom", args.no_bloom)] {
             if set {
                 tracing::info!("{flag}: that M4 pass is not built yet, so the frame is unchanged");
             }

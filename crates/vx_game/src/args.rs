@@ -63,8 +63,7 @@ pub struct Args {
     pub atlas_dir: Option<PathBuf>,
     /// Build the atlas without reading or writing the cache.
     pub no_atlas_cache: bool,
-    /// Draw without the sun's shadow cascades, to attribute their cost (M4, D37). Parsed; the
-    /// cascades arrive with workstream S.
+    /// Draw without the sun's shadow cascades, to attribute their cost (M4, D37).
     pub no_shadows: bool,
     /// Draw without ambient occlusion (M4, D40). Parsed; the AO arrives with workstream A.
     pub no_ao: bool,
@@ -123,7 +122,7 @@ OPTIONS:
     --atlas-dir <dir>       planet atlas cache directory (default $VX_ATLAS_DIR or
                             ~/.cache/voxel-engine/atlas)
     --no-atlas-cache        build the planet atlas without reading or writing the cache
-    --no-shadows            draw without the sun's shadow cascades (M4, not built yet)
+    --no-shadows            draw without the sun's shadow cascades
     --no-ao                 draw without ambient occlusion (M4, not built yet)
     --no-bloom              draw without bloom (M4, not built yet)
     --no-water              draw without the ocean, lakes and rivers (the water share's A/B)

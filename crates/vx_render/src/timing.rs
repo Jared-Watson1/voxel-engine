@@ -12,6 +12,9 @@
 //! end of the passes encoded before it, to its end. Compute passes have no such early sample and
 //! are reported from their start to their end even when they run concurrently with an earlier
 //! render pass, so their work is never hidden; the sum over passes can then exceed the frame.
+//! A span that starts at a marker is exclusive too: the marker depends on nothing, so it can
+//! finish while the passes before it still run, and the work it times waits for them (measured
+//! at the M4 shadow gate, where the main view's cull span held the last cascade's depth pass).
 //!
 //! The queries of a frame are resolved and copied into one of a few readback buffers, mapped
 //! after the submission and collected without blocking at the start of a later frame. A frame
@@ -202,7 +205,7 @@ impl GpuTimer {
             name,
             begin,
             end,
-            exclusive: false,
+            exclusive: true,
         });
         Some(wgpu::RenderPassTimestampWrites {
             query_set: &self.queries.as_ref()?.set,
@@ -239,7 +242,7 @@ impl GpuTimer {
                 name,
                 begin,
                 end: self.next_query,
-                exclusive: false,
+                exclusive: true,
             });
         }
     }

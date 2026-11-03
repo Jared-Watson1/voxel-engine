@@ -64,9 +64,9 @@ struct Visible {
 struct CullView {
     // Frustum planes as (normal, distance), inside positive; unused planes always pass.
     planes: array<vec4<f32>, 6>,
-    // x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. y: the slots
-    // culled, `SLOTS_ALL`, `SLOTS_EVEN` or `SLOTS_ODD` (the halves of the far cascade's back
-    // layer, D37). zw: 0.
+    // x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. y and z: with
+    // y above 1 only the slots s with s % y == z, a part of the far cascade's back layer (D37).
+    // w: 0.
     flags: vec4<u32>,
 };
 
@@ -83,7 +83,6 @@ const COMPACT_WORKGROUP_SIZE: u32 = 256u;
 const FLAG_VISIBLE: u32 = 1u;
 const CHUNK_MASK_SHIFT: u32 = 8u;
 const CHUNK_VOXELS: f32 = 32.0;
-const SLOTS_ALL: u32 = 0u;
 // Relative slack on both horizon inequalities so f32 rounding never culls a chunk on the limb.
 const HORIZON_MARGIN: f32 = 1.0e-4;
 
@@ -136,15 +135,29 @@ fn horizon_hidden(min_m: vec3<f32>, max_m: vec3<f32>) -> bool {
     return true;
 }
 
+// `Counters::RESET` in `crates/vx_render/src/cull.rs`: no indices, one instance, one workgroup
+// row. Dispatched first in each view's compute pass, so views culled one after another in one
+// encoder each start from an empty list (D37).
+@compute @workgroup_size(1)
+fn reset() {
+    atomicStore(&counters.index_count, 0u);
+    counters.instance_count = 1u;
+    counters.first_index = 0u;
+    counters.base_vertex = 0;
+    counters.first_instance = 0u;
+    atomicStore(&counters.group_count_x, 0u);
+    counters.group_count_y = 1u;
+    counters.group_count_z = 1u;
+}
+
 @compute @workgroup_size(CULL_WORKGROUP_SIZE)
 fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     let slot = id.x;
     if slot >= frame.slot_count {
         return;
     }
-    // SLOTS_EVEN (1) keeps slots of parity 0, SLOTS_ODD (2) those of parity 1.
-    let slots = cull_view.flags.y;
-    if slots != SLOTS_ALL && (slot & 1u) != slots - 1u {
+    let parts = cull_view.flags.y;
+    if parts > 1u && slot % parts != cull_view.flags.z {
         return;
     }
     let chunk = chunks[slot];
