@@ -395,16 +395,14 @@ impl Running {
             .with_title("Voxel Engine")
             .with_inner_size(PhysicalSize::new(args.width, args.height));
         let window = Arc::new(event_loop.create_window(attributes)?);
-        let renderer = Renderer::new(
+        let mut renderer = Renderer::new(
             window.clone(),
             RenderSettings {
                 vsync: args.vsync,
                 pools: Default::default(),
             },
         )?;
-        if args.no_ao {
-            tracing::info!("--no-ao: that M4 pass is not built yet, so the frame is unchanged");
-        }
+        renderer.set_ao_enabled(!args.no_ao);
 
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -1315,6 +1313,7 @@ impl Running {
                 // Lighting and atmosphere edits change only how the world is drawn.
                 self.renderer
                     .set_post_params(&self.exposure.post_params(&config.lighting));
+                self.renderer.set_ao_params(&config.lighting);
                 if old.planet().atmosphere != planet.atmosphere {
                     self.renderer
                         .set_atmosphere(&planet.atmosphere, planet.radius_m());
@@ -1331,6 +1330,7 @@ impl Running {
             .set_atmosphere(&planet.atmosphere, planet.radius_m());
         self.renderer
             .set_post_params(&self.exposure.post_params(&config.lighting));
+        self.renderer.set_ao_params(&config.lighting);
         self.renderer.set_water_level_map(&water_map);
         let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);
         if !self.camera_placed {

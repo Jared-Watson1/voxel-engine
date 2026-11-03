@@ -68,7 +68,8 @@ pub struct Args {
     pub no_atlas_cache: bool,
     /// Draw without the sun's shadow cascades, to attribute their cost (M4, D37).
     pub no_shadows: bool,
-    /// Draw without ambient occlusion (M4, D40). Parsed; the AO arrives with workstream A.
+    /// Draw without ambient occlusion (M4, D40): the AO passes are skipped and the lighting
+    /// reads a visibility of 1.
     pub no_ao: bool,
     /// Draw without bloom (M4, D41); the first bloom level still runs for the exposure.
     pub no_bloom: bool,
@@ -129,7 +130,7 @@ OPTIONS:
                             ~/.cache/voxel-engine/atlas)
     --no-atlas-cache        build the planet atlas without reading or writing the cache
     --no-shadows            draw without the sun's shadow cascades
-    --no-ao                 draw without ambient occlusion (M4, not built yet)
+    --no-ao                 draw without ambient occlusion (the AO passes are skipped)
     --no-bloom              draw without bloom (the first level still feeds the exposure)
     --no-water              draw without the ocean, lakes and rivers (the water share's A/B)
     -h, --help              print this help
