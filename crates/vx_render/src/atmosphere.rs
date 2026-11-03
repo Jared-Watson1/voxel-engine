@@ -692,9 +692,9 @@ fn layouts(device: &wgpu::Device) -> Layouts {
     let out_sky_sh = output(
         "sky sh out",
         &[
-            sampled_entry(5, D2),
-            storage(6, size_of::<SkySh>() as u64),
-            storage(7, SKY_SH_ROWS_BYTES),
+            sampled_entry(20, D2),
+            storage(21, size_of::<SkySh>() as u64),
+            storage(22, SKY_SH_ROWS_BYTES),
         ],
     );
     let pipeline = |label, out: &wgpu::BindGroupLayout| {
@@ -904,15 +904,15 @@ impl AtmospherePass {
             layout: &layouts.out_sky_sh,
             entries: &[
                 wgpu::BindGroupEntry {
-                    binding: 5,
+                    binding: 20,
                     resource: wgpu::BindingResource::TextureView(&luts.sky_view.view),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 6,
+                    binding: 21,
                     resource: sky_sh.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 7,
+                    binding: 22,
                     resource: device
                         .create_buffer(&wgpu::BufferDescriptor {
                             label: Some("sky sh rows"),

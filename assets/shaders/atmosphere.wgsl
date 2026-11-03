@@ -970,11 +970,11 @@ fn aerial_froxel(lut: texture_3d<f32>, uv: vec2<f32>, dir: vec3<f32>, distance: 
 // the bands above 0 fade out by the top and the shape tends to 1.
 // ---------------------------------------------------------------------------------------------
 
-// The SH pass's group 1, at bindings no other entry point of this file uses: the sun's sky view
+// The SH pass's group 1, clear of every other group 1 binding of the module: the sun's sky view
 // LUT, the result, and one row of partial sums per LUT row.
-@group(1) @binding(5) var sky_view_in: texture_2d<f32>;
-@group(1) @binding(6) var<storage, read_write> sky_sh_out: SkySh;
-@group(1) @binding(7) var<storage, read_write> sky_sh_rows: array<vec4<f32>>;
+@group(1) @binding(20) var sky_view_in: texture_2d<f32>;
+@group(1) @binding(21) var<storage, read_write> sky_sh_out: SkySh;
+@group(1) @binding(22) var<storage, read_write> sky_sh_rows: array<vec4<f32>>;
 
 // Threads per LUT row in `project_sky_sh_rows`; each sums every 64th texel of its row.
 const SH_ROW_THREADS: u32 = 64u;
