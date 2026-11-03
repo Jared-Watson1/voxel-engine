@@ -325,15 +325,20 @@ struct WaterHit {
     t: f32,
     // Level of the surface above the mean radius in metres.
     level: f32,
+    // `water_at` the terrain hit's direction where it was looked up (no sea in front, terrain
+    // under the highest level plus the caller's band), else NO_LEVEL; the lighting's wet band
+    // reads it.
+    ground: vec2<f32>,
 };
 
 // The water surface along the unit view `ray` through pixel `coord`: first where the ray meets
 // the sea level sphere before the terrain at a wet direction (the sea, its horizon over terrain
 // beyond it, the planet where no terrain is drawn), then the level at the terrain hit's own
-// direction (lakes above the sea, `ground_water` = `water_at` there or NO_LEVEL), then a river
-// strip nearer than either. `depth` is the terrain's reverse-Z depth (0 for none), `depth_scale`
-// turns a depth into a distance, `b` = dot(camera, ray), and the terrain hit lies `t_ground`
-// along the ray (FAR for none) at `h_ground` above the mean radius.
+// direction (lakes above the sea), then a river strip nearer than either. `depth` is the
+// terrain's reverse-Z depth (0 for none), `depth_scale` turns a depth into a distance, `b` =
+// dot(camera, ray), and the terrain hit lies `t_ground` along the ray (FAR for none) at
+// `h_ground` above the mean radius. The level at the terrain's direction is looked up for terrain
+// under the highest level on the map plus `band` and kept in the result.
 fn find_water(
     coord: vec2<i32>,
     ray: vec3<f32>,
@@ -342,13 +347,14 @@ fn find_water(
     b: f32,
     t_ground: f32,
     h_ground: f32,
-    ground_water: vec2<f32>,
+    band: f32,
 ) -> WaterHit {
     let camera = frame.camera.xyz;
     let h_cam = water.camera.w;
     var hit: WaterHit;
     hit.t = FAR;
     hit.level = 0.0;
+    hit.ground = vec2<f32>(NO_LEVEL, 0.0);
     if water.params.y > 0.5 {
         if h_cam > 0.0 {
             let t_sea = sphere_root(0.0, b, true);
@@ -370,13 +376,15 @@ fn find_water(
                 }
             }
         }
-        let l = ground_water.x;
-        if hit.t >= FAR && depth > 0.0 && l > NO_WATER_BELOW && h_ground < l
-            && l - h_ground <= ground_water.y && h_cam > l {
-            let t = sphere_root(l, b, true);
-            if t >= 0.0 {
-                hit.t = min(t, t_ground);
-                hit.level = l;
+        if hit.t >= FAR && depth > 0.0 && h_ground < water.params.w + band {
+            hit.ground = water_at(camera + t_ground * ray);
+            let l = hit.ground.x;
+            if l > NO_WATER_BELOW && h_ground < l && l - h_ground <= hit.ground.y && h_cam > l {
+                let t = sphere_root(l, b, true);
+                if t >= 0.0 {
+                    hit.t = min(t, t_ground);
+                    hit.level = l;
+                }
             }
         }
     }

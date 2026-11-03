@@ -1,7 +1,7 @@
 use super::*;
 use crate::atmosphere::tests::wgsl_struct_layout;
 
-mod frames;
+pub(crate) mod frames;
 
 fn water_source() -> String {
     crate::lighting::lighting_source()

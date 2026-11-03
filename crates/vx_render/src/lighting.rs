@@ -464,4 +464,174 @@ mod tests {
             );
         }
     }
+
+    /// The BRDF cases the probe integrates: GGX roughness and the cosine of the view angle.
+    const LOBE_CASES: [(f32, f32); 8] = [
+        (1.0, 1.0),
+        (1.0, 0.5),
+        (0.5, 1.0),
+        (0.5, 0.5),
+        (0.25, 1.0),
+        (0.25, 0.5),
+        (0.15, 1.0),
+        (0.15, 0.5),
+    ];
+
+    /// The material model of D39 evaluated on the GPU by the lighting module's own functions,
+    /// appended to it as a compute entry point: a white Lambert surface lit at normal incidence
+    /// by an illuminance of 1 reflects 1 / pi, and the GGX lobe with its Fresnel factor at 1
+    /// reflects under all of the light it receives (its directional albedo, integrated over the
+    /// hemisphere), close to all of it when smooth and about half at roughness 1, where Smith's
+    /// single scattering loses the most.
+    #[test]
+    fn the_brdf_conserves_energy() {
+        let Some((device, queue)) =
+            crate::atmosphere::tests::headless_device(wgpu::Features::empty())
+        else {
+            eprintln!("no GPU adapter available, skipping the_brdf_conserves_energy");
+            return;
+        };
+        const THREADS: usize = 64;
+        let cases: Vec<String> = LOBE_CASES
+            .iter()
+            .map(|(r, c)| format!("vec2<f32>({r:?}, {c:?})"))
+            .collect();
+        let probe = format!(
+            r"
+const PROBE_CASES = array<vec2<f32>, 8>({cases});
+const PROBE_THREADS: u32 = {THREADS}u;
+const PROBE_ROWS: u32 = 1024u;
+const PROBE_COLUMNS: u32 = 1024u;
+@group(1) @binding(7) var<storage, read_write> probe_out: array<vec4<f32>>;
+
+@compute @workgroup_size({THREADS})
+fn brdf_probe(@builtin(local_invocation_index) thread: u32) {{
+    let n = vec3<f32>(0.0, 0.0, 1.0);
+    if thread == 0u {{
+        var white: SurfaceMaterial;
+        white.albedo = vec3<f32>(1.0);
+        white.roughness = 1.0;
+        white.cavity = 0.0;
+        let brdf = surface_brdf(n, n, n, white);
+        probe_out[0] = vec4<f32>(brdf.diffuse, brdf.specular);
+        probe_out[1] = vec4<f32>(reflect_light(n, n, n, white, vec3<f32>(1.0)), 0.0);
+    }}
+    // Midpoint rule over the hemisphere of light directions in (theta, phi); each thread takes
+    // every PROBE_THREADS-th row of theta.
+    let d_theta = 0.5 * PI / f32(PROBE_ROWS);
+    let d_phi = 2.0 * PI / f32(PROBE_COLUMNS);
+    var cases = PROBE_CASES;
+    for (var k = 0u; k < 8u; k++) {{
+        let case_k = cases[k];
+        let v = vec3<f32>(sqrt(1.0 - case_k.y * case_k.y), 0.0, case_k.y);
+        var sum = 0.0;
+        for (var row = thread; row < PROBE_ROWS; row += PROBE_THREADS) {{
+            let theta = (f32(row) + 0.5) * d_theta;
+            let weight = cos(theta) * sin(theta) * d_theta * d_phi;
+            for (var column = 0u; column < PROBE_COLUMNS; column++) {{
+                let phi = (f32(column) + 0.5) * d_phi;
+                let l = vec3<f32>(sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta));
+                sum += ggx_lobe(n, v, l, case_k.x) * weight;
+            }}
+        }}
+        probe_out[2u + k * PROBE_THREADS + thread] = vec4<f32>(sum, 0.0, 0.0, 0.0);
+    }}
+}}
+",
+            cases = cases.join(", ")
+        );
+        let source = format!("{}\n{probe}", lighting_source());
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("brdf probe"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("brdf probe"),
+            layout: None,
+            module: &module,
+            entry_point: Some("brdf_probe"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("the probe compiles: {error}");
+        }
+        let values = 2 + LOBE_CASES.len() * THREADS;
+        let size = (values * 16) as u64;
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("brdf probe out"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("brdf probe readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("brdf probe"),
+            layout: &pipeline.get_bind_group_layout(1),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 7,
+                resource: out.as_entire_binding(),
+            }],
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(1, &group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out, 0, &readback, 0, size);
+        queue.submit([encoder.finish()]);
+        readback.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let data = readback.get_mapped_range(..).expect("mapped");
+        let v: &[[f32; 4]] = bytemuck::cast_slice(&data);
+
+        let inv_pi = std::f32::consts::FRAC_1_PI;
+        for c in 0..3 {
+            assert!(
+                (v[0][c] - inv_pi).abs() < 1.0e-6,
+                "a white Lambert surface at E = 1 gives 1 / pi: {:?}",
+                v[0]
+            );
+        }
+        // At roughness 1 facing the light: D = 1 / pi, V = 1 / 4, F = 0.04.
+        assert!(
+            (v[0][3] - 0.04 * 0.25 * inv_pi).abs() < 1.0e-6,
+            "specular {}",
+            v[0][3]
+        );
+        assert!((v[1][0] - (inv_pi + v[0][3])).abs() < 1.0e-6, "{:?}", v[1]);
+        for (k, (roughness, cos_view)) in LOBE_CASES.iter().enumerate() {
+            let albedo: f32 = (0..THREADS).map(|t| v[2 + k * THREADS + t][0]).sum();
+            eprintln!(
+                "GGX directional albedo at roughness {roughness}, view cosine {cos_view}: {albedo:.4}"
+            );
+            assert!(albedo < 1.0 + 2.0e-3, "under 1: {albedo}");
+            let floor = match *roughness {
+                r if r >= 1.0 => 0.25,
+                r if r >= 0.5 => 0.8,
+                _ => 0.9,
+            };
+            assert!(
+                albedo > floor,
+                "roughness {roughness}: {albedo} over {floor}"
+            );
+        }
+        // At alpha 1 D is 1 / pi and V is 1 / (2 (n.v + n.l)), so facing the view the integral
+        // is that of mu / (1 + mu) over 0 to 1, 1 - ln 2.
+        let facing: f32 = (0..THREADS).map(|t| v[2 + t][0]).sum();
+        assert!(
+            (facing - (1.0 - std::f32::consts::LN_2)).abs() < 2.0e-3,
+            "roughness 1 facing the view: {facing}"
+        );
+    }
 }

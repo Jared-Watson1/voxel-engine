@@ -9,11 +9,15 @@
 // exposure (`exposure.pre`, D41); the tonemap pass applies the rest of the exposure.
 //
 // Per pixel: depth 0 (reverse-Z, infinite far plane) is the sky from the sky view LUT, with the
-// sun disc, the moon, the stars and the night floor. Anything else is terrain: the sun through
-// the transmittance at the pixel's altitude and sun angle, sky ambient from the irradiance LUT,
-// ground bounce, the moon and the night floor. Where the pixel lies under the water the water
-// surface is shaded over the terrain radiance, and the aerial perspective from the froxel volume
-// is applied once, at the water surface or the terrain. A per pixel march replaces the LUTs where
+// sun disc, the moon, the stars and the night floor. Anything else is terrain, shaded with the
+// material model of D39 from the G-buffer (albedo and GGX roughness, normal and cavity): the sun
+// and the moon through a Lambert diffuse and a GGX specular lobe, the sun through the
+// transmittance at the pixel's altitude and sun angle; the directional sky ambient (the sky SH's
+// shape scaled by the irradiance LUT), the ground bounce and the specular sky ambient, all three
+// under the ambient occlusion and the cavity; the night floor; and a wet band just above the
+// water. Where the pixel lies under the water the water surface is shaded over the terrain
+// radiance, and the aerial perspective from the froxel volume is applied once, at the water
+// surface or the terrain. A per pixel march replaces the LUTs where
 // they fall short: surfaces beyond the froxel range, and from outside the atmosphere a planet
 // small on screen (a sharp limb over few pixels) and the rim of the froxels. Positions are camera
 // relative (D4); the camera's position relative to the planet centre comes from the uniform.
@@ -40,6 +44,22 @@ const HDR_MAX: f32 = 60000.0;
 // Factor on the radiance of the bottom under the water below which the terrain behind the water
 // is not shaded at all: under a tenth of an f16 step of the water's own radiance.
 const THROUGH_MIN: f32 = 1.0e-4;
+// Fresnel reflectance at normal incidence of every terrain material, a dielectric (Karis 2013).
+const F0_DIELECTRIC: f32 = 0.04;
+// Smallest GGX alpha (roughness squared), so a perfectly smooth value never divides by zero.
+const MIN_ALPHA: f32 = 0.002;
+// The wet band (D39): terrain up to this height above the local water level is wet, fully in the
+// lower half, darkened to this share of its albedo and as smooth as this roughness.
+const WET_BAND_M: f32 = 1.0;
+const WET_ALBEDO: f32 = 0.7;
+const WET_ROUGHNESS: f32 = 0.3;
+// The specular sky ambient samples the sky view LUT along the reflected ray for surfaces under
+// the first roughness, the mean sky over the reflected hemisphere above the second, a blend
+// between (the LUT is the sharp sky; rough lobes see its cosine weighted mean).
+const SHARP_REFLECTION_BELOW: f32 = 0.2;
+const MEAN_REFLECTION_ABOVE: f32 = 0.7;
+// Below this luminance the sky SH counts as not written yet (zeros until the sky SH pass runs).
+const SH_MIN: f32 = 1.0e-12;
 
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
@@ -93,24 +113,217 @@ fn march_view(camera: vec3<f32>, dir: vec3<f32>, t_limit: f32) -> ScatteringResu
     return integrate_scattering(origin, dir, frame.sun_direction.xyz, t_limit - entry, VIEW_STEPS, entry == 0.0, false, true, false, view_ground_radius());
 }
 
-// Outgoing radiance of a Lambert surface at `p` (relative to the planet centre): the sun through
-// the atmosphere times its visibility `sun_vis`, the sky ambient on the upper hemisphere of the
-// normal and the ground bounce on the lower one, both times the ambient occlusion `ao`, the moon
-// and the night floor.
-fn surface_radiance(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, sun_vis: f32, ao: f32) -> vec3<f32> {
+// The material of a surface point (D39).
+struct SurfaceMaterial {
+    albedo: vec3<f32>,
+    // GGX perceptual roughness, 0 to 1; alpha is its square.
+    roughness: f32,
+    // Share of the ambient light the small scale hollows block, 0 for none.
+    cavity: f32,
+};
+
+// GGX normal distribution for the cosine `n_h` and alpha squared `a2` (Walter et al. 2007, as
+// in Karis 2013, https://blog.selfshadow.com/publications/s2013-shading-course/karis/
+// s2013_pbs_epic_notes_v2.pdf).
+fn ggx_distribution(n_h: f32, a2: f32) -> f32 {
+    let d = (n_h * a2 - n_h) * n_h + 1.0;
+    return a2 / (PI * d * d);
+}
+
+// Smith's height correlated masking and shadowing for GGX divided by 4 n.v n.l, the visibility
+// term (Heitz 2014, https://jcgt.org/published/0003/02/03/; the form of Lagarde and de Rousiers
+// 2014, https://seblagarde.wordpress.com/wp-content/uploads/2015/07/
+// course_notes_moving_frostbite_to_pbr_v32.pdf).
+fn smith_visibility(n_v: f32, n_l: f32, a2: f32) -> f32 {
+    let lambda_v = n_l * sqrt((n_v - n_v * a2) * n_v + a2);
+    let lambda_l = n_v * sqrt((n_l - n_l * a2) * n_l + a2);
+    return 0.5 / max(lambda_v + lambda_l, 1.0e-7);
+}
+
+// Schlick's approximation of the Fresnel reflectance at normal incidence `f0` for the cosine `c`.
+fn fresnel_schlick(f0: f32, c: f32) -> f32 {
+    let m = 1.0 - clamp(c, 0.0, 1.0);
+    let m2 = m * m;
+    return f0 + (1.0 - f0) * (m2 * m2 * m);
+}
+
+// The GGX lobe without its Fresnel factor, D V, for unit normal `n`, view `v` and light `l`.
+fn ggx_lobe(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32) -> f32 {
+    let h = normalize(v + l);
+    let a = max(roughness * roughness, MIN_ALPHA);
+    let a2 = a * a;
+    let n_v = max(dot(n, v), 1.0e-4);
+    let n_l = max(dot(n, l), 0.0);
+    return ggx_distribution(max(dot(n, h), 0.0), a2) * smith_visibility(n_v, n_l, a2);
+}
+
+struct Brdf {
+    // Lambert: albedo / pi.
+    diffuse: vec3<f32>,
+    // GGX with Smith height correlated visibility and Schlick's Fresnel at F0 0.04.
+    specular: f32,
+};
+
+// The BRDF of D39 for light from unit `l` seen from unit `v` (Karis 2013).
+fn surface_brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, m: SurfaceMaterial) -> Brdf {
+    var out: Brdf;
+    out.diffuse = m.albedo / PI;
+    out.specular = ggx_lobe(n, v, l, m.roughness) * fresnel_schlick(F0_DIELECTRIC, dot(v, normalize(v + l)));
+    return out;
+}
+
+// Radiance towards `v` from a light from `l` that gives the surface the irradiance `e` (the
+// cosine with the normal included).
+fn reflect_light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, m: SurfaceMaterial, e: vec3<f32>) -> vec3<f32> {
+    let brdf = surface_brdf(n, v, l, m);
+    return (brdf.diffuse + vec3<f32>(brdf.specular)) * e;
+}
+
+// The analytic environment BRDF of Lazarov 2013 (https://blog.selfshadow.com/publications/
+// s2013-shading-course/lazarov/s2013_pbs_black_ops_2_notes.pdf) in Karis's fit to roughness
+// (https://www.unrealengine.com/en-US/blog/physically-based-shading-on-mobile): the share of a
+// uniform environment's radiance the GGX lobe reflects at the view cosine `n_v`.
+fn env_brdf(f0: f32, roughness: f32, n_v: f32) -> f32 {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * n_v)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    return f0 * ab.x + ab.y;
+}
+
+// Specular occlusion from the ambient occlusion `ao` and the roughness (Lagarde and de Rousiers
+// 2014, section 4.10.2).
+fn specular_occlusion(n_v: f32, ao: f32, roughness: f32) -> f32 {
+    return clamp(pow(n_v + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
+// The irradiance of the sky SH on a surface facing unit `d` (D39). The coefficients are those of
+// the sky radiance convolved with the clamped cosine (Ramamoorthi and Hanrahan 2001,
+// https://cseweb.ucsd.edu/~ravir/papers/envmap/envmap.pdf), in body fixed axes and the real SH
+// basis in band order (0, 0), (1, -1), (1, 0), (1, 1), (2, -2), (2, -1), (2, 0), (2, 1), (2, 2)
+// with Y(1, -1) along y, Y(1, 0) along z and Y(1, 1) along x (Sloan 2008, "Stupid Spherical
+// Harmonics Tricks"). Only ratios are used, so a common scale cancels.
+fn sky_sh_irradiance(d: vec3<f32>) -> vec3<f32> {
+    let c = &sky_sh.coefficients;
+    var e = (*c)[0].rgb * 0.282095;
+    e += ((*c)[1].rgb * d.y + (*c)[2].rgb * d.z + (*c)[3].rgb * d.x) * 0.488603;
+    e += ((*c)[4].rgb * (d.x * d.y) + (*c)[5].rgb * (d.y * d.z) + (*c)[7].rgb * (d.x * d.z)) * 1.092548;
+    e += (*c)[6].rgb * (0.315392 * (3.0 * d.z * d.z - 1.0));
+    e += (*c)[8].rgb * (0.546274 * (d.x * d.x - d.y * d.y));
+    return e;
+}
+
+// Rotates unit `v` by the rotation that takes unit `a` onto unit `b` (Rodrigues' formula in its
+// half angle form, stable while the two are not opposite).
+fn rotate_onto(v: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let k = cross(a, b);
+    let c = dot(a, b);
+    return v * c + cross(k, v) + k * (dot(k, v) / max(1.0 + c, 1.0e-4));
+}
+
+// What the sky ambient needs of the camera, the same for every pixel.
+struct SkyFrame {
+    // Unit up at the camera the sky view LUT and the sky SH were computed for.
+    up: vec3<f32>,
+    // The camera lifted onto the LUTs' ground, for the sky view LUT.
+    lut_camera: vec3<f32>,
+    // The SH irradiance on a horizontal surface at the camera.
+    sh_up: vec3<f32>,
+    // Whether the sky SH has been written (all zeros before the sky SH pass runs).
+    sh: bool,
+    // Share of the sharp sky view LUT in the specular sky: the LUT holds the sky seen from the
+    // camera, which stands for the sky over the surface while the camera is low.
+    sharp: f32,
+};
+
+fn sky_frame(lut_camera: vec3<f32>) -> SkyFrame {
+    var out: SkyFrame;
+    out.up = normalize(lut_camera);
+    out.lut_camera = lut_camera;
+    out.sh_up = sky_sh_irradiance(out.up);
+    out.sh = dot(out.sh_up, vec3<f32>(0.2126, 0.7152, 0.0722)) > SH_MIN;
+    let height = top_radius() - bottom_radius();
+    let altitude = length(frame.camera.xyz) - bottom_radius();
+    out.sharp = 1.0 - smoothstep(REFLECTION_LUT_BELOW * height, REFLECTION_MEAN_ABOVE * height, altitude);
+    return out;
+}
+
+// Sky irradiance on a surface facing unit `d` at a point whose up is `up`, per unit of the
+// irradiance `e_horizontal` on a horizontal surface there: the sky SH's shape `sh(d) / sh(up)`
+// with the pixel's frame rotated onto the camera's (so a distant point sees its own zenith), or
+// before the SH is written the hemisphere weighting `0.5 + 0.5 d.up` of M3.
+fn sky_shape(d: vec3<f32>, up: vec3<f32>, sky: SkyFrame) -> vec3<f32> {
+    if !sky.sh {
+        return vec3<f32>(0.5 + 0.5 * dot(d, up));
+    }
+    let e = sky_sh_irradiance(rotate_onto(d, up, sky.up));
+    return max(e, vec3<f32>(0.0)) / max(sky.sh_up, vec3<f32>(SH_MIN));
+}
+
+// Outgoing radiance towards unit `v` of a surface of material `m` at `p` (relative to the planet
+// centre) with unit normal `n`: the sun through the atmosphere and the moon (D43), both times the
+// shadow light's visibility `vis` (the sun by day and the moon by night; whichever is not the
+// shadow light is negligible beside the other, so both take it), through the BRDF; the sky
+// ambient with the sky's directional shape, the ground bounce on the lower hemisphere of the
+// normal and the specular sky ambient, all three times the ambient occlusion `ao` and the cavity
+// (never the direct light, D39, D40); and the night floor.
+fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial, vis: f32, ao: f32, sky: SkyFrame) -> vec3<f32> {
     let r = max(length(p), bottom_radius() + ground_offset());
     let up = normalize(p);
     let sun = frame.sun_direction.xyz;
     let mu_sun = dot(up, sun);
     let e_sun = frame.sun_illuminance.rgb;
     let sun_transmittance = transmittance_to_top(r, mu_sun) * planet_shadow(r, mu_sun);
-    let direct = e_sun * sun_transmittance * max(dot(n, sun), 0.0) * sun_vis;
-    let sky = sky_irradiance(r, mu_sun) * e_sun * frame.params.z;
+    var radiance = reflect_light(n, v, sun, m, e_sun * sun_transmittance * (max(dot(n, sun), 0.0) * vis));
+    if frame.moon.w > 0.0 {
+        let e_moon = moon_light(p, n);
+        if any(e_moon > vec3<f32>(0.0)) {
+            radiance += reflect_light(n, v, normalize(frame.moon.xyz), m, e_moon * vis);
+        }
+    }
+
+    let e_horizontal = sky_irradiance(r, mu_sun) * e_sun * frame.params.z;
     let hemisphere = 0.5 + 0.5 * dot(n, up);
-    let ground_irradiance = sky + e_sun * sun_transmittance * max(mu_sun, 0.0);
+    let ground_irradiance = e_horizontal + e_sun * sun_transmittance * max(mu_sun, 0.0);
     let bounce = atmosphere.ground.rgb * ground_irradiance * (1.0 - hemisphere);
-    let irradiance = direct + sky * hemisphere * ao + bounce * ao + moon_light(p, n);
-    return albedo / PI * irradiance + albedo * frame.night.rgb * hemisphere;
+    let occlusion = ao * (1.0 - m.cavity);
+    radiance += m.albedo / PI * (e_horizontal * sky_shape(n, up, sky) + bounce) * occlusion;
+
+    // The sky the GGX lobe reflects: the mean sky radiance over the hemisphere around the
+    // reflected ray (its irradiance over pi), sharpening to the sky view LUT along the ray for
+    // smooth surfaces seen from a low camera. Reflected rays under the horizon are lifted onto it.
+    let n_v = max(dot(n, v), 1.0e-4);
+    var reflected = reflect(-v, n);
+    let rise = dot(reflected, up);
+    if rise < 0.01 {
+        reflected = normalize(reflected + up * (0.01 - rise));
+    }
+    var env = e_horizontal * sky_shape(reflected, up, sky) / PI;
+    let sharp = sky.sharp * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, m.roughness));
+    if sharp > 0.0 {
+        let lut = sky_view_radiance(sky.lut_camera, rotate_onto(reflected, up, sky.up), false) * e_sun * frame.params.z;
+        env = mix(env, lut, sharp);
+    }
+    radiance += env * (env_brdf(F0_DIELECTRIC, m.roughness, n_v) * specular_occlusion(n_v, occlusion, m.roughness));
+
+    return radiance + m.albedo * frame.night.rgb * hemisphere;
+}
+
+// How wet the terrain is at `h_ground` above the mean radius (D39): in a band up to `WET_BAND_M`
+// above the local water level `ground.x` (`water_at` at the terrain's direction, NO_LEVEL without
+// water there or where the terrain lies under a water surface). Submerged terrain keeps its dry
+// albedo, so the shallows stay turquoise over pale sand; the foam covers the water line.
+fn wetness(h_ground: f32, ground: vec2<f32>) -> f32 {
+    if ground.x <= NO_WATER_BELOW {
+        return 0.0;
+    }
+    let above = h_ground - ground.x;
+    if above < 0.0 {
+        // Under the level: water drawn over it, or a dry hollow beyond the depth allowance.
+        return 0.0;
+    }
+    return 1.0 - smoothstep(0.5 * WET_BAND_M, WET_BAND_M, above);
 }
 
 // Radiance of the sun disc along `dir` above the atmosphere, limb darkened, normalised so the
@@ -257,6 +470,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var hit: WaterHit;
     hit.t = FAR;
     hit.level = 0.0;
+    hit.ground = vec2<f32>(NO_LEVEL, 0.0);
     var under = false;
     var b = 0.0;
     var t_ground = FAR;
@@ -265,18 +479,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         b = dot(camera_raw, ray);
         // Distance along the ray of a reverse-Z depth (vx_core::Projection: depth = near / view z).
         let depth_scale = water.forward.w / dot(water.forward.xyz, ray);
-        var ground_water = vec2<f32>(NO_LEVEL, 0.0);
         if depth > 0.0 {
             t_ground = depth_scale / depth;
             h_ground = altitude_along(t_ground, b);
-            if water.params.y > 0.5 && h_ground < water.params.w {
-                ground_water = water_at(camera_raw + t_ground * ray);
-            }
         }
         // The level over the camera comes from the CPU (`level_at` in water.rs), decided in f64.
         under = water.air.z > NO_WATER_BELOW && water.camera.w < water.air.z;
         if !under {
-            hit = find_water(coord, ray, depth, depth_scale, b, t_ground, h_ground, ground_water);
+            hit = find_water(coord, ray, depth, depth_scale, b, t_ground, h_ground, WET_BAND_M);
         }
     }
     let wet = hit.t < FAR;
@@ -290,15 +500,30 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // The surface's own radiance, skipped where the water hides it.
     var colour = vec3<f32>(0.0);
     if surface && max(shade.through.r, max(shade.through.g, shade.through.b)) > THROUGH_MIN {
+        let sky = sky_frame(lut_camera);
         if fallback {
             let p = camera + distance * ray;
-            colour = surface_radiance(p, normalize(p), atmosphere.ground.rgb, 1.0, 1.0);
+            var ground: SurfaceMaterial;
+            ground.albedo = atmosphere.ground.rgb;
+            ground.roughness = 1.0;
+            ground.cavity = 0.0;
+            colour = surface_radiance(p, normalize(p), -ray, ground, 1.0, 1.0, sky);
         } else {
-            let albedo = textureLoad(albedo_tex, coord, 0).rgb;
-            let normal = normalize(textureLoad(normal_tex, coord, 0).xyz);
+            let albedo = textureLoad(albedo_tex, coord, 0);
+            let packed = textureLoad(normal_tex, coord, 0);
+            let normal = normalize(packed.xyz);
+            var m: SurfaceMaterial;
+            m.albedo = albedo.rgb;
+            m.roughness = albedo.a;
+            m.cavity = packed.w;
+            if water.view.z > 0.5 {
+                let w = wetness(h_ground, hit.ground);
+                m.albedo *= mix(1.0, WET_ALBEDO, w);
+                m.roughness = mix(m.roughness, WET_ROUGHNESS, w);
+            }
             let sun_vis = sun_visibility(pos, normal, distance);
             let ao = ao_at(coord, distance, normal);
-            colour = surface_radiance(camera_raw + pos, normal, albedo, sun_vis, ao);
+            colour = surface_radiance(camera_raw + pos, normal, -dir, m, sun_vis, ao, sky);
         }
     }
 

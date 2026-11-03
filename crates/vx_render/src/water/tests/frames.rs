@@ -20,7 +20,7 @@ const RADIUS_M: f32 = 600_000.0;
 const BROWN: u8 = 2;
 const YELLOW: u8 = 4;
 
-pub(super) struct Scene {
+pub(crate) struct Scene {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub passes: FramePasses,

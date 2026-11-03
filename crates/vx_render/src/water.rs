@@ -780,4 +780,4 @@ fn water_at(nodes: &[[f32; 2]], cells: u32, p: DVec3) -> Option<(f64, f64)> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
