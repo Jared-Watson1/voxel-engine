@@ -389,16 +389,26 @@ fn moon(frame: &FrameInput, direction: Vec3, illuminance: Vec3, light_blend: f32
     }
 }
 
+/// Whether `full` and `half` (the lookups with a second light at weight 1 and 0.5) add to
+/// `alone` (the sun's alone) in proportion to the weight, per colour channel, and never take
+/// from it (D43 as amended: the second light is added, not crossfaded).
+fn adds_in_proportion(alone: [f32; 4], half: [f32; 4], full: [f32; 4]) -> bool {
+    (0..3).all(|c| {
+        let (a, h, f) = (alone[c], half[c], full[c]);
+        f >= a && h >= a && ((f - a) - 2.0 * (h - a)).abs() <= 1.0e-9 + 1.0e-5 * f.abs()
+    })
+}
+
 /// The twilight pair (D43): with the second light's weight at 0 the radiance of the sky, froxel
 /// and march lookups of atmosphere.wgsl is bit identical to the expressions lighting.wgsl used
 /// at the interface commit (the froxels' share too, the march's share within 1e-6); with the
-/// second light equal to the sun at half weight they equal the sun's alone (within rounding);
-/// with a dim second light elsewhere at weight 1 they follow it.
+/// second light equal to the sun at half weight they are 1.5 times the sun's alone (within
+/// rounding); with a second light elsewhere it adds to the sun's in proportion to its weight.
 #[test]
-fn the_light_pair_crossfade_is_the_sun_alone_at_weight_0() {
+fn the_light_pair_is_the_sun_alone_at_weight_0_and_adds_the_second_light() {
     let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
         eprintln!(
-            "no GPU adapter available, skipping the_light_pair_crossfade_is_the_sun_alone_at_weight_0"
+            "no GPU adapter available, skipping the_light_pair_is_the_sun_alone_at_weight_0_and_adds_the_second_light"
         );
         return;
     };
@@ -429,42 +439,61 @@ fn the_light_pair_crossfade_is_the_sun_alone_at_weight_0() {
     );
     assert!(alone.iter().all(|s| s.old_sky[2] > 0.0));
 
-    // The second light at the sun, half weight: the pair's passes run and agree with the sun's
-    // within an f16 step of the LUTs (the two sets round the same values independently).
+    // The second light at the sun, half weight: the pair's passes run and add half of the sun's
+    // own radiance again, within an f16 step of the LUTs (the two sets round the same values
+    // independently).
     frame.moon = Some(moon(&frame, sun, frame.sun.illuminance, 0.5));
     run_luts(&device, &queue, &mut pass, &frame);
     let same = run_lookups(&device, &queue, &pass);
     let close = |a: [f32; 4], b: [f32; 4]| {
-        a.iter()
-            .zip(b)
+        a[..3]
+            .iter()
+            .zip(&b[..3])
             .all(|(x, y)| (x - y).abs() <= 1.0e-6 + 2.0e-3 * x.abs().max(y.abs()))
     };
+    let and_a_half = |v: [f32; 4]| [1.5 * v[0], 1.5 * v[1], 1.5 * v[2], v[3]];
     for (i, (s, a)) in same.iter().zip(&alone).enumerate() {
         assert!(
-            close(s.new_sky, a.new_sky),
+            close(s.new_sky, and_a_half(a.new_sky)),
             "sky {i}: {:?} {:?}",
             s.new_sky,
             a.new_sky
         );
-        assert!(close(s.new_froxel, a.new_froxel), "froxel {i}");
-        assert!(close(s.new_march, a.new_march), "march {i}");
+        assert!(close(s.new_froxel, and_a_half(a.new_froxel)), "froxel {i}");
+        assert!(close(s.new_march, and_a_half(a.new_march)), "march {i}");
     }
 
-    // A dim second light elsewhere at full weight: the lookups follow it, not the sun.
-    let dim = Vec3::splat(1.0e-3);
-    frame.moon = Some(moon(&frame, Vec3::new(-0.2, 0.8, -0.5), dim, 1.0));
+    // A second light elsewhere at half and full weight: it adds to the sun's in proportion.
+    let other = Vec3::new(-0.2, 0.8, -0.5);
+    frame.moon = Some(moon(&frame, other, Vec3::splat(0.3), 0.5));
     run_luts(&device, &queue, &mut pass, &frame);
-    let second = run_lookups(&device, &queue, &pass);
-    let sky_ratio = second
+    let half = run_lookups(&device, &queue, &pass);
+    frame.moon = Some(moon(&frame, other, Vec3::splat(0.3), 1.0));
+    run_luts(&device, &queue, &mut pass, &frame);
+    let full = run_lookups(&device, &queue, &pass);
+    for (i, ((a, h), f)) in alone.iter().zip(&half).zip(&full).enumerate() {
+        assert!(
+            adds_in_proportion(a.new_sky, h.new_sky, f.new_sky),
+            "sky {i}: {:?} {:?} {:?}",
+            a.new_sky,
+            h.new_sky,
+            f.new_sky
+        );
+        assert!(
+            adds_in_proportion(a.new_froxel, h.new_froxel, f.new_froxel),
+            "froxel {i}"
+        );
+        assert!(
+            adds_in_proportion(a.new_march, h.new_march, f.new_march),
+            "march {i}"
+        );
+    }
+    let added: f32 = full
         .iter()
-        .map(|s| s.new_sky[2] / s.old_sky[2])
-        .fold(0.0, f32::max);
-    assert!(sky_ratio < 0.05, "the dim second light's sky: {sky_ratio}");
-    assert!(
-        second
-            .iter()
-            .all(|s| s.new_sky[2] > 0.0 && s.new_march[2] >= 0.0)
-    );
+        .zip(&alone)
+        .map(|(f, a)| f.new_sky[2] - a.new_sky[2])
+        .sum();
+    assert!(added > 0.0, "the second light lights the sky");
 }
 
 /// One sample of the sky blend kernel: the sky and air path composition of lighting.wgsl as it
@@ -683,8 +712,8 @@ fn run_sky_blend(
 /// march of lighting.wgsl are bit identical to the expressions they replaced, on the ground (the
 /// march past the froxel range), at 1,500 km (the march at the silhouette band) and at 4,000 km
 /// (the sky's own march blended with the LUT); with the second light at the sun and half weight
-/// they agree with the sun's alone within the LUTs' rounding; with a dim second light elsewhere
-/// at full weight the sky follows it.
+/// they are 1.5 times the sun's alone within the LUTs' rounding; with a second light elsewhere
+/// it adds to the sun's in proportion to its weight and takes nothing from it (D43 as amended).
 #[test]
 fn the_twilight_sky_is_the_sun_alone_at_weight_0() {
     let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
@@ -731,8 +760,8 @@ fn the_twilight_sky_is_the_sun_alone_at_weight_0() {
             }
         }
 
-        // The second light at the sun, half weight: the moon's LUT pair and march agree with
-        // the sun's within an f16 step of the LUTs.
+        // The second light at the sun, half weight: the moon's LUT pair and march add half of
+        // the sun's own radiance again, within an f16 step of the LUTs.
         frame.moon = Some(moon(&frame, sun, frame.sun.illuminance, 0.5));
         run_luts(&device, &queue, &mut pass, &frame);
         let same = run_sky_blend(&device, &queue, &pass);
@@ -742,14 +771,15 @@ fn the_twilight_sky_is_the_sun_alone_at_weight_0() {
                 .zip(&b[..3])
                 .all(|(x, y)| (x - y).abs() <= 1.0e-6 + 2.0e-3 * x.abs().max(y.abs()))
         };
+        let and_a_half = |v: [f32; 4]| [1.5 * v[0], 1.5 * v[1], 1.5 * v[2], v[3]];
         for (i, (s, a)) in same.iter().zip(&alone).enumerate() {
             assert!(
-                close(s.new_sky, a.new_sky),
+                close(s.new_sky, and_a_half(a.new_sky)),
                 "{name} sky {i}: {:?} {:?}",
                 s.new_sky,
                 a.new_sky
             );
-            assert!(close(s.new_air, a.new_air), "{name} air {i}");
+            assert!(close(s.new_air, and_a_half(a.new_air)), "{name} air {i}");
             assert_eq!(
                 bits(s.new_sky_transmittance),
                 bits(a.new_sky_transmittance),
@@ -757,18 +787,39 @@ fn the_twilight_sky_is_the_sun_alone_at_weight_0() {
             );
         }
 
-        // A dim second light elsewhere at full weight: the sky follows it, not the sun.
-        let dim = Vec3::splat(1.0e-3);
-        frame.moon = Some(moon(&frame, Vec3::new(-0.2, 0.8, -0.5), dim, 1.0));
+        // A second light elsewhere at half and full weight: it adds to the sun's in proportion
+        // and takes nothing from it, so from orbit the sunlit limb stays.
+        let other = Vec3::new(-0.2, 0.8, -0.5);
+        frame.moon = Some(moon(&frame, other, Vec3::splat(0.3), 0.5));
         run_luts(&device, &queue, &mut pass, &frame);
-        let second = run_sky_blend(&device, &queue, &pass);
-        // Over the whole view, since from orbit the second light lights air the sun leaves dark.
-        let blue = |samples: &[SkyBlendOut]| samples.iter().map(|s| s.new_sky[2]).sum::<f32>();
-        assert!(blue(&alone) > 0.0, "{name}: a sky lit by the sun");
-        let ratio = blue(&second) / blue(&alone);
-        assert!(ratio < 0.05, "{name}: the dim second light's sky {ratio}");
+        let half = run_sky_blend(&device, &queue, &pass);
+        frame.moon = Some(moon(&frame, other, Vec3::splat(0.3), 1.0));
+        run_luts(&device, &queue, &mut pass, &frame);
+        let full = run_sky_blend(&device, &queue, &pass);
+        for (i, ((a, h), f)) in alone.iter().zip(&half).zip(&full).enumerate() {
+            assert!(
+                adds_in_proportion(a.new_sky, h.new_sky, f.new_sky),
+                "{name} sky {i}: {:?} {:?} {:?}",
+                a.new_sky,
+                h.new_sky,
+                f.new_sky
+            );
+            assert!(
+                adds_in_proportion(a.new_air, h.new_air, f.new_air),
+                "{name} air {i}: {:?} {:?} {:?}",
+                a.new_air,
+                h.new_air,
+                f.new_air
+            );
+        }
+        let added: f32 = full
+            .iter()
+            .zip(&alone)
+            .map(|(f, a)| f.new_sky[2] - a.new_sky[2])
+            .sum();
+        assert!(added > 0.0, "{name}: the second light lights the sky");
         assert!(
-            second.iter().all(|s| s.new_sky[..3]
+            full.iter().all(|s| s.new_sky[..3]
                 .iter()
                 .chain(&s.new_air[..3])
                 .all(|c| c.is_finite() && *c >= 0.0)),
@@ -780,4 +831,121 @@ fn the_twilight_sky_is_the_sun_alone_at_weight_0() {
         "the far view blends the sky's march with the LUT"
     );
     assert!(air_march > 0, "some air paths take the march");
+}
+
+/// The sky SH adds the second light's sky to the sun's by its weight (D43 as amended): with the
+/// second light at the sun and half weight every coefficient is 1.5 times the sun's alone,
+/// within an f16 step of the LUTs.
+#[test]
+fn the_sky_sh_adds_the_second_light() {
+    let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+        eprintln!("no GPU adapter available, skipping the_sky_sh_adds_the_second_light");
+        return;
+    };
+    let radius_m = 600_000.0_f32;
+    let mut pass = AtmospherePass::new(&device, &queue);
+    pass.set_params(&AtmosphereParams::default(), f64::from(radius_m));
+    let sun = Vec3::new(0.6, 0.3, 0.2).normalize();
+    let mut frame = frame_input(radius_m, 30.0, sun, Vec3::new(1.0, -0.1, 0.3), 64, 64);
+    run_luts(&device, &queue, &mut pass, &frame);
+    let alone = read_sky_sh(&device, &queue, &pass);
+    frame.moon = Some(moon(&frame, sun, frame.sun.illuminance, 0.5));
+    run_luts(&device, &queue, &mut pass, &frame);
+    let both = read_sky_sh(&device, &queue, &pass);
+    let scale = alone.coefficients[0][..3]
+        .iter()
+        .fold(0.0_f32, |m, c| m.max(c.abs()));
+    assert!(scale > 0.0);
+    for (k, (b, a)) in both
+        .coefficients
+        .iter()
+        .zip(&alone.coefficients)
+        .enumerate()
+    {
+        for c in 0..3 {
+            assert!(
+                (b[c] - 1.5 * a[c]).abs() <= 2.0e-3 * scale,
+                "coefficient {k} channel {c}: {} against 1.5 x {}",
+                b[c],
+                a[c]
+            );
+        }
+    }
+}
+
+/// The cost of the moon's LUT pair and second marches at night (D43 as amended, additive):
+/// `cargo test -p vx_render night_pair_cost -- --ignored --nocapture`. At 1080p over the 600 km
+/// planet at midnight, on the ground, at 300 km looking at the limb and at 1,500 km, frames
+/// alternate between the moon's weight at 0 and 1 so a load on the shared GPU shifts both; per
+/// scene and repeat the medians of the lighting pass at each weight, of the per pair difference,
+/// and of the pair's two LUT passes.
+#[test]
+#[ignore]
+fn night_pair_cost_at_1080p() {
+    use super::tests::{Harness, Surface};
+    let Some(mut h) = Harness::new(1920, 1080) else {
+        eprintln!("no GPU adapter available, skipping night_pair_cost_at_1080p");
+        return;
+    };
+    if !h.timer.supported() {
+        eprintln!("no timestamp queries, skipping night_pair_cost_at_1080p");
+        return;
+    }
+    let radius_m = 600_000.0_f32;
+    h.atmosphere
+        .set_params(&AtmosphereParams::default(), f64::from(radius_m));
+    let (w, hh) = (h.width, h.height);
+    let sun = Vec3::new(0.3, -0.9, 0.2).normalize();
+    let moon_dir = Vec3::new(1.0, 0.7, 0.2).normalize();
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).copied().unwrap_or(f64::NAN)
+    };
+    for (name, altitude, forward) in [
+        ("ground", 2.0, Vec3::new(1.0, 0.05, 0.2)),
+        ("300 km at the limb", 3.0e5, Vec3::new(1.0, -0.6, 0.0)),
+        ("1,500 km", 1.5e6, Vec3::new(0.45, -1.0, 0.0)),
+    ] {
+        let frame_at = |blend: f32| {
+            let mut frame = frame_input(radius_m, altitude, sun, forward, w, hh);
+            frame.moon = Some(moon(&frame, moon_dir, Vec3::splat(2.2e-5), blend));
+            frame
+        };
+        let (off, on) = (frame_at(0.0), frame_at(1.0));
+        for repeat in 1..=2 {
+            let (mut a, mut b, mut delta, mut pair) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for i in 0..43 {
+                let lighting = |t: &crate::GpuTimings| t.pass_ms("lighting");
+                let t_off = h.render(&off, Surface::Sphere);
+                let t_on = h.render(&on, Surface::Sphere);
+                if i < 3 {
+                    continue;
+                }
+                if let (Some(t_off), Some(t_on)) = (t_off, t_on)
+                    && let (Some(x), Some(y)) = (lighting(&t_off), lighting(&t_on))
+                {
+                    a.push(x);
+                    b.push(y);
+                    delta.push(y - x);
+                    pair.push(
+                        t_on.pass_ms("sky view lut (second light)").unwrap_or(0.0)
+                            + t_on
+                                .pass_ms("aerial perspective lut (second light)")
+                                .unwrap_or(0.0),
+                    );
+                }
+            }
+            let pairs = delta.len();
+            eprintln!(
+                "{name} at {w}x{hh}: lighting at weight 0 {:.3} ms, at 1 {:.3} ms, median \
+                 difference {:+.3} ms, the pair's LUT passes {:.3} ms ({} pairs, repeat {repeat})",
+                median(a),
+                median(b),
+                median(delta),
+                median(pair),
+                pairs
+            );
+        }
+    }
 }

@@ -83,8 +83,9 @@ struct SkySh {
 // atmosphere.rs.
 struct AtmosphereFrame {
     // xyz: unit direction towards the second light, the moon. w: the weight of the sky view and
-    // aerial perspective LUTs built for it, a crossfade with the sun's set (D43); 0 leaves every
-    // lookup as it is with the sun alone.
+    // aerial perspective LUTs built for it, the moon's share added to the sun's set, which always
+    // counts in full (D43 as amended: additive, not a crossfade); 0 leaves every lookup as it is
+    // with the sun alone.
     second_light: vec4<f32>,
     // rgb: the second light's illuminance above the atmosphere in the units of the sun's.
     // w: unused.
@@ -816,7 +817,7 @@ fn sky_view_lookup(lut: texture_2d<f32>, camera: vec3<f32>, dir: vec3<f32>, ligh
 }
 
 // Sky radiance along `dir` with the lights' illuminance applied: the sun's sky view LUT `lut`
-// crossfaded with the second light's by `second_light_weight` (D43).
+// plus the second light's times `second_light_weight` (D43, additive).
 fn sky_view_lights(lut: texture_2d<f32>, camera: vec3<f32>, dir: vec3<f32>, hits_ground: bool) -> vec3<f32> {
     let sun = sky_view_lookup(lut, camera, dir, frame.sun_direction.xyz, hits_ground) * frame.sun_illuminance.rgb;
     let blend = second_light_weight();
@@ -824,20 +825,20 @@ fn sky_view_lights(lut: texture_2d<f32>, camera: vec3<f32>, dir: vec3<f32>, hits
         return sun;
     }
     let second = sky_view_lookup(sky_view_lut_second, camera, dir, atmosphere_frame.second_light.xyz, hits_ground);
-    return mix(sun, second * atmosphere_frame.second_illuminance.rgb, blend);
+    return sun + second * atmosphere_frame.second_illuminance.rgb * blend;
 }
 
 // In-scattering and transmittance along a view ray from `origin` (inside the atmosphere) for
-// `t_limit` metres, the lights' illuminance applied to the luminance: the sun's march crossfaded
-// with the second light's by `second_light_weight` (D43), which doubles the cost only in the
-// band where both lights matter. The arguments are those of `integrate_scattering`.
+// `t_limit` metres, the lights' illuminance applied to the luminance: the sun's march plus the
+// second light's times `second_light_weight` (D43, additive), which doubles the cost only while
+// the weight is above 0. The arguments are those of `integrate_scattering`.
 fn integrate_scattering_lights(origin: vec3<f32>, dir: vec3<f32>, t_limit: f32, steps: f32, quadratic: bool, ground_radius: f32) -> ScatteringResult {
     var result = integrate_scattering(origin, dir, frame.sun_direction.xyz, t_limit, steps, quadratic, false, true, false, ground_radius);
     result.luminance *= frame.sun_illuminance.rgb;
     let blend = second_light_weight();
     if blend > 0.0 {
         let second = integrate_scattering(origin, dir, atmosphere_frame.second_light.xyz, t_limit, steps, quadratic, false, true, false, ground_radius);
-        result.luminance = mix(result.luminance, second.luminance * atmosphere_frame.second_illuminance.rgb, blend);
+        result.luminance += second.luminance * atmosphere_frame.second_illuminance.rgb * blend;
     }
     return result;
 }
@@ -868,7 +869,7 @@ fn smootherstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 
 struct AerialFroxel {
     // rgb: in-scattered radiance between the camera and the surface with the lights' illuminance
-    // applied (the sun's froxels crossfaded with the second light's, D43). a: 1 - the mean
+    // applied (the sun's froxels plus the second light's by its weight, D43). a: 1 - the mean
     // transmittance stored in the froxels.
     value: vec4<f32>,
     // The transmittance between the camera and the surface per channel: the froxels' grey
@@ -947,7 +948,7 @@ fn aerial_froxel(lut: texture_3d<f32>, uv: vec2<f32>, dir: vec3<f32>, distance: 
     }
     var rgb = sun.rgb * frame.sun_illuminance.rgb;
     if blend > 0.0 {
-        rgb = mix(rgb, second.rgb * atmosphere_frame.second_illuminance.rgb, blend);
+        rgb += second.rgb * atmosphere_frame.second_illuminance.rgb * blend;
     }
     out.value = vec4<f32>(rgb, sun.a);
     return out;
@@ -962,7 +963,7 @@ fn aerial_froxel(lut: texture_3d<f32>, uv: vec2<f32>, dir: vec3<f32>, distance: 
 // (Ramamoorthi and Hanrahan 2001: pi, 2 pi / 3, pi / 4 per band), so `sh_irradiance(c, n)` is the
 // irradiance from the sky on a surface facing `n`, in the renderer's units (the sun's
 // illuminance above the atmosphere is 1) with the lights' illuminance applied (the sun's set
-// crossfaded with the second light's, D43). The sky is the sky view LUT at the camera over the
+// plus the second light's by its weight, D43). The sky is the sky view LUT at the camera over the
 // whole sphere: below the horizon it holds the air between the camera and the ground, not the
 // ground's reflection, which the lighting adds as its bounce term. The lighting reads the shape
 // `sh_irradiance(c, n) / sh_irradiance(c, up)` against the irradiance LUT at the pixel. Above
@@ -1078,7 +1079,7 @@ fn project_sky_sh_rows(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     let blend = second_light_weight();
     let sun_axes = sky_view_frame(up, frame.sun_direction.xyz);
     let second_axes = sky_view_frame(up, atmosphere_frame.second_light.xyz);
-    let sun_scale = frame.sun_illuminance.rgb * (1.0 - blend);
+    let sun_scale = frame.sun_illuminance.rgb;
     let second_scale = atmosphere_frame.second_illuminance.rgb * blend;
     let beta = acos(clamp(sqrt_diff_sq(view_height, bottom_radius()) / view_height, -1.0, 1.0));
     let zenith_horizon_angle = PI - beta;

@@ -22,9 +22,10 @@ pub const MOON_DOMINANT_BELOW_DEG: f64 = -18.0;
 /// (a peak 5 km up on the 600 km planet sees 7.4 degrees past the horizon), so no shadow is cast.
 pub const SHADOW_LIGHT_FLOOR_DEG: f64 = -10.0;
 
-/// Which light drives the shadow cascades and the sky LUTs at the camera (D43): the sun above
-/// [`SUN_DOMINANT_ABOVE_DEG`] of elevation, the moon below [`MOON_DOMINANT_BELOW_DEG`], both LUT
-/// sets crossfaded in between. The elevations are read by the tests only.
+/// Which light drives the shadow cascades and the sky LUTs at the camera (D43): the sun alone
+/// above [`SUN_DOMINANT_ABOVE_DEG`] of elevation, the moon's LUT set added to the sun's below,
+/// its weight rising to 1 by [`MOON_DOMINANT_BELOW_DEG`]. The elevations are read by the tests
+/// only.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DominantLight {
@@ -33,9 +34,9 @@ pub struct DominantLight {
     pub sun_elevation_rad: f64,
     /// Elevation of the moon's centre seen from the camera, `None` without a moon.
     pub moon_elevation_rad: Option<f64>,
-    /// Weight of the LUTs built for the moon, 0 for the sun alone and 1 for the moon alone, a
-    /// smoothstep in the sun's elevation across the band; always 0 without a moon (the twilight
-    /// pair's `MoonLight::light_blend`).
+    /// Weight of the LUTs built for the moon, added to the sun's (D43 as amended): 0 for the
+    /// sun alone, 1 for the sun plus all of the moon, a smoothstep in the sun's elevation across
+    /// the band; always 0 without a moon (the twilight pair's `MoonLight::light_blend`).
     pub moon_weight: f32,
     /// The light the cascades are fitted to: the sun while `moon_weight` is under a half, the
     /// moon after; `None` when that light is below [`SHADOW_LIGHT_FLOOR_DEG`] or dark (a new
@@ -346,7 +347,7 @@ mod tests {
             let casts = sun_deg >= SHADOW_LIGHT_FLOOR_DEG;
             assert_eq!(light.shadow.map(|s| s.illuminance), casts.then_some(sun_e));
         }
-        // The band: a crossfade, half way at -15 degrees, the shadow light switching there.
+        // The band: the moon's weight half way at -15 degrees, the shadow light switching there.
         let mid = dominant_light(up, (degrees_up(-15.0), sun_e), moon_up);
         assert!(
             (mid.moon_weight - 0.5).abs() < 1.0e-6,

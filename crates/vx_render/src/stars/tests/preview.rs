@@ -2,8 +2,8 @@
 //! --ignored` writes binary PPMs of a moonlit night on the 600 km planet, its night side from
 //! orbit and the moon's phases close up. The night views take the moon as the dominant light
 //! (`MoonLight::light_blend` 1, as the game sets it once the sun is 18 degrees down), so the
-//! sky, the froxels and the march use the moon's LUT pair; the `sunluts` views repeat two of
-//! them with the sun's LUTs alone (a blend of 0) for comparison.
+//! sky, the froxels and the marches add the moon's LUT pair to the sun's (D43, additive); the
+//! `sunluts` views repeat two of them with the sun's LUTs alone (a blend of 0) for comparison.
 //!
 //! The harness runs no exposure pass, so the HDR target holds radiance at a pre-exposure of 1,
 //! where a moonlit night (about 2e-6) sits in f16 subnormals, and the lighting still adds the M3

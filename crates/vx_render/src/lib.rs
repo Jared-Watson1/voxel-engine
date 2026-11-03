@@ -265,9 +265,11 @@ pub struct MoonLight {
     pub illuminance: Vec3,
     /// Phase angle seen from the planet in radians: 0 full, pi new.
     pub phase_angle_rad: f32,
-    /// Weight of the sky view and aerial perspective LUTs built for the moon, a crossfade with
-    /// the sun's in the band where the dominant light changes (D43): 0 the sun alone (the LUT
-    /// pair passes are skipped), 1 the moon alone.
+    /// Weight of the sky view and aerial perspective LUTs and the marches built for the moon:
+    /// the moon's share added to the sun's, which always counts in full, not a crossfade (D43 as
+    /// amended), so the sun keeps lighting the air it reaches, such as the limb seen from orbit
+    /// over the night side. 0 is the sun alone (the LUT pair passes are skipped and every lookup
+    /// is the sun's bit for bit), 1 the sun plus all of the moon.
     pub light_blend: f32,
 }
 

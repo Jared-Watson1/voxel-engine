@@ -432,9 +432,9 @@ fn air_path(
 }
 
 // The froxels' `aerial` composed with the per pixel march by its `march_weight`: the march
-// towards the sun, crossfaded with the march towards the second light by `second_light_weight`
-// as the froxels are (D43), the transmittance the medium's alone. With the weight at 0 the
-// second march is skipped and the result is the sun's march as before the pair, bit for bit.
+// towards the sun plus the march towards the second light times `second_light_weight`, as the
+// froxels add them (D43), the transmittance the medium's alone. With the weight at 0 the second
+// march is skipped and the result is the sun's march as before the pair, bit for bit.
 fn air_with_march(aerial: AerialFroxel, dir: vec3<f32>, distance: f32, camera: vec3<f32>) -> AirPath {
     let march_weight = aerial.march_weight;
     var out: AirPath;
@@ -446,7 +446,7 @@ fn air_with_march(aerial: AerialFroxel, dir: vec3<f32>, distance: f32, camera: v
         let blend = second_light_weight();
         if blend > 0.0 {
             let second = march_view_towards(camera, dir, distance, atmosphere_frame.second_light.xyz);
-            march_luminance = mix(march_luminance, second.luminance * atmosphere_frame.second_illuminance.rgb, blend);
+            march_luminance += second.luminance * atmosphere_frame.second_illuminance.rgb * blend;
         }
         out.transmittance = mix(out.transmittance, march.transmittance, march_weight);
         out.luminance = mix(out.luminance, march_luminance, march_weight);
@@ -601,9 +601,10 @@ struct SkyAir {
 
 // `SkyAir` along unit `ray`: the sky view LUT at `lut_camera` blended with the per pixel march
 // from `camera` by `1 - lut_weight` (from outside the atmosphere a planet small on screen), the
-// sun's crossfaded with the second light's LUT and march by `second_light_weight`, so the sky is
-// moonlit where the moon is the dominant light (D43). With the weight at 0 the second light's
-// lookups are skipped and the result is the sun's alone, bit for bit as before the pair.
+// sun's plus the second light's LUT and march times `second_light_weight`, so the sky is moonlit
+// where the moon is the dominant light and the sun still lights the air it reaches, such as the
+// limb seen from orbit over the night side (D43, additive). With the weight at 0 the second
+// light's lookups are skipped and the result is the sun's alone, bit for bit as before the pair.
 fn sky_air(ray: vec3<f32>, camera: vec3<f32>, lut_camera: vec3<f32>, lut_weight: f32) -> SkyAir {
     let e_sun = frame.sun_illuminance.rgb;
     let entry_or_miss = distance_to_atmosphere(camera, ray);
@@ -639,7 +640,7 @@ fn sky_air(ray: vec3<f32>, camera: vec3<f32>, lut_camera: vec3<f32>, lut_weight:
             march_second = march_view_towards(camera, ray, 1.0e30, second).luminance;
         }
         let second_sky = mix(lut_second, march_second, march_weight) * atmosphere_frame.second_illuminance.rgb;
-        out.luminance = mix(out.luminance, second_sky, blend);
+        out.luminance += second_sky * blend;
     }
     return out;
 }

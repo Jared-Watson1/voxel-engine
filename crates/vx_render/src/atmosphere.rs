@@ -91,8 +91,9 @@ const _: () = assert!(std::mem::offset_of!(AtmosphereUniform, ground) == 80);
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct AtmosphereFrame {
     /// xyz: unit direction towards the second light, the moon (D43). w: the weight of the LUT
-    /// set built for it in the sky view and aerial perspective lookups, a crossfade with the
-    /// sun's set; 0 leaves every lookup as it is with the sun alone.
+    /// set and the marches built for it in the sky view, aerial perspective and SH lookups, the
+    /// moon's share added to the sun's set, which always counts in full (D43 as amended:
+    /// additive, not a crossfade); 0 leaves every lookup as it is with the sun alone.
     pub second_light: [f32; 4],
     /// rgb: the second light's illuminance above the atmosphere in the units of the sun's.
     /// w: unused.
@@ -1136,7 +1137,7 @@ impl AtmospherePass {
     /// axes, in the order (l, m) = (0, 0), (1, -1), (1, 0), (1, 1), (2, -2), (2, -1), (2, 0),
     /// (2, 1), (2, 2), the clamped cosine convolution included, so `sh_irradiance(c, n)` is the
     /// irradiance from the sky at the camera on a surface facing `n` in the renderer's units with
-    /// the lights' illuminance applied (the second light crossfaded by its weight, D43). The
+    /// the lights' illuminance applied (the second light added by its weight, D43). The
     /// lighting takes the shape `sh(n) / sh(up)`. Above half the atmosphere's height the bands
     /// above 0 fade out by the top, so from orbit the shape is 1.
     pub(crate) fn encode_sky_sh(
