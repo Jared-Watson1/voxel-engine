@@ -19,6 +19,26 @@
 //! The queries of a frame are resolved and copied into one of a few readback buffers, mapped
 //! after the submission and collected without blocking at the start of a later frame. A frame
 //! that finds every readback buffer busy is not timed.
+//!
+//! The spans of a frame in the frame order of the crate documentation, with the budget each
+//! counts against (D46, the groups of [`crate::GpuTimings`]):
+//!
+//! - `"shadow 0"` to `"shadow 3"`, one per cascade layer rendered this frame, the first from a
+//!   marker before the cascades' shared cull and compaction, so it holds them; and
+//!   `"far shadow"` (D38, never recorded yet): `Budgets::SHADOW_MS`.
+//! - `"cull"`, the main view's cull and compaction, a marker span to the terrain pass:
+//!   `Budgets::CULL_MS`.
+//! - `"terrain"`, the G-buffer: `Budgets::TERRAIN_DRAW_MS`.
+//! - `"river depth"`: `Budgets::RIVER_DEPTH_MS`.
+//! - `"ao depth"`, `"ao"`, `"ao denoise"`, `"ao final"`: `Budgets::AO_MS`.
+//! - `"transmittance lut"` and `"multiple scattering lut"` (only after a parameter change),
+//!   `"sky view lut"`, `"aerial perspective lut"`, their `"(second light)"` pair (only in the
+//!   twilight band, D43), `"sky sh"` and `"lighting"`: `Budgets::SKY_AND_LIGHTING_MS` plus
+//!   `Budgets::WATER_MS`, since the lighting pass shades the water (D42) and only an A/B with
+//!   `--no-water` separates the water's share.
+//! - `"bloom"`, `"exposure"`, `"tonemap"`: `Budgets::POST_MS`; with the LUTs, the sky SH and the
+//!   lighting, `Budgets::SKY_AND_POST_MS`.
+//! - `"egui"`, with no budget of its own.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};

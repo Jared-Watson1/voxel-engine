@@ -317,9 +317,9 @@ pub struct PreparedStarCatalogue {
 }
 
 impl PreparedStarCatalogue {
-    /// Buckets `stars` on six face grids of [`FACE_CELLS`] cells along an edge, each star copied
-    /// into every cell within [`MARGIN_RAD`] of it. Stars whose direction is not finite and non
-    /// zero, or with no light, are left out.
+    /// Buckets `stars` on six face grids of 128 cells along an edge, each star copied into every
+    /// cell within 3 mrad of it. Stars whose direction is not finite and non zero, or with no
+    /// light, are left out.
     pub fn new(stars: &[StarRecord]) -> Self {
         Self::on(stars, FACE_CELLS, MARGIN_RAD)
     }

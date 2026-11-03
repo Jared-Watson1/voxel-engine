@@ -13,7 +13,7 @@
 //! distance from the camera, so cascade `i` must hold every point of the view frustum closer
 //! than its split. Spheres, after the bounding spheres of Valient 2008 ("Stable rendering of
 //! cascaded shadow maps", ShaderX6, as summarised by MJP, "A Sampling of Shadow Techniques",
-//! 2013, https://therealmjp.github.io/posts/shadow-maps/), whose radius no camera turn changes:
+//! 2013, <https://therealmjp.github.io/posts/shadow-maps/>), whose radius no camera turn changes:
 //! the smallest sphere holding the cone of the frustum's half diagonal angle cut at the split
 //! (0.76 of the split at a 60 degree 16:9 view, against 1.18 for the depth slice), except for
 //! the far cascade, which refreshes over [`FAR_PARTS`] frames and so takes the sphere of the

@@ -8,22 +8,30 @@
 //! ([`Renderer::upload_mesh`]) with a persistent chunk table of placements relative to the render
 //! origin; a compute pass culls every resident chunk and compacts the visible indices, including
 //! the transition ranges of masked faces, and one indexed indirect draw renders them into a
-//! G-buffer. Lighting and the sky (D25): the atmosphere LUTs, one fullscreen lighting pass into an
-//! HDR target and a tonemap pass into the swapchain, with egui on top. Water (D33, D42): river
-//! strips in their own pools drawn depth only ([`Renderer::upload_river_mesh`]), and the ocean
-//! and lakes found analytically from the water level map ([`Renderer::set_water_level_map`]) and
-//! shaded inside the lighting pass over the terrain.
+//! G-buffer. Water (D33, D42): river strips in their own pools drawn depth only
+//! ([`Renderer::upload_river_mesh`]), and the ocean and lakes found analytically from the water
+//! level map ([`Renderer::set_water_level_map`]) and shaded inside the lighting pass over the
+//! terrain.
 //!
-//! M4 (D37 to D46) adds the sun's shadow cascades ([`ShadowView`], D37, D38), screen space
-//! ambient occlusion (D40), bloom and histogram auto exposure ([`ExposureControl`], D41), the
-//! water folded into the lighting pass (D42), the stars and the moonlight ([`NightView`],
-//! [`Renderer::set_star_catalogue`], D43) and the sky SH ambient (D39). The interface commit
-//! encodes every new pass as a no-op slot and binds stub resources, so the image is the M3
-//! image; each workstream fills its own module.
+//! Lighting and the sky (D25, D37 to D44): the atmosphere LUTs from [`AtmosphereParams`] (the
+//! second light's sky view and aerial perspective pair in the twilight band, D43, D44) and the
+//! sky's SH; the shadow cascades fitted in f64 by the caller ([`ShadowView`], the sun's by day and
+//! the moon's at night, D37, D43); half resolution GTAO (D40); one fullscreen lighting pass with
+//! the Lambert plus GGX material model and the directional sky ambient (D39), the water (D42),
+//! the stars, the moon disc and the moonlight ([`NightView`], [`PreparedStarCatalogue`], D43),
+//! writing a pre-exposed HDR target; bloom, the histogram auto exposure and the PBR Neutral
+//! tonemap into the swapchain ([`ExposureControl`], D41), with egui on top. The mountain shadows
+//! beyond the cascades (D38, [`Renderer::set_elevation_map`]) are a stretch, not built.
 //!
-//! Frame order: shadow cascades, cull, terrain G-buffer, river depth, AO, far shadow,
-//! atmosphere LUTs, sky SH, lighting with the water, bloom, exposure, tonemap, egui. Each pass is timed
-//! with timestamp queries at its boundaries when the adapter has them ([`GpuTimings`]).
+//! Frame order, as `FramePasses::encode` records it: the shadow cascades (one compute pass culls
+//! and compacts every cascade layer of the frame, each into its own region of the compacted
+//! index buffer, then one depth pass per layer); the main view's cull and compaction, after the
+//! cascades because its region spans the whole buffer they drew from (D37); the terrain
+//! G-buffer; river depth; the AO prefilter, main and denoise passes; the far shadow (encodes
+//! nothing until D38); the atmosphere LUTs; the sky SH; the water's wave pattern (only when
+//! stale); lighting with the water; bloom; exposure; tonemap; egui. Each pass is timed with
+//! timestamp queries at its boundaries when the adapter has them ([`GpuTimings`], with the
+//! budget groups of D46); [`GpuMemory`] counts every GPU resource by budgeted group.
 
 mod ao;
 mod atmosphere;
@@ -135,8 +143,8 @@ pub struct MaterialTextures {
     /// RGBA8 sRGB pixels per layer, row major, `size * size * 4` bytes each. The layer index is
     /// the material id. From M4 the alpha carries a cavity value for the ambient light (D39).
     pub layers: Vec<Vec<u8>>,
-    /// GGX roughness per layer, 0 to 1, one per layer (`vx_worldgen::material_roughness`, D39).
-    /// The interface commit checks and keeps it; the lighting reads it from workstream L on.
+    /// GGX roughness per layer, 0 to 1, one per layer (`vx_worldgen::material_roughness`, D39),
+    /// which the terrain pass writes into the G-buffer albedo's alpha.
     pub roughness: Vec<f32>,
 }
 
@@ -530,9 +538,8 @@ pub const TERRAIN_MATERIAL_IDS: usize = 13;
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Every shader file the renderer compiles, for hot reload through [`Renderer::reload_shader`].
 /// The six files of the lighting module (atmosphere, shadow_sample, ao_sample, night, water,
-/// lighting) rebuild the lighting and the water's wave pattern pipelines together; `shadow.wgsl`
-/// and `ao.wgsl` are compiled at startup and on reload but used by no pipeline at the M4
-/// interface commit.
+/// lighting) rebuild the lighting and the water's wave pattern pipelines together (and the LUT
+/// pipelines for `atmosphere.wgsl`); every other file rebuilds the pipelines of its own pass.
 pub const SHADER_FILES: [&str; 14] = [
     "terrain.wgsl",
     "terrain_cull.wgsl",
@@ -1306,8 +1313,9 @@ impl FramePasses {
         }
     }
 
-    /// Writes the frame's uniforms and encodes every scene pass, ending in the tonemap into
-    /// `scene_view`. The timer's frame is begun by the caller and ended after any later pass.
+    /// Writes the frame's uniforms and encodes every scene pass in the order of the module
+    /// documentation, ending in the tonemap into `scene_view`. The timer's frame is begun by the
+    /// caller and ended after any later pass.
     fn encode(
         &mut self,
         device: &wgpu::Device,
@@ -1440,7 +1448,8 @@ pub(crate) struct FrameTargets {
 }
 
 /// Compiles `source` into a shader module inside a validation error scope and drops it: the
-/// check a hot reload of a shader no pipeline uses yet runs before reporting success.
+/// check a hot reload runs before reporting success when the pass has no pipeline to rebuild
+/// (the shadow pass before the game sizes its array).
 pub(crate) fn check_shader(device: &wgpu::Device, label: &str, source: &str) -> Result<(), String> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1694,7 +1703,8 @@ mod tests {
             .join(file)
     }
 
-    /// The stubs no pipeline uses yet are valid WGSL modules on their own.
+    /// The shaders of the M4 passes outside the lighting module are valid WGSL modules on their
+    /// own.
     #[test]
     fn the_standalone_stub_shaders_validate_under_naga() {
         for (file, source) in [

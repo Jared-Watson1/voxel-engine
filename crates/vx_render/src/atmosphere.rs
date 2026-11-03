@@ -5,11 +5,11 @@
 //! Four LUTs, each written by its own compute pass so it can be timed at a pass boundary:
 //! transmittance (256 x 64) and multiple scattering (32 x 32, with a sky irradiance LUT of the
 //! same shape written by the same pass) when the parameters change, sky view (192 x 108) and
-//! aerial perspective (32 x 32 x 32) every frame, and the sky SH buffer the lighting reads for
-//! its directional ambient (D39; the projection pass is a no-op slot at the M4 interface commit,
-//! workstream T). The lighting pass ([`crate::lighting`]) then lights the G-buffer and draws the
-//! sky into the HDR target through this pass's shared group 0, which also carries the exposure
-//! buffer (D41).
+//! aerial perspective (32 x 32 x 32) every frame, the same two for the second light in the
+//! twilight band (D43), and the sky SH buffer the lighting reads for its directional ambient
+//! (D39), projected from the sky view LUT every frame. The lighting pass ([`crate::lighting`])
+//! then lights the G-buffer and draws the sky into the HDR target through this pass's shared
+//! group 0, which also carries the exposure buffer (D41) and the second light's LUTs.
 //!
 //! Units: metres for every length and per metre coefficients (engineering rule 9). LUT values
 //! are per unit of sun illuminance above the atmosphere. The only position given to the shaders

@@ -26,7 +26,7 @@ const RGB_TEMPERATURE_RANGE_K: (f64, f64) = (1000.0, 100_000.0);
 /// 0.12, D41), so the full moon gives `p (R / d)^2` times the star's illuminance at the moon over
 /// that at the planet, and the phase law `(sin a + (pi - a) cos a) / pi`. Arithmetic and `sqrt`
 /// only (D43): the sine and cosine of the phase angle come from the cross and dot products and
-/// the angle from [`moon_phase_angle`].
+/// the angle from `moon_phase_angle`.
 pub fn moon_illuminance(snapshot: &SystemSnapshot, moon: &MoonConfig) -> (f64, f64) {
     let Some((centre_m, _)) = snapshot.moon else {
         return (0.0, 0.0);
