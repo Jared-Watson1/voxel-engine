@@ -52,6 +52,8 @@ pub struct Shadows {
     pending: Option<[CascadeState; MAX_CASCADES]>,
     /// Frames drawn with shadows, the fit's schedule clock.
     frame: u64,
+    /// The array shape the committed states were rendered into.
+    maps: Option<ShadowMaps>,
 }
 
 impl Shadows {
@@ -62,6 +64,19 @@ impl Shadows {
             committed: [CascadeState::default(); MAX_CASCADES],
             pending: None,
             frame: 0,
+            maps: None,
+        }
+    }
+
+    /// Forgets the cascades when the array's shape or caster reach changes (a lighting edit in
+    /// `world.ron`), so every cascade renders whole the next frame. A new shape makes the renderer
+    /// create layers cleared to lit and reset which layer is the far cascade's front: the old
+    /// states would read those empty layers and complete the far cascade from the parts drawn
+    /// after the change only (D37).
+    fn track_maps(&mut self, maps: ShadowMaps) {
+        if self.maps != Some(maps) {
+            self.committed = [CascadeState::default(); MAX_CASCADES];
+            self.maps = Some(maps);
         }
     }
 
@@ -97,7 +112,9 @@ impl Shadows {
             return None;
         }
         let params = world.config().lighting;
-        renderer.set_shadow_maps(shadow_maps(&params));
+        let maps = shadow_maps(&params);
+        self.track_maps(maps);
+        renderer.set_shadow_maps(maps);
         let camera_m = camera.position.m;
         let (direction, light) = shadow_light(sky, camera_m)?;
         let projection = camera.projection;
@@ -201,6 +218,31 @@ fn stats(values: &[f64]) -> (f64, f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_array_shape_forgets_the_cascades() {
+        let params = LightingParams::default();
+        let mut shadows = Shadows::new(true);
+        shadows.track_maps(shadow_maps(&params));
+        let mut rendered = CascadeState::default();
+        rendered.front.rendered_frame = Some(7);
+        shadows.committed = [rendered; MAX_CASCADES];
+        shadows.track_maps(shadow_maps(&params));
+        assert_eq!(
+            shadows.committed, [rendered; MAX_CASCADES],
+            "the same shape keeps them"
+        );
+        let resized = LightingParams {
+            shadow_map_size: 1024,
+            ..params
+        };
+        shadows.track_maps(shadow_maps(&resized));
+        assert_eq!(
+            shadows.committed,
+            [CascadeState::default(); MAX_CASCADES],
+            "a resized array renders every cascade whole"
+        );
+    }
 
     #[test]
     fn bench_stats_take_the_mean_p95_and_max() {
