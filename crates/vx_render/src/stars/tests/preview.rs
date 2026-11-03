@@ -1,6 +1,9 @@
 //! Night preview images (D43): `VX_PREVIEW_DIR=<dir> cargo test -p vx_render night_preview --
 //! --ignored` writes binary PPMs of a moonlit night on the 600 km planet, its night side from
-//! orbit and the moon's phases close up.
+//! orbit and the moon's phases close up. The night views take the moon as the dominant light
+//! (`MoonLight::light_blend` 1, as the game sets it once the sun is 18 degrees down), so the
+//! sky, the froxels and the march use the moon's LUT pair; the `sunluts` views repeat two of
+//! them with the sun's LUTs alone (a blend of 0) for comparison.
 //!
 //! The harness runs no exposure pass, so the HDR target holds radiance at a pre-exposure of 1,
 //! where a moonlit night (about 2e-6) sits in f16 subnormals, and the lighting still adds the M3
@@ -74,13 +77,18 @@ fn night_preview() {
     .normalize();
     let lambert =
         (phase.sin() + (std::f32::consts::PI - phase) * phase.cos()) / std::f32::consts::PI;
-    let moon = |camera: Vec3| crate::MoonLight {
+    let moon = |camera: Vec3, light_blend: f32| crate::MoonLight {
         illuminance: Vec3::splat(2.2e-5 * lambert),
         phase_angle_rad: phase,
+        light_blend,
         ..moon::moon_at(moon_dir * 6.0e6 - camera, 1.0e5, 0.0)
     };
     let mut views: Vec<(String, FrameInput<'static>, Surface)> = Vec::new();
-    for ev in [12.0, 14.0] {
+    for (name, ev, light_blend) in [
+        ("night-ground-ev12", 12.0, 1.0),
+        ("night-ground-ev14", 14.0, 1.0),
+        ("night-ground-sunluts-ev14", 14.0, 0.0),
+    ] {
         let mut ground = frame_input(
             radius_m,
             altitude,
@@ -89,29 +97,23 @@ fn night_preview() {
             size.0,
             size.1,
         );
-        ground.moon = Some(moon(camera));
-        views.push((
-            format!("night-ground-ev{ev}"),
-            scaled(ground, ev),
-            Surface::Sphere,
-        ));
+        ground.moon = Some(moon(camera, light_blend));
+        views.push((name.into(), scaled(ground, ev), Surface::Sphere));
     }
     // The planet's night side from 1,500 km, the stars above the limb.
     let high = Vec3::new(0.0, radius_m + 1.5e6, 0.0);
-    let mut orbit = frame_input(
-        radius_m,
-        1.5e6,
-        Vec3::new(-0.3, -1.0, 0.1),
-        Vec3::new(0.45, -1.0, 0.0),
-        size.0,
-        size.1,
-    );
-    orbit.moon = Some(moon(high));
-    views.push((
-        "night-orbit-ev13".into(),
-        scaled(orbit, 13.0),
-        Surface::Sphere,
-    ));
+    for (name, light_blend) in [("night-orbit-ev13", 1.0), ("night-orbit-sunluts-ev13", 0.0)] {
+        let mut orbit = frame_input(
+            radius_m,
+            1.5e6,
+            Vec3::new(-0.3, -1.0, 0.1),
+            Vec3::new(0.45, -1.0, 0.0),
+            size.0,
+            size.1,
+        );
+        orbit.moon = Some(moon(high, light_blend));
+        views.push((name.into(), scaled(orbit, 13.0), Surface::Sphere));
+    }
     // The moon close up at three phases from 600 km off its centre, beyond the planet's
     // atmosphere: the disc spans about a fifth of the frame. The sun stays above the frame
     // (`up` is the camera's vertical), so its bloom does not cover the crescent.

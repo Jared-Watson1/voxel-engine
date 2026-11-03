@@ -98,9 +98,10 @@ fn sky_view_radiance(camera: vec3<f32>, dir: vec3<f32>, hits_ground: bool) -> ve
     return textureSampleLevel(sky_view_lut, lut_sampler, uv, 0.0).rgb;
 }
 
-// In-scattering and transmittance from the camera along `dir` for `t_limit` metres, entering the
-// atmosphere first when the camera is above it.
-fn march_view(camera: vec3<f32>, dir: vec3<f32>, t_limit: f32) -> ScatteringResult {
+// In-scattering per unit illuminance of the light towards `light` and the transmittance from the
+// camera along `dir` for `t_limit` metres, entering the atmosphere first when the camera is above
+// it.
+fn march_view_towards(camera: vec3<f32>, dir: vec3<f32>, t_limit: f32, light: vec3<f32>) -> ScatteringResult {
     let entry = distance_to_atmosphere(camera, dir);
     if entry < 0.0 || entry >= t_limit {
         var none: ScatteringResult;
@@ -110,7 +111,12 @@ fn march_view(camera: vec3<f32>, dir: vec3<f32>, t_limit: f32) -> ScatteringResu
         return none;
     }
     let origin = camera + entry * dir;
-    return integrate_scattering(origin, dir, frame.sun_direction.xyz, t_limit - entry, VIEW_STEPS, entry == 0.0, false, true, false, view_ground_radius());
+    return integrate_scattering(origin, dir, light, t_limit - entry, VIEW_STEPS, entry == 0.0, false, true, false, view_ground_radius());
+}
+
+// `march_view_towards` the sun.
+fn march_view(camera: vec3<f32>, dir: vec3<f32>, t_limit: f32) -> ScatteringResult {
+    return march_view_towards(camera, dir, t_limit, frame.sun_direction.xyz);
 }
 
 // The material of a surface point (D39).
@@ -422,14 +428,28 @@ fn air_path(
 ) -> AirPath {
     // The froxels' radiance carries the lights' illuminance; their transmittance is per channel.
     let aerial = aerial_froxel(aerial_lut, uv, dir, distance, lut_weight);
+    return air_with_march(aerial, dir, distance, camera);
+}
+
+// The froxels' `aerial` composed with the per pixel march by its `march_weight`: the march
+// towards the sun, crossfaded with the march towards the second light by `second_light_weight`
+// as the froxels are (D43), the transmittance the medium's alone. With the weight at 0 the
+// second march is skipped and the result is the sun's march as before the pair, bit for bit.
+fn air_with_march(aerial: AerialFroxel, dir: vec3<f32>, distance: f32, camera: vec3<f32>) -> AirPath {
     let march_weight = aerial.march_weight;
     var out: AirPath;
     out.transmittance = aerial.transmittance;
     out.luminance = aerial.value.rgb;
     if march_weight > 0.0 {
         let march = march_view(camera, dir, distance);
+        var march_luminance = march.luminance * frame.sun_illuminance.rgb;
+        let blend = second_light_weight();
+        if blend > 0.0 {
+            let second = march_view_towards(camera, dir, distance, atmosphere_frame.second_light.xyz);
+            march_luminance = mix(march_luminance, second.luminance * atmosphere_frame.second_illuminance.rgb, blend);
+        }
         out.transmittance = mix(out.transmittance, march.transmittance, march_weight);
-        out.luminance = mix(out.luminance, march.luminance * frame.sun_illuminance.rgb, march_weight);
+        out.luminance = mix(out.luminance, march_luminance, march_weight);
     }
     return out;
 }
@@ -572,25 +592,26 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(min(out * exposure.pre, vec3<f32>(HDR_MAX)), 1.0);
 }
 
-// The sky along unit `ray` with no surface in front: the in-scattering from the sky view LUT
-// (blended with the per pixel march from outside the atmosphere by `lut_weight`), the moon, the
-// stars and the sun disc behind it, and the night floor.
-fn sky_radiance(
-    ray: vec3<f32>,
-    sun: vec3<f32>,
-    sin_sun: f32,
-    sun_aa: f32,
-    pixel_rad: f32,
-    camera: vec3<f32>,
-    lut_camera: vec3<f32>,
-    lut_weight: f32,
-) -> vec3<f32> {
+// The air along unit `ray` with no surface in front: the in-scattering with the lights'
+// illuminance applied and the transmittance to space.
+struct SkyAir {
+    luminance: vec3<f32>,
+    transmittance: vec3<f32>,
+};
+
+// `SkyAir` along unit `ray`: the sky view LUT at `lut_camera` blended with the per pixel march
+// from `camera` by `1 - lut_weight` (from outside the atmosphere a planet small on screen), the
+// sun's crossfaded with the second light's LUT and march by `second_light_weight`, so the sky is
+// moonlit where the moon is the dominant light (D43). With the weight at 0 the second light's
+// lookups are skipped and the result is the sun's alone, bit for bit as before the pair.
+fn sky_air(ray: vec3<f32>, camera: vec3<f32>, lut_camera: vec3<f32>, lut_weight: f32) -> SkyAir {
     let e_sun = frame.sun_illuminance.rgb;
     let entry_or_miss = distance_to_atmosphere(camera, ray);
     let march_weight = 1.0 - lut_weight;
+    let lut_used = lut_weight > 0.0 && entry_or_miss >= 0.0;
     var lut_luminance = vec3<f32>(0.0);
     var lut_transmittance = vec3<f32>(1.0);
-    if lut_weight > 0.0 && entry_or_miss >= 0.0 {
+    if lut_used {
         lut_luminance = sky_view_radiance(lut_camera, ray, false);
         let origin = lut_camera + max(distance_to_atmosphere(lut_camera, ray), 0.0) * ray;
         let origin_r = length(origin);
@@ -603,8 +624,41 @@ fn sky_radiance(
         march = march_view(camera, ray, 1.0e30);
     }
 
-    let sky = mix(lut_luminance, march.luminance, march_weight) * e_sun;
-    let view_transmittance = mix(lut_transmittance, march.transmittance, march_weight);
+    var out: SkyAir;
+    out.luminance = mix(lut_luminance, march.luminance, march_weight) * e_sun;
+    out.transmittance = mix(lut_transmittance, march.transmittance, march_weight);
+    let blend = second_light_weight();
+    if blend > 0.0 {
+        let second = atmosphere_frame.second_light.xyz;
+        var lut_second = vec3<f32>(0.0);
+        if lut_used {
+            lut_second = sky_view_lookup(sky_view_lut_second, lut_camera, ray, second, false);
+        }
+        var march_second = vec3<f32>(0.0);
+        if march_weight > 0.0 {
+            march_second = march_view_towards(camera, ray, 1.0e30, second).luminance;
+        }
+        let second_sky = mix(lut_second, march_second, march_weight) * atmosphere_frame.second_illuminance.rgb;
+        out.luminance = mix(out.luminance, second_sky, blend);
+    }
+    return out;
+}
+
+// The sky along unit `ray` with no surface in front: the air's in-scattering (`sky_air`), the
+// moon, the stars and the sun disc behind it, and the night floor.
+fn sky_radiance(
+    ray: vec3<f32>,
+    sun: vec3<f32>,
+    sin_sun: f32,
+    sun_aa: f32,
+    pixel_rad: f32,
+    camera: vec3<f32>,
+    lut_camera: vec3<f32>,
+    lut_weight: f32,
+) -> vec3<f32> {
+    let air = sky_air(ray, camera, lut_camera, lut_weight);
+    let sky = air.luminance;
+    let view_transmittance = air.transmittance;
     var behind = vec3<f32>(0.0);
     var sun_visible = true;
     if frame.moon.w > 0.0 {
