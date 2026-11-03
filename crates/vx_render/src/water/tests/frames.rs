@@ -1100,3 +1100,101 @@ fn water_cost_breakdown() {
         }
     }
 }
+
+/// Times the lighting pass with parts of the material model of D39 cut out, with the water off
+/// and on, to show where its time goes. `cargo test -p vx_render lighting_cost_breakdown --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn lighting_cost_breakdown() {
+    let Some(mut s) = Scene::new(1920, 1080) else {
+        return;
+    };
+    let (w, h) = (s.width, s.height);
+    beach(&mut s);
+    s.set_level_map(64, |_, _, _| 0.0);
+    let sun = Vec3::new(0.4, 0.6, -0.7);
+    let frames = [
+        (
+            "all terrain or water from 30 m",
+            sea_frame(
+                Vec3::new(0.0, 30.0, -80.0),
+                sun,
+                Vec3::new(0.0, -1.0, -0.3),
+                w,
+                h,
+            ),
+        ),
+        (
+            "orbit",
+            sea_frame(
+                Vec3::new(0.0, 1.5e6, 0.0),
+                sun,
+                Vec3::new(0.0, -1.0, 0.0),
+                w,
+                h,
+            ),
+        ),
+    ];
+    let base = crate::lighting::LIGHTING_WGSL;
+    let cut = |pairs: &[(&str, &str)]| {
+        let mut source = base.to_owned();
+        for (from, to) in pairs {
+            assert!(source.contains(from), "{from}");
+            source = source.replacen(from, to, 1);
+        }
+        source
+    };
+    let no_sh = (
+        "out.sh = dot(sky_sh.coefficients[0].rgb,",
+        "out.sh = dot(vec3<f32>(0.0),",
+    );
+    let no_env = (
+        "        radiance += env * (env_brdf(F0_DIELECTRIC, m.roughness, n_v) * specular_occlusion(n_v, occlusion, m.roughness));",
+        "",
+    );
+    let no_ggx = (
+        "    out.specular = ggx_lobe(n, v, l, m.roughness) * fresnel_schlick(F0_DIELECTRIC, dot(v, normalize(v + l)));",
+        "    out.specular = 0.0;",
+    );
+    let variants = [
+        ("baseline", cut(&[])),
+        (
+            "a sky SH written",
+            cut(&[(
+                "out.sh = dot(sky_sh.coefficients[0].rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) > SH_MIN;",
+                "out.sh = frame.params.z > -1.0;",
+            )]),
+        ),
+        ("no sky SH code", cut(&[no_sh])),
+        ("no specular ambient", cut(&[no_env])),
+        ("no GGX direct", cut(&[no_ggx])),
+        (
+            "Lambert only, no sky SH code",
+            cut(&[no_sh, no_env, no_ggx]),
+        ),
+    ];
+    let device = s.device.clone();
+    for (name, source) in variants {
+        s.passes
+            .reload_shader(&device, "lighting.wgsl", &source)
+            .expect(name);
+        for (view, frame) in &frames {
+            let dry_frame = FrameInput {
+                water: WaterView {
+                    enabled: false,
+                    ..frame.water
+                },
+                egui: None,
+                ..*frame
+            };
+            let dry = measure(&mut s, &dry_frame, 20);
+            let wet = measure(&mut s, frame, 20);
+            eprintln!(
+                "{name}, {view}: lighting {} off, {} on",
+                show(dry.lighting),
+                show(wet.lighting)
+            );
+        }
+    }
+}

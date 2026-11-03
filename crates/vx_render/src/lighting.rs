@@ -512,6 +512,7 @@ fn brdf_probe(@builtin(local_invocation_index) thread: u32) {{
         white.albedo = vec3<f32>(1.0);
         white.roughness = 1.0;
         white.cavity = 0.0;
+        white.glossy = true;
         let brdf = surface_brdf(n, n, n, white);
         probe_out[0] = vec4<f32>(brdf.diffuse, brdf.specular);
         probe_out[1] = vec4<f32>(reflect_light(n, n, n, white, vec3<f32>(1.0)), 0.0);
@@ -540,60 +541,15 @@ fn brdf_probe(@builtin(local_invocation_index) thread: u32) {{
 ",
             cases = cases.join(", ")
         );
-        let source = format!("{}\n{probe}", lighting_source());
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("brdf probe"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("brdf probe"),
-            layout: None,
-            module: &module,
-            entry_point: Some("brdf_probe"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        if let Some(error) = pollster::block_on(scope.pop()) {
-            panic!("the probe compiles: {error}");
-        }
-        let values = 2 + LOBE_CASES.len() * THREADS;
-        let size = (values * 16) as u64;
-        let out = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("brdf probe out"),
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("brdf probe readback"),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("brdf probe"),
-            layout: &pipeline.get_bind_group_layout(1),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 7,
-                resource: out.as_entire_binding(),
-            }],
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        {
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(1, &group, &[]);
-            pass.dispatch_workgroups(1, 1, 1);
-        }
-        encoder.copy_buffer_to_buffer(&out, 0, &readback, 0, size);
-        queue.submit([encoder.finish()]);
-        readback.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("poll");
-        let data = readback.get_mapped_range(..).expect("mapped");
-        let v: &[[f32; 4]] = bytemuck::cast_slice(&data);
+        let values = run_probe(
+            &device,
+            &queue,
+            &probe,
+            "brdf_probe",
+            None,
+            2 + LOBE_CASES.len() * THREADS,
+        );
+        let v = values.as_slice();
 
         let inv_pi = std::f32::consts::FRAC_1_PI;
         for c in 0..3 {
@@ -633,5 +589,153 @@ fn brdf_probe(@builtin(local_invocation_index) thread: u32) {{
             (facing - (1.0 - std::f32::consts::LN_2)).abs() < 2.0e-3,
             "roughness 1 facing the view: {facing}"
         );
+    }
+
+    /// Runs `entry` of the lighting module with `probe` appended, one workgroup, and returns the
+    /// `values` vec4s it writes to `probe_out` at group 1 binding 7. `sky_sh` binds those
+    /// coefficients at the sky SH's group 2 binding 6.
+    fn run_probe(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        probe: &str,
+        entry: &str,
+        sky_sh: Option<&[[f32; 4]; 9]>,
+        values: usize,
+    ) -> Vec<[f32; 4]> {
+        use wgpu::util::DeviceExt;
+        let source = format!("{}\n{probe}", lighting_source());
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lighting probe"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("lighting probe"),
+            layout: None,
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("the probe compiles: {error}");
+        }
+        let size = (values * 16) as u64;
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lighting probe out"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lighting probe readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lighting probe"),
+            layout: &pipeline.get_bind_group_layout(1),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 7,
+                resource: out.as_entire_binding(),
+            }],
+        });
+        let sh_group = sky_sh.map(|coefficients| {
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("lighting probe sky sh"),
+                contents: bytemuck::cast_slice(coefficients),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lighting probe sky sh"),
+                layout: &pipeline.get_bind_group_layout(2),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: buffer.as_entire_binding(),
+                }],
+            })
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(1, &group, &[]);
+            if let Some(sh_group) = &sh_group {
+                pass.set_bind_group(2, sh_group, &[]);
+            }
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out, 0, &readback, 0, size);
+        queue.submit([encoder.finish()]);
+        readback.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let data = readback.get_mapped_range(..).expect("mapped");
+        bytemuck::cast_slice(&data).to_vec()
+    }
+
+    /// The sky SH shape against the convention `lighting.wgsl` documents (cosine convolved
+    /// coefficients, the real basis with Y(1, 0) along z), evaluated by the module's own
+    /// `sky_shapes`: a sky radiance uniform over the upper hemisphere about z, whose irradiance
+    /// is pi (1 + n.z) / 2, gives the M3 hemisphere weighting 0.5 + 0.5 n.up for a pixel under
+    /// the camera, and for a pixel a quarter of the way round the planet (its up along x) the
+    /// rotation onto the camera's frame gives the same shape about its own up.
+    #[test]
+    fn the_sky_sh_shape_follows_the_convention() {
+        let Some((device, queue)) =
+            crate::atmosphere::tests::headless_device(wgpu::Features::empty())
+        else {
+            eprintln!("no GPU adapter available, skipping the_sky_sh_shape_follows_the_convention");
+            return;
+        };
+        let pi = std::f32::consts::PI;
+        let mut coefficients = [[0.0f32; 4]; 9];
+        coefficients[0] = [0.5 * pi / 0.282_095; 4];
+        coefficients[2] = [0.5 * pi / 0.488_603; 4];
+        coefficients[0][3] = 0.0;
+        coefficients[2][3] = 0.0;
+        let probe = r"
+@group(1) @binding(7) var<storage, read_write> probe_out: array<vec4<f32>>;
+
+@compute @workgroup_size(1)
+fn sh_probe() {
+    var sky: SkyFrame;
+    sky.up = vec3<f32>(0.0, 0.0, 1.0);
+    sky.lut_camera = vec3<f32>(0.0, 0.0, 1.0);
+    sky.sh = true;
+    sky.sharp = 0.0;
+    let ups = array<vec3<f32>, 2>(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0));
+    let ns = array<vec3<f32>, 4>(
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 0.6, 0.8),
+        vec3<f32>(0.0, -0.8, -0.6),
+    );
+    for (var u = 0u; u < 2u; u++) {
+        for (var i = 0u; i < 4u; i++) {
+            let up = ups[u];
+            // The test normals are given about z; for the second pixel they are turned with it.
+            var n = ns[i];
+            if u == 1u {
+                n = vec3<f32>(ns[i].z, ns[i].y, -ns[i].x);
+            }
+            let shapes = sky_shapes(n, n, up, sky);
+            probe_out[u * 4u + i] = vec4<f32>(shapes.n, 0.5 + 0.5 * dot(n, up));
+        }
+    }
+}
+";
+        let v = run_probe(&device, &queue, probe, "sh_probe", Some(&coefficients), 8);
+        for (i, value) in v.iter().enumerate() {
+            for c in 0..3 {
+                assert!(
+                    (value[c] - value[3]).abs() < 1.0e-4,
+                    "case {i}: shape {value:?} against the hemisphere weighting {}",
+                    value[3]
+                );
+            }
+        }
     }
 }

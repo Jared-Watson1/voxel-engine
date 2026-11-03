@@ -120,6 +120,9 @@ struct SurfaceMaterial {
     roughness: f32,
     // Share of the ambient light the small scale hollows block, 0 for none.
     cavity: f32,
+    // Whether the GGX lobe applies. Terrain under water reflects the water, not the sky or the
+    // sun, and is seen through it, so it is shaded diffuse only, as is the ground fallback.
+    glossy: bool,
 };
 
 // GGX normal distribution for the cosine `n_h` and alpha squared `a2` (Walter et al. 2007, as
@@ -175,6 +178,9 @@ fn surface_brdf(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, m: SurfaceMaterial) ->
 // Radiance towards `v` from a light from `l` that gives the surface the irradiance `e` (the
 // cosine with the normal included).
 fn reflect_light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, m: SurfaceMaterial, e: vec3<f32>) -> vec3<f32> {
+    if !m.glossy {
+        return m.albedo / PI * e;
+    }
     let brdf = surface_brdf(n, v, l, m);
     return (brdf.diffuse + vec3<f32>(brdf.specular)) * e;
 }
@@ -198,20 +204,49 @@ fn specular_occlusion(n_v: f32, ao: f32, roughness: f32) -> f32 {
     return clamp(pow(n_v + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
 }
 
-// The irradiance of the sky SH on a surface facing unit `d` (D39). The coefficients are those of
-// the sky radiance convolved with the clamped cosine (Ramamoorthi and Hanrahan 2001,
-// https://cseweb.ucsd.edu/~ravir/papers/envmap/envmap.pdf), in body fixed axes and the real SH
-// basis in band order (0, 0), (1, -1), (1, 0), (1, 1), (2, -2), (2, -1), (2, 0), (2, 1), (2, 2)
-// with Y(1, -1) along y, Y(1, 0) along z and Y(1, 1) along x (Sloan 2008, "Stupid Spherical
-// Harmonics Tricks"). Only ratios are used, so a common scale cancels.
-fn sky_sh_irradiance(d: vec3<f32>) -> vec3<f32> {
-    let c = &sky_sh.coefficients;
-    var e = (*c)[0].rgb * 0.282095;
-    e += ((*c)[1].rgb * d.y + (*c)[2].rgb * d.z + (*c)[3].rgb * d.x) * 0.488603;
-    e += ((*c)[4].rgb * (d.x * d.y) + (*c)[5].rgb * (d.y * d.z) + (*c)[7].rgb * (d.x * d.z)) * 1.092548;
-    e += (*c)[6].rgb * (0.315392 * (3.0 * d.z * d.z - 1.0));
-    e += (*c)[8].rgb * (0.546274 * (d.x * d.x - d.y * d.y));
-    return e;
+// The sky SH's irradiance on surfaces facing unit `a`, `b` and `c` (D39), from one load of the
+// coefficients. The coefficients are those of the sky radiance convolved with the clamped cosine
+// (Ramamoorthi and Hanrahan 2001, https://cseweb.ucsd.edu/~ravir/papers/envmap/envmap.pdf), in
+// body fixed axes and the real SH basis in band order (0, 0), (1, -1), (1, 0), (1, 1), (2, -2),
+// (2, -1), (2, 0), (2, 1), (2, 2) with Y(1, -1) along y, Y(1, 0) along z and Y(1, 1) along x
+// (Sloan 2008, "Stupid Spherical Harmonics Tricks"). Only ratios are used, so a common scale
+// cancels. One unrolled evaluation for the three directions shares the nine loads and keeps the
+// shader small (a loop over the coefficients measured 1.4 ms slower at 1080p on the M1).
+struct ShTriple {
+    a: vec3<f32>,
+    b: vec3<f32>,
+    c: vec3<f32>,
+};
+
+fn sh_irradiance3(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>) -> ShTriple {
+    let k = &sky_sh.coefficients;
+    // Band 0, then band 1 (y, z, x), then band 2 (xy, yz, 3z^2 - 1, xz, x^2 - y^2), with each
+    // basis constant folded into the direction's terms.
+    let k0 = (*k)[0].rgb * 0.282095;
+    let x = vec3<f32>(a.x, b.x, c.x);
+    let y = vec3<f32>(a.y, b.y, c.y);
+    let z = vec3<f32>(a.z, b.z, c.z);
+    let b1 = 0.488603 * y;
+    let b2 = 0.488603 * z;
+    let b3 = 0.488603 * x;
+    let b4 = 1.092548 * x * y;
+    let b5 = 1.092548 * y * z;
+    let b6 = 0.315392 * (3.0 * z * z - 1.0);
+    let b7 = 1.092548 * x * z;
+    let b8 = 0.546274 * (x * x - y * y);
+    let k1 = (*k)[1].rgb;
+    let k2 = (*k)[2].rgb;
+    let k3 = (*k)[3].rgb;
+    let k4 = (*k)[4].rgb;
+    let k5 = (*k)[5].rgb;
+    let k6 = (*k)[6].rgb;
+    let k7 = (*k)[7].rgb;
+    let k8 = (*k)[8].rgb;
+    var out: ShTriple;
+    out.a = k0 + k1 * b1.x + k2 * b2.x + k3 * b3.x + k4 * b4.x + k5 * b5.x + k6 * b6.x + k7 * b7.x + k8 * b8.x;
+    out.b = k0 + k1 * b1.y + k2 * b2.y + k3 * b3.y + k4 * b4.y + k5 * b5.y + k6 * b6.y + k7 * b7.y + k8 * b8.y;
+    out.c = k0 + k1 * b1.z + k2 * b2.z + k3 * b3.z + k4 * b4.z + k5 * b5.z + k6 * b6.z + k7 * b7.z + k8 * b8.z;
+    return out;
 }
 
 // Rotates unit `v` by the rotation that takes unit `a` onto unit `b` (Rodrigues' formula in its
@@ -228,8 +263,6 @@ struct SkyFrame {
     up: vec3<f32>,
     // The camera lifted onto the LUTs' ground, for the sky view LUT.
     lut_camera: vec3<f32>,
-    // The SH irradiance on a horizontal surface at the camera.
-    sh_up: vec3<f32>,
     // Whether the sky SH has been written (all zeros before the sky SH pass runs).
     sh: bool,
     // Share of the sharp sky view LUT in the specular sky: the LUT holds the sky seen from the
@@ -241,24 +274,34 @@ fn sky_frame(lut_camera: vec3<f32>) -> SkyFrame {
     var out: SkyFrame;
     out.up = normalize(lut_camera);
     out.lut_camera = lut_camera;
-    out.sh_up = sky_sh_irradiance(out.up);
-    out.sh = dot(out.sh_up, vec3<f32>(0.2126, 0.7152, 0.0722)) > SH_MIN;
+    // A sky has a positive mean, so a zero first coefficient means the buffer is not written.
+    out.sh = dot(sky_sh.coefficients[0].rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) > SH_MIN;
     let height = top_radius() - bottom_radius();
     let altitude = length(frame.camera.xyz) - bottom_radius();
     out.sharp = 1.0 - smoothstep(REFLECTION_LUT_BELOW * height, REFLECTION_MEAN_ABOVE * height, altitude);
     return out;
 }
 
-// Sky irradiance on a surface facing unit `d` at a point whose up is `up`, per unit of the
-// irradiance `e_horizontal` on a horizontal surface there: the sky SH's shape `sh(d) / sh(up)`
-// with the pixel's frame rotated onto the camera's (so a distant point sees its own zenith), or
-// before the SH is written the hemisphere weighting `0.5 + 0.5 d.up` of M3.
-fn sky_shape(d: vec3<f32>, up: vec3<f32>, sky: SkyFrame) -> vec3<f32> {
-    if !sky.sh {
-        return vec3<f32>(0.5 + 0.5 * dot(d, up));
+// Sky irradiance on surfaces facing unit `n` and `r` at a point whose up is `up`, per unit of
+// the irradiance on a horizontal surface there: the sky SH's shape `sh(d) / sh(up)` with the
+// pixel's frame rotated onto the camera's (so a distant point sees its own zenith), or before the
+// SH is written the hemisphere weighting `0.5 + 0.5 d.up` of M3.
+struct SkyShapes {
+    n: vec3<f32>,
+    r: vec3<f32>,
+};
+
+fn sky_shapes(n: vec3<f32>, r: vec3<f32>, up: vec3<f32>, sky: SkyFrame) -> SkyShapes {
+    var out: SkyShapes;
+    out.n = vec3<f32>(0.5 + 0.5 * dot(n, up));
+    out.r = vec3<f32>(0.5 + 0.5 * dot(r, up));
+    if sky.sh {
+        let e = sh_irradiance3(rotate_onto(n, up, sky.up), rotate_onto(r, up, sky.up), sky.up);
+        let horizontal = max(e.c, vec3<f32>(SH_MIN));
+        out.n = max(e.a, vec3<f32>(0.0)) / horizontal;
+        out.r = max(e.b, vec3<f32>(0.0)) / horizontal;
     }
-    let e = sky_sh_irradiance(rotate_onto(d, up, sky.up));
-    return max(e, vec3<f32>(0.0)) / max(sky.sh_up, vec3<f32>(SH_MIN));
+    return out;
 }
 
 // Outgoing radiance towards unit `v` of a surface of material `m` at `p` (relative to the planet
@@ -288,24 +331,28 @@ fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial
     let ground_irradiance = e_horizontal + e_sun * sun_transmittance * max(mu_sun, 0.0);
     let bounce = atmosphere.ground.rgb * ground_irradiance * (1.0 - hemisphere);
     let occlusion = ao * (1.0 - m.cavity);
-    radiance += m.albedo / PI * (e_horizontal * sky_shape(n, up, sky) + bounce) * occlusion;
-
-    // The sky the GGX lobe reflects: the mean sky radiance over the hemisphere around the
-    // reflected ray (its irradiance over pi), sharpening to the sky view LUT along the ray for
-    // smooth surfaces seen from a low camera. Reflected rays under the horizon are lifted onto it.
-    let n_v = max(dot(n, v), 1.0e-4);
+    // Reflected rays under the horizon are lifted onto it.
     var reflected = reflect(-v, n);
     let rise = dot(reflected, up);
     if rise < 0.01 {
         reflected = normalize(reflected + up * (0.01 - rise));
     }
-    var env = e_horizontal * sky_shape(reflected, up, sky) / PI;
-    let sharp = sky.sharp * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, m.roughness));
-    if sharp > 0.0 {
-        let lut = sky_view_radiance(sky.lut_camera, rotate_onto(reflected, up, sky.up), false) * e_sun * frame.params.z;
-        env = mix(env, lut, sharp);
+    let shapes = sky_shapes(n, reflected, up, sky);
+    radiance += m.albedo / PI * (e_horizontal * shapes.n + bounce) * occlusion;
+
+    // The sky the GGX lobe reflects: the mean sky radiance over the hemisphere around the
+    // reflected ray (its irradiance over pi), sharpening to the sky view LUT along the ray for
+    // smooth surfaces seen from a low camera.
+    if m.glossy {
+        let n_v = max(dot(n, v), 1.0e-4);
+        var env = e_horizontal * shapes.r / PI;
+        let sharp = sky.sharp * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, m.roughness));
+        if sharp > 0.0 {
+            let lut = sky_view_radiance(sky.lut_camera, rotate_onto(reflected, up, sky.up), false) * e_sun * frame.params.z;
+            env = mix(env, lut, sharp);
+        }
+        radiance += env * (env_brdf(F0_DIELECTRIC, m.roughness, n_v) * specular_occlusion(n_v, occlusion, m.roughness));
     }
-    radiance += env * (env_brdf(F0_DIELECTRIC, m.roughness, n_v) * specular_occlusion(n_v, occlusion, m.roughness));
 
     return radiance + m.albedo * frame.night.rgb * hemisphere;
 }
@@ -507,6 +554,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             ground.albedo = atmosphere.ground.rgb;
             ground.roughness = 1.0;
             ground.cavity = 0.0;
+            ground.glossy = false;
             colour = surface_radiance(p, normalize(p), -ray, ground, 1.0, 1.0, sky);
         } else {
             let albedo = textureLoad(albedo_tex, coord, 0);
@@ -516,6 +564,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             m.albedo = albedo.rgb;
             m.roughness = albedo.a;
             m.cavity = packed.w;
+            m.glossy = !wet;
             if water.view.z > 0.5 {
                 let w = wetness(h_ground, hit.ground);
                 m.albedo *= mix(1.0, WET_ALBEDO, w);
