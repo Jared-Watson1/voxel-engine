@@ -57,6 +57,10 @@ struct ChunkEntry {
 
 const TRIPLANAR_SHARPNESS: f32 = 4.0;
 const CHUNK_MASK_SHIFT: u32 = 8u;
+// Highest material id with a weight varying: vx_render::TERRAIN_MATERIAL_IDS minus one. Ids 13 to
+// 15 are free (D34); a vertex carrying one blends it as id 12, the layer the texture lookup clamps
+// it to anyway.
+const MAX_WEIGHTED_ID: u32 = 12u;
 
 // BEGIN vertex decoding and secondary position
 // Everything between the BEGIN and END markers is also compiled on its own by the parity test in
@@ -158,13 +162,16 @@ struct VertexOut {
     // Displaced chunk local position plus the chunk's texture phase: periodic in the tile length
     // and independent of the camera and the render origin.
     @location(1) triplanar_m: vec3<f32>,
-    // One weight per material id (0 to 15), so interpolation across a triangle blends
+    // One weight per material id (0 to 12), so interpolation across a triangle blends
     // materials, never slots: a slot that is empty on one vertex and soil on another would
-    // otherwise interpolate a weight onto whichever id the provoking vertex holds.
+    // otherwise interpolate a weight onto whichever id the provoking vertex holds. The free ids
+    // 13 to 15 have neither a varying nor a loop step: together the three unused weights and
+    // their steps cost about 1 ms of this pass in the M3 flight on the M1, mostly in the fragment
+    // stage (the varyings alone measured about 0.25 ms).
     @location(2) weights0: vec4<f32>,
     @location(3) weights1: vec4<f32>,
     @location(4) weights2: vec4<f32>,
-    @location(5) weights3: vec4<f32>,
+    @location(5) weight12: f32,
 };
 
 @vertex
@@ -189,26 +196,35 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
     out.clip = frame.view_proj * vec4<f32>(relative_m, 1.0);
     out.normal = normal;
     out.triplanar_m = local_m + chunk.texture_phase_m;
-    var w = array<f32, 16>();
+    var w = array<f32, 13>();
     for (var i = 0u; i < 4u; i++) {
-        let id = (v.z >> (4u * i)) & 0xfu;
+        let id = min((v.z >> (4u * i)) & 0xfu, MAX_WEIGHTED_ID);
         w[id] += f32((v.z >> (16u + 4u * i)) & 0xfu);
     }
     out.weights0 = vec4<f32>(w[0], w[1], w[2], w[3]);
     out.weights1 = vec4<f32>(w[4], w[5], w[6], w[7]);
     out.weights2 = vec4<f32>(w[8], w[9], w[10], w[11]);
-    out.weights3 = vec4<f32>(w[12], w[13], w[14], w[15]);
+    out.weight12 = w[12];
     return out;
 }
 
 // Explicit gradients let the samples sit inside per slot branches, which textureSample forbids
-// because it needs uniform control flow for its implicit derivatives.
+// because it needs uniform control flow for its implicit derivatives. A projection is sampled only
+// where its blend weight is above 0; written this way the pass measured about 0.3 ms faster in the
+// M3 flight on the M1 than with three unconditional samples summed at the end.
 fn triplanar(layer: u32, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, blend: vec3<f32>) -> vec3<f32> {
     let l = min(layer, textureNumLayers(material_albedo) - 1u);
-    let x = textureSampleGrad(material_albedo, material_sampler, p.zy, l, dx.zy, dy.zy).rgb;
-    let y = textureSampleGrad(material_albedo, material_sampler, p.xz, l, dx.xz, dy.xz).rgb;
-    let z = textureSampleGrad(material_albedo, material_sampler, p.xy, l, dx.xy, dy.xy).rgb;
-    return x * blend.x + y * blend.y + z * blend.z;
+    var c = vec3<f32>(0.0);
+    if blend.x > 0.0 {
+        c += textureSampleGrad(material_albedo, material_sampler, p.zy, l, dx.zy, dy.zy).rgb * blend.x;
+    }
+    if blend.y > 0.0 {
+        c += textureSampleGrad(material_albedo, material_sampler, p.xz, l, dx.xz, dy.xz).rgb * blend.y;
+    }
+    if blend.z > 0.0 {
+        c += textureSampleGrad(material_albedo, material_sampler, p.xy, l, dx.xy, dy.xy).rgb * blend.z;
+    }
+    return c;
 }
 
 struct GBuffer {
@@ -227,13 +243,18 @@ fn fs_main(in: VertexOut) -> GBuffer {
     let p = in.triplanar_m / frame.camera_offset_m.w;
     let dx = dpdx(p);
     let dy = dpdy(p);
-    var weights = array<vec4<f32>, 4>(in.weights0, in.weights1, in.weights2, in.weights3);
+    var weights = array<vec4<f32>, 4>(
+        in.weights0,
+        in.weights1,
+        in.weights2,
+        vec4<f32>(in.weight12, 0.0, 0.0, 0.0),
+    );
     let ones = vec4<f32>(1.0);
     let total = dot(in.weights0, ones) + dot(in.weights1, ones) + dot(in.weights2, ones)
-        + dot(in.weights3, ones);
+        + in.weight12;
     var albedo = vec3<f32>(0.0);
     if total > 0.0 {
-        for (var i = 0u; i < 16u; i++) {
+        for (var i = 0u; i <= MAX_WEIGHTED_ID; i++) {
             let weight = weights[i / 4u][i % 4u];
             if weight > 0.0 {
                 albedo += triplanar(i, p, dx, dy, blend) * (weight / total);

@@ -52,6 +52,9 @@ const CAPTURE_TIMEOUT_S: f64 = 15.0;
 const PIXELS_PER_SCROLL_LINE: f64 = 40.0;
 /// Edge length of the generated material textures in texels.
 const MATERIAL_TEXTURE_SIZE: u32 = 512;
+// The terrain shader has a weight varying for material ids 0 to 12 only; a new material needs one
+// more there first.
+const _: () = assert!(Material::COUNT <= vx_render::TERRAIN_MATERIAL_IDS);
 /// Brush radius in voxels at startup; `[` and `]` change it.
 const BRUSH_RADIUS_VOXELS: f64 = 3.0;
 const BRUSH_RADIUS_MIN_VOXELS: f64 = 1.0;

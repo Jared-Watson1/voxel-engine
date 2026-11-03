@@ -387,6 +387,10 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 pub const GBUFFER_ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// G-buffer normal: unit normal in body fixed axes in xyz, w reserved (0).
 pub const GBUFFER_NORMAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Material ids the terrain shader blends, 0 to 12: one weight varying each in
+/// `assets/shaders/terrain.wgsl` (`MAX_WEIGHTED_ID` there is this minus one). The material array
+/// may hold at most this many layers; ids 13 to 15 are free (D34).
+pub const TERRAIN_MATERIAL_IDS: usize = 13;
 /// Lit scene radiance before tonemapping.
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Every shader file the renderer compiles, for hot reload through [`Renderer::reload_shader`].
