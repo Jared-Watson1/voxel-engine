@@ -875,7 +875,8 @@ fn water_previews() {
         .iter()
         .map(|c| c.iter().chain(&[255]).copied().cycle().take(64).collect())
         .collect(),
-        roughness: vec![1.0; 6],
+        // The D39 table for air, rock, soil, grass, sand and snow.
+        roughness: vec![1.0, 0.8, 0.9, 0.85, 0.7, 0.55],
     };
     let prepared = sand_and_grass.prepare().expect("textures");
     s.passes

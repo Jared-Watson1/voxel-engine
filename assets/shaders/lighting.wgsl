@@ -564,7 +564,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             m.albedo = albedo.rgb;
             m.roughness = albedo.a;
             m.cavity = packed.w;
-            m.glossy = !wet;
+            m.glossy = !wet && !under;
             if water.view.z > 0.5 {
                 let w = wetness(h_ground, hit.ground);
                 m.albedo *= mix(1.0, WET_ALBEDO, w);
