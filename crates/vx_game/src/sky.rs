@@ -11,26 +11,22 @@ use vx_universe::{SimClock, StarSystem, SystemConfig, SystemSnapshot, photometry
 const REFERENCE_IRRADIANCE_W_M2: f64 = 1361.0;
 /// Warp steps for the time keys: real time up to a day per 36 s at the 1 h design default day.
 pub const WARP_STEPS: [f64; 7] = [0.0, 1.0, 10.0, 60.0, 300.0, 1000.0, 10_000.0];
-// The dominant light (D43) and the star records are read by the M4 integration (the shadow
-// cascades, the twilight LUT blend, the catalogue upload on a worker); until it lands only the
-// tests use them.
+// The star records are read by the M4 integration (the catalogue upload on a worker); until it
+// lands only the tests use them.
 
 /// Sun elevation at the camera above which the sun alone drives the shadows and the sky LUTs
 /// (D43: the end of nautical twilight).
-#[cfg_attr(not(test), allow(dead_code))]
 pub const SUN_DOMINANT_ABOVE_DEG: f64 = -12.0;
 /// Sun elevation at the camera below which the moon alone does (D43: the end of astronomical
 /// twilight).
-#[cfg_attr(not(test), allow(dead_code))]
 pub const MOON_DOMINANT_BELOW_DEG: f64 = -18.0;
 /// A shadow light further below the camera's horizon than this lights nothing near the camera
 /// (a peak 5 km up on the 600 km planet sees 7.4 degrees past the horizon), so no shadow is cast.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const SHADOW_LIGHT_FLOOR_DEG: f64 = -10.0;
 
 /// Which light drives the shadow cascades and the sky LUTs at the camera (D43): the sun above
 /// [`SUN_DOMINANT_ABOVE_DEG`] of elevation, the moon below [`MOON_DOMINANT_BELOW_DEG`], both LUT
-/// sets crossfaded in between.
+/// sets crossfaded in between. The elevations are read by the tests only.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DominantLight {
@@ -151,8 +147,18 @@ impl Sky {
     }
 
     /// The moon relative to the camera at body fixed `camera_m`, with its illuminance by phase
-    /// (D43).
+    /// and the dominant light's moon weight as the twilight LUT pair's blend (D43).
     pub fn moon_light(&self, camera_m: DVec3) -> Option<MoonLight> {
+        let moon = self.moon_light_unblended(camera_m)?;
+        Some(MoonLight {
+            light_blend: self.dominant_light(camera_m).moon_weight,
+            ..moon
+        })
+    }
+
+    /// [`Sky::moon_light`] with the sun's LUTs alone (a blend of 0), which the dominant light
+    /// is computed from.
+    fn moon_light_unblended(&self, camera_m: DVec3) -> Option<MoonLight> {
         let (centre, radius_m) = self.snapshot.moon?;
         let moon = self.config().moon;
         let albedo = moon.map_or(0.12, |m| m.albedo);
@@ -166,7 +172,6 @@ impl Sky {
             // Sunlight reflected by a grey moon: the sun's colour (D44) at the phase's fraction.
             illuminance: self.sun_light().illuminance * fraction as f32,
             phase_angle_rad: phase_angle_rad as f32,
-            // The sun's LUTs alone until the dominant light of D43 is wired.
             light_blend: 0.0,
         })
     }
@@ -185,10 +190,9 @@ impl Sky {
 
     /// The dominant light at body fixed `camera_m` (D43), for the shadow cascades and the
     /// twilight LUT pair's blend.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn dominant_light(&self, camera_m: DVec3) -> DominantLight {
         let sun = self.sun_light();
-        let moon = self.moon_light(camera_m).map(|m| {
+        let moon = self.moon_light_unblended(camera_m).map(|m| {
             let to_moon = self.snapshot.moon.map_or(DVec3::Y, |(c, _)| c - camera_m);
             (to_moon.normalize_or(DVec3::Y), m.illuminance)
         });
@@ -202,7 +206,6 @@ impl Sky {
 
 /// The dominant light for a camera whose radial up is unit `up`, the sun's unit direction and
 /// illuminance, and the moon's unit direction from the camera and illuminance if there is one.
-#[cfg_attr(not(test), allow(dead_code))]
 fn dominant_light(up: DVec3, sun: (DVec3, Vec3), moon: Option<(DVec3, Vec3)>) -> DominantLight {
     let elevation = |d: DVec3| d.dot(up).clamp(-1.0, 1.0).asin();
     let sun_elevation_rad = elevation(sun.0);

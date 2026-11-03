@@ -53,7 +53,7 @@ pub use post::{ExposureControl, ExposureReadout};
 pub use river::{RiverMeshHandle, RiverPlacement, RiverStats, RiverVertex};
 pub use shadow::{
     CascadeRender, ElevationMap, RenderPart, SHADOW_FORMAT, ShadowCascade, ShadowLayer,
-    ShadowLight, ShadowView,
+    ShadowLight, ShadowMaps, ShadowView,
 };
 pub use stars::{NightView, StarRecord};
 pub use terrain::FrameUniform;
@@ -451,6 +451,9 @@ pub struct GpuMemory {
     /// intermediates and the target the lighting reads, part of
     /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 6.4 MB at 1920x1080.
     pub ao_bytes: usize,
+    /// The shadow array (D37), part of [`Budgets::GPU_FRAME_RESOURCES_BYTES`] (D46): 33.6 MB at
+    /// the defaults.
+    pub shadow_bytes: usize,
 }
 
 /// Culling results read back from the GPU; `frames_old` says how stale they are.
@@ -668,8 +671,10 @@ impl Renderer {
             });
         }
         // Timestamps at pass boundaries are all Apple GPUs offer; requested when present so the
-        // overlay can show GPU time per pass (engineering rule 4).
-        let required_features = adapter.features() & wgpu::Features::TIMESTAMP_QUERY;
+        // overlay can show GPU time per pass (engineering rule 4). Unclipped depth keeps shadow
+        // casters in front of a cascade's near plane (D37); without it the cascades pancake.
+        let required_features = adapter.features()
+            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::DEPTH_CLIP_CONTROL);
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("vx device"),
@@ -858,8 +863,14 @@ impl Renderer {
             .set_catalogue(&self.device, &self.queue, stars);
     }
 
+    /// Sizes the sun's shadow array (D37) from the lighting configuration; the same shape again
+    /// keeps the maps. Until called, the renderer draws no cascades.
+    pub fn set_shadow_maps(&mut self, maps: ShadowMaps) {
+        self.passes.shadow.configure(&self.device, maps);
+    }
+
     /// Uploads the planet's elevation for the mountain shadows beyond the cascades (D38,
-    /// stretch). Interface commit: a stub that stores nothing (todo, workstream S).
+    /// stretch, not built: stores nothing).
     pub fn set_elevation_map(&mut self, map: &ElevationMap) {
         self.passes
             .shadow
@@ -1189,6 +1200,7 @@ impl FramePasses {
             frame_target_bytes: self.targets.bytes(),
             post_bytes: post::post_bytes(self.targets.size),
             ao_bytes: ao::ao_bytes(self.targets.size),
+            shadow_bytes: self.shadow.bytes(),
         }
     }
 
@@ -1253,7 +1265,8 @@ impl FramePasses {
         self.atmosphere.prepare_frame(queue, frame, width, height);
         self.water
             .prepare_frame(queue, frame, height, rivers, &self.atmosphere);
-        self.shadow.prepare_frame(queue, frame);
+        self.shadow
+            .prepare_frame(device, queue, frame, &self.terrain);
         self.ao.prepare_frame(queue, frame, (width, height));
         self.post.prepare_frame(queue, frame);
 

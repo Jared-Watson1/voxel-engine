@@ -14,6 +14,7 @@ mod overlay;
 mod player;
 mod profiler;
 mod rivers;
+mod shadows;
 mod sky;
 mod stats;
 mod world;
