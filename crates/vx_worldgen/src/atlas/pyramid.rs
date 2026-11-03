@@ -697,8 +697,7 @@ impl BoundsPyramid {
             lo,
             hi,
         }];
-        while levels.last().is_some_and(|l| l.cells > 1) {
-            let prev = levels.last().unwrap();
+        while let Some(prev) = levels.last().filter(|l| l.cells > 1) {
             let m = prev.cells.div_ceil(2);
             let mut lo = Vec::with_capacity(6 * (m * m) as usize);
             let mut hi = Vec::with_capacity(6 * (m * m) as usize);
