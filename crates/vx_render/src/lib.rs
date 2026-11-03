@@ -37,6 +37,7 @@ use vx_core::{AtmosphereParams, Budgets, PackedVertex};
 use winit::window::Window;
 
 pub use capture::CapturedImage;
+pub use cull::frustum_planes;
 pub use river::{RiverMeshHandle, RiverPlacement, RiverStats, RiverVertex};
 pub use terrain::FrameUniform;
 pub use water::{WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook, WaterView};

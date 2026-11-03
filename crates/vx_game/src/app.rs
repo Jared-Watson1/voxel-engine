@@ -34,7 +34,7 @@ use crate::hud::{self, HudData, HudWaypoint};
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
-use crate::rivers::{RIVER_TILE_CELLS, RiverSet, order_for_streaming};
+use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet, order_for_streaming};
 use crate::sky::{Sky, clock_text};
 use crate::stats::{FrameSamples, Summary};
 use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, World};
@@ -641,6 +641,11 @@ impl Running {
             ..Default::default()
         };
 
+        // The sphere the terrain never dips below, for the terrain and river horizon tests.
+        let occluder_radius_m = self
+            .world
+            .as_ref()
+            .map_or(0.0, |world| world.sampler().shell_m().0);
         let update_start = Instant::now();
         {
             profiling::scope!("update");
@@ -656,12 +661,13 @@ impl Running {
                 let rebases_before = world.stats().rebases;
                 world.update(self.camera.position, &mut self.renderer);
                 let rebased = world.stats().rebases != rebases_before;
-                self.rivers.update(
+                let cull = RiverCull::new(
                     self.camera.position.m,
-                    world.origin(),
-                    rebased,
-                    &mut self.renderer,
+                    self.camera.view_proj(),
+                    occluder_radius_m,
                 );
+                self.rivers
+                    .update(&cull, world.origin(), rebased, &mut self.renderer);
             }
             self.scripted_edit(args);
         }
@@ -698,7 +704,7 @@ impl Running {
                 PlanetView {
                     centre_m: (-camera_m).as_vec3(),
                     radius_m: world.planet().radius_m() as f32,
-                    occluder_radius_m: world.sampler().shell_m().0 as f32,
+                    occluder_radius_m: occluder_radius_m as f32,
                 },
             ),
             None => (Vec3::ZERO, PlanetView::default()),
