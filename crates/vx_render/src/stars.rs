@@ -44,7 +44,7 @@ pub(crate) const NIGHT_WGSL: &str = include_str!("../../../assets/shaders/night.
 pub(crate) const FACE_CELLS: usize = 128;
 /// How near a star a cell must come to hold it, in radians: three times the widest footprint
 /// sigma, which `night.wgsl` clamps to a third of this. At the default 60 degree field of view
-/// the footprint is unclamped from about 950 rows up (`pixel_rad`, the length of the ray's screen
+/// the footprint is unclamped from about 670 rows up (`pixel_rad`, the length of the ray's screen
 /// derivative, is about 1.4 times the pixel's angle).
 pub(crate) const MARGIN_RAD: f32 = 3.0e-3;
 /// Quads before the bucket words.
@@ -201,14 +201,15 @@ pub(crate) fn rgb9e5_decode(word: u32) -> [f32; 3] {
     [word & 511, (word >> 9) & 511, (word >> 18) & 511].map(|m| m as f32 * s)
 }
 
-/// FNV-1a over the catalogue's bits: the moon's albedo pattern follows the catalogue, itself a
-/// pure function of the world seed, so the seed reaches the shader without a new input.
+/// FNV-1a over the catalogue's directions and illuminances: the moon's albedo pattern follows
+/// the catalogue, itself a pure function of the world seed, so the seed reaches the shader
+/// without a new input. The colours are left out: `star_rgb` uses `exp_m1`, whose last bit may
+/// differ between platforms, and one bit would change the whole pattern (rule 2).
 fn catalogue_hash(stars: &[StarRecord]) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     for star in stars {
         let [x, y, z] = star.direction;
-        let [r, g, b] = star.rgb;
-        for word in [x, y, z, star.illuminance, r, g, b] {
+        for word in [x, y, z, star.illuminance] {
             for byte in word.to_bits().to_le_bytes() {
                 hash = (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193);
             }

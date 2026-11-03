@@ -16,8 +16,10 @@
 @group(3) @binding(10) var<storage, read> star_buckets: array<vec4<u32>>;
 
 const STAR_HEADER_QUADS: u32 = 2u;
-// Gaussian footprint with a full width at half maximum of 1.5 pixels (sigma = 1.5 / 2.355).
-const STAR_SIGMA_PER_PIXEL: f32 = 0.637;
+// Gaussian footprint with a full width at half maximum of 1.5 pixels (sigma = 1.5 / 2.355 =
+// 0.637 pixels): `pixel_rad` is the length of the ray's screen derivative, about sqrt(2) times
+// the pixel's angle at the centre of the view, hence 0.637 / sqrt(2).
+const STAR_SIGMA_PER_PIXEL: f32 = 0.45;
 const STAR_CUT_SIGMAS_SQ: f32 = 9.0;
 // 1 / (1 - exp(-4.5)): the energy the cut at three sigma removes, given back.
 const STAR_CUT_NORMALISATION: f32 = 1.0112;
