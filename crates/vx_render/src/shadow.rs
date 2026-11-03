@@ -45,6 +45,25 @@ use crate::timing::GpuTimer;
 
 /// Built in copy of `assets/shaders/shadow.wgsl`, the cascade depth pass.
 pub(crate) const SHADOW_WGSL: &str = include_str!("../../../assets/shaders/shadow.wgsl");
+/// The markers around the vertex section `shadow.wgsl` copies byte for byte from `terrain.wgsl`
+/// (vertex decoding and Lengyel's secondary positions, D22, D23).
+pub(crate) const VERTEX_SECTION_BEGIN: &str = "// BEGIN vertex decoding and secondary position";
+pub(crate) const VERTEX_SECTION_END: &str = "// END vertex decoding and secondary position";
+
+/// The vertex section of `source`, from its BEGIN marker up to its END marker, `None` without
+/// both in that order.
+pub(crate) fn vertex_section(source: &str) -> Option<&str> {
+    let begin = source.find(VERTEX_SECTION_BEGIN)?;
+    let end = begin + source[begin..].find(VERTEX_SECTION_END)?;
+    Some(&source[begin..end])
+}
+
+/// The cascade pipelines and the source they were built from, ready to replace the current ones
+/// after a hot reload of `terrain.wgsl` ([`ShadowPass::prepare_terrain_reload`]).
+pub(crate) struct TerrainReload {
+    source: String,
+    pipelines: Option<Pipelines>,
+}
 /// Built in copy of `assets/shaders/shadow_sample.wgsl`, part of the lighting module.
 pub(crate) const SHADOW_SAMPLE_WGSL: &str =
     include_str!("../../../assets/shaders/shadow_sample.wgsl");
@@ -870,22 +889,60 @@ impl ShadowPass {
     /// pipelines and source stay (engineering rule 9). Before the first frame the source is only
     /// compiled and kept for the first build.
     pub(crate) fn reload(&mut self, device: &wgpu::Device, source: &str) -> Result<(), String> {
-        match &self.pipelines {
-            Some(old) => {
-                let new = Pipelines::new(
-                    device,
-                    &old.frame_layout,
-                    &self.pass_layout,
-                    source,
-                    self.unclipped,
-                    self.gate,
-                )?;
-                self.pipelines = Some(new);
-            }
-            None => crate::check_shader(device, "shadow.wgsl", source)?,
-        }
-        self.source = source.to_string();
+        let pipelines = self.build(device, source)?;
+        self.commit(source.to_string(), pipelines);
         Ok(())
+    }
+
+    /// Builds the cascade pipelines of a hot reload of `terrain.wgsl` without replacing any:
+    /// the depth pass places casters with a copy of the terrain's vertex section (D22, D23), so
+    /// the current `shadow.wgsl` source with that section taken from `terrain_source` must build
+    /// before the terrain's own pipeline is replaced (rule 9). A source without the section's
+    /// markers, or a section the depth pass cannot compile, is refused.
+    pub(crate) fn prepare_terrain_reload(
+        &self,
+        device: &wgpu::Device,
+        terrain_source: &str,
+    ) -> Result<TerrainReload, String> {
+        let section = vertex_section(terrain_source).ok_or_else(|| {
+            "terrain.wgsl lacks the vertex section markers shadow.wgsl copies".to_string()
+        })?;
+        let own = vertex_section(&self.source)
+            .ok_or_else(|| "shadow.wgsl lacks its vertex section markers".to_string())?;
+        let source = self.source.replacen(own, section, 1);
+        let pipelines = self
+            .build(device, &source)
+            .map_err(|e| format!("the shadow cascades cannot follow terrain.wgsl: {e}"))?;
+        Ok(TerrainReload { source, pipelines })
+    }
+
+    /// Replaces the cascade pipelines with those of [`ShadowPass::prepare_terrain_reload`].
+    pub(crate) fn commit_terrain_reload(&mut self, reload: TerrainReload) {
+        self.commit(reload.source, reload.pipelines);
+    }
+
+    /// The cascade pipelines for `source`, built without replacing the current ones; `None`
+    /// before the first frame, when there are none to replace and the source is only compiled.
+    fn build(&self, device: &wgpu::Device, source: &str) -> Result<Option<Pipelines>, String> {
+        match &self.pipelines {
+            Some(old) => Pipelines::new(
+                device,
+                &old.frame_layout,
+                &self.pass_layout,
+                source,
+                self.unclipped,
+                self.gate,
+            )
+            .map(Some),
+            None => crate::check_shader(device, "shadow.wgsl", source).map(|()| None),
+        }
+    }
+
+    fn commit(&mut self, source: String, pipelines: Option<Pipelines>) {
+        if pipelines.is_some() {
+            self.pipelines = pipelines;
+        }
+        self.source = source;
     }
 
     pub(crate) fn uniform(&self) -> &wgpu::Buffer {

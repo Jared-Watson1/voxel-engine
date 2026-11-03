@@ -3,13 +3,8 @@ use crate::atmosphere::tests::wgsl_struct_layout;
 use crate::lighting::lighting_source;
 use crate::terrain::TERRAIN_WGSL;
 
-const SHARED_BEGIN: &str = "// BEGIN vertex decoding and secondary position";
-const SHARED_END: &str = "// END vertex decoding and secondary position";
-
 fn shared_section(source: &str) -> &str {
-    let begin = source.find(SHARED_BEGIN).expect("BEGIN marker");
-    let end = source.find(SHARED_END).expect("END marker");
-    &source[begin..end]
+    vertex_section(source).expect("the BEGIN and END markers")
 }
 
 #[test]
@@ -460,6 +455,98 @@ fn a_broken_depth_shader_keeps_the_previous_pipelines() {
         .reload(&device, SHADOW_WGSL)
         .expect("the shipped source reloads");
     assert!(before.iter().any(|&v| v < 0.5), "something is in shadow");
+}
+
+/// A hot reload of `terrain.wgsl` rebuilds the cascade pipelines with its vertex section, the
+/// copy `shadow.wgsl` places casters with (rule 9, D22): positions decoded at half their scale
+/// move the casters and change the shadow the receivers see, the shipped source brings it back,
+/// and a section only the terrain module compiles is refused for both passes, the shadows kept.
+#[test]
+fn a_terrain_reload_rebuilds_the_cascade_pipelines() {
+    let Some((device, queue)) = scene::device() else {
+        eprintln!("no GPU adapter available, skipping the terrain reload test");
+        return;
+    };
+    let pose = Pose::above(CREST_X_M, 0.0, STAND_EYE_M, DVec3::new(1.0, -0.3, 0.35));
+    let terrain = Terrain::around(pose.camera);
+    let mut fit = Fit::new(LightingParams::default());
+    let mut passes = scene::passes(&device, &queue, &terrain, (64, 36), fit.maps());
+    let kernel = VisibilityKernel::new(&device);
+    let light = scene::sun(10.0, 100.0);
+    let receivers = scene::receivers(&terrain, &pose, 64, 36);
+    // Enough frames for the far cascade's eight parts and its swap.
+    let run = |passes: &mut crate::FramePasses, fit: &mut Fit| {
+        let mut visibility = Vec::new();
+        for _ in 0..17 {
+            let view = fit.next(&pose, light);
+            let input = scene::frame_input(&pose, light, view);
+            visibility = scene::shadow_frame(
+                &device,
+                &queue,
+                passes,
+                &kernel,
+                &input,
+                &receivers,
+                pose.camera,
+            );
+        }
+        visibility
+    };
+    let before = run(&mut passes, &mut fit);
+    assert!(passes.shadow.pipelines.is_some(), "built by the frames");
+    assert!(before.iter().any(|&v| v < 0.5), "something is in shadow");
+
+    let units = "const POSITION_UNITS_PER_VOXEL: f32 = 1024.0;";
+    assert!(TERRAIN_WGSL.contains(units));
+    let halved = TERRAIN_WGSL.replace(units, "const POSITION_UNITS_PER_VOXEL: f32 = 2048.0;");
+    passes
+        .reload_shader(&device, "terrain.wgsl", &halved)
+        .expect("the edited terrain reloads");
+    assert_eq!(
+        shared_section(&passes.shadow.source),
+        shared_section(&halved),
+        "the cascades took the terrain's new vertex section"
+    );
+    let moved = run(&mut passes, &mut fit);
+    assert_ne!(
+        moved, before,
+        "the casters moved with the terrain's vertex code"
+    );
+
+    passes
+        .reload_shader(&device, "terrain.wgsl", TERRAIN_WGSL)
+        .expect("the shipped terrain reloads");
+    assert_eq!(passes.shadow.source, SHADOW_WGSL);
+    assert_eq!(run(&mut passes, &mut fit), before, "the shadows are back");
+
+    let terrain_only = format!(
+        "{}\nfn terrain_only_helper() -> f32 {{ return 1.0; }}\n",
+        TERRAIN_WGSL.replace(
+            VERTEX_SECTION_END,
+            &format!(
+                "fn uses_terrain_only() -> f32 {{ return terrain_only_helper(); }}\n{VERTEX_SECTION_END}"
+            ),
+        )
+    );
+    assert!(crate::check_shader(&device, "terrain.wgsl", &terrain_only).is_ok());
+    assert!(
+        passes
+            .reload_shader(&device, "terrain.wgsl", &terrain_only)
+            .is_err(),
+        "a section the depth pass cannot compile is refused"
+    );
+    assert_eq!(
+        passes.shadow.source, SHADOW_WGSL,
+        "the cascades kept their source"
+    );
+    assert_eq!(run(&mut passes, &mut fit), before, "and their shadows");
+    let no_markers = TERRAIN_WGSL.replace(VERTEX_SECTION_BEGIN, "// vertex decoding");
+    assert!(
+        passes
+            .reload_shader(&device, "terrain.wgsl", &no_markers)
+            .is_err(),
+        "a terrain source without the markers is refused"
+    );
 }
 
 /// Means and p95 of a series of milliseconds.
