@@ -1,12 +1,11 @@
-//! The lighting pass (D25, D39, D42): one fullscreen pass that lights the G-buffer, draws the
-//! sky and writes the HDR target, moved out of `atmosphere.rs` at the M4 interface commit.
+//! The lighting pass (D25, D39, D42): one fullscreen pass that lights the G-buffer, shades the
+//! water over it, draws the sky and writes the HDR target once, pre-exposed (D41).
 //!
 //! The shader is one module assembled from six files in [`LIGHTING_MODULES`] order: the
 //! atmosphere (structs, group 0, LUT functions), the shadow lookup (D37), the AO lookup (D40),
 //! the night sky (D43), the water (D33, D42) and the lighting itself, which calls the hooks the
-//! others own. Each workstream edits its own file; the separate water pass compiles the same
-//! module with its own entry points until the water folds into this pass. A hot reload of any of
-//! the six rebuilds both pipelines ([`crate::FramePasses`]).
+//! others own. Each workstream edits its own file; the water's wave pattern pipeline compiles the
+//! same module. A hot reload of any of the six rebuilds both pipelines ([`crate::FramePasses`]).
 //!
 //! Bind groups: 0 is the atmosphere's shared group (uniforms, LUT sampler, transmittance and
 //! multiple scattering LUTs, the exposure buffer); 2 the lighting inputs (irradiance, sky view
@@ -15,6 +14,10 @@
 //! map, 3 AO, 4 water uniform, 5 river depth, 6 water level map, 7 its sampler, 8 wave pattern,
 //! 9 its sampler, 10 star buckets, 11 shadow uniform. Fourteen sampled textures reach the
 //! fragment stage, under the default limit of 16.
+//!
+//! The G-buffer carries the material model of D39: albedo rgb with the GGX roughness in alpha,
+//! the unit normal with the cavity (the share of the ambient light the surface's small scale
+//! hollows block) in w.
 
 use crate::ao::{AO_SAMPLE_WGSL, AoPass};
 use crate::atmosphere::{ATMOSPHERE_WGSL, AtmospherePass, sampled_entry};
@@ -157,25 +160,23 @@ pub(crate) fn gbuffer_entry(binding: u32, depth: bool) -> wgpu::BindGroupLayoutE
     )
 }
 
-/// The water's entries of the lighting's group 3 (bindings 4 to 9), which the separate water
-/// pass binds at the same numbers.
-pub(crate) fn water_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+/// The water's entries of the lighting's group 3 (bindings 4 to 9, D42).
+fn water_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     use wgpu::ShaderStages as S;
     use wgpu::TextureViewDimension as D;
     let unfilterable = wgpu::TextureSampleType::Float { filterable: false };
     let filterable = wgpu::TextureSampleType::Float { filterable: true };
-    // The vertex stage of the water pass looks up the camera's own water level once.
     [
-        entry(4, S::VERTEX_FRAGMENT, uniform(size_of::<WaterUniform>())),
+        entry(4, S::FRAGMENT, uniform(size_of::<WaterUniform>())),
         entry(
             5,
             S::FRAGMENT,
             texture(wgpu::TextureSampleType::Depth, D::D2),
         ),
-        entry(6, S::VERTEX_FRAGMENT, texture(unfilterable, D::D2Array)),
+        entry(6, S::FRAGMENT, texture(unfilterable, D::D2Array)),
         entry(
             7,
-            S::VERTEX_FRAGMENT,
+            S::FRAGMENT,
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
         ),
         entry(8, S::FRAGMENT, texture(filterable, D::D3)),
@@ -266,16 +267,6 @@ impl LightingPass {
         }
     }
 
-    /// Group 2's layout, which the water pass shares.
-    pub(crate) fn inputs_layout(&self) -> &wgpu::BindGroupLayout {
-        &self.inputs_layout
-    }
-
-    /// Group 2 of the last encoded frame, `None` before the first.
-    pub(crate) fn inputs(&self) -> Option<&wgpu::BindGroup> {
-        self.inputs.as_ref().map(|(_, group)| group)
-    }
-
     /// The module sources the pipeline was built from.
     pub(crate) fn sources(&self) -> &LightingSources {
         &self.sources
@@ -313,8 +304,8 @@ impl LightingPass {
         Ok(())
     }
 
-    /// Lights the G-buffer into `targets.hdr`, building groups 2 and 3 when their resources
-    /// changed. `parity` is the frame's parity; group 0 then carries the exposure buffer the
+    /// Lights the G-buffer and shades the water over it into `targets.hdr`, building groups 2
+    /// and 3 when their resources changed. `parity` is the frame's parity; group 0 then carries the exposure buffer the
     /// previous frame wrote ([`AtmospherePass::shared_full`], D41).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode(
@@ -466,17 +457,285 @@ mod tests {
         )
         .validate(&module)
         .expect("validates");
-        for entry in [
-            "vs_main",
-            "fs_main",
-            "water_vs",
-            "water_fs",
-            "wave_pattern_main",
-        ] {
+        for entry in ["vs_main", "fs_main", "wave_pattern_main"] {
             assert!(
                 module.entry_points.iter().any(|e| e.name == entry),
                 "{entry}"
             );
+        }
+    }
+
+    /// The BRDF cases the probe integrates: GGX roughness and the cosine of the view angle.
+    const LOBE_CASES: [(f32, f32); 8] = [
+        (1.0, 1.0),
+        (1.0, 0.5),
+        (0.5, 1.0),
+        (0.5, 0.5),
+        (0.25, 1.0),
+        (0.25, 0.5),
+        (0.15, 1.0),
+        (0.15, 0.5),
+    ];
+
+    /// The material model of D39 evaluated on the GPU by the lighting module's own functions,
+    /// appended to it as a compute entry point: a white Lambert surface lit at normal incidence
+    /// by an illuminance of 1 reflects 1 / pi, and the GGX lobe with its Fresnel factor at 1
+    /// reflects under all of the light it receives (its directional albedo, integrated over the
+    /// hemisphere), close to all of it when smooth and about half at roughness 1, where Smith's
+    /// single scattering loses the most.
+    #[test]
+    fn the_brdf_conserves_energy() {
+        let Some((device, queue)) =
+            crate::atmosphere::tests::headless_device(wgpu::Features::empty())
+        else {
+            eprintln!("no GPU adapter available, skipping the_brdf_conserves_energy");
+            return;
+        };
+        const THREADS: usize = 64;
+        let cases: Vec<String> = LOBE_CASES
+            .iter()
+            .map(|(r, c)| format!("vec2<f32>({r:?}, {c:?})"))
+            .collect();
+        let probe = format!(
+            r"
+const PROBE_CASES = array<vec2<f32>, 8>({cases});
+const PROBE_THREADS: u32 = {THREADS}u;
+const PROBE_ROWS: u32 = 1024u;
+const PROBE_COLUMNS: u32 = 1024u;
+@group(1) @binding(7) var<storage, read_write> probe_out: array<vec4<f32>>;
+
+@compute @workgroup_size({THREADS})
+fn brdf_probe(@builtin(local_invocation_index) thread: u32) {{
+    let n = vec3<f32>(0.0, 0.0, 1.0);
+    if thread == 0u {{
+        var white: SurfaceMaterial;
+        white.albedo = vec3<f32>(1.0);
+        white.roughness = 1.0;
+        white.cavity = 0.0;
+        white.glossy = true;
+        let brdf = surface_brdf(n, n, n, white);
+        probe_out[0] = vec4<f32>(brdf.diffuse, brdf.specular);
+        probe_out[1] = vec4<f32>(reflect_light(n, n, n, white, vec3<f32>(1.0)), 0.0);
+    }}
+    // Midpoint rule over the hemisphere of light directions in (theta, phi); each thread takes
+    // every PROBE_THREADS-th row of theta.
+    let d_theta = 0.5 * PI / f32(PROBE_ROWS);
+    let d_phi = 2.0 * PI / f32(PROBE_COLUMNS);
+    var cases = PROBE_CASES;
+    for (var k = 0u; k < 8u; k++) {{
+        let case_k = cases[k];
+        let v = vec3<f32>(sqrt(1.0 - case_k.y * case_k.y), 0.0, case_k.y);
+        var sum = 0.0;
+        for (var row = thread; row < PROBE_ROWS; row += PROBE_THREADS) {{
+            let theta = (f32(row) + 0.5) * d_theta;
+            let weight = cos(theta) * sin(theta) * d_theta * d_phi;
+            for (var column = 0u; column < PROBE_COLUMNS; column++) {{
+                let phi = (f32(column) + 0.5) * d_phi;
+                let l = vec3<f32>(sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta));
+                sum += ggx_lobe(n, v, l, case_k.x) * weight;
+            }}
+        }}
+        probe_out[2u + k * PROBE_THREADS + thread] = vec4<f32>(sum, 0.0, 0.0, 0.0);
+    }}
+}}
+",
+            cases = cases.join(", ")
+        );
+        let values = run_probe(
+            &device,
+            &queue,
+            &probe,
+            "brdf_probe",
+            None,
+            2 + LOBE_CASES.len() * THREADS,
+        );
+        let v = values.as_slice();
+
+        let inv_pi = std::f32::consts::FRAC_1_PI;
+        for c in 0..3 {
+            assert!(
+                (v[0][c] - inv_pi).abs() < 1.0e-6,
+                "a white Lambert surface at E = 1 gives 1 / pi: {:?}",
+                v[0]
+            );
+        }
+        // At roughness 1 facing the light: D = 1 / pi, V = 1 / 4, F = 0.04.
+        assert!(
+            (v[0][3] - 0.04 * 0.25 * inv_pi).abs() < 1.0e-6,
+            "specular {}",
+            v[0][3]
+        );
+        assert!((v[1][0] - (inv_pi + v[0][3])).abs() < 1.0e-6, "{:?}", v[1]);
+        for (k, (roughness, cos_view)) in LOBE_CASES.iter().enumerate() {
+            let albedo: f32 = (0..THREADS).map(|t| v[2 + k * THREADS + t][0]).sum();
+            eprintln!(
+                "GGX directional albedo at roughness {roughness}, view cosine {cos_view}: {albedo:.4}"
+            );
+            assert!(albedo < 1.0 + 2.0e-3, "under 1: {albedo}");
+            let floor = match *roughness {
+                r if r >= 1.0 => 0.25,
+                r if r >= 0.5 => 0.8,
+                _ => 0.9,
+            };
+            assert!(
+                albedo > floor,
+                "roughness {roughness}: {albedo} over {floor}"
+            );
+        }
+        // At alpha 1 D is 1 / pi and V is 1 / (2 (n.v + n.l)), so facing the view the integral
+        // is that of mu / (1 + mu) over 0 to 1, 1 - ln 2.
+        let facing: f32 = (0..THREADS).map(|t| v[2 + t][0]).sum();
+        assert!(
+            (facing - (1.0 - std::f32::consts::LN_2)).abs() < 2.0e-3,
+            "roughness 1 facing the view: {facing}"
+        );
+    }
+
+    /// Runs `entry` of the lighting module with `probe` appended, one workgroup, and returns the
+    /// `values` vec4s it writes to `probe_out` at group 1 binding 7. `sky_sh` binds those
+    /// coefficients at the sky SH's group 2 binding 6.
+    fn run_probe(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        probe: &str,
+        entry: &str,
+        sky_sh: Option<&[[f32; 4]; 9]>,
+        values: usize,
+    ) -> Vec<[f32; 4]> {
+        use wgpu::util::DeviceExt;
+        let source = format!("{}\n{probe}", lighting_source());
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lighting probe"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("lighting probe"),
+            layout: None,
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            panic!("the probe compiles: {error}");
+        }
+        let size = (values * 16) as u64;
+        let out = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lighting probe out"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lighting probe readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lighting probe"),
+            layout: &pipeline.get_bind_group_layout(1),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 7,
+                resource: out.as_entire_binding(),
+            }],
+        });
+        let sh_group = sky_sh.map(|coefficients| {
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("lighting probe sky sh"),
+                contents: bytemuck::cast_slice(coefficients),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lighting probe sky sh"),
+                layout: &pipeline.get_bind_group_layout(2),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: buffer.as_entire_binding(),
+                }],
+            })
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(1, &group, &[]);
+            if let Some(sh_group) = &sh_group {
+                pass.set_bind_group(2, sh_group, &[]);
+            }
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out, 0, &readback, 0, size);
+        queue.submit([encoder.finish()]);
+        readback.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        let data = readback.get_mapped_range(..).expect("mapped");
+        bytemuck::cast_slice(&data).to_vec()
+    }
+
+    /// The sky SH shape against the convention `lighting.wgsl` documents (cosine convolved
+    /// coefficients, the real basis with Y(1, 0) along z), evaluated by the module's own
+    /// `sky_shapes`: a sky radiance uniform over the upper hemisphere about z, whose irradiance
+    /// is pi (1 + n.z) / 2, gives the M3 hemisphere weighting 0.5 + 0.5 n.up for a pixel under
+    /// the camera, and for a pixel a quarter of the way round the planet (its up along x) the
+    /// rotation onto the camera's frame gives the same shape about its own up.
+    #[test]
+    fn the_sky_sh_shape_follows_the_convention() {
+        let Some((device, queue)) =
+            crate::atmosphere::tests::headless_device(wgpu::Features::empty())
+        else {
+            eprintln!("no GPU adapter available, skipping the_sky_sh_shape_follows_the_convention");
+            return;
+        };
+        let pi = std::f32::consts::PI;
+        let mut coefficients = [[0.0f32; 4]; 9];
+        coefficients[0] = [0.5 * pi / 0.282_095; 4];
+        coefficients[2] = [0.5 * pi / 0.488_603; 4];
+        coefficients[0][3] = 0.0;
+        coefficients[2][3] = 0.0;
+        let probe = r"
+@group(1) @binding(7) var<storage, read_write> probe_out: array<vec4<f32>>;
+
+@compute @workgroup_size(1)
+fn sh_probe() {
+    var sky: SkyFrame;
+    sky.up = vec3<f32>(0.0, 0.0, 1.0);
+    sky.lut_camera = vec3<f32>(0.0, 0.0, 1.0);
+    sky.sh = true;
+    sky.sharp = 0.0;
+    let ups = array<vec3<f32>, 2>(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0));
+    let ns = array<vec3<f32>, 4>(
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 0.6, 0.8),
+        vec3<f32>(0.0, -0.8, -0.6),
+    );
+    for (var u = 0u; u < 2u; u++) {
+        for (var i = 0u; i < 4u; i++) {
+            let up = ups[u];
+            // The test normals are given about z; for the second pixel they are turned with it.
+            var n = ns[i];
+            if u == 1u {
+                n = vec3<f32>(ns[i].z, ns[i].y, -ns[i].x);
+            }
+            let shapes = sky_shapes(n, n, up, sky);
+            probe_out[u * 4u + i] = vec4<f32>(shapes.n, 0.5 + 0.5 * dot(n, up));
+        }
+    }
+}
+";
+        let v = run_probe(&device, &queue, probe, "sh_probe", Some(&coefficients), 8);
+        for (i, value) in v.iter().enumerate() {
+            for c in 0..3 {
+                assert!(
+                    (value[c] - value[3]).abs() < 1.0e-4,
+                    "case {i}: shape {value:?} against the hemisphere weighting {}",
+                    value[3]
+                );
+            }
         }
     }
 }

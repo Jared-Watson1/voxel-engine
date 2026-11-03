@@ -6,6 +6,7 @@ mod args;
 mod camera;
 mod capture;
 mod edits;
+mod exposure;
 mod flight;
 mod hud;
 mod nav;

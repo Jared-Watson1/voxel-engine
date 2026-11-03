@@ -15,16 +15,23 @@ const TINT_OCTAVES: usize = 3;
 const VEIN_THRESHOLD: f64 = 0.82;
 /// Edge of a mosaic cell in texels.
 const MOSAIC_CELL_PX: u32 = 4;
+/// Broad variation (noise in -1 to 1) below which a texel lies in a hollow, and the further depth
+/// over which the hollow deepens to the recipe's full cavity.
+const HOLLOW_FROM: f64 = -0.1;
+const HOLLOW_DEPTH: f64 = 0.6;
 /// Debug colour of the air layer, never visible on a correct mesh.
 const AIR_RGBA: [u8; 4] = [255, 0, 255, 255];
 
 /// Procedural material albedo layers (D18): one RGBA8 sRGB image per material id, layer index
-/// equal to the id (0 is air and gets a debug colour), all `size` by `size`, row major.
+/// equal to the id (0 is air and gets a debug colour), all `size` by `size`, row major. The alpha
+/// is the openness (D39): 255 on open surface, lower in the hollows and cracks the recipe draws;
+/// the terrain shader stores one minus it as the cavity, which dims the ambient light only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaterialTextureSet {
     /// Edge of every layer in texels.
     pub size: u32,
-    /// RGBA8 sRGB pixels per layer, row major, `size * size * 4` bytes each.
+    /// RGBA8 sRGB pixels per layer, row major, `size * size * 4` bytes each; the alpha is the
+    /// openness (linear, 255 for none of the ambient light blocked).
     pub layers: Vec<Vec<u8>>,
 }
 
@@ -91,6 +98,9 @@ struct Recipe {
     mosaic: f64,
     /// Darkening along the ridges of a third fractal (rock veins); zero disables it.
     veins: f64,
+    /// Share of the ambient light blocked at the bottom of the hollows of the broad variation
+    /// (D39): pebbles and grass blades deep, snow and ice nearly smooth.
+    cavity: f64,
 }
 
 /// Albedo recipes after the Lay of the Land art direction (design document, Art direction): lush
@@ -107,6 +117,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 2.0,
             mosaic: 6.0,
             veins: 16.0,
+            cavity: 0.1,
         },
         // Scree of the pale limestone: a slightly warm grey with crisp pebbles.
         Material::GRAVEL => Recipe {
@@ -116,6 +127,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 7.0,
             mosaic: 14.0,
             veins: 0.0,
+            cavity: 0.5,
         },
         // A dark cool grey for the deep sea floor.
         Material::BASALT => Recipe {
@@ -125,6 +137,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 4.0,
             mosaic: 8.0,
             veins: 14.0,
+            cavity: 0.35,
         },
         // Savanna and steppe: a saturated yellow green, greener in broad patches.
         Material::DRY_GRASS => Recipe {
@@ -134,6 +147,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 5.0,
             mosaic: 12.0,
             veins: 0.0,
+            cavity: 0.4,
         },
         // Grey green moss with paler lichen patches.
         Material::TUNDRA => Recipe {
@@ -143,6 +157,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 5.0,
             mosaic: 10.0,
             veins: 0.0,
+            cavity: 0.4,
         },
         // Warm desert sandstone, banded.
         Material::RED_ROCK => Recipe {
@@ -152,6 +167,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 4.0,
             mosaic: 12.0,
             veins: 26.0,
+            cavity: 0.35,
         },
         // Brown silt of shallow sea and lake floors.
         Material::MUD => Recipe {
@@ -161,6 +177,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 4.0,
             mosaic: 8.0,
             veins: 0.0,
+            cavity: 0.2,
         },
         Material::SOIL => Recipe {
             base: [128.0, 88.0, 56.0],
@@ -169,6 +186,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 5.0,
             mosaic: 10.0,
             veins: 0.0,
+            cavity: 0.35,
         },
         Material::GRASS => Recipe {
             base: [80.0, 146.0, 44.0],
@@ -177,6 +195,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 4.0,
             mosaic: 12.0,
             veins: 0.0,
+            cavity: 0.45,
         },
         Material::SAND => Recipe {
             base: [214.0, 198.0, 152.0],
@@ -185,6 +204,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 4.0,
             mosaic: 6.0,
             veins: 0.0,
+            cavity: 0.15,
         },
         Material::SNOW => Recipe {
             base: [232.0, 237.0, 244.0],
@@ -193,6 +213,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 3.0,
             mosaic: 4.0,
             veins: 0.0,
+            cavity: 0.1,
         },
         _ => Recipe {
             base: [190.0, 184.0, 166.0],
@@ -201,6 +222,7 @@ fn recipe(material: Material) -> Recipe {
             speckle: 5.0,
             mosaic: 12.0,
             veins: 34.0,
+            cavity: 0.35,
         },
     }
 }
@@ -234,11 +256,12 @@ fn layer(texture_seed: u64, size: u32, material: Material) -> Vec<u8> {
             let t = tint.at_texel(x, y) * 0.5 + 0.5;
             let s = speckle.at_texel(x, y, size_f);
             let m = mosaic.at_cell(x, y, size_f);
-            let dark = veins.as_ref().map_or(0.0, |veins| {
+            let crack = veins.as_ref().map_or(0.0, |veins| {
                 let ridge = 1.0 - veins.at_texel(x, y).abs();
                 let mask = ((ridge - VEIN_THRESHOLD) / (1.0 - VEIN_THRESHOLD)).clamp(0.0, 1.0);
-                recipe.veins * fade(mask)
+                fade(mask)
             });
+            let dark = recipe.veins * crack;
             for ((base, variation), tint) in
                 recipe.base.iter().zip(&recipe.variation).zip(&recipe.tint)
             {
@@ -247,7 +270,10 @@ fn layer(texture_seed: u64, size: u32, material: Material) -> Vec<u8> {
                         - dark;
                 out.push(value.round().clamp(0.0, 255.0) as u8);
             }
-            out.push(255);
+            // The middle of a vein is a crack as deep as the deepest hollow.
+            let hollow = ((HOLLOW_FROM - v) / HOLLOW_DEPTH).clamp(0.0, 1.0);
+            let cavity = recipe.cavity * hollow.max(crack * crack);
+            out.push(((1.0 - cavity) * 255.0).round().clamp(0.0, 255.0) as u8);
         }
     }
     out
@@ -469,7 +495,7 @@ mod tests {
             for (id, layer) in set.layers.iter().enumerate() {
                 assert_eq!(layer.len(), (size * size * 4) as usize, "layer {id}");
                 for px in layer.chunks_exact(4) {
-                    assert_eq!(px[3], 255, "layer {id} alpha");
+                    assert!(px[3] >= 127, "layer {id} openness {}", px[3]);
                     if id == 0 {
                         assert_eq!(px, AIR_RGBA, "layer 0 is magenta");
                     }
@@ -520,6 +546,59 @@ mod tests {
         let d =
             std::thread::scope(|scope| scope.spawn(|| material_textures(42, 64)).join().unwrap());
         assert_eq!(a, d);
+    }
+
+    /// The openness in the alpha (D39): open on most of the surface with hollows and cracks
+    /// below it, deepest on gravel and grass, nearly none on snow and ice, and seamless across
+    /// the tile edge like the colour.
+    #[test]
+    fn the_alpha_holds_a_gentle_cavity() {
+        let size = 128;
+        let set = material_textures(1, size);
+        let stats = |id: Material| {
+            let layer = &set.layers[usize::from(id.0)];
+            let alphas: Vec<f64> = layer.chunks_exact(4).map(|px| f64::from(px[3])).collect();
+            let mean = alphas.iter().sum::<f64>() / alphas.len() as f64;
+            let min = alphas.iter().copied().fold(f64::MAX, f64::min);
+            let open = alphas.iter().filter(|&&a| a == 255.0).count() as f64 / alphas.len() as f64;
+            (mean, min, open)
+        };
+        for id in 1..Material::COUNT {
+            let (mean, min, open) = stats(Material(id as u8));
+            println!("layer {id}: mean openness {mean:.1}, lowest {min}, {open:.2} open");
+        }
+        for id in 1..Material::COUNT {
+            let (mean, min, open) = stats(Material(id as u8));
+            assert!(
+                mean > 225.0 && mean < 255.0,
+                "layer {id} mean openness {mean}"
+            );
+            assert!(open > 0.3, "layer {id}: {open} of the texels open");
+            assert!(min < 250.0, "layer {id} has hollows: {min}");
+        }
+        let (gravel, _, _) = stats(Material::GRAVEL);
+        let (snow, snow_min, _) = stats(Material::SNOW);
+        assert!(gravel < snow, "gravel {gravel} deeper than snow {snow}");
+        assert!(
+            snow_min >= 255.0 * 0.9 - 1.0,
+            "snow stays nearly open: {snow_min}"
+        );
+        for (id, layer) in set.layers.iter().enumerate() {
+            let alpha = |x: u32, y: u32| i32::from(layer[((y * size + x) * 4 + 3) as usize]);
+            let seam = (0..size)
+                .map(|y| (alpha(0, y) - alpha(size - 1, y)).abs())
+                .max()
+                .unwrap_or(0);
+            let interior = (0..size)
+                .flat_map(|y| (0..size - 1).map(move |x| (x, y)))
+                .map(|(x, y)| (alpha(x, y) - alpha(x + 1, y)).abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                seam <= interior.max(1),
+                "layer {id}: seam {seam}, interior {interior}"
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::*;
 use crate::atmosphere::tests::wgsl_struct_layout;
 
-mod frames;
+pub(crate) mod frames;
 
 fn water_source() -> String {
     crate::lighting::lighting_source()
@@ -16,9 +16,7 @@ fn uniform_layout_matches_the_wgsl() {
         [
             std::mem::offset_of!(WaterUniform, params),
             std::mem::offset_of!(WaterUniform, camera),
-            std::mem::offset_of!(WaterUniform, ray_centre),
-            std::mem::offset_of!(WaterUniform, ray_dx),
-            std::mem::offset_of!(WaterUniform, ray_dy),
+            std::mem::offset_of!(WaterUniform, view),
             std::mem::offset_of!(WaterUniform, forward),
             std::mem::offset_of!(WaterUniform, sky_up),
             std::mem::offset_of!(WaterUniform, sky_sun),

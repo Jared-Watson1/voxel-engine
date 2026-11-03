@@ -29,6 +29,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::args::Args;
 use crate::camera::{FlyCamera, MoveInput};
 use crate::capture::{self, CaptureOutcome};
+use crate::exposure::{self, Exposure};
 use crate::flight::{Descent, EYE_HEIGHT_M, Flight, SurfaceLoop, tangent_axes};
 use crate::hud::{self, HudData, HudWaypoint};
 use crate::nav::{self, Waypoints};
@@ -209,7 +210,7 @@ struct Running {
     rivers: RiverSet,
     world: Option<World>,
     sky: Option<Sky>,
-    exposure_ev: f32,
+    exposure: Exposure,
     start_time_of_day: Option<f64>,
     start_altitude_km: Option<f64>,
     start_pitch_deg: Option<f64>,
@@ -344,8 +345,8 @@ impl Running {
                                 sky.step_warp(1);
                             }
                         }
-                        KeyCode::Minus if pressed => self.exposure_ev -= EXPOSURE_STEP_EV,
-                        KeyCode::Equal if pressed => self.exposure_ev += EXPOSURE_STEP_EV,
+                        KeyCode::Minus if pressed => self.exposure.step(-EXPOSURE_STEP_EV),
+                        KeyCode::Equal if pressed => self.exposure.step(EXPOSURE_STEP_EV),
                         _ => self.set_key(code, pressed),
                     }
                 }
@@ -397,11 +398,7 @@ impl Running {
                 pools: Default::default(),
             },
         )?;
-        for (flag, set) in [
-            ("--no-shadows", args.no_shadows),
-            ("--no-ao", args.no_ao),
-            ("--no-bloom", args.no_bloom),
-        ] {
+        for (flag, set) in [("--no-shadows", args.no_shadows), ("--no-ao", args.no_ao)] {
             if set {
                 tracing::info!("{flag}: that M4 pass is not built yet, so the frame is unchanged");
             }
@@ -483,7 +480,7 @@ impl Running {
             rivers: RiverSet::default(),
             world: None,
             sky: None,
-            exposure_ev: args.exposure_ev,
+            exposure: Exposure::from_args(args),
             start_time_of_day: args.time_of_day,
             start_altitude_km: args.altitude_km,
             world_error: None,
@@ -752,13 +749,10 @@ impl Running {
                         .as_ref()
                         .map(|w| camera_m.length() - w.planet().radius_m()),
                 },
-                // The cascades, the auto exposure and the stars arrive with the M4 workstreams;
-                // until then the frame is the M3 frame.
+                // The cascades and the stars arrive with the M4 workstreams.
                 shadow: None,
                 night,
-                exposure: vx_render::ExposureControl::Fixed {
-                    ev: self.exposure_ev,
-                },
+                exposure: self.exposure.control(),
                 egui: Some(EguiFrame {
                     primitives: &primitives,
                     textures_delta: full_output.textures_delta,
@@ -1307,6 +1301,8 @@ impl Running {
         if let Some(mut old) = self.world.take() {
             if old.config_matches(&config) && old.planet_matches(&planet) {
                 // Lighting and atmosphere edits change only how the world is drawn.
+                self.renderer
+                    .set_post_params(&self.exposure.post_params(&config.lighting));
                 if old.planet().atmosphere != planet.atmosphere {
                     self.renderer
                         .set_atmosphere(&planet.atmosphere, planet.radius_m());
@@ -1321,6 +1317,8 @@ impl Running {
         }
         self.renderer
             .set_atmosphere(&planet.atmosphere, planet.radius_m());
+        self.renderer
+            .set_post_params(&self.exposure.post_params(&config.lighting));
         self.renderer.set_water_level_map(&water_map);
         let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);
         if !self.camera_placed {
@@ -1426,7 +1424,7 @@ impl Running {
                     sky.time_s()
                 )
             }),
-            exposure_ev: self.exposure_ev,
+            exposure: self.exposure.label(self.renderer.exposure_readout()),
             gpu_timings: self.renderer.gpu_timings(),
             workers: self.jobs.worker_count(),
             world: self.world.as_ref().map(|w| w.stats().clone()),
@@ -1498,7 +1496,16 @@ impl Running {
                 None
             }
             Automation::WarmingUp { since } => {
-                if since.elapsed().as_secs_f64() >= WARMUP_S {
+                // An automatic exposure (`--auto-exposure`) also waits for its adaptation.
+                let waited_s = since.elapsed().as_secs_f64();
+                let readout = self.renderer.exposure_readout();
+                let exposed = self.exposure.settled(readout)
+                    || waited_s >= WARMUP_S + exposure::SETTLE_TIMEOUT_S;
+                if waited_s >= WARMUP_S && exposed {
+                    tracing::info!(
+                        "{} after {waited_s:.1} s of warm up",
+                        self.exposure.label(readout)
+                    );
                     self.automation = if args.bench_seconds.is_some() || self.flight.is_some() {
                         self.bench_samples.clear();
                         self.peaks = BenchPeaks::default();

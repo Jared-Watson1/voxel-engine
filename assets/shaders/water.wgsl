@@ -1,20 +1,20 @@
-// The water pass (D33): the ocean and lakes as an analytic sphere cap per pixel from the water
-// level map, rivers from the river depth target, shaded over the lit HDR frame into the second
-// HDR target, and the view from under the water. Part of the lighting module, which is
-// `atmosphere.wgsl`, `shadow_sample.wgsl`, `ao_sample.wgsl`, `night.wgsl`, this file and
-// `lighting.wgsl` in that order (`crates/vx_render/src/lighting.rs`); it uses their structs,
-// group 0 and group 2 bindings and lighting helpers. Its group 3 bindings 4 to 9 are those of
-// the lighting pass's group 3 (D42); 12 (the lit frame) and 13 (the wave pattern's storage)
-// belong to the separate water pass only, until workstream L folds the water into the lighting.
-// `Water` matches `WaterUniform` in `crates/vx_render/src/water.rs` (engineering rule 9).
+// The water (D33, D42): the ocean and lakes as an analytic sphere cap per pixel from the water
+// level map, rivers from the river depth target, and the view from under the water, shaded inside
+// the lighting pass. Part of the lighting module, which is `atmosphere.wgsl`,
+// `shadow_sample.wgsl`, `ao_sample.wgsl`, `night.wgsl`, this file and `lighting.wgsl` in that
+// order (`crates/vx_render/src/lighting.rs`); it uses their structs, group 0 and group 2 bindings
+// and lighting helpers, and `fs_main` in lighting.wgsl calls `find_water`, `shade_water` and
+// `under_water`. Owns group 3 bindings 4 to 9 of the lighting pass, and binding 13 (the wave
+// pattern's storage view) of the pattern pipeline. `Water` matches `WaterUniform` in
+// `crates/vx_render/src/water.rs` (engineering rule 9).
 //
-// Per pixel: the terrain hit from depth; a water surface where the ray meets the sea level
-// sphere before the terrain at a direction the map holds water, or where the terrain hit lies
-// under the level of its own direction; a river strip nearer than that surface replaces it. The
-// surface shows the lit frame behind it through the water (the bottom fading per channel, the
-// water's own colour building up), the sky and the sun glint by Fresnel on a wave normal that
-// flattens with distance, foam where the water is shallow, and the atmosphere in front of it.
-// Pixels without water are copied unchanged.
+// Per pixel: a water surface where the ray meets the sea level sphere before the terrain at a
+// direction the map holds water, or where the terrain hit lies under the level of its own
+// direction; a river strip nearer than that surface replaces it. The surface shows the terrain
+// radiance behind it through the water (the bottom fading per channel, the water's own colour
+// building up), the sky and the sun glint by Fresnel on a wave normal that flattens with
+// distance, and foam where the water is shallow; the lighting applies the atmosphere in front of
+// the surface once, so the bottom is attenuated before the aerial perspective (D42).
 //
 // Precision (D4, rule 1): every position is camera relative or relative to the planet centre
 // through `frame.camera`. The camera's altitude comes from the CPU in f64 (`water.camera.w`);
@@ -22,27 +22,22 @@
 // planetary radii, so a camera a metre above the sea of a 600 km planet places the shoreline to
 // millimetres rather than to the 6 cm of an f32 at that radius.
 //
-// Cost: the pass budget (`Budgets::WATER_MS`) leaves a few hundred instructions per pixel on an
-// M1 at 1080p. The hot path has no loops (naga bounds every loop on Metal, which costs more than
-// a short body), the view ray comes interpolated from the vertex stage and distances from linear
-// depth, the level map is one gather, terms that depend only on the camera come from the CPU,
-// and the wave normal is two texture samples.
+// Cost: the water's share of the lighting pass (`Budgets::WATER_MS`, measured as an A/B with
+// `--no-water`) leaves a few hundred instructions per pixel on an M1 at 1080p. The hot path has
+// no loops (naga bounds every loop on Metal, which costs more than a short body), distances come
+// from linear depth, the level map is one gather, terms that depend only on the camera come from
+// the CPU, and the wave normal is two texture samples.
 
 struct Water {
-    // x: time as a fraction of the time period. y: 1 when the level map is set. z: cells per face
-    // of the level map, 0 without one. w: highest level on the map.
+    // x: time as a fraction of the time period. y: 1 when the level map is set and the water
+    // drawn. z: cells per face of the level map, 0 without one. w: highest level on the map.
     params: vec4<f32>,
-    // xyz: camera position relative to the planet centre (as `frame.camera`, for the vertex
-    // stage). w: camera altitude above the mean radius in metres.
+    // xyz: camera position relative to the planet centre (as `frame.camera`). w: camera altitude
+    // above the mean radius in metres.
     camera: vec4<f32>,
-    // xyz: the view ray through the screen centre at the near plane (not unit). w: angular size
-    // of a pixel.
-    ray_centre: vec4<f32>,
-    // xyz: the change of that ray per unit of x in normalised device coordinates. w: atmosphere
-    // height.
-    ray_dx: vec4<f32>,
-    // xyz: the change per unit of y. w: unused.
-    ray_dy: vec4<f32>,
+    // x: angular size of a pixel. y: atmosphere height. z: 1 when the water is drawn this frame,
+    // 0 skips every water term (`--no-water`, the A/B of D42). w: unused.
+    view: vec4<f32>,
     // xyz: unit camera forward. w: near plane distance; a reverse-Z depth d at distance t along
     // unit ray r is near / (t dot(forward, r)).
     forward: vec4<f32>,
@@ -84,7 +79,6 @@ struct Water {
 @group(3) @binding(7) var level_sampler: sampler;
 @group(3) @binding(8) var wave_pattern: texture_3d<f32>;
 @group(3) @binding(9) var wave_sampler: sampler;
-@group(3) @binding(12) var lit_tex: texture_2d<f32>;
 @group(3) @binding(13) var wave_pattern_out: texture_storage_3d<rgba8snorm, write>;
 
 // Levels under this are the map's no water sentinel (`PlanetAtlas::NO_WATER`, f32::MIN).
@@ -224,58 +218,16 @@ fn waves_at(q: vec3<f32>, distance: f32, cos_incidence: f32) -> vec4<f32> {
     if flat <= 0.0 {
         return vec4<f32>(0.0);
     }
-    let footprint = distance * water.ray_centre.w / max(cos_incidence, 0.05);
+    let footprint = distance * water.view.x / max(cos_incidence, 0.05);
     let w0 = wave_layer(water.wave_layers[0], water.wave_drift[0], q, footprint, flat);
     let w1 = wave_layer(water.wave_layers[1], water.wave_drift[1], q, footprint, flat);
     let calm = mix(GRAZING_CALM, 1.0, smoothstep(0.03, 0.4, cos_incidence));
     return vec4<f32>((w0.xyz + w1.xyz) * calm, 0.5 * (w0.w + w1.w));
 }
 
-struct AirPath {
-    transmittance: vec3<f32>,
-    // In-scattered radiance, sun illuminance included.
-    luminance: vec3<f32>,
-};
-
-// Steps of the march that stands in for the froxels where they fall short. Fewer than the
-// lighting pass's 24: from outside the atmosphere the water only meets it on the rim of a large
-// planet disc or on a small disc, a few pixels either way, and a quarter of the cost keeps the
-// orbit view inside the budget.
-const AIR_MARCH_STEPS: f32 = 8.0;
-
-// The atmosphere between the camera and the point `distance` along `dir` through pixel `uv`:
-// the blend of the froxel volume and the per pixel march that `fs_main` in lighting.wgsl applies
-// to terrain, so water and terrain at the same distance get the same haze. From inside the
-// atmosphere the froxels start at the camera. The terms that depend only on the camera come from
-// the CPU (`water.air`).
-fn air_path(uv: vec2<f32>, dir: vec3<f32>, distance: f32) -> AirPath {
-    var lut_weight = 1.0;
-    var along = distance;
-    let camera = lift_above_view_ground(frame.camera.xyz);
-    var entry = 0.0;
-    if water.air.x < 0.5 {
-        lut_weight = smoothstep(MARCH_BELOW_RAD, LUTS_ABOVE_RAD, water.air.y);
-        entry = max(distance_to_atmosphere(camera, dir), 0.0);
-        along = distance - entry;
-    }
-    // The froxels (rgb with the lights' illuminance) and the march's share, as for terrain
-    // (`aerial_froxel` in atmosphere.wgsl, D44).
-    let froxel = aerial_froxel(aerial_lut, uv, dir, distance, lut_weight);
-    let march_weight = froxel.march_weight;
-    var out: AirPath;
-    out.transmittance = froxel.transmittance;
-    out.luminance = froxel.value.rgb;
-    if march_weight > 0.0 && along > 0.0 {
-        let march = integrate_scattering(camera + entry * dir, dir, frame.sun_direction.xyz, along, AIR_MARCH_STEPS, entry == 0.0, false, true, false, view_ground_radius());
-        out.transmittance = mix(out.transmittance, march.transmittance, march_weight);
-        out.luminance = mix(out.luminance, march.luminance * frame.sun_illuminance.rgb, march_weight);
-    }
-    return out;
-}
-
 // Light at a point of the water at radius `r` with sun zenith cosine `mu_sun`, as the terms of
-// `surface_radiance` in lighting.wgsl: the sun through the atmosphere and the sky irradiance on
-// a horizontal surface.
+// `surface_radiance` in lighting.wgsl: the sun through the atmosphere (its visibility applied by
+// the caller) and the sky irradiance on a horizontal surface.
 struct SurfaceLight {
     sun: vec3<f32>,
     sky: vec3<f32>,
@@ -326,7 +278,7 @@ const REFLECTION_DETAIL_TO: f32 = 0.1;
 // sky seen from the camera, which stands for the sky over the water while the camera is low;
 // higher up the reflection stays the mean sky, so the sea seen from orbit does not reflect space.
 fn sky_reflection(dir: vec3<f32>, light: SurfaceLight, fresnel: f32) -> vec3<f32> {
-    let height = water.ray_dx.w;
+    let height = water.view.y;
     let low = 1.0 - smoothstep(REFLECTION_LUT_BELOW * height, REFLECTION_MEAN_ABOVE * height, water.camera.w);
     let detail = low * smoothstep(REFLECTION_DETAIL_FROM, REFLECTION_DETAIL_TO, fresnel);
     var radiance = light.sky / PI;
@@ -344,9 +296,10 @@ fn schlick(c: f32) -> f32 {
     return f0 + (1.0 - f0) * (m2 * m2 * m);
 }
 
-// The view from under the water at the camera's own direction: the bottom, or the surface from
-// below, through the water with the same absorption and no Fresnel. Inside Snell's window the
-// surface shows what is above it, dimmed; outside it mirrors the water.
+// The view from under the water at the camera's own direction over `lit`, the radiance the
+// lighting computed for the pixel as if in air: the bottom, or the surface from below, through
+// the water with the same absorption and no Fresnel. Inside Snell's window the surface shows what
+// is above it, dimmed; outside it mirrors the water.
 fn under_water(lit: vec3<f32>, ray: vec3<f32>, b: f32, t_ground: f32, camera_level: f32) -> vec3<f32> {
     let up = normalize(frame.camera.xyz);
     let light = surface_light(bottom_radius() + camera_level, dot(up, frame.sun_direction.xyz));
@@ -367,51 +320,41 @@ fn under_water(lit: vec3<f32>, ray: vec3<f32>, b: f32, t_ground: f32, camera_lev
     return behind * bottom + body * own;
 }
 
-struct WaterVertex {
-    @builtin(position) clip: vec4<f32>,
-    // The view ray at the near plane (not unit), linear across the screen.
-    @location(0) ray: vec3<f32>,
+struct WaterHit {
+    // Distance along the unit view ray to the water surface, FAR without water.
+    t: f32,
+    // Level of the surface above the mean radius in metres.
+    level: f32,
+    // `water_at` the terrain hit's direction where it was looked up (no sea in front, terrain
+    // under the highest level plus the caller's band), else NO_LEVEL; the lighting's wet band
+    // reads it.
+    ground: vec2<f32>,
 };
 
-@vertex
-fn water_vs(@builtin(vertex_index) i: u32) -> WaterVertex {
-    let ndc = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
-    var out: WaterVertex;
-    out.clip = vec4<f32>(ndc, 0.0, 1.0);
-    out.ray = water.ray_centre.xyz + ndc.x * water.ray_dx.xyz + ndc.y * water.ray_dy.xyz;
-    return out;
-}
-
-@fragment
-fn water_fs(in: WaterVertex) -> @location(0) vec4<f32> {
-    let coord = vec2<i32>(in.clip.xy);
-    let lit = textureLoad(lit_tex, coord, 0);
-    let depth = textureLoad(depth_tex, coord, 0);
-    let ray = normalize(in.ray);
+// The water surface along the unit view `ray` through pixel `coord`: first where the ray meets
+// the sea level sphere before the terrain at a wet direction (the sea, its horizon over terrain
+// beyond it, the planet where no terrain is drawn), then the level at the terrain hit's own
+// direction (lakes above the sea), then a river strip nearer than either. `depth` is the
+// terrain's reverse-Z depth (0 for none), `depth_scale` turns a depth into a distance, `b` =
+// dot(camera, ray), and the terrain hit lies `t_ground` along the ray (FAR for none) at
+// `h_ground` above the mean radius. The level at the terrain's direction is looked up for terrain
+// under the highest level on the map plus `band` and kept in the result.
+fn find_water(
+    coord: vec2<i32>,
+    ray: vec3<f32>,
+    depth: f32,
+    depth_scale: f32,
+    b: f32,
+    t_ground: f32,
+    h_ground: f32,
+    band: f32,
+) -> WaterHit {
     let camera = frame.camera.xyz;
     let h_cam = water.camera.w;
-    let b = dot(camera, ray);
-    // Distance along the ray of a reverse-Z depth (vx_core::Projection: depth = near / view z).
-    let depth_scale = water.forward.w / dot(water.forward.xyz, ray);
-
-    var t_ground = FAR;
-    var h_ground = 0.0;
-    if depth > 0.0 {
-        t_ground = depth_scale / depth;
-        h_ground = altitude_along(t_ground, b);
-    }
-
-    // The level over the camera comes from the CPU (`level_at` in water.rs), decided in f64.
-    let camera_level = water.air.z;
-    if camera_level > NO_WATER_BELOW && h_cam < camera_level {
-        return vec4<f32>(under_water(lit.rgb, ray, b, t_ground, camera_level), 1.0);
-    }
-
-    // The water surface: first where the ray meets the sea level sphere before the terrain at a
-    // wet direction (the sea, its horizon over terrain beyond it, the planet where no terrain is
-    // drawn), then the level at the terrain hit's own direction (lakes above the sea).
-    var t_surface = FAR;
-    var level = 0.0;
+    var hit: WaterHit;
+    hit.t = FAR;
+    hit.level = 0.0;
+    hit.ground = vec2<f32>(NO_LEVEL, 0.0);
     if water.params.y > 0.5 {
         if h_cam > 0.0 {
             let t_sea = sphere_root(0.0, b, true);
@@ -427,20 +370,20 @@ fn water_fs(in: WaterVertex) -> @location(0) vec4<f32> {
                         t = sphere_root(l, b, true);
                     }
                     if t >= 0.0 && t <= t_ground {
-                        t_surface = t;
-                        level = l;
+                        hit.t = t;
+                        hit.level = l;
                     }
                 }
             }
         }
-        if t_surface >= FAR && depth > 0.0 && h_ground < water.params.w {
-            let w = water_at(camera + t_ground * ray);
-            let l = w.x;
-            if l > NO_WATER_BELOW && h_ground < l && l - h_ground <= w.y && h_cam > l {
+        if hit.t >= FAR && depth > 0.0 && h_ground < water.params.w + band {
+            hit.ground = water_at(camera + t_ground * ray);
+            let l = hit.ground.x;
+            if l > NO_WATER_BELOW && h_ground < l && l - h_ground <= hit.ground.y && h_cam > l {
                 let t = sphere_root(l, b, true);
                 if t >= 0.0 {
-                    t_surface = min(t, t_ground);
-                    level = l;
+                    hit.t = min(t, t_ground);
+                    hit.level = l;
                 }
             }
         }
@@ -451,29 +394,42 @@ fn water_fs(in: WaterVertex) -> @location(0) vec4<f32> {
             let t = depth_scale / river_depth;
             let h = altitude_along(t, b);
             // Strips seen from below their own level are not drawn.
-            if t < t_surface && h < h_cam {
-                t_surface = t;
-                level = h;
+            if t < hit.t && h < h_cam {
+                hit.t = t;
+                hit.level = h;
             }
         }
     }
-    if t_surface >= FAR {
-        return lit;
-    }
+    return hit;
+}
 
-    let p = camera + t_surface * ray;
+struct WaterShade {
+    // Radiance the surface sends towards the camera before the atmosphere in front of it: the
+    // reflected sky, the sun glint, the water's own colour and the foam.
+    surface: vec3<f32>,
+    // Factor on the radiance of the bottom behind the surface: the water path's absorption, the
+    // Fresnel transmission and the foam's cover.
+    through: vec3<f32>,
+};
+
+// Shades the surface `hit` along the unit view `ray` over the terrain hit `t_ground` along it at
+// `h_ground` above the mean radius (FAR for none). The surface receives the shadow light's
+// visibility (D37, D42).
+fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> WaterShade {
+    let p = frame.camera.xyz + hit.t * ray;
     let up = normalize(p);
     let sun = frame.sun_direction.xyz;
-    let light = surface_light(bottom_radius() + max(level, ground_offset()), dot(up, sun));
+    var light = surface_light(bottom_radius() + max(hit.level, ground_offset()), dot(up, sun));
+    light.sun *= sun_visibility(hit.t * ray, up, hit.t);
 
     var path = DEEP_M;
     var depth_m = DEEP_M;
     if t_ground < FAR {
-        path = max(t_ground - t_surface, 0.0);
-        depth_m = max(level - h_ground, 0.0);
+        path = max(t_ground - hit.t, 0.0);
+        depth_m = max(hit.level - h_ground, 0.0);
     }
 
-    let wave = waves_at(water.wave_origin.xyz + t_surface * ray, t_surface, abs(dot(ray, up)));
+    let wave = waves_at(water.wave_origin.xyz + hit.t * ray, hit.t, abs(dot(ray, up)));
     let n = normalize(up - (wave.xyz - up * dot(wave.xyz, up)));
     let v = -ray;
     let fresnel = schlick(dot(n, v));
@@ -506,13 +462,10 @@ fn water_fs(in: WaterVertex) -> @location(0) vec4<f32> {
         surface = mix(surface, lambert(water.foam.rgb, n, up, light), foam);
     }
 
-    // The lit frame behind already carries the atmosphere up to the bottom; the part in front of
-    // the surface is taken out, the rest passes through the water and the surface, and the
-    // atmosphere in front of the surface goes back on top of everything.
-    let uv = in.clip.xy / frame.params.xy;
-    let air = air_path(uv, ray, t_surface);
-    let through = max(lit.rgb - air.luminance, vec3<f32>(0.0)) * bottom * ((1.0 - fresnel) * (1.0 - foam));
-    return vec4<f32>(through + surface * air.transmittance + air.luminance, 1.0);
+    var out: WaterShade;
+    out.surface = surface;
+    out.through = bottom * ((1.0 - fresnel) * (1.0 - foam));
+    return out;
 }
 
 // One sine of the wave pattern: a whole number of cycles along each axis over the texture, so

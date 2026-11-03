@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use glam::DVec3;
 use vx_core::{Budgets, CHUNK_SIZE, PlanetParams, WorldConfig, WorldPos};
-use vx_voxel::{Chunk, ChunkKey, ChunkStore, Face, transition_slab};
+use vx_voxel::{Chunk, ChunkKey, ChunkStore, Face, mesh_chunk_lod, transition_slab};
 use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler, mesh_surface_chunk, river_tiles};
 
 const USAGE: &str = "\
@@ -18,7 +18,8 @@ vx_tools: Voxel Engine headless tools
 
 USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [--level <n>]
                             [--runs <n>] [--chunks <n>] [--threads <n>] [--faces] [--rivers]
-                            [--atlas-cells <n>] [--placeholder] [--cold-only]
+                            [--atlas-cells <n>] [--placeholder] [--cold-only] [--no-blend]
+                            [--borders]
        vx_tools scenic [--radius-km <km>] [--seed <n>] [--count <n>] [--latitude <deg> --longitude <deg>]
        vx_tools atlas [--radius-km <km>] [--seed <n>] [--cells <n>] [--threads <n>] [--out <dir>]
                       [--channel <name|all>] [--no-cache] [--placeholder]
@@ -43,7 +44,9 @@ cells per tile) when the atlas has rivers. Chunks are spread over the whole sphe
 them along the atlas rivers instead, where the carve of D32 applies (the placeholder has none).
 --cold-only measures cold only and skips the classification and uniform chunk timings, so the
 process's instruction count (`/usr/bin/time -l`) over two run counts gives a load independent
-cost of the cold path per chunk.
+cost of the cold path per chunk. --no-blend meshes with mesh_chunk_lod alone, without the biome
+blend (D45), for an A/B of its cost; --borders takes chunks whose blend changes vertices, its
+worst case.
 
 atlas builds (or loads from the cache, unless --no-cache) the planet atlas (D31) at the default
 planet (seed 1, --threads up to 7), prints its stage times, statistics, land hypsometry and a
@@ -66,6 +69,8 @@ struct Options {
     placeholder: bool,
     rivers: bool,
     cold_only: bool,
+    blend: bool,
+    borders: bool,
 }
 
 fn main() {
@@ -105,6 +110,8 @@ fn main() {
         placeholder: false,
         rivers: false,
         cold_only: false,
+        blend: true,
+        borders: false,
     };
     while let Some(flag) = args.next() {
         if flag == "--faces" {
@@ -121,6 +128,14 @@ fn main() {
         }
         if flag == "--cold-only" {
             options.cold_only = true;
+            continue;
+        }
+        if flag == "--no-blend" {
+            options.blend = false;
+            continue;
+        }
+        if flag == "--borders" {
+            options.borders = true;
             continue;
         }
         let value = args.next();
@@ -292,17 +307,20 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
     let threads = options.threads.max(1);
 
     println!(
-        "bench-chunk: radius_km={} voxel_size_m={} seed={} runs_each={} threads={threads}; shell {:.1} to {:.1} m",
+        "bench-chunk: radius_km={} voxel_size_m={} seed={} runs_each={} threads={threads} blend={}; shell {:.1} to {:.1} m",
         planet.radius_km,
         config.voxel_size_m,
         config.seed,
         runs,
+        if options.blend { "on" } else { "off" },
         sampler.shell_m().0,
         sampler.shell_m().1
     );
     for &level in &levels {
         let keys = if options.rivers {
             river_keys(&sampler, &config, level, options.chunks.max(1))
+        } else if options.borders {
+            border_keys(&sampler, &config, level, options.chunks.max(1))
         } else {
             surface_keys(&sampler, &config, level, options.chunks.max(1))
         };
@@ -323,9 +341,9 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
             for key in &keys {
                 for _ in 0..runs {
                     sampler.clear_height_cache();
-                    measure(&sampler, &config, *key, &mut cold, true);
+                    measure(&sampler, &config, *key, &mut cold, true, options.blend);
                     if !options.cold_only {
-                        measure(&sampler, &config, *key, &mut warm, true);
+                        measure(&sampler, &config, *key, &mut warm, true, options.blend);
                     }
                 }
             }
@@ -339,16 +357,16 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
                             let keys: Vec<ChunkKey> =
                                 keys.iter().skip(t).step_by(threads).copied().collect();
                             let (sampler, config, barrier) = (&sampler, &config, &barrier);
-                            let cold_only = options.cold_only;
+                            let (cold_only, blend) = (options.cold_only, options.blend);
                             scope.spawn(move || {
                                 let mut cold = Samples::default();
                                 let mut warm = Samples::default();
                                 barrier.wait();
                                 for key in &keys {
-                                    measure(sampler, config, *key, &mut cold, false);
+                                    measure(sampler, config, *key, &mut cold, false, blend);
                                 }
                                 for key in keys.iter().filter(|_| !cold_only) {
-                                    measure(sampler, config, *key, &mut warm, false);
+                                    measure(sampler, config, *key, &mut warm, false, blend);
                                 }
                                 (cold, warm)
                             })
@@ -375,7 +393,15 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
             if samples.total.is_empty() {
                 continue;
             }
-            report(&planet, &config, level, label, threads, samples);
+            report(
+                &planet,
+                &config,
+                level,
+                label,
+                threads,
+                options.blend,
+                samples,
+            );
         }
     }
 
@@ -429,6 +455,7 @@ fn measure(
     key: ChunkKey,
     out: &mut Samples,
     count_nodes: bool,
+    blend: bool,
 ) {
     let mut chunk = Chunk::for_key(key, config);
     let misses = sampler.height_cache_stats().misses;
@@ -446,8 +473,12 @@ fn measure(
         Some(slab)
     });
     let t2 = Instant::now();
-    // The game's mesh call, the biome blend (D45) included.
-    let mesh = mesh_surface_chunk(sampler, &chunk, &slabs);
+    // The game's mesh call, the biome blend (D45) included unless switched off for the A/B.
+    let mesh = if blend {
+        mesh_surface_chunk(sampler, &chunk, &slabs)
+    } else {
+        mesh_chunk_lod(&chunk, &slabs)
+    };
     let t3 = Instant::now();
     out.generate.push(ms(t1 - t0));
     out.slabs.push(ms(t2 - t1));
@@ -502,8 +533,10 @@ fn report(
     level: u8,
     cache: &str,
     threads: usize,
+    blend: bool,
     s: &mut Samples,
 ) {
+    let blend = if blend { "on" } else { "off" };
     let row = |name: &str, v: &mut Vec<f64>| {
         println!(
             "  {cache} {name:<9} min {:.3} ms  median {:.3} ms  p95 {:.3} ms  max {:.3} ms",
@@ -528,7 +561,7 @@ fn report(
     }
     println!(
         "BENCH-CHUNK radius_km={} voxel_size_m={} seed={} level={level} cache={cache} \
-         threads={threads} \
+         threads={threads} blend={blend} \
          generate_ms_p50={:.3} generate_ms_p95={:.3} slabs_ms_p50={:.3} slabs_ms_p95={:.3} \
          mesh_ms_p50={:.3} mesh_ms_p95={:.3} total_ms_p50={:.3} total_ms_p95={:.3} \
          triangles_mean={triangles:.0} nodes_mean={nodes:.0} budget_ms={}",
@@ -574,6 +607,46 @@ fn surface_keys(
         let mut chunk = Chunk::for_key(key, config);
         sampler.fill_chunk(&mut chunk);
         if chunk.has_surface() {
+            keys.push(key);
+            if keys.len() == count {
+                break;
+            }
+        }
+    }
+    keys
+}
+
+/// Distinct chunks of `level` holding the surface whose biome blend (D45) changes some vertex,
+/// along the directions of a Fibonacci sphere as in `surface_keys`: the blend's worst case.
+fn border_keys(
+    sampler: &PlanetSampler,
+    config: &WorldConfig,
+    level: u8,
+    count: usize,
+) -> Vec<ChunkKey> {
+    let mut keys = Vec::new();
+    let golden_angle = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
+    let tries = 1024 * count;
+    for k in 0..tries {
+        let i = (k * 7919) % tries;
+        let y = 1.0 - 2.0 * (i as f64 + 0.5) / tries as f64;
+        let ring = (1.0 - y * y).sqrt();
+        let angle = golden_angle * i as f64;
+        let dir = DVec3::new(ring * angle.cos(), y, ring * angle.sin());
+        let p = dir * (sampler.radius_m() + sampler.height_m(dir));
+        let key = ChunkKey::containing_at(WorldPos::body_fixed(p), level, config);
+        if keys.contains(&key) {
+            continue;
+        }
+        let mut chunk = Chunk::for_key(key, config);
+        sampler.fill_chunk(&mut chunk);
+        if !chunk.has_surface() {
+            continue;
+        }
+        let meshed = mesh_chunk_lod(&chunk, &std::array::from_fn(|_| None));
+        let mut blended = meshed.clone();
+        sampler.blend_surface_materials(key, &mut blended);
+        if blended != meshed {
             keys.push(key);
             if keys.len() == count {
                 break;
