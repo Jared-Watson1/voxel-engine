@@ -87,11 +87,21 @@ const NO_WATER_BELOW_M: f64 = -1.0e30;
 /// The bands of the atlas biome table (D31, `atlas::biomes::biome_of`), evaluated per sample on
 /// the interpolated climate so biome borders follow the terrain instead of the atlas cells: the
 /// tundra band above the snow temperature, the lapse cooling that makes that band alpine, and
-/// the upper temperatures of the cool and temperate tables.
-const TUNDRA_BAND_C: f64 = 6.0;
-const ALPINE_MIN_LIFT_C: f64 = 3.0;
-const COOL_BELOW_C: f64 = 10.0;
-const TEMPERATE_BELOW_C: f64 = 20.0;
+/// the upper temperatures of the cool and temperate tables. The biome blend (D45) reads the same
+/// constants as the thresholds it blends across.
+pub(crate) const TUNDRA_BAND_C: f64 = 6.0;
+pub(crate) const ALPINE_MIN_LIFT_C: f64 = 3.0;
+pub(crate) const COOL_BELOW_C: f64 = 10.0;
+pub(crate) const TEMPERATE_BELOW_C: f64 = 20.0;
+/// The moisture splits of the biome table: boreal forest above `BOREAL_ABOVE` in the cool band;
+/// temperate forest above `TEMPERATE_ABOVE` and grassland above `GRASSLAND_ABOVE` in the
+/// temperate band; tropical forest above `TROPICAL_ABOVE` and savanna above `SAVANNA_ABOVE` in
+/// the warm band; tundra or desert below.
+pub(crate) const BOREAL_ABOVE: f64 = 0.3;
+pub(crate) const TEMPERATE_ABOVE: f64 = 0.45;
+pub(crate) const GRASSLAND_ABOVE: f64 = 0.2;
+pub(crate) const TROPICAL_ABOVE: f64 = 0.6;
+pub(crate) const SAVANNA_ABOVE: f64 = 0.25;
 
 const N: u32 = SAMPLES_PER_AXIS as u32;
 
@@ -322,22 +332,66 @@ struct ClimateCell {
     water_m: f64,
 }
 
+/// The climate of one atlas cell with the bilinear weights of a point in it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Climate {
+    cell: ClimateCell,
+    weights: [f64; 4],
+}
+
+impl Climate {
+    /// Temperature reduced to the sea level, degrees Celsius.
+    #[inline(always)]
+    pub(crate) fn sea_level_c(&self) -> f64 {
+        dot4(&self.weights, &self.cell.sea_level_c)
+    }
+
+    /// Moisture, 0 to 1.
+    #[inline(always)]
+    pub(crate) fn moisture(&self) -> f64 {
+        dot4(&self.weights, &self.cell.moisture)
+    }
+
+    /// The highest standing water level of the cell's corners in metres relative to the sea
+    /// level, `None` where no corner has standing water.
+    #[inline(always)]
+    pub(crate) fn water_m(&self) -> Option<f64> {
+        (self.cell.water_m > NO_WATER_BELOW_M).then_some(self.cell.water_m)
+    }
+}
+
+/// Lowest and highest distance from the centre, sea level temperature and moisture over a box
+/// ([`PlanetSampler::climate_bounds`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClimateBounds {
+    pub(crate) radius_m: (f64, f64),
+    pub(crate) sea_level_c: (f64, f64),
+    pub(crate) moisture: (f64, f64),
+}
+
+/// Largest cell range per face [`PlanetSampler::climate_bounds`] reads.
+const MAX_CLIMATE_BOUND_CELLS: i64 = 64 * 64;
+
+/// Widening of a box's gnomonic hull in [`PlanetSampler::climate_bounds`]: about a million
+/// times the rounding of a projected coordinate (0.6 mm at the 600 km default).
+const CLIMATE_HULL_PAD: f64 = 1.0e-9;
+
 /// Recently read climate cells, `side` by `side` of them keyed by their indices modulo `side`,
 /// so cells closer than `side` in both indices never evict each other: a fill spans up to about
 /// eight atlas cells per axis on small planets (30 m cells at 10 km and 512 cells), a single
 /// sample one. A cache of exact copies: results do not depend on it.
-struct ClimateMemo {
+pub(crate) struct ClimateMemo {
     mask: i32,
     shift: u32,
     slots: Vec<ClimateCell>,
 }
 
 /// Cells per axis of the climate memo of a fill.
-const FILL_CLIMATE_SIDE: u32 = 8;
+pub(crate) const FILL_CLIMATE_SIDE: u32 = 8;
 
 impl ClimateMemo {
     /// A memo of `side` by `side` cells, `side` a power of two.
-    fn new(side: u32) -> Self {
+    pub(crate) fn new(side: u32) -> Self {
         debug_assert!(side.is_power_of_two());
         let empty = ClimateCell {
             face: u8::MAX,
@@ -1439,12 +1493,11 @@ impl PlanetSampler {
     fn surface_material(&self, e: &Evaluated, memo: &mut ClimateMemo) -> Material {
         let t = &self.params.terrain;
         let snow_c = self.params.atlas.snow_temperature_c;
-        let cell = *memo.cell(self, &e.point);
-        let w = e.point.weights();
+        let climate = self.climate_of(&e.point, memo);
         let h = e.h_m;
         let steep = e.slope_sq > self.rock_slope_sq;
-        let sea_level_c = dot4(&w, &cell.sea_level_c);
-        let water = (cell.water_m > NO_WATER_BELOW_M).then_some(cell.water_m);
+        let sea_level_c = climate.sea_level_c();
+        let water = climate.water_m();
         if let Some(level) = water
             && h < level
         {
@@ -1477,16 +1530,108 @@ impl PlanetSampler {
             return Material::SAND;
         }
         let moderate = e.slope_sq > self.moderate_slope_sq;
-        match land_biome(temperature, lift_c, dot4(&w, &cell.moisture), snow_c) {
-            Biome::Ice => Material::SNOW,
-            Biome::Tundra => Material::TUNDRA,
-            Biome::Alpine if moderate => Material::GRAVEL,
-            Biome::Alpine => Material::ROCK,
-            Biome::Desert if moderate => Material::RED_ROCK,
-            Biome::Desert => Material::SAND,
-            Biome::Savanna | Biome::Grassland => Material::DRY_GRASS,
-            Biome::Boreal | Biome::Temperate | Biome::Tropical | Biome::Ocean => Material::GRASS,
+        land_surface_material(
+            land_biome(temperature, lift_c, climate.moisture(), snow_c),
+            moderate,
+        )
+    }
+
+    /// The climate of the mip 0 cell holding an atlas point, with the point's bilinear weights.
+    #[inline(always)]
+    fn climate_of(&self, point: &AtlasPoint, memo: &mut ClimateMemo) -> Climate {
+        Climate {
+            cell: *memo.cell(self, point),
+            weights: point.weights(),
         }
+    }
+
+    /// The atlas climate at a body fixed position `p` (metres, nonzero) exactly as a sample at
+    /// `p` reads it: the face and gnomonic coordinates of [`PlanetSampler::locate`] and the grid
+    /// coordinates of [`PlanetSampler::locate_on`] (neither depends on the level), then the mip 0
+    /// cell and its bilinear weights of [`PlanetSampler::finish`]. The biome blend (D45) reads it
+    /// at vertex positions.
+    #[inline(always)]
+    pub(crate) fn climate_at(&self, p: DVec3, memo: &mut ClimateMemo) -> Climate {
+        let (face, major, pu, pv) = face_of(p);
+        let inv_major = if major > 0.0 { 1.0 / major } else { 0.0 };
+        let (x, y) = (pu * inv_major, pv * inv_major);
+        let n0 = f64::from(self.atlas.cells_per_face());
+        let (i, s) = atlas_cell(grid_from_gnomonic(x, map_inv_denominator(x)), n0);
+        let (j, t) = atlas_cell(grid_from_gnomonic(y, map_inv_denominator(y)), n0);
+        self.climate_of(&AtlasPoint { face, i, j, s, t }, memo)
+    }
+
+    /// Bounds of the climate [`PlanetSampler::climate_at`] gives anywhere in the axis aligned
+    /// box `lo` to `hi` (body fixed metres), from the corners of every mip 0 cell the box's
+    /// directions reach: the bilinear weights keep each value within its cell's corners (up to
+    /// rounding, which the caller allows for). The gnomonic projection of a point of the box lies
+    /// in the hull of the corners' projections up to a few ulps of the coordinate, which
+    /// [`CLIMATE_HULL_PAD`] covers. `None` when the box comes within half the radius of the
+    /// centre, a corner lies behind the plane of a face the box may touch, or a face's cell range
+    /// exceeds [`MAX_CLIMATE_BOUND_CELLS`]; any climate is then possible.
+    pub(crate) fn climate_bounds(
+        &self,
+        lo: DVec3,
+        hi: DVec3,
+        memo: &mut ClimateMemo,
+    ) -> Option<ClimateBounds> {
+        let (r_min, r_max) = radial_range(lo, hi);
+        if r_min <= 0.5 * self.radius_m {
+            return None;
+        }
+        let corners = box_corners(lo, hi);
+        let n0 = self.atlas.cells_per_face();
+        let last = n0 as i32 - 1;
+        let mut out = ClimateBounds {
+            radius_m: (r_min, r_max),
+            sea_level_c: (f64::MAX, f64::MIN),
+            moisture: (f64::MAX, f64::MIN),
+        };
+        for face in 0..6u8 {
+            if !box_may_touch_face(face, lo, hi) {
+                continue;
+            }
+            let Some((x_lo, x_hi, y_lo, y_hi)) = gnomonic_hull(face, &corners)? else {
+                continue;
+            };
+            let cell = |g: f64| (grid_u(g, n0).floor() as i32).clamp(0, last);
+            let i_lo = cell(x_lo - CLIMATE_HULL_PAD);
+            let i_hi = cell(x_hi + CLIMATE_HULL_PAD);
+            let j_lo = cell(y_lo - CLIMATE_HULL_PAD);
+            let j_hi = cell(y_hi + CLIMATE_HULL_PAD);
+            if i64::from(i_hi - i_lo + 1) * i64::from(j_hi - j_lo + 1) > MAX_CLIMATE_BOUND_CELLS {
+                return None;
+            }
+            for j in j_lo..=j_hi {
+                for i in i_lo..=i_hi {
+                    let point = AtlasPoint {
+                        face,
+                        i,
+                        j,
+                        s: 0.0,
+                        t: 0.0,
+                    };
+                    let c = memo.cell(self, &point);
+                    for k in 0..4 {
+                        let (t, m) = (c.sea_level_c[k], c.moisture[k]);
+                        out.sea_level_c = (out.sea_level_c.0.min(t), out.sea_level_c.1.max(t));
+                        out.moisture = (out.moisture.0.min(m), out.moisture.1.max(m));
+                    }
+                }
+            }
+        }
+        (out.sea_level_c.0 <= out.sea_level_c.1).then_some(out)
+    }
+
+    /// Temperature fall per metre of height above the sea level.
+    pub(crate) fn lapse_c_per_m(&self) -> f64 {
+        self.lapse_c_per_m
+    }
+
+    /// Squared slope above which a gentle surface counts as moderate: gravel in alpine terrain
+    /// and red rock in deserts (D34).
+    pub(crate) fn moderate_slope_sq(&self) -> f64 {
+        self.moderate_slope_sq
     }
 
     /// Elevation (Catmull-Rom of the level's elevation mip) and the shape noise's amplitude share
@@ -2362,7 +2507,8 @@ impl StencilMemo {
 /// temperature at the surface's height, the cooling the height above the sea level gives
 /// (`lift_c`) and the moisture. Land whose sea level temperature is under the snow temperature
 /// is snow before this is asked.
-fn land_biome(temperature_c: f64, lift_c: f64, moisture: f64, snow_c: f64) -> Biome {
+#[inline(always)]
+pub(crate) fn land_biome(temperature_c: f64, lift_c: f64, moisture: f64, snow_c: f64) -> Biome {
     if temperature_c < snow_c {
         Biome::Ice
     } else if temperature_c < snow_c + TUNDRA_BAND_C {
@@ -2372,25 +2518,41 @@ fn land_biome(temperature_c: f64, lift_c: f64, moisture: f64, snow_c: f64) -> Bi
             Biome::Tundra
         }
     } else if temperature_c < COOL_BELOW_C {
-        if moisture > 0.3 {
+        if moisture > BOREAL_ABOVE {
             Biome::Boreal
         } else {
             Biome::Tundra
         }
     } else if temperature_c < TEMPERATE_BELOW_C {
-        if moisture > 0.45 {
+        if moisture > TEMPERATE_ABOVE {
             Biome::Temperate
-        } else if moisture > 0.2 {
+        } else if moisture > GRASSLAND_ABOVE {
             Biome::Grassland
         } else {
             Biome::Desert
         }
-    } else if moisture > 0.6 {
+    } else if moisture > TROPICAL_ABOVE {
         Biome::Tropical
-    } else if moisture > 0.25 {
+    } else if moisture > SAVANNA_ABOVE {
         Biome::Savanna
     } else {
         Biome::Desert
+    }
+}
+
+/// The surface material of a land biome (D34) on a moderate slope or a gentler one: the match
+/// [`PlanetSampler`] applies after its snow and beach tests, shared with the biome blend (D45).
+#[inline(always)]
+pub(crate) fn land_surface_material(biome: Biome, moderate: bool) -> Material {
+    match biome {
+        Biome::Ice => Material::SNOW,
+        Biome::Tundra => Material::TUNDRA,
+        Biome::Alpine if moderate => Material::GRAVEL,
+        Biome::Alpine => Material::ROCK,
+        Biome::Desert if moderate => Material::RED_ROCK,
+        Biome::Desert => Material::SAND,
+        Biome::Savanna | Biome::Grassland => Material::DRY_GRASS,
+        Biome::Boreal | Biome::Temperate | Biome::Tropical | Biome::Ocean => Material::GRASS,
     }
 }
 
