@@ -452,26 +452,23 @@ pub(crate) struct PostPass {
     readback: ExposureReadback,
 }
 
-/// The HDR target the post chain reads: the lighting pass's, or on frames where the water pass
-/// ran its copy with the water drawn (D33).
+/// The HDR target the tonemap reads: the lighting pass's, which holds the water since the fold
+/// (D42).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HdrSource {
     Lit,
-    Water,
 }
 
 impl HdrSource {
     fn slot(self) -> usize {
         match self {
             Self::Lit => 0,
-            Self::Water => 1,
         }
     }
 
     fn view(self, targets: &FrameTargets) -> &wgpu::TextureView {
         match self {
             Self::Lit => &targets.hdr,
-            Self::Water => &targets.hdr_water,
         }
     }
 }
