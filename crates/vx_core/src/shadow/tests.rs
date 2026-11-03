@@ -313,3 +313,95 @@ fn a_cascade_back_in_use_renders_whole_first() {
         })
     );
 }
+
+/// A switch of the shadow light from the sun to the moon with no frame between them, as heavy
+/// time warp can carry it past the frames without a shadow light, forgets every cascade: each
+/// renders whole into its front that frame in the moon's basis, and the far cascade's back fill
+/// restarts. A light turning a degree a frame never leaves a front or back layer more than
+/// `MAX_LIGHT_TURN_RAD` from it, so the far cascade's lag is bounded; at the default sun rate no
+/// layer is ever forgotten.
+#[test]
+fn a_light_switch_or_a_fast_turn_forgets_the_layers_of_the_old_light() {
+    let params = LightingParams::default();
+    let min_cos = MAX_LIGHT_TURN_RAD.cos();
+    let mut states = [CascadeState::default(); 3];
+    let sun = DVec3::new(0.3, 0.8, 0.5).normalize();
+    let mut frame = 0;
+    let mut fit = |light: DVec3, states: &mut [CascadeState; 3]| {
+        let mut inputs = inputs(POLE, DVec3::X, frame);
+        inputs.light_direction = light;
+        frame += 1;
+        fit_cascades(&inputs, &params, states)
+    };
+    for _ in 0..20 {
+        fit(sun, &mut states);
+    }
+    assert!(
+        states[2].back.is_some(),
+        "the far cascade is filling its back layer"
+    );
+    let moon = DVec3::new(-0.6, 0.5, 0.6).normalize();
+    let plan = fit(moon, &mut states);
+    for (i, state) in states.iter().enumerate() {
+        assert_eq!(
+            plan.cascades[i].render,
+            Some(PlannedRender {
+                layer: CascadeLayer::Front,
+                part: SlotPart::All,
+            }),
+            "cascade {i} renders whole"
+        );
+        assert!(
+            (state.front.basis[2] - moon).length() < 1.0e-12,
+            "cascade {i}"
+        );
+        assert!(state.back.is_none(), "cascade {i}");
+    }
+
+    // A degree a frame: every layer stays within the bound, and the far cascade renders whole
+    // whenever its front falls behind.
+    let mut whole_far = 0;
+    for k in 0..360 {
+        let angle = f64::from(k).to_radians();
+        let light = DVec3::new(angle.cos(), 0.6, angle.sin()).normalize();
+        let plan = fit(light, &mut states);
+        whole_far += usize::from(
+            plan.cascades[2]
+                .render
+                .is_some_and(|r| r.part == SlotPart::All),
+        );
+        for (i, state) in states.iter().enumerate() {
+            assert!(
+                state.front.basis[2].dot(light) >= min_cos - 1.0e-12,
+                "frame {k} cascade {i}"
+            );
+            if let Some(back) = state.back {
+                assert!(
+                    back.basis[2].dot(light) >= min_cos - 1.0e-12,
+                    "frame {k} back {i}"
+                );
+            }
+        }
+    }
+    assert!(
+        whole_far > 100,
+        "the far cascade re-renders whole: {whole_far}"
+    );
+
+    // At ten times the default sun rate no layer is forgotten: the far cascade fills in parts.
+    let mut states = [CascadeState::default(); 3];
+    let mut parts = 0;
+    for k in 0..600u64 {
+        let angle = k as f64 * std::f64::consts::TAU / (360.0 * 60.0);
+        let light = DVec3::new(angle.cos(), angle.sin(), 0.2).normalize();
+        let plan = fit(light, &mut states);
+        if k > 0 {
+            parts += usize::from(
+                plan.cascades[2]
+                    .render
+                    .is_some_and(|r| r.layer == CascadeLayer::Back),
+            );
+        }
+    }
+    assert_eq!(parts, 599, "the far cascade keeps filling its back layer");
+}

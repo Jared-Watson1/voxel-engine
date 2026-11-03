@@ -27,7 +27,10 @@
 //! the far cascade into its back layer in [`FAR_PARTS`] parts by chunk slot residue, one part
 //! per frame with one anchor and one basis for all parts, swapped with the front when the last
 //! part is in. A layer never rendered renders whole into its front first, so the lighting never
-//! reads an empty layer.
+//! reads an empty layer. A layer placed for a light more than [`MAX_LIGHT_TURN_RAD`] from the
+//! current one is forgotten the same way: a switch from the sun to the moon that time warp
+//! carries past the frames without a shadow light never reads the other light's map, and the far
+//! cascade lags a light turning fast under warp by at most that angle.
 
 use glam::{DMat4, DVec3, DVec4, Mat4};
 
@@ -40,6 +43,11 @@ pub const FAR_PARTS: u32 = 8;
 /// Share of each split over which the lookup blends into the next cascade (D37); every cascade's
 /// sphere holds the whole view up to its split, so the band needs no extra room.
 pub const BLEND_BAND: f64 = 0.1;
+/// Largest angle in radians (2 degrees) between the light a layer was placed for and the current
+/// light before the layer is forgotten: a front renders whole again, a back layer restarts its
+/// fill. At the default day of 3,600 s the light turns 0.0017 degrees a frame and the far front
+/// is at most 15 frames old, so only a light switch or heavy time warp reaches it.
+pub const MAX_LIGHT_TURN_RAD: f64 = 0.034_906_585_039_886_59;
 /// A cascade's radius is chosen this much above its slice's sphere, the room its anchor has
 /// before it moves.
 pub const RADIUS_SLACK: f64 = 0.1;
@@ -317,6 +325,19 @@ pub fn fit_cascades(
     }
     if count == 0 {
         return CascadePlan::NONE;
+    }
+    // A layer placed for another light (the sun before a switch to the moon with no frame
+    // between, or a light turning fast under time warp) is forgotten before anything reads it.
+    let min_cos = MAX_LIGHT_TURN_RAD.cos();
+    let stale =
+        |layer: &LayerState| layer.rendered_frame.is_some() && layer.basis[2].dot(w) < min_cos;
+    for state in states.iter_mut().take(count) {
+        if stale(&state.front) {
+            *state = CascadeState::default();
+        } else if state.back.as_ref().is_some_and(stale) {
+            state.back = None;
+            state.next_part = 0;
+        }
     }
     let previous_u = states
         .iter()
