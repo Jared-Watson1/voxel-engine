@@ -307,8 +307,9 @@ impl GpuTimings {
     /// rendered this frame, culls included (D37), and the far shadow (D38).
     pub const SHADOW_PASSES: [&'static str; 5] =
         ["shadow 0", "shadow 1", "shadow 2", "shadow 3", "far shadow"];
-    /// Names of the passes that count against [`Budgets::AO_MS`] (D40).
-    pub const AO_PASSES: [&'static str; 1] = ["ao"];
+    /// Names of the passes that count against [`Budgets::AO_MS`] (D40): the view depth
+    /// prefilter, the main pass and the two denoise passes.
+    pub const AO_PASSES: [&'static str; 4] = ["ao depth", "ao", "ao denoise", "ao final"];
     /// Names of the passes that count against [`Budgets::POST_MS`] (D41).
     pub const POST_PASSES: [&'static str; 3] = ["bloom", "exposure", "tonemap"];
 
@@ -330,7 +331,7 @@ impl GpuTimings {
         self.sum_of(&Self::SHADOW_PASSES)
     }
 
-    /// GPU time of the AO pass, the AO budget.
+    /// GPU time of the AO passes, the AO budget.
     pub fn ao_ms(&self) -> f64 {
         self.sum_of(&Self::AO_PASSES)
     }
@@ -439,6 +440,10 @@ pub struct GpuMemory {
     /// The bloom chains and the two exposure buffers at the surface size (D41), part of
     /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 6.9 MB at 1920x1080.
     pub post_bytes: usize,
+    /// The ambient occlusion targets at half the surface size (D40): the view depth mips, the
+    /// intermediates and the target the lighting reads, part of
+    /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 6.4 MB at 1920x1080.
+    pub ao_bytes: usize,
 }
 
 /// Culling results read back from the GPU; `frames_old` says how stale they are.
@@ -816,6 +821,19 @@ impl Renderer {
         self.passes.post.set_params(lighting);
     }
 
+    /// Takes the ambient occlusion fields of the lighting parameters (D40): `ao_radius_m` and
+    /// `ao_fade_m`, validated by [`LightingParams::validate`]. [`LightingParams::default`] until
+    /// called.
+    pub fn set_ao_params(&mut self, lighting: &LightingParams) {
+        self.passes.ao.set_params(lighting);
+    }
+
+    /// Switches the ambient occlusion passes (D40); on by default. Off (`--no-ao`), the passes are
+    /// skipped and the lighting reads a visibility of 1 everywhere.
+    pub fn set_ao_enabled(&mut self, enabled: bool) {
+        self.passes.ao.set_enabled(enabled);
+    }
+
     /// The exposure the GPU chose for a recent frame, read back without blocking; `None` until
     /// the first readback completes (D41).
     pub fn exposure_readout(&self) -> Option<ExposureReadout> {
@@ -1161,6 +1179,7 @@ impl FramePasses {
             },
             frame_target_bytes: self.targets.bytes(),
             post_bytes: post::post_bytes(self.targets.size),
+            ao_bytes: ao::ao_bytes(self.targets.size),
         }
     }
 
@@ -1228,6 +1247,7 @@ impl FramePasses {
         self.water
             .prepare_frame(queue, frame, height, rivers, &self.atmosphere);
         self.shadow.prepare_frame(queue, frame);
+        self.ao.prepare_frame(queue, frame, (width, height));
         self.post.prepare_frame(queue, frame);
 
         // The cascades cull into the same compacted buffer as the main view, so they render
