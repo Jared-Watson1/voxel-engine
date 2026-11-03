@@ -111,8 +111,9 @@ const PIXEL_TOO_CLOSE: f32 = 1.3;
 // The raw visibility of a texel overshoots 1 before the denoise averages it out, so the
 // intermediates hold it divided by this (`XE_GTAO_OCCLUSION_TERM_SCALE`).
 const TERM_SCALE: f32 = 1.5;
-// Largest screen radius in half resolution pixels. Closer than about 3.7 m at a 60 degree view at
-// 1080p the world radius shrinks to fit, which bounds the texture footprint of the search.
+// Largest screen radius in half resolution pixels. Closer than about 5.3 m at a 60 degree view at
+// 1080p (the 2.9 m sampling radius of the 2 m default) the world radius shrinks to fit, which
+// bounds the texture footprint of the search.
 const MAX_RADIUS_PX: f32 = 256.0;
 // View depth of the sky and of anything farther: finite, so no infinity reaches a length.
 const MAX_VIEW_Z: f32 = 1.0e7;

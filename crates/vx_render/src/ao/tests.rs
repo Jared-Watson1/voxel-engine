@@ -686,8 +686,9 @@ fn interior(w: u32, h: u32, margin: u32) -> impl Iterator<Item = (u32, u32)> {
 }
 
 /// A plane facing the camera is unoccluded: visibility 1 within 1 % at every interior pixel (up to
-/// 41 degrees off axis), at 10 m (a 45 pixel radius at this size) and at 4 m (the clamped
-/// radius); so is a ground plane seen from 2 m down to grazing angles, within its first 75 m.
+/// 41 degrees off axis), at 10 m (a 45 pixel radius at this size) and at 1.5 m (where the 303
+/// pixel radius is clamped to 256); so is a ground plane seen from 2 m down to grazing angles,
+/// within its first 75 m.
 #[test]
 fn a_flat_plane_is_unoccluded() {
     let Some(mut h) = Harness::new(640, 360) else {
@@ -696,7 +697,7 @@ fn a_flat_plane_is_unoccluded() {
     };
     let (w, hh) = (h.width, h.height);
     let ahead = h.frame(Vec3::new(0.0, 0.0, -1.0));
-    for distance in [10.0, 4.0] {
+    for distance in [10.0, 1.5] {
         h.render(
             Shape::Plane(plane(Vec3::Z, Vec3::new(0.0, 0.0, -distance))),
             &ahead,
