@@ -404,6 +404,10 @@ fn adds_in_proportion(alone: [f32; 4], half: [f32; 4], full: [f32; 4]) -> bool {
 /// at the interface commit (the froxels' share too, the march's share within 1e-6); with the
 /// second light equal to the sun at half weight they are 1.5 times the sun's alone (within
 /// rounding); with a second light elsewhere it adds to the sun's in proportion to its weight.
+/// Each lookup is one the lighting pass renders with: `sky_view_lights` is the sharp sky
+/// reflection's and, through `sky_view_lookup`, `sky_view_radiance`'s; `aerial_froxel` is
+/// `air_path`'s; `integrate_scattering_lights` is `air_with_march`'s (`march_view_lights`). The
+/// compositions around them are `the_twilight_sky_is_the_sun_alone_at_weight_0`'s.
 #[test]
 fn the_light_pair_is_the_sun_alone_at_weight_0_and_adds_the_second_light() {
     let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
@@ -709,7 +713,8 @@ fn run_sky_blend(
 }
 
 /// The twilight sky (D43): with the second light's weight at 0 the sky branch and the air path's
-/// march of lighting.wgsl are bit identical to the expressions they replaced, on the ground (the
+/// march of lighting.wgsl (`sky_air` and `air_with_march`, the functions `fs_main` calls) are
+/// bit identical to the expressions they replaced, on the ground (the
 /// march past the froxel range), at 1,500 km (the march at the silhouette band) and at 4,000 km
 /// (the sky's own march blended with the LUT); with the second light at the sun and half weight
 /// they are 1.5 times the sun's alone within the LUTs' rounding; with a second light elsewhere

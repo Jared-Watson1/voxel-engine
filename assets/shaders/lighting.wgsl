@@ -78,25 +78,11 @@ fn sky_irradiance(r: f32, mu_sun: f32) -> vec3<f32> {
     return textureSampleLevel(irradiance_lut, lut_sampler, multi_scattering_uv(r, mu_sun), 0.0).rgb;
 }
 
-// Sky radiance per unit sun illuminance from the sky view LUT; the camera is inside the
-// atmosphere.
+// Sky radiance per unit sun illuminance from the sun's sky view LUT (`sky_view_lookup` in
+// atmosphere.wgsl, whose lookup tests pin it to the expression this function held before the
+// twilight pair); the camera is inside the atmosphere.
 fn sky_view_radiance(camera: vec3<f32>, dir: vec3<f32>, hits_ground: bool) -> vec3<f32> {
-    let view_height = length(camera);
-    let up = camera / view_height;
-    let sun = frame.sun_direction.xyz;
-    let view_zenith_cos = dot(dir, up);
-    let sun_zenith_cos = dot(sun, up);
-    let side_sun = sun - up * sun_zenith_cos;
-    let side_view = dir - up * view_zenith_cos;
-    let ls = length(side_sun);
-    let lv = length(side_view);
-    // With the sun or the view at the zenith every azimuth is the same texel row.
-    var light_view_cos = 1.0;
-    if ls > 1.0e-5 && lv > 1.0e-5 {
-        light_view_cos = dot(side_sun, side_view) / (ls * lv);
-    }
-    let uv = sky_view_uv(hits_ground, view_zenith_cos, light_view_cos, view_height);
-    return textureSampleLevel(sky_view_lut, lut_sampler, uv, 0.0).rgb;
+    return sky_view_lookup(sky_view_lut, camera, dir, frame.sun_direction.xyz, hits_ground);
 }
 
 // In-scattering per unit illuminance of the light towards `light` and the transmittance from the
@@ -118,6 +104,22 @@ fn march_view_towards(camera: vec3<f32>, dir: vec3<f32>, t_limit: f32, light: ve
 // `march_view_towards` the sun.
 fn march_view(camera: vec3<f32>, dir: vec3<f32>, t_limit: f32) -> ScatteringResult {
     return march_view_towards(camera, dir, t_limit, frame.sun_direction.xyz);
+}
+
+// The march of `march_view_towards` for both lights at once, the illuminance applied:
+// `integrate_scattering_lights` of atmosphere.wgsl (the sun's march plus the second light's by
+// `second_light_weight`, D43), entering the atmosphere first when the camera is above it.
+fn march_view_lights(camera: vec3<f32>, dir: vec3<f32>, t_limit: f32) -> ScatteringResult {
+    let entry = distance_to_atmosphere(camera, dir);
+    if entry < 0.0 || entry >= t_limit {
+        var none: ScatteringResult;
+        none.luminance = vec3<f32>(0.0);
+        none.transmittance = vec3<f32>(1.0);
+        none.multi_scat_as_1 = vec3<f32>(0.0);
+        return none;
+    }
+    let origin = camera + entry * dir;
+    return integrate_scattering_lights(origin, dir, t_limit - entry, VIEW_STEPS, entry == 0.0, view_ground_radius());
 }
 
 // The material of a surface point (D39).
@@ -444,23 +446,18 @@ fn air_path(
 
 // The froxels' `aerial` composed with the per pixel march by its `march_weight`: the march
 // towards the sun plus the march towards the second light times `second_light_weight`, as the
-// froxels add them (D43), the transmittance the medium's alone. With the weight at 0 the second
-// march is skipped and the result is the sun's march as before the pair, bit for bit.
+// froxels add them (D43, `march_view_lights`), the transmittance the medium's alone. With the
+// weight at 0 the second march is skipped and the result is the sun's march as before the pair,
+// bit for bit.
 fn air_with_march(aerial: AerialFroxel, dir: vec3<f32>, distance: f32, camera: vec3<f32>) -> AirPath {
     let march_weight = aerial.march_weight;
     var out: AirPath;
     out.transmittance = aerial.transmittance;
     out.luminance = aerial.value.rgb;
     if march_weight > 0.0 {
-        let march = march_view(camera, dir, distance);
-        var march_luminance = march.luminance * frame.sun_illuminance.rgb;
-        let blend = second_light_weight();
-        if blend > 0.0 {
-            let second = march_view_towards(camera, dir, distance, atmosphere_frame.second_light.xyz);
-            march_luminance += second.luminance * atmosphere_frame.second_illuminance.rgb * blend;
-        }
+        let march = march_view_lights(camera, dir, distance);
         out.transmittance = mix(out.transmittance, march.transmittance, march_weight);
-        out.luminance = mix(out.luminance, march_luminance, march_weight);
+        out.luminance = mix(out.luminance, march.luminance, march_weight);
     }
     return out;
 }

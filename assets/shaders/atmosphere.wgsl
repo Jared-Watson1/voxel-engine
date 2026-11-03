@@ -818,7 +818,8 @@ fn sky_view_lookup(lut: texture_2d<f32>, camera: vec3<f32>, dir: vec3<f32>, ligh
 }
 
 // Sky radiance along `dir` with the lights' illuminance applied: the sun's sky view LUT `lut`
-// plus the second light's times `second_light_weight` (D43, additive).
+// plus the second light's times `second_light_weight` (D43, additive). The lighting's sharp sky
+// reflection.
 fn sky_view_lights(lut: texture_2d<f32>, camera: vec3<f32>, dir: vec3<f32>, hits_ground: bool) -> vec3<f32> {
     let sun = sky_view_lookup(lut, camera, dir, frame.sun_direction.xyz, hits_ground) * frame.sun_illuminance.rgb;
     let blend = second_light_weight();
@@ -832,7 +833,8 @@ fn sky_view_lights(lut: texture_2d<f32>, camera: vec3<f32>, dir: vec3<f32>, hits
 // In-scattering and transmittance along a view ray from `origin` (inside the atmosphere) for
 // `t_limit` metres, the lights' illuminance applied to the luminance: the sun's march plus the
 // second light's times `second_light_weight` (D43, additive), which doubles the cost only while
-// the weight is above 0. The arguments are those of `integrate_scattering`.
+// the weight is above 0. The arguments are those of `integrate_scattering`. The lighting's march
+// of the air path (`march_view_lights`).
 fn integrate_scattering_lights(origin: vec3<f32>, dir: vec3<f32>, t_limit: f32, steps: f32, quadratic: bool, ground_radius: f32) -> ScatteringResult {
     var result = integrate_scattering(origin, dir, frame.sun_direction.xyz, t_limit, steps, quadratic, false, true, false, ground_radius);
     result.luminance *= frame.sun_illuminance.rgb;
