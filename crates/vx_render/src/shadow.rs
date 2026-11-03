@@ -410,7 +410,8 @@ struct PlannedPass {
     load: bool,
 }
 
-/// The shadow array with its views; a 1 x 1 stub until [`ShadowPass::configure`].
+/// The shadow array with its views; a 1 x 1 stub until [`ShadowPass::configure`] and for a shape
+/// with no layers (no cascades), which [`ShadowMaps::bytes`] counts as nothing.
 struct Maps {
     shape: Option<ShadowMaps>,
     array: wgpu::TextureView,
@@ -421,9 +422,10 @@ struct Maps {
 
 impl Maps {
     fn new(device: &wgpu::Device, shape: Option<ShadowMaps>) -> Self {
-        let (size, layer_count) = shape.map_or((1, 1), |s| (s.size.max(1), s.layers().max(1)));
+        let layered = shape.filter(|s| s.layers() > 0);
+        let (size, layer_count) = layered.map_or((1, 1), |s| (s.size.max(1), s.layers()));
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(if shape.is_some() {
+            label: Some(if layered.is_some() {
                 "shadow array"
             } else {
                 "shadow array (stub)"

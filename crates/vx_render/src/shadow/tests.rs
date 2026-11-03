@@ -91,6 +91,36 @@ fn the_array_holds_a_back_layer_for_the_far_cascade() {
     assert_eq!(shape(3).bytes(), 33_554_432, "D37's 33.6 MB");
 }
 
+/// A shape without cascades allocates the 1 x 1 stub, which the budget counts as nothing (D46),
+/// rather than a full sized layer it does not count.
+#[test]
+fn an_array_without_cascades_is_the_stub() {
+    let Some((device, _queue)) = scene::device() else {
+        eprintln!("no GPU adapter available, skipping the empty shadow array test");
+        return;
+    };
+    let mut pass = ShadowPass::new(&device);
+    let shape = |cascades| ShadowMaps {
+        size: 2048,
+        cascades,
+        caster_reach_m: 4000.0,
+    };
+    pass.configure(&device, shape(0));
+    let size = pass.maps().texture().size();
+    assert_eq!(
+        (size.width, size.height, size.depth_or_array_layers),
+        (1, 1, 1)
+    );
+    assert_eq!(pass.bytes(), 0);
+    pass.configure(&device, shape(3));
+    let size = pass.maps().texture().size();
+    assert_eq!(
+        (size.width, size.height, size.depth_or_array_layers),
+        (2048, 2048, 4)
+    );
+    assert_eq!(pass.bytes(), shape(3).bytes());
+}
+
 #[test]
 fn the_pancake_remap_puts_the_near_plane_a_margin_in_front() {
     let remap = pancake_remap();
