@@ -1,16 +1,24 @@
-// Deferred lighting and the sky (D25). Compiled appended to `atmosphere.wgsl`, whose structs,
-// group 0 bindings and LUT functions it uses. Writes radiance per pixel into the HDR target in
-// the units of the sun's illuminance (a white Lambert surface facing a sun of illuminance 1 above
-// the atmosphere has radiance 1 / pi); the tonemap pass applies the exposure.
+// Deferred lighting and the sky (D25). The last part of the lighting module, which is
+// `atmosphere.wgsl`, `shadow_sample.wgsl`, `ao_sample.wgsl`, `night.wgsl`, `water.wgsl` and this
+// file in that order (`crates/vx_render/src/lighting.rs`); it uses their structs, bindings and
+// functions, and calls the hooks the appended modules own: `sun_visibility` (shadows, D37),
+// `ao_at` (ambient occlusion, D40), `star_radiance` and `moon_light` (the night, D43). Writes
+// radiance per pixel into the HDR target in the units of the sun's illuminance (a white Lambert
+// surface facing a sun of illuminance 1 above the atmosphere has radiance 1 / pi); the tonemap
+// pass applies the exposure.
 //
 // Per pixel: depth 0 (reverse-Z, infinite far plane) is the sky from the sky view LUT, with the
-// sun disc, the moon and the night floor. Anything else is terrain: the sun through the
-// transmittance at the pixel's altitude and sun angle, sky ambient from the irradiance LUT, ground
-// bounce and the night floor, then aerial perspective from the froxel volume. A per pixel march
-// replaces the LUTs where they fall short: terrain beyond the froxel range, and from outside the
-// atmosphere a planet small on screen (a sharp limb over few pixels) and the rim of the froxels.
-// Positions are camera relative (D4); the camera's position relative to the planet centre comes
-// from the uniform.
+// sun disc, the moon, the stars and the night floor. Anything else is terrain: the sun through
+// the transmittance at the pixel's altitude and sun angle, sky ambient from the irradiance LUT,
+// ground bounce, the moon and the night floor, then aerial perspective from the froxel volume. A
+// per pixel march replaces the LUTs where they fall short: terrain beyond the froxel range, and
+// from outside the atmosphere a planet small on screen (a sharp limb over few pixels) and the rim
+// of the froxels. Positions are camera relative (D4); the camera's position relative to the
+// planet centre comes from the uniform.
+//
+// Group 3 (frozen at the M4 interface commit): 0 shadow array, 1 its comparison sampler, 2 far
+// shadow map, 3 AO, 4 water uniform, 5 river depth, 6 water level map, 7 its sampler, 8 wave
+// pattern, 9 its sampler, 10 star buckets, 11 shadow uniform.
 
 @group(2) @binding(0) var irradiance_lut: texture_2d<f32>;
 @group(2) @binding(1) var sky_view_lut: texture_2d<f32>;
@@ -18,6 +26,7 @@
 @group(2) @binding(3) var albedo_tex: texture_2d<f32>;
 @group(2) @binding(4) var normal_tex: texture_2d<f32>;
 @group(2) @binding(5) var depth_tex: texture_depth_2d;
+@group(2) @binding(6) var<storage, read> sky_sh: SkySh;
 
 // Steps of the per pixel march; uniform from outside the atmosphere, quadratic from inside.
 const VIEW_STEPS: f32 = 24.0;
@@ -77,21 +86,22 @@ fn march_view(camera: vec3<f32>, dir: vec3<f32>, t_limit: f32) -> ScatteringResu
 }
 
 // Outgoing radiance of a Lambert surface at `p` (relative to the planet centre): the sun through
-// the atmosphere, the sky ambient on the upper hemisphere of the normal, the ground bounce on the
-// lower one and the night floor.
-fn surface_radiance(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+// the atmosphere times its visibility `sun_vis`, the sky ambient on the upper hemisphere of the
+// normal and the ground bounce on the lower one, both times the ambient occlusion `ao`, the moon
+// and the night floor.
+fn surface_radiance(p: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, sun_vis: f32, ao: f32) -> vec3<f32> {
     let r = max(length(p), bottom_radius() + ground_offset());
     let up = normalize(p);
     let sun = frame.sun_direction.xyz;
     let mu_sun = dot(up, sun);
     let e_sun = frame.sun_illuminance.rgb;
     let sun_transmittance = transmittance_to_top(r, mu_sun) * planet_shadow(r, mu_sun);
-    let direct = e_sun * sun_transmittance * max(dot(n, sun), 0.0);
+    let direct = e_sun * sun_transmittance * max(dot(n, sun), 0.0) * sun_vis;
     let sky = sky_irradiance(r, mu_sun) * e_sun * frame.params.z;
     let hemisphere = 0.5 + 0.5 * dot(n, up);
     let ground_irradiance = sky + e_sun * sun_transmittance * max(mu_sun, 0.0);
     let bounce = atmosphere.ground.rgb * ground_irradiance * (1.0 - hemisphere);
-    let irradiance = direct + sky * hemisphere + bounce;
+    let irradiance = direct + sky * hemisphere * ao + bounce * ao + moon_light(p, n);
     return albedo / PI * irradiance + albedo * frame.night.rgb * hemisphere;
 }
 
@@ -126,9 +136,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let ray = normalize(unproject(ndc, 1.0));
     let sun = frame.sun_direction.xyz;
-    // Derivatives need uniform control flow, so the sun's angular distance is taken here.
+    // Derivatives need uniform control flow, so the sun's angular distance and the pixel's
+    // angular size are taken here.
     let sin_sun = length(cross(ray, sun));
     let sun_aa = fwidth(sin_sun);
+    let pixel_rad = length(fwidth(ray));
 
     let depth = textureLoad(depth_tex, coord, 0);
     let e_sun = frame.sun_illuminance.rgb;
@@ -163,7 +175,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             surface = true;
             distance = t_ground;
             let p = camera + t_ground * ray;
-            colour = surface_radiance(p, normalize(p), atmosphere.ground.rgb);
+            colour = surface_radiance(p, normalize(p), atmosphere.ground.rgb, 1.0, 1.0);
         }
     } else {
         let pos = unproject(ndc, depth);
@@ -172,7 +184,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         dir = pos / max(distance, 1.0e-6);
         let albedo = textureLoad(albedo_tex, coord, 0).rgb;
         let normal = normalize(textureLoad(normal_tex, coord, 0).xyz);
-        colour = surface_radiance(camera_raw + pos, normal, albedo);
+        let sun_vis = sun_visibility(pos, normal, distance);
+        let ao = ao_at(coord, distance, normal);
+        colour = surface_radiance(camera_raw + pos, normal, albedo, sun_vis, ao);
     }
 
     let entry_or_miss = distance_to_atmosphere(camera, dir);
@@ -246,6 +260,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             behind += frame.night.w / PI * e_sun * max(dot(n, sun), 0.0);
             sun_visible = false;
         }
+    }
+    // The moon hides the stars behind it as it hides the sun.
+    if sun_visible {
+        behind += star_radiance(ray, pixel_rad);
     }
     behind += sun_disc(sin_sun, sun_aa, sun_visible && dot(ray, sun) > 0.0);
     // The night floor glows from the air like airglow: full along a column as long as the

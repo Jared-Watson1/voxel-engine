@@ -4,7 +4,7 @@ use crate::atmosphere::tests::wgsl_struct_layout;
 mod frames;
 
 fn water_source() -> String {
-    format!("{ATMOSPHERE_WGSL}\n{LIGHTING_WGSL}\n{WATER_WGSL}")
+    crate::lighting::lighting_source()
 }
 
 #[test]

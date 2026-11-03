@@ -1,12 +1,15 @@
-//! The atmosphere LUTs and the lighting pass (D8, D25), after Hillaire 2020 ("A Scalable and
-//! Production Ready Sky and Atmosphere Rendering Technique"; reference code
-//! sebh/UnrealEngineSkyAtmosphere, MIT; Bevy's `bevy_pbr` atmosphere, MIT or Apache-2.0).
+//! The atmosphere LUTs (D8, D25, D44), after Hillaire 2020 ("A Scalable and Production Ready Sky
+//! and Atmosphere Rendering Technique"; reference code sebh/UnrealEngineSkyAtmosphere, MIT;
+//! Bevy's `bevy_pbr` atmosphere, MIT or Apache-2.0).
 //!
 //! Four LUTs, each written by its own compute pass so it can be timed at a pass boundary:
 //! transmittance (256 x 64) and multiple scattering (32 x 32, with a sky irradiance LUT of the
 //! same shape written by the same pass) when the parameters change, sky view (192 x 108) and
-//! aerial perspective (32 x 32 x 32) every frame. The lighting pass then lights the G-buffer and
-//! draws the sky into the HDR target.
+//! aerial perspective (32 x 32 x 32) every frame, and the sky SH buffer the lighting reads for
+//! its directional ambient (D39; the projection pass is a no-op slot at the M4 interface commit,
+//! workstream T). The lighting pass ([`crate::lighting`]) then lights the G-buffer and draws the
+//! sky into the HDR target through this pass's shared group 0, which also carries the exposure
+//! buffer (D41).
 //!
 //! Units: metres for every length and per metre coefficients (engineering rule 9). LUT values
 //! are per unit of sun illuminance above the atmosphere. The only position given to the shaders
@@ -22,13 +25,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use vx_core::AtmosphereParams;
+use wgpu::util::DeviceExt;
 
-use crate::post::{fullscreen_pipeline, uniform_entry};
+use crate::FrameInput;
+use crate::post::{Exposure, uniform_entry};
 use crate::timing::GpuTimer;
-use crate::{FrameInput, FrameTargets, HDR_FORMAT};
 
 pub(crate) const ATMOSPHERE_WGSL: &str = include_str!("../../../assets/shaders/atmosphere.wgsl");
-pub(crate) const LIGHTING_WGSL: &str = include_str!("../../../assets/shaders/lighting.wgsl");
 
 pub(crate) const TRANSMITTANCE_SIZE: [u32; 2] = [256, 64];
 pub(crate) const MULTI_SCATTERING_SIZE: u32 = 32;
@@ -50,7 +53,8 @@ pub(crate) const SKY_AMBIENT_SCALE: f32 = 1.0;
 /// moonlight about 1e-6, invisible at a fixed exposure, so this floor stands in for the adapted
 /// eye (with the bluish cast of scotopic vision) until auto exposure exists. Artistic, not
 /// physical: about a sixth of the noon zenith's blue, the least that survives the toe of the
-/// tonemap as a dark navy sky over near black terrain at `exposure_ev` 0.
+/// tonemap as a dark navy sky over near black terrain at an exposure of 0 EV. Replaced by
+/// `AtmosphereParams::night_radiance` once the auto exposure exists (D41).
 pub(crate) const NIGHT_SKY_RADIANCE: [f32; 3] = [0.0012, 0.0020, 0.0045];
 
 /// Matches `struct Atmosphere` in `assets/shaders/atmosphere.wgsl` (engineering rule 9).
@@ -96,23 +100,48 @@ pub(crate) struct ViewUniform {
     /// x, y: target size in pixels. z: sky ambient scale. w: angular size of a froxel in
     /// radians (the larger of its width and height).
     pub params: [f32; 4],
+    /// rgb: the moon's illuminance above the atmosphere by its phase, in the units of
+    /// `sun_illuminance` (D43). w: phase angle in radians, 0 at full moon.
+    pub moon_light: [f32; 4],
+    /// Columns of the rotation from celestial (system) axes to body fixed axes, each padded to
+    /// four floats as a WGSL `mat3x3<f32>` (D43).
+    pub celestial: [[f32; 4]; 3],
 }
 
-const _: () = assert!(size_of::<ViewUniform>() == 160);
+const _: () = assert!(size_of::<ViewUniform>() == 224);
 const _: () = assert!(std::mem::offset_of!(ViewUniform, camera) == 64);
 const _: () = assert!(std::mem::offset_of!(ViewUniform, sun_direction) == 80);
 const _: () = assert!(std::mem::offset_of!(ViewUniform, sun_illuminance) == 96);
 const _: () = assert!(std::mem::offset_of!(ViewUniform, moon) == 112);
 const _: () = assert!(std::mem::offset_of!(ViewUniform, night) == 128);
 const _: () = assert!(std::mem::offset_of!(ViewUniform, params) == 144);
+const _: () = assert!(std::mem::offset_of!(ViewUniform, moon_light) == 160);
+const _: () = assert!(std::mem::offset_of!(ViewUniform, celestial) == 176);
+
+/// Matches `struct SkySh` in `assets/shaders/atmosphere.wgsl`: the sky's irradiance shape as nine
+/// L2 spherical harmonic coefficients, written by the sky SH pass and read by the lighting at
+/// group 2 binding 6 (D39).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct SkySh {
+    /// rgb per coefficient, w unused.
+    pub coefficients: [[f32; 4]; 9],
+}
+
+const _: () = assert!(size_of::<SkySh>() == 144);
 
 impl ViewUniform {
     pub(crate) fn new(frame: &FrameInput, width: u32, height: u32) -> Self {
-        let (moon, albedo) = match frame.moon {
-            Some(m) => (m.centre_m.extend(m.radius_m).to_array(), m.albedo),
-            None => ([0.0; 4], 0.0),
+        let (moon, albedo, moon_light) = match frame.moon {
+            Some(m) => (
+                m.centre_m.extend(m.radius_m).to_array(),
+                m.albedo,
+                m.illuminance.extend(m.phase_angle_rad).to_array(),
+            ),
+            None => ([0.0; 4], 0.0, [0.0; 4]),
         };
         let [nr, ng, nb] = NIGHT_SKY_RADIANCE;
+        let rotation = frame.night.celestial_to_body;
         Self {
             inv_view_proj: frame.view_proj.inverse().to_cols_array_2d(),
             camera: (-frame.planet.centre_m)
@@ -133,6 +162,9 @@ impl ViewUniform {
                 SKY_AMBIENT_SCALE,
                 froxel_angle_rad(frame.view_proj),
             ],
+            moon_light,
+            celestial: [rotation.x_axis, rotation.y_axis, rotation.z_axis]
+                .map(|column| column.extend(0.0).to_array()),
         }
     }
 }
@@ -278,7 +310,7 @@ impl Coefficients {
     }
 }
 
-/// Distinguishes [`FrameTargets`] instances so cached bind groups follow a resize.
+/// Distinguishes [`crate::FrameTargets`] instances so cached bind groups follow a resize.
 static TARGETS_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn next_targets_generation() -> u64 {
@@ -355,8 +387,6 @@ pub(crate) struct Layouts {
     multi_scattering: wgpu::PipelineLayout,
     sky_view: wgpu::PipelineLayout,
     aerial: wgpu::PipelineLayout,
-    pub(crate) lighting_inputs: wgpu::BindGroupLayout,
-    lighting: wgpu::PipelineLayout,
 }
 
 pub(crate) struct AtmospherePass {
@@ -382,13 +412,12 @@ pub(crate) struct AtmospherePass {
     out_sky_view: wgpu::BindGroup,
     out_aerial: wgpu::BindGroup,
     pipelines: LutPipelines,
-    lighting: wgpu::RenderPipeline,
-    pub(crate) lighting_inputs: Option<(u64, wgpu::BindGroup)>,
-    atmosphere_source: String,
-    lighting_source: String,
+    /// [`SkySh`] for the lighting's group 2 binding 6.
+    sky_sh: wgpu::Buffer,
 }
 
-fn sampled_entry(
+/// A LUT sampled with the filtering sampler of group 0.
+pub(crate) fn sampled_entry(
     binding: u32,
     dimension: wgpu::TextureViewDimension,
 ) -> wgpu::BindGroupLayoutEntry {
@@ -420,23 +449,6 @@ fn storage_entry(
     }
 }
 
-fn gbuffer_entry(binding: u32, depth: bool) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Texture {
-            sample_type: if depth {
-                wgpu::TextureSampleType::Depth
-            } else {
-                wgpu::TextureSampleType::Float { filterable: false }
-            },
-            view_dimension: wgpu::TextureViewDimension::D2,
-            multisampled: false,
-        },
-        count: None,
-    }
-}
-
 fn layouts(device: &wgpu::Device) -> Layouts {
     use wgpu::TextureViewDimension::{D2, D3};
     let shared = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -452,6 +464,17 @@ fn layouts(device: &wgpu::Device) -> Layouts {
             },
             sampled_entry(3, D2),
             sampled_entry(4, D2),
+            // The exposure buffer (D41), owned by the post pass.
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(size_of::<Exposure>() as u64),
+                },
+                count: None,
+            },
         ],
     });
     let output = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
@@ -478,22 +501,6 @@ fn layouts(device: &wgpu::Device) -> Layouts {
     let multi_scattering = pipeline("multiple scattering lut", &out_multi_scattering);
     let sky_view = pipeline("sky view lut", &out_sky_view);
     let aerial = pipeline("aerial perspective lut", &out_aerial);
-    let lighting_inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("lighting inputs"),
-        entries: &[
-            sampled_entry(0, D2),
-            sampled_entry(1, D2),
-            sampled_entry(2, D3),
-            gbuffer_entry(3, false),
-            gbuffer_entry(4, false),
-            gbuffer_entry(5, true),
-        ],
-    });
-    let lighting = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("lighting"),
-        bind_group_layouts: &[Some(&shared), None, Some(&lighting_inputs)],
-        immediate_size: 0,
-    });
     Layouts {
         shared,
         out_transmittance,
@@ -504,8 +511,6 @@ fn layouts(device: &wgpu::Device) -> Layouts {
         multi_scattering,
         sky_view,
         aerial,
-        lighting_inputs,
-        lighting,
     }
 }
 
@@ -550,24 +555,14 @@ fn lut_pipelines(
     }
 }
 
-fn lighting_pipeline(
-    device: &wgpu::Device,
-    layouts: &Layouts,
-    atmosphere_source: &str,
-    lighting_source: &str,
-) -> Result<wgpu::RenderPipeline, String> {
-    let source = format!("{atmosphere_source}\n{lighting_source}");
-    fullscreen_pipeline(
-        device,
-        &layouts.lighting,
-        "lighting.wgsl",
-        &source,
-        HDR_FORMAT,
-    )
-}
-
 impl AtmospherePass {
-    pub(crate) fn new(device: &wgpu::Device, _queue: &wgpu::Queue) -> Self {
+    /// The LUTs and their passes; `exposure` is the post pass's exposure buffer, bound in the
+    /// shared group 0 for every pass that writes the HDR target (D41).
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        exposure: &wgpu::Buffer,
+    ) -> Self {
         let atmosphere_uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("atmosphere uniform"),
             size: size_of::<AtmosphereUniform>() as u64,
@@ -632,6 +627,10 @@ impl AtmospherePass {
                         binding: 4,
                         resource: wgpu::BindingResource::TextureView(multi),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: exposure.as_entire_binding(),
+                    },
                 ],
             })
         };
@@ -687,8 +686,13 @@ impl AtmospherePass {
 
         let pipelines = lut_pipelines(device, &layouts, ATMOSPHERE_WGSL)
             .expect("the built in atmosphere shader must compile");
-        let lighting = lighting_pipeline(device, &layouts, ATMOSPHERE_WGSL, LIGHTING_WGSL)
-            .expect("the built in lighting shader must compile");
+        let sky_sh = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sky sh"),
+            contents: bytemuck::bytes_of(&SkySh {
+                coefficients: [[0.0; 4]; 9],
+            }),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
         Self {
             params: AtmosphereParams::default(),
             radius_m: 10_000.0,
@@ -707,11 +711,22 @@ impl AtmospherePass {
             out_sky_view,
             out_aerial,
             pipelines,
-            lighting,
-            lighting_inputs: None,
-            atmosphere_source: ATMOSPHERE_WGSL.to_owned(),
-            lighting_source: LIGHTING_WGSL.to_owned(),
+            sky_sh,
         }
+    }
+
+    /// The irradiance, sky view and aerial perspective LUTs, for the lighting's group 2.
+    pub(crate) fn lut_views(&self) -> (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView) {
+        (
+            &self.luts.irradiance.view,
+            &self.luts.sky_view.view,
+            &self.luts.aerial.view,
+        )
+    }
+
+    /// The [`SkySh`] buffer, for the lighting's group 2 binding 6.
+    pub(crate) fn sky_sh_buffer(&self) -> &wgpu::Buffer {
+        &self.sky_sh
     }
 }
 
@@ -817,85 +832,25 @@ impl AtmospherePass {
         pass.dispatch_workgroups(groups(AERIAL_SIZE, 8), groups(AERIAL_SIZE, 8), 1);
     }
 
-    pub(crate) fn encode_lighting(
+    /// The L2 SH projection of the sky view LUT into [`SkySh`], timed as `"sky sh"` (D39).
+    /// Interface commit: a no-op slot (todo, workstream T); the buffer holds zeros.
+    pub(crate) fn encode_sky_sh(
         &mut self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        targets: &FrameTargets,
-        timer: &mut GpuTimer,
+        _encoder: &mut wgpu::CommandEncoder,
+        _timer: &mut GpuTimer,
     ) {
-        profiling::scope!("lighting pass");
-        if self
-            .lighting_inputs
-            .as_ref()
-            .is_none_or(|(generation, _)| *generation != targets.generation)
-        {
-            let view = |binding, view| wgpu::BindGroupEntry {
-                binding,
-                resource: wgpu::BindingResource::TextureView(view),
-            };
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("lighting inputs"),
-                layout: &self.layouts.lighting_inputs,
-                entries: &[
-                    view(0, &self.luts.irradiance.view),
-                    view(1, &self.luts.sky_view.view),
-                    view(2, &self.luts.aerial.view),
-                    view(3, &targets.albedo),
-                    view(4, &targets.normal),
-                    view(5, &targets.depth),
-                ],
-            });
-            self.lighting_inputs = Some((targets.generation, group));
-        }
-        let Some((_, inputs)) = &self.lighting_inputs else {
-            return;
-        };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("lighting"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &targets.hdr,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: timer.render_writes("lighting"),
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.lighting);
-        pass.set_bind_group(0, &self.shared_full, &[]);
-        pass.set_bind_group(2, inputs, &[]);
-        pass.draw(0..3, 0..1);
     }
 
-    /// Rebuilds the LUT pipelines and the lighting pipeline (which includes atmosphere.wgsl) from
-    /// new source. All or nothing: on any error the previous pipelines stay.
+    /// Rebuilds the LUT pipelines from new `atmosphere.wgsl` source and recomputes the static
+    /// LUTs. All or nothing: on any error the previous pipelines stay. The lighting module,
+    /// which includes the file, is rebuilt by the caller ([`crate::FramePasses`]).
     pub(crate) fn reload_luts(
         &mut self,
         device: &wgpu::Device,
         source: &str,
     ) -> Result<(), String> {
-        let pipelines = lut_pipelines(device, &self.layouts, source)?;
-        let lighting = lighting_pipeline(device, &self.layouts, source, &self.lighting_source)?;
-        self.pipelines = pipelines;
-        self.lighting = lighting;
-        self.atmosphere_source = source.to_owned();
+        self.pipelines = lut_pipelines(device, &self.layouts, source)?;
         self.dirty = StaticLuts::Both;
-        Ok(())
-    }
-
-    pub(crate) fn reload_lighting(
-        &mut self,
-        device: &wgpu::Device,
-        source: &str,
-    ) -> Result<(), String> {
-        self.lighting = lighting_pipeline(device, &self.layouts, &self.atmosphere_source, source)?;
-        self.lighting_source = source.to_owned();
         Ok(())
     }
 }
@@ -907,8 +862,13 @@ pub(crate) mod tests {
     use vx_core::{Budgets, Projection};
 
     use super::*;
+    use crate::ao::AoPass;
+    use crate::lighting::{LightResources, LightingPass, lighting_source};
     use crate::post::PostPass;
-    use crate::{GpuTimings, MoonLight, PlanetView, SunLight};
+    use crate::shadow::ShadowPass;
+    use crate::stars::StarBuffer;
+    use crate::water::WaterPass;
+    use crate::{FrameTargets, GpuTimings, MoonLight, PlanetView, SunLight};
 
     /// Size in bytes and member offsets of a struct declared in WGSL, from naga's front end.
     pub(crate) fn wgsl_struct_layout(source: &str, name: &str) -> (u32, Vec<u32>) {
@@ -929,7 +889,7 @@ pub(crate) mod tests {
 
     #[test]
     fn uniform_layouts_match_the_wgsl() {
-        let lighting = format!("{ATMOSPHERE_WGSL}\n{LIGHTING_WGSL}");
+        let lighting = lighting_source();
         for source in [ATMOSPHERE_WGSL, lighting.as_str()] {
             let (size, offsets) = wgsl_struct_layout(source, "Atmosphere");
             assert_eq!(size as usize, size_of::<AtmosphereUniform>());
@@ -956,9 +916,14 @@ pub(crate) mod tests {
                     std::mem::offset_of!(ViewUniform, moon),
                     std::mem::offset_of!(ViewUniform, night),
                     std::mem::offset_of!(ViewUniform, params),
+                    std::mem::offset_of!(ViewUniform, moon_light),
+                    std::mem::offset_of!(ViewUniform, celestial),
                 ]
                 .map(|o| o as u32)
             );
+            let (size, offsets) = wgsl_struct_layout(source, "SkySh");
+            assert_eq!(size as usize, size_of::<SkySh>());
+            assert_eq!(offsets, [std::mem::offset_of!(SkySh, coefficients) as u32]);
         }
     }
 
@@ -1174,9 +1139,32 @@ pub(crate) mod tests {
             },
             moon: None,
             water: crate::WaterView::default(),
-            exposure_ev: 0.0,
+            shadow: None,
+            night: crate::NightView::default(),
+            exposure: crate::ExposureControl::Fixed { ev: 0.0 },
             egui: None,
         }
+    }
+
+    #[test]
+    fn the_view_uniform_carries_the_moonlight_and_the_sky_rotation() {
+        let mut frame = frame_input(10_000.0, 30.0, Vec3::Y, Vec3::X, 64, 64);
+        let rotation = glam::Mat3::from_cols(Vec3::Z, Vec3::X, Vec3::Y);
+        frame.night = crate::NightView {
+            celestial_to_body: rotation,
+        };
+        frame.moon = Some(MoonLight {
+            centre_m: Vec3::new(1.0e6, 0.0, 0.0),
+            radius_m: 1.0e5,
+            albedo: 0.12,
+            illuminance: Vec3::splat(2.2e-5),
+            phase_angle_rad: 0.5,
+        });
+        let view = ViewUniform::new(&frame, 64, 64);
+        assert_eq!(view.moon_light, [2.2e-5, 2.2e-5, 2.2e-5, 0.5]);
+        assert_eq!(view.celestial[0], [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(view.celestial[2], [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(view.night[3], 0.12);
     }
 
     fn sun_at_elevation(elevation_deg: f32) -> Vec3 {
@@ -1223,7 +1211,8 @@ pub(crate) mod tests {
             return;
         };
         let radius_m = 10_000.0_f32;
-        let mut pass = AtmospherePass::new(&device, &queue);
+        let post = PostPass::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let mut pass = AtmospherePass::new(&device, &queue, post.exposure_buffer());
         pass.set_params(&AtmosphereParams::default(), f64::from(radius_m));
 
         let noon = frame_input(radius_m, 2.0, Vec3::Y, Vec3::X, 64, 64);
@@ -1354,7 +1343,8 @@ pub(crate) mod tests {
             eprintln!("no GPU adapter available, skipping atmosphere_luts_across_the_radius_range");
             return;
         };
-        let mut pass = AtmospherePass::new(&device, &queue);
+        let post = PostPass::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let mut pass = AtmospherePass::new(&device, &queue, post.exposure_buffer());
         let [tw, th] = TRANSMITTANCE_SIZE.map(|x| x as usize);
         for radius_m in [1_000.0_f32, 50_000.0, 6_371_000.0] {
             pass.set_params(&AtmosphereParams::default(), f64::from(radius_m));
@@ -1513,11 +1503,18 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
         Sky,
     }
 
+    /// The atmosphere, the lighting and the tonemap over a test scene's G-buffer; the shadow,
+    /// AO, water and star resources are the lighting's group 3 inputs, none of them drawn.
     pub(crate) struct Harness {
         pub device: wgpu::Device,
         pub queue: wgpu::Queue,
         pub atmosphere: AtmospherePass,
+        pub lighting: LightingPass,
         post: PostPass,
+        shadow: ShadowPass,
+        ao: AoPass,
+        water: WaterPass,
+        stars: StarBuffer,
         pub timer: GpuTimer,
         targets: FrameTargets,
         display: wgpu::TextureView,
@@ -1531,8 +1528,13 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
     impl Harness {
         pub(crate) fn new(width: u32, height: u32) -> Option<Self> {
             let (device, queue) = headless_device(wgpu::Features::TIMESTAMP_QUERY)?;
-            let atmosphere = AtmospherePass::new(&device, &queue);
             let post = PostPass::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+            let atmosphere = AtmospherePass::new(&device, &queue, post.exposure_buffer());
+            let lighting = LightingPass::new(&device, &atmosphere);
+            let water = WaterPass::new(&device, &queue, &atmosphere, &lighting);
+            let shadow = ShadowPass::new(&device);
+            let ao = AoPass::new(&device, &queue);
+            let stars = StarBuffer::new(&device);
             let timer = GpuTimer::new(&device, &queue);
             let targets = FrameTargets::new(&device, width, height);
             let display = device
@@ -1619,7 +1621,12 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
                 device,
                 queue,
                 atmosphere,
+                lighting,
                 post,
+                shadow,
+                ao,
+                water,
+                stars,
                 timer,
                 targets,
                 display,
@@ -1695,10 +1702,17 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
                 pass.draw(0..3, 0..1);
             }
             self.atmosphere.encode_luts(&mut encoder, &mut self.timer);
-            self.atmosphere.encode_lighting(
+            self.lighting.encode(
                 &self.device,
                 &mut encoder,
                 &self.targets,
+                &self.atmosphere,
+                &LightResources {
+                    shadow: &self.shadow,
+                    ao: &self.ao,
+                    water: &self.water,
+                    stars: &self.stars,
+                },
                 &mut self.timer,
             );
             self.post.encode_tonemap(
@@ -1957,11 +1971,12 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
         for (name, frame, surface, static_luts) in &scenes {
             let m = measure(&mut h, frame, *surface, 30, *static_luts);
             assert!(!m.passes.is_empty(), "timings for {name}");
+            // The per frame passes encoded today; "sky sh" joins them with workstream T.
             assert!(
-                GpuTimings::SKY_AND_LIGHTING_PASSES
+                ["sky view lut", "aerial perspective lut", "lighting"]
                     .iter()
-                    .skip(2)
-                    .all(|p| m.passes.iter().any(|(n, _)| n == p)),
+                    .all(|p| GpuTimings::SKY_AND_LIGHTING_PASSES.contains(p)
+                        && m.passes.iter().any(|(n, _)| n == p)),
                 "every per frame sky pass is timed: {:?}",
                 m.passes
             );
@@ -2000,18 +2015,16 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
         assert!(h.atmosphere.reload_luts(&h.device, "fn broken(").is_err());
         let missing_entry = ATMOSPHERE_WGSL.replace("fn sky_view(", "fn sky_view_renamed(");
         assert!(h.atmosphere.reload_luts(&h.device, &missing_entry).is_err());
-        assert!(
-            h.atmosphere
-                .reload_lighting(&h.device, "@fragment fn fs_main() -> nope {}")
-                .is_err()
-        );
+        let device = h.device.clone();
+        let mut lighting = |file: &str, source: &str| h.lighting.reload(&device, file, source);
+        assert!(lighting("lighting.wgsl", "@fragment fn fs_main() -> nope {}").is_err());
+        let no_hook = crate::stars::NIGHT_WGSL.replace("fn moon_light(", "fn moon_light_gone(");
+        assert!(lighting("night.wgsl", &no_hook).is_err());
+        assert!(lighting("shadow_sample.wgsl", "fn broken(").is_err());
+        assert!(lighting("lighting.wgsl", crate::lighting::LIGHTING_WGSL).is_ok());
+        assert!(lighting("night.wgsl", crate::stars::NIGHT_WGSL).is_ok());
         assert!(h.post.reload(&h.device, "garbage").is_err());
         assert!(h.atmosphere.reload_luts(&h.device, ATMOSPHERE_WGSL).is_ok());
-        assert!(
-            h.atmosphere
-                .reload_lighting(&h.device, LIGHTING_WGSL)
-                .is_ok()
-        );
         assert!(h.post.reload(&h.device, crate::post::TONEMAP_WGSL).is_ok());
         let frame = ground_view(h.width, h.height, 40.0, Vec3::new(1.0, 0.3, 0.0));
         h.render(&frame, Surface::Sphere);
@@ -2041,6 +2054,8 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
             centre_m: Vec3::new(3.0e8, 1.2e8, 1.0e8),
             radius_m: 1.7e6,
             albedo: 0.12,
+            illuminance: Vec3::splat(2.2e-5),
+            phase_angle_rad: 0.0,
         };
         let mut night = ground_view(w, hh, -25.0, Vec3::new(1.0, 0.25, 0.4));
         night.moon = Some(moon);

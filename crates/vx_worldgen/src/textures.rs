@@ -54,6 +54,27 @@ pub fn material_textures(seed: u64, size: u32) -> MaterialTextureSet {
     MaterialTextureSet { size, layers }
 }
 
+/// GGX roughness per material id for the lighting pass (D39), one per texture layer: rock 0.8,
+/// soil 0.9, grass 0.85, sand 0.7, snow 0.55, ice 0.15, gravel 0.8, basalt 0.65, dry grass 0.85,
+/// tundra 0.9, red rock 0.8, mud 0.45, and 1.0 for air, which is never a surface.
+pub fn material_roughness() -> [f32; Material::COUNT] {
+    std::array::from_fn(|id| match Material(id as u8) {
+        Material::ROCK => 0.8,
+        Material::SOIL => 0.9,
+        Material::GRASS => 0.85,
+        Material::SAND => 0.7,
+        Material::SNOW => 0.55,
+        Material::ICE => 0.15,
+        Material::GRAVEL => 0.8,
+        Material::BASALT => 0.65,
+        Material::DRY_GRASS => 0.85,
+        Material::TUNDRA => 0.9,
+        Material::RED_ROCK => 0.8,
+        Material::MUD => 0.45,
+        _ => 1.0,
+    })
+}
+
 /// Colour recipe of one material, sRGB 0 to 255 per channel.
 #[derive(Clone, Copy)]
 struct Recipe {
@@ -499,6 +520,18 @@ mod tests {
         let d =
             std::thread::scope(|scope| scope.spawn(|| material_textures(42, 64)).join().unwrap());
         assert_eq!(a, d);
+    }
+
+    #[test]
+    fn roughness_follows_the_d39_table() {
+        let r = material_roughness();
+        assert_eq!(r.len(), material_textures(1, 8).layers.len());
+        assert!(r.iter().all(|&v| v > 0.0 && v <= 1.0));
+        assert_eq!(r[usize::from(Material::ICE.0)], 0.15);
+        assert_eq!(r[usize::from(Material::GRASS.0)], 0.85);
+        assert_eq!(r[usize::from(Material::MUD.0)], 0.45);
+        assert_eq!(r[usize::from(Material::AIR.0)], 1.0);
+        assert!(r[usize::from(Material::SNOW.0)] < r[usize::from(Material::ROCK.0)]);
     }
 
     #[test]

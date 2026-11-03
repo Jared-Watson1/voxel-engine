@@ -15,7 +15,7 @@ use vx_universe::SystemConfig;
 use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
 use vx_worldgen::{
     AtlasProgress, AtlasReport, AtlasStage, AtlasStats, PlanetAtlas, PlanetSampler, RiverTile,
-    material_textures, river_tiles,
+    material_roughness, material_textures, river_tiles,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -397,6 +397,15 @@ impl Running {
                 pools: Default::default(),
             },
         )?;
+        for (flag, set) in [
+            ("--no-shadows", args.no_shadows),
+            ("--no-ao", args.no_ao),
+            ("--no-bloom", args.no_bloom),
+        ] {
+            if set {
+                tracing::info!("{flag}: that M4 pass is not built yet, so the frame is unchanged");
+            }
+        }
 
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -717,6 +726,10 @@ impl Running {
             .as_ref()
             .map_or_else(vx_render::SunLight::default, Sky::sun_light);
         let moon = self.sky.as_ref().and_then(|sky| sky.moon_light(camera_m));
+        let night = self
+            .sky
+            .as_ref()
+            .map_or_else(vx_render::NightView::default, Sky::night_view);
         sections.draw_list_ms = ms_since(draw_list_start);
         let render_start = Instant::now();
         let rendered = {
@@ -728,7 +741,7 @@ impl Running {
                 sun,
                 moon,
                 water: vx_render::WaterView {
-                    enabled: self.world.is_some(),
+                    enabled: self.world.is_some() && !args.no_water,
                     // Wrapped in f64 to the wave pattern's own period, so the f32 stays exact
                     // and the pattern never jumps.
                     time_s: self.sky.as_ref().map_or(0.0, |s| {
@@ -739,7 +752,13 @@ impl Running {
                         .as_ref()
                         .map(|w| camera_m.length() - w.planet().radius_m()),
                 },
-                exposure_ev: self.exposure_ev,
+                // The cascades, the auto exposure and the stars arrive with the M4 workstreams;
+                // until then the frame is the M3 frame.
+                shadow: None,
+                night,
+                exposure: vx_render::ExposureControl::Fixed {
+                    ev: self.exposure_ev,
+                },
                 egui: Some(EguiFrame {
                     primitives: &primitives,
                     textures_delta: full_output.textures_delta,
@@ -1287,6 +1306,7 @@ impl Running {
         }
         if let Some(mut old) = self.world.take() {
             if old.config_matches(&config) && *old.planet() == planet {
+                old.set_lighting(config.lighting);
                 self.world = Some(old);
                 return;
             }
@@ -1685,6 +1705,7 @@ fn spawn_startup(
                 let textures = MaterialTextures {
                     size: generated.size,
                     layers: generated.layers,
+                    roughness: material_roughness().to_vec(),
                 }
                 .prepare()?;
                 progress.set(AtlasStage::Plates, 0);

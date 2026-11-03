@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use glam::DVec3;
 use vx_core::{Budgets, CHUNK_SIZE, PlanetParams, WorldConfig, WorldPos};
-use vx_voxel::{Chunk, ChunkKey, ChunkStore, Face, mesh_chunk_lod, transition_slab};
-use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler, river_tiles};
+use vx_voxel::{Chunk, ChunkKey, ChunkStore, Face, transition_slab};
+use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler, mesh_surface_chunk, river_tiles};
 
 const USAGE: &str = "\
 vx_tools: Voxel Engine headless tools
@@ -28,7 +28,7 @@ Generates and meshes surface chunks of the default planet on one thread and prin
 (0, 3 and 6 unless --level picks one) and per height cache state (cold: the cache is cleared before
 each chunk; warm: the same chunk again), the median and p95 of generate (fill_chunk), the six
 transition slabs (transition_slab and fill_block, none at level 0 and none on faces saturated at
-the distance clamp), meshing with transition cells (mesh_chunk_lod)
+the distance clamp), meshing with transition cells and the biome blend (mesh_surface_chunk)
 and their total, against the 4 ms budget. Also times the classification of all air and all rock
 chunks, classify per call around the surface at levels 0, 3, 6, 9 and 13 (the octree's shell
 test, a BENCH-CLASSIFY line each) and the compression of a surface chunk. --faces prints, per chunk with a cold cache, the
@@ -446,7 +446,8 @@ fn measure(
         Some(slab)
     });
     let t2 = Instant::now();
-    let mesh = mesh_chunk_lod(&chunk, &slabs);
+    // The game's mesh call, the biome blend (D45) included.
+    let mesh = mesh_surface_chunk(sampler, &chunk, &slabs);
     let t3 = Instant::now();
     out.generate.push(ms(t1 - t0));
     out.slabs.push(ms(t2 - t1));

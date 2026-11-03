@@ -4,9 +4,11 @@
 //! M2 sampled a planet (D21): seeded fBm of the unit direction on a per level cube sphere grid,
 //! plus 3D detail noise, with materials by altitude, depth and slope against the radial up. M3
 //! adds the planet atlas (D31) as the base of the node function (D32), rivers (D33) and the biome
-//! materials (D34).
+//! materials (D34); M4 the biome border blend at mesh time (D45, [`mesh_surface_chunk`]) and the
+//! material roughness table (D39).
 
 pub mod atlas;
+mod blend;
 mod cache;
 mod cubemap;
 mod height;
@@ -20,10 +22,11 @@ pub use atlas::{
     ATLAS_VERSION, AtlasChannel, AtlasKey, AtlasProgress, AtlasReport, AtlasSample, AtlasStage,
     AtlasStats, Biome, PlanetAtlas, River, RiverPoint, RiverSegment,
 };
+pub use blend::mesh_surface_chunk;
 pub use cache::HeightCacheStats;
 pub use planet::{ChunkClass, PlanetSampler};
 pub use rivers::{RiverTile, RiverVertex, river_tiles};
-pub use textures::{MaterialTextureSet, material_textures};
+pub use textures::{MaterialTextureSet, material_roughness, material_textures};
 
 #[cfg(test)]
 mod tests {

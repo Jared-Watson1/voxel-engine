@@ -82,6 +82,39 @@ pub(crate) struct VisibleEntry {
 
 const _: () = assert!(size_of::<VisibleEntry>() == 8);
 
+/// Matches `struct CullView` in `terrain_cull.wgsl`: one view the cull pass tests the chunks
+/// against, bound at a dynamic offset so the one pipeline serves the main view (slot 0) and each
+/// shadow cascade (D37).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct CullView {
+    /// Frustum planes as (normal, distance), inside positive ([`frustum_planes`]).
+    pub planes: [[f32; 4]; 6],
+    /// x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. yzw: 0.
+    pub flags: [u32; 4],
+}
+
+const _: () = assert!(size_of::<CullView>() == 112);
+
+impl CullView {
+    /// The view of `planes`, with the horizon test when `horizon` is set.
+    pub(crate) fn new(planes: [[f32; 4]; 6], horizon: bool) -> Self {
+        Self {
+            planes,
+            flags: [u32::from(horizon), 0, 0, 0],
+        }
+    }
+}
+
+/// Byte distance between two views in the view buffer: the largest
+/// `min_uniform_buffer_offset_alignment` a device may require (the WebGPU default).
+pub(crate) const CULL_VIEW_STRIDE: u64 = 256;
+const _: () = assert!(CULL_VIEW_STRIDE >= size_of::<CullView>() as u64);
+/// Views the buffer holds: the main view and one per shadow cascade.
+pub(crate) const CULL_VIEWS: u64 = 1 + vx_core::shadow::MAX_CASCADES as u64;
+/// Slot of the main view.
+pub(crate) const MAIN_VIEW: u32 = 0;
+
 /// Frustum planes as (normal, distance) with the inside positive, extracted from the clip matrix
 /// (Gribb and Hartmann 2001, "Fast Extraction of Viewing Frustum Planes from the World-View-
 /// Projection Matrix"). With reverse-Z and an infinite far plane (D4) the clip condition
@@ -269,6 +302,9 @@ pub(crate) struct CullPass {
     counters: wgpu::Buffer,
     visible: wgpu::Buffer,
     compacted: wgpu::Buffer,
+    /// [`CULL_VIEWS`] views at [`CULL_VIEW_STRIDE`], bound at group 1 binding 1 with a dynamic
+    /// offset.
+    views: wgpu::Buffer,
     shared_bind_group: wgpu::BindGroup,
     counters_bind_group: wgpu::BindGroup,
     compact_bind_group: wgpu::BindGroup,
@@ -316,7 +352,19 @@ impl CullPass {
         });
         let counters_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain cull counters"),
-            entries: &[storage_entry(0, false)],
+            entries: &[
+                storage_entry(0, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<CullView>() as u64),
+                    },
+                    count: None,
+                },
+            ],
         });
         let compact_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain compact"),
@@ -369,15 +417,31 @@ impl CullPass {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let views = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain cull views"),
+            size: CULL_VIEWS * CULL_VIEW_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let shared_bind_group =
             shared_bind_group(device, &shared_layout, uniform, chunk_table, &visible);
         let counters_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain cull counters"),
             layout: &counters_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: counters.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: counters.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &views,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(size_of::<CullView>() as u64),
+                    }),
+                },
+            ],
         });
         let compact_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("terrain compact"),
@@ -402,11 +466,23 @@ impl CullPass {
             counters,
             visible,
             compacted,
+            views,
             shared_bind_group,
             counters_bind_group,
             compact_bind_group,
             readback: ReadbackRing::new(device),
         }
+    }
+
+    /// Queues `view` into slot `index` of the view buffer ([`MAIN_VIEW`] for the camera, one per
+    /// shadow cascade after it); lands before the frame's commands.
+    pub(crate) fn write_view(&self, queue: &wgpu::Queue, index: u32, view: &CullView) {
+        debug_assert!(u64::from(index) < CULL_VIEWS);
+        queue.write_buffer(
+            &self.views,
+            u64::from(index) * CULL_VIEW_STRIDE,
+            bytemuck::bytes_of(view),
+        );
     }
 
     /// Rebuilds the bind group that references the chunk table after the table buffer grew.
@@ -455,7 +531,9 @@ impl CullPass {
         queue.write_buffer(&self.counters, 0, bytemuck::bytes_of(&Counters::RESET));
     }
 
-    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, slot_count: u32) {
+    /// Culls the chunk table against view slot `view` (written by [`CullPass::write_view`]) and
+    /// compacts the visible indices.
+    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, slot_count: u32, view: u32) {
         profiling::scope!("terrain cull");
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -464,7 +542,8 @@ impl CullPass {
             });
             pass.set_pipeline(&self.cull_pipeline);
             pass.set_bind_group(0, &self.shared_bind_group, &[]);
-            pass.set_bind_group(1, &self.counters_bind_group, &[]);
+            let offset = u64::from(view) * CULL_VIEW_STRIDE;
+            pass.set_bind_group(1, &self.counters_bind_group, &[offset as u32]);
             pass.dispatch_workgroups(slot_count.div_ceil(CULL_WORKGROUP_SIZE), 1, 1);
         }
         {
@@ -715,6 +794,23 @@ mod tests {
         assert!(!horizon_hidden(centre, 25_000.0, behind.0, behind.1));
         let at_camera = (Vec3::splat(-1.0), Vec3::splat(1.0));
         assert!(!horizon_hidden(centre, 10_000.0, at_camera.0, at_camera.1));
+    }
+
+    #[test]
+    fn cull_view_layout_matches_the_wgsl() {
+        let (size, offsets) = crate::atmosphere::tests::wgsl_struct_layout(CULL_WGSL, "CullView");
+        assert_eq!(size as usize, size_of::<CullView>());
+        assert_eq!(
+            offsets,
+            [
+                std::mem::offset_of!(CullView, planes),
+                std::mem::offset_of!(CullView, flags),
+            ]
+            .map(|o| o as u32)
+        );
+        let main = CullView::new(planes(), true);
+        assert_eq!(main.flags, [1, 0, 0, 0]);
+        assert_eq!(CullView::new(planes(), false).flags[0], 0);
     }
 
     #[test]

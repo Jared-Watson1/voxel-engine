@@ -12,9 +12,11 @@
 // centre relative to the camera (D4). Every LUT is radiance or irradiance per unit of sun
 // illuminance above the atmosphere; the lighting pass multiplies by the sun's illuminance.
 //
-// `lighting.wgsl` is compiled appended to this file, so the structs, bindings of group 0 and the
-// LUT parameterisations below are shared by both modules and cannot drift apart. Layouts match
-// `AtmosphereUniform` and `ViewUniform` in `crates/vx_render/src/atmosphere.rs`.
+// The lighting module is this file followed by `shadow_sample.wgsl`, `ao_sample.wgsl`,
+// `night.wgsl`, `water.wgsl` and `lighting.wgsl` (`crates/vx_render/src/lighting.rs`), so the
+// structs, bindings of group 0 and the LUT parameterisations below are shared by both modules and
+// cannot drift apart. Layouts match `AtmosphereUniform`, `ViewUniform` and `SkySh` in
+// `crates/vx_render/src/atmosphere.rs` and `Exposure` in `crates/vx_render/src/post.rs`.
 
 struct Atmosphere {
     // x: ground (bottom) radius. y: top radius. z: Mie asymmetry g. w: aerial perspective range.
@@ -46,6 +48,30 @@ struct View {
     night: vec4<f32>,
     // x, y: render target size in pixels. z: sky ambient scale. w: angular size of a froxel.
     params: vec4<f32>,
+    // rgb: the moon's illuminance at the planet above the atmosphere by its phase, in the units
+    // of `sun_illuminance` (D43). w: phase angle in radians, 0 at full moon.
+    moon_light: vec4<f32>,
+    // The rotation from celestial (system) axes to body fixed axes, as three columns: a star's
+    // celestial direction `d` is `celestial * d` in body fixed axes, and a body fixed ray `r` is
+    // `r * celestial` in celestial axes (D43).
+    celestial: mat3x3<f32>,
+};
+
+// Automatic exposure (D41), written by the exposure pass and read by every pass that writes the
+// HDR target: `pre` is the scale the lighting of this frame multiplies its radiance by (the
+// exposure of the frame before), `ev` the adapted exposure in stops, `target_ev` the metered one,
+// `histogram` the 256 bins of log luminance.
+struct Exposure {
+    pre: f32,
+    ev: f32,
+    target_ev: f32,
+    histogram: array<u32, 256>,
+};
+
+// The sky's irradiance shape as nine L2 spherical harmonic coefficients (rgb, w unused), projected
+// from the sky view LUT each frame (D39).
+struct SkySh {
+    coefficients: array<vec4<f32>, 9>,
 };
 
 const PI: f32 = 3.14159265358979;
@@ -71,6 +97,7 @@ const SEGMENT_SAMPLE: f32 = 0.3;
 @group(0) @binding(2) var lut_sampler: sampler;
 @group(0) @binding(3) var transmittance_lut: texture_2d<f32>;
 @group(0) @binding(4) var multi_scattering_lut: texture_2d<f32>;
+@group(0) @binding(5) var<storage, read> exposure: Exposure;
 
 @group(1) @binding(0) var transmittance_out: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(1) var multi_scattering_out: texture_storage_2d<rgba16float, write>;

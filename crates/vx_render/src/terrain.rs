@@ -18,7 +18,9 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use vx_core::PackedVertex;
 
-use crate::cull::{CHUNK_MASK_SHIFT, CullPass, FLAG_VISIBLE, MAX_SLOTS, frustum_planes};
+use crate::cull::{
+    CHUNK_MASK_SHIFT, CullPass, CullView, FLAG_VISIBLE, MAIN_VIEW, MAX_SLOTS, frustum_planes,
+};
 use crate::materials::MaterialArray;
 use crate::pool::{Range, RangeAllocator};
 use crate::{
@@ -39,7 +41,8 @@ pub struct FrameUniform {
     /// Projection times the rotation only view matrix.
     pub view_proj: [[f32; 4]; 4],
     /// Frustum planes as (normal, distance), inside positive; the sixth always passes because the
-    /// far plane is at infinity.
+    /// far plane is at infinity. The cull pass reads them from the main view's `CullView`, which
+    /// is written from these.
     pub planes: [[f32; 4]; 6],
     /// xyz: camera position relative to the render origin. w: material tile length.
     pub camera_offset_m: [f32; 4],
@@ -499,6 +502,8 @@ impl TerrainPass {
             slot_count as u32,
         );
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
+        self.cull
+            .write_view(queue, MAIN_VIEW, &CullView::new(uniform.planes, true));
         self.cull.reset_counters(queue);
         self.slot_count_this_frame = slot_count as u32;
     }
@@ -529,7 +534,8 @@ impl TerrainPass {
     }
 
     pub(crate) fn encode_cull(&self, encoder: &mut wgpu::CommandEncoder) {
-        self.cull.encode(encoder, self.slot_count_this_frame);
+        self.cull
+            .encode(encoder, self.slot_count_this_frame, MAIN_VIEW);
     }
 
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass) {

@@ -15,9 +15,26 @@ impl Budgets {
     pub const MAIN_THREAD_MS: f64 = 3.0;
     /// GPU time for the terrain pass.
     pub const TERRAIN_DRAW_MS: f64 = 6.0;
-    /// GPU time for the atmosphere LUTs, the lighting pass and the sky (design document: atmosphere
-    /// and sky under 1.5 ms).
-    pub const SKY_AND_LIGHTING_MS: f64 = 1.5;
+    /// GPU time of the cull and compaction of the main view at 1080p and 600 km (D46): 0.7 ms at
+    /// 10 km in M2, about 1.7 ms derived from the M3 stand at 600 km; measured directly from M4.
+    pub const CULL_MS: f64 = 1.75;
+    /// GPU time of the sun's shadow cascades per frame, mean and p95, including their per view
+    /// culls and the far shadow pass (D37, D38, D46; estimated 1.0 ms, peak 1.2 ms).
+    pub const SHADOW_MS: f64 = 1.5;
+    /// GPU time of the half resolution ambient occlusion with its prefilter and denoise (D40,
+    /// D46; estimated 0.55 ms).
+    pub const AO_MS: f64 = 0.7;
+    /// GPU time of the atmosphere LUTs, the sky SH projection and the lighting pass without the
+    /// water share (D46; supersedes the 1.5 ms of D25 and the design document, since the
+    /// lighting pass gains the shadow lookup, GGX, the directional ambient, AO, the moon and the
+    /// stars).
+    pub const SKY_AND_LIGHTING_MS: f64 = 1.9;
+    /// GPU time of the bloom pyramid, the exposure histogram and the tonemap (D41, D46; estimated
+    /// 0.45, 0.05 and 0.25 ms).
+    pub const POST_MS: f64 = 0.75;
+    /// GPU time of sky and post together, the roadmap's M4 exit: [`Budgets::SKY_AND_LIGHTING_MS`]
+    /// plus [`Budgets::POST_MS`] (2.65 ms) under this in every run (D46).
+    pub const SKY_AND_POST_MS: f64 = 3.0;
     /// GPU time of the river depth and water passes at 1080p (D33). Measured 2026-10-28 on the
     /// M1: 0.45 ms at a shore, 0.5 ms from orbit, 1.0 to 1.2 ms when water fills the screen from
     /// a few hundred metres (the pass floor is a 0.2 ms copy plus 0.5 ms of detection), so the
@@ -46,11 +63,32 @@ impl Budgets {
     /// this by design (a 2560x1440 one needs 118 MB), which the overlay and the debug check then
     /// report.
     pub const GPU_FRAME_TARGET_BYTES: usize = 72_000_000;
+    /// Every frame resource of M4 in VRAM at 1080p (D46): the G-buffer, depth, river depth and
+    /// HDR targets (58.1 MB once `hdr_water` is gone), the shadow array (33.6 MB), the far
+    /// shadow and elevation maps (6.3 MB), the AO depth mips and targets (3.8 MB), the bloom
+    /// chains (11.0 MB), the LUTs, water level map, wave pattern and star buckets (14.5 MB) and
+    /// the river pools (50.3 MB), 177.6 MB nominal, with room for the 45 MB more of screen
+    /// targets at 1440p. Terrain pools and textures stay under [`Budgets::GPU_TERRAIN_BYTES`].
+    pub const GPU_FRAME_RESOURCES_BYTES: usize = 256_000_000;
     /// Mesh bytes copied to the GPU per frame; the upload stage stops for the frame once reached.
     pub const UPLOAD_BYTES_PER_FRAME: usize = 4_000_000;
     /// Terrain triangles on screen after culling.
     pub const TERRAIN_TRIANGLES_ON_SCREEN: u64 = 3_000_000;
 }
+
+// The D46 table: sky and post fit the roadmap's exit, and the GPU passes fit a 60 Hz frame.
+const _: () = assert!(Budgets::SKY_AND_LIGHTING_MS + Budgets::POST_MS <= Budgets::SKY_AND_POST_MS);
+const _: () = assert!(
+    Budgets::CULL_MS
+        + Budgets::SHADOW_MS
+        + Budgets::TERRAIN_DRAW_MS
+        + Budgets::AO_MS
+        + Budgets::SKY_AND_LIGHTING_MS
+        + Budgets::WATER_MS
+        + Budgets::POST_MS
+        <= Budgets::FRAME_MS
+);
+const _: () = assert!(Budgets::GPU_FRAME_TARGET_BYTES <= Budgets::GPU_FRAME_RESOURCES_BYTES);
 
 /// One measured value against its budget, for the overlay and the debug checks.
 #[derive(Debug, Clone, Copy, PartialEq)]
