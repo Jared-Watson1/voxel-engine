@@ -249,43 +249,27 @@ const AIR_MARCH_STEPS: f32 = 8.0;
 // atmosphere the froxels start at the camera. The terms that depend only on the camera come from
 // the CPU (`water.air`).
 fn air_path(uv: vec2<f32>, dir: vec3<f32>, distance: f32) -> AirPath {
-    let range = atmosphere.radii.w;
-    var froxel_weight = 1.0;
+    var lut_weight = 1.0;
     var along = distance;
     let camera = lift_above_view_ground(frame.camera.xyz);
     var entry = 0.0;
     if water.air.x < 0.5 {
-        let atmosphere_radius_rad = water.air.y;
-        froxel_weight = smoothstep(MARCH_BELOW_RAD, LUTS_ABOVE_RAD, atmosphere_radius_rad);
+        lut_weight = smoothstep(MARCH_BELOW_RAD, LUTS_ABOVE_RAD, water.air.y);
         entry = max(distance_to_atmosphere(camera, dir), 0.0);
         along = distance - entry;
-        let from_centre = acos(clamp(-dot(dir, water.sky_up.xyz), -1.0, 1.0));
-        let margin = (atmosphere_radius_rad - from_centre) / max(frame.params.w, 1.0e-4);
-        froxel_weight *= smoothstep(1.0, 2.0, margin);
     }
-    froxel_weight *= 1.0 - smoothstep(0.9 * range, range, along);
-    let march_weight = 1.0 - froxel_weight;
-    var froxel = vec4<f32>(0.0);
-    if froxel_weight > 0.0 {
-        let w = sqrt(max(along, 0.0) / range);
-        let slice = w * AERIAL_SIZE;
-        var fade = 1.0;
-        var w_lookup = w;
-        if slice < 0.5 {
-            fade = clamp(slice * 2.0, 0.0, 1.0);
-            w_lookup = 0.5 / AERIAL_SIZE;
-        }
-        froxel = textureSampleLevel(aerial_lut, lut_sampler, vec3<f32>(uv, w_lookup), 0.0) * fade;
-    }
+    // The froxels (rgb with the lights' illuminance) and the march's share, as for terrain
+    // (`aerial_froxel` in atmosphere.wgsl, D44).
+    let froxel = aerial_froxel(aerial_lut, uv, dir, distance, lut_weight);
+    let march_weight = froxel.march_weight;
     var out: AirPath;
-    out.transmittance = vec3<f32>(1.0 - froxel.a);
-    out.luminance = froxel.rgb;
+    out.transmittance = froxel.transmittance;
+    out.luminance = froxel.value.rgb;
     if march_weight > 0.0 && along > 0.0 {
         let march = integrate_scattering(camera + entry * dir, dir, frame.sun_direction.xyz, along, AIR_MARCH_STEPS, entry == 0.0, false, true, false, view_ground_radius());
         out.transmittance = mix(out.transmittance, march.transmittance, march_weight);
-        out.luminance = mix(out.luminance, march.luminance, march_weight);
+        out.luminance = mix(out.luminance, march.luminance * frame.sun_illuminance.rgb, march_weight);
     }
-    out.luminance *= frame.sun_illuminance.rgb;
     return out;
 }
 

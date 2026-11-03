@@ -17,8 +17,9 @@
 // The lighting module is this file followed by `shadow_sample.wgsl`, `ao_sample.wgsl`,
 // `night.wgsl`, `water.wgsl` and `lighting.wgsl` (`crates/vx_render/src/lighting.rs`), so the
 // structs, bindings of group 0 and the LUT parameterisations below are shared by both modules and
-// cannot drift apart. Layouts match `AtmosphereUniform`, `ViewUniform`, `SkySh` and `SkyFrame`
-// in `crates/vx_render/src/atmosphere.rs` and `Exposure` in `crates/vx_render/src/post.rs`.
+// cannot drift apart. Layouts match `AtmosphereUniform`, `ViewUniform`, `SkySh` and
+// `AtmosphereFrame` in `crates/vx_render/src/atmosphere.rs` and `Exposure` in
+// `crates/vx_render/src/post.rs`.
 
 struct Atmosphere {
     // x: ground (bottom) radius. y: top radius. z: Mie asymmetry g. w: aerial perspective range.
@@ -78,9 +79,9 @@ struct SkySh {
     coefficients: array<vec4<f32>, 9>,
 };
 
-// Per frame terms of the atmosphere beyond `View` (D43, D44), mirrored by `SkyFrame` in
+// Per frame terms of the atmosphere beyond `View` (D43, D44), mirrored by `AtmosphereFrame` in
 // atmosphere.rs.
-struct SkyFrame {
+struct AtmosphereFrame {
     // xyz: unit direction towards the second light, the moon. w: the weight of the sky view and
     // aerial perspective LUTs built for it, a crossfade with the sun's set (D43); 0 leaves every
     // lookup as it is with the sun alone.
@@ -110,6 +111,11 @@ const SKY_VIEW_MAX_STEPS: f32 = 32.0;
 const AERIAL_SUBSTEPS: u32 = 4u;
 // Where in each march segment the medium is sampled (the reference implementation's 0.3).
 const SEGMENT_SAMPLE: f32 = 0.3;
+// The same for the steps from outside the atmosphere (D44): the midpoint, where the density of a
+// ray descending into the air is close to its mean over the segment. At 1,500 km over the 600 km
+// planet the lighting's 24 step march read 1.4 % off a 256 step one at 0.3, 0.12 % at 0.5 and
+// 0.03 % with the steps also crowding towards the ground (`integrate_scattering`).
+const SEGMENT_SAMPLE_OUTSIDE: f32 = 0.5;
 
 @group(0) @binding(0) var<uniform> atmosphere: Atmosphere;
 @group(0) @binding(1) var<uniform> frame: View;
@@ -117,7 +123,7 @@ const SEGMENT_SAMPLE: f32 = 0.3;
 @group(0) @binding(3) var transmittance_lut: texture_2d<f32>;
 @group(0) @binding(4) var multi_scattering_lut: texture_2d<f32>;
 @group(0) @binding(5) var<storage, read> exposure: Exposure;
-@group(0) @binding(6) var<uniform> sky_frame: SkyFrame;
+@group(0) @binding(6) var<uniform> atmosphere_frame: AtmosphereFrame;
 // The sky view and aerial perspective LUTs of the second light (D43); the sun's are the
 // lighting's group 2 bindings 1 and 2.
 @group(0) @binding(7) var sky_view_lut_second: texture_2d<f32>;
@@ -362,6 +368,9 @@ fn integrate_scattering(
         t_max = t_bottom;
     }
     let hits_ground = t_bottom > 0.0 && t_bottom <= t_max && t_bottom <= t_limit;
+    // A march from outside the atmosphere that ends on a surface (the ground sphere or the
+    // caller's limit) meets the densest air at its end (D44).
+    let dense_end = !quadratic && (hits_ground || t_limit < t_max);
     t_max = min(t_max, t_limit);
     if t_max <= 0.0 {
         return result;
@@ -374,17 +383,22 @@ fn integrate_scattering(
     var throughput = vec3<f32>(1.0);
     let n = max(steps, 1.0);
     let count = u32(n);
+    // Every caller steps without the quadratic only from outside the atmosphere.
+    let sample = select(SEGMENT_SAMPLE_OUTSIDE, SEGMENT_SAMPLE, quadratic);
     for (var i = 0u; i < count; i++) {
         var t0 = f32(i) / n;
         var t1 = f32(i + 1u) / n;
         if quadratic {
             t0 = t0 * t0;
             t1 = t1 * t1;
+        } else if dense_end {
+            t0 = 1.0 - (1.0 - t0) * (1.0 - t0);
+            t1 = 1.0 - (1.0 - t1) * (1.0 - t1);
         }
         t0 *= t_max;
         t1 *= t_max;
         let dt = t1 - t0;
-        let p = origin + (t0 + dt * SEGMENT_SAMPLE) * dir;
+        let p = origin + (t0 + dt * sample) * dir;
         let segment = scatter_segment(p, dt, sun, phase_r, phase_m, uniform_phase, with_multi_scattering);
         result.luminance += throughput * segment.luminance;
         result.multi_scat_as_1 += throughput * segment.multi_scat_as_1;
@@ -619,7 +633,7 @@ fn sky_view(@builtin(global_invocation_id) id: vec3<u32>) {
 // The sky view LUT of the second light (D43), written into its own texture by the same code.
 @compute @workgroup_size(8, 8, 1)
 fn sky_view_second(@builtin(global_invocation_id) id: vec3<u32>) {
-    sky_view_texel(id.xy, sky_frame.second_light.xyz);
+    sky_view_texel(id.xy, atmosphere_frame.second_light.xyz);
 }
 
 // Whether the froxels are seen from outside the atmosphere, where each column covers its own
@@ -628,18 +642,19 @@ fn froxels_from_outside(camera: vec3<f32>) -> bool {
     return length(camera) >= top_radius();
 }
 
-// From outside the atmosphere a froxel column covers its own segment linearly (D44): from where
-// its ray enters the atmosphere to where it meets the view ground sphere or, missing it, to its
-// closest point to the planet centre. The ground hit and the closest point meet at the
-// silhouette, so the segment is continuous across it and neighbouring columns agree. x: distance
-// from the camera to the entry. y: the segment's length, 0 for a ray that misses the atmosphere.
+// From outside the atmosphere a froxel column covers its own segment (D44): from where its ray
+// enters the atmosphere to where it meets the mean radius sphere (the sea, and the ground the
+// slices crowd towards) or, missing it, to its closest point to the planet centre. The hit and
+// the closest point meet at the silhouette, so the segment is continuous across it and
+// neighbouring columns agree. x: distance from the camera to the entry. y: the segment's length,
+// 0 for a ray that misses the atmosphere.
 fn froxel_segment(camera: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
     let shell = ray_sphere(camera, dir, top_radius());
     if shell.y <= 0.0 {
         return vec2<f32>(0.0);
     }
     let entry = max(shell.x, 0.0);
-    let ground = ray_sphere(camera, dir, view_ground_radius());
+    let ground = ray_sphere(camera, dir, bottom_radius());
     var end = min(-dot(camera, dir), shell.y);
     if ground.x > 0.0 {
         end = ground.x;
@@ -647,9 +662,28 @@ fn froxel_segment(camera: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(entry, max(end - entry, 0.0));
 }
 
-// A column seen from outside the atmosphere: slice z holds the in-scattering and the
-// transmittance up to z / (AERIAL_SIZE - 1) of the column's segment, so the first slice is the
-// entry and the last the segment's end (`froxel_segment`).
+// Fraction of the segment at slice coordinate `w` in [0, 1] from outside the atmosphere,
+// quadratic towards the segment's end, where a ray from above meets the dense air and the
+// terrain lies: with 32 slices on a 60 km segment the last is 60 m long and the first 3.9 km, so
+// the slices resolve the 0.7 km Mie scale height under a mountain as well as at the sea, which
+// reads the last slice exactly.
+fn froxel_outside_fraction(w: f32) -> f32 {
+    let from_end = 1.0 - w;
+    return 1.0 - from_end * from_end;
+}
+
+// The inverse of `froxel_outside_fraction`.
+fn froxel_outside_w(fraction: f32) -> f32 {
+    return 1.0 - sqrt(max(1.0 - fraction, 0.0));
+}
+
+// A column seen from outside the atmosphere: slice z holds the in-scattering up to
+// `froxel_outside_fraction(z / (AERIAL_SIZE - 1))` of the column's segment divided by the
+// opacity `1 - transmittance` of that path per channel, and the mean opacity; the first slice is
+// the entry and the last the segment's end (`froxel_segment`). The lookup multiplies the ratio
+// back by the opacity of the pixel's own path: near the silhouette the in-scattering climbs
+// steeply with the path's length, which the opacity carries and the bilinear lookup between
+// columns did not follow, while the ratio (about the mean source radiance) stays smooth.
 fn aerial_column_outside(id: vec2<u32>, camera: vec3<f32>, dir: vec3<f32>, light: vec3<f32>) {
     let size = u32(AERIAL_SIZE);
     let segment = froxel_segment(camera, dir);
@@ -657,23 +691,25 @@ fn aerial_column_outside(id: vec2<u32>, camera: vec3<f32>, dir: vec3<f32>, light
     let cos_theta = dot(light, dir);
     let phase_r = rayleigh_phase(cos_theta);
     let phase_m = mie_phase(cos_theta);
-    let slice_m = segment.y / (AERIAL_SIZE - 1.0);
-    let dt = slice_m / f32(AERIAL_SUBSTEPS);
     var luminance = vec3<f32>(0.0);
     var throughput = vec3<f32>(1.0);
+    var t = 0.0;
     textureStore(aerial_out, vec3<u32>(id, 0u), vec4<f32>(0.0));
     for (var z = 1u; z < size; z++) {
-        let t = f32(z - 1u) * slice_m;
+        let t_slice = segment.y * froxel_outside_fraction(f32(z) / (AERIAL_SIZE - 1.0));
+        let dt = (t_slice - t) / f32(AERIAL_SUBSTEPS);
         if dt > 0.0 {
             for (var k = 0u; k < AERIAL_SUBSTEPS; k++) {
-                let p = origin + (t + (f32(k) + SEGMENT_SAMPLE) * dt) * dir;
+                let p = origin + (t + (f32(k) + SEGMENT_SAMPLE_OUTSIDE) * dt) * dir;
                 let s = scatter_segment(p, dt, light, phase_r, phase_m, false, true);
                 luminance += throughput * s.luminance;
                 throughput *= s.transmittance;
             }
         }
-        let mean_transmittance = dot(throughput, vec3<f32>(1.0 / 3.0));
-        textureStore(aerial_out, vec3<u32>(id, z), vec4<f32>(luminance, 1.0 - mean_transmittance));
+        t = t_slice;
+        let opacity = vec3<f32>(1.0) - throughput;
+        let mean_opacity = dot(opacity, vec3<f32>(1.0 / 3.0));
+        textureStore(aerial_out, vec3<u32>(id, z), vec4<f32>(luminance / max(opacity, vec3<f32>(1.0e-6)), mean_opacity));
     }
 }
 
@@ -688,6 +724,10 @@ fn aerial_column(id: vec2<u32>, light: vec3<f32>) {
     let uv = (vec2<f32>(id) + 0.5) / AERIAL_SIZE;
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let dir = normalize(unproject(ndc, 1.0));
+    if froxels_from_outside(camera) {
+        aerial_column_outside(id, camera, dir, light);
+        return;
+    }
     let entry = distance_to_atmosphere(camera, dir);
     if entry < 0.0 {
         for (var z = 0u; z < size; z++) {
@@ -740,19 +780,19 @@ fn aerial_perspective(@builtin(global_invocation_id) id: vec3<u32>) {
 // The froxels of the second light (D43), written into its own texture by the same code.
 @compute @workgroup_size(8, 8, 1)
 fn aerial_perspective_second(@builtin(global_invocation_id) id: vec3<u32>) {
-    aerial_column(id.xy, sky_frame.second_light.xyz);
+    aerial_column(id.xy, atmosphere_frame.second_light.xyz);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Lookups for the lighting module (lighting.wgsl, water.wgsl). The LUTs of the sun's set are
 // bound in the lighting's group 2 and passed in; the second light's set is group 0 bindings 7
-// and 8. With `SkyFrame::second_light.w` at 0 every lookup is the sun's alone, computed as before
-// the pair existed.
+// and 8. With `AtmosphereFrame::second_light.w` at 0 every lookup is the sun's alone, computed as
+// before the pair existed.
 // ---------------------------------------------------------------------------------------------
 
 // The weight of the second light's LUT set (D43).
 fn second_light_weight() -> f32 {
-    return sky_frame.second_light.w;
+    return atmosphere_frame.second_light.w;
 }
 
 // Sky radiance per unit illuminance of the light towards `light` along `dir`, from the sky view
@@ -783,8 +823,8 @@ fn sky_view_lights(lut: texture_2d<f32>, camera: vec3<f32>, dir: vec3<f32>, hits
     if blend <= 0.0 {
         return sun;
     }
-    let second = sky_view_lookup(sky_view_lut_second, camera, dir, sky_frame.second_light.xyz, hits_ground);
-    return mix(sun, second * sky_frame.second_illuminance.rgb, blend);
+    let second = sky_view_lookup(sky_view_lut_second, camera, dir, atmosphere_frame.second_light.xyz, hits_ground);
+    return mix(sun, second * atmosphere_frame.second_illuminance.rgb, blend);
 }
 
 // In-scattering and transmittance along a view ray from `origin` (inside the atmosphere) for
@@ -796,18 +836,21 @@ fn integrate_scattering_lights(origin: vec3<f32>, dir: vec3<f32>, t_limit: f32, 
     result.luminance *= frame.sun_illuminance.rgb;
     let blend = second_light_weight();
     if blend > 0.0 {
-        let second = integrate_scattering(origin, dir, sky_frame.second_light.xyz, t_limit, steps, quadratic, false, true, false, ground_radius);
-        result.luminance = mix(result.luminance, second.luminance * sky_frame.second_illuminance.rgb, blend);
+        let second = integrate_scattering(origin, dir, atmosphere_frame.second_light.xyz, t_limit, steps, quadratic, false, true, false, ground_radius);
+        result.luminance = mix(result.luminance, second.luminance * atmosphere_frame.second_illuminance.rgb, blend);
     }
     return result;
 }
 
-// Width of the band, in froxels inside the silhouette of the view ground sphere, over which the
-// froxels seen from outside the atmosphere hand over to the per pixel march (D44): near the
-// silhouette the segment of `froxel_segment` turns sharply, more than the bilinear lookup
-// between columns follows.
+// The band, in froxels inside the silhouette of the mean radius sphere, over which the froxels
+// seen from outside the atmosphere hand over to the per pixel march (D44). Against a 256 step
+// march at 1,500 km over the 600 km planet the froxels err by up to 42 % within half a froxel of
+// the silhouette (the in-scattering of a grazing path climbs faster than the lookup between
+// columns follows), 6.7 % at half to one, 1.3 % at one to one and a half, 0.4 % at one and a
+// half to two and 0.2 % beyond. The march then touches about a third more pixels than the band
+// at the atmosphere's silhouette did before.
 const FROXEL_BAND_START: f32 = 1.0;
-const FROXEL_BAND_END: f32 = 3.0;
+const FROXEL_BAND_END: f32 = 2.0;
 
 // The quintic smoother step, flat to the second derivative at both ends.
 fn smootherstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -818,8 +861,13 @@ fn smootherstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 struct AerialFroxel {
     // rgb: in-scattered radiance between the camera and the surface with the lights' illuminance
     // applied (the sun's froxels crossfaded with the second light's, D43). a: 1 - the mean
-    // transmittance.
+    // transmittance stored in the froxels.
     value: vec4<f32>,
+    // The transmittance between the camera and the surface per channel: the froxels' grey
+    // `1 - value.a` from inside the atmosphere; from outside the transmittance LUT's value from
+    // the surface up to the top along the view ray, which is the whole path (the froxels' grey
+    // mean left green 1.2 % dark through the full column).
+    transmittance: vec3<f32>,
     // The share of the per pixel march, 1 - the froxels' share.
     march_weight: f32,
 };
@@ -828,9 +876,9 @@ struct AerialFroxel {
 // through screen coordinate `uv`, and the share the per pixel march takes instead. `lut` is the
 // sun's froxel volume; `lut_weight` the caller's share for the LUTs as a whole (the crossfade
 // to the march for a small planet on screen). From inside the atmosphere the slices are quadratic
-// from the camera over the range and the march takes over beyond it; from outside they are linear
-// over each column's segment (`froxel_segment`) and the march takes the band at the silhouette
-// (D44). The caller composes `colour * (1 - value.a) + value.rgb` with the march by
+// from the camera over the range and the march takes over beyond it; from outside they crowd
+// towards the end of each column's segment (`froxel_segment`) and the march takes the band at the
+// silhouette (D44). The caller composes `colour * transmittance + value.rgb` with the march by
 // `march_weight`.
 fn aerial_froxel(lut: texture_3d<f32>, uv: vec2<f32>, dir: vec3<f32>, distance: f32, lut_weight: f32) -> AerialFroxel {
     let camera = lift_above_view_ground(frame.camera.xyz);
@@ -839,7 +887,8 @@ fn aerial_froxel(lut: texture_3d<f32>, uv: vec2<f32>, dir: vec3<f32>, distance: 
     var froxel_weight = lut_weight;
     var w_lookup = 0.0;
     var fade = 1.0;
-    if !froxels_from_outside(camera) {
+    let outside = froxels_from_outside(camera);
+    if !outside {
         let range = atmosphere.radii.w;
         let along = distance - max(distance_to_atmosphere(camera, dir), 0.0);
         froxel_weight *= 1.0 - smoothstep(0.9 * range, range, along);
@@ -855,12 +904,13 @@ fn aerial_froxel(lut: texture_3d<f32>, uv: vec2<f32>, dir: vec3<f32>, distance: 
         let camera_r = length(camera);
         let segment = froxel_segment(camera, dir);
         let along = distance - segment.x;
-        let ground_rad = asin(min(view_ground_radius() / camera_r, 1.0));
+        let ground_rad = asin(min(bottom_radius() / camera_r, 1.0));
         let from_centre = acos(clamp(-dot(dir, camera / camera_r), -1.0, 1.0));
         let margin = (ground_rad - from_centre) / max(frame.params.w, 1.0e-4);
         froxel_weight *= smootherstep(FROXEL_BAND_START, FROXEL_BAND_END, margin);
-        let z = clamp(along / max(segment.y, 1.0e-6), 0.0, 1.0) * (AERIAL_SIZE - 1.0);
-        w_lookup = (z + 0.5) / AERIAL_SIZE;
+        // Ground below the mean radius reads the segment's end.
+        let fraction = clamp(along / max(segment.y, 1.0e-6), 0.0, 1.0);
+        w_lookup = (froxel_outside_w(fraction) * (AERIAL_SIZE - 1.0) + 0.5) / AERIAL_SIZE;
     }
     out.march_weight = 1.0 - froxel_weight;
     // The sample and the illuminance stay in the order the lighting multiplied them before the
@@ -874,13 +924,24 @@ fn aerial_froxel(lut: texture_3d<f32>, uv: vec2<f32>, dir: vec3<f32>, distance: 
             second = textureSampleLevel(aerial_lut_second, lut_sampler, vec3<f32>(uv, w_lookup), 0.0) * fade;
         }
     }
+    out.transmittance = vec3<f32>(1.0 - sun.a);
+    if outside && froxel_weight > 0.0 {
+        let p = camera + distance * dir;
+        let r = length(p);
+        out.transmittance = transmittance_to_top(r, -dot(dir, p) / r);
+        // From outside the froxels hold in-scattering over opacity (`aerial_column_outside`).
+        let opacity = vec3<f32>(1.0) - out.transmittance;
+        sun = vec4<f32>(sun.rgb * opacity, sun.a);
+        second = vec4<f32>(second.rgb * opacity, second.a);
+    }
     var rgb = sun.rgb * frame.sun_illuminance.rgb;
     if blend > 0.0 {
-        rgb = mix(rgb, second.rgb * sky_frame.second_illuminance.rgb, blend);
+        rgb = mix(rgb, second.rgb * atmosphere_frame.second_illuminance.rgb, blend);
     }
     out.value = vec4<f32>(rgb, sun.a);
     return out;
 }
+
 
 // ---------------------------------------------------------------------------------------------
 // The sky SH (D39). Nine real L2 spherical harmonic coefficients of the sky's irradiance, in
@@ -1005,9 +1066,9 @@ fn project_sky_sh_rows(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     let up = camera / view_height;
     let blend = second_light_weight();
     let sun_axes = sky_view_frame(up, frame.sun_direction.xyz);
-    let second_axes = sky_view_frame(up, sky_frame.second_light.xyz);
+    let second_axes = sky_view_frame(up, atmosphere_frame.second_light.xyz);
     let sun_scale = frame.sun_illuminance.rgb * (1.0 - blend);
-    let second_scale = sky_frame.second_illuminance.rgb * blend;
+    let second_scale = atmosphere_frame.second_illuminance.rgb * blend;
     let beta = acos(clamp(sqrt_diff_sq(view_height, bottom_radius()) / view_height, -1.0, 1.0));
     let zenith_horizon_angle = PI - beta;
     let w = SKY_VIEW_SIZE.x - 1.0;

@@ -195,32 +195,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var lut_luminance = vec3<f32>(0.0);
     var lut_transmittance = vec3<f32>(1.0);
     var froxel = vec4<f32>(0.0);
+    var froxel_transmittance = vec3<f32>(1.0);
     if surface {
-        let range = atmosphere.radii.w;
-        let along = distance - entry;
-        var froxel_weight = lut_weight;
-        if !inside {
-            // Near the atmosphere's silhouette a froxel's centre ray can miss the atmosphere
-            // while the pixel's ray does not, so the outer two froxels march per pixel.
-            let from_centre = acos(clamp(dot(dir, -camera_up), -1.0, 1.0));
-            let margin = (atmosphere_radius_rad - from_centre) / max(frame.params.w, 1.0e-4);
-            froxel_weight *= smoothstep(1.0, 2.0, margin);
-        }
-        // Beyond the froxels (only valleys below the mean radius) the march takes over gradually.
-        froxel_weight *= 1.0 - smoothstep(0.9 * range, range, along);
-        march_weight = 1.0 - froxel_weight;
-        if froxel_weight > 0.0 {
-            let w = sqrt(max(along, 0.0) / range);
-            let slice = w * AERIAL_SIZE;
-            // The first half slice fades in from its start, as in the reference implementation.
-            var fade = 1.0;
-            var w_lookup = w;
-            if slice < 0.5 {
-                fade = clamp(slice * 2.0, 0.0, 1.0);
-                w_lookup = 0.5 / AERIAL_SIZE;
-            }
-            froxel = textureSampleLevel(aerial_lut, lut_sampler, vec3<f32>(uv, w_lookup), 0.0) * fade;
-        }
+        // The froxels (rgb with the lights' illuminance) and the march's share: beyond the range
+        // from inside, at the silhouette from outside (`aerial_froxel` in atmosphere.wgsl, D44).
+        let aerial = aerial_froxel(aerial_lut, uv, dir, distance, lut_weight);
+        froxel = aerial.value;
+        froxel_transmittance = aerial.transmittance;
+        march_weight = aerial.march_weight;
     } else {
         march_weight = 1.0 - lut_weight;
         if lut_weight > 0.0 && entry_or_miss >= 0.0 {
@@ -243,7 +225,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     if surface {
-        let with_froxels = colour * (1.0 - froxel.a) + froxel.rgb * e_sun;
+        let with_froxels = colour * froxel_transmittance + froxel.rgb;
         let with_march = colour * march.transmittance + march.luminance * e_sun;
         return vec4<f32>(mix(with_froxels, with_march, march_weight), 1.0);
     }

@@ -1,9 +1,10 @@
 //! The orbit ring of D44, measured in the headless harness: the planet seen straight down from
 //! outside the atmosphere, its aerial perspective served by the froxels inside the disc and by
 //! the per pixel march at the rim. The metric compares the frame with a frame marched per pixel
-//! everywhere (the reference both estimators approximate): the luminance step across the froxel
-//! to march handoff is their difference where the handoff starts, measured against the median
-//! pixel to pixel step along the radius over the disc.
+//! everywhere with the lighting's 24 steps: the luminance step across the froxel to march handoff
+//! is their difference where the handoff starts (the step a hard switch would show), measured
+//! against the median pixel to pixel step along the radius over the disc. A third frame marched
+//! with 256 steps is the accurate reference both estimators are held to.
 
 use glam::Vec3;
 
@@ -72,25 +73,33 @@ pub(crate) struct Band {
     pub outer_rad: f64,
 }
 
+/// The angles of a scene the band is placed by, in radians from the nadir.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Silhouettes {
+    /// The mean radius sphere's, where the froxel segments end.
+    pub ground_rad: f64,
+    pub froxel_rad: f64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RingMetric {
     /// Median of the radial pixel to pixel luminance step over the disc.
     pub median_step: f64,
     /// Median and largest over azimuths of the luminance difference between the froxels and the
-    /// march where the handoff starts.
+    /// march where the handoff starts: the step the image takes across the handoff.
     pub handoff_step: f64,
     pub handoff_step_max: f64,
     /// Median and largest over azimuths of the largest radial step inside the band, over the
     /// median step.
     pub band_ratio: f64,
     pub band_ratio_max: f64,
-    /// RMS and largest relative difference between the froxels and the march inside the band's
-    /// inner edge (the slice structure across the disc).
+    /// RMS and largest relative difference between the frame and an accurate march (256 steps)
+    /// inside the band's inner edge: the slice structure across the disc.
     pub disc_error_rms: f64,
     pub disc_error_max: f64,
-    /// Median over azimuths of the largest radial step inside the band's inner edge, over the
-    /// median step.
-    pub disc_ratio: f64,
+    /// Median over azimuths of the relative difference between the frame's march (24 steps) and
+    /// the accurate march where the handoff starts.
+    pub march_error: f64,
 }
 
 impl RingMetric {
@@ -105,11 +114,13 @@ fn median(values: &mut [f64]) -> f64 {
     values.get(values.len() / 2).copied().unwrap_or(f64::NAN)
 }
 
-/// The metric of a frame against its march reference. `ground_rad` and the band are angles from
-/// the nadir; `focal_px` the projection's focal length in pixels.
+/// The metric of a frame against the frame marched everywhere (`march`) and an accurate march
+/// (`truth`). `ground_rad` and the band are angles from the nadir; `focal_px` the projection's
+/// focal length in pixels.
 pub(crate) fn ring_metric(
     frame: &Image,
     march: &Image,
+    truth: &Image,
     focal_px: f64,
     ground_rad: f64,
     band: Band,
@@ -122,8 +133,8 @@ pub(crate) fn ring_metric(
     let azimuths = 720;
     let mut steps = Vec::new();
     let mut handoff = Vec::new();
+    let mut march_errors = Vec::new();
     let mut band_max = Vec::new();
-    let mut disc_max = Vec::new();
     let mut errors = Vec::new();
     for a in 0..azimuths {
         let phi = std::f64::consts::TAU * f64::from(a) / f64::from(azimuths);
@@ -142,9 +153,7 @@ pub(crate) fn ring_metric(
         };
         let last = (ground_px - 3.0).min(to_edge_x).min(to_edge_y).floor() as usize;
         let profile: Vec<f64> = (0..=last).map(|r| sample(frame, r as f64)).collect();
-        let reference: Vec<f64> = (0..=last).map(|r| sample(march, r as f64)).collect();
         let mut in_band: f64 = 0.0;
-        let mut in_disc: f64 = 0.0;
         for r in 0..last {
             let d = (profile[r + 1] - profile[r]).abs();
             steps.push(d);
@@ -153,15 +162,16 @@ pub(crate) fn ring_metric(
                 in_band = in_band.max(d);
             }
             if rf + 1.0 < inner_px - 2.0 {
-                in_disc = in_disc.max(d);
-                errors.push((profile[r] - reference[r]) / reference[r].max(1.0e-9));
+                let t = sample(truth, rf);
+                errors.push((profile[r] - t) / t.max(1.0e-9));
             }
         }
-        disc_max.push(in_disc);
         // Azimuths whose profile leaves the screen before the band count only for the disc.
         if inner_px + 2.0 < last as f64 {
             band_max.push(in_band);
             handoff.push((sample(frame, inner_px) - sample(march, inner_px)).abs());
+            let t = sample(truth, inner_px);
+            march_errors.push((sample(march, inner_px) - t).abs() / t.max(1.0e-9));
         }
     }
     let median_step = median(&mut steps);
@@ -177,7 +187,7 @@ pub(crate) fn ring_metric(
         band_ratio_max,
         disc_error_rms: rms,
         disc_error_max: error_max,
-        disc_ratio: median(&mut disc_max) / median_step,
+        march_error: median(&mut march_errors),
     }
 }
 
@@ -196,49 +206,108 @@ fn write_display(h: &Harness, name: &str) {
     eprintln!("wrote {}", path.display());
 }
 
-/// Renders a scene twice, as configured and with the march everywhere (`march_source` reloads
-/// the lighting module so), and measures the ring.
+/// A change to one file of the lighting module for one render.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Patch {
+    pub file: &'static str,
+    pub from: &'static str,
+    pub to: &'static str,
+}
+
+/// The froxel weight from outside the atmosphere set to 0, so the march serves every pixel.
+pub(crate) const MARCH_EVERYWHERE: Patch = Patch {
+    file: "atmosphere.wgsl",
+    from: "froxel_weight *= smootherstep(FROXEL_BAND_START, FROXEL_BAND_END, margin);",
+    to: "froxel_weight = 0.0;",
+};
+
+/// The lighting pass's march with 256 steps instead of 24, the accurate reference.
+pub(crate) const ACCURATE_MARCH: Patch = Patch {
+    file: "lighting.wgsl",
+    from: "const VIEW_STEPS: f32 = 24.0;",
+    to: "const VIEW_STEPS: f32 = 256.0;",
+};
+
+/// The built in source of a lighting module file the patches change.
+fn builtin_source(file: &str) -> &'static str {
+    match file {
+        "atmosphere.wgsl" => super::ATMOSPHERE_WGSL,
+        "lighting.wgsl" => crate::lighting::LIGHTING_WGSL,
+        other => panic!("no patch for {other}"),
+    }
+}
+
+/// Renders `frame` with the lighting module changed by `patches`, then restores the module.
+fn render_patched(h: &mut Harness, frame: &FrameInput, patches: &[Patch], name: &str) -> Image {
+    let device = h.device.clone();
+    for patch in patches {
+        let source = builtin_source(patch.file).replace(patch.from, patch.to);
+        assert!(
+            source.contains(patch.to),
+            "the patch applies to {}",
+            patch.file
+        );
+        h.lighting
+            .reload(&device, patch.file, &source)
+            .expect("the patched module builds");
+    }
+    for _ in 0..2 {
+        h.render(frame, Surface::PlainSphere);
+    }
+    let image = Image::from_hdr(h);
+    write_display(h, name);
+    for patch in patches {
+        let source = builtin_source(patch.file);
+        h.lighting
+            .reload(&device, patch.file, source)
+            .expect("the module builds");
+    }
+    image
+}
+
+/// Renders a scene as configured, marched everywhere and marched accurately everywhere, and
+/// measures the ring with the band `band` places.
 pub(crate) fn measure_scene(
     h: &mut Harness,
     name: &str,
     radius_m: f32,
     altitude_m: f32,
-    band: impl Fn(f64, f64) -> Band,
-    march_everywhere: &dyn Fn(&mut Harness, bool),
+    band: impl Fn(Silhouettes) -> Band,
 ) -> RingMetric {
     let frame = straight_down(radius_m, altitude_m, h.width, h.height);
     h.atmosphere
         .set_params(&vx_core::AtmosphereParams::default(), f64::from(radius_m));
-    for _ in 0..3 {
-        h.render(&frame, Surface::PlainSphere);
-    }
-    let image = Image::from_hdr(h);
-    write_display(h, name);
-    march_everywhere(h, true);
     h.render(&frame, Surface::PlainSphere);
-    let march = Image::from_hdr(h);
-    write_display(h, &format!("{name}-march"));
-    march_everywhere(h, false);
+    let image = render_patched(h, &frame, &[], name);
+    let march = render_patched(h, &frame, &[MARCH_EVERYWHERE], &format!("{name}-march"));
+    let truth = render_patched(
+        h,
+        &frame,
+        &[MARCH_EVERYWHERE, ACCURATE_MARCH],
+        &format!("{name}-truth"),
+    );
     let k = h.atmosphere.coefficients();
     let camera_r = k.bottom_m + f64::from(altitude_m);
-    let ground_rad = (k.bottom_m / camera_r).asin();
-    let atmosphere_rad = (k.top_m / camera_r).min(1.0).asin();
-    let froxel_rad = f64::from(froxel_angle_rad(frame.view_proj));
+    let silhouettes = Silhouettes {
+        ground_rad: (k.bottom_m / camera_r).asin(),
+        froxel_rad: f64::from(froxel_angle_rad(frame.view_proj)),
+    };
     let focal_px = f64::from(h.height) / 2.0 / (30.0_f64.to_radians()).tan();
     ring_metric(
         &image,
         &march,
+        &truth,
         focal_px,
-        ground_rad,
-        band(atmosphere_rad, froxel_rad),
+        (k.bottom_m / camera_r).asin(),
+        band(silhouettes),
     )
 }
 
 fn report(name: &str, m: &RingMetric) {
     eprintln!(
         "{name}: median step {:.3e}, handoff step {:.3e} (max {:.3e}) = {:.2} x median; \
-         band max step {:.2} x median (worst azimuth {:.2}); disc froxel error rms {:.4}, \
-         max {:.4}; disc max step {:.2} x median",
+         band max step {:.2} x median (worst azimuth {:.2}); disc error against the accurate \
+         march rms {:.4}, max {:.4}; the 24 step march's error at the handoff {:.4}",
         m.median_step,
         m.handoff_step,
         m.handoff_step_max,
@@ -247,47 +316,74 @@ fn report(name: &str, m: &RingMetric) {
         m.band_ratio_max,
         m.disc_error_rms,
         m.disc_error_max,
-        m.disc_ratio,
+        m.march_error,
     );
 }
 
-/// The discriminating run of D44: the 600 km planet from 1,500 km and the 10 km planet from
-/// 25 km, the same geometry scaled (the atmosphere is relative, D25). Equal metrics point to the
-/// slice geometry, a ring only at 600 km to f32 precision.
+/// The band of `aerial_froxel` in atmosphere.wgsl: the froxels hand over to the march between
+/// `FROXEL_BAND_END` and `FROXEL_BAND_START` froxels inside the view ground's silhouette.
+fn froxel_band(s: Silhouettes) -> Band {
+    let (start, end) = froxel_band_froxels();
+    Band {
+        inner_rad: s.ground_rad - end * s.froxel_rad,
+        outer_rad: s.ground_rad - start * s.froxel_rad,
+    }
+}
+
+/// `FROXEL_BAND_START` and `FROXEL_BAND_END` read from atmosphere.wgsl.
+fn froxel_band_froxels() -> (f64, f64) {
+    let constant = |name: &str| {
+        let line = super::ATMOSPHERE_WGSL
+            .lines()
+            .find(|l| l.starts_with(&format!("const {name}: f32 = ")))
+            .unwrap_or_else(|| panic!("{name} in atmosphere.wgsl"));
+        line.rsplit(' ')
+            .next()
+            .and_then(|v| v.trim_end_matches(';').parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("{line}"))
+    };
+    (constant("FROXEL_BAND_START"), constant("FROXEL_BAND_END"))
+}
+
+/// The scenes of the discriminating run of D44: the 600 km planet from 1,500 km and the 10 km
+/// planet from 25 km are the same geometry scaled (the atmosphere is relative, D25), as are the
+/// two closer views.
+const SCENES: [(&str, f32, f32); 4] = [
+    ("ring-600km-1500km", 600_000.0, 1_500_000.0),
+    ("ring-10km-25km", 10_000.0, 25_000.0),
+    ("ring-600km-300km", 600_000.0, 300_000.0),
+    ("ring-10km-5km", 10_000.0, 5_000.0),
+];
+
+/// The exit criterion of D44 at 1,500 km over the 600 km planet and the same geometry at 10 km:
+/// the step across the froxel to march handoff is under twice the median radial pixel to pixel
+/// step over the disc. The numbers of all four scenes print with `--nocapture`; set
+/// `VX_RING_DIR` to write the frames. Before the fix (86b9711) the step was 13.3 times the
+/// median at both radii (the slices were quadratic over the 550 km range, about ten kilometres
+/// apart where the rays meet the dense air), the same at both radii, so the ring was geometry;
+/// the froxels also erred by 1.3 % RMS across the disc. After: 0.70 and 0.71 times the median,
+/// 0.04 % RMS. From 300 km (and 5 km over the 10 km planet) the step is 15.6 times a median
+/// step ten times smaller (the disc fills the frame), 6.8e-5 in HDR luminance, against 198
+/// times before.
 #[test]
-#[ignore]
-fn ring_discriminating_run() {
+fn the_orbit_ring_is_under_twice_the_median_step() {
     let Some(mut h) = Harness::new(1920, 1080) else {
-        eprintln!("no GPU adapter available, skipping ring_discriminating_run");
+        eprintln!(
+            "no GPU adapter available, skipping the_orbit_ring_is_under_twice_the_median_step"
+        );
         return;
     };
-    let lighting = crate::lighting::LIGHTING_WGSL;
-    let band = |atmosphere: f64, froxel: f64| Band {
-        inner_rad: atmosphere - 2.0 * froxel,
-        outer_rad: atmosphere - froxel,
-    };
-    let march = |h: &mut Harness, on: bool| {
-        let device = h.device.clone();
-        let source = if on {
-            lighting.replace(
-                "froxel_weight *= smoothstep(1.0, 2.0, margin);",
-                "froxel_weight = 0.0;",
-            )
-        } else {
-            lighting.to_owned()
-        };
-        assert_ne!(on, source == lighting, "the march patch applies");
-        h.lighting
-            .reload(&device, "lighting.wgsl", &source)
-            .expect("lighting reloads");
-    };
-    for (name, radius_m, altitude_m) in [
-        ("ring-600km-1500km", 600_000.0, 1_500_000.0),
-        ("ring-10km-25km", 10_000.0, 25_000.0),
-        ("ring-600km-300km", 600_000.0, 300_000.0),
-        ("ring-10km-5km", 10_000.0, 5_000.0),
-    ] {
-        let m = measure_scene(&mut h, name, radius_m, altitude_m, band, &march);
+    let mut ratios = Vec::new();
+    for (name, radius_m, altitude_m) in SCENES {
+        let m = measure_scene(&mut h, name, radius_m, altitude_m, froxel_band);
         report(name, &m);
+        ratios.push((name, m.step_ratio()));
     }
+    let (_, far_600) = ratios[0];
+    let (_, far_10) = ratios[1];
+    assert!(
+        (far_600 / far_10 - 1.0).abs() < 0.05,
+        "the scaled scenes agree: {ratios:?}"
+    );
+    assert!(far_600 < 2.0 && far_10 < 2.0, "{ratios:?}");
 }

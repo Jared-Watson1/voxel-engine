@@ -55,8 +55,8 @@ pub(crate) const TRANSMITTANCE_STEPS: u32 = 128;
 /// eye (with the bluish cast of scotopic vision) until auto exposure exists. Artistic, not
 /// physical: about a sixth of the noon zenith's blue, the least that survives the toe of the
 /// tonemap as a dark navy sky over near black terrain at an exposure of 0 EV. Replaced by
-/// `AtmosphereParams::night_radiance` (in [`SkyFrame::night_radiance`]) once the auto exposure
-/// exists (D41); the lighting reads both until it switches.
+/// `AtmosphereParams::night_radiance` (in [`AtmosphereFrame::night_radiance`]) once the auto
+/// exposure exists (D41); the lighting reads both until it switches.
 pub(crate) const NIGHT_SKY_RADIANCE: [f32; 3] = [0.0012, 0.0020, 0.0045];
 
 /// Matches `struct Atmosphere` in `assets/shaders/atmosphere.wgsl` (engineering rule 9).
@@ -85,11 +85,11 @@ const _: () = assert!(std::mem::offset_of!(AtmosphereUniform, mie_extinction) ==
 const _: () = assert!(std::mem::offset_of!(AtmosphereUniform, ozone) == 64);
 const _: () = assert!(std::mem::offset_of!(AtmosphereUniform, ground) == 80);
 
-/// Matches `struct SkyFrame` in `assets/shaders/atmosphere.wgsl`: the per frame terms of the
+/// Matches `struct AtmosphereFrame` in `assets/shaders/atmosphere.wgsl`: the per frame terms of the
 /// atmosphere beyond [`ViewUniform`] (whose 224 bytes are frozen), at group 0 binding 6.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
-pub(crate) struct SkyFrame {
+pub(crate) struct AtmosphereFrame {
     /// xyz: unit direction towards the second light, the moon (D43). w: the weight of the LUT
     /// set built for it in the sky view and aerial perspective lookups, a crossfade with the
     /// sun's set; 0 leaves every lookup as it is with the sun alone.
@@ -102,9 +102,9 @@ pub(crate) struct SkyFrame {
     pub night_radiance: [f32; 4],
 }
 
-const _: () = assert!(size_of::<SkyFrame>() == 48);
+const _: () = assert!(size_of::<AtmosphereFrame>() == 48);
 
-impl SkyFrame {
+impl AtmosphereFrame {
     pub(crate) fn new(frame: &FrameInput, params: &AtmosphereParams) -> Self {
         let [nr, ng, nb] = params.night_radiance.map(|x| x as f32);
         let (second_light, second_illuminance) = match frame.moon {
@@ -484,15 +484,15 @@ pub(crate) struct AtmospherePass {
     pipelines: LutPipelines,
     /// [`SkySh`] for the lighting's group 2 binding 6.
     sky_sh: wgpu::Buffer,
-    /// The frame's [`SkyFrame`], as written by [`AtmospherePass::prepare_frame`].
-    sky_frame: SkyFrame,
+    /// The frame's [`AtmosphereFrame`], as written by [`AtmospherePass::prepare_frame`].
+    sky_frame: AtmosphereFrame,
 }
 
 /// The resources of group 0 other than the LUTs and the exposure buffers.
 struct SharedInputs {
     atmosphere_uniform: wgpu::Buffer,
     view_uniform: wgpu::Buffer,
-    /// [`SkyFrame`] at binding 6.
+    /// [`AtmosphereFrame`] at binding 6.
     sky_frame: wgpu::Buffer,
     sampler: wgpu::Sampler,
     /// Stand in for a 2D or a 3D LUT a pass writes while group 0 is bound.
@@ -819,7 +819,7 @@ impl AtmospherePass {
         let layouts = layouts(device);
         let sky_frame = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("atmosphere sky frame uniform"),
-            size: size_of::<SkyFrame>() as u64,
+            size: size_of::<AtmosphereFrame>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -945,7 +945,7 @@ impl AtmospherePass {
             out_sky_sh,
             pipelines,
             sky_sh,
-            sky_frame: SkyFrame::zeroed(),
+            sky_frame: AtmosphereFrame::zeroed(),
         }
     }
 
@@ -1036,7 +1036,7 @@ impl AtmospherePass {
         }
         let view = ViewUniform::new(frame, width, height, self.params.sky_ambient_scale as f32);
         queue.write_buffer(&self.view_uniform, 0, bytemuck::bytes_of(&view));
-        let sky_frame = SkyFrame::new(frame, &self.params);
+        let sky_frame = AtmosphereFrame::new(frame, &self.params);
         queue.write_buffer(
             &self.shared_inputs.sky_frame,
             0,
@@ -1238,14 +1238,14 @@ pub(crate) mod tests {
             let (size, offsets) = wgsl_struct_layout(source, "SkySh");
             assert_eq!(size as usize, size_of::<SkySh>());
             assert_eq!(offsets, [std::mem::offset_of!(SkySh, coefficients) as u32]);
-            let (size, offsets) = wgsl_struct_layout(source, "SkyFrame");
-            assert_eq!(size as usize, size_of::<SkyFrame>());
+            let (size, offsets) = wgsl_struct_layout(source, "AtmosphereFrame");
+            assert_eq!(size as usize, size_of::<AtmosphereFrame>());
             assert_eq!(
                 offsets,
                 [
-                    std::mem::offset_of!(SkyFrame, second_light),
-                    std::mem::offset_of!(SkyFrame, second_illuminance),
-                    std::mem::offset_of!(SkyFrame, night_radiance),
+                    std::mem::offset_of!(AtmosphereFrame, second_light),
+                    std::mem::offset_of!(AtmosphereFrame, second_illuminance),
+                    std::mem::offset_of!(AtmosphereFrame, night_radiance),
                 ]
                 .map(|o| o as u32)
             );
