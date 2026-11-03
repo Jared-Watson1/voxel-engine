@@ -88,8 +88,127 @@ fn star_radiance(dir: vec3<f32>, pixel_rad: f32) -> vec3<f32> {
     return sum * (unscale * inv_two_sigma_sq / PI * STAR_CUT_NORMALISATION);
 }
 
+// Basins of the moon's albedo pattern, all on the side facing the planet.
+const MOON_MARIA: u32 = 9u;
+// Albedo factors of the highlands and the maria (about 0.12 against 0.07 on the Moon), with a
+// mean near 1 over the near side so the disc keeps the CPU's geometric albedo (D43).
+const MOON_HIGHLANDS: f32 = 1.02;
+const MOON_MARE: f32 = 0.56;
+// Mottling of the surface by smaller craters, as a share of the albedo.
+const MOON_MOTTLE: f32 = 0.08;
+
+// PCG hash (Jarzynski and Olano, "Hash Functions for GPU Rendering", JCGT 2020).
+fn moon_hash(x: u32) -> u32 {
+    let state = x * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+fn moon_unit(seed: u32, i: u32) -> f32 {
+    return f32(moon_hash(seed ^ moon_hash(i)) >> 8u) / 16777216.0;
+}
+
+// Value noise in [0, 1] on the integer lattice, smooth between the corners.
+fn moon_noise(p: vec3<f32>, seed: u32) -> f32 {
+    let cell = vec3<i32>(floor(p));
+    let f = p - floor(p);
+    let w = f * f * (3.0 - 2.0 * f);
+    var corners: array<f32, 8>;
+    for (var k = 0u; k < 8u; k++) {
+        let c = vec3<u32>(cell + vec3<i32>(i32(k & 1u), i32((k >> 1u) & 1u), i32(k >> 2u)));
+        corners[k] = moon_unit(seed, moon_hash(c.x ^ moon_hash(c.y ^ moon_hash(c.z))));
+    }
+    let x0 = mix(mix(corners[0], corners[1], w.x), mix(corners[2], corners[3], w.x), w.y);
+    let x1 = mix(mix(corners[4], corners[5], w.x), mix(corners[6], corners[7], w.x), w.y);
+    return mix(x0, x1, w.z);
+}
+
+// Albedo factor of the moon's surface at unit `local` in the moon's own frame (z towards the
+// planet), seeded: maria as soft basins and a mottle of two noise octaves.
+fn moon_albedo(local: vec3<f32>, seed: u32) -> f32 {
+    var mare = 0.0;
+    for (var i = 0u; i < MOON_MARIA; i++) {
+        let x = (moon_unit(seed, 4u * i) * 2.0 - 1.0) * 0.8;
+        let y = (moon_unit(seed, 4u * i + 1u) * 2.0 - 1.0) * 0.65;
+        let centre = vec3<f32>(x, y, sqrt(max(1.0 - x * x - y * y, 0.0)));
+        let radius = mix(0.12, 0.34, moon_unit(seed, 4u * i + 2u));
+        let depth = mix(0.7, 1.0, moon_unit(seed, 4u * i + 3u));
+        let edge = 1.0 - smoothstep(0.55 * radius, radius, distance(local, centre));
+        mare = max(mare, edge * depth);
+    }
+    let mottle = 0.65 * moon_noise(local * 9.0, seed) + 0.35 * moon_noise(local * 23.0, seed ^ 0x9e3779b9u);
+    return mix(MOON_HIGHLANDS, MOON_MARE, mare) * (1.0 + MOON_MOTTLE * (2.0 * mottle - 1.0));
+}
+
+// Lommel-Seeliger reflection (the lunar regolith's law, without the opposition surge): the
+// radiance of a surface of geometric albedo `p` under illuminance `e` from a light at cosine `mu0`
+// seen at cosine `mu`, `(2 p / pi) e mu0 / (mu0 + mu)`, which is `p e / pi` across a full disc so
+// a full moon reflects `p (R / d)^2` of the light, as `moon_illuminance` on the CPU.
+fn moon_lommel_seeliger(e: vec3<f32>, p: f32, mu0: f32, mu: f32) -> vec3<f32> {
+    if mu0 <= 0.0 || mu <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    return e * (2.0 * p / PI * mu0 / (mu0 + mu));
+}
+
+// Radiance of the moon's disc along unit `ray` where it meets the moon at unit normal `n` (body
+// fixed), for a pixel of angular size `pixel_rad` (D43, D24): the sun's light and the planetshine
+// through Lommel-Seeliger with the seeded albedo pattern, fixed in a frame facing the planet (a
+// tidally locked moon), faded over the last pixel inside the limb. The phase follows from the
+// geometry of the rails.
+fn moon_disc(n: vec3<f32>, ray: vec3<f32>, pixel_rad: f32) -> vec3<f32> {
+    let radius = frame.moon.w;
+    if radius <= 0.0 {
+        return vec3<f32>(0.0);
+    }
+    let centre = frame.moon.xyz;
+    let moon_from_planet = centre + frame.camera.xyz;
+    let d = length(moon_from_planet);
+    let to_planet = -moon_from_planet / d;
+    // The frame of the pattern: z towards the planet, y towards the ecliptic north.
+    let north = frame.celestial * vec3<f32>(0.0, 1.0, 0.0);
+    var y_axis = north - to_planet * dot(north, to_planet);
+    y_axis = select(normalize(y_axis), vec3<f32>(1.0, 0.0, 0.0), dot(y_axis, y_axis) < 1.0e-8);
+    let x_axis = cross(y_axis, to_planet);
+    let local = vec3<f32>(dot(n, x_axis), dot(n, y_axis), dot(n, to_planet));
+    let seed = star_buckets[0].y;
+    let p = 2.0 / 3.0 * frame.night.w * moon_albedo(local, seed);
+    let mu = dot(n, -ray);
+    let sun = frame.sun_direction.xyz;
+    var radiance = moon_lommel_seeliger(frame.sun_illuminance.rgb, p, dot(n, sun), mu);
+    // Planetshine: the planet's day side, a Lambert sphere of geometric albedo two thirds of the
+    // ground albedo, at its phase seen from the moon.
+    let planet_r = bottom_radius();
+    let planet_phase = acos(clamp(dot(sun, -to_planet), -1.0, 1.0));
+    let phase_law = (sin(planet_phase) + (PI - planet_phase) * cos(planet_phase)) / PI;
+    let size = planet_r / d;
+    let e_planet = frame.sun_illuminance.rgb * (2.0 / 3.0) * atmosphere.ground.rgb * (size * size * max(phase_law, 0.0));
+    radiance += moon_lommel_seeliger(e_planet, p, dot(n, to_planet), mu);
+    // Inside the limb the disc fades over a pixel, so its edge does not stair step.
+    let to_centre = normalize(centre);
+    let sin_off = length(cross(ray, to_centre));
+    let sin_radius = min(radius / length(centre), 1.0);
+    let coverage = clamp((sin_radius - sin_off) / max(pixel_rad, 1.0e-6) + 0.5, 0.0, 1.0);
+    return radiance * coverage;
+}
+
 // Irradiance the moon adds through the atmosphere at `p` (relative to the planet centre) on a
-// surface of unit normal `n`, in the renderer's units, without shadowing.
+// surface of unit normal `n`, in the renderer's units, without shadowing (D43): the moonlight of
+// `frame.moon_light` (by its phase, from `moon_illuminance` on the CPU) through the transmittance
+// towards the moon, fading out as the moon's disc sets behind the planet's limb.
 fn moon_light(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(0.0);
+    let e = frame.moon_light.rgb;
+    if frame.moon.w <= 0.0 || all(e <= vec3<f32>(0.0)) {
+        return vec3<f32>(0.0);
+    }
+    let to_moon = frame.moon.xyz + frame.camera.xyz - p;
+    let distance = length(to_moon);
+    let l = to_moon / distance;
+    let r = max(length(p), bottom_radius() + ground_offset());
+    let mu = dot(p, l) / max(length(p), 1.0);
+    let sin_horizon = bottom_radius() / r;
+    let mu_horizon = -sqrt(max(1.0 - sin_horizon * sin_horizon, 0.0));
+    let width = max(frame.moon.w / distance, 1.0e-3);
+    let visible = smoothstep(mu_horizon - width, mu_horizon + width, mu);
+    return e * transmittance_to_top(r, mu) * (visible * max(dot(n, l), 0.0));
 }
