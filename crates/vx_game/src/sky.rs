@@ -98,13 +98,15 @@ impl Sky {
         self.snapshot.sun_irradiance_w_m2 / REFERENCE_IRRADIANCE_W_M2
     }
 
-    /// The sun for the renderer. Still grey: the star's colour from its temperature (D44) joins
-    /// with the M4 integration.
+    /// The sun for the renderer, coloured by the star's temperature (D44): the black body colour
+    /// at unit luminance, white for the Sun, times the illuminance at the planet. The LUT terms
+    /// and the terrain's sun term both scale by this per channel illuminance.
     pub fn sun_light(&self) -> SunLight {
         let s = &self.snapshot;
+        let colour = photometry::star_rgb(photometry::star_temperature_k(&self.config().star));
         SunLight {
             direction: s.sun_direction.as_vec3(),
-            illuminance: Vec3::splat(self.sun_relative() as f32),
+            illuminance: Vec3::from(colour.map(|c| c as f32)) * self.sun_relative() as f32,
             angular_radius_rad: s.sun_angular_radius_rad as f32,
         }
     }
@@ -124,6 +126,8 @@ impl Sky {
             albedo: albedo as f32,
             illuminance: Vec3::splat((fraction * self.sun_relative()) as f32),
             phase_angle_rad: phase_angle_rad as f32,
+            // The sun's LUTs alone until the dominant light of D43 is wired.
+            light_blend: 0.0,
         })
     }
 
@@ -210,6 +214,24 @@ mod tests {
             .expect("the default system has a moon");
         assert!(moon.illuminance.x >= 0.0 && moon.illuminance.x < 1.0e-4);
         assert!((0.0..=std::f32::consts::PI).contains(&moon.phase_angle_rad));
+    }
+
+    #[test]
+    fn the_sun_is_white_for_the_sun_and_tinted_for_other_stars() {
+        let sky = Sky::new(SystemConfig::default());
+        let sun = sky.sun_light().illuminance / sky.sun_relative() as f32;
+        for c in sun.to_array() {
+            assert!((c - 1.0).abs() < 0.01, "the default star is white: {sun}");
+        }
+        // A star of a third the Sun's luminosity at the Sun's radius is a cooler K star, about
+        // 4,400 K: redder at the same luminance, the brightness staying with the illuminance.
+        let mut config = SystemConfig::default();
+        config.star.luminosity_w /= 3.0;
+        let cool = Sky::new(config);
+        let tint = cool.sun_light().illuminance / cool.sun_relative() as f32;
+        assert!(tint.x > tint.y && tint.y > tint.z, "{tint}");
+        let luminance = 0.2126 * tint.x + 0.7152 * tint.y + 0.0722 * tint.z;
+        assert!((luminance - 1.0).abs() < 1.0e-4, "{luminance}");
     }
 
     #[test]

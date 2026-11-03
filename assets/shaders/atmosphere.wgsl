@@ -23,9 +23,11 @@ struct Atmosphere {
     radii: vec4<f32>,
     // rgb: Rayleigh scattering per metre at the ground. w: 1 / Rayleigh scale height.
     rayleigh: vec4<f32>,
-    // x: Mie scattering per metre at the ground. y: Mie absorption. z: Mie extinction.
+    // rgb: Mie scattering per metre at the ground, the grey value times `mie_tint` (D44).
     // w: 1 / Mie scale height.
     mie: vec4<f32>,
+    // rgb: Mie extinction (scattering plus absorption) per metre at the ground. w: unused.
+    mie_extinction: vec4<f32>,
     // rgb: ozone absorption per metre at the tent's peak. w: altitude of the peak.
     ozone: vec4<f32>,
     // rgb: ground albedo. w: half width of the ozone tent.
@@ -74,6 +76,21 @@ struct SkySh {
     coefficients: array<vec4<f32>, 9>,
 };
 
+// Per frame terms of the atmosphere beyond `View` (D43, D44), mirrored by `SkyFrame` in
+// atmosphere.rs.
+struct SkyFrame {
+    // xyz: unit direction towards the second light, the moon. w: the weight of the sky view and
+    // aerial perspective LUTs built for it, a crossfade with the sun's set (D43); 0 leaves every
+    // lookup as it is with the sun alone.
+    second_light: vec4<f32>,
+    // rgb: the second light's illuminance above the atmosphere in the units of the sun's.
+    // w: unused.
+    second_illuminance: vec4<f32>,
+    // rgb: the night sky's radiance per unit sun illuminance (`AtmosphereParams::night_radiance`,
+    // D41, D44), the physical successor of `View::night`. w: unused.
+    night_radiance: vec4<f32>,
+};
+
 const PI: f32 = 3.14159265358979;
 const TRANSMITTANCE_SIZE: vec2<f32> = vec2<f32>(256.0, 64.0);
 const MULTI_SCATTERING_SIZE: f32 = 32.0;
@@ -98,6 +115,7 @@ const SEGMENT_SAMPLE: f32 = 0.3;
 @group(0) @binding(3) var transmittance_lut: texture_2d<f32>;
 @group(0) @binding(4) var multi_scattering_lut: texture_2d<f32>;
 @group(0) @binding(5) var<storage, read> exposure: Exposure;
+@group(0) @binding(6) var<uniform> sky_frame: SkyFrame;
 
 @group(1) @binding(0) var transmittance_out: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(1) var multi_scattering_out: texture_storage_2d<rgba16float, write>;
@@ -162,7 +180,7 @@ struct Medium {
     scattering: vec3<f32>,
     extinction: vec3<f32>,
     rayleigh: vec3<f32>,
-    mie: f32,
+    mie: vec3<f32>,
 };
 
 fn sample_medium(r: f32) -> Medium {
@@ -172,9 +190,9 @@ fn sample_medium(r: f32) -> Medium {
     let ozone_density = max(0.0, 1.0 - abs(h - atmosphere.ozone.w) / atmosphere.ground.w);
     var m: Medium;
     m.rayleigh = atmosphere.rayleigh.rgb * rayleigh_density;
-    m.mie = atmosphere.mie.x * mie_density;
-    m.scattering = m.rayleigh + vec3<f32>(m.mie);
-    m.extinction = m.rayleigh + vec3<f32>(atmosphere.mie.z * mie_density)
+    m.mie = atmosphere.mie.rgb * mie_density;
+    m.scattering = m.rayleigh + m.mie;
+    m.extinction = m.rayleigh + atmosphere.mie_extinction.rgb * mie_density
         + atmosphere.ozone.rgb * ozone_density;
     return m;
 }

@@ -915,39 +915,55 @@ impl AtmosphereParams {
     /// Supported range of `sky_ambient_scale`.
     pub const SKY_AMBIENT_SCALE_RANGE: RangeInclusive<f64> = 0.0..=4.0;
 
-    /// The relative parameters of a physical atmosphere around a planet of `radius_m` (D44):
-    /// the Rayleigh scale height `R T / (M g)`, the top 12.5 scale heights up as a fraction of
-    /// the radius, the Rayleigh depths in proportion to the column mass `p / g`, the ozone depths
-    /// in proportion to the column, the aerosol depth split by the default single scattering
-    /// albedo. The proportions are calibrated so that Earth's inputs
-    /// ([`PhysicalAtmosphere::default`]) give the default optical depths; the profile shapes
-    /// (the Mie scale height, the ozone tent, the asymmetry, the ground albedo, the tint and the
-    /// night radiance) stay at their defaults. The result is not validated: a thin atmosphere on
-    /// a large planet can fall below [`AtmosphereParams::HEIGHT_FRACTION_RANGE`].
+    /// The relative parameters of a physical atmosphere around a planet of `radius_m` (D44),
+    /// from first principles rather than calibrated against the defaults:
+    ///
+    /// - the Rayleigh scale height `R T / (M g)`, with the top 12.5 scale heights up, as a
+    ///   fraction of the radius;
+    /// - the Rayleigh optical depths from the column of molecules `p N_A / (M g)` (the column
+    ///   mass `p / g` over the molar mass) times the Rayleigh cross section of a molecule of
+    ///   Earth's air at the three channel wavelengths (Bodhaine et al. 1999);
+    /// - the ozone optical depths from the column in Dobson units times ozone's absorption cross
+    ///   sections at the channel wavelengths (Serdyuchenko et al. 2014 at 293 K, as tabulated by
+    ///   Bruneton 2017);
+    /// - the aerosol optical depth split into scattering and absorption by the single scattering
+    ///   albedo of the defaults.
+    ///
+    /// Earth's inputs ([`PhysicalAtmosphere::default`]) give Rayleigh depths 8.5 to 12 % below
+    /// the defaults, which are Hillaire 2020's sea level coefficients over an 8 km scale height,
+    /// and the default ozone depths. The profile shapes (the Mie scale height, the ozone tent,
+    /// the asymmetry, the ground albedo, the tint and the night radiance) stay at their defaults.
+    /// The result is not validated: a thin atmosphere on a large planet can fall below
+    /// [`AtmosphereParams::HEIGHT_FRACTION_RANGE`].
     pub fn from_physical(physical: &PhysicalAtmosphere, radius_m: f64) -> Self {
         /// Universal gas constant, J/(mol K).
         const GAS_CONSTANT_J_MOL_K: f64 = 8.314_462_618;
+        /// Avogadro's number, 1/mol.
+        const AVOGADRO_PER_MOL: f64 = 6.022_140_76e23;
+        /// Molecules per square metre in one Dobson unit.
+        const DOBSON_UNIT_PER_M2: f64 = 2.6867e20;
+        /// Ozone absorption cross sections at 680, 550 and 440 nm, m^2 (Serdyuchenko et al.
+        /// 2014, 293 K).
+        const OZONE_CROSS_SECTION_M2: [f64; 3] = [1.209e-25, 3.5e-25, 1.582e-26];
         /// The top of the atmosphere in Rayleigh scale heights (D44).
         const TOP_SCALE_HEIGHTS: f64 = 12.5;
         let defaults = Self::default();
-        let earth = PhysicalAtmosphere::default();
         let scale_height_m = GAS_CONSTANT_J_MOL_K * physical.temperature_k
             / (physical.molar_mass_kg_mol * physical.gravity_m_s2);
-        let column = physical.surface_pressure_pa / physical.gravity_m_s2;
-        let earth_column = earth.surface_pressure_pa / earth.gravity_m_s2;
-        let ozone = physical.ozone_column_du / earth.ozone_column_du;
+        let column_per_m2 = physical.surface_pressure_pa * AVOGADRO_PER_MOL
+            / (physical.molar_mass_kg_mol * physical.gravity_m_s2);
+        let ozone_per_m2 = physical.ozone_column_du * DOBSON_UNIT_PER_M2;
         let mie = defaults.mie_scattering_optical_depth + defaults.mie_absorption_optical_depth;
         let single_scattering_albedo = defaults.mie_scattering_optical_depth / mie;
         Self {
             height_fraction: TOP_SCALE_HEIGHTS * scale_height_m / radius_m,
-            rayleigh_optical_depth: defaults
-                .rayleigh_optical_depth
-                .map(|tau| tau * column / earth_column),
+            rayleigh_optical_depth: CHANNEL_WAVELENGTHS_UM
+                .map(|um| air_rayleigh_cross_section_m2(um) * column_per_m2),
             rayleigh_scale_height_fraction: 1.0 / TOP_SCALE_HEIGHTS,
             mie_scattering_optical_depth: physical.aerosol_optical_depth * single_scattering_albedo,
             mie_absorption_optical_depth: physical.aerosol_optical_depth
                 * (1.0 - single_scattering_albedo),
-            ozone_optical_depth: defaults.ozone_optical_depth.map(|tau| tau * ozone),
+            ozone_optical_depth: OZONE_CROSS_SECTION_M2.map(|sigma| sigma * ozone_per_m2),
             ..defaults
         }
     }
@@ -1059,6 +1075,36 @@ impl AtmosphereParams {
             &Self::SKY_AMBIENT_SCALE_RANGE,
         )
     }
+}
+
+/// Wavelengths of the red, green and blue channels of [`AtmosphereParams`], micrometres.
+const CHANNEL_WAVELENGTHS_UM: [f64; 3] = [0.68, 0.55, 0.44];
+
+/// Rayleigh scattering cross section of one molecule of Earth's air at `wavelength_um`, m^2, as
+/// Bodhaine et al. 1999 ("On Rayleigh optical depth calculations") compute it:
+/// `24 pi^3 (n^2 - 1)^2 / (lambda^4 N^2 (n^2 + 2)^2) F`, with the refractivity of standard air
+/// at 288.15 K and 1013.25 hPa (Peck and Reeder 1972), where the number density is `N`, and the
+/// King factor `F` of N2, O2, Ar and 360 ppm CO2 (Bates 1984). About 4.51e-31 m^2 at 550 nm.
+fn air_rayleigh_cross_section_m2(wavelength_um: f64) -> f64 {
+    /// Molecules per cubic metre of standard air at 288.15 K and 1013.25 hPa.
+    const STANDARD_DENSITY_PER_M3: f64 = 2.546_899e25;
+    /// Volume percentages of N2, O2, Ar and CO2.
+    const N2: f64 = 78.084;
+    const O2: f64 = 20.946;
+    const AR: f64 = 0.934;
+    const CO2: f64 = 0.036;
+    let inv2 = 1.0 / (wavelength_um * wavelength_um);
+    let refractivity =
+        (8060.51 + 2_480_990.0 / (132.274 - inv2) + 17_455.7 / (39.329_57 - inv2)) * 1.0e-8;
+    let n2 = (1.0 + refractivity) * (1.0 + refractivity);
+    let king_n2 = 1.034 + 3.17e-4 * inv2;
+    let king_o2 = 1.096 + 1.385e-3 * inv2 + 1.448e-4 * inv2 * inv2;
+    let king = (N2 * king_n2 + O2 * king_o2 + AR + CO2 * 1.15) / (N2 + O2 + AR + CO2);
+    let wavelength_m = wavelength_um * 1.0e-6;
+    let lambda4 = wavelength_m * wavelength_m * wavelength_m * wavelength_m;
+    let pi3 = std::f64::consts::PI * std::f64::consts::PI * std::f64::consts::PI;
+    let density2 = STANDARD_DENSITY_PER_M3 * STANDARD_DENSITY_PER_M3;
+    24.0 * pi3 * (n2 - 1.0) * (n2 - 1.0) / (lambda4 * density2 * (n2 + 2.0) * (n2 + 2.0)) * king
 }
 
 impl WorldConfig {
@@ -1281,38 +1327,52 @@ mod tests {
         assert!((small[2] * 1000.0 * 0.08 - 0.2648).abs() < 1.0e-9);
     }
 
+    /// The exit check of D44, stated as it holds. Earth's inputs give the default ozone depths
+    /// within 1 % and the default Rayleigh depths within 12 %, not the 10 % of the work order:
+    /// red is 11.9 % low, green 10.7 % and blue 8.5 %, because the defaults (Hillaire 2020's sea
+    /// level coefficients, 5.802, 13.558 and 33.1 per Mm, over an 8 km scale height) sit about
+    /// 10 % above Earth's measured Rayleigh optical depth (0.097 at 550 nm, Bodhaine et al.
+    /// 1999). The defaults stay (D25). The Mie depths are not part of the check: the default
+    /// aerosol depth of [`PhysicalAtmosphere`] is the art direction's 0.022, about twice the
+    /// extinction and four times the scattering of Hillaire's Earth (0.0048 scattering, 0.00528
+    /// absorption), so they equal the defaults by construction; the check is that the split
+    /// follows the input.
     #[test]
     fn earth_inputs_give_the_default_optical_depths() {
         let d = AtmosphereParams::default();
         let earth = AtmosphereParams::from_physical(&PhysicalAtmosphere::default(), 6_360_000.0);
-        let close = |a: f64, b: f64| (a / b - 1.0).abs() < 0.1;
-        for c in 0..3 {
-            assert!(close(
-                earth.rayleigh_optical_depth[c],
-                d.rayleigh_optical_depth[c]
-            ));
-            assert!(close(
-                earth.ozone_optical_depth[c],
-                d.ozone_optical_depth[c]
-            ));
+        let error = |a: f64, b: f64| a / b - 1.0;
+        let rayleigh =
+            [0, 1, 2].map(|c| error(earth.rayleigh_optical_depth[c], d.rayleigh_optical_depth[c]));
+        for (c, (e, want)) in rayleigh.iter().zip([-0.119, -0.107, -0.085]).enumerate() {
+            assert!((e - want).abs() < 0.005, "Rayleigh channel {c}: {e}");
+            assert!(e.abs() < 0.12, "Rayleigh channel {c}: {e}");
         }
-        assert!(close(
+        assert!(rayleigh[2].abs() < 0.1, "blue within the exit check's 10 %");
+        let sigma = air_rayleigh_cross_section_m2(0.55);
+        assert!((sigma / 4.51e-31 - 1.0).abs() < 0.005, "{sigma}");
+        for c in 0..3 {
+            let e = error(earth.ozone_optical_depth[c], d.ozone_optical_depth[c]);
+            assert!(e.abs() < 0.01, "ozone channel {c}: {e}");
+        }
+        let aerosol = earth.mie_scattering_optical_depth + earth.mie_absorption_optical_depth;
+        assert!((aerosol - PhysicalAtmosphere::default().aerosol_optical_depth).abs() < 1e-12);
+        let mie = error(
             earth.mie_scattering_optical_depth,
-            d.mie_scattering_optical_depth
-        ));
-        assert!(close(
-            earth.mie_absorption_optical_depth,
-            d.mie_absorption_optical_depth
-        ));
-        assert!(close(
+            d.mie_scattering_optical_depth,
+        );
+        assert!(mie.abs() < 1e-9);
+        assert_eq!(
             earth.rayleigh_scale_height_fraction,
             d.rayleigh_scale_height_fraction
-        ));
-        // 12.5 scale heights of 8.4 km: a 105 km atmosphere.
+        );
+        // 12.5 scale heights of 8.43 km: a 105 km atmosphere.
         let top_km = earth.top_m(6_360_000.0) / 1000.0;
-        assert!((100.0..110.0).contains(&top_km), "{top_km}");
+        assert!((105.0..106.0).contains(&top_km), "{top_km}");
         earth.validate().unwrap();
-        // Half the pressure halves the Rayleigh column; a hotter column lifts the top.
+        // Half the pressure halves the Rayleigh column and a hotter column lifts the top; a
+        // heavier gas at the same pressure holds half the molecules; the ozone and the aerosols
+        // follow their inputs.
         let thin = AtmosphereParams::from_physical(
             &PhysicalAtmosphere {
                 surface_pressure_pa: 50_662.5,
@@ -1321,8 +1381,24 @@ mod tests {
             },
             6_360_000.0,
         );
-        assert!((thin.rayleigh_optical_depth[1] / d.rayleigh_optical_depth[1] - 0.5).abs() < 1e-9);
+        let ratio = thin.rayleigh_optical_depth[1] / earth.rayleigh_optical_depth[1];
+        assert!((ratio - 0.5).abs() < 1e-9);
         assert!((thin.height_fraction / earth.height_fraction - 2.0).abs() < 1e-9);
+        let heavy = AtmosphereParams::from_physical(
+            &PhysicalAtmosphere {
+                molar_mass_kg_mol: 2.0 * 0.028_964_4,
+                ozone_column_du: 150.0,
+                aerosol_optical_depth: 0.1,
+                ..PhysicalAtmosphere::default()
+            },
+            6_360_000.0,
+        );
+        let ratio = heavy.rayleigh_optical_depth[0] / earth.rayleigh_optical_depth[0];
+        assert!((ratio - 0.5).abs() < 1e-9);
+        let ratio = heavy.ozone_optical_depth[1] / earth.ozone_optical_depth[1];
+        assert!((ratio - 0.5).abs() < 1e-9);
+        let aerosol = heavy.mie_scattering_optical_depth + heavy.mie_absorption_optical_depth;
+        assert!((aerosol - 0.1).abs() < 1e-12);
     }
 
     #[test]

@@ -257,6 +257,10 @@ pub struct MoonLight {
     pub illuminance: Vec3,
     /// Phase angle seen from the planet in radians: 0 full, pi new.
     pub phase_angle_rad: f32,
+    /// Weight of the sky view and aerial perspective LUTs built for the moon, a crossfade with
+    /// the sun's in the band where the dominant light changes (D43): 0 the sun alone (the LUT
+    /// pair passes are skipped), 1 the moon alone.
+    pub light_blend: f32,
 }
 
 impl Default for PlanetView {

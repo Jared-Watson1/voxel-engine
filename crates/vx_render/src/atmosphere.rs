@@ -43,18 +43,14 @@ const LUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 #[cfg(test)]
 pub(crate) const TRANSMITTANCE_STEPS: u32 = 128;
 
-/// Multiplier on the physical sky irradiance. 1.0 keeps the ambient physical; the strong blue
-/// ambient of the art direction comes from the irradiance LUT itself (about a fifth of the sun's
-/// irradiance at noon on the default sky, more at low sun) and from the absence of shadows in M2.
-pub(crate) const SKY_AMBIENT_SCALE: f32 = 1.0;
-
 /// Night floor: radiance of a uniform dim blue sky added to the sky and, as irradiance, to the
 /// terrain, per unit of sun illuminance. Starlight and airglow are about 1e-8 of daylight and
 /// moonlight about 1e-6, invisible at a fixed exposure, so this floor stands in for the adapted
 /// eye (with the bluish cast of scotopic vision) until auto exposure exists. Artistic, not
 /// physical: about a sixth of the noon zenith's blue, the least that survives the toe of the
 /// tonemap as a dark navy sky over near black terrain at an exposure of 0 EV. Replaced by
-/// `AtmosphereParams::night_radiance` once the auto exposure exists (D41).
+/// `AtmosphereParams::night_radiance` (in [`SkyFrame::night_radiance`]) once the auto exposure
+/// exists (D41); the lighting reads both until it switches.
 pub(crate) const NIGHT_SKY_RADIANCE: [f32; 3] = [0.0012, 0.0020, 0.0045];
 
 /// Matches `struct Atmosphere` in `assets/shaders/atmosphere.wgsl` (engineering rule 9).
@@ -65,20 +61,65 @@ pub(crate) struct AtmosphereUniform {
     pub radii: [f32; 4],
     /// rgb: Rayleigh scattering per metre at the ground. w: inverse scale height.
     pub rayleigh: [f32; 4],
-    /// x: Mie scattering, y: absorption, z: extinction per metre at the ground. w: inverse scale
-    /// height.
+    /// rgb: Mie scattering per metre at the ground, the grey value times `mie_tint` (D44).
+    /// w: inverse scale height.
     pub mie: [f32; 4],
+    /// rgb: Mie extinction (scattering plus absorption) per metre at the ground. w: unused.
+    pub mie_extinction: [f32; 4],
     /// rgb: ozone absorption per metre at the tent's peak. w: altitude of the peak.
     pub ozone: [f32; 4],
     /// rgb: ground albedo. w: half width of the ozone tent.
     pub ground: [f32; 4],
 }
 
-const _: () = assert!(size_of::<AtmosphereUniform>() == 80);
+const _: () = assert!(size_of::<AtmosphereUniform>() == 96);
 const _: () = assert!(std::mem::offset_of!(AtmosphereUniform, rayleigh) == 16);
 const _: () = assert!(std::mem::offset_of!(AtmosphereUniform, mie) == 32);
-const _: () = assert!(std::mem::offset_of!(AtmosphereUniform, ozone) == 48);
-const _: () = assert!(std::mem::offset_of!(AtmosphereUniform, ground) == 64);
+const _: () = assert!(std::mem::offset_of!(AtmosphereUniform, mie_extinction) == 48);
+const _: () = assert!(std::mem::offset_of!(AtmosphereUniform, ozone) == 64);
+const _: () = assert!(std::mem::offset_of!(AtmosphereUniform, ground) == 80);
+
+/// Matches `struct SkyFrame` in `assets/shaders/atmosphere.wgsl`: the per frame terms of the
+/// atmosphere beyond [`ViewUniform`] (whose 224 bytes are frozen), at group 0 binding 6.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct SkyFrame {
+    /// xyz: unit direction towards the second light, the moon (D43). w: the weight of the LUT
+    /// set built for it in the sky view and aerial perspective lookups, a crossfade with the
+    /// sun's set; 0 leaves every lookup as it is with the sun alone.
+    pub second_light: [f32; 4],
+    /// rgb: the second light's illuminance above the atmosphere in the units of the sun's.
+    /// w: unused.
+    pub second_illuminance: [f32; 4],
+    /// rgb: the night sky's radiance per unit sun illuminance,
+    /// `AtmosphereParams::night_radiance` (D41, D44). w: unused.
+    pub night_radiance: [f32; 4],
+}
+
+const _: () = assert!(size_of::<SkyFrame>() == 48);
+
+impl SkyFrame {
+    pub(crate) fn new(frame: &FrameInput, params: &AtmosphereParams) -> Self {
+        let [nr, ng, nb] = params.night_radiance.map(|x| x as f32);
+        let (second_light, second_illuminance) = match frame.moon {
+            Some(moon) if moon.light_blend > 0.0 => {
+                // The moon's direction from the planet centre; both positions are camera
+                // relative, and the parallax of the camera is negligible at the moon's distance.
+                let direction = (moon.centre_m - frame.planet.centre_m).normalize_or(Vec3::Y);
+                (
+                    direction.extend(moon.light_blend.min(1.0)).to_array(),
+                    moon.illuminance.extend(0.0).to_array(),
+                )
+            }
+            _ => ([0.0, 1.0, 0.0, 0.0], [0.0; 4]),
+        };
+        Self {
+            second_light,
+            second_illuminance,
+            night_radiance: [nr, ng, nb, 0.0],
+        }
+    }
+}
 
 /// Matches `struct View` in `assets/shaders/atmosphere.wgsl` (engineering rule 9).
 #[repr(C)]
@@ -131,7 +172,9 @@ pub(crate) struct SkySh {
 const _: () = assert!(size_of::<SkySh>() == 144);
 
 impl ViewUniform {
-    pub(crate) fn new(frame: &FrameInput, width: u32, height: u32) -> Self {
+    /// The view of `frame` on a `width` x `height` target, the sky ambient scaled by
+    /// `sky_ambient_scale` (`AtmosphereParams::sky_ambient_scale`, D44).
+    pub(crate) fn new(frame: &FrameInput, width: u32, height: u32, sky_ambient_scale: f32) -> Self {
         let (moon, albedo, moon_light) = match frame.moon {
             Some(m) => (
                 m.centre_m.extend(m.radius_m).to_array(),
@@ -159,7 +202,7 @@ impl ViewUniform {
             params: [
                 width as f32,
                 height as f32,
-                SKY_AMBIENT_SCALE,
+                sky_ambient_scale,
                 froxel_angle_rad(frame.view_proj),
             ],
             moon_light,
@@ -189,8 +232,9 @@ pub(crate) struct Coefficients {
     pub top_m: f64,
     pub rayleigh_per_m: [f64; 3],
     pub inv_rayleigh_height_per_m: f64,
-    pub mie_scattering_per_m: f64,
-    pub mie_absorption_per_m: f64,
+    /// Per channel: the grey Mie coefficients times `mie_tint` (D44).
+    pub mie_scattering_per_m: [f64; 3],
+    pub mie_absorption_per_m: [f64; 3],
     pub inv_mie_height_per_m: f64,
     pub mie_asymmetry: f64,
     pub ozone_per_m: [f64; 3],
@@ -208,8 +252,8 @@ impl Coefficients {
             top_m: radius_m + height,
             rayleigh_per_m: params.rayleigh_scattering_per_m(radius_m),
             inv_rayleigh_height_per_m: 1.0 / (params.rayleigh_scale_height_fraction * height),
-            mie_scattering_per_m,
-            mie_absorption_per_m,
+            mie_scattering_per_m: params.mie_tint.map(|t| mie_scattering_per_m * t),
+            mie_absorption_per_m: params.mie_tint.map(|t| mie_absorption_per_m * t),
             inv_mie_height_per_m: 1.0 / (params.mie_scale_height_fraction * height),
             mie_asymmetry: params.mie_asymmetry,
             ozone_per_m: params.ozone_absorption_per_m(radius_m),
@@ -234,8 +278,8 @@ impl Coefficients {
         let rayleigh = (-h * self.inv_rayleigh_height_per_m).exp();
         let mie = (-h * self.inv_mie_height_per_m).exp();
         let ozone = (1.0 - (h - self.ozone_centre_m).abs() / self.ozone_half_width_m).max(0.0);
-        let mie_ext = (self.mie_scattering_per_m + self.mie_absorption_per_m) * mie;
         std::array::from_fn(|c| {
+            let mie_ext = (self.mie_scattering_per_m[c] + self.mie_absorption_per_m[c]) * mie;
             self.rayleigh_per_m[c] * rayleigh + mie_ext + self.ozone_per_m[c] * ozone
         })
     }
@@ -290,6 +334,9 @@ impl Coefficients {
         let [rr, rg, rb] = self.rayleigh_per_m.map(f);
         let [or, og, ob] = self.ozone_per_m.map(f);
         let [gr, gg, gb] = self.ground_albedo.map(f);
+        let [sr, sg, sb] = self.mie_scattering_per_m.map(f);
+        let [er, eg, eb] =
+            std::array::from_fn(|c| f(self.mie_scattering_per_m[c] + self.mie_absorption_per_m[c]));
         AtmosphereUniform {
             radii: [
                 f(self.bottom_m),
@@ -298,12 +345,8 @@ impl Coefficients {
                 f(self.aerial_range_m()),
             ],
             rayleigh: [rr, rg, rb, f(self.inv_rayleigh_height_per_m)],
-            mie: [
-                f(self.mie_scattering_per_m),
-                f(self.mie_absorption_per_m),
-                f(self.mie_scattering_per_m + self.mie_absorption_per_m),
-                f(self.inv_mie_height_per_m),
-            ],
+            mie: [sr, sg, sb, f(self.inv_mie_height_per_m)],
+            mie_extinction: [er, eg, eb, 0.0],
             ozone: [or, og, ob, f(self.ozone_centre_m)],
             ground: [gr, gg, gb, f(self.ozone_half_width_m)],
         }
@@ -415,12 +458,16 @@ pub(crate) struct AtmospherePass {
     pipelines: LutPipelines,
     /// [`SkySh`] for the lighting's group 2 binding 6.
     sky_sh: wgpu::Buffer,
+    /// The frame's [`SkyFrame`], as written by [`AtmospherePass::prepare_frame`].
+    sky_frame: SkyFrame,
 }
 
 /// The resources of group 0 other than the LUTs and the exposure buffers.
 struct SharedInputs {
     atmosphere_uniform: wgpu::Buffer,
     view_uniform: wgpu::Buffer,
+    /// [`SkyFrame`] at binding 6.
+    sky_frame: wgpu::Buffer,
     sampler: wgpu::Sampler,
     /// Stands in for a LUT a pass writes while group 0 is bound.
     placeholder: Lut,
@@ -471,6 +518,10 @@ fn shared_groups(
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: exposure.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: inputs.sky_frame.as_entire_binding(),
                 },
             ],
         })
@@ -559,6 +610,7 @@ fn layouts(device: &wgpu::Device) -> Layouts {
                 },
                 count: None,
             },
+            uniform_entry(6),
         ],
     });
     let output = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
@@ -680,9 +732,16 @@ impl AtmospherePass {
             ),
         };
         let layouts = layouts(device);
+        let sky_frame = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("atmosphere sky frame uniform"),
+            size: size_of::<SkyFrame>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let shared_inputs = SharedInputs {
             atmosphere_uniform: atmosphere_uniform.clone(),
             view_uniform: view_uniform.clone(),
+            sky_frame,
             sampler,
             placeholder: Lut::new(device, "lut placeholder", [1, 1, 1], false),
         };
@@ -760,6 +819,7 @@ impl AtmospherePass {
             out_aerial,
             pipelines,
             sky_sh,
+            sky_frame: SkyFrame::zeroed(),
         }
     }
 
@@ -848,8 +908,15 @@ impl AtmospherePass {
             let uniform = self.coefficients().uniform();
             queue.write_buffer(&self.atmosphere_uniform, 0, bytemuck::bytes_of(&uniform));
         }
-        let view = ViewUniform::new(frame, width, height);
+        let view = ViewUniform::new(frame, width, height, self.params.sky_ambient_scale as f32);
         queue.write_buffer(&self.view_uniform, 0, bytemuck::bytes_of(&view));
+        let sky_frame = SkyFrame::new(frame, &self.params);
+        queue.write_buffer(
+            &self.shared_inputs.sky_frame,
+            0,
+            bytemuck::bytes_of(&sky_frame),
+        );
+        self.sky_frame = sky_frame;
     }
 
     /// Encodes the LUT passes this frame needs: transmittance or multiple scattering in the two
@@ -973,6 +1040,7 @@ pub(crate) mod tests {
                     std::mem::offset_of!(AtmosphereUniform, radii),
                     std::mem::offset_of!(AtmosphereUniform, rayleigh),
                     std::mem::offset_of!(AtmosphereUniform, mie),
+                    std::mem::offset_of!(AtmosphereUniform, mie_extinction),
                     std::mem::offset_of!(AtmosphereUniform, ozone),
                     std::mem::offset_of!(AtmosphereUniform, ground),
                 ]
@@ -998,6 +1066,17 @@ pub(crate) mod tests {
             let (size, offsets) = wgsl_struct_layout(source, "SkySh");
             assert_eq!(size as usize, size_of::<SkySh>());
             assert_eq!(offsets, [std::mem::offset_of!(SkySh, coefficients) as u32]);
+            let (size, offsets) = wgsl_struct_layout(source, "SkyFrame");
+            assert_eq!(size as usize, size_of::<SkyFrame>());
+            assert_eq!(
+                offsets,
+                [
+                    std::mem::offset_of!(SkyFrame, second_light),
+                    std::mem::offset_of!(SkyFrame, second_illuminance),
+                    std::mem::offset_of!(SkyFrame, night_radiance),
+                ]
+                .map(|o| o as u32)
+            );
         }
     }
 
@@ -1027,13 +1106,22 @@ pub(crate) mod tests {
                 },
                 10_000.0,
             ),
+            // Coloured aerosols: the tint scales each channel's Mie depths (D44).
+            (
+                AtmosphereParams {
+                    mie_tint: [1.0, 0.5, 0.25],
+                    ..AtmosphereParams::default()
+                },
+                600_000.0,
+            ),
         ];
         for (params, radius_m) in cases {
             let k = Coefficients::new(&params, radius_m);
             let depth = k.optical_depth_to_top(k.bottom_m, 1.0, TRANSMITTANCE_STEPS);
             let mie = params.mie_scattering_optical_depth + params.mie_absorption_optical_depth;
-            let expected = sum3(params.rayleigh_optical_depth, params.ozone_optical_depth)
-                .map(|tau| tau + mie);
+            let ray_ozone = sum3(params.rayleigh_optical_depth, params.ozone_optical_depth);
+            let expected: [f64; 3] =
+                std::array::from_fn(|c| ray_ozone[c] + mie * params.mie_tint[c]);
             for c in 0..3 {
                 let error = (depth[c] - expected[c]).abs() / expected[c];
                 assert!(
@@ -1071,8 +1159,8 @@ pub(crate) mod tests {
             top_m: 1.0e9 + thickness_m,
             rayleigh_per_m: [tau / thickness_m; 3],
             inv_rayleigh_height_per_m: 0.0,
-            mie_scattering_per_m: 0.0,
-            mie_absorption_per_m: 0.0,
+            mie_scattering_per_m: [0.0; 3],
+            mie_absorption_per_m: [0.0; 3],
             inv_mie_height_per_m: 0.0,
             mie_asymmetry: 0.8,
             ozone_per_m: [0.0; 3],
@@ -1233,8 +1321,9 @@ pub(crate) mod tests {
             albedo: 0.12,
             illuminance: Vec3::splat(2.2e-5),
             phase_angle_rad: 0.5,
+            light_blend: 0.0,
         });
-        let view = ViewUniform::new(&frame, 64, 64);
+        let view = ViewUniform::new(&frame, 64, 64, 1.0);
         assert_eq!(view.moon_light, [2.2e-5, 2.2e-5, 2.2e-5, 0.5]);
         assert_eq!(view.celestial[0], [0.0, 0.0, 1.0, 0.0]);
         assert_eq!(view.celestial[2], [0.0, 1.0, 0.0, 0.0]);
@@ -1464,6 +1553,139 @@ pub(crate) mod tests {
                         "radius {radius_m}, texel ({x}, {y}) channel {c}: gpu {} cpu {cpu}",
                         gpu[c]
                     );
+                }
+            }
+        }
+    }
+
+    /// Every LUT texel finite and non negative.
+    fn assert_luts_finite(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &AtmospherePass,
+        what: &str,
+    ) {
+        for (name, view) in [
+            ("transmittance", &pass.luts.transmittance.view),
+            ("multiple scattering", &pass.luts.multi_scattering.view),
+            ("irradiance", &pass.luts.irradiance.view),
+            ("sky view", &pass.luts.sky_view.view),
+            ("aerial perspective", &pass.luts.aerial.view),
+        ] {
+            let texels = read_lut(device, queue, view);
+            assert!(
+                texels
+                    .iter()
+                    .all(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0)),
+                "{name} LUT finite and non negative with {what}"
+            );
+        }
+    }
+
+    /// The LUTs rebuild at both ends of every [`AtmosphereParams`] range (D44): each field at the
+    /// start and at the end of the range `validate` accepts, the others at their defaults, on the
+    /// 600 km design planet seen from the ground and from 1,500 km. The ozone tent's width must
+    /// be positive, so its lower end is 0.001 of the atmosphere.
+    #[test]
+    fn atmosphere_luts_at_both_ends_of_every_parameter_range() {
+        let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+            eprintln!(
+                "no GPU adapter available, skipping atmosphere_luts_at_both_ends_of_every_parameter_range"
+            );
+            return;
+        };
+        type Set = fn(&mut AtmosphereParams, f64);
+        let p = AtmosphereParams::default;
+        let fields: [(&str, (f64, f64), Set); 14] = [
+            (
+                "height_fraction",
+                AtmosphereParams::HEIGHT_FRACTION_RANGE.into_inner(),
+                |p, v| p.height_fraction = v,
+            ),
+            (
+                "rayleigh_optical_depth",
+                AtmosphereParams::OPTICAL_DEPTH_RANGE.into_inner(),
+                |p, v| p.rayleigh_optical_depth = [v; 3],
+            ),
+            (
+                "rayleigh_scale_height_fraction",
+                AtmosphereParams::SCALE_HEIGHT_FRACTION_RANGE.into_inner(),
+                |p, v| p.rayleigh_scale_height_fraction = v,
+            ),
+            (
+                "mie_scattering_optical_depth",
+                AtmosphereParams::OPTICAL_DEPTH_RANGE.into_inner(),
+                |p, v| p.mie_scattering_optical_depth = v,
+            ),
+            (
+                "mie_absorption_optical_depth",
+                AtmosphereParams::OPTICAL_DEPTH_RANGE.into_inner(),
+                |p, v| p.mie_absorption_optical_depth = v,
+            ),
+            (
+                "mie_scale_height_fraction",
+                AtmosphereParams::SCALE_HEIGHT_FRACTION_RANGE.into_inner(),
+                |p, v| p.mie_scale_height_fraction = v,
+            ),
+            (
+                "mie_asymmetry",
+                AtmosphereParams::MIE_ASYMMETRY_RANGE.into_inner(),
+                |p, v| p.mie_asymmetry = v,
+            ),
+            (
+                "ozone_optical_depth",
+                AtmosphereParams::OPTICAL_DEPTH_RANGE.into_inner(),
+                |p, v| p.ozone_optical_depth = [v; 3],
+            ),
+            (
+                "ozone_centre_fraction",
+                AtmosphereParams::FRACTION_RANGE.into_inner(),
+                |p, v| p.ozone_centre_fraction = v,
+            ),
+            (
+                "ozone_width_fraction",
+                (1.0e-3, *AtmosphereParams::FRACTION_RANGE.end()),
+                |p, v| p.ozone_width_fraction = v,
+            ),
+            (
+                "ground_albedo",
+                AtmosphereParams::FRACTION_RANGE.into_inner(),
+                |p, v| p.ground_albedo = [v; 3],
+            ),
+            (
+                "mie_tint",
+                AtmosphereParams::FRACTION_RANGE.into_inner(),
+                |p, v| p.mie_tint = [v; 3],
+            ),
+            (
+                "night_radiance",
+                AtmosphereParams::NIGHT_RADIANCE_RANGE.into_inner(),
+                |p, v| p.night_radiance = [v; 3],
+            ),
+            (
+                "sky_ambient_scale",
+                AtmosphereParams::SKY_AMBIENT_SCALE_RANGE.into_inner(),
+                |p, v| p.sky_ambient_scale = v,
+            ),
+        ];
+        let radius_m = 600_000.0_f32;
+        let sun = Vec3::new(0.4, 0.9, 0.2);
+        let views = [
+            frame_input(radius_m, 2.0, sun, Vec3::X, 64, 64),
+            frame_input(radius_m, 1.5e6, sun, Vec3::NEG_Y, 64, 64),
+        ];
+        let mut pass = AtmospherePass::new(&device, &queue);
+        for (name, (start, end), set) in fields {
+            for value in [start, end] {
+                let mut params = p();
+                set(&mut params, value);
+                params
+                    .validate()
+                    .unwrap_or_else(|e| panic!("{name} = {value} is in range: {e}"));
+                pass.set_params(&params, f64::from(radius_m));
+                for frame in &views {
+                    run_luts(&device, &queue, &mut pass, frame);
+                    assert_luts_finite(&device, &queue, &pass, &format!("{name} = {value}"));
                 }
             }
         }
@@ -1858,6 +2080,51 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
         frame_input(10_000.0, 30.0, sun, forward, width, height)
     }
 
+    /// The sun's colour reaches every term (D44): with a sun of illuminance (1, 0, 0) the red
+    /// channel of the HDR frame is a white sun's and green and blue keep only the light that does
+    /// not come from the sun (the night floor), so the sky, the aerial perspective (froxels and
+    /// march), the ambient and the terrain's sun term all scale per channel.
+    #[test]
+    fn the_sun_colour_scales_every_term_per_channel() {
+        let Some(mut h) = Harness::new(160, 90) else {
+            eprintln!(
+                "no GPU adapter available, skipping the_sun_colour_scales_every_term_per_channel"
+            );
+            return;
+        };
+        let (w, hh) = (h.width, h.height);
+        let views = [
+            ground_view(w, hh, 20.0, Vec3::new(1.0, -0.05, 0.0)),
+            frame_input(
+                10_000.0,
+                30_000.0,
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(0.0, -1.0, 0.05),
+                w,
+                hh,
+            ),
+        ];
+        for mut frame in views {
+            let mut hdr = |illuminance: Vec3| {
+                frame.sun.illuminance = illuminance;
+                h.render(&frame, Surface::Sphere);
+                h.render(&frame, Surface::Sphere);
+                h.read_hdr()
+            };
+            let white = hdr(Vec3::ONE);
+            let red = hdr(Vec3::X);
+            let dark = hdr(Vec3::ZERO);
+            let close = |a: f32, b: f32| (a - b).abs() <= 1.0e-6 + 2.0e-3 * a.abs().max(b.abs());
+            let mut lit = 0;
+            for ((w, r), d) in white.iter().zip(&red).zip(&dark) {
+                assert!(close(r[0], w[0]), "red follows the white sun: {r:?} {w:?}");
+                assert!(close(r[1], d[1]) && close(r[2], d[2]), "{r:?} {d:?}");
+                lit += usize::from(w[0] > 10.0 * d[0] + 1.0e-4);
+            }
+            assert!(lit > white.len() / 20, "the sun lights the frame: {lit}");
+        }
+    }
+
     #[test]
     fn lighting_and_tonemap_produce_a_blue_sky_and_lit_terrain() {
         let Some(mut h) = Harness::new(320, 180) else {
@@ -2130,6 +2397,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
             albedo: 0.12,
             illuminance: Vec3::splat(2.2e-5),
             phase_angle_rad: 0.0,
+            light_blend: 0.0,
         };
         let mut night = ground_view(w, hh, -25.0, Vec3::new(1.0, 0.25, 0.4));
         night.moon = Some(moon);
