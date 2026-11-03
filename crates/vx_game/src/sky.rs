@@ -11,8 +11,6 @@ use vx_universe::{SimClock, StarSystem, SystemConfig, SystemSnapshot, photometry
 const REFERENCE_IRRADIANCE_W_M2: f64 = 1361.0;
 /// Warp steps for the time keys: real time up to a day per 36 s at the 1 h design default day.
 pub const WARP_STEPS: [f64; 7] = [0.0, 1.0, 10.0, 60.0, 300.0, 1000.0, 10_000.0];
-// The star records are read by the M4 integration (the catalogue upload on a worker); until it
-// lands only the tests use them.
 
 /// Sun elevation at the camera above which the sun alone drives the shadows and the sky LUTs
 /// (D43: the end of nautical twilight).
@@ -237,11 +235,10 @@ fn dominant_light(up: DVec3, sun: (DVec3, Vec3), moon: Option<(DVec3, Vec3)>) ->
     }
 }
 
-/// The seeded star catalogue for [`vx_render::Renderer::set_star_catalogue`] (D43):
+/// The seeded star catalogue for [`vx_render::PreparedStarCatalogue`] (D43):
 /// `lighting.star_count` stars to `lighting.star_magnitude_limit` in system axes, each with its
 /// illuminance in the renderer's unit (the Sun at 1 AU) by Pogson's law and its black body colour
-/// at unit luminance (D44). A few milliseconds; the caller runs it off the main thread.
-#[cfg_attr(not(test), allow(dead_code))]
+/// at unit luminance (D44). A few milliseconds; the startup thread runs it.
 pub fn star_records(seed: u64, lighting: &LightingParams) -> Vec<StarRecord> {
     starfield::catalogue(
         seed,

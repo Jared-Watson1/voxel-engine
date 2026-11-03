@@ -55,7 +55,7 @@ pub use shadow::{
     CascadeRender, ElevationMap, RenderPart, SHADOW_FORMAT, ShadowCascade, ShadowLayer,
     ShadowLight, ShadowMaps, ShadowView,
 };
-pub use stars::{NightView, StarRecord};
+pub use stars::{NightView, PreparedStarCatalogue, StarRecord};
 pub use terrain::FrameUniform;
 pub use water::{WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook, WaterView};
 
@@ -854,13 +854,12 @@ impl Renderer {
         self.passes.post.readout()
     }
 
-    /// Uploads the star catalogue in celestial (system) axes, bucketed by the renderer on six
-    /// face grids for the sky (D43, the layout in `stars.rs`), replacing any earlier one. Builds
-    /// the buckets on the calling thread (about 3 entries per star, 666 KiB for 6,000 stars).
-    pub fn set_star_catalogue(&mut self, stars: &[StarRecord]) {
-        self.passes
-            .stars
-            .set_catalogue(&self.device, &self.queue, stars);
+    /// Uploads the star catalogue in celestial (system) axes, bucketed on six face grids for the
+    /// sky by [`PreparedStarCatalogue::new`] off the main thread (D43, the layout in `stars.rs`),
+    /// replacing any earlier one. Only copies the buckets into a new buffer (about 3 entries per
+    /// star, 666 KiB for 6,000 stars). Until called, the sky has no stars.
+    pub fn set_star_catalogue(&mut self, catalogue: &PreparedStarCatalogue) {
+        self.passes.stars.set_prepared(&self.device, catalogue);
     }
 
     /// Sizes the sun's shadow array (D37) from the lighting configuration; the same shape again

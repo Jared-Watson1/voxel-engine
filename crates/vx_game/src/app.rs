@@ -9,7 +9,7 @@ use vx_core::{
 };
 use vx_render::{
     EguiFrame, FrameInput, FrameStatus, GpuTimings, MaterialTextures, PlanetView,
-    PreparedMaterialTextures, RenderSettings, Renderer, SHADER_FILES,
+    PreparedMaterialTextures, PreparedStarCatalogue, RenderSettings, Renderer, SHADER_FILES,
 };
 use vx_universe::SystemConfig;
 use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
@@ -37,7 +37,7 @@ use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
 use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet, order_for_streaming};
 use crate::shadows::{ShadowBench, Shadows};
-use crate::sky::{Sky, clock_text};
+use crate::sky::{Sky, clock_text, star_records};
 use crate::stats::{FrameSamples, Summary};
 use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, World};
 
@@ -103,6 +103,8 @@ struct Startup {
     config: WorldConfig,
     system: SystemConfig,
     textures: PreparedMaterialTextures,
+    /// The seeded star catalogue, bucketed here so the main thread only copies it (D43, rule 3).
+    stars: PreparedStarCatalogue,
     /// The planet atlas, loaded from the cache or built on the startup thread (D31).
     atlas: Arc<PlanetAtlas>,
     atlas_report: AtlasReport,
@@ -1224,6 +1226,7 @@ impl Running {
                         startup.atlas.cells_per_face()
                     );
                     self.renderer.set_material_textures(&startup.textures);
+                    self.renderer.set_star_catalogue(&startup.stars);
                     let stats = &startup.atlas_stats;
                     self.atlas_stats = Some(format!(
                         "atlas {} cells, {} in {:.0} ms: land {:.0} %, {} continents, {} rivers, {} lakes, {:.0} to {:.0} m",
@@ -1703,8 +1706,9 @@ impl Running {
     }
 }
 
-/// Loads the world and system configs and generates the material textures on a thread, so the
-/// main thread never reads a file or runs generation (D9).
+/// Loads the world and system configs, generates the material textures and the star catalogue
+/// and loads or builds the atlas on a thread, so the main thread never reads a file or runs
+/// generation (D9).
 fn spawn_startup(
     args: &Args,
     world_path: &std::path::Path,
@@ -1733,6 +1737,8 @@ fn spawn_startup(
                     roughness: material_roughness().to_vec(),
                 }
                 .prepare()?;
+                let stars =
+                    PreparedStarCatalogue::new(&star_records(config.seed, &config.lighting));
                 progress.set(AtlasStage::Plates, 0);
                 let cache_dir = if args.no_atlas_cache {
                     None
@@ -1770,6 +1776,7 @@ fn spawn_startup(
                     config,
                     system,
                     textures,
+                    stars,
                     atlas,
                     atlas_report,
                     atlas_stats,

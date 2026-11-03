@@ -307,6 +307,42 @@ pub(crate) fn entries_base_quad(cells: usize) -> usize {
     HEADER_QUADS + (6 * cells * cells).div_ceil(4)
 }
 
+/// The star catalogue bucketed for the GPU in the layout of the module documentation (D43),
+/// ready for [`crate::Renderer::set_star_catalogue`]. Bucketing is pure CPU work with no device
+/// (about 43 ms in a debug build and a few in release for the default 6,000 stars), so it belongs
+/// on a worker thread (D9); the renderer only copies the result into a buffer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedStarCatalogue {
+    words: Vec<u32>,
+}
+
+impl PreparedStarCatalogue {
+    /// Buckets `stars` on six face grids of [`FACE_CELLS`] cells along an edge, each star copied
+    /// into every cell within [`MARGIN_RAD`] of it. Stars whose direction is not finite and non
+    /// zero, or with no light, are left out.
+    pub fn new(stars: &[StarRecord]) -> Self {
+        Self::on(stars, FACE_CELLS, MARGIN_RAD)
+    }
+
+    /// [`PreparedStarCatalogue::new`] on a grid of `cells` along an edge with `margin_rad`.
+    pub(crate) fn on(stars: &[StarRecord], cells: usize, margin_rad: f32) -> Self {
+        profiling::scope!("star buckets");
+        Self {
+            words: bucket_words(stars, cells, margin_rad),
+        }
+    }
+
+    /// Bucket entries: about three per star with the margin copies.
+    pub fn entries(&self) -> usize {
+        self.words[0] as usize
+    }
+
+    /// Bytes of the GPU buffer the catalogue fills.
+    pub fn bytes(&self) -> usize {
+        self.words.len() * size_of::<u32>()
+    }
+}
+
 /// The star buckets on the GPU.
 pub(crate) struct StarBuffer {
     buffer: wgpu::Buffer,
@@ -328,7 +364,9 @@ impl StarBuffer {
         }
     }
 
-    /// Buckets `stars` and uploads them in a new buffer, replacing the previous catalogue.
+    /// Buckets `stars` on the calling thread and uploads them, replacing the previous catalogue
+    /// (the tests' path; the game prepares the catalogue on its startup thread).
+    #[cfg(test)]
     pub(crate) fn set_catalogue(
         &mut self,
         device: &wgpu::Device,
@@ -339,6 +377,7 @@ impl StarBuffer {
     }
 
     /// [`StarBuffer::set_catalogue`] on a grid of `cells` along an edge with `margin_rad`.
+    #[cfg(test)]
     pub(crate) fn set_catalogue_on(
         &mut self,
         device: &wgpu::Device,
@@ -347,18 +386,25 @@ impl StarBuffer {
         cells: usize,
         margin_rad: f32,
     ) {
-        profiling::scope!("star buckets");
-        let words = bucket_words(stars, cells, margin_rad);
+        self.set_prepared(device, &PreparedStarCatalogue::on(stars, cells, margin_rad));
+    }
+
+    /// Copies a prepared catalogue into a new buffer, replacing the previous one.
+    pub(crate) fn set_prepared(
+        &mut self,
+        device: &wgpu::Device,
+        catalogue: &PreparedStarCatalogue,
+    ) {
+        profiling::scope!("star upload");
         self.buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("star buckets"),
-            contents: bytemuck::cast_slice(&words),
+            contents: bytemuck::cast_slice(&catalogue.words),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         tracing::debug!(
-            stars = stars.len(),
-            entries = words[0],
-            bytes = words.len() * 4,
+            entries = catalogue.entries(),
+            bytes = catalogue.bytes(),
             "star catalogue uploaded"
         );
     }
