@@ -4,8 +4,10 @@
 //
 // The star catalogue arrives in celestial (system) axes, bucketed by the renderer on six face
 // grids (`crates/vx_render/src/stars.rs`, whose module documentation gives the buffer layout); a
-// body fixed ray `r` is `r * frame.celestial` in celestial axes.
-// The moon's illuminance and phase come in `frame.moon_light`.
+// body fixed ray `r` is `r * frame.celestial` in celestial axes. The moon's disc (`moon_disc`,
+// called by the sky branch where its ray meets the moon) is shaded here from the rails'
+// geometry; its light on the terrain comes in `frame.moon_light` (rgb illuminance by phase, w the
+// phase angle) and reaches the surface through `moon_light`.
 //
 // The hooks run in non uniform control flow, so nothing here takes a derivative: the pixel's
 // angular size arrives as `pixel_rad`.

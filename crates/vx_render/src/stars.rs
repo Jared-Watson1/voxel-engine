@@ -131,28 +131,36 @@ pub(crate) fn bucket(face: usize, u: f32, v: f32, cells: usize) -> usize {
 pub(crate) fn buckets_near(d: Vec3, cells: usize, margin_rad: f32) -> Vec<usize> {
     let (e1, e2) = d.any_orthonormal_pair();
     let (sin_m, cos_m) = margin_rad.sin_cos();
-    let ring: Vec<Vec3> = (0..MARGIN_SAMPLES)
-        .map(|k| {
-            let phi = std::f32::consts::TAU * k as f32 / MARGIN_SAMPLES as f32;
-            d * cos_m + (e1 * phi.cos() + e2 * phi.sin()) * sin_m
-        })
-        .collect();
+    let ring: [Vec3; MARGIN_SAMPLES] = std::array::from_fn(|k| {
+        let (sin_phi, cos_phi) =
+            (std::f32::consts::TAU * k as f32 / MARGIN_SAMPLES as f32).sin_cos();
+        d * cos_m + (e1 * cos_phi + e2 * sin_phi) * sin_m
+    });
     let pad = 0.2 / cells as f32;
     let mut out = Vec::new();
     for face in 0..6 {
-        let Some(points) = ring
-            .iter()
-            .map(|&p| project(p, face))
-            .collect::<Option<Vec<_>>>()
-        else {
+        // Every direction of a face lies within 54.7 degrees of its axis, so a star further
+        // than 60 degrees from the axis is not within the margin of the face.
+        let axis = d.to_array()[face / 2];
+        if (if face.is_multiple_of(2) { axis } else { -axis }) < 0.5 {
             continue;
-        };
+        }
         let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
-        for (u, v) in points {
+        let mut in_front = true;
+        for &p in &ring {
+            let Some((u, v)) = project(p, face) else {
+                in_front = false;
+                break;
+            };
             lo = [lo[0].min(u), lo[1].min(v)];
             hi = [hi[0].max(u), hi[1].max(v)];
         }
-        if lo[0] - pad > 1.0 || lo[1] - pad > 1.0 || hi[0] + pad < -1.0 || hi[1] + pad < -1.0 {
+        if !in_front
+            || lo[0] - pad > 1.0
+            || lo[1] - pad > 1.0
+            || hi[0] + pad < -1.0
+            || hi[1] + pad < -1.0
+        {
             continue;
         }
         let (i0, i1) = (cell(lo[0] - pad, cells), cell(hi[0] + pad, cells));

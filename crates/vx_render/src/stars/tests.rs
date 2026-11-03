@@ -176,6 +176,38 @@ fn bucket_words_follow_the_layout() {
     assert_eq!(words, bucket_words(&stars, FACE_CELLS, MARGIN_RAD));
 }
 
+/// The value of `const name: u32 = <n>u;` in `night.wgsl`.
+fn wgsl_u32_const(name: &str) -> u32 {
+    let prefix = format!("const {name}: u32 = ");
+    let line = NIGHT_WGSL
+        .lines()
+        .find(|l| l.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("{name} in night.wgsl"));
+    line[prefix.len()..]
+        .trim_end_matches(';')
+        .trim_end_matches('u')
+        .parse()
+        .expect("a u32 literal")
+}
+
+#[test]
+fn the_shader_reads_the_layout_the_buckets_write() {
+    assert_eq!(wgsl_u32_const("STAR_HEADER_QUADS") as usize, HEADER_QUADS);
+    // The RGB9E5 exponent offset of `star_light`: the bias plus the mantissa bits.
+    assert!(NIGHT_WGSL.contains("i32(word >> 27u) - 24 + 127"));
+    assert_eq!(RGB9E5_BIAS + RGB9E5_MANTISSA_BITS, 24);
+    assert!(NIGHT_WGSL.contains("var<storage, read> star_buckets: array<vec4<u32>>"));
+    // The bucketing runs once per catalogue on the caller's thread.
+    let stars = test_catalogue(6000, 9);
+    let start = std::time::Instant::now();
+    let words = bucket_words(&stars, FACE_CELLS, MARGIN_RAD);
+    eprintln!(
+        "bucketing 6,000 stars: {:.1} ms (this build), {} entries",
+        start.elapsed().as_secs_f64() * 1.0e3,
+        words[0]
+    );
+}
+
 #[test]
 fn star_light_round_trips_through_rgb9e5() {
     for rgb in [

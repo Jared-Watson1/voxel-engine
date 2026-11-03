@@ -241,8 +241,9 @@ pub struct SunLight {
     pub angular_radius_rad: f32,
 }
 
-/// The moon: drawn by the sky pass as a lit sphere, and from M4 a second directional light on
-/// the terrain (D43).
+/// The moon: its disc drawn by the sky branch of the lighting (Lommel-Seeliger with a seeded
+/// albedo pattern and planetshine) and its light a second directional light on the terrain
+/// (D43).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MoonLight {
     /// Moon centre relative to the camera in metres (body fixed axes).
@@ -824,8 +825,8 @@ impl Renderer {
     }
 
     /// Uploads the star catalogue in celestial (system) axes, bucketed by the renderer on six
-    /// 32 x 32 face grids for the sky (D43). Interface commit: a stub that stores nothing (todo,
-    /// workstream N).
+    /// face grids for the sky (D43, the layout in `stars.rs`), replacing any earlier one. Builds
+    /// the buckets on the calling thread (about 3 entries per star, 666 KiB for 6,000 stars).
     pub fn set_star_catalogue(&mut self, stars: &[StarRecord]) {
         self.passes
             .stars
