@@ -114,6 +114,7 @@ pub(crate) fn prepare(textures: &MaterialTextures) -> Result<PreparedMaterialTex
     Ok(PreparedMaterialTextures {
         size: textures.size,
         layers,
+        roughness: textures.roughness.clone(),
     })
 }
 
@@ -163,6 +164,23 @@ fn validate_shape(textures: &MaterialTextures) -> Result<(), String> {
             "material layer {i} has {} bytes, expected {expected} for {size} by {size} RGBA8",
             layer.len(),
             size = textures.size
+        ));
+    }
+    if textures.roughness.len() != textures.layers.len() {
+        return Err(format!(
+            "{} roughness values for {} material layers",
+            textures.roughness.len(),
+            textures.layers.len()
+        ));
+    }
+    if let Some((i, r)) = textures
+        .roughness
+        .iter()
+        .enumerate()
+        .find(|(_, r)| !(0.0..=1.0).contains(*r))
+    {
+        return Err(format!(
+            "material layer {i} has roughness {r}, outside 0 to 1"
         ));
     }
     Ok(())
@@ -335,6 +353,7 @@ fn debug_textures() -> MaterialTextures {
     MaterialTextures {
         size: DEBUG_SIZE,
         layers,
+        roughness: vec![1.0; DEBUG_COLOURS.len()],
     }
 }
 
@@ -401,9 +420,31 @@ mod tests {
         let textures = |count| MaterialTextures {
             size: 1,
             layers: vec![layer.clone(); count],
+            roughness: vec![0.5; count],
         };
         assert!(prepare(&textures(TERRAIN_MATERIAL_IDS)).is_ok());
         assert!(prepare(&textures(TERRAIN_MATERIAL_IDS + 1)).is_err());
+    }
+
+    #[test]
+    fn roughness_needs_one_value_per_layer_within_0_and_1() {
+        let base = MaterialTextures {
+            size: 1,
+            layers: vec![vec![0u8; 4]; 3],
+            roughness: vec![0.8, 0.15, 1.0],
+        };
+        let prepared = prepare(&base).expect("valid");
+        assert_eq!(prepared.roughness(), [0.8, 0.15, 1.0]);
+        let short = MaterialTextures {
+            roughness: vec![0.8],
+            ..base.clone()
+        };
+        assert!(prepare(&short).is_err());
+        let out_of_range = MaterialTextures {
+            roughness: vec![0.8, 1.5, 1.0],
+            ..base
+        };
+        assert!(prepare(&out_of_range).is_err());
     }
 
     #[test]

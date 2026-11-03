@@ -10,27 +10,102 @@
 //! desaturates the sky and haze (down to 0.32 of the saturation) and shifts the sky's hue by up to
 //! 8.6 degrees; AgX keeps hue but not saturation (down to 0.43).
 //! `tests::pbr_neutral_keeps_reference_colours` records the comparison.
+//!
+//! M4 (D41) adds, in this order after the lighting: bloom (`bloom.wgsl`), the histogram auto
+//! exposure (`exposure.wgsl`) writing the [`Exposure`] buffers every HDR pass reads its
+//! pre-exposure from (group 0 binding 5 of the atmosphere's shared group, by frame parity), then
+//! the tonemap. Interface commit: the bloom and exposure passes are encoded as no-ops, both
+//! shaders are compiled at startup and on hot reload but used by no pipeline yet, both buffers
+//! hold a pre-exposure of 1, and [`ExposureControl::Auto`] behaves as a fixed exposure at its
+//! bias (todo, workstream P).
 
 use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable};
+use wgpu::util::DeviceExt;
 
 use crate::timing::GpuTimer;
-use crate::{FrameInput, FrameTargets};
+use crate::{FrameInput, FrameTargets, check_shader};
 
 /// Scale from HDR radiance (in units of the sun's illuminance, see lighting.wgsl) to the tonemap
-/// input at `exposure_ev` 0: pi, so a white Lambert surface facing a sun of illuminance 1 above
-/// the atmosphere maps to 1.0, the white of the curve, and a sunlit albedo reads close to its
-/// authored value after the atmosphere's transmittance.
+/// input at an exposure of 0 EV: pi, so a white Lambert surface facing a sun of illuminance 1
+/// above the atmosphere maps to 1.0, the white of the curve, and a sunlit albedo reads close to
+/// its authored value after the atmosphere's transmittance.
 pub(crate) const EXPOSURE_CALIBRATION: f32 = std::f32::consts::PI;
 
 pub(crate) const TONEMAP_WGSL: &str = include_str!("../../../assets/shaders/tonemap.wgsl");
+/// Built in copy of `assets/shaders/bloom.wgsl`.
+pub(crate) const BLOOM_WGSL: &str = include_str!("../../../assets/shaders/bloom.wgsl");
+/// Built in copy of `assets/shaders/exposure.wgsl`.
+pub(crate) const EXPOSURE_WGSL: &str = include_str!("../../../assets/shaders/exposure.wgsl");
+
+/// How the frame's exposure is chosen (D41).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExposureControl {
+    /// The histogram auto exposure, offset by `bias_ev` stops (the `-` and `=` keys).
+    Auto {
+        /// Stops added to the metered exposure.
+        bias_ev: f32,
+    },
+    /// A fixed exposure of `ev` stops, for screenshots, tests and `--exposure`.
+    Fixed {
+        /// Exposure in stops applied before the tonemap curve.
+        ev: f32,
+    },
+}
+
+impl ExposureControl {
+    /// The stops the tonemap applies. Interface commit: the auto exposure is not metered yet, so
+    /// `Auto` applies its bias as a fixed exposure (todo, workstream P).
+    pub fn ev(self) -> f32 {
+        match self {
+            Self::Auto { bias_ev } => bias_ev,
+            Self::Fixed { ev } => ev,
+        }
+    }
+}
+
+/// Matches `struct Exposure` in `assets/shaders/atmosphere.wgsl` and `exposure.wgsl`
+/// (engineering rule 9): the exposure buffer at group 0 binding 5 (D41).
+///
+/// Frame parity (D41): the post pass owns two buffers of this layout
+/// ([`PostPass::exposure_buffers`]), and the renderer counts frames. On a frame of parity `N`
+/// the exposure pass writes buffer `N`, and the lighting (and the water pass until it folds
+/// into the lighting) reads `pre` from buffer `N - 1` (that is `1 - N`) through the group 0
+/// variant [`crate::atmosphere::AtmospherePass::shared_full`] selects; the tonemap scales by the
+/// ratio of the two. Both variants are built once, so no bind group is created per frame. This
+/// struct's layout and the lighting's read of `exposure.pre` never change. Until workstream P
+/// writes them, both buffers hold [`Exposure::INITIAL`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct Exposure {
+    /// Scale the lighting multiplies its radiance by: the exposure of the frame before.
+    pub pre: f32,
+    /// Adapted exposure in stops.
+    pub ev: f32,
+    /// Metered exposure in stops the adaptation moves towards.
+    pub target_ev: f32,
+    /// Bins of log luminance.
+    pub histogram: [u32; 256],
+}
+
+const _: () = assert!(size_of::<Exposure>() == 1036);
+
+impl Exposure {
+    /// A pre-exposure of 1 at 0 EV with an empty histogram: the frame of an unexposed HDR target.
+    pub(crate) const INITIAL: Self = Self {
+        pre: 1.0,
+        ev: 0.0,
+        target_ev: 0.0,
+        histogram: [0; 256],
+    };
+}
 
 /// Matches `struct Tonemap` in `assets/shaders/tonemap.wgsl` (engineering rule 9).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct TonemapUniform {
-    /// x: exposure scale `EXPOSURE_CALIBRATION * 2^exposure_ev`. yzw: reserved.
+    /// x: exposure scale `EXPOSURE_CALIBRATION * 2^ev`. yzw: reserved.
     pub params: [f32; 4],
 }
 
@@ -44,6 +119,9 @@ pub(crate) struct PostPass {
     target_format: wgpu::TextureFormat,
     /// Bind group per [`HdrSource`], rebuilt when the targets are recreated.
     bind_groups: [Option<(u64, wgpu::BindGroup)>; 2],
+    /// The two [`Exposure`] buffers by frame parity, bound by the atmosphere's shared group 0 at
+    /// binding 5.
+    exposure: [wgpu::Buffer; 2],
 }
 
 /// The HDR target the tonemap reads: the lighting pass's, or on frames where the water pass ran
@@ -79,6 +157,19 @@ impl PostPass {
             target_format,
         )
         .expect("the built in tonemap shader must compile");
+        check_shader(device, "bloom.wgsl", BLOOM_WGSL)
+            .expect("the built in bloom shader must compile");
+        check_shader(device, "exposure.wgsl", EXPOSURE_WGSL)
+            .expect("the built in exposure shader must compile");
+        let exposure = ["exposure (even frames)", "exposure (odd frames)"].map(|label| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::bytes_of(&Exposure::INITIAL),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            })
+        });
         Self {
             uniform,
             layout,
@@ -86,7 +177,14 @@ impl PostPass {
             pipeline,
             target_format,
             bind_groups: [None, None],
+            exposure,
         }
+    }
+
+    /// The [`Exposure`] buffers, index `i` written on frames of parity `i`, for the atmosphere's
+    /// shared group 0 ([`crate::atmosphere::AtmospherePass::set_exposure_buffers`]).
+    pub(crate) fn exposure_buffers(&self) -> [&wgpu::Buffer; 2] {
+        [&self.exposure[0], &self.exposure[1]]
     }
 
     pub(crate) fn reload(&mut self, device: &wgpu::Device, source: &str) -> Result<(), String> {
@@ -100,16 +198,57 @@ impl PostPass {
         Ok(())
     }
 
+    /// Compiles new `bloom.wgsl` source; nothing is replaced while no pipeline uses it.
+    pub(crate) fn reload_bloom(
+        &mut self,
+        device: &wgpu::Device,
+        source: &str,
+    ) -> Result<(), String> {
+        check_shader(device, "bloom.wgsl", source)
+    }
+
+    /// Compiles new `exposure.wgsl` source; nothing is replaced while no pipeline uses it.
+    pub(crate) fn reload_exposure(
+        &mut self,
+        device: &wgpu::Device,
+        source: &str,
+    ) -> Result<(), String> {
+        check_shader(device, "exposure.wgsl", source)
+    }
+
     pub(crate) fn prepare_frame(&self, queue: &wgpu::Queue, frame: &FrameInput) {
         let uniform = TonemapUniform {
             params: [
-                EXPOSURE_CALIBRATION * frame.exposure_ev.exp2(),
+                EXPOSURE_CALIBRATION * frame.exposure.ev().exp2(),
                 0.0,
                 0.0,
                 0.0,
             ],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
+    }
+
+    /// The bloom pyramid over the lit frame, timed as `"bloom"` (D41). Interface commit: a no-op
+    /// slot (todo, workstream P).
+    pub(crate) fn encode_bloom(
+        &mut self,
+        _device: &wgpu::Device,
+        _encoder: &mut wgpu::CommandEncoder,
+        _targets: &FrameTargets,
+        _timer: &mut GpuTimer,
+    ) {
+    }
+
+    /// The histogram and the adaptation into exposure buffer `parity` (the frame's parity), timed
+    /// as `"exposure"` (D41). Interface commit: a no-op slot (todo, workstream P).
+    pub(crate) fn encode_exposure(
+        &mut self,
+        _device: &wgpu::Device,
+        _encoder: &mut wgpu::CommandEncoder,
+        _targets: &FrameTargets,
+        _parity: usize,
+        _timer: &mut GpuTimer,
+    ) {
     }
 
     /// Tonemaps the lighting pass's HDR target into `target` (the atmosphere tests' harness).
@@ -122,10 +261,13 @@ impl PostPass {
         target: &wgpu::TextureView,
         timer: &mut GpuTimer,
     ) {
-        self.encode_tonemap_from(device, encoder, targets, HdrSource::Lit, target, timer);
+        self.encode_tonemap_from(device, encoder, targets, HdrSource::Lit, target, 0, timer);
     }
 
-    /// Tonemaps the HDR target `source` names into `target`.
+    /// Tonemaps the HDR target `source` names into `target`. `parity` is the frame's parity, so
+    /// the tonemap can find this frame's exposure buffer and the previous frame's (unused at the
+    /// interface commit, workstream P).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_tonemap_from(
         &mut self,
         device: &wgpu::Device,
@@ -133,6 +275,7 @@ impl PostPass {
         targets: &FrameTargets,
         source: HdrSource,
         target: &wgpu::TextureView,
+        _parity: usize,
         timer: &mut GpuTimer,
     ) {
         profiling::scope!("tonemap pass");
@@ -270,6 +413,30 @@ mod tests {
         let (size, offsets) = crate::atmosphere::tests::wgsl_struct_layout(TONEMAP_WGSL, "Tonemap");
         assert_eq!(size as usize, size_of::<TonemapUniform>());
         assert_eq!(offsets, [0]);
+    }
+
+    #[test]
+    fn exposure_buffer_matches_both_wgsl_declarations() {
+        for source in [crate::atmosphere::ATMOSPHERE_WGSL, EXPOSURE_WGSL] {
+            let (size, offsets) = crate::atmosphere::tests::wgsl_struct_layout(source, "Exposure");
+            assert_eq!(size as usize, size_of::<Exposure>());
+            assert_eq!(
+                offsets,
+                [
+                    std::mem::offset_of!(Exposure, pre),
+                    std::mem::offset_of!(Exposure, ev),
+                    std::mem::offset_of!(Exposure, target_ev),
+                    std::mem::offset_of!(Exposure, histogram),
+                ]
+                .map(|o| o as u32)
+            );
+        }
+    }
+
+    #[test]
+    fn the_exposure_control_gives_the_tonemap_its_stops() {
+        assert_eq!(ExposureControl::Fixed { ev: 0.5 }.ev(), 0.5);
+        assert_eq!(ExposureControl::Auto { bias_ev: -1.0 }.ev(), -1.0);
     }
 
     /// Mirror of `pbr_neutral` in tonemap.wgsl.

@@ -32,6 +32,10 @@
                 river_width_m: 60.0,
                 river_depth_m: 6.0,
                 valley_width_factor: 8.0,
+                // Half widths of the biome and snow line border blend (D45): degrees Celsius of
+                // temperature and moisture units.
+                biome_band_c: 1.0,
+                biome_band_moisture: 0.03,
             ),
             // The planet atlas (D31): plates, erosion, rivers, climate and biomes on a cube
             // sphere grid, cached under ~/.cache/voxel-engine/atlas.
@@ -62,6 +66,11 @@
                 ozone_centre_fraction: 0.25,
                 ozone_width_fraction: 0.3,
                 ground_albedo: (0.3, 0.3, 0.3),
+                // Aerosol colour, airglow radiance per unit of sun illuminance and the sky
+                // ambient factor (D41, D44).
+                mie_tint: (1.0, 1.0, 1.0),
+                night_radiance: (8.0e-7, 1.33e-6, 3.0e-6),
+                sky_ambient_scale: 1.0,
             ),
         ),
         orbit: (

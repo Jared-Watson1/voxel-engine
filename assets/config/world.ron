@@ -16,4 +16,33 @@
     lod_hysteresis_chunks: 1.0,
     // The render origin rebases beyond this distance from the camera (D23). Supported 1000 to 16000.
     origin_rebase_m: 4000.0,
+    // Shadows, ambient occlusion, exposure, bloom and the star catalogue (M4). See LightingParams
+    // for each supported range.
+    lighting: (
+        // Sun shadow cascades (D37), 0 to 4, each a square map of a power of two from 512 to 4096.
+        shadow_cascades: 3,
+        shadow_map_size: 2048,
+        // Far end of each split for a walker in metres, raised to factor times the height above
+        // the ground when that is larger and capped at shadow_distance_max_m.
+        shadow_splits_m: (20.0, 150.0, 1000.0),
+        shadow_altitude_split_factors: (1.5, 8.0, 40.0),
+        shadow_distance_max_m: 8000.0,
+        // How far towards the light a cascade looks for casters.
+        shadow_caster_reach_m: 4000.0,
+        // The cascades fade out between these heights above the ground.
+        shadow_fade_m: (3000.0, 6000.0),
+        // Ambient occlusion (D40): search radius and the distance by which it has faded out.
+        ao_radius_m: 2.0,
+        ao_fade_m: 150.0,
+        // Exposure and bloom (D41): bloom share without a threshold, the automatic exposure's
+        // range in stops, the share of a darkening followed at night, adaptation time constants
+        // in seconds (brightening, darkening).
+        bloom_intensity: 0.04,
+        exposure_range_ev: (-3.0, 14.0),
+        night_adaptation: 0.75,
+        adaptation_s: (1.0, 3.0),
+        // The seeded star catalogue (D43): stars and the faintest magnitude.
+        star_count: 6000,
+        star_magnitude_limit: 6.5,
+    ),
 )

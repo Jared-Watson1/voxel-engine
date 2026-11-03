@@ -80,6 +80,87 @@ pub struct WorldConfig {
     /// range [`WorldConfig::ORIGIN_REBASE_RANGE_M`], further limited by
     /// [`WorldConfig::max_origin_rebase_m`] so vertex sums stay exact.
     pub origin_rebase_m: f64,
+    /// Shadows, ambient occlusion, exposure, bloom and the night sky (M4, D37 to D43).
+    pub lighting: LightingParams,
+}
+
+/// Lighting parameters of M4: the sun's shadow cascades (D37), ambient occlusion (D40), exposure
+/// and bloom (D41) and the star catalogue (D43), part of the world configuration. Lengths in
+/// metres, times in seconds, exposures in stops. Every field carries its design default and
+/// supported range; [`LightingParams::validate`] checks them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LightingParams {
+    /// Shadow cascades, 0 for no sun shadows. Design default 3 (D37). Range
+    /// [`LightingParams::SHADOW_CASCADES_RANGE`].
+    pub shadow_cascades: u32,
+    /// Edge of every shadow map layer in texels. Design default 2048 (D37). A power of two in
+    /// [`LightingParams::SHADOW_MAP_SIZE_RANGE`].
+    pub shadow_map_size: u32,
+    /// Far end of each cascade's split for a walker, metres from the camera. Design default 20,
+    /// 150 and 1,000 (D37). Each in [`LightingParams::SHADOW_SPLIT_RANGE_M`], strictly
+    /// increasing.
+    pub shadow_splits_m: [f64; 3],
+    /// Each split is raised to `factor * height_above_ground` when that is larger, so a high
+    /// camera keeps shadows over what it sees. Design default 1.5, 8 and 40 (D37). Each in
+    /// [`LightingParams::SHADOW_SPLIT_FACTOR_RANGE`], non decreasing.
+    pub shadow_altitude_split_factors: [f64; 3],
+    /// Cap on the far end of the last split. Design default 8,000 (D37). Range
+    /// [`LightingParams::SHADOW_DISTANCE_RANGE_M`].
+    pub shadow_distance_max_m: f64,
+    /// How far towards the light the cull box of a cascade reaches for casters. Design default
+    /// 4,000 (D37). Range [`LightingParams::SHADOW_CASTER_REACH_RANGE_M`].
+    pub shadow_caster_reach_m: f64,
+    /// Heights above the ground between which the cascades fade out. Design default 3,000 and
+    /// 6,000 (D37). Each in [`LightingParams::SHADOW_FADE_RANGE_M`], the first below the second.
+    pub shadow_fade_m: [f64; 2],
+    /// World space radius of the ambient occlusion search. Design default 2.0 (D40). Range
+    /// [`LightingParams::AO_RADIUS_RANGE_M`].
+    pub ao_radius_m: f64,
+    /// Distance from the camera by which the ambient occlusion has faded out. Design default
+    /// 150 (D40). Range [`LightingParams::AO_FADE_RANGE_M`].
+    pub ao_fade_m: f64,
+    /// Share of the bloom pyramid added to the frame, with no threshold. Design default 0.04
+    /// (D41). Range [`LightingParams::UNIT_RANGE`].
+    pub bloom_intensity: f64,
+    /// Lowest and highest exposure the automatic exposure may choose, in stops. Design default
+    /// -3 and 14 (D41: noon to a moonless night). Each in
+    /// [`LightingParams::EXPOSURE_RANGE_EV`], the first below the second.
+    pub exposure_range_ev: [f64; 2],
+    /// Share of a darkening below the mesopic threshold that the exposure follows, so the night
+    /// stays darker than the day. Design default 0.75 (D41). Range
+    /// [`LightingParams::UNIT_RANGE`].
+    pub night_adaptation: f64,
+    /// Time constants of the adaptation, brightening first, then darkening. Design default 1.0
+    /// and 3.0 (D41). Each in [`LightingParams::ADAPTATION_RANGE_S`].
+    pub adaptation_s: [f64; 2],
+    /// Stars in the seeded catalogue. Design default 6,000 (D43). Range
+    /// [`LightingParams::STAR_COUNT_RANGE`].
+    pub star_count: u32,
+    /// Faintest apparent magnitude in the catalogue. Design default 6.5, the naked eye limit
+    /// (D43). Range [`LightingParams::STAR_MAGNITUDE_RANGE`].
+    pub star_magnitude_limit: f64,
+}
+
+/// Physical inputs of an atmosphere (D44), from which [`AtmosphereParams::from_physical`]
+/// derives the renderer's relative parameters. The default is Earth at sea level with the art
+/// directed aerosol depth of [`AtmosphereParams::default`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicalAtmosphere {
+    /// Pressure at the mean radius, pascals. Earth 101,325.
+    pub surface_pressure_pa: f64,
+    /// Gravity at the mean radius, m/s^2. Earth 9.80665.
+    pub gravity_m_s2: f64,
+    /// Mean temperature of the air column, kelvin; sets the scale height. Earth 288.15.
+    pub temperature_k: f64,
+    /// Molar mass of the air, kg/mol. Earth 0.0289644.
+    pub molar_mass_kg_mol: f64,
+    /// Zenith extinction optical depth of the aerosols (scattering plus absorption). Default
+    /// 0.022, the art directed haze of [`AtmosphereParams::default`] (about twice Earth's
+    /// typical clear sky value at 550 nm).
+    pub aerosol_optical_depth: f64,
+    /// Ozone column in Dobson units. Earth about 300.
+    pub ozone_column_du: f64,
 }
 
 /// Physical parameters of one planet (D11, D24, D25), part of the system configuration. Lengths
@@ -200,6 +281,17 @@ pub struct AtmosphereParams {
     /// Ground albedo seen by the multiple scattering LUT. Design default 0.3.
     /// Range [`AtmosphereParams::FRACTION_RANGE`].
     pub ground_albedo: [f64; 3],
+    /// Colour of the aerosols: a per channel factor on the grey Mie optical depths (D44).
+    /// Design default 1, 1, 1 (grey). Range [`AtmosphereParams::FRACTION_RANGE`].
+    pub mie_tint: [f64; 3],
+    /// Radiance of the night sky's airglow per unit of sun illuminance, replacing the artistic
+    /// night floor once auto exposure exists (D41, D43). Design default 8e-7, 1.33e-6, 3e-6,
+    /// the hue of the M2 floor at 3e-6 in blue, to be tuned on the night screenshot. Range
+    /// [`AtmosphereParams::NIGHT_RADIANCE_RANGE`].
+    pub night_radiance: [f64; 3],
+    /// Factor on the physical sky irradiance of the ambient term (D44). Design default 1.0.
+    /// Range [`AtmosphereParams::SKY_AMBIENT_SCALE_RANGE`].
+    pub sky_ambient_scale: f64,
 }
 
 /// Shape and material parameters of the terrain below the atlas scale (D32). Every height is
@@ -250,6 +342,14 @@ pub struct TerrainParams {
     /// Width of the carved valley over the river's width. Design default 8.0.
     /// Range [`TerrainParams::VALLEY_WIDTH_FACTOR_RANGE`].
     pub valley_width_factor: f64,
+    /// Half width of the band over which a biome or snow line border blends, in degrees Celsius
+    /// of the climate's temperature (D45). Design default 1.0 (154 m of elevation at 6.5 C per
+    /// km). Range [`TerrainParams::BIOME_BAND_RANGE_C`].
+    pub biome_band_c: f64,
+    /// Half width of the band over which a moisture border blends, in moisture units (D45).
+    /// Design default 0.03 (about 24 km at the 800 km moisture range). Range
+    /// [`TerrainParams::BIOME_BAND_MOISTURE_RANGE`].
+    pub biome_band_moisture: f64,
 }
 
 impl Default for WorldConfig {
@@ -261,6 +361,176 @@ impl Default for WorldConfig {
             lod_radius_chunks: 4.0,
             lod_hysteresis_chunks: 1.0,
             origin_rebase_m: 4000.0,
+            lighting: LightingParams::default(),
+        }
+    }
+}
+
+impl Default for LightingParams {
+    fn default() -> Self {
+        Self {
+            shadow_cascades: 3,
+            shadow_map_size: 2048,
+            shadow_splits_m: [20.0, 150.0, 1000.0],
+            shadow_altitude_split_factors: [1.5, 8.0, 40.0],
+            shadow_distance_max_m: 8000.0,
+            shadow_caster_reach_m: 4000.0,
+            shadow_fade_m: [3000.0, 6000.0],
+            ao_radius_m: 2.0,
+            ao_fade_m: 150.0,
+            bloom_intensity: 0.04,
+            exposure_range_ev: [-3.0, 14.0],
+            night_adaptation: 0.75,
+            adaptation_s: [1.0, 3.0],
+            star_count: 6000,
+            star_magnitude_limit: 6.5,
+        }
+    }
+}
+
+impl LightingParams {
+    /// Supported range of `shadow_cascades`.
+    pub const SHADOW_CASCADES_RANGE: RangeInclusive<u32> = 0..=4;
+    /// Supported range of `shadow_map_size`.
+    pub const SHADOW_MAP_SIZE_RANGE: RangeInclusive<u32> = 512..=4096;
+    /// Supported range of each of `shadow_splits_m`.
+    pub const SHADOW_SPLIT_RANGE_M: RangeInclusive<f64> = 2.0..=20_000.0;
+    /// Supported range of each of `shadow_altitude_split_factors`; 0 keeps the walker's split.
+    pub const SHADOW_SPLIT_FACTOR_RANGE: RangeInclusive<f64> = 0.0..=1000.0;
+    /// Supported range of `shadow_distance_max_m`.
+    pub const SHADOW_DISTANCE_RANGE_M: RangeInclusive<f64> = 500.0..=50_000.0;
+    /// Supported range of `shadow_caster_reach_m`.
+    pub const SHADOW_CASTER_REACH_RANGE_M: RangeInclusive<f64> = 0.0..=50_000.0;
+    /// Supported range of each of `shadow_fade_m`.
+    pub const SHADOW_FADE_RANGE_M: RangeInclusive<f64> = 0.0..=100_000.0;
+    /// Supported range of `ao_radius_m`.
+    pub const AO_RADIUS_RANGE_M: RangeInclusive<f64> = 0.25..=16.0;
+    /// Supported range of `ao_fade_m`.
+    pub const AO_FADE_RANGE_M: RangeInclusive<f64> = 10.0..=2000.0;
+    /// Supported range of `bloom_intensity` and `night_adaptation`.
+    pub const UNIT_RANGE: RangeInclusive<f64> = 0.0..=1.0;
+    /// Supported range of each of `exposure_range_ev`.
+    pub const EXPOSURE_RANGE_EV: RangeInclusive<f64> = -20.0..=24.0;
+    /// Supported range of each of `adaptation_s`.
+    pub const ADAPTATION_RANGE_S: RangeInclusive<f64> = 0.01..=60.0;
+    /// Supported range of `star_count`.
+    pub const STAR_COUNT_RANGE: RangeInclusive<u32> = 0..=50_000;
+    /// Supported range of `star_magnitude_limit`.
+    pub const STAR_MAGNITUDE_RANGE: RangeInclusive<f64> = 0.0..=10.0;
+
+    /// Checks every field against its supported range and the orderings the fields document.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let u32_range = |r: &RangeInclusive<u32>| f64::from(*r.start())..=f64::from(*r.end());
+        check(
+            "lighting.shadow_cascades",
+            f64::from(self.shadow_cascades),
+            &u32_range(&Self::SHADOW_CASCADES_RANGE),
+        )?;
+        check(
+            "lighting.shadow_map_size",
+            f64::from(self.shadow_map_size),
+            &u32_range(&Self::SHADOW_MAP_SIZE_RANGE),
+        )?;
+        if !self.shadow_map_size.is_power_of_two() {
+            return Err(ConfigError::NotPowerOfTwo {
+                field: "lighting.shadow_map_size",
+                value: f64::from(self.shadow_map_size),
+            });
+        }
+        for split in self.shadow_splits_m {
+            check(
+                "lighting.shadow_splits_m",
+                split,
+                &Self::SHADOW_SPLIT_RANGE_M,
+            )?;
+        }
+        for pair in self.shadow_splits_m.windows(2) {
+            check_order("lighting.shadow_splits_m", pair[0], pair[1], true)?;
+        }
+        for factor in self.shadow_altitude_split_factors {
+            check(
+                "lighting.shadow_altitude_split_factors",
+                factor,
+                &Self::SHADOW_SPLIT_FACTOR_RANGE,
+            )?;
+        }
+        for pair in self.shadow_altitude_split_factors.windows(2) {
+            check_order(
+                "lighting.shadow_altitude_split_factors",
+                pair[0],
+                pair[1],
+                false,
+            )?;
+        }
+        check(
+            "lighting.shadow_distance_max_m",
+            self.shadow_distance_max_m,
+            &Self::SHADOW_DISTANCE_RANGE_M,
+        )?;
+        check(
+            "lighting.shadow_caster_reach_m",
+            self.shadow_caster_reach_m,
+            &Self::SHADOW_CASTER_REACH_RANGE_M,
+        )?;
+        for fade in self.shadow_fade_m {
+            check("lighting.shadow_fade_m", fade, &Self::SHADOW_FADE_RANGE_M)?;
+        }
+        check_order(
+            "lighting.shadow_fade_m",
+            self.shadow_fade_m[0],
+            self.shadow_fade_m[1],
+            true,
+        )?;
+        check(
+            "lighting.ao_radius_m",
+            self.ao_radius_m,
+            &Self::AO_RADIUS_RANGE_M,
+        )?;
+        check("lighting.ao_fade_m", self.ao_fade_m, &Self::AO_FADE_RANGE_M)?;
+        check(
+            "lighting.bloom_intensity",
+            self.bloom_intensity,
+            &Self::UNIT_RANGE,
+        )?;
+        for ev in self.exposure_range_ev {
+            check("lighting.exposure_range_ev", ev, &Self::EXPOSURE_RANGE_EV)?;
+        }
+        check_order(
+            "lighting.exposure_range_ev",
+            self.exposure_range_ev[0],
+            self.exposure_range_ev[1],
+            true,
+        )?;
+        check(
+            "lighting.night_adaptation",
+            self.night_adaptation,
+            &Self::UNIT_RANGE,
+        )?;
+        for seconds in self.adaptation_s {
+            check("lighting.adaptation_s", seconds, &Self::ADAPTATION_RANGE_S)?;
+        }
+        check(
+            "lighting.star_count",
+            f64::from(self.star_count),
+            &u32_range(&Self::STAR_COUNT_RANGE),
+        )?;
+        check(
+            "lighting.star_magnitude_limit",
+            self.star_magnitude_limit,
+            &Self::STAR_MAGNITUDE_RANGE,
+        )
+    }
+}
+
+impl Default for PhysicalAtmosphere {
+    fn default() -> Self {
+        Self {
+            surface_pressure_pa: 101_325.0,
+            gravity_m_s2: 9.806_65,
+            temperature_k: 288.15,
+            molar_mass_kg_mol: 0.028_964_4,
+            aerosol_optical_depth: 0.022,
+            ozone_column_du: 300.0,
         }
     }
 }
@@ -404,6 +674,9 @@ impl Default for AtmosphereParams {
             ozone_centre_fraction: 0.25,
             ozone_width_fraction: 0.3,
             ground_albedo: [0.3, 0.3, 0.3],
+            mie_tint: [1.0, 1.0, 1.0],
+            night_radiance: [8.0e-7, 1.33e-6, 3.0e-6],
+            sky_ambient_scale: 1.0,
         }
     }
 }
@@ -428,6 +701,8 @@ impl Default for TerrainParams {
             river_width_m: 60.0,
             river_depth_m: 6.0,
             valley_width_factor: 8.0,
+            biome_band_c: 1.0,
+            biome_band_moisture: 0.03,
         }
     }
 }
@@ -457,9 +732,23 @@ impl TerrainParams {
     pub const RIVER_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=200.0;
     /// Supported range of `valley_width_factor`.
     pub const VALLEY_WIDTH_FACTOR_RANGE: RangeInclusive<f64> = 1.0..=100.0;
+    /// Supported range of `biome_band_c`; 0 keeps the hard border.
+    pub const BIOME_BAND_RANGE_C: RangeInclusive<f64> = 0.0..=10.0;
+    /// Supported range of `biome_band_moisture`; 0 keeps the hard border.
+    pub const BIOME_BAND_MOISTURE_RANGE: RangeInclusive<f64> = 0.0..=0.5;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        check(
+            "terrain.biome_band_c",
+            self.biome_band_c,
+            &Self::BIOME_BAND_RANGE_C,
+        )?;
+        check(
+            "terrain.biome_band_moisture",
+            self.biome_band_moisture,
+            &Self::BIOME_BAND_MOISTURE_RANGE,
+        )?;
         check(
             "terrain.relief_noise_m",
             self.relief_noise_m,
@@ -618,8 +907,50 @@ impl AtmosphereParams {
     pub const SCALE_HEIGHT_FRACTION_RANGE: RangeInclusive<f64> = 0.001..=0.5;
     /// Supported range of `mie_asymmetry`.
     pub const MIE_ASYMMETRY_RANGE: RangeInclusive<f64> = 0.0..=0.99;
-    /// Supported range of `ozone_centre_fraction`, `ozone_width_fraction` and `ground_albedo`.
+    /// Supported range of `ozone_centre_fraction`, `ozone_width_fraction`, `ground_albedo` and
+    /// `mie_tint`.
     pub const FRACTION_RANGE: RangeInclusive<f64> = 0.0..=1.0;
+    /// Supported range of each channel of `night_radiance`.
+    pub const NIGHT_RADIANCE_RANGE: RangeInclusive<f64> = 0.0..=1.0e-2;
+    /// Supported range of `sky_ambient_scale`.
+    pub const SKY_AMBIENT_SCALE_RANGE: RangeInclusive<f64> = 0.0..=4.0;
+
+    /// The relative parameters of a physical atmosphere around a planet of `radius_m` (D44):
+    /// the Rayleigh scale height `R T / (M g)`, the top 12.5 scale heights up as a fraction of
+    /// the radius, the Rayleigh depths in proportion to the column mass `p / g`, the ozone depths
+    /// in proportion to the column, the aerosol depth split by the default single scattering
+    /// albedo. The proportions are calibrated so that Earth's inputs
+    /// ([`PhysicalAtmosphere::default`]) give the default optical depths; the profile shapes
+    /// (the Mie scale height, the ozone tent, the asymmetry, the ground albedo, the tint and the
+    /// night radiance) stay at their defaults. The result is not validated: a thin atmosphere on
+    /// a large planet can fall below [`AtmosphereParams::HEIGHT_FRACTION_RANGE`].
+    pub fn from_physical(physical: &PhysicalAtmosphere, radius_m: f64) -> Self {
+        /// Universal gas constant, J/(mol K).
+        const GAS_CONSTANT_J_MOL_K: f64 = 8.314_462_618;
+        /// The top of the atmosphere in Rayleigh scale heights (D44).
+        const TOP_SCALE_HEIGHTS: f64 = 12.5;
+        let defaults = Self::default();
+        let earth = PhysicalAtmosphere::default();
+        let scale_height_m = GAS_CONSTANT_J_MOL_K * physical.temperature_k
+            / (physical.molar_mass_kg_mol * physical.gravity_m_s2);
+        let column = physical.surface_pressure_pa / physical.gravity_m_s2;
+        let earth_column = earth.surface_pressure_pa / earth.gravity_m_s2;
+        let ozone = physical.ozone_column_du / earth.ozone_column_du;
+        let mie = defaults.mie_scattering_optical_depth + defaults.mie_absorption_optical_depth;
+        let single_scattering_albedo = defaults.mie_scattering_optical_depth / mie;
+        Self {
+            height_fraction: TOP_SCALE_HEIGHTS * scale_height_m / radius_m,
+            rayleigh_optical_depth: defaults
+                .rayleigh_optical_depth
+                .map(|tau| tau * column / earth_column),
+            rayleigh_scale_height_fraction: 1.0 / TOP_SCALE_HEIGHTS,
+            mie_scattering_optical_depth: physical.aerosol_optical_depth * single_scattering_albedo,
+            mie_absorption_optical_depth: physical.aerosol_optical_depth
+                * (1.0 - single_scattering_albedo),
+            ozone_optical_depth: defaults.ozone_optical_depth.map(|tau| tau * ozone),
+            ..defaults
+        }
+    }
 
     /// Height of the top of the atmosphere above the mean radius, in metres.
     pub fn top_m(&self, radius_m: f64) -> f64 {
@@ -716,7 +1047,17 @@ impl AtmosphereParams {
         for a in self.ground_albedo {
             check("atmosphere.ground_albedo", a, &Self::FRACTION_RANGE)?;
         }
-        Ok(())
+        for t in self.mie_tint {
+            check("atmosphere.mie_tint", t, &Self::FRACTION_RANGE)?;
+        }
+        for l in self.night_radiance {
+            check("atmosphere.night_radiance", l, &Self::NIGHT_RADIANCE_RANGE)?;
+        }
+        check(
+            "atmosphere.sky_ambient_scale",
+            self.sky_ambient_scale,
+            &Self::SKY_AMBIENT_SCALE_RANGE,
+        )
     }
 }
 
@@ -782,7 +1123,8 @@ impl WorldConfig {
             "origin_rebase_m",
             self.origin_rebase_m,
             &(*Self::ORIGIN_REBASE_RANGE_M.start()..=self.max_origin_rebase_m()),
-        )
+        )?;
+        self.lighting.validate()
     }
 
     /// Largest rebase distance at which every drawn vertex's position relative to the render
@@ -820,6 +1162,21 @@ fn check(field: &'static str, value: f64, range: &RangeInclusive<f64>) -> Result
             value,
             min: *range.start(),
             max: *range.end(),
+        })
+    }
+}
+
+/// `hi` must exceed `lo` (`strict`) or at least equal it; reported as `hi` out of the range from
+/// `lo` up.
+fn check_order(field: &'static str, lo: f64, hi: f64, strict: bool) -> Result<(), ConfigError> {
+    if hi > lo || (!strict && hi == lo) {
+        Ok(())
+    } else {
+        Err(ConfigError::OutOfRange {
+            field,
+            value: hi,
+            min: lo,
+            max: f64::INFINITY,
         })
     }
 }
@@ -922,6 +1279,182 @@ mod tests {
         // A 10 km planet keeps the optical depths, so its coefficients are 636 times larger.
         let small = AtmosphereParams::default().rayleigh_scattering_per_m(10_000.0);
         assert!((small[2] * 1000.0 * 0.08 - 0.2648).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn earth_inputs_give_the_default_optical_depths() {
+        let d = AtmosphereParams::default();
+        let earth = AtmosphereParams::from_physical(&PhysicalAtmosphere::default(), 6_360_000.0);
+        let close = |a: f64, b: f64| (a / b - 1.0).abs() < 0.1;
+        for c in 0..3 {
+            assert!(close(
+                earth.rayleigh_optical_depth[c],
+                d.rayleigh_optical_depth[c]
+            ));
+            assert!(close(
+                earth.ozone_optical_depth[c],
+                d.ozone_optical_depth[c]
+            ));
+        }
+        assert!(close(
+            earth.mie_scattering_optical_depth,
+            d.mie_scattering_optical_depth
+        ));
+        assert!(close(
+            earth.mie_absorption_optical_depth,
+            d.mie_absorption_optical_depth
+        ));
+        assert!(close(
+            earth.rayleigh_scale_height_fraction,
+            d.rayleigh_scale_height_fraction
+        ));
+        // 12.5 scale heights of 8.4 km: a 105 km atmosphere.
+        let top_km = earth.top_m(6_360_000.0) / 1000.0;
+        assert!((100.0..110.0).contains(&top_km), "{top_km}");
+        earth.validate().unwrap();
+        // Half the pressure halves the Rayleigh column; a hotter column lifts the top.
+        let thin = AtmosphereParams::from_physical(
+            &PhysicalAtmosphere {
+                surface_pressure_pa: 50_662.5,
+                temperature_k: 2.0 * 288.15,
+                ..PhysicalAtmosphere::default()
+            },
+            6_360_000.0,
+        );
+        assert!((thin.rayleigh_optical_depth[1] / d.rayleigh_optical_depth[1] - 0.5).abs() < 1e-9);
+        assert!((thin.height_fraction / earth.height_fraction - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn lighting_ranges_are_accepted_at_both_ends() {
+        let world = |lighting: &str| {
+            WorldConfig::from_ron_str(&format!("(lighting: ({lighting}))"))
+                .unwrap_or_else(|e| panic!("{lighting}: {e}"))
+        };
+        let u32_fields = [
+            ("shadow_cascades", LightingParams::SHADOW_CASCADES_RANGE),
+            ("shadow_map_size", LightingParams::SHADOW_MAP_SIZE_RANGE),
+            ("star_count", LightingParams::STAR_COUNT_RANGE),
+        ];
+        for (field, range) in u32_fields {
+            for v in [*range.start(), *range.end()] {
+                world(&format!("{field}: {v}"));
+            }
+        }
+        let f64_fields = [
+            (
+                "shadow_distance_max_m",
+                LightingParams::SHADOW_DISTANCE_RANGE_M,
+            ),
+            (
+                "shadow_caster_reach_m",
+                LightingParams::SHADOW_CASTER_REACH_RANGE_M,
+            ),
+            ("ao_radius_m", LightingParams::AO_RADIUS_RANGE_M),
+            ("ao_fade_m", LightingParams::AO_FADE_RANGE_M),
+            ("bloom_intensity", LightingParams::UNIT_RANGE),
+            ("night_adaptation", LightingParams::UNIT_RANGE),
+            ("star_magnitude_limit", LightingParams::STAR_MAGNITUDE_RANGE),
+        ];
+        for (field, range) in f64_fields {
+            for v in [*range.start(), *range.end()] {
+                world(&format!("{field}: {v:?}"));
+            }
+        }
+        let splits = LightingParams::SHADOW_SPLIT_RANGE_M;
+        world(&format!(
+            "shadow_splits_m: ({:?}, 3.0, {:?})",
+            splits.start(),
+            splits.end()
+        ));
+        let factors = LightingParams::SHADOW_SPLIT_FACTOR_RANGE;
+        world(&format!(
+            "shadow_altitude_split_factors: ({:?}, {:?}, {:?})",
+            factors.start(),
+            factors.start(),
+            factors.end()
+        ));
+        let fade = LightingParams::SHADOW_FADE_RANGE_M;
+        world(&format!(
+            "shadow_fade_m: ({:?}, {:?})",
+            fade.start(),
+            fade.end()
+        ));
+        let ev = LightingParams::EXPOSURE_RANGE_EV;
+        world(&format!(
+            "exposure_range_ev: ({:?}, {:?})",
+            ev.start(),
+            ev.end()
+        ));
+        let s = LightingParams::ADAPTATION_RANGE_S;
+        for v in [*s.start(), *s.end()] {
+            world(&format!("adaptation_s: ({v:?}, {v:?})"));
+        }
+        for (field, range) in [
+            ("biome_band_c", TerrainParams::BIOME_BAND_RANGE_C),
+            (
+                "biome_band_moisture",
+                TerrainParams::BIOME_BAND_MOISTURE_RANGE,
+            ),
+        ] {
+            for v in [*range.start(), *range.end()] {
+                planet(&format!("(terrain: ({field}: {v:?}))"))
+                    .unwrap_or_else(|e| panic!("{field} = {v}: {e}"));
+            }
+        }
+        for (field, range) in [
+            (
+                "sky_ambient_scale",
+                AtmosphereParams::SKY_AMBIENT_SCALE_RANGE,
+            ),
+            ("mie_tint", AtmosphereParams::FRACTION_RANGE),
+            ("night_radiance", AtmosphereParams::NIGHT_RADIANCE_RANGE),
+        ] {
+            for v in [*range.start(), *range.end()] {
+                let value = if field == "sky_ambient_scale" {
+                    format!("{v:?}")
+                } else {
+                    format!("({v:?}, {v:?}, {v:?})")
+                };
+                planet(&format!("(atmosphere: ({field}: {value}))"))
+                    .unwrap_or_else(|e| panic!("{field} = {v}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn lighting_out_of_range_or_out_of_order_is_rejected() {
+        for text in [
+            "(lighting: (shadow_cascades: 5))",
+            "(lighting: (shadow_map_size: 256))",
+            "(lighting: (shadow_splits_m: (20.0, 10.0, 1000.0)))",
+            "(lighting: (shadow_splits_m: (20.0, 150.0, 30000.0)))",
+            "(lighting: (shadow_altitude_split_factors: (8.0, 1.5, 40.0)))",
+            "(lighting: (shadow_fade_m: (6000.0, 3000.0)))",
+            "(lighting: (exposure_range_ev: (14.0, -3.0)))",
+            "(lighting: (ao_radius_m: 0.1))",
+            "(lighting: (bloom_intensity: 1.5))",
+            "(lighting: (adaptation_s: (0.0, 3.0)))",
+            "(lighting: (star_count: 50001))",
+            "(lighting: (star_magnitude_limit: -1.0))",
+        ] {
+            let r = WorldConfig::from_ron_str(text);
+            assert!(matches!(r, Err(ConfigError::OutOfRange { .. })), "{text}");
+        }
+        assert!(matches!(
+            WorldConfig::from_ron_str("(lighting: (shadow_map_size: 1000))"),
+            Err(ConfigError::NotPowerOfTwo { .. })
+        ));
+        for text in [
+            "(terrain: (biome_band_c: -1.0))",
+            "(terrain: (biome_band_moisture: 0.6))",
+            "(atmosphere: (sky_ambient_scale: 5.0))",
+            "(atmosphere: (mie_tint: (1.0, 1.5, 1.0)))",
+            "(atmosphere: (night_radiance: (0.0, 0.0, 0.1)))",
+        ] {
+            let r = planet(text);
+            assert!(matches!(r, Err(ConfigError::OutOfRange { .. })), "{text}");
+        }
     }
 
     #[test]

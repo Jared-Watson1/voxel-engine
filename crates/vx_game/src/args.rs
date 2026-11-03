@@ -63,6 +63,15 @@ pub struct Args {
     pub atlas_dir: Option<PathBuf>,
     /// Build the atlas without reading or writing the cache.
     pub no_atlas_cache: bool,
+    /// Draw without the sun's shadow cascades, to attribute their cost (M4, D37). Parsed; the
+    /// cascades arrive with workstream S.
+    pub no_shadows: bool,
+    /// Draw without ambient occlusion (M4, D40). Parsed; the AO arrives with workstream A.
+    pub no_ao: bool,
+    /// Draw without bloom (M4, D41). Parsed; the bloom arrives with workstream P.
+    pub no_bloom: bool,
+    /// Draw without the ocean, lakes and rivers: the A/B of the water share (D42).
+    pub no_water: bool,
 }
 
 /// Exposure at startup in stops: half a stop over the physical sun keeps the bright skies and
@@ -114,6 +123,10 @@ OPTIONS:
     --atlas-dir <dir>       planet atlas cache directory (default $VX_ATLAS_DIR or
                             ~/.cache/voxel-engine/atlas)
     --no-atlas-cache        build the planet atlas without reading or writing the cache
+    --no-shadows            draw without the sun's shadow cascades (M4, not built yet)
+    --no-ao                 draw without ambient occlusion (M4, not built yet)
+    --no-bloom              draw without bloom (M4, not built yet)
+    --no-water              draw without the ocean, lakes and rivers (the water share's A/B)
     -h, --help              print this help
 
 CONTROLS: a left click captures the mouse (Esc releases it; Esc quits when it is free), or
@@ -172,6 +185,10 @@ impl Args {
             screenshot: None,
             atlas_dir: None,
             no_atlas_cache: false,
+            no_shadows: false,
+            no_ao: false,
+            no_bloom: false,
+            no_water: false,
         };
         while let Some(flag) = it.next() {
             let mut value = || it.next().with_context(|| format!("{flag} needs a value"));
@@ -214,6 +231,10 @@ impl Args {
                 "--screenshot" => args.screenshot = Some(PathBuf::from(value()?)),
                 "--atlas-dir" => args.atlas_dir = Some(PathBuf::from(value()?)),
                 "--no-atlas-cache" => args.no_atlas_cache = true,
+                "--no-shadows" => args.no_shadows = true,
+                "--no-ao" => args.no_ao = true,
+                "--no-bloom" => args.no_bloom = true,
+                "--no-water" => args.no_water = true,
                 other => bail!("unknown option {other}\n\n{USAGE}"),
             }
         }
@@ -278,6 +299,17 @@ mod tests {
         assert_eq!(a.brush_radius_voxels, Some(6.0));
         assert!(a.no_overlay && a.no_hud);
         assert!(a.automated());
+    }
+
+    #[test]
+    fn parses_the_m4_attribution_flags() {
+        let none = parse("").unwrap().unwrap();
+        assert!(!(none.no_shadows || none.no_ao || none.no_bloom || none.no_water));
+        let all = parse("--no-shadows --no-ao --no-bloom --no-water")
+            .unwrap()
+            .unwrap();
+        assert!(all.no_shadows && all.no_ao && all.no_bloom && all.no_water);
+        assert!(!all.automated());
     }
 
     #[test]

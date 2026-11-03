@@ -4,8 +4,12 @@
 // its masked faces, rebased by its vertex base, into one contiguous index buffer that a single
 // indexed indirect draw consumes. Units are metres; positions are relative to the camera.
 //
-// `Frame` and `ChunkEntry` repeat the definitions in `terrain.wgsl`; `Counters` matches
-// `Counters` in `crates/vx_render/src/cull.rs` (engineering rule 9).
+// `Frame` and `ChunkEntry` repeat the definitions in `terrain.wgsl`; `Counters` and `CullView`
+// match `Counters` and `CullView` in `crates/vx_render/src/cull.rs` (engineering rule 9).
+//
+// The view culled against is a `CullView` bound at a dynamic offset: the main view at the first
+// slot, each shadow cascade at its own (D37), so one pipeline serves every view. The planes in
+// `Frame` are the main view's and are not read here.
 
 struct Frame {
     view_proj: mat4x4<f32>,
@@ -54,10 +58,19 @@ struct Visible {
     dst: u32,
 };
 
+// One view the cull pass tests the chunks against.
+struct CullView {
+    // Frustum planes as (normal, distance), inside positive; unused planes always pass.
+    planes: array<vec4<f32>, 6>,
+    // x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. yzw: 0.
+    flags: vec4<u32>,
+};
+
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<storage, read> chunks: array<ChunkEntry>;
 @group(0) @binding(2) var<storage, read_write> visible: array<Visible>;
 @group(1) @binding(0) var<storage, read_write> counters: Counters;
+@group(1) @binding(1) var<uniform> cull_view: CullView;
 @group(2) @binding(0) var<storage, read> index_pool: array<u32>;
 @group(2) @binding(1) var<storage, read_write> compacted: array<u32>;
 
@@ -81,7 +94,7 @@ fn chunk_mask(chunk: ChunkEntry) -> u32 {
 // whole box is. A box straddling a plane passes.
 fn aabb_inside(min_m: vec3<f32>, max_m: vec3<f32>) -> bool {
     for (var i = 0u; i < 6u; i++) {
-        let plane = frame.planes[i];
+        let plane = cull_view.planes[i];
         let corner = select(min_m, max_m, plane.xyz > vec3<f32>(0.0));
         if dot(plane.xyz, corner) + plane.w < 0.0 {
             return false;
@@ -140,7 +153,10 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let min_m = chunk.offset_m - frame.camera_offset_m.xyz;
     let max_m = min_m + vec3<f32>(CHUNK_VOXELS * chunk.voxel_size_m);
-    if !aabb_inside(min_m, max_m) || horizon_hidden(min_m, max_m) {
+    if !aabb_inside(min_m, max_m) {
+        return;
+    }
+    if cull_view.flags.x != 0u && horizon_hidden(min_m, max_m) {
         return;
     }
     let dst = atomicAdd(&counters.index_count, count);

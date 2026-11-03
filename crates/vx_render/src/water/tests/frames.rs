@@ -560,7 +560,7 @@ fn broken_water_shaders_keep_the_previous_pipelines() {
 
     assert!(reload(&mut s, "water.wgsl", super::WATER_WGSL).is_ok());
     assert!(reload(&mut s, "river.wgsl", crate::river::RIVER_WGSL).is_ok());
-    let lighting = crate::atmosphere::LIGHTING_WGSL;
+    let lighting = crate::lighting::LIGHTING_WGSL;
     assert!(reload(&mut s, "lighting.wgsl", lighting).is_ok());
     assert!(
         reload(
@@ -854,6 +854,7 @@ fn water_previews() {
         .iter()
         .map(|c| c.iter().chain(&[255]).copied().cycle().take(64).collect())
         .collect(),
+        roughness: vec![1.0; 6],
     };
     let prepared = sand_and_grass.prepare().expect("textures");
     s.passes

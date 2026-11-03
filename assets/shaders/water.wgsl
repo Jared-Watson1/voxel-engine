@@ -1,7 +1,11 @@
 // The water pass (D33): the ocean and lakes as an analytic sphere cap per pixel from the water
 // level map, rivers from the river depth target, shaded over the lit HDR frame into the second
-// HDR target, and the view from under the water. Compiled appended to `atmosphere.wgsl` and
-// `lighting.wgsl`, whose structs, group 0 and group 2 bindings and lighting helpers it uses.
+// HDR target, and the view from under the water. Part of the lighting module, which is
+// `atmosphere.wgsl`, `shadow_sample.wgsl`, `ao_sample.wgsl`, `night.wgsl`, this file and
+// `lighting.wgsl` in that order (`crates/vx_render/src/lighting.rs`); it uses their structs,
+// group 0 and group 2 bindings and lighting helpers. Its group 3 bindings 4 to 9 are those of
+// the lighting pass's group 3 (D42); 12 (the lit frame) and 13 (the wave pattern's storage)
+// belong to the separate water pass only, until workstream L folds the water into the lighting.
 // `Water` matches `WaterUniform` in `crates/vx_render/src/water.rs` (engineering rule 9).
 //
 // Per pixel: the terrain hit from depth; a water surface where the ray meets the sea level
@@ -74,14 +78,14 @@ struct Water {
     wave_drift: array<vec4<f32>, 2>,
 };
 
-@group(3) @binding(0) var<uniform> water: Water;
-@group(3) @binding(1) var lit_tex: texture_2d<f32>;
-@group(3) @binding(2) var river_depth_tex: texture_depth_2d;
-@group(3) @binding(3) var level_map: texture_2d_array<f32>;
-@group(3) @binding(4) var level_sampler: sampler;
-@group(3) @binding(5) var wave_pattern: texture_3d<f32>;
-@group(3) @binding(6) var wave_sampler: sampler;
-@group(3) @binding(7) var wave_pattern_out: texture_storage_3d<rgba8snorm, write>;
+@group(3) @binding(4) var<uniform> water: Water;
+@group(3) @binding(5) var river_depth_tex: texture_depth_2d;
+@group(3) @binding(6) var level_map: texture_2d_array<f32>;
+@group(3) @binding(7) var level_sampler: sampler;
+@group(3) @binding(8) var wave_pattern: texture_3d<f32>;
+@group(3) @binding(9) var wave_sampler: sampler;
+@group(3) @binding(12) var lit_tex: texture_2d<f32>;
+@group(3) @binding(13) var wave_pattern_out: texture_storage_3d<rgba8snorm, write>;
 
 // Levels under this are the map's no water sentinel (`PlanetAtlas::NO_WATER`, f32::MIN).
 const NO_WATER_BELOW: f32 = -1.0e30;

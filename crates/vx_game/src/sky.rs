@@ -1,9 +1,9 @@
 //! The star system on rails (D24) as the game uses it: the simulation clock with time warp, the
 //! sun and the moon in the planet's body fixed axes for the renderer, and local solar time.
 
-use glam::{DVec3, Vec3};
-use vx_render::{MoonLight, SunLight};
-use vx_universe::{SimClock, StarSystem, SystemConfig, SystemSnapshot};
+use glam::{DMat3, DVec3, Vec3};
+use vx_render::{MoonLight, NightView, SunLight};
+use vx_universe::{SimClock, StarSystem, SystemConfig, SystemSnapshot, photometry};
 
 /// Irradiance that the renderer's sun illuminance of 1.0 stands for: the Sun at 1 AU, W/m^2.
 const REFERENCE_IRRADIANCE_W_M2: f64 = 1361.0;
@@ -93,25 +93,46 @@ impl Sky {
         self.snapshot = self.system.snapshot(best.1);
     }
 
+    /// The star's illuminance at the planet relative to the renderer's unit, the Sun at 1 AU.
+    fn sun_relative(&self) -> f64 {
+        self.snapshot.sun_irradiance_w_m2 / REFERENCE_IRRADIANCE_W_M2
+    }
+
+    /// The sun for the renderer. Still grey: the star's colour from its temperature (D44) joins
+    /// with the M4 integration.
     pub fn sun_light(&self) -> SunLight {
         let s = &self.snapshot;
-        let relative = (s.sun_irradiance_w_m2 / REFERENCE_IRRADIANCE_W_M2) as f32;
         SunLight {
             direction: s.sun_direction.as_vec3(),
-            illuminance: Vec3::splat(relative),
+            illuminance: Vec3::splat(self.sun_relative() as f32),
             angular_radius_rad: s.sun_angular_radius_rad as f32,
         }
     }
 
-    /// The moon relative to the camera at body fixed `camera_m`.
+    /// The moon relative to the camera at body fixed `camera_m`, with its illuminance by phase
+    /// (D43).
     pub fn moon_light(&self, camera_m: DVec3) -> Option<MoonLight> {
         let (centre, radius_m) = self.snapshot.moon?;
-        let albedo = self.config().moon.map_or(0.12, |m| m.albedo);
+        let moon = self.config().moon;
+        let albedo = moon.map_or(0.12, |m| m.albedo);
+        let (fraction, phase_angle_rad) = moon.map_or((0.0, 0.0), |m| {
+            photometry::moon_illuminance(&self.snapshot, &m)
+        });
         Some(MoonLight {
             centre_m: (centre - camera_m).as_vec3(),
             radius_m: radius_m as f32,
             albedo: albedo as f32,
+            illuminance: Vec3::splat((fraction * self.sun_relative()) as f32),
+            phase_angle_rad: phase_angle_rad as f32,
         })
+    }
+
+    /// The rotation that carries the stars (fixed in system axes) into the planet's body fixed
+    /// axes at this time (D43), formed in f64.
+    pub fn night_view(&self) -> NightView {
+        NightView {
+            celestial_to_body: DMat3::from_quat(self.snapshot.planet_rotation.inverse()).as_mat3(),
+        }
     }
 
     pub fn local_time(&self, position: DVec3) -> f64 {
@@ -174,6 +195,21 @@ mod tests {
         assert!((rot * DVec3::Z - DVec3::X).length() < 1.0e-12);
         assert!((local_solar_time(&s, DVec3::Z * 10.0) - 0.25).abs() < 1.0e-12);
         assert!((local_solar_time(&s, DVec3::NEG_Z * 10.0) - 0.75).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn the_night_view_undoes_the_planet_rotation_and_the_moon_is_dim() {
+        let mut sky = Sky::new(SystemConfig::default());
+        sky.set_time_s(1234.5);
+        let body = DVec3::new(0.3, 0.8, -0.5).normalize();
+        let system = sky.snapshot().planet_rotation * body;
+        let back = sky.night_view().celestial_to_body * system.as_vec3();
+        assert!((back - body.as_vec3()).length() < 1.0e-5, "{back}");
+        let moon = sky
+            .moon_light(DVec3::ZERO)
+            .expect("the default system has a moon");
+        assert!(moon.illuminance.x >= 0.0 && moon.illuminance.x < 1.0e-4);
+        assert!((0.0..=std::f32::consts::PI).contains(&moon.phase_angle_rad));
     }
 
     #[test]

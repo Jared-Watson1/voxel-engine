@@ -105,7 +105,9 @@ fn frame_input(view_proj: Mat4, camera_offset_m: Vec3, planet: PlanetView) -> Fr
         sun: SunLight::default(),
         moon: None,
         water: crate::WaterView::default(),
-        exposure_ev: 0.0,
+        shadow: None,
+        night: crate::NightView::default(),
+        exposure: crate::ExposureControl::Fixed { ev: 0.0 },
         egui: None,
     }
 }

@@ -22,8 +22,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::GpuTimings;
 
-/// Upper bound on timestamps per frame (two per pass plus markers).
-const MAX_QUERIES: u32 = 32;
+/// Upper bound on timestamps per frame (two per pass plus markers). 64 since M4: the four
+/// cascades, AO, the sky SH, bloom, exposure and the far shadow join the frame.
+const MAX_QUERIES: u32 = 64;
 const READBACK_SLOTS: usize = 3;
 
 const MAP_PENDING: u8 = 0;

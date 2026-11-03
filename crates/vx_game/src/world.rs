@@ -14,15 +14,15 @@ use std::time::Instant;
 
 use glam::{DVec3, IVec3, Vec3};
 use vx_core::{
-    Budgets, CHUNK_SIZE, CancelToken, JobSystem, PlanetParams, Priority, Stage, StageStats,
-    WorldConfig, WorldPos,
+    AtmosphereParams, Budgets, CHUNK_SIZE, CancelToken, JobSystem, LightingParams, PlanetParams,
+    Priority, Stage, StageStats, WorldConfig, WorldPos,
 };
 use vx_render::{ChunkPlacement, MATERIAL_TILE_M, MeshHandle, MeshUpload, Renderer};
 use vx_voxel::{
     Brush, BrushShape, Chunk, ChunkKey, ChunkStore, DISTANCE_UNITS_PER_VOXEL, Face, LodParams,
-    LodStats, LodTree, PackedMesh, Voxel, mesh_chunk_lod, transition_slab,
+    LodStats, LodTree, PackedMesh, Voxel, transition_slab,
 };
-use vx_worldgen::{ChunkClass, PlanetSampler};
+use vx_worldgen::{ChunkClass, PlanetSampler, mesh_surface_chunk};
 
 use crate::edits::{EditBatches, EditLog};
 
@@ -248,10 +248,23 @@ impl World {
     }
 
     /// True when `requested` would give this same world: equal after the root count guard
-    /// against this world's shell.
+    /// against this world's shell, the lighting block aside ([`shapes_same_world`]).
     pub fn config_matches(&self, requested: &WorldConfig) -> bool {
         let shell = level_shells(&self.sampler, requested.lod_levels).0;
-        with_lod_levels_for_shell(*requested, shell) == self.config
+        shapes_same_world(&self.config, &with_lod_levels_for_shell(*requested, shell))
+    }
+
+    /// True when `requested` gives this world's terrain: equal but for the atmosphere
+    /// ([`same_terrain`]).
+    pub fn planet_matches(&self, requested: &PlanetParams) -> bool {
+        same_terrain(&self.planet, requested)
+    }
+
+    /// Takes a new lighting block and atmosphere, the parts of the configuration that change only
+    /// how the world is drawn ([`World::config_matches`], [`World::planet_matches`]).
+    pub fn set_look(&mut self, lighting: LightingParams, atmosphere: AtmosphereParams) {
+        self.config.lighting = lighting;
+        self.planet.atmosphere = atmosphere;
     }
 
     pub fn planet(&self) -> &PlanetParams {
@@ -933,7 +946,8 @@ impl MeshJob {
             if token.is_cancelled() {
                 return;
             }
-            let mesh = mesh_chunk_lod(&self.chunk, &slabs);
+            // Streaming and edit remeshes both mesh here, so the biome blend (D45) reaches both.
+            let mesh = mesh_surface_chunk(&self.sampler, &self.chunk, &slabs);
             if token.is_cancelled() {
                 return;
             }
@@ -946,6 +960,25 @@ impl MeshJob {
             });
         });
     }
+}
+
+/// Whether `requested` gives the same voxels, meshes and streaming as `current`: every field
+/// but the lighting block (shadows, AO, exposure, bloom and stars), which changes only how the
+/// world is drawn, so a lighting edit in `world.ron` never rebuilds the planet.
+fn shapes_same_world(current: &WorldConfig, requested: &WorldConfig) -> bool {
+    WorldConfig {
+        lighting: current.lighting,
+        ..*requested
+    } == *current
+}
+
+/// Whether `requested` gives the same terrain as `current`: every field but the atmosphere, which
+/// changes only how the planet is lit, so an atmosphere edit in `system.ron` never rebuilds it.
+fn same_terrain(current: &PlanetParams, requested: &PlanetParams) -> bool {
+    PlanetParams {
+        atmosphere: current.atmosphere,
+        ..*requested
+    } == *current
 }
 
 /// Roots the octree would start from: the top level keys whose box intersects the shell radii.
@@ -1023,6 +1056,43 @@ fn chunk_offset_m(key: ChunkKey, render_origin: DVec3, base_voxel_size_m: f64) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lighting_change_keeps_the_world_and_any_other_change_does_not() {
+        let current = WorldConfig::default();
+        let mut lighting = current;
+        lighting.lighting.bloom_intensity = 0.1;
+        lighting.lighting.shadow_cascades = 2;
+        lighting.lighting.star_count = 100;
+        assert!(shapes_same_world(&current, &lighting));
+        assert!(shapes_same_world(&current, &current));
+        let seed = WorldConfig { seed: 2, ..current };
+        assert!(!shapes_same_world(&current, &seed));
+        let both = WorldConfig {
+            lod_radius_chunks: 6.0,
+            ..lighting
+        };
+        assert!(!shapes_same_world(&current, &both));
+    }
+
+    #[test]
+    fn an_atmosphere_change_keeps_the_terrain_and_any_other_change_does_not() {
+        let current = PlanetParams::default();
+        let mut sky = current;
+        sky.atmosphere.mie_tint = [1.0, 0.8, 0.6];
+        sky.atmosphere.night_radiance = [1.0e-6; 3];
+        sky.atmosphere.height_fraction = 0.2;
+        assert!(same_terrain(&current, &sky));
+        assert!(same_terrain(&current, &current));
+        let mut terrain = sky;
+        terrain.terrain.biome_band_c = 2.0;
+        assert!(!same_terrain(&current, &terrain));
+        let radius = PlanetParams {
+            radius_km: 10.0,
+            ..current
+        };
+        assert!(!same_terrain(&current, &radius));
+    }
 
     /// The GPU's arithmetic for one vertex: local position times the chunk's voxel size, plus the
     /// chunk offset, minus the camera offset, all f32 (terrain.wgsl).

@@ -520,6 +520,14 @@ impl PlanetAtlas {
         &self.water_level_layers
     }
 
+    /// Six face grids of `(cells + 1)^2` elevations in metres relative to the sea level, without
+    /// the ghost ring, in the layout of [`PlanetAtlas::water_level_layers`]: the input of the
+    /// GPU elevation map the far shadow pass marches over (D38). A copy: compute it off the
+    /// main thread.
+    pub fn elevation_layers(&self) -> Vec<f32> {
+        self.elevation.interior()
+    }
+
     /// The deepest the water may lie under its level at each node, for the GPU water level map
     /// (D33), in the layout of [`PlanetAtlas::water_level_layers`]: on a wet node the level less
     /// the lowest the surface can reach in the four cells around it (noise and carve included);
@@ -854,6 +862,14 @@ mod tests {
         }
         let layers = atlas.water_level_layers();
         assert_eq!(layers.len(), 6 * 65 * 65);
+        let elevations = atlas.elevation_layers();
+        assert_eq!(elevations.len(), layers.len());
+        for face in 0..6u8 {
+            for (i, j) in [(0, 0), (17, 40), (64, 64)] {
+                let k = usize::from(face) * 65 * 65 + j * 65 + i;
+                assert_eq!(elevations[k], atlas.elevation.get(face, i as i32, j as i32));
+            }
+        }
         // The depth allowance: positive and below the deepest surface on wet nodes, never
         // positive on dry ones.
         let depths = atlas.water_depth_layers();
