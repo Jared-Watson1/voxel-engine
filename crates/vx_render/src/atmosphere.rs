@@ -39,6 +39,12 @@ pub(crate) const SKY_VIEW_SIZE: [u32; 2] = [192, 108];
 pub(crate) const AERIAL_SIZE: u32 = 32;
 /// Storage writable and filterable without optional features.
 const LUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Pass names (and texture labels) of the second light's LUTs (D43), in
+/// [`crate::GpuTimings::SKY_AND_LIGHTING_PASSES`].
+pub(crate) const SKY_VIEW_SECOND_PASS: &str = "sky view lut (second light)";
+pub(crate) const AERIAL_SECOND_PASS: &str = "aerial perspective lut (second light)";
+/// The sky SH's partial sums: nine RGB coefficients (as `vec4`) per sky view row.
+const SKY_SH_ROWS_BYTES: u64 = SKY_VIEW_SIZE[1] as u64 * 9 * 16;
 /// Steps of the transmittance integral, mirrored from `TRANSMITTANCE_STEPS` in atmosphere.wgsl.
 #[cfg(test)]
 pub(crate) const TRANSMITTANCE_STEPS: u32 = 128;
@@ -367,6 +373,10 @@ struct Lut {
 impl Lut {
     fn new(device: &wgpu::Device, label: &str, size: [u32; 3], storage: bool) -> Self {
         let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
+        // Tests upload known LUT contents (the sky SH of a constant sky).
+        if cfg!(test) {
+            usage |= wgpu::TextureUsages::COPY_DST;
+        }
         if storage {
             usage |= wgpu::TextureUsages::STORAGE_BINDING;
         }
@@ -400,6 +410,10 @@ struct Luts {
     irradiance: Lut,
     sky_view: Lut,
     aerial: Lut,
+    /// The sky view and aerial perspective LUTs of the second light (D43), written only while
+    /// its weight is above 0.
+    sky_view_second: Lut,
+    aerial_second: Lut,
 }
 
 /// The static LUTs are recomputed over two frames, transmittance then multiple scattering (which
@@ -417,6 +431,11 @@ struct LutPipelines {
     multi_scattering: wgpu::ComputePipeline,
     sky_view: wgpu::ComputePipeline,
     aerial: wgpu::ComputePipeline,
+    sky_view_second: wgpu::ComputePipeline,
+    aerial_second: wgpu::ComputePipeline,
+    /// The sky SH's two dispatches: per LUT row partial sums, then their total.
+    sky_sh_rows: wgpu::ComputePipeline,
+    sky_sh: wgpu::ComputePipeline,
 }
 
 /// Bind group layouts and pipeline layouts, fixed for the pass's lifetime.
@@ -426,10 +445,12 @@ pub(crate) struct Layouts {
     out_multi_scattering: wgpu::BindGroupLayout,
     out_sky_view: wgpu::BindGroupLayout,
     out_aerial: wgpu::BindGroupLayout,
+    out_sky_sh: wgpu::BindGroupLayout,
     transmittance: wgpu::PipelineLayout,
     multi_scattering: wgpu::PipelineLayout,
     sky_view: wgpu::PipelineLayout,
     aerial: wgpu::PipelineLayout,
+    sky_sh: wgpu::PipelineLayout,
 }
 
 pub(crate) struct AtmospherePass {
@@ -447,14 +468,19 @@ pub(crate) struct AtmospherePass {
     /// What group 0 binds besides the LUTs, kept to rebuild it for new exposure buffers.
     shared_inputs: SharedInputs,
     /// Group 0 for the transmittance pass (both sampled LUTs are placeholders), the multiple
-    /// scattering pass (the multiple scattering LUT is a placeholder) and every later pass, the
-    /// last once per exposure buffer ([`AtmospherePass::shared_full`]). A texture cannot be bound
-    /// for sampling and storage in one dispatch.
+    /// scattering pass (the multiple scattering LUT is a placeholder), the second light's passes
+    /// (its LUTs are placeholders) and every later pass, the last once per exposure buffer
+    /// ([`AtmospherePass::shared_full`]). A texture cannot be bound for sampling and storage in
+    /// one dispatch.
     shared: SharedGroups,
     out_transmittance: wgpu::BindGroup,
     out_multi_scattering: wgpu::BindGroup,
     out_sky_view: wgpu::BindGroup,
     out_aerial: wgpu::BindGroup,
+    /// The second light's LUTs at the bindings of the sun's, so the same layouts serve.
+    out_sky_view_second: wgpu::BindGroup,
+    out_aerial_second: wgpu::BindGroup,
+    out_sky_sh: wgpu::BindGroup,
     pipelines: LutPipelines,
     /// [`SkySh`] for the lighting's group 2 binding 6.
     sky_sh: wgpu::Buffer,
@@ -469,16 +495,26 @@ struct SharedInputs {
     /// [`SkyFrame`] at binding 6.
     sky_frame: wgpu::Buffer,
     sampler: wgpu::Sampler,
-    /// Stands in for a LUT a pass writes while group 0 is bound.
+    /// Stand in for a 2D or a 3D LUT a pass writes while group 0 is bound.
     placeholder: Lut,
+    placeholder_3d: Lut,
 }
 
 /// The group 0 variants; see [`AtmospherePass::shared`].
 struct SharedGroups {
     transmittance: wgpu::BindGroup,
     multi_scattering: wgpu::BindGroup,
+    second_light: wgpu::BindGroup,
     /// Index `i` binds exposure buffer `i` (D41).
     full: [wgpu::BindGroup; 2],
+}
+
+/// The LUTs one group 0 variant samples.
+struct SampledLuts<'a> {
+    transmittance: &'a wgpu::TextureView,
+    multi_scattering: &'a wgpu::TextureView,
+    sky_view_second: &'a wgpu::TextureView,
+    aerial_second: &'a wgpu::TextureView,
 }
 
 /// Builds every group 0 variant with `exposure` at binding 5; the LUT passes never read it, so
@@ -490,7 +526,11 @@ fn shared_groups(
     luts: &Luts,
     exposure: [&wgpu::Buffer; 2],
 ) -> SharedGroups {
-    let group = |label, transmittance: &wgpu::TextureView, multi, exposure: &wgpu::Buffer| {
+    let group = |label, sampled: SampledLuts, exposure: &wgpu::Buffer| {
+        let view = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        };
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some(label),
             layout,
@@ -507,14 +547,8 @@ fn shared_groups(
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&inputs.sampler),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(transmittance),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(multi),
-                },
+                view(3, sampled.transmittance),
+                view(4, sampled.multi_scattering),
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: exposure.as_entire_binding(),
@@ -523,31 +557,46 @@ fn shared_groups(
                     binding: 6,
                     resource: inputs.sky_frame.as_entire_binding(),
                 },
+                view(7, sampled.sky_view_second),
+                view(8, sampled.aerial_second),
             ],
         })
     };
     let placeholder = &inputs.placeholder.view;
+    let full = || SampledLuts {
+        transmittance: &luts.transmittance.view,
+        multi_scattering: &luts.multi_scattering.view,
+        sky_view_second: &luts.sky_view_second.view,
+        aerial_second: &luts.aerial_second.view,
+    };
     SharedGroups {
         transmittance: group(
             "atmosphere shared (transmittance pass)",
-            placeholder,
-            placeholder,
+            SampledLuts {
+                transmittance: placeholder,
+                multi_scattering: placeholder,
+                ..full()
+            },
             exposure[0],
         ),
         multi_scattering: group(
             "atmosphere shared (multiple scattering pass)",
-            &luts.transmittance.view,
-            placeholder,
+            SampledLuts {
+                multi_scattering: placeholder,
+                ..full()
+            },
             exposure[0],
         ),
-        full: [0, 1].map(|i| {
-            group(
-                "atmosphere shared",
-                &luts.transmittance.view,
-                &luts.multi_scattering.view,
-                exposure[i],
-            )
-        }),
+        second_light: group(
+            "atmosphere shared (second light passes)",
+            SampledLuts {
+                sky_view_second: placeholder,
+                aerial_second: &inputs.placeholder_3d.view,
+                ..full()
+            },
+            exposure[0],
+        ),
+        full: [0, 1].map(|i| group("atmosphere shared", full(), exposure[i])),
     }
 }
 
@@ -611,6 +660,10 @@ fn layouts(device: &wgpu::Device) -> Layouts {
                 count: None,
             },
             uniform_entry(6),
+            // The second light's LUTs (D43): with them the lighting's fragment stage samples 16
+            // textures, the default limit.
+            sampled_entry(7, D2),
+            sampled_entry(8, D3),
         ],
     });
     let output = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
@@ -626,6 +679,24 @@ fn layouts(device: &wgpu::Device) -> Layouts {
     );
     let out_sky_view = output("sky view out", &[storage_entry(3, D2)]);
     let out_aerial = output("aerial perspective out", &[storage_entry(4, D3)]);
+    let storage = |binding, size: u64| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: false },
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(size),
+        },
+        count: None,
+    };
+    let out_sky_sh = output(
+        "sky sh out",
+        &[
+            sampled_entry(5, D2),
+            storage(6, size_of::<SkySh>() as u64),
+            storage(7, SKY_SH_ROWS_BYTES),
+        ],
+    );
     let pipeline = |label, out: &wgpu::BindGroupLayout| {
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
@@ -637,20 +708,23 @@ fn layouts(device: &wgpu::Device) -> Layouts {
     let multi_scattering = pipeline("multiple scattering lut", &out_multi_scattering);
     let sky_view = pipeline("sky view lut", &out_sky_view);
     let aerial = pipeline("aerial perspective lut", &out_aerial);
+    let sky_sh = pipeline("sky sh", &out_sky_sh);
     Layouts {
         shared,
         out_transmittance,
         out_multi_scattering,
         out_sky_view,
         out_aerial,
+        out_sky_sh,
         transmittance,
         multi_scattering,
         sky_view,
         aerial,
+        sky_sh,
     }
 }
 
-/// Builds the four LUT pipelines from one atmosphere.wgsl source inside a validation scope.
+/// Builds the LUT and sky SH pipelines from one atmosphere.wgsl source inside a validation scope.
 fn lut_pipelines(
     device: &wgpu::Device,
     layouts: &Layouts,
@@ -661,16 +735,20 @@ fn lut_pipelines(
         label: Some("atmosphere.wgsl"),
         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
     });
-    let build = |label, layout, entry| {
+    let build_with = |label, layout, entry, zero_initialize_workgroup_memory| {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
             layout: Some(layout),
             module: &module,
             entry_point: Some(entry),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory,
+                ..Default::default()
+            },
             cache: None,
         })
     };
+    let build = |label, layout, entry| build_with(label, layout, entry, true);
     let pipelines = LutPipelines {
         transmittance: build("transmittance lut", &layouts.transmittance, "transmittance"),
         multi_scattering: build(
@@ -684,6 +762,15 @@ fn lut_pipelines(
             &layouts.aerial,
             "aerial_perspective",
         ),
+        sky_view_second: build(SKY_VIEW_SECOND_PASS, &layouts.sky_view, "sky_view_second"),
+        aerial_second: build(
+            AERIAL_SECOND_PASS,
+            &layouts.aerial,
+            "aerial_perspective_second",
+        ),
+        // Without the zero initialisation of workgroup memory (see `sh_row` in the shader).
+        sky_sh_rows: build_with("sky sh rows", &layouts.sky_sh, "project_sky_sh_rows", false),
+        sky_sh: build("sky sh", &layouts.sky_sh, "project_sky_sh"),
     };
     match pollster::block_on(scope.pop()) {
         None => Ok(pipelines),
@@ -719,17 +806,15 @@ impl AtmospherePass {
         let [tw, th] = TRANSMITTANCE_SIZE;
         let [sw, sh] = SKY_VIEW_SIZE;
         let ms = MULTI_SCATTERING_SIZE;
+        let froxels = [AERIAL_SIZE, AERIAL_SIZE, AERIAL_SIZE];
         let luts = Luts {
             transmittance: Lut::new(device, "transmittance lut", [tw, th, 1], true),
             multi_scattering: Lut::new(device, "multiple scattering lut", [ms, ms, 1], true),
             irradiance: Lut::new(device, "sky irradiance lut", [ms, ms, 1], true),
             sky_view: Lut::new(device, "sky view lut", [sw, sh, 1], true),
-            aerial: Lut::new(
-                device,
-                "aerial perspective lut",
-                [AERIAL_SIZE, AERIAL_SIZE, AERIAL_SIZE],
-                true,
-            ),
+            aerial: Lut::new(device, "aerial perspective lut", froxels, true),
+            sky_view_second: Lut::new(device, SKY_VIEW_SECOND_PASS, [sw, sh, 1], true),
+            aerial_second: Lut::new(device, AERIAL_SECOND_PASS, froxels, true),
         };
         let layouts = layouts(device);
         let sky_frame = device.create_buffer(&wgpu::BufferDescriptor {
@@ -744,6 +829,7 @@ impl AtmospherePass {
             sky_frame,
             sampler,
             placeholder: Lut::new(device, "lut placeholder", [1, 1, 1], false),
+            placeholder_3d: Lut::new(device, "lut placeholder (3D)", [1, 1, 2], false),
         };
         let exposure = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("exposure placeholder"),
@@ -791,6 +877,16 @@ impl AtmospherePass {
             &layouts.out_aerial,
             &[(4, &luts.aerial)],
         );
+        let out_sky_view_second = out(
+            "sky view out (second light)",
+            &layouts.out_sky_view,
+            &[(3, &luts.sky_view_second)],
+        );
+        let out_aerial_second = out(
+            "aerial perspective out (second light)",
+            &layouts.out_aerial,
+            &[(4, &luts.aerial_second)],
+        );
 
         let pipelines = lut_pipelines(device, &layouts, ATMOSPHERE_WGSL)
             .expect("the built in atmosphere shader must compile");
@@ -799,7 +895,34 @@ impl AtmospherePass {
             contents: bytemuck::bytes_of(&SkySh {
                 coefficients: [[0.0; 4]; 9],
             }),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+        });
+        let out_sky_sh = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sky sh out"),
+            layout: &layouts.out_sky_sh,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&luts.sky_view.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: sky_sh.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: device
+                        .create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("sky sh rows"),
+                            size: SKY_SH_ROWS_BYTES,
+                            usage: wgpu::BufferUsages::STORAGE,
+                            mapped_at_creation: false,
+                        })
+                        .as_entire_binding(),
+                },
+            ],
         });
         Self {
             params: AtmosphereParams::default(),
@@ -817,6 +940,9 @@ impl AtmospherePass {
             out_multi_scattering,
             out_sky_view,
             out_aerial,
+            out_sky_view_second,
+            out_aerial_second,
+            out_sky_sh,
             pipelines,
             sky_sh,
             sky_frame: SkyFrame::zeroed(),
@@ -968,15 +1094,58 @@ impl AtmospherePass {
         pass.set_bind_group(0, &self.shared.full[0], &[]);
         pass.set_bind_group(1, &self.out_aerial, &[]);
         pass.dispatch_workgroups(groups(AERIAL_SIZE, 8), groups(AERIAL_SIZE, 8), 1);
+        drop(pass);
+
+        // The second light's pair (D43), only in the band where the dominant light changes.
+        if self.sky_frame.second_light[3] > 0.0 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(SKY_VIEW_SECOND_PASS),
+                timestamp_writes: timer.compute_writes(SKY_VIEW_SECOND_PASS),
+            });
+            pass.set_pipeline(&self.pipelines.sky_view_second);
+            pass.set_bind_group(0, &self.shared.second_light, &[]);
+            pass.set_bind_group(1, &self.out_sky_view_second, &[]);
+            pass.dispatch_workgroups(groups(sw, 8), groups(sh, 8), 1);
+            drop(pass);
+
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(AERIAL_SECOND_PASS),
+                timestamp_writes: timer.compute_writes(AERIAL_SECOND_PASS),
+            });
+            pass.set_pipeline(&self.pipelines.aerial_second);
+            pass.set_bind_group(0, &self.shared.second_light, &[]);
+            pass.set_bind_group(1, &self.out_aerial_second, &[]);
+            pass.dispatch_workgroups(groups(AERIAL_SIZE, 8), groups(AERIAL_SIZE, 8), 1);
+        }
     }
 
-    /// The L2 SH projection of the sky view LUT into [`SkySh`], timed as `"sky sh"` (D39).
-    /// Interface commit: a no-op slot (todo, workstream T); the buffer holds zeros.
+    /// The L2 SH projection of the sky view LUTs into [`SkySh`] in one workgroup, timed as
+    /// `"sky sh"` (D39). The convention, as `project_sky_sh` in atmosphere.wgsl writes it and
+    /// the lighting reads it: nine real SH coefficients of the sky's irradiance in body fixed
+    /// axes, in the order (l, m) = (0, 0), (1, -1), (1, 0), (1, 1), (2, -2), (2, -1), (2, 0),
+    /// (2, 1), (2, 2), the clamped cosine convolution included, so `sh_irradiance(c, n)` is the
+    /// irradiance from the sky at the camera on a surface facing `n` in the renderer's units with
+    /// the lights' illuminance applied (the second light crossfaded by its weight, D43). The
+    /// lighting takes the shape `sh(n) / sh(up)`. Above half the atmosphere's height the bands
+    /// above 0 fade out by the top, so from orbit the shape is 1.
     pub(crate) fn encode_sky_sh(
         &mut self,
-        _encoder: &mut wgpu::CommandEncoder,
-        _timer: &mut GpuTimer,
+        encoder: &mut wgpu::CommandEncoder,
+        timer: &mut GpuTimer,
     ) {
+        profiling::scope!("sky sh");
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("sky sh"),
+            timestamp_writes: timer.compute_writes("sky sh"),
+        });
+        pass.set_bind_group(0, &self.shared.full[0], &[]);
+        pass.set_bind_group(1, &self.out_sky_sh, &[]);
+        // One workgroup per LUT row, then one for the total; wgpu orders the second dispatch's
+        // reads after the first's writes.
+        pass.set_pipeline(&self.pipelines.sky_sh_rows);
+        pass.dispatch_workgroups(SKY_VIEW_SIZE[1], 1, 1);
+        pass.set_pipeline(&self.pipelines.sky_sh);
+        pass.dispatch_workgroups(1, 1, 1);
     }
 
     /// Rebuilds the LUT pipelines from new `atmosphere.wgsl` source and recomputes the static
@@ -995,6 +1164,9 @@ impl AtmospherePass {
 
 #[cfg(test)]
 mod ring_tests;
+
+#[cfg(test)]
+mod lookup_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1215,7 +1387,7 @@ pub(crate) mod tests {
     }
 
     /// Texels of an Rgba16Float texture (2D or 3D), row major, slices last.
-    fn read_lut(
+    pub(crate) fn read_lut(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         view: &wgpu::TextureView,
@@ -1330,12 +1502,12 @@ pub(crate) mod tests {
         assert_eq!(view.night[3], 0.12);
     }
 
-    fn sun_at_elevation(elevation_deg: f32) -> Vec3 {
+    pub(crate) fn sun_at_elevation(elevation_deg: f32) -> Vec3 {
         let e = elevation_deg.to_radians();
         Vec3::new(e.cos(), e.sin(), 0.0)
     }
 
-    fn run_luts(
+    pub(crate) fn run_luts(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pass: &mut AtmospherePass,
@@ -1347,6 +1519,7 @@ pub(crate) mod tests {
             pass.prepare_frame(queue, frame, 64, 64);
             let mut encoder = device.create_command_encoder(&Default::default());
             pass.encode_luts(&mut encoder, &mut timer);
+            pass.encode_sky_sh(&mut encoder, &mut timer);
             queue.submit([encoder.finish()]);
         }
     }
@@ -1997,6 +2170,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
                 pass.draw(0..3, 0..1);
             }
             self.atmosphere.encode_luts(&mut encoder, &mut self.timer);
+            self.atmosphere.encode_sky_sh(&mut encoder, &mut self.timer);
             self.lighting.encode(
                 &self.device,
                 &mut encoder,
@@ -2226,6 +2400,15 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
         }
         let (w, hh) = (h.width, h.height);
         let level = Vec3::new(1.0, -0.05, 0.0);
+        let mut twilight = ground_view(w, hh, -14.0, level);
+        twilight.moon = Some(MoonLight {
+            centre_m: twilight.planet.centre_m + Vec3::new(-0.3, 0.6, 0.7).normalize() * 3.8e8,
+            radius_m: 1.7e6,
+            albedo: 0.12,
+            illuminance: Vec3::splat(2.2e-5),
+            phase_angle_rad: 0.0,
+            light_blend: 0.5,
+        });
         let scenes = [
             (
                 "ground, half sky",
@@ -2238,6 +2421,24 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
                 ground_view(w, hh, 50.0, level),
                 Surface::Sphere,
                 true,
+            ),
+            (
+                "ground at twilight, the second light's LUT pair (D43)",
+                twilight,
+                Surface::Sphere,
+                false,
+            ),
+            (
+                "600 km planet from 1,500 km straight down",
+                ring_tests::straight_down(600_000.0, 1_500_000.0, w, hh),
+                Surface::PlainSphere,
+                false,
+            ),
+            (
+                "600 km planet from 300 km straight down",
+                ring_tests::straight_down(600_000.0, 300_000.0, w, hh),
+                Surface::PlainSphere,
+                false,
             ),
             (
                 "all sky",
@@ -2312,12 +2513,17 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
         for (name, frame, surface, static_luts) in &scenes {
             let m = measure(&mut h, frame, *surface, 30, *static_luts);
             assert!(!m.passes.is_empty(), "timings for {name}");
-            // The per frame passes encoded today; "sky sh" joins them with workstream T.
+            // Every per frame pass is timed and counts against the sky and lighting budget.
             assert!(
-                ["sky view lut", "aerial perspective lut", "lighting"]
-                    .iter()
-                    .all(|p| GpuTimings::SKY_AND_LIGHTING_PASSES.contains(p)
-                        && m.passes.iter().any(|(n, _)| n == p)),
+                [
+                    "sky view lut",
+                    "aerial perspective lut",
+                    "sky sh",
+                    "lighting"
+                ]
+                .iter()
+                .all(|p| GpuTimings::SKY_AND_LIGHTING_PASSES.contains(p)
+                    && m.passes.iter().any(|(n, _)| n == p)),
                 "every per frame sky pass is timed: {:?}",
                 m.passes
             );

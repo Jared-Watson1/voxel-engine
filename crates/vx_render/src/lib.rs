@@ -295,13 +295,16 @@ pub struct GpuTimings {
 
 impl GpuTimings {
     /// Names of the passes that count against [`Budgets::SKY_AND_LIGHTING_MS`]: the four LUT
-    /// passes (the static two only on frames after a parameter change), the sky SH projection
-    /// (D39) and the lighting pass.
-    pub const SKY_AND_LIGHTING_PASSES: [&'static str; 6] = [
+    /// passes (the static two only on frames after a parameter change), the second light's sky
+    /// view and aerial perspective LUTs (only where the dominant light changes, D43), the sky SH
+    /// projection (D39) and the lighting pass.
+    pub const SKY_AND_LIGHTING_PASSES: [&'static str; 8] = [
         "transmittance lut",
         "multiple scattering lut",
         "sky view lut",
         "aerial perspective lut",
+        "sky view lut (second light)",
+        "aerial perspective lut (second light)",
         "sky sh",
         "lighting",
     ];
