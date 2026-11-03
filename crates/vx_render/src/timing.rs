@@ -188,6 +188,29 @@ impl GpuTimer {
         })
     }
 
+    /// Timestamp writes for a render pass timed as `name` from the marker `begin` (see
+    /// [`GpuTimer::marker`]) to the pass's end, so untimed work encoded between the marker and
+    /// the pass (a cascade's cull, D37) is counted with it. `None` without a marker.
+    pub(crate) fn render_writes_since(
+        &mut self,
+        name: &'static str,
+        begin: Option<u32>,
+    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        let begin = begin?;
+        let end = self.alloc(1)?;
+        self.spans.push(Span {
+            name,
+            begin,
+            end,
+            exclusive: false,
+        });
+        Some(wgpu::RenderPassTimestampWrites {
+            query_set: &self.queries.as_ref()?.set,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(end),
+        })
+    }
+
     /// Encodes a minimal compute pass whose end is a timestamp, and returns its index. With
     /// [`GpuTimer::span_to_next`] it times work encoded by code that opens its own passes.
     pub(crate) fn marker(&mut self, encoder: &mut wgpu::CommandEncoder) -> Option<u32> {

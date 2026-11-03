@@ -35,6 +35,7 @@ use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
 use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet, order_for_streaming};
+use crate::shadows::{ShadowBench, Shadows};
 use crate::sky::{Sky, clock_text};
 use crate::stats::{FrameSamples, Summary};
 use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, World};
@@ -234,6 +235,9 @@ struct Running {
     last_status: FrameStatus,
     /// The GPU timings counted last frame, so a readback served for several frames counts once.
     last_gpu_timings: Option<GpuTimings>,
+    /// The sun's shadow cascades between frames (D37).
+    shadows: Shadows,
+    shadow_bench: ShadowBench,
 }
 
 impl ApplicationHandler for App {
@@ -511,6 +515,8 @@ impl Running {
             last_capture: None,
             last_status: FrameStatus::Presented,
             last_gpu_timings: None,
+            shadows: Shadows::new(!args.no_shadows),
+            shadow_bench: ShadowBench::default(),
             start_pitch_deg: args.pitch_deg,
             start_heading_deg: args.heading_deg,
             player: Player::new(
@@ -730,6 +736,12 @@ impl Running {
             .sky
             .as_ref()
             .map_or_else(vx_render::NightView::default, Sky::night_view);
+        let shadow = self.shadows.frame_view(
+            &mut self.renderer,
+            self.world.as_ref(),
+            self.sky.as_ref(),
+            &self.camera,
+        );
         sections.draw_list_ms = ms_since(draw_list_start);
         let render_start = Instant::now();
         let rendered = {
@@ -752,9 +764,8 @@ impl Running {
                         .as_ref()
                         .map(|w| camera_m.length() - w.planet().radius_m()),
                 },
-                // The cascades, the auto exposure and the stars arrive with the M4 workstreams;
-                // until then the frame is the M3 frame.
-                shadow: None,
+                // The auto exposure and the stars arrive with the M4 workstreams.
+                shadow,
                 night,
                 exposure: vx_render::ExposureControl::Fixed {
                     ev: self.exposure_ev,
@@ -766,6 +777,8 @@ impl Running {
                 }),
             })
         };
+        self.shadows
+            .after_render(rendered.status == FrameStatus::Presented);
         sections.render_ms = ms_since(render_start) - rendered.acquire_ms;
         self.sections = sections;
         let status = rendered.status;
@@ -821,6 +834,7 @@ impl Running {
                         }
                     }
                     self.last_gpu_timings = Some(t.clone());
+                    self.shadow_bench.record(&t);
                     let p = &mut self.peaks;
                     p.gpu_samples += 1;
                     p.gpu_total_ms_sum += total;
@@ -1680,6 +1694,7 @@ impl Running {
             memory.frame_target_bytes as f64 / 1.0e6,
         );
         println!("{line}");
+        println!("{}", self.shadow_bench.report());
     }
 }
 

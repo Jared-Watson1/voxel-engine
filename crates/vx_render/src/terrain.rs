@@ -551,6 +551,27 @@ impl TerrainPass {
         self.cull.encode_readback(encoder, self.frame_index);
     }
 
+    /// The cull pass, which the shadow cascades also cull through (D37).
+    pub(crate) fn cull(&self) -> &CullPass {
+        &self.cull
+    }
+
+    /// Chunk table slots the cull visits this frame, set by [`TerrainPass::prepare_frame`].
+    pub(crate) fn slot_count(&self) -> u32 {
+        self.slot_count_this_frame
+    }
+
+    /// Layout of group 0 (frame uniform, vertex pool, chunk table), shared with the shadow
+    /// depth pass so casters are placed as the terrain is.
+    pub(crate) fn frame_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.frame_layout
+    }
+
+    /// Group 0 of this frame; replaced when the chunk table grows, so borrowed per frame.
+    pub(crate) fn frame_bind_group(&self) -> &wgpu::BindGroup {
+        &self.frame_bind_group
+    }
+
     pub(crate) fn after_submit(&mut self) {
         self.cull.after_submit();
     }

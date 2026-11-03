@@ -14,6 +14,7 @@ use bytemuck::{Pod, Zeroable};
 #[cfg(test)]
 use glam::Vec3;
 use glam::{Mat4, Vec4};
+use wgpu::util::DeviceExt;
 
 use crate::CullStats;
 
@@ -88,21 +89,37 @@ const _: () = assert!(size_of::<VisibleEntry>() == 8);
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct CullView {
-    /// Frustum planes as (normal, distance), inside positive ([`frustum_planes`]).
+    /// Frustum planes as (normal, distance), inside positive ([`frustum_planes`],
+    /// [`light_planes`]).
     pub planes: [[f32; 4]; 6],
-    /// x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. yzw: 0.
+    /// x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. y: the chunk
+    /// slots culled, [`SLOTS_ALL`], [`SLOTS_EVEN`] or [`SLOTS_ODD`]. zw: 0.
     pub flags: [u32; 4],
 }
 
 const _: () = assert!(size_of::<CullView>() == 112);
 
+/// `CullView::flags[1]`: every slot.
+pub(crate) const SLOTS_ALL: u32 = 0;
+/// `CullView::flags[1]`: even slots only, the first half of the far cascade's back layer (D37).
+pub(crate) const SLOTS_EVEN: u32 = 1;
+/// `CullView::flags[1]`: odd slots only, the second half.
+pub(crate) const SLOTS_ODD: u32 = 2;
+
 impl CullView {
-    /// The view of `planes`, with the horizon test when `horizon` is set.
+    /// The view of `planes` over every slot, with the horizon test when `horizon` is set.
     pub(crate) fn new(planes: [[f32; 4]; 6], horizon: bool) -> Self {
         Self {
             planes,
-            flags: [u32::from(horizon), 0, 0, 0],
+            flags: [u32::from(horizon), SLOTS_ALL, 0, 0],
         }
+    }
+
+    /// The same view restricted to the slots of `slots` ([`SLOTS_ALL`], [`SLOTS_EVEN`] or
+    /// [`SLOTS_ODD`]).
+    pub(crate) fn with_slots(mut self, slots: u32) -> Self {
+        self.flags[1] = slots;
+        self
     }
 }
 
@@ -137,6 +154,30 @@ pub fn frustum_planes(view_proj: Mat4) -> [[f32; 4]; 6] {
         normalize(r3 - r1).to_array(),
         normalize(r3 - r2).to_array(),
         [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// Culling planes of a shadow cascade (D37) from its camera relative light view projection
+/// (orthographic, depth 0 on the light's side to 1 far, `w` of 1): the four sides and the far
+/// plane of the light's box, and the near plane moved `reach_depth` depth units further towards
+/// the light so casters between the light and the box are kept. Inside positive, as
+/// [`frustum_planes`]; the planes apply to the camera relative chunk boxes of the cull pass.
+pub(crate) fn light_planes(view_proj: Mat4, reach_depth: f32) -> [[f32; 4]; 6] {
+    let r0 = view_proj.row(0);
+    let r1 = view_proj.row(1);
+    let r2 = view_proj.row(2);
+    let r3 = view_proj.row(3);
+    let normalize = |p: Vec4| {
+        let length = p.truncate().length();
+        if length > 0.0 { p / length } else { p }
+    };
+    [
+        normalize(r3 + r0).to_array(),
+        normalize(r3 - r0).to_array(),
+        normalize(r3 + r1).to_array(),
+        normalize(r3 - r1).to_array(),
+        normalize(r3 - r2).to_array(),
+        normalize(r2 + r3 * reach_depth.max(0.0)).to_array(),
     ]
 }
 
@@ -302,6 +343,9 @@ pub(crate) struct CullPass {
     counters: wgpu::Buffer,
     visible: wgpu::Buffer,
     compacted: wgpu::Buffer,
+    /// [`Counters::RESET`], copied over the counters before each view's cull: several views cull
+    /// in one encoder (D37), and queue writes all land before it.
+    reset: wgpu::Buffer,
     /// [`CULL_VIEWS`] views at [`CULL_VIEW_STRIDE`], bound at group 1 binding 1 with a dynamic
     /// offset.
     views: wgpu::Buffer,
@@ -417,6 +461,11 @@ impl CullPass {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let reset = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain counters reset"),
+            contents: bytemuck::bytes_of(&Counters::RESET),
+            usage: wgpu::BufferUsages::COPY_SRC,
+        });
         let views = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("terrain cull views"),
             size: CULL_VIEWS * CULL_VIEW_STRIDE,
@@ -466,6 +515,7 @@ impl CullPass {
             counters,
             visible,
             compacted,
+            reset,
             views,
             shared_bind_group,
             counters_bind_group,
@@ -532,9 +582,17 @@ impl CullPass {
     }
 
     /// Culls the chunk table against view slot `view` (written by [`CullPass::write_view`]) and
-    /// compacts the visible indices.
+    /// compacts the visible indices, from reset counters: views encoded in sequence each start
+    /// from an empty list and overwrite the compacted buffer of the one before (D37).
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, slot_count: u32, view: u32) {
         profiling::scope!("terrain cull");
+        encoder.copy_buffer_to_buffer(
+            &self.reset,
+            0,
+            &self.counters,
+            0,
+            size_of::<Counters>() as u64,
+        );
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("terrain cull"),

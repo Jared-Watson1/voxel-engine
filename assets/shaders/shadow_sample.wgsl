@@ -25,8 +25,9 @@ struct Shadow {
     count: u32,
     // Shadow strength, 1 near the ground fading to 0 above the fade heights.
     fade: f32,
+    // Array layer of each cascade's front, four bits per cascade from bit 0.
+    layers: u32,
     pad0: u32,
-    pad1: u32,
 };
 
 @group(3) @binding(0) var shadow_maps: texture_depth_2d_array;

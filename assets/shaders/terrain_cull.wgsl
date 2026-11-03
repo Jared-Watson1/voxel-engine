@@ -9,7 +9,9 @@
 //
 // The view culled against is a `CullView` bound at a dynamic offset: the main view at the first
 // slot, each shadow cascade at its own (D37), so one pipeline serves every view. The planes in
-// `Frame` are the main view's and are not read here.
+// `Frame` are the main view's and are not read here. A cascade's view turns the horizon test
+// off (casters behind the horizon still shadow what the camera sees) and may keep only the even
+// or odd chunk slots.
 
 struct Frame {
     view_proj: mat4x4<f32>,
@@ -62,7 +64,9 @@ struct Visible {
 struct CullView {
     // Frustum planes as (normal, distance), inside positive; unused planes always pass.
     planes: array<vec4<f32>, 6>,
-    // x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. yzw: 0.
+    // x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. y: the slots
+    // culled, `SLOTS_ALL`, `SLOTS_EVEN` or `SLOTS_ODD` (the halves of the far cascade's back
+    // layer, D37). zw: 0.
     flags: vec4<u32>,
 };
 
@@ -79,6 +83,7 @@ const COMPACT_WORKGROUP_SIZE: u32 = 256u;
 const FLAG_VISIBLE: u32 = 1u;
 const CHUNK_MASK_SHIFT: u32 = 8u;
 const CHUNK_VOXELS: f32 = 32.0;
+const SLOTS_ALL: u32 = 0u;
 // Relative slack on both horizon inequalities so f32 rounding never culls a chunk on the limb.
 const HORIZON_MARGIN: f32 = 1.0e-4;
 
@@ -135,6 +140,11 @@ fn horizon_hidden(min_m: vec3<f32>, max_m: vec3<f32>) -> bool {
 fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     let slot = id.x;
     if slot >= frame.slot_count {
+        return;
+    }
+    // SLOTS_EVEN (1) keeps slots of parity 0, SLOTS_ODD (2) those of parity 1.
+    let slots = cull_view.flags.y;
+    if slots != SLOTS_ALL && (slot & 1u) != slots - 1u {
         return;
     }
     let chunk = chunks[slot];
