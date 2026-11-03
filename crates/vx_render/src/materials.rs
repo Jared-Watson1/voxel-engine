@@ -2,7 +2,7 @@
 //! sRGB images; the mip chain is generated on the CPU and every level is uploaded, so the GPU
 //! never runs a blit pass for materials.
 
-use crate::{MaterialTextures, PreparedMaterialTextures};
+use crate::{MaterialTextures, PreparedMaterialTextures, TERRAIN_MATERIAL_IDS};
 
 /// Size of the built in debug layers.
 const DEBUG_SIZE: u32 = 16;
@@ -144,6 +144,13 @@ fn validate_shape(textures: &MaterialTextures) -> Result<(), String> {
     }
     if textures.layers.is_empty() {
         return Err("no material layers".into());
+    }
+    if textures.layers.len() > TERRAIN_MATERIAL_IDS {
+        return Err(format!(
+            "{} material layers, the terrain shader blends ids 0 to {} only",
+            textures.layers.len(),
+            TERRAIN_MATERIAL_IDS - 1
+        ));
     }
     let expected = (textures.size * textures.size * 4) as usize;
     if let Some((i, layer)) = textures
@@ -386,6 +393,17 @@ mod tests {
         for code in [0u8, 1, 10, 100, 128, 200, 254, 255] {
             assert_eq!(linear_to_srgb(srgb_to_linear(code)), code);
         }
+    }
+
+    #[test]
+    fn layers_beyond_the_weighted_ids_are_rejected() {
+        let layer = vec![0u8; 4];
+        let textures = |count| MaterialTextures {
+            size: 1,
+            layers: vec![layer.clone(); count],
+        };
+        assert!(prepare(&textures(TERRAIN_MATERIAL_IDS)).is_ok());
+        assert!(prepare(&textures(TERRAIN_MATERIAL_IDS + 1)).is_err());
     }
 
     #[test]
