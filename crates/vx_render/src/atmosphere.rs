@@ -927,6 +927,9 @@ impl AtmospherePass {
 }
 
 #[cfg(test)]
+mod ring_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
 
     use glam::{Mat4, Vec3};
