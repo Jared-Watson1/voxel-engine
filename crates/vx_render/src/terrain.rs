@@ -454,6 +454,12 @@ impl TerrainPass {
         }
     }
 
+    /// GPU bytes of the culling's buffers with the chunk table it reads (D46,
+    /// `GpuMemory::cull_bytes`).
+    pub(crate) fn cull_bytes(&self) -> usize {
+        CullPass::bytes() + self.table_buffer.size() as usize
+    }
+
     pub(crate) fn cull_stats(&self) -> Option<CullStats> {
         self.cull.cull_stats(self.frame_index)
     }
@@ -631,6 +637,12 @@ fn read_only_storage(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 /// COPY_SRC lets tests read the table back.
+/// Bytes of a chunk table of `entries` slots.
+#[cfg(test)]
+pub(crate) fn table_bytes(entries: usize) -> usize {
+    entries * ENTRY_BYTES
+}
+
 fn create_table_buffer(device: &wgpu::Device, entries: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("terrain chunk table"),

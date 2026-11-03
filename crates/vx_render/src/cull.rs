@@ -704,6 +704,16 @@ impl CullPass {
         self.readback.poll(device);
     }
 
+    /// GPU bytes of the cull's own buffers, fixed at creation: the per view counters, visible
+    /// lists and cull views, and the counter readbacks (D46). The compacted indices count with
+    /// the terrain pools.
+    pub(crate) fn bytes() -> usize {
+        let per_view = size_of::<Counters>()
+            + MAX_SLOTS * size_of::<VisibleEntry>()
+            + CULL_VIEW_STRIDE as usize;
+        CULL_VIEWS as usize * per_view + READBACK_RING * size_of::<Counters>()
+    }
+
     pub(crate) fn cull_stats(&self, frame_now: u64) -> Option<CullStats> {
         self.readback.latest.map(|(counters, frame)| CullStats {
             visible_chunks: counters.group_count_x,

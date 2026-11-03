@@ -389,6 +389,11 @@ impl StarBuffer {
         self.set_prepared(device, &PreparedStarCatalogue::on(stars, cells, margin_rad));
     }
 
+    /// Bytes of the buffer, the 16 byte stub until a catalogue arrives (D46).
+    pub(crate) fn bytes(&self) -> usize {
+        self.buffer.size() as usize
+    }
+
     /// Copies a prepared catalogue into a new buffer, replacing the previous one.
     pub(crate) fn set_prepared(
         &mut self,
@@ -419,4 +424,4 @@ impl StarBuffer {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

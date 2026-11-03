@@ -158,10 +158,16 @@ struct BenchPeaks {
     gpu_total_ms_sum: f64,
     gpu_terrain_ms_sum: f64,
     gpu_sky_ms_sum: f64,
-    gpu_water_ms_sum: f64,
+    gpu_river_depth_ms_sum: f64,
+    gpu_cull_ms_sum: f64,
+    gpu_shadow_ms_sum: f64,
+    gpu_ao_ms_sum: f64,
+    gpu_post_ms_sum: f64,
+    gpu_sky_and_post_ms_sum: f64,
     gpu_total_ms_max: f64,
     gpu_sky_ms_max: f64,
-    gpu_water_ms_max: f64,
+    gpu_river_depth_ms_max: f64,
+    gpu_sky_and_post_ms_max: f64,
     /// Frames over `LONG_FRAME_MS` during the measurement, and where the longest one went.
     long_frames: u32,
     long_frame_cpu_ms_sum: f64,
@@ -832,11 +838,18 @@ impl Running {
                     p.gpu_total_ms_sum += total;
                     p.gpu_terrain_ms_sum += t.pass_ms("terrain").unwrap_or(0.0);
                     p.gpu_sky_ms_sum += sky;
-                    let water = t.water_ms();
-                    p.gpu_water_ms_sum += water;
+                    let river_depth = t.river_depth_ms();
+                    let sky_and_post = t.sky_and_post_ms();
+                    p.gpu_river_depth_ms_sum += river_depth;
+                    p.gpu_cull_ms_sum += t.cull_ms();
+                    p.gpu_shadow_ms_sum += t.shadow_ms();
+                    p.gpu_ao_ms_sum += t.ao_ms();
+                    p.gpu_post_ms_sum += t.post_ms();
+                    p.gpu_sky_and_post_ms_sum += sky_and_post;
                     p.gpu_total_ms_max = p.gpu_total_ms_max.max(total);
                     p.gpu_sky_ms_max = p.gpu_sky_ms_max.max(sky);
-                    p.gpu_water_ms_max = p.gpu_water_ms_max.max(water);
+                    p.gpu_river_depth_ms_max = p.gpu_river_depth_ms_max.max(river_depth);
+                    p.gpu_sky_and_post_ms_max = p.gpu_sky_and_post_ms_max.max(sky_and_post);
                 }
             }
         }
@@ -1126,6 +1139,11 @@ impl Running {
             memory.frame_target_bytes,
             Budgets::GPU_FRAME_TARGET_BYTES,
         ));
+        uses.push(BudgetUse::bytes(
+            "gpu frame resources",
+            memory.frame_resources_bytes(),
+            Budgets::GPU_FRAME_RESOURCES_BYTES,
+        ));
         if let Some(c) = self.renderer.cull_stats() {
             uses.push(BudgetUse::count(
                 "triangles on screen",
@@ -1133,16 +1151,36 @@ impl Running {
                 Budgets::TERRAIN_TRIANGLES_ON_SCREEN,
             ));
         }
-        if let Some(t) = &self.last_gpu_timings {
+        // The latest readback in every run, so the overlay and the debug checks see the passes
+        // outside measurements too (D46).
+        if let Some(t) = self.renderer.gpu_timings() {
+            uses.push(BudgetUse::ms("gpu cull", t.cull_ms(), Budgets::CULL_MS));
+            uses.push(BudgetUse::ms(
+                "gpu shadows",
+                t.shadow_ms(),
+                Budgets::SHADOW_MS,
+            ));
             if let Some(ms) = t.pass_ms("terrain") {
                 uses.push(BudgetUse::ms("gpu terrain", ms, Budgets::TERRAIN_DRAW_MS));
             }
             uses.push(BudgetUse::ms(
-                "gpu sky + lighting",
-                t.sky_and_lighting_ms(),
-                Budgets::SKY_AND_LIGHTING_MS,
+                "gpu river depth",
+                t.river_depth_ms(),
+                Budgets::RIVER_DEPTH_MS,
             ));
-            uses.push(BudgetUse::ms("gpu water", t.water_ms(), Budgets::WATER_MS));
+            uses.push(BudgetUse::ms("gpu ao", t.ao_ms(), Budgets::AO_MS));
+            // The water is shaded inside the lighting pass (D42); `--no-water` separates it.
+            uses.push(BudgetUse::ms(
+                "gpu sky + lighting (water inside)",
+                t.sky_and_lighting_ms(),
+                Budgets::SKY_AND_LIGHTING_MS + Budgets::WATER_MS,
+            ));
+            uses.push(BudgetUse::ms("gpu post", t.post_ms(), Budgets::POST_MS));
+            uses.push(BudgetUse::ms(
+                "gpu sky + post",
+                t.sky_and_post_ms(),
+                Budgets::SKY_AND_POST_MS,
+            ));
         }
         uses
     }
@@ -1615,9 +1653,11 @@ impl Running {
              gpu_sky_lighting_ms_mean={:.3} gpu_sky_lighting_ms_max={:.3} gpu_spikes={} \
              long_frames={} long_frame_cpu_ms_mean={:.1} long_frame_acquire_ms_mean={:.1} \
              walk_m={:.1} walk_grounded_pct={:.1} walk_penetration_m_max={:.3} \
-             atlas_cells={} atlas_ms={:.0} atlas_cached={} gpu_water_ms_mean={:.3} \
-             gpu_water_ms_max={:.3} river_tiles={} river_tiles_drawn={} gpu_water_mb={:.1} \
-             gpu_frame_targets_mb={:.1}",
+             atlas_cells={} atlas_ms={:.0} atlas_cached={} gpu_river_depth_ms_mean={:.3} \
+             gpu_river_depth_ms_max={:.3} river_tiles={} river_tiles_drawn={} gpu_water_mb={:.1} \
+             gpu_frame_targets_mb={:.1} gpu_frame_resources_mb={:.1} gpu_cull_ms_mean={:.3} \
+             gpu_shadow_ms_mean={:.3} gpu_ao_ms_mean={:.3} gpu_post_ms_mean={:.3} \
+             gpu_sky_and_post_ms_mean={:.3} gpu_sky_and_post_ms_max={:.3}",
             config.map_or(f64::NAN, |c| c.voxel_size_m),
             planet.map_or(f64::NAN, |p| p.radius_km),
             config.map_or(0, |c| c.lod_levels),
@@ -1694,12 +1734,19 @@ impl Running {
             planet.map_or(0, |p| p.atlas.cells_per_face),
             self.atlas_report.as_ref().map_or(0.0, |r| r.total_ms),
             self.atlas_report.as_ref().is_some_and(|r| r.cached),
-            gpu_mean(self.peaks.gpu_water_ms_sum),
-            self.peaks.gpu_water_ms_max,
+            gpu_mean(self.peaks.gpu_river_depth_ms_sum),
+            self.peaks.gpu_river_depth_ms_max,
             self.rivers.tile_count(),
             self.rivers.visible_count(),
             memory.water.total() as f64 / 1.0e6,
             memory.frame_target_bytes as f64 / 1.0e6,
+            memory.frame_resources_bytes() as f64 / 1.0e6,
+            gpu_mean(self.peaks.gpu_cull_ms_sum),
+            gpu_mean(self.peaks.gpu_shadow_ms_sum),
+            gpu_mean(self.peaks.gpu_ao_ms_sum),
+            gpu_mean(self.peaks.gpu_post_ms_sum),
+            gpu_mean(self.peaks.gpu_sky_and_post_ms_sum),
+            self.peaks.gpu_sky_and_post_ms_max,
         );
         println!("{line}");
         println!("{}", self.shadow_bench.report());

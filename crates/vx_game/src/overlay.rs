@@ -26,7 +26,7 @@ pub struct OverlayData {
     pub workers: usize,
     pub world: Option<WorldStats>,
     pub pool: Option<PoolStats>,
-    /// GPU bytes by budgeted group: terrain, water and frame targets.
+    /// GPU bytes by budgeted group: the terrain and every frame resource (D46).
     pub gpu_memory: Option<GpuMemory>,
     pub cull: Option<CullStats>,
     pub budgets: Vec<BudgetUse>,
@@ -46,7 +46,7 @@ pub struct OverlayData {
 }
 
 pub fn draw(ctx: &egui::Context, d: &OverlayData) {
-    egui::Window::new("Voxel Engine M3")
+    egui::Window::new("Voxel Engine M4")
         .default_pos([12.0, 12.0])
         .resizable(false)
         .show(ctx, |ui| {
@@ -285,6 +285,25 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                                         "{:.1} / {:.0} MB",
                                         m.frame_target_bytes as f64 / 1.0e6,
                                         Budgets::GPU_FRAME_TARGET_BYTES as f64 / 1.0e6
+                                    ),
+                                );
+                                row(
+                                    ui,
+                                    "frame resources",
+                                    format!(
+                                        "{:.1} / {:.0} MB: targets {:.1}, water {:.1}, shadows \
+                                         {:.1}, AO {:.1}, bloom {:.1}, stars {:.2}, LUTs {:.2}, \
+                                         cull {:.2}",
+                                        m.frame_resources_bytes() as f64 / 1.0e6,
+                                        Budgets::GPU_FRAME_RESOURCES_BYTES as f64 / 1.0e6,
+                                        m.frame_target_bytes as f64 / 1.0e6,
+                                        water.total() as f64 / 1.0e6,
+                                        m.shadow_bytes as f64 / 1.0e6,
+                                        m.ao_bytes as f64 / 1.0e6,
+                                        m.post_bytes as f64 / 1.0e6,
+                                        m.star_bytes as f64 / 1.0e6,
+                                        m.lut_bytes as f64 / 1.0e6,
+                                        m.cull_bytes as f64 / 1.0e6
                                     ),
                                 );
                             }

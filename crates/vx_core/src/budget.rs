@@ -33,13 +33,20 @@ impl Budgets {
     /// 0.45, 0.05 and 0.25 ms).
     pub const POST_MS: f64 = 0.75;
     /// GPU time of sky and post together, the roadmap's M4 exit: [`Budgets::SKY_AND_LIGHTING_MS`]
-    /// plus [`Budgets::POST_MS`] (2.65 ms) under this in every run (D46).
+    /// plus [`Budgets::POST_MS`] (2.65 ms) under this in every run (D46). The exit counts the
+    /// lighting pass without the water share, which only the `--no-water` A/B separates, so a
+    /// measured sky and post time with water on is an upper bound of the exit's figure.
     pub const SKY_AND_POST_MS: f64 = 3.0;
-    /// GPU time of the river depth and water passes at 1080p (D33). Measured 2026-10-28 on the
-    /// M1: 0.45 ms at a shore, 0.5 ms from orbit, 1.0 to 1.2 ms when water fills the screen from
-    /// a few hundred metres (the pass floor is a 0.2 ms copy plus 0.5 ms of detection), so the
-    /// 0.75 ms first guess was revised to the measured full screen cost.
+    /// GPU time of the water at 1080p (D33, D36): since D42 its share of the lighting pass, which
+    /// shades the ocean, the lakes and the rivers over the terrain, measured as the difference of
+    /// an A/B with `--no-water`; no pass times it alone. Measured 2026-10-28 on the M1 as a pass
+    /// of its own: 0.45 ms at a shore, 0.5 ms from orbit, 1.0 to 1.2 ms when water fills the
+    /// screen from a few hundred metres, so the 0.75 ms first guess was revised to the measured
+    /// full screen cost; the worst share inside the lighting pass measured 0.94 ms (workstream L).
     pub const WATER_MS: f64 = 1.25;
+    /// GPU time of the river depth pass, the river strips drawn depth only for the water (D33,
+    /// D46; estimated 0.05 ms).
+    pub const RIVER_DEPTH_MS: f64 = 0.1;
     /// Generate plus mesh of one 32^3 chunk on one worker.
     pub const CHUNK_GENERATE_MESH_MS: f64 = 4.0;
     /// Compressed voxel data resident in RAM, apron included: 1.5 GB (decimal, as in the design
@@ -58,17 +65,21 @@ impl Budgets {
     pub const GPU_WATER_BYTES: usize = 80_000_000;
     /// Screen sized frame targets in VRAM for a 1920x1080 drawable: the G-buffer albedo
     /// (`Rgba8UnormSrgb`, 4 bytes per pixel) and normal (`Rgba16Float`, 8), the `Depth32Float`
-    /// depth (4) and both HDR targets (`Rgba16Float`, 8 each), 32 bytes per pixel, 66.4 MB. The
-    /// river depth target is counted in [`Budgets::GPU_WATER_BYTES`]. A larger drawable exceeds
-    /// this by design (a 2560x1440 one needs 118 MB), which the overlay and the debug check then
-    /// report.
-    pub const GPU_FRAME_TARGET_BYTES: usize = 72_000_000;
-    /// Every frame resource of M4 in VRAM at 1080p (D46): the G-buffer, depth, river depth and
-    /// HDR targets (58.1 MB once `hdr_water` is gone), the shadow array (33.6 MB), the far
-    /// shadow and elevation maps (6.3 MB), the AO depth mips and targets (3.8 MB), the bloom
-    /// chains (11.0 MB), the LUTs, water level map, wave pattern and star buckets (14.5 MB) and
-    /// the river pools (50.3 MB), 177.6 MB nominal, with room for the 45 MB more of screen
-    /// targets at 1440p. Terrain pools and textures stay under [`Budgets::GPU_TERRAIN_BYTES`].
+    /// depth (4) and the HDR target (`Rgba16Float`, 8), 24 bytes per pixel since the water fold
+    /// removed the second HDR target (D42), 49.8 MB. The river depth target is counted in
+    /// [`Budgets::GPU_WATER_BYTES`]. A larger drawable exceeds this by design (a 2560x1440 one
+    /// needs 88.5 MB), which the overlay and the debug check then report.
+    pub const GPU_FRAME_TARGET_BYTES: usize = 56_000_000;
+    /// Every frame resource in VRAM besides the terrain pools and textures (D46), summed by the
+    /// renderer's `GpuMemory`: the frame targets (49.8 MB at 1080p), the water system with its
+    /// river pools (72.6 MB, [`Budgets::GPU_WATER_BYTES`]), the shadow array (33.6 MB at 2048
+    /// texels and three cascades), the AO depth mips and targets (6.4 MB), the bloom chains and
+    /// the exposure buffers (6.9 MB), the star buckets (0.7 MB), the atmosphere LUTs (1.0 MB)
+    /// and the cull's chunk table, visible lists and counters (6.8 MB with a full table), 177.7
+    /// MB at 1080p and the defaults (D46 estimated 177.6 MB with the far shadow and elevation
+    /// maps of the D38 stretch, not built, and 3.8 MB of AO). A 2560x1440 drawable needs 233.2
+    /// MB, 55.5 MB more of screen sized targets, still inside. Terrain pools and textures stay
+    /// under [`Budgets::GPU_TERRAIN_BYTES`].
     pub const GPU_FRAME_RESOURCES_BYTES: usize = 256_000_000;
     /// Mesh bytes copied to the GPU per frame; the upload stage stops for the frame once reached.
     pub const UPLOAD_BYTES_PER_FRAME: usize = 4_000_000;
@@ -82,6 +93,7 @@ const _: () = assert!(
     Budgets::CULL_MS
         + Budgets::SHADOW_MS
         + Budgets::TERRAIN_DRAW_MS
+        + Budgets::RIVER_DEPTH_MS
         + Budgets::AO_MS
         + Budgets::SKY_AND_LIGHTING_MS
         + Budgets::WATER_MS

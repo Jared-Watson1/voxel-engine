@@ -362,6 +362,17 @@ impl Coefficients {
 /// Distinguishes [`crate::FrameTargets`] instances so cached bind groups follow a resize.
 static TARGETS_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// GPU bytes of the LUTs (both lights' sky view and aerial perspective sets included) and the
+/// sky SH buffers, fixed at creation (D46, `GpuMemory::lut_bytes`).
+pub(crate) fn lut_bytes() -> usize {
+    let [tw, th] = TRANSMITTANCE_SIZE.map(|x| x as usize);
+    let [sw, sh] = SKY_VIEW_SIZE.map(|x| x as usize);
+    let ms = MULTI_SCATTERING_SIZE as usize;
+    let froxels = (AERIAL_SIZE as usize).pow(3);
+    let texels = tw * th + 2 * ms * ms + 2 * sw * sh + 2 * froxels;
+    texels * crate::texel_bytes(LUT_FORMAT) + size_of::<SkySh>() + SKY_SH_ROWS_BYTES as usize
+}
+
 pub(crate) fn next_targets_generation() -> u64 {
     TARGETS_GENERATION.fetch_add(1, Ordering::Relaxed)
 }

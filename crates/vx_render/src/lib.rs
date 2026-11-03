@@ -308,8 +308,15 @@ impl GpuTimings {
         "sky sh",
         "lighting",
     ];
-    /// Names of the passes that count against [`Budgets::WATER_MS`] (D33).
-    pub const WATER_PASSES: [&'static str; 2] = ["river depth", "water"];
+    /// Names of the passes that count against [`Budgets::CULL_MS`]: the main view's cull and
+    /// compaction, one span from a marker pass to the start of the terrain pass (D46). The
+    /// cascades' culls are inside their own first [`GpuTimings::SHADOW_PASSES`] span (D37).
+    pub const CULL_PASSES: [&'static str; 1] = ["cull"];
+    /// Names of the passes that count against [`Budgets::RIVER_DEPTH_MS`]: the river strips drawn
+    /// depth only (D33). The water itself is shaded inside the lighting pass since D42, so its
+    /// share of [`Budgets::WATER_MS`] has no pass of its own and is measured by the `--no-water`
+    /// A/B.
+    pub const RIVER_DEPTH_PASSES: [&'static str; 1] = ["river depth"];
     /// Names of the passes that count against [`Budgets::SHADOW_MS`]: one per cascade layer
     /// rendered this frame, culls included (D37), and the far shadow (D38).
     pub const SHADOW_PASSES: [&'static str; 5] =
@@ -328,9 +335,15 @@ impl GpuTimings {
             .sum()
     }
 
-    /// GPU time of the river depth and water passes, the water budget.
-    pub fn water_ms(&self) -> f64 {
-        self.sum_of(&Self::WATER_PASSES)
+    /// GPU time of the main view's cull and compaction, the cull budget.
+    pub fn cull_ms(&self) -> f64 {
+        self.sum_of(&Self::CULL_PASSES)
+    }
+
+    /// GPU time of the river depth pass. Not the water's share, which the lighting pass holds
+    /// (D42) and the `--no-water` A/B measures.
+    pub fn river_depth_ms(&self) -> f64 {
+        self.sum_of(&Self::RIVER_DEPTH_PASSES)
     }
 
     /// GPU time of the shadow passes, the shadow budget.
@@ -349,8 +362,10 @@ impl GpuTimings {
     }
 
     /// GPU time of sky and post, the roadmap's M4 exit against [`Budgets::SKY_AND_POST_MS`]:
-    /// [`GpuTimings::sky_and_lighting_ms`] plus [`GpuTimings::post_ms`] (D46). The water share
-    /// is measured separately (`--no-water`).
+    /// [`GpuTimings::sky_and_lighting_ms`] plus [`GpuTimings::post_ms`] (D46): the LUT passes,
+    /// the sky SH, the lighting pass, bloom, exposure and the tonemap. The lighting pass shades
+    /// the water too (D42), so this includes the water share, which only the `--no-water` A/B
+    /// separates; with water on screen it is an upper bound of the exit's figure.
     pub fn sky_and_post_ms(&self) -> f64 {
         self.sky_and_lighting_ms() + self.post_ms()
     }
@@ -368,8 +383,9 @@ impl GpuTimings {
             .map(|(_, ms)| *ms)
     }
 
-    /// GPU time of the atmosphere LUTs, the sky SH and the lighting pass, the sky and lighting
-    /// budget.
+    /// GPU time of the atmosphere LUTs, the sky SH and the lighting pass with the water inside it
+    /// (D42), against [`Budgets::SKY_AND_LIGHTING_MS`] plus [`Budgets::WATER_MS`]; the
+    /// `--no-water` A/B separates the two.
     pub fn sky_and_lighting_ms(&self) -> f64 {
         self.sum_of(&Self::SKY_AND_LIGHTING_PASSES)
     }
@@ -432,17 +448,22 @@ impl WaterMemory {
     }
 }
 
-/// GPU bytes by budgeted group, from [`Renderer::gpu_memory`]. The groups do not overlap and
-/// leave out the atmosphere LUTs, the cull and readback buffers and egui.
+/// GPU bytes by budgeted group, from [`Renderer::gpu_memory`] (D46). Textures count width times
+/// height times texel size with their mips and one sample, buffers their allocated size:
+/// capacity, not occupancy. The groups do not overlap; every group but the terrain is a frame
+/// resource, summed by [`GpuMemory::frame_resources_bytes`] against
+/// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]. Left out: uniform buffers, the stub textures that
+/// stand in for disabled passes, the timestamp and capture readbacks, and egui.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GpuMemory {
     /// Terrain pools, compacted index copy and material textures, against
     /// [`Budgets::GPU_TERRAIN_BYTES`].
     pub terrain_bytes: usize,
-    /// The water system, against [`Budgets::GPU_WATER_BYTES`].
+    /// The water system, against [`Budgets::GPU_WATER_BYTES`]: the river pools and placements,
+    /// the river depth target, the water level map and the wave pattern.
     pub water: WaterMemory,
-    /// G-buffer, depth and both HDR targets at the surface size, against
-    /// [`Budgets::GPU_FRAME_TARGET_BYTES`].
+    /// G-buffer, depth and the HDR target at the surface size, against
+    /// [`Budgets::GPU_FRAME_TARGET_BYTES`]: 49.8 MB at 1920x1080.
     pub frame_target_bytes: usize,
     /// The bloom chains and the two exposure buffers at the surface size (D41), part of
     /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 6.9 MB at 1920x1080.
@@ -452,8 +473,35 @@ pub struct GpuMemory {
     /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 6.4 MB at 1920x1080.
     pub ao_bytes: usize,
     /// The shadow array (D37), part of [`Budgets::GPU_FRAME_RESOURCES_BYTES`] (D46): 33.6 MB at
-    /// the defaults.
+    /// the defaults, 0 until the game sizes it and with `--no-shadows`.
     pub shadow_bytes: usize,
+    /// The star buckets the sky reads (D43): 0.7 MB for the default 6,000 stars, the 16 byte
+    /// stub until a catalogue is uploaded.
+    pub star_bytes: usize,
+    /// The atmosphere's LUTs (transmittance, multiple scattering, irradiance, and the sky view
+    /// and aerial perspective pairs of both lights, D25, D43) and the sky SH buffers (D39):
+    /// 1.0 MB, fixed.
+    pub lut_bytes: usize,
+    /// The culling (D10, D37): the chunk table it reads (64 bytes per slot, doubling with the
+    /// resident meshes up to 4.2 MB), the per view counters and cull views, the five visible
+    /// lists (2.6 MB) and the counter readbacks. The compacted index buffer is in
+    /// [`GpuMemory::terrain_bytes`].
+    pub cull_bytes: usize,
+}
+
+impl GpuMemory {
+    /// Every frame resource: all groups but the terrain, against
+    /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`] (D46).
+    pub fn frame_resources_bytes(&self) -> usize {
+        self.water.total()
+            + self.frame_target_bytes
+            + self.post_bytes
+            + self.ao_bytes
+            + self.shadow_bytes
+            + self.star_bytes
+            + self.lut_bytes
+            + self.cull_bytes
+    }
 }
 
 /// Culling results read back from the GPU; `frames_old` says how stale they are.
@@ -860,12 +908,17 @@ impl Renderer {
     /// star, 666 KiB for 6,000 stars). Until called, the sky has no stars.
     pub fn set_star_catalogue(&mut self, catalogue: &PreparedStarCatalogue) {
         self.passes.stars.set_prepared(&self.device, catalogue);
+        self.warn_if_over_budget("the star catalogue upload");
     }
 
     /// Sizes the sun's shadow array (D37) from the lighting configuration; the same shape again
     /// keeps the maps. Until called, the renderer draws no cascades.
     pub fn set_shadow_maps(&mut self, maps: ShadowMaps) {
+        let before = self.passes.shadow.bytes();
         self.passes.shadow.configure(&self.device, maps);
+        if self.passes.shadow.bytes() != before {
+            self.warn_if_over_budget("a shadow array change");
+        }
     }
 
     /// Uploads the planet's elevation for the mountain shadows beyond the cascades (D38,
@@ -905,13 +958,15 @@ impl Renderer {
         self.passes.terrain.pool_stats()
     }
 
-    /// GPU bytes by budgeted group: terrain, water and frame targets.
+    /// GPU bytes by budgeted group (D46): the terrain, and every frame resource by group with
+    /// their total ([`GpuMemory::frame_resources_bytes`]).
     pub fn gpu_memory(&self) -> GpuMemory {
         self.passes.gpu_memory()
     }
 
-    /// Warns when the water or frame target group is over its budget, after a change that can
-    /// grow it (the level map upload, a resize, startup).
+    /// Warns when the water, the frame targets or the frame resources as a whole are over their
+    /// budget, after a change that can grow them (the level map upload, the star catalogue, a
+    /// shadow array change, a resize, startup).
     fn warn_if_over_budget(&self, after: &str) {
         let memory = self.gpu_memory();
         for (group, bytes, budget) in [
@@ -920,6 +975,11 @@ impl Renderer {
                 "frame target",
                 memory.frame_target_bytes,
                 Budgets::GPU_FRAME_TARGET_BYTES,
+            ),
+            (
+                "frame resource",
+                memory.frame_resources_bytes(),
+                Budgets::GPU_FRAME_RESOURCES_BYTES,
             ),
         ] {
             if bytes > budget {
@@ -1200,6 +1260,9 @@ impl FramePasses {
             post_bytes: post::post_bytes(self.targets.size),
             ao_bytes: ao::ao_bytes(self.targets.size),
             shadow_bytes: self.shadow.bytes(),
+            star_bytes: self.stars.bytes(),
+            lut_bytes: atmosphere::lut_bytes(),
+            cull_bytes: self.terrain.cull_bytes(),
         }
     }
 
@@ -1403,7 +1466,8 @@ fn target_bytes((width, height): (u32, u32), format: wgpu::TextureFormat) -> usi
     width as usize * height as usize * texel_bytes(format)
 }
 
-/// Nominal bytes of the G-buffer, depth and the HDR target at `size`, the group of
+/// Nominal bytes of the G-buffer, depth and the HDR target at `size` (24 bytes per pixel), the
+/// group of
 /// [`Budgets::GPU_FRAME_TARGET_BYTES`]. The river depth target is counted with the water.
 fn frame_target_bytes(size: (u32, u32)) -> usize {
     [
@@ -1721,43 +1785,83 @@ mod tests {
             passes: vec![
                 ("shadow 0", 0.4),
                 ("shadow 2", 0.6),
+                ("cull", 1.1),
                 ("terrain", 5.0),
+                ("river depth", 0.05),
+                ("ao depth", 0.1),
                 ("ao", 0.5),
                 ("sky view lut", 0.2),
+                ("sky sh", 0.05),
                 ("lighting", 1.0),
-                ("water", 0.7),
                 ("bloom", 0.4),
                 ("exposure", 0.05),
                 ("tonemap", 0.25),
+                ("egui", 0.1),
             ],
             frames_old: 0,
         };
         let close = |a: f64, b: f64| (a - b).abs() < 1.0e-12;
+        assert!(close(t.cull_ms(), 1.1));
         assert!(close(t.shadow_ms(), 1.0));
-        assert!(close(t.ao_ms(), 0.5));
-        assert!(close(t.sky_and_lighting_ms(), 1.2));
+        assert!(close(t.river_depth_ms(), 0.05));
+        assert!(close(t.ao_ms(), 0.6));
+        assert!(close(t.sky_and_lighting_ms(), 1.25));
         assert!(close(t.post_ms(), 0.7));
-        assert!(close(t.sky_and_post_ms(), 1.9));
-        assert!(close(t.water_ms(), 0.7));
+        assert!(close(t.sky_and_post_ms(), 1.95));
+        assert!((t.total_ms() - 9.8).abs() < 1.0e-9);
+        // Every pass the renderer times belongs to at most one budget group.
+        let groups = [
+            &GpuTimings::CULL_PASSES[..],
+            &GpuTimings::SHADOW_PASSES[..],
+            &GpuTimings::RIVER_DEPTH_PASSES[..],
+            &GpuTimings::AO_PASSES[..],
+            &GpuTimings::SKY_AND_LIGHTING_PASSES[..],
+            &GpuTimings::POST_PASSES[..],
+        ];
+        for (name, _) in &t.passes {
+            let n = groups.iter().filter(|g| g.contains(name)).count();
+            assert!(n <= 1, "{name} is in {n} groups");
+        }
     }
 
-    /// The nominal sizes the budgets were chosen from (1920x1080, 512 cells per face, about
-    /// 9,600 river tiles in 16,384 placement slots).
+    /// The nominal sizes the budgets were chosen from: 1920x1080, 512 cells per face, about
+    /// 9,600 river tiles in 16,384 placement slots, the default shadow array (2048 texels, three
+    /// cascades, four layers), 6,000 stars and a full chunk table.
+    fn nominal_gpu_memory(size: (u32, u32)) -> GpuMemory {
+        let stars = PreparedStarCatalogue::new(&stars::tests::test_catalogue(6000, 1));
+        let shadows = ShadowMaps {
+            size: 2048,
+            cascades: 3,
+            caster_reach_m: 4000.0,
+        };
+        GpuMemory {
+            terrain_bytes: TerrainPoolConfig::default().gpu_bytes(),
+            water: WaterMemory {
+                river_pool_bytes: river::RIVER_VERTEX_POOL_BYTES + river::RIVER_INDEX_POOL_BYTES,
+                river_placement_bytes: 16_384 * 16,
+                river_depth_bytes: target_bytes(size, DEPTH_FORMAT),
+                level_map_bytes: water::level_map_bytes(512),
+                wave_pattern_bytes: water::wave_pattern_bytes(),
+            },
+            frame_target_bytes: frame_target_bytes(size),
+            post_bytes: post::post_bytes(size),
+            ao_bytes: ao::ao_bytes(size),
+            shadow_bytes: shadows.bytes(),
+            star_bytes: stars.bytes(),
+            lut_bytes: atmosphere::lut_bytes(),
+            cull_bytes: cull::CullPass::bytes() + terrain::table_bytes(cull::MAX_SLOTS),
+        }
+    }
+
     #[test]
     fn nominal_gpu_bytes_at_the_design_defaults_fit_their_budgets() {
         let size = (1920, 1080);
-        let frame_targets = frame_target_bytes(size);
-        assert_eq!(frame_targets, 24 * 1920 * 1080);
-        assert_eq!(frame_targets, 49_766_400);
-        assert!(frame_targets <= Budgets::GPU_FRAME_TARGET_BYTES);
+        let memory = nominal_gpu_memory(size);
+        assert_eq!(memory.frame_target_bytes, 24 * 1920 * 1080);
+        assert_eq!(memory.frame_target_bytes, 49_766_400);
+        assert!(memory.frame_target_bytes <= Budgets::GPU_FRAME_TARGET_BYTES);
 
-        let water = WaterMemory {
-            river_pool_bytes: river::RIVER_VERTEX_POOL_BYTES + river::RIVER_INDEX_POOL_BYTES,
-            river_placement_bytes: 16_384 * 16,
-            river_depth_bytes: target_bytes(size, DEPTH_FORMAT),
-            level_map_bytes: water::level_map_bytes(512),
-            wave_pattern_bytes: water::wave_pattern_bytes(),
-        };
+        let water = memory.water;
         assert_eq!(water.river_pool_bytes, 50_331_648);
         assert_eq!(water.river_depth_bytes, 8_294_400);
         assert_eq!(water.level_map_bytes, 12_632_112);
@@ -1765,6 +1869,34 @@ mod tests {
         assert_eq!(water.total(), 72_568_880);
         assert!(water.total() <= Budgets::GPU_WATER_BYTES);
         assert_eq!(water::level_map_bytes(0), 6 * 8, "the placeholder map");
+
+        assert_eq!(memory.shadow_bytes, 33_554_432);
+        let mb = |b: usize| b as f64 / 1.0e6;
+        eprintln!(
+            "frame resources at 1080p: {:.1} MB (targets {:.1}, water {:.1}, shadows {:.1}, AO \
+             {:.1}, post {:.1}, stars {:.2}, LUTs {:.2}, cull {:.2}); terrain {:.1} MB",
+            mb(memory.frame_resources_bytes()),
+            mb(memory.frame_target_bytes),
+            mb(water.total()),
+            mb(memory.shadow_bytes),
+            mb(memory.ao_bytes),
+            mb(memory.post_bytes),
+            mb(memory.star_bytes),
+            mb(memory.lut_bytes),
+            mb(memory.cull_bytes),
+            mb(memory.terrain_bytes),
+        );
+        assert!(memory.frame_resources_bytes() <= Budgets::GPU_FRAME_RESOURCES_BYTES);
+        assert!(memory.terrain_bytes <= Budgets::GPU_TERRAIN_BYTES);
+        // D46 keeps room for a 2560x1440 drawable, whose frame targets alone exceed their own
+        // budget by design.
+        let qhd = nominal_gpu_memory((2560, 1440));
+        eprintln!(
+            "frame resources at 1440p: {:.1} MB",
+            mb(qhd.frame_resources_bytes())
+        );
+        assert!(qhd.frame_resources_bytes() <= Budgets::GPU_FRAME_RESOURCES_BYTES);
+        assert!(qhd.frame_target_bytes > Budgets::GPU_FRAME_TARGET_BYTES);
     }
 
     /// The renderer's own accounting on a device: the groups at 1080p, the lazily created river
@@ -1788,6 +1920,16 @@ mod tests {
         );
         let before = passes.gpu_memory();
         assert_eq!(before.frame_target_bytes, 49_766_400);
+        assert_eq!(
+            before.shadow_bytes, 0,
+            "no shadow array before the game sizes it"
+        );
+        assert_eq!(before.star_bytes, 16, "the stub star buffer");
+        assert_eq!(before.lut_bytes, atmosphere::lut_bytes());
+        assert!(
+            before.cull_bytes > 5 * cull::MAX_SLOTS * 8,
+            "the visible lists"
+        );
         assert_eq!(
             before.terrain_bytes,
             passes.terrain.pool_stats().gpu_bytes()
@@ -1838,5 +1980,31 @@ mod tests {
             50_331_648 + 256 * 16 + 8_294_400 + 12_632_112 + 1_048_576
         );
         assert!(after.water.total() <= Budgets::GPU_WATER_BYTES);
+
+        passes.shadow.configure(
+            &device,
+            ShadowMaps {
+                size: 2048,
+                cascades: 3,
+                caster_reach_m: 4000.0,
+            },
+        );
+        let catalogue = PreparedStarCatalogue::new(&stars::tests::test_catalogue(6000, 1));
+        passes.stars.set_prepared(&device, &catalogue);
+        let full = passes.gpu_memory();
+        assert_eq!(full.shadow_bytes, 33_554_432);
+        assert_eq!(full.star_bytes, catalogue.bytes());
+        assert_eq!(
+            full.frame_resources_bytes(),
+            full.water.total()
+                + full.frame_target_bytes
+                + full.post_bytes
+                + full.ao_bytes
+                + full.shadow_bytes
+                + full.star_bytes
+                + full.lut_bytes
+                + full.cull_bytes
+        );
+        assert!(full.frame_resources_bytes() <= Budgets::GPU_FRAME_RESOURCES_BYTES);
     }
 }
