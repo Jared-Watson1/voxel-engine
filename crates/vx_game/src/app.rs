@@ -1657,7 +1657,8 @@ impl Running {
              gpu_river_depth_ms_max={:.3} river_tiles={} river_tiles_drawn={} gpu_water_mb={:.1} \
              gpu_frame_targets_mb={:.1} gpu_frame_resources_mb={:.1} gpu_cull_ms_mean={:.3} \
              gpu_shadow_ms_mean={:.3} gpu_ao_ms_mean={:.3} gpu_post_ms_mean={:.3} \
-             gpu_sky_and_post_ms_mean={:.3} gpu_sky_and_post_ms_max={:.3}",
+             gpu_sky_and_post_ms_mean={:.3} gpu_sky_and_post_ms_max={:.3} no_shadows={} no_ao={} \
+             no_bloom={} no_water={} auto_exposure={}",
             config.map_or(f64::NAN, |c| c.voxel_size_m),
             planet.map_or(f64::NAN, |p| p.radius_km),
             config.map_or(0, |c| c.lod_levels),
@@ -1747,6 +1748,11 @@ impl Running {
             gpu_mean(self.peaks.gpu_post_ms_sum),
             gpu_mean(self.peaks.gpu_sky_and_post_ms_sum),
             self.peaks.gpu_sky_and_post_ms_max,
+            args.no_shadows,
+            args.no_ao,
+            args.no_bloom,
+            args.no_water,
+            args.auto_exposure,
         );
         println!("{line}");
         println!("{}", self.shadow_bench.report());

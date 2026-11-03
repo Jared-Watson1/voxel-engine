@@ -66,14 +66,18 @@ pub struct Args {
     pub atlas_dir: Option<PathBuf>,
     /// Build the atlas without reading or writing the cache.
     pub no_atlas_cache: bool,
-    /// Draw without the sun's shadow cascades, to attribute their cost (M4, D37).
+    /// Draw without the shadow cascades (the sun's by day, the moon's at night), to attribute
+    /// their cost (M4, D37, D43): no cascade is fitted or rendered and the lighting reads a
+    /// visibility of 1.
     pub no_shadows: bool,
     /// Draw without ambient occlusion (M4, D40): the AO passes are skipped and the lighting
     /// reads a visibility of 1.
     pub no_ao: bool,
-    /// Draw without bloom (M4, D41); the first bloom level still runs for the exposure.
+    /// Draw without bloom (M4, D41): the bloom intensity is 0 and only the first bloom level
+    /// runs, for the exposure histogram.
     pub no_bloom: bool,
-    /// Draw without the ocean, lakes and rivers: the A/B of the water share (D42).
+    /// Draw without the ocean, lakes and rivers: every water term of the lighting pass and the
+    /// river depth pass are skipped, the A/B of the water share (D42).
     pub no_water: bool,
 }
 
@@ -85,7 +89,7 @@ pub const DEFAULT_EXPOSURE_EV: f32 = 0.5;
 const WALK_TEST_SECONDS: f64 = 20.0;
 
 pub const USAGE: &str = "\
-vx_game: Voxel Engine M3
+vx_game: Voxel Engine M4
 
 USAGE: vx_game [OPTIONS]
 
@@ -129,10 +133,12 @@ OPTIONS:
     --atlas-dir <dir>       planet atlas cache directory (default $VX_ATLAS_DIR or
                             ~/.cache/voxel-engine/atlas)
     --no-atlas-cache        build the planet atlas without reading or writing the cache
-    --no-shadows            draw without the sun's shadow cascades
+    --no-shadows            draw without the shadow cascades (the sun's by day, the moon's at
+                            night)
     --no-ao                 draw without ambient occlusion (the AO passes are skipped)
     --no-bloom              draw without bloom (the first level still feeds the exposure)
-    --no-water              draw without the ocean, lakes and rivers (the water share's A/B)
+    --no-water              draw without the ocean, lakes and rivers (the A/B that measures the
+                            water's share of the lighting pass)
     -h, --help              print this help
 
 CONTROLS: a left click captures the mouse (Esc releases it; Esc quits when it is free), or
