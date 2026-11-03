@@ -37,7 +37,13 @@ impl Scene {
             vertex_bytes: 4 << 20,
             index_bytes: 4 << 20,
         };
-        let passes = FramePasses::new(&device, &queue, (width, height), pools, format);
+        let mut passes = FramePasses::new(&device, &queue, (width, height), pools, format);
+        // Without bloom, which spreads every bright pixel a little (D41), a frame with water
+        // differs from the dry frame only where water shows.
+        passes.post.set_params(&vx_core::LightingParams {
+            bloom_intensity: 0.0,
+            ..Default::default()
+        });
         let display = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("display"),
             size: wgpu::Extent3d {
