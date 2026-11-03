@@ -309,6 +309,12 @@ pub fn fit_cascades(
     }
     let (splits, count) = cascade_splits(params, inputs.height_above_ground_m);
     let count = count.min(states.len());
+    // A cascade out of use holds a placement that ages; forgotten, it renders whole into its
+    // front again the first frame it is back, instead of being read from an old anchor and
+    // light basis while its back layer refills.
+    for state in states.iter_mut().skip(count) {
+        *state = CascadeState::default();
+    }
     if count == 0 {
         return CascadePlan::NONE;
     }

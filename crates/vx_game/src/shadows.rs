@@ -69,7 +69,9 @@ impl Shadows {
 
     /// The frame's shadows for the camera over `world` under `sky`: sizes the renderer's array
     /// from the world's lighting parameters and fits the cascades. `None` with shadows off,
-    /// before the world and the sky exist, with no shadow light or above the fade heights.
+    /// before the world and the sky exist, with no shadow light or above the fade heights; the
+    /// cascades are then forgotten, so they render whole the frame shadows return instead of
+    /// being read with an old light direction (after a night, the previous dusk's).
     pub fn frame_view(
         &mut self,
         renderer: &mut Renderer,
@@ -78,6 +80,20 @@ impl Shadows {
         camera: &FlyCamera,
     ) -> Option<ShadowView> {
         self.pending = None;
+        let view = self.fit(renderer, world, sky, camera);
+        if view.is_none() {
+            self.committed = [CascadeState::default(); MAX_CASCADES];
+        }
+        view
+    }
+
+    fn fit(
+        &mut self,
+        renderer: &mut Renderer,
+        world: Option<&World>,
+        sky: Option<&Sky>,
+        camera: &FlyCamera,
+    ) -> Option<ShadowView> {
         let (world, sky) = (world?, sky?);
         if !self.enabled {
             return None;

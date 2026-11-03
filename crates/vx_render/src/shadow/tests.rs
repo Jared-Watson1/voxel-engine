@@ -174,6 +174,7 @@ fn shadows_are_stable_under_the_turning_sun_and_a_walk() {
     ] {
         let mut frames = Vec::new();
         let mut shadowed = 0usize;
+        let anchor_start = fit.states[0].front.anchor_m;
         let horizontal = (start.forward * DVec3::new(1.0, 0.0, 1.0)).normalize();
         for frame in 0..120u64 {
             let step = horizontal * (walk_m_s * frame as f64 / 60.0);
@@ -196,6 +197,12 @@ fn shadows_are_stable_under_the_turning_sun_and_a_walk() {
                 shadowed += v.iter().zip(&lit).filter(|(v, l)| **l && **v < 0.5).count();
                 frames.push(v);
             }
+        }
+        if walk_m_s > 0.0 {
+            assert_ne!(
+                fit.states[0].front.anchor_m, anchor_start,
+                "the walk moves cascade 0's anchor"
+            );
         }
         let f = flicker(&frames, &lit);
         let max = f.iter().copied().fold(0.0, f64::max);
@@ -630,5 +637,38 @@ fn shadow_preview_images() {
         let path = std::path::Path::new(&dir).join(format!("{name}.ppm"));
         std::fs::write(&path, ppm).expect("write preview");
         eprintln!("wrote {}", path.display());
+    }
+}
+
+/// Every variant of the measurement gate builds, with unclipped depth and with pancaking, so a
+/// release run with `VX_SHADOW_GATE` set never fails on a pipeline.
+#[test]
+fn the_gate_variants_build() {
+    let Some((device, queue)) = scene::device() else {
+        eprintln!("no GPU adapter available, skipping the gate pipeline test");
+        return;
+    };
+    let passes = crate::FramePasses::new(
+        &device,
+        &queue,
+        (64, 36),
+        scene::POOLS,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    let unclipped = device
+        .features()
+        .contains(wgpu::Features::DEPTH_CLIP_CONTROL);
+    for gate in [Gate::Back, Gate::Front, Gate::VertexOnly] {
+        for clip in [false, unclipped] {
+            Pipelines::new(
+                &device,
+                passes.terrain.frame_layout(),
+                &passes.shadow.pass_layout,
+                SHADOW_WGSL,
+                clip,
+                Some(gate),
+            )
+            .unwrap_or_else(|e| panic!("{gate:?} with unclipped {clip}: {e}"));
+        }
     }
 }

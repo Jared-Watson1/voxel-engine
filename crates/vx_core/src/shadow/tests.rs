@@ -278,3 +278,38 @@ fn the_light_basis_turns_smoothly_about_a_still_anchor() {
         anchor = Some(states[0].front.anchor_m);
     }
 }
+
+/// A cascade dropped by the cap (a climb to 2 km merges the last two splits) is forgotten and
+/// renders whole into its front the first frame it is back, never read from its old anchor.
+#[test]
+fn a_cascade_back_in_use_renders_whole_first() {
+    let params = LightingParams::default();
+    let mut states = [CascadeState::default(); 3];
+    let mut frame = 0;
+    let mut step = |height_m: f64, states: &mut [CascadeState; 3]| {
+        let mut inputs = inputs(POLE, DVec3::X, frame);
+        inputs.height_above_ground_m = height_m;
+        frame += 1;
+        fit_cascades(&inputs, &params, states)
+    };
+    for _ in 0..20 {
+        step(1.7, &mut states);
+    }
+    assert!(states[2].front.rendered_frame.is_some());
+    for _ in 0..5 {
+        assert_eq!(step(2000.0, &mut states).count, 2);
+    }
+    assert_eq!(
+        states[2],
+        CascadeState::default(),
+        "forgotten while out of use"
+    );
+    let back = step(1.7, &mut states);
+    assert_eq!(
+        back.cascades[2].render,
+        Some(PlannedRender {
+            layer: CascadeLayer::Front,
+            part: SlotPart::All,
+        })
+    );
+}
