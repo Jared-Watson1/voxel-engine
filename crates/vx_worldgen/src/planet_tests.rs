@@ -446,6 +446,8 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
 /// the shape noise scales with the atlas roughness, rivers carve and the materials follow the
 /// atlas climate (D32, D34), on the 64 cell placeholder atlas of seed 1. Re-pinned again by the
 /// lead at the merge: A2's placeholder climate, the tuned climate defaults and eight octaves.
+/// Re-pinned 2026-11-09 by M4.5 workstream H (D48): ridged and terraced shapes by the atlas
+/// hardness, roughness and moisture, and the domain warp at 300 m.
 #[test]
 fn golden_checksum_at_the_defaults() {
     let s = sampler();
@@ -462,7 +464,7 @@ fn golden_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_CHECKSUM: u64 = 0x90ab_7b55_469a_9c10;
+const GOLDEN_CHECKSUM: u64 = 0x83fb_e126_0cf6_8d17;
 
 /// Walks a radial line away from the surface in steps of half a chunk until three keys in a row
 /// are classified `class`, checking every such key's fill is uniform; returns the keys visited.
@@ -1541,6 +1543,65 @@ fn level_gap_allows_the_slab_skip_at_the_defaults_but_not_at_rough_range_ends() 
     };
     let rough = new_sampler(1, &rough_params, 1.0);
     assert!(rough.level_gap_m(4) > 2.0 * 16.0);
+}
+
+/// Parameter sets at the defaults and at both ends of `ridge_share`, `terrace_share` and
+/// `warp_m` (D48).
+fn character_params() -> Vec<(&'static str, PlanetParams)> {
+    let base = test_params();
+    let with = |f: &dyn Fn(&mut TerrainParams)| {
+        let mut p = base;
+        f(&mut p.terrain);
+        p
+    };
+    vec![
+        ("defaults", base),
+        ("ridge 0", with(&|t| t.ridge_share = 0.0)),
+        ("ridge 1", with(&|t| t.ridge_share = 1.0)),
+        ("terrace 0", with(&|t| t.terrace_share = 0.0)),
+        ("terrace 1", with(&|t| t.terrace_share = 1.0)),
+        (
+            "both 1",
+            with(&|t| (t.ridge_share, t.terrace_share) = (1.0, 1.0)),
+        ),
+        (
+            "warp 0",
+            with(&|t| t.warp_m = *TerrainParams::WARP_RANGE_M.start()),
+        ),
+        ("warp 300", with(&|t| t.warp_m = 300.0)),
+        (
+            "warp max",
+            with(&|t| t.warp_m = *TerrainParams::WARP_RANGE_M.end()),
+        ),
+    ]
+}
+
+/// The full height at level `L` against level `L - 1` at the same direction stays under
+/// `level_gap_m(L)` for every level up to 13, at the defaults and at both ends of the D48 ranges.
+#[test]
+fn level_heights_differ_by_less_than_the_level_gap() {
+    let count = if cfg!(debug_assertions) { 300 } else { 10_000 };
+    for (name, params) in character_params() {
+        let s = new_sampler(SEED, &params, BASE_VOXEL_M);
+        for level in 1..=MAX_LEVEL {
+            let gap = s.level_gap_m(level);
+            let mut worst = 0.0f64;
+            for k in 0..count {
+                let dir = direction(900_000 + 31 * k + u64::from(level));
+                let d = (s.grid_height_m(level, dir) - s.grid_height_m(level - 1, dir)).abs();
+                worst = worst.max(d);
+            }
+            println!("{name} level {level}: worst {worst:.2} m, gap {gap:.2} m");
+            // The estimate leaves out the interpolation error of octaves sampled at eight or more
+            // nodes per wavelength, so the first levels have a gap of 0: a quarter voxel of the
+            // level is allowed on top.
+            let allowed = gap + 0.25 * s.base_voxel_size_m() * f64::from(1u32 << level);
+            assert!(
+                worst < allowed,
+                "{name} level {level}: {worst} m against a gap of {gap} m"
+            );
+        }
+    }
 }
 
 /// Along the rivers of the real atlas pipeline (`PlanetAtlas::build`, workstream A1, at 128 cells

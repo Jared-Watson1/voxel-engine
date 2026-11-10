@@ -984,7 +984,7 @@ mod tests {
     fn seams_hold_after_an_edit_on_one_side_of_a_face() {
         let s = wide();
         let config = config();
-        let dir = land_directions(s, 300, 1)[0];
+        let dir = land_directions(s, 300, 2)[1];
         let key = surface_key(s, dir, 0);
         let a = Meshed::new(s, key, &[]);
         let (face, b, shared) = Face::ALL
@@ -1104,8 +1104,11 @@ mod tests {
     /// Pinned 2026-11-03 by M4 workstream B (D45) on the 64 cell placeholder of seed 1:
     /// `ChunkKey { level: 0, x: -9852, y: -9490, z: -12854 }` with 2,318 vertices, all blended,
     /// and `ChunkKey { level: 0, x: 5107, y: 7768, z: 16303 }` with 1,990 vertices, none blended.
-    const BORDER_CHECKSUM: u64 = 0x2b46_cadc_b06b_f144;
-    const PLAIN_CHECKSUM: u64 = 0x07ec_69d7_c035_f3b2;
+    /// Re-pinned 2026-11-09 by M4.5 workstream H (D48): the chunks are `ChunkKey { level: 0, x: -9852,
+    /// y: -9489, z: -12853 }` with 1,860 vertices, all blended, and `ChunkKey { level: 0, x: 5107,
+    /// y: 7767, z: 16303 }` with 1,894 vertices, none blended.
+    const BORDER_CHECKSUM: u64 = 0xc769_4ccb_cfa2_3287;
+    const PLAIN_CHECKSUM: u64 = 0x4323_d17e_78f7_f1d8;
 
     #[test]
     fn the_early_out_never_skips_a_vertex_the_full_pass_changes() {

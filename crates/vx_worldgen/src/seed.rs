@@ -4,6 +4,7 @@
 pub(crate) const STREAM_HEIGHT: u64 = 0x1;
 pub(crate) const STREAM_DETAIL: u64 = 0x2;
 pub(crate) const STREAM_TEXTURES: u64 = 0x3;
+pub(crate) const STREAM_WARP: u64 = 0x48;
 
 /// splitmix64 finaliser (Steele, Lea and Flood, "Fast splittable pseudorandom number generators",
 /// 2014). Wrapping integer arithmetic only.
