@@ -361,8 +361,44 @@ mod tests {
             &atlas.temperature,
             &atlas.moisture,
             &atlas.coast_distance,
+            &atlas.hydro.log_area,
+            &atlas.hydro.flow_x,
+            &atlas.hydro.flow_y,
+            &atlas.hydro.flow_z,
+            &atlas.hydro.slope,
+            &atlas.hydro.hand,
+            &atlas.hydro.precipitation,
+            &atlas.hydro.discharge,
         ] {
             grid(g, &mut mix);
+        }
+        for &s in &atlas.hydro.strahler {
+            mix(u64::from(s));
+        }
+        for &l in &atlas.hydro.lake_id {
+            mix(u64::from(l));
+        }
+        for (l, (d, m)) in atlas.hydro.lakes.iter().zip(
+            atlas
+                .hydro
+                .lake_outlet_dirs
+                .iter()
+                .zip(&atlas.hydro.lake_mix),
+        ) {
+            mix(u64::from(l.level_m.to_bits()) << 32 | u64::from(l.area_m2.to_bits()));
+            mix(u64::from(l.inflow_m3_s.to_bits()) << 32 | u64::from(l.catchment_m2.to_bits()));
+            mix(u64::from(l.outlet_vertex) << 8 | l.kind as u64);
+            mix(d.x.to_bits() ^ d.y.to_bits().rotate_left(21) ^ d.z.to_bits().rotate_left(42));
+            mix(u64::from(m.sediment) << 24
+                | u64::from(m.glacial) << 16
+                | u64::from(m.tannin) << 8
+                | u64::from(m.algae));
+        }
+        for m in &atlas.hydro.river_mix {
+            mix(u64::from(m.sediment) << 24
+                | u64::from(m.glacial) << 16
+                | u64::from(m.tannin) << 8
+                | u64::from(m.algae));
         }
         for g in &atlas.elevation_mips {
             grid(g, &mut mix);
@@ -381,7 +417,7 @@ mod tests {
                 mix(p.dir.x.to_bits());
                 mix(p.dir.y.to_bits());
                 mix(p.dir.z.to_bits());
-                mix(u64::from(p.level_m.to_bits()));
+                mix(u64::from(p.level_m.to_bits()) << 32 | u64::from(p.discharge_m3_s.to_bits()));
                 mix(u64::from(p.width_m.to_bits()) << 32 | u64::from(p.depth_m.to_bits()));
             }
         }
@@ -420,6 +456,7 @@ mod tests {
         const PINNED: &[(u32, u64, u64)] = &[
             (3, 0x204a_6f12_e27f_18bf, 0x8b30_4943_d92a_c06b),
             (4, 0x700d_e561_eeb7_94b1, 0x8b30_4943_d92a_c06b),
+            (5, 0xe478_2c90_ee65_cd0e, 0x44f6_9f17_ee53_e79b),
         ];
         let built = fingerprint(&shared().0);
         let placeholder = fingerprint(&PlanetAtlas::placeholder(1, &params(64)));
@@ -719,7 +756,15 @@ mod tests {
     #[test]
     fn range_ends_build() {
         type Edit = fn(&mut AtlasParams);
-        let cases: [(&str, Edit); 13] = [
+        let cases: [(&str, Edit); 17] = [
+            ("dry", |a| {
+                a.precipitation_m = *AtlasParams::PRECIPITATION_RANGE_M.start()
+            }),
+            ("wet", |a| {
+                a.precipitation_m = *AtlasParams::PRECIPITATION_RANGE_M.end()
+            }),
+            ("uniform rain erosion", |a| a.precipitation_erosion = 0.0),
+            ("rain erosion only", |a| a.precipitation_erosion = 1.0),
             ("4 plates", |a| a.plate_count = 4),
             ("64 plates", |a| a.plate_count = 64),
             ("no ocean", |a| a.ocean_fraction = 0.0),
@@ -757,6 +802,52 @@ mod tests {
             let stats = PlanetAtlas::build(1, &p, 2, &AtlasProgress::default()).stats();
             println!("radius {radius_km} km: {stats:?}");
             assert!((stats.land_fraction - 0.38).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn the_river_geometry_ranges_build_and_bound_the_rivers() {
+        type Edit = fn(&mut TerrainParams);
+        let cases: [(&str, Edit); 6] = [
+            ("narrowest", |t| {
+                t.river_width_coeff = *TerrainParams::RIVER_WIDTH_COEFF_RANGE.start()
+            }),
+            ("widest", |t| {
+                t.river_width_coeff = *TerrainParams::RIVER_WIDTH_COEFF_RANGE.end()
+            }),
+            ("shallowest", |t| {
+                t.river_depth_coeff = *TerrainParams::RIVER_DEPTH_COEFF_RANGE.start()
+            }),
+            ("deepest", |t| {
+                t.river_depth_coeff = *TerrainParams::RIVER_DEPTH_COEFF_RANGE.end()
+            }),
+            ("least depth cap", |t| {
+                t.river_depth_cap_m = *TerrainParams::RIVER_DEPTH_RANGE_M.start()
+            }),
+            ("most depth cap", |t| {
+                t.river_depth_cap_m = *TerrainParams::RIVER_DEPTH_RANGE_M.end()
+            }),
+        ];
+        for (name, edit) in cases {
+            let mut p = params(64);
+            p.atlas.erosion_steps = 24;
+            edit(&mut p.terrain);
+            let atlas = PlanetAtlas::build(5, &p, 2, &AtlasProgress::default());
+            let t = &p.terrain;
+            let mut seen = 0;
+            for pt in atlas.rivers.iter().flat_map(|r| &r.points) {
+                assert!(pt.width_m.is_finite() && pt.depth_m.is_finite(), "{name}");
+                assert!(
+                    f64::from(pt.width_m) <= t.river_width_cap_m * (1.0 + 1e-6),
+                    "{name}"
+                );
+                assert!(
+                    f64::from(pt.depth_m) <= t.river_depth_cap_m * (1.0 + 1e-6),
+                    "{name}"
+                );
+                seen += 1;
+            }
+            assert!(seen > 0, "{name}");
         }
     }
 
