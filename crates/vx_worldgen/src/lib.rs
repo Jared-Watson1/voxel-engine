@@ -14,6 +14,7 @@ mod cubemap;
 mod height;
 pub mod hydro;
 mod planet;
+mod river_curve;
 pub mod rivers;
 mod seed;
 mod simplex;

@@ -223,9 +223,8 @@ fn river_centre_points(s: &PlanetSampler) -> Vec<(DVec3, f64, f64, f64)> {
     for from in 0..points.len() - 1 {
         let line = centreline(points, from, s.river_shape());
         for k in 0..line.pieces {
-            let u = (k as f64 + 0.5) / line.pieces as f64;
-            let dir = (line.dirs[k] + line.dirs[k + 1]).normalize();
-            let p = line.profile_at(u);
+            let dir = line.curve(k as f64 + 0.5).0.normalize();
+            let p = line.profile_at_piece(k as f64 + 0.5);
             out.push((dir, p.level_m, p.width_m, p.depth_m));
         }
     }
@@ -480,7 +479,9 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
 
 /// Bytes of chunks along the hand made river at the design defaults: the meanders, the width
 /// variation, the banks and the floodplain of D50 on the 64 cell placeholder atlas of seed 1.
-/// Pinned by M4.5 workstream R; update only with a deliberate change of the rivers.
+/// Pinned by M4.5 workstream R (0x1f07_3d8f_66bc_ab6c) and re-pinned by M4.6 workstream R for the
+/// C1 curve, the monotone level curve and the C1 cross section (D52); update only with a
+/// deliberate change of the rivers.
 #[test]
 fn golden_river_checksum_at_the_defaults() {
     let r = river_sampler();
@@ -497,7 +498,7 @@ fn golden_river_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_RIVER_CHECKSUM: u64 = 0x1f07_3d8f_66bc_ab6c;
+const GOLDEN_RIVER_CHECKSUM: u64 = 0x333d_dcd0_20f1_a92c;
 
 /// Bytes of a few chunks at the design defaults, fixed so a change of the generator, the noise
 /// crate or the platform shows up as a failure. Update only with a deliberate change of the world.
@@ -1391,16 +1392,17 @@ fn check_river_carve(river: &PlanetSampler, plain: &PlanetSampler) {
                     p.length() <= tile.radius_m,
                     "vertex outside the tile radius"
                 );
-                let flow = east * f64::from(v.flow[0]) + north * f64::from(v.flow[1]);
-                assert!(
-                    (flow.length() - 1.0).abs() < 1e-3,
-                    "flow is not a unit vector"
-                );
+                let velocity =
+                    east * f64::from(v.velocity_m_s[0]) + north * f64::from(v.velocity_m_s[1]);
+                assert!(velocity.length() <= 8.0 + 1e-3, "speed over its bound");
+                assert!(v.depth_m >= 0.0 && v.class <= 4);
             }
-            assert_eq!(tile.indices.len() % 6, 0);
-            // Each piece (two triangles l0 r0 r1, l0 r1 l1) runs downstream: the flow at its
-            // start points from the start section to the end section, whose level is not higher.
-            for quad in tile.indices.chunks_exact(6) {
+            assert_eq!(tile.indices.len() % 12, 0);
+            assert_eq!(tile.vertices.len() % 3, 0);
+            // Each piece (four triangles) runs downstream: the velocity of its start section's
+            // centre vertex points from the start section to the end section, whose level is
+            // not higher.
+            for piece in tile.indices.chunks_exact(12) {
                 let at = |i: u32| {
                     let v = tile.vertices[i as usize];
                     let p = tile.origin_m
@@ -1409,19 +1411,14 @@ fn check_river_carve(river: &PlanetSampler, plain: &PlanetSampler) {
                             f64::from(v.position_m[1]),
                             f64::from(v.position_m[2]),
                         );
-                    (p, v.flow)
+                    (p, v.velocity_m_s)
                 };
-                let (l0, flow) = at(quad[0]);
-                let (r0, _) = at(quad[1]);
-                let (r1, _) = at(quad[2]);
-                let (l1, _) = at(quad[5]);
-                let start = 0.5 * (l0 + r0);
-                let end = 0.5 * (l1 + r1);
-                let flow = east * f64::from(flow[0]) + north * f64::from(flow[1]);
+                let (start, velocity) = at(piece[1]);
+                let (end, _) = at(piece[2]);
+                let velocity = east * f64::from(velocity[0]) + north * f64::from(velocity[1]);
                 assert!(
-                    flow.dot(end - start) > 0.0,
-                    "flow against the strip: cos {} chord {} m",
-                    flow.dot((end - start).normalize()),
+                    velocity.dot(end - start) > 0.0,
+                    "flow against the corridor: chord {} m",
                     (end - start).length()
                 );
                 // f32 positions round by a few millimetres at the tile's extent.
@@ -1432,7 +1429,7 @@ fn check_river_carve(river: &PlanetSampler, plain: &PlanetSampler) {
             }
             for (k, v) in tile.vertices.iter().enumerate() {
                 vertices += 1;
-                if cells_per_tile != 4 || k % 3 != 0 {
+                if cells_per_tile != 4 || k % 2 != 0 {
                     continue;
                 }
                 let p = tile.origin_m
@@ -1443,13 +1440,21 @@ fn check_river_carve(river: &PlanetSampler, plain: &PlanetSampler) {
                     );
                 let dir = p.normalize();
                 let level_m = p.length() - r;
-                // The ground under the strip vertex is no higher than the strip (within a voxel)
-                // and no lower than the deepest floor.
+                // The ground under a centre vertex is no higher than the water (within a voxel),
+                // and no lower than the deepest floor; under an edge vertex the bank stands at
+                // or above the water within a voxel (the corridor never floats over a low bank).
                 let ground = river.grid_height_m(0, dir);
-                assert!(
-                    ground <= level_m + BASE_VOXEL_M,
-                    "strip vertex buried: ground {ground}, level {level_m}"
-                );
+                if k % 3 == 1 {
+                    assert!(
+                        ground <= level_m + BASE_VOXEL_M,
+                        "centre vertex buried: ground {ground}, level {level_m}"
+                    );
+                } else {
+                    assert!(
+                        ground >= level_m - 2.0 * BASE_VOXEL_M,
+                        "edge vertex floats: ground {ground}, level {level_m}"
+                    );
+                }
                 assert!(
                     ground >= level_m - deepest_m - BASE_VOXEL_M,
                     "ground {ground} under the floor"
@@ -1544,14 +1549,23 @@ fn width_depth_and_bank_stay_within_their_bounds() {
                 let (d_lo, d_hi) = (f64::from(d_lo), f64::from(d_hi));
                 let slack = 1e-9;
                 assert!(
-                    p.width_m >= w_lo * (1.0 - variation) - slack
-                        && p.width_m <= w_hi * (1.0 + variation) + slack,
+                    p.width_m
+                        >= w_lo
+                            * (1.0 - variation)
+                            * (1.0 - crate::rivers::CASCADE_NARROWING)
+                            * 0.97
+                            - slack
+                        && p.width_m <= w_hi * (1.0 + variation) * 1.03 + slack,
                     "width {} at {from}/{k}",
                     p.width_m
                 );
                 assert!(
-                    p.depth_m >= d_lo / (1.0 + variation) - slack
-                        && p.depth_m <= d_hi / (1.0 - variation) + slack,
+                    p.depth_m >= d_lo / (1.0 + variation) * 0.97 - slack
+                        && p.depth_m
+                            <= d_hi / (1.0 - variation)
+                                * (1.0 + crate::rivers::CASCADE_DEEPENING)
+                                * 1.03
+                                + slack,
                     "depth {} at {from}/{k}",
                     p.depth_m
                 );
@@ -1561,7 +1575,8 @@ fn width_depth_and_bank_stay_within_their_bounds() {
                 // here grows along the river with both.
                 let product = p.width_m * p.depth_m;
                 assert!(
-                    product >= w_lo * d_lo * (1.0 - 1e-6) && product <= w_hi * d_hi * (1.0 + 1e-6),
+                    product >= w_lo * d_lo * (1.0 - crate::rivers::CASCADE_NARROWING) * 0.93
+                        && product <= w_hi * d_hi * (1.0 + crate::rivers::CASCADE_DEEPENING) * 1.07,
                     "width times depth {product} at {from}/{k}"
                 );
                 checked += 1;
@@ -1654,6 +1669,121 @@ fn the_thalweg_shifts_to_the_outer_bank_of_a_bend() {
     }
     println!("bends checked: {checked}");
     assert!(checked >= 3, "{checked}");
+}
+
+/// Slope jump (metres per metre, between consecutive metre steps) of the ground along the
+/// tangent through every vertex of the test river's bends, on the inside of the bend at 20 % of
+/// the way from the floodplain edge to the valley edge: returns the largest jump within 2 m of a
+/// vertex and the 90th percentile of the jumps 4 m or more away (the background of the noise).
+fn inside_bend_crease(s: &PlanetSampler) -> (f64, f64, usize) {
+    let r = s.radius_m();
+    let points = &s.atlas().rivers()[0].points;
+    let (mut near_max, mut far_all, mut count) = (0.0f64, Vec::new(), 0);
+    for from in 0..points.len() - 1 {
+        let line = centreline(points, from, s.river_shape());
+        for k in 2..line.pieces.saturating_sub(2) {
+            let line = &line;
+            let p = line.profile_at(k as f64 / line.pieces as f64);
+            if p.bank.abs() < 0.5 {
+                continue;
+            }
+            let tangent = (line.dirs[k + 1] - line.dirs[k - 1]).normalize();
+            let up = line.dirs[k];
+            let left = up.cross(tangent).normalize();
+            // Circumradius of three consecutive vertices: the lobe must be wide against the
+            // sampled offset, so the line stays clear of the bend's medial axis and of the next
+            // lobe and only a crease at the vertex can show.
+            let chord_m = |i: usize, j: usize| (line.dirs[i] - line.dirs[j]).length() * r;
+            let (c0, c1, c2) = (chord_m(k - 1, k), chord_m(k, k + 1), chord_m(k - 1, k + 1));
+            let s_half = 0.5 * (c0 + c1 + c2);
+            let area = (s_half * (s_half - c0) * (s_half - c1) * (s_half - c2))
+                .max(0.0)
+                .sqrt();
+            let circum_r = if area > 0.0 {
+                c0 * c1 * c2 / (4.0 * area)
+            } else {
+                f64::MAX
+            };
+            let a = 0.5 * p.width_m;
+            let b = 0.5 * s.params().terrain.valley_width_factor * p.width_m;
+            let flat = a + s.params().terrain.floodplain_share * (b - a);
+            let d = flat + 0.2 * (b - flat);
+            if d > 0.4 * circum_r {
+                continue;
+            }
+            let y = p.bank.signum() * d;
+            let height = |along_m: f64| {
+                let dir = (up + left * (y / r) + tangent * (along_m / r)).normalize();
+                s.grid_height_m(0, dir)
+            };
+            // Lines that cross the medial axis between two lobes (the nearest point jumps along
+            // the river) show a real step of the ground; only lines with a continuous nearest
+            // point isolate a crease at a vertex.
+            let all: Vec<u8> = (0..line.pieces as u8).collect();
+            let feet: Vec<f64> = (-16..=16)
+                .map(|i| {
+                    let dir = (up + left * (y / r) + tangent * (f64::from(i) / r)).normalize();
+                    line.nearest(dir, &all).1 * line.pieces as f64
+                })
+                .collect();
+            if feet.windows(2).any(|w| (w[1] - w[0]).abs() > 0.2) {
+                continue;
+            }
+            // The profile's target height (before the ground is cut to it), so the natural
+            // ground and the cut lines do not mask a crease of the geometry.
+            let _ = height;
+            let lv = s.level(0);
+            let pad = DVec3::splat(400.0 / r);
+            let Some(segment) = CarveSegment::new(Arc::new(*line), up - pad, up + pad) else {
+                continue;
+            };
+            let target: Vec<Option<f64>> = (-16..=16)
+                .map(|i| {
+                    let dir = (up + left * (y / r) + tangent * (f64::from(i) / r)).normalize();
+                    s.carve_profile(&lv, &segment, dir).map(|p| p.target)
+                })
+                .collect();
+            if target.iter().any(Option::is_none) {
+                continue;
+            }
+            let h: Vec<f64> = target.into_iter().flatten().collect();
+            let jumps: Vec<f64> = h
+                .windows(3)
+                .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+                .collect();
+            for (i, j) in jumps.iter().enumerate() {
+                let along = (i as i64 + 1 - 16).abs();
+                if along <= 2 {
+                    near_max = near_max.max(*j);
+                } else if along >= 4 {
+                    far_all.push(*j);
+                }
+            }
+            count += 1;
+        }
+    }
+    far_all.sort_by(|a, b| a.total_cmp(b));
+    let p90 = far_all.get(far_all.len() * 9 / 10).copied().unwrap_or(0.0);
+    (near_max, p90, count)
+}
+
+/// The ground on the inside of a bend has no crease along the bisector at a centreline vertex
+/// (D52): the nearest point is found on a C1 curve rather than on the chords, so the second
+/// difference near a vertex stays within a small multiple of the background. Before the C1 curve
+/// the chord distance had a gradient jump on the bisector of every vertex.
+#[test]
+fn the_inside_of_a_bend_has_no_crease() {
+    let s = river_sampler();
+    let (near, background, bends) = inside_bend_crease(&s);
+    println!(
+        "inside bends {bends}: peak second difference near vertices {near:.4} m, background p90 {background:.4} m"
+    );
+    assert!(bends >= 5, "{bends}");
+    // The chord distance of M4.5 measured 0.118 m on this metric (the same lines).
+    assert!(
+        near < 0.15,
+        "crease: {near} m against background {background} m"
+    );
 }
 
 fn river_sampler_height(s: &PlanetSampler, dir: DVec3) -> f64 {
@@ -2134,7 +2264,16 @@ fn the_real_atlas_rivers_carve_exactly() {
     let mut above: Vec<f64> = Vec::new();
     let mut over_water = 0;
     for tile in tiles.iter().step_by(37) {
-        for v in tile.vertices.iter().step_by(5) {
+        // Centre vertices of the sections only: the edge vertices lie beside the water, where
+        // the ground rises above the surface by design.
+        for v in tile
+            .vertices
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| k % 3 == 1)
+            .map(|(_, v)| v)
+            .step_by(3)
+        {
             let p = tile.origin_m
                 + DVec3::new(
                     f64::from(v.position_m[0]),

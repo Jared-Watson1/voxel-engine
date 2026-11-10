@@ -271,7 +271,17 @@ impl RiverSet {
                 .iter()
                 .map(|v| RiverVertex {
                     position_m: v.position_m,
-                    flow: v.flow,
+                    // The render vertex keeps a unit direction until the water pass reads the
+                    // velocity, the class and the depth (workstream W).
+                    flow: {
+                        let [x, y] = v.velocity_m_s;
+                        let len = x.hypot(y);
+                        if len > 1e-6 {
+                            [x / len, y / len]
+                        } else {
+                            [1.0, 0.0]
+                        }
+                    },
                     pad: [0.0; 3],
                 })
                 .collect();
@@ -649,7 +659,10 @@ mod tests {
             vertices: vec![
                 vx_worldgen::RiverVertex {
                     position_m: [0.0; 3],
-                    flow: [1.0, 0.0],
+                    velocity_m_s: [1.0, 0.0],
+                    class: 0,
+                    depth_m: 0.0,
+                    carve_level: 0,
                 };
                 2 * (quads + 1)
             ],
