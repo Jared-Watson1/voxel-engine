@@ -313,8 +313,8 @@ impl HeightNoise {
     /// The domain warp: `dir` rotated about the fixed axis [`WARP_AXIS`] by `warp_m / radius_m`
     /// times one OpenSimplex2S evaluation at the first octave's scale (a shear along the axis'
     /// circles of latitude, zero where `dir` lies on the axis), renormalised. One kernel call per
-    /// lane group: three components cost +33 % of the node function at 8 octaves and broke the
-    /// D48 chunk gate at levels 3 and 6.
+    /// lane group: three components measured 824 to 1104 ns per lane group of 8 octaves (+34 %),
+    /// one component 916 ns (+11 %) (`lane_group_timing`).
     #[inline]
     fn warp(&self, dirs: [DVec3; LANES], scale: f64) -> [DVec3; LANES] {
         let n = open_simplex_2s_3d(
