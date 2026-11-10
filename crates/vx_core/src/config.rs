@@ -403,6 +403,26 @@ pub struct TerrainParams {
     /// Share of the valley half width beyond the channel that is a flat floodplain at the river
     /// level (D50). Design default 0.3. Range [`TerrainParams::SHARE_RANGE`].
     pub floodplain_share: f64,
+    /// Shortest meander wavelength in metres whatever the river width (D52): a stream a few
+    /// metres wide would otherwise meander faster than the centreline's pieces can follow, so the
+    /// wavelength is the larger of `meander_wavelength_widths` widths and this floor. Design
+    /// default 200.0 (scaled with the radius like `river_width_m`). Range
+    /// [`TerrainParams::MEANDER_MIN_WAVELENGTH_RANGE_M`].
+    pub meander_min_wavelength_m: f64,
+    /// Slope (drop per metre along the valley) from which a reach is a cascade (D53): straight,
+    /// narrow and deep with sills and pools. Design default 0.04. Range
+    /// [`TerrainParams::CASCADE_SLOPE_RANGE`]; must exceed `riffle_slope`.
+    pub cascade_slope: f64,
+    /// Slope from which a reach is a riffle and pool sequence instead of meandering (D53). Design
+    /// default 0.02. Range [`TerrainParams::RIFFLE_SLOPE_RANGE`]; must stay under `cascade_slope`.
+    pub riffle_slope: f64,
+    /// Coefficient `c` of the braiding threshold `S > c Q^-0.44` (Leopold and Wolman 1957, `Q` in
+    /// cubic metres per second), above which a reach under the cascade slope is braided (D53).
+    /// Design default 0.0125. Range [`TerrainParams::BRAID_COEFFICIENT_RANGE`].
+    pub braid_slope_coefficient: f64,
+    /// Spacing of the sills of a cascade in river widths (D53). Design default 5.0. Range
+    /// [`TerrainParams::CASCADE_STEP_RANGE_WIDTHS`].
+    pub cascade_step_widths: f64,
 }
 
 impl Default for WorldConfig {
@@ -783,6 +803,11 @@ impl Default for TerrainParams {
             meander_wavelength_widths: 11.0,
             width_variation: 0.3,
             floodplain_share: 0.3,
+            meander_min_wavelength_m: 200.0,
+            cascade_slope: 0.04,
+            riffle_slope: 0.02,
+            braid_slope_coefficient: 0.0125,
+            cascade_step_widths: 5.0,
         }
     }
 }
@@ -826,6 +851,16 @@ impl TerrainParams {
     pub const SHARE_RANGE: RangeInclusive<f64> = 0.0..=0.9;
     /// Supported range of `meander_wavelength_widths`.
     pub const MEANDER_WAVELENGTH_RANGE_WIDTHS: RangeInclusive<f64> = 2.0..=50.0;
+    /// Supported range of `meander_min_wavelength_m`.
+    pub const MEANDER_MIN_WAVELENGTH_RANGE_M: RangeInclusive<f64> = 1.0..=5000.0;
+    /// Supported range of `cascade_slope`.
+    pub const CASCADE_SLOPE_RANGE: RangeInclusive<f64> = 0.01..=0.3;
+    /// Supported range of `riffle_slope`.
+    pub const RIFFLE_SLOPE_RANGE: RangeInclusive<f64> = 0.002..=0.1;
+    /// Supported range of `braid_slope_coefficient`.
+    pub const BRAID_COEFFICIENT_RANGE: RangeInclusive<f64> = 0.001..=0.1;
+    /// Supported range of `cascade_step_widths`.
+    pub const CASCADE_STEP_RANGE_WIDTHS: RangeInclusive<f64> = 1.0..=30.0;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -942,6 +977,39 @@ impl TerrainParams {
             "terrain.floodplain_share",
             self.floodplain_share,
             &Self::SHARE_RANGE,
+        )?;
+        check(
+            "terrain.meander_min_wavelength_m",
+            self.meander_min_wavelength_m,
+            &Self::MEANDER_MIN_WAVELENGTH_RANGE_M,
+        )?;
+        check(
+            "terrain.cascade_slope",
+            self.cascade_slope,
+            &Self::CASCADE_SLOPE_RANGE,
+        )?;
+        check(
+            "terrain.riffle_slope",
+            self.riffle_slope,
+            &Self::RIFFLE_SLOPE_RANGE,
+        )?;
+        if self.riffle_slope >= self.cascade_slope {
+            return Err(ConfigError::OutOfRange {
+                field: "terrain.riffle_slope (under cascade_slope)",
+                value: self.riffle_slope,
+                min: *Self::RIFFLE_SLOPE_RANGE.start(),
+                max: self.cascade_slope,
+            });
+        }
+        check(
+            "terrain.braid_slope_coefficient",
+            self.braid_slope_coefficient,
+            &Self::BRAID_COEFFICIENT_RANGE,
+        )?;
+        check(
+            "terrain.cascade_step_widths",
+            self.cascade_step_widths,
+            &Self::CASCADE_STEP_RANGE_WIDTHS,
         )
     }
 }
@@ -1001,6 +1069,10 @@ impl PlanetParams {
         t.river_depth_m = clamp(
             t.river_depth_m * height,
             &TerrainParams::RIVER_DEPTH_RANGE_M,
+        );
+        t.meander_min_wavelength_m = clamp(
+            t.meander_min_wavelength_m * ratio,
+            &TerrainParams::MEANDER_MIN_WAVELENGTH_RANGE_M,
         );
         t.relief_noise_m = clamp(t.relief_noise_m * height, &TerrainParams::AMPLITUDE_RANGE_M);
         t.wavelength_m = clamp(t.wavelength_m * height, &TerrainParams::WAVELENGTH_RANGE_M);

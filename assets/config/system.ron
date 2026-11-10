@@ -53,6 +53,13 @@
                 meander_wavelength_widths: 11.0,
                 width_variation: 0.3,
                 floodplain_share: 0.3,
+                // Reach classes and small streams (D52, D53): shortest meander wavelength,
+                // cascade and riffle slopes, braiding coefficient, sill spacing in widths.
+                meander_min_wavelength_m: 200.0,
+                cascade_slope: 0.04,
+                riffle_slope: 0.02,
+                braid_slope_coefficient: 0.0125,
+                cascade_step_widths: 5.0,
             ),
             // The planet atlas (D31): plates, erosion, rivers, climate and biomes on a cube
             // sphere grid, cached under ~/.cache/voxel-engine/atlas.
