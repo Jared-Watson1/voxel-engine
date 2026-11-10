@@ -1252,6 +1252,7 @@ fn ground(
                     ChunkPlacement {
                         offset_m: Vec3::new(corner.x, base, corner.z),
                         texture_phase_m: Vec3::ZERO,
+                        variation_phase_m: Vec3::ZERO,
                         voxel_size_m: voxel,
                         transition_mask: 0,
                         visible: true,

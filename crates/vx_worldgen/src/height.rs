@@ -21,7 +21,7 @@
 use glam::DVec3;
 use vx_core::TerrainParams;
 
-use crate::seed::{STREAM_DETAIL, STREAM_HEIGHT, derive_seed};
+use crate::seed::{STREAM_DETAIL, STREAM_HEIGHT, STREAM_PATCH, derive_seed};
 use crate::simplex::{LANES, open_simplex_2_3d, open_simplex_2s_3d};
 
 /// Lacunarity and gain of the height fractal (as M1), set here so a change of the noise crate's
@@ -32,6 +32,11 @@ pub(crate) const GAIN: f64 = 0.5;
 /// Weight `w` of the signed square term in the shaping `(1 - w) n + w n |n|` (as M1): lowlands
 /// flatten towards the base height while hills keep the full amplitude.
 pub(crate) const HILL_SHARPNESS: f64 = 0.5;
+
+/// Gain of the patch noise before it is clamped to `+-1`. The raw kernel rarely exceeds 0.9 and
+/// reaches 0.65 on about 3 % of the surface, so the patch thresholds (0.65 to 1.075) would leave
+/// almost no patches; the gain brings the covered share near `patch_share` (D49).
+pub(crate) const PATCH_GAIN: f64 = 2.0;
 
 /// Most octaves [`TerrainParams::OCTAVES_RANGE`] allows.
 const MAX_OCTAVES: usize = 12;
@@ -45,6 +50,8 @@ pub(crate) struct HeightNoise {
     inv_detail_wavelength: f64,
     detail_wavelength_m: f64,
     detail_amplitude_m: f64,
+    patch_seed: i32,
+    inv_patch_wavelength: f64,
 }
 
 struct Octave {
@@ -88,6 +95,8 @@ impl HeightNoise {
             inv_detail_wavelength: 1.0 / terrain.detail_wavelength_m,
             detail_wavelength_m: terrain.detail_wavelength_m,
             detail_amplitude_m: terrain.detail_amplitude_m,
+            patch_seed: derive_seed(seed, STREAM_PATCH),
+            inv_patch_wavelength: 1.0 / terrain.patch_wavelength_m,
         }
     }
 
@@ -164,6 +173,22 @@ impl HeightNoise {
     #[inline]
     pub(crate) fn detail(&self, p: DVec3) -> f64 {
         self.detail_lanes([p; LANES])[0]
+    }
+
+    /// The surface patch noise at `p` (body fixed metres), within `+-1` (D49): the fast
+    /// OpenSimplex2 kernel at `p` over the patch wavelength with its own seed, times
+    /// [`PATCH_GAIN`] and clamped. A pure function
+    /// of `p`, so a fill and a single sample agree bit for bit.
+    #[inline]
+    pub(crate) fn patch(&self, p: DVec3) -> f64 {
+        let k = self.inv_patch_wavelength;
+        let n = open_simplex_2_3d(
+            self.patch_seed,
+            [p.x * k; LANES],
+            [p.y * k; LANES],
+            [p.z * k; LANES],
+        );
+        (PATCH_GAIN * f64::from(n[0])).clamp(-1.0, 1.0)
     }
 
     /// [`HeightNoise::detail`] at `LANES` positions at once.

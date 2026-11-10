@@ -15,9 +15,14 @@ use crate::{MaterialTextures, PreparedMaterialTextures, TERRAIN_MATERIAL_IDS};
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct MaterialUniform {
     pub roughness: [[f32; 4]; 4],
+    /// `LightingParams::albedo_variation` (D49).
+    pub variation: f32,
+    /// `LightingParams::detail_normal_strength` (D49).
+    pub detail_normal: f32,
+    pub padding: [f32; 2],
 }
 
-const _: () = assert!(size_of::<MaterialUniform>() == 64);
+const _: () = assert!(size_of::<MaterialUniform>() == 80);
 const _: () = assert!(TERRAIN_MATERIAL_IDS <= 16);
 
 impl MaterialUniform {
@@ -27,7 +32,12 @@ impl MaterialUniform {
         for (i, &r) in roughness.iter().take(16).enumerate() {
             out[i / 4][i % 4] = r;
         }
-        Self { roughness: out }
+        Self {
+            roughness: out,
+            variation: 0.0,
+            detail_normal: 0.0,
+            padding: [0.0; 2],
+        }
     }
 }
 
@@ -50,6 +60,8 @@ pub(crate) struct MaterialArray {
     sampler: wgpu::Sampler,
     /// [`MaterialUniform`] at binding 2.
     uniform: wgpu::Buffer,
+    /// The contents last written to `uniform`.
+    data: MaterialUniform,
     bytes: usize,
 }
 
@@ -113,17 +125,15 @@ impl MaterialArray {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        queue.write_buffer(
-            &uniform,
-            0,
-            bytemuck::bytes_of(&MaterialUniform::new(&debug.roughness)),
-        );
+        let data = MaterialUniform::new(&debug.roughness);
+        queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&data));
         let bind_group = make_bind_group(device, &layout, &view, &sampler, &uniform);
         Self {
             layout,
             bind_group,
             sampler,
             uniform,
+            data,
             bytes,
         }
     }
@@ -137,15 +147,24 @@ impl MaterialArray {
     ) -> Result<(), String> {
         validate_limits(device, textures)?;
         let (view, bytes) = upload(device, queue, textures, "terrain materials");
-        queue.write_buffer(
-            &self.uniform,
-            0,
-            bytemuck::bytes_of(&MaterialUniform::new(&textures.roughness)),
-        );
+        self.data = MaterialUniform {
+            variation: self.data.variation,
+            detail_normal: self.data.detail_normal,
+            ..MaterialUniform::new(&textures.roughness)
+        };
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
         self.bind_group =
             make_bind_group(device, &self.layout, &view, &self.sampler, &self.uniform);
         self.bytes = bytes;
         Ok(())
+    }
+
+    /// Sets the strength of the macro albedo variation and of the cavity bump (D49), both 0 to
+    /// leave the M4 image untouched.
+    pub(crate) fn set_surface_look(&mut self, queue: &wgpu::Queue, variation: f32, bump: f32) {
+        self.data.variation = variation;
+        self.data.detail_normal = bump;
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
     }
 
     pub(crate) fn layout(&self) -> &wgpu::BindGroupLayout {
@@ -529,7 +548,11 @@ mod tests {
         assert_eq!(size as usize, size_of::<MaterialUniform>());
         assert_eq!(
             offsets,
-            [std::mem::offset_of!(MaterialUniform, roughness) as u32]
+            [
+                std::mem::offset_of!(MaterialUniform, roughness) as u32,
+                std::mem::offset_of!(MaterialUniform, variation) as u32,
+                std::mem::offset_of!(MaterialUniform, detail_normal) as u32,
+            ]
         );
         let uniform = MaterialUniform::new(&[0.8, 0.9, 0.85, 0.7, 0.55, 0.15]);
         assert_eq!(uniform.roughness[0], [0.8, 0.9, 0.85, 0.7]);

@@ -1104,8 +1104,11 @@ mod tests {
     /// Pinned 2026-11-03 by M4 workstream B (D45) on the 64 cell placeholder of seed 1:
     /// `ChunkKey { level: 0, x: -9852, y: -9490, z: -12854 }` with 2,318 vertices, all blended,
     /// and `ChunkKey { level: 0, x: 5107, y: 7768, z: 16303 }` with 1,990 vertices, none blended.
-    const BORDER_CHECKSUM: u64 = 0x2b46_cadc_b06b_f144;
-    const PLAIN_CHECKSUM: u64 = 0x07ec_69d7_c035_f3b2;
+    ///
+    /// Re-pinned 2026-11-09 by M4.5 workstream M (D49): the slope scaled detail changes both
+    /// meshes (2,317 and 2,000 vertices, the border chunk still all blended, the plain chunk none).
+    const BORDER_CHECKSUM: u64 = 0xeac5_bdf0_e0c0_377f;
+    const PLAIN_CHECKSUM: u64 = 0x9e6b_dd16_ab8d_b27e;
 
     #[test]
     fn the_early_out_never_skips_a_vertex_the_full_pass_changes() {

@@ -124,6 +124,7 @@ impl Scene {
                 ChunkPlacement {
                     offset_m: corner - Vec3::new(0.0, 16.0 * voxel, 0.0),
                     texture_phase_m: Vec3::ZERO,
+                    variation_phase_m: Vec3::ZERO,
                     voxel_size_m: voxel,
                     transition_mask: 0,
                     visible: true,
