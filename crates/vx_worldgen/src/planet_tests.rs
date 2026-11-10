@@ -111,6 +111,16 @@ fn river_course(atlas: &PlanetAtlas, params: &PlanetParams) -> Vec<DVec3> {
 /// departure from the chord, reaches the cell's centre). The river's level is the atlas
 /// elevation made non increasing downstream, less 2 m, so it carves the whole way.
 fn river_atlas(params: &PlanetParams) -> Arc<PlanetAtlas> {
+    river_atlas_sized(params, (40.0, 90.0), (5.0, 8.0))
+}
+
+/// [`river_atlas`] with the width and depth growing along the river between the given pairs
+/// (metres), the discharge of `w = 4 Q^0.5`.
+fn river_atlas_sized(
+    params: &PlanetParams,
+    widths: (f32, f32),
+    depths: (f32, f32),
+) -> Arc<PlanetAtlas> {
     let mut atlas = PlanetAtlas::placeholder(SEED, params);
     let course = river_course(&atlas, params);
     let mut level = f64::MAX;
@@ -124,9 +134,12 @@ fn river_atlas(params: &PlanetParams) -> Arc<PlanetAtlas> {
             RiverPoint {
                 dir,
                 level_m: level as f32,
-                discharge_m3_s: 0.0,
-                width_m: 40.0 + 50.0 * share,
-                depth_m: 5.0 + 3.0 * share,
+                discharge_m3_s: {
+                    let w = widths.0 + (widths.1 - widths.0) * share;
+                    (w * 0.25) * (w * 0.25)
+                },
+                width_m: widths.0 + (widths.1 - widths.0) * share,
+                depth_m: depths.0 + (depths.1 - depths.0) * share,
             }
         })
         .collect();
@@ -184,6 +197,19 @@ fn river_sampler_with(terrain: TerrainParams) -> PlanetSampler {
         ..test_params()
     };
     PlanetSampler::new(SEED, &params, BASE_VOXEL_M, river_atlas(&params))
+}
+
+/// A river sampler whose river is `width_m` wide and `depth_m` deep all along (the atlas rule
+/// is `w = 4 Q^0.5`, `d = 0.3 Q^0.4`).
+fn small_river_sampler(width_m: f32, depth_m: f32) -> PlanetSampler {
+    let params = test_params();
+    let depth = depth_m;
+    PlanetSampler::new(
+        SEED,
+        &params,
+        BASE_VOXEL_M,
+        river_atlas_sized(&params, (width_m, width_m), (depth, depth)),
+    )
 }
 
 /// The default terrain parameters and each of the four river shape parameters of D50 at both
@@ -499,7 +525,7 @@ fn golden_river_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_RIVER_CHECKSUM: u64 = 0x333d_dcd0_20f1_a92c;
+const GOLDEN_RIVER_CHECKSUM: u64 = 0x0e93_a02d_482e_afb2;
 
 /// Bytes of a few chunks at the design defaults, fixed so a change of the generator, the noise
 /// crate or the platform shows up as a failure. Update only with a deliberate change of the world.
@@ -1262,7 +1288,7 @@ fn above_triangle(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> bool {
 /// piece of each segment and the points whose nearest centreline vertex of the whole river is not
 /// beside the piece (a point nearer to another reach, or to the next segment, is carved to that
 /// reach's lower level, up to a metre or two lower on a steep reach); returns the number of such points, of those outside the strip and the deepest of them.
-fn carved_points_outside_the_strip(river: &PlanetSampler) -> (usize, usize, f64) {
+fn carved_points_outside_the_strip(river: &PlanetSampler, margin_m: f64) -> (usize, usize, f64) {
     let r = river.radius_m();
     let tiles = river_tiles(river.atlas(), river.params(), SEED, 4);
     let mut triangles: Vec<[DVec3; 3]> = Vec::new();
@@ -1292,7 +1318,7 @@ fn carved_points_outside_the_strip(river: &PlanetSampler) -> (usize, usize, f64)
                 let y = 1.3 * a * f64::from(step) / 13.0;
                 let n = (dir + left * (y / r)).normalize();
                 let ground = river.grid_height_m(0, n);
-                if ground >= reach.level_m - BASE_VOXEL_M {
+                if ground >= reach.level_m - margin_m {
                     continue;
                 }
                 let mut nearest = (f64::MAX, 0, 0);
@@ -1324,7 +1350,7 @@ fn carved_points_outside_the_strip(river: &PlanetSampler) -> (usize, usize, f64)
 }
 
 fn check_no_carve_outside_the_strip(river: &PlanetSampler, name: &str) {
-    let (carved, outside, worst_m) = carved_points_outside_the_strip(river);
+    let (carved, outside, worst_m) = carved_points_outside_the_strip(river, BASE_VOXEL_M);
     println!("{name}: {outside} of {carved} carved points outside the strip, worst {worst_m} m");
     assert!(carved > 100, "{carved}");
     // The strip's straight chords cut the corner of a tight bend (a wavelength of two widths,
@@ -1513,6 +1539,10 @@ fn the_centreline_is_continuous_across_segment_ends() {
             (end.level_m - start.level_m).abs() < 1e-9,
             "level at {from}"
         );
+        // The end tangent comes from the ghost vertices past the segment, so the bank and the
+        // slope meet within the spacing of the pieces rather than exactly.
+        assert!((end.bank - start.bank).abs() < 0.3, "bank at {from}");
+        assert!((end.slope - start.slope).abs() < 0.02, "slope at {from}");
     }
     println!("largest gap between a segment's end and the next one's start: {worst:e} m");
     assert!(worst < 1e-9 * s.radius_m(), "{worst}");
@@ -1786,6 +1816,401 @@ fn the_inside_of_a_bend_has_no_crease() {
         near < 0.15,
         "crease: {near} m against background {background} m"
     );
+}
+
+/// Share of the real atlas's river segments (and of their length) in each reach class.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "builds the atlas: release only")]
+fn real_atlas_class_distribution() {
+    let params = PlanetParams::default();
+    let (atlas, _) = PlanetAtlas::load_or_build(
+        PlanetAtlas::default_cache_dir().as_deref(),
+        SEED,
+        &params,
+        4,
+        &crate::atlas::AtlasProgress::default(),
+    );
+    let shape = RiverShape::new(SEED, &params);
+    let mut count = [0usize; 5];
+    let mut length = [0.0f64; 5];
+    for river in atlas.rivers().iter().step_by(7) {
+        let phases = crate::rivers::river_phases(&river.points, &shape);
+        for from in 0..river.points.len() - 1 {
+            let line =
+                crate::rivers::centreline_at_phase(&river.points, from, phases[from], &shape);
+            let p = line.profile_at(0.5);
+            let class = line.class_of(&p) as usize;
+            count[class] += 1;
+            length[class] +=
+                (river.points[from + 1].dir - river.points[from].dir).length() * shape.radius_m;
+        }
+    }
+    let total: f64 = length.iter().sum();
+    for (i, c) in crate::hydro::ReachClass::ALL.iter().enumerate() {
+        println!(
+            "class {c:?}: {} segments, {:.1} % of length",
+            count[i],
+            100.0 * length[i] / total
+        );
+    }
+}
+
+const SMALL_RIVERS: [(f32, f32); 5] = [
+    (3.0, 0.238),
+    (5.0, 0.359),
+    (12.0, 0.722),
+    (60.0, 2.618),
+    (150.0, 5.449),
+];
+
+/// Points one metre apart along the centreline curve of the hand made river.
+fn metre_points(s: &PlanetSampler) -> Vec<(DVec3, f64)> {
+    let points = &s.atlas().rivers()[0].points;
+    let mut out = Vec::new();
+    for from in 0..points.len() - 1 {
+        let line = centreline(points, from, s.river_shape());
+        for k in 0..line.pieces {
+            let length_m =
+                (line.curve(k as f64 + 1.0).0 - line.curve(k as f64).0).length() * s.radius_m();
+            let n = length_m.ceil().max(1.0) as usize;
+            for j in 0..n {
+                let x = k as f64 + j as f64 / n as f64;
+                out.push((
+                    line.curve(x).0.normalize(),
+                    line.profile_at_piece(x).level_m,
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// Rivers from 3 to 150 m wide carve a continuous channel at level 0 (the bed under the water
+/// level at every metre of the centreline, no beads), and the channel fades with the level by the
+/// rule of `carve_level_of`: carved while the width exceeds two node spacings of the level.
+#[test]
+fn small_rivers_carve_a_continuous_channel_and_fade_by_level() {
+    for (width, depth) in SMALL_RIVERS {
+        let s = small_river_sampler(width, depth);
+        let line_points = metre_points(&s);
+        let mut worst = f64::MIN;
+        for (dir, level_m) in &line_points {
+            worst = worst.max(s.grid_height_m(0, *dir) - level_m);
+        }
+        let bad: Vec<usize> = line_points
+            .iter()
+            .enumerate()
+            .filter(|(_, (d, l))| s.grid_height_m(0, *d) - l > -0.01)
+            .map(|(i, _)| i)
+            .collect();
+        println!(
+            "width {width} m: highest bed minus level along {} points: {worst:.3} m, {} points above -0.01, first {:?}",
+            line_points.len(),
+            bad.len(),
+            &bad[..bad.len().min(8)]
+        );
+        assert!(
+            worst < -0.01,
+            "width {width}: the channel breaks (bed {worst} m from the level)"
+        );
+        for level in 0..=5u8 {
+            let spacing = crate::cubemap::SPACING_MAX_OVER_MEAN * f64::from(1u32 << level);
+            let expect_carved = f64::from(width) > 2.0 * spacing;
+            let (dir, level_m) = line_points[line_points.len() / 2];
+            let bed = s.grid_height_m(level, dir) - level_m;
+            let strength = (f64::from(width) / (2.0 * spacing) - 1.0).clamp(0.0, 1.0);
+            if expect_carved {
+                // A share of the channel under a tenth is lost in the interpolation's overshoot.
+                if strength > 0.1 {
+                    assert!(
+                        bed < -0.5 * 0.6 * strength,
+                        "width {width} level {level}: not carved ({bed})"
+                    );
+                }
+            } else {
+                assert!(bed > -0.1, "width {width} level {level}: carved ({bed})");
+            }
+        }
+    }
+}
+
+/// The corridor covers every carved point below the level of rivers 3 to 150 m wide.
+#[test]
+fn the_corridor_covers_the_carve_of_small_rivers() {
+    for (width, depth) in SMALL_RIVERS {
+        let s = small_river_sampler(width, depth);
+        let (carved, outside, worst_m) = carved_points_outside_the_strip(&s, 0.05);
+        println!(
+            "width {width} m: {outside} of {carved} carved points outside the corridor, worst {worst_m} m"
+        );
+        assert!(carved > 20, "width {width}: only {carved} carved points");
+        assert!(
+            outside <= carved / 200 && worst_m < 3.0,
+            "width {width}: {outside} of {carved}, worst {worst_m} m"
+        );
+    }
+}
+
+/// `river_at` agrees with the carved ground in the channel and with the corridor's vertices.
+#[test]
+fn river_at_agrees_with_the_carve_and_the_corridor() {
+    let s = river_sampler();
+    let mut checked = 0;
+    for &(dir, level_m, _, _) in river_centre_points(&s).iter().step_by(5) {
+        let Some(sample) = s.river_at(dir) else {
+            panic!("no river at a centreline point");
+        };
+        assert!((sample.surface_m - level_m).abs() < 1e-6);
+        assert!(sample.depth_m > 0.0 && sample.speed_m_s > 0.0);
+        let ground = s.grid_height_m(0, dir);
+        // The ground is cut to the target where it stood above it and raised towards it
+        // otherwise; inside the channel the bed is the target within the noise left by the fade.
+        assert!(
+            ground <= sample.surface_m - sample.depth_m + 0.6,
+            "bed {ground} against {}",
+            sample.surface_m - sample.depth_m
+        );
+        checked += 1;
+    }
+    assert!(checked >= 5);
+    let tiles = river_tiles(s.atlas(), s.params(), SEED, 4);
+    let mut compared = 0;
+    for tile in tiles.iter().take(20) {
+        let (east, north) = tile.axes();
+        for (k, v) in tile
+            .vertices
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| k % 3 == 1)
+            .step_by(7)
+        {
+            let p = tile.origin_m
+                + DVec3::new(
+                    f64::from(v.position_m[0]),
+                    f64::from(v.position_m[1]),
+                    f64::from(v.position_m[2]),
+                );
+            let Some(sample) = s.river_at(p.normalize()) else {
+                continue;
+            };
+            let velocity = (east * f64::from(v.velocity_m_s[0])
+                + north * f64::from(v.velocity_m_s[1]))
+            .length();
+            assert!(
+                (sample.depth_m - f64::from(v.depth_m)).abs() < 0.15,
+                "depth {} against {} at {k}",
+                sample.depth_m,
+                v.depth_m
+            );
+            assert!(
+                (sample.speed_m_s - velocity).abs() < 0.3,
+                "speed {} against {velocity}",
+                sample.speed_m_s
+            );
+            assert_eq!(sample.class as u8, v.class);
+            compared += 1;
+        }
+    }
+    println!("river_at compared with {compared} corridor vertices");
+    assert!(compared >= 5, "{compared}");
+}
+
+/// A straight run of points 1.84 km apart falling `slope` per metre, `width_m` wide with the
+/// discharge of `w = 4 Q^0.5`.
+fn sloped_river(start: DVec3, count: usize, width_m: f32, slope: f64) -> Vec<RiverPoint> {
+    let east = DVec3::Y.cross(start).normalize();
+    let step = 1840.0 / 600_000.0;
+    (0..count)
+        .map(|k| RiverPoint {
+            dir: (start + east * (k as f64 * step)).normalize(),
+            level_m: (800.0 - k as f64 * slope * 1840.0) as f32,
+            discharge_m3_s: (width_m * 0.25) * (width_m * 0.25),
+            width_m,
+            depth_m: 0.3 * (width_m * 0.25).max(0.1),
+        })
+        .collect()
+}
+
+/// Terrain parameters with each new D52 and D53 field at both ends of its range, the rest at the
+/// defaults, plus the defaults.
+fn reach_terrains() -> Vec<(String, TerrainParams)> {
+    let d = TerrainParams::default();
+    let mut out = vec![("defaults".to_string(), d)];
+    for (name, range, set) in [
+        (
+            "cascade_slope",
+            TerrainParams::CASCADE_SLOPE_RANGE,
+            (|t: &mut TerrainParams, v: f64| t.cascade_slope = v) as fn(&mut TerrainParams, f64),
+        ),
+        ("riffle_slope", TerrainParams::RIFFLE_SLOPE_RANGE, |t, v| {
+            t.riffle_slope = v
+        }),
+        (
+            "braid_slope_coefficient",
+            TerrainParams::BRAID_COEFFICIENT_RANGE,
+            |t, v| t.braid_slope_coefficient = v,
+        ),
+        (
+            "cascade_step_widths",
+            TerrainParams::CASCADE_STEP_RANGE_WIDTHS,
+            |t, v| t.cascade_step_widths = v,
+        ),
+        (
+            "meander_min_wavelength_m",
+            TerrainParams::MEANDER_MIN_WAVELENGTH_RANGE_M,
+            |t, v| t.meander_min_wavelength_m = v,
+        ),
+        (
+            "river_min_depth_m",
+            TerrainParams::RIVER_MIN_DEPTH_RANGE_M,
+            |t, v| t.river_min_depth_m = v,
+        ),
+    ] {
+        for v in [*range.start(), *range.end()] {
+            let mut t = d;
+            set(&mut t, v);
+            if t.validate().is_ok() {
+                out.push((format!("{name} {v}"), t));
+            }
+        }
+    }
+    out
+}
+
+/// Each class is produced on a constructed reach, and at the defaults and both ends of every new
+/// range the reach's width, depth, bank and level stay within their bounds and the level never
+/// rises downstream.
+#[test]
+fn every_class_is_produced_and_the_shape_stays_in_bounds() {
+    use crate::hydro::ReachClass;
+    let start = DVec3::new(0.3, 0.5, 0.8).normalize();
+    let cases = [
+        (0.08, 6.0f32, ReachClass::Cascade),
+        (0.03, 6.0, ReachClass::RifflePool),
+        (0.002, 6.0, ReachClass::Meandering),
+        (0.01, 40.0, ReachClass::Braided),
+    ];
+    let mut sinuosity = Vec::new();
+    for (name, terrain) in reach_terrains() {
+        let params = PlanetParams {
+            terrain,
+            ..PlanetParams::default()
+        };
+        let shape = RiverShape::new(SEED, &params);
+        for &(slope, width, expected) in &cases {
+            let points = sloped_river(start, 12, width, slope);
+            let mut last_level = f64::MAX;
+            let mut classes = Vec::new();
+            let (mut line_m, mut chord_m) = (0.0, 0.0);
+            for from in 0..points.len() - 1 {
+                let line = centreline(&points, from, &shape);
+                let w = f64::from(width);
+                for k in 0..=line.pieces * 4 {
+                    let p = line.profile_at(k as f64 / (line.pieces * 4) as f64);
+                    assert!(
+                        p.width_m > 0.0 && p.width_m <= w * (1.0 + terrain.width_variation) * 1.05,
+                        "{name}: width {}",
+                        p.width_m
+                    );
+                    assert!(
+                        p.depth_m >= terrain.river_min_depth_m * 0.85,
+                        "{name}: depth {}",
+                        p.depth_m
+                    );
+                    assert!(p.bank.abs() <= 1.0 && p.level_m.is_finite());
+                    assert!(p.level_m <= last_level + 1e-9, "{name}: level rises");
+                    last_level = p.level_m;
+                    classes.push(line.class_of(&p));
+                }
+                line_m += line.dirs[..=line.pieces]
+                    .windows(2)
+                    .map(|q| (q[1] - q[0]).length())
+                    .sum::<f64>();
+                chord_m += (points[from + 1].dir - points[from].dir).length();
+            }
+            if name == "defaults" {
+                let share = classes.iter().filter(|c| **c == expected).count() as f64
+                    / classes.len() as f64;
+                assert!(share > 0.8, "{expected:?} only {share} of the samples");
+                sinuosity.push((expected, line_m / chord_m));
+            }
+        }
+    }
+    println!("sinuosity by class at the defaults: {sinuosity:?}");
+    let get = |c| {
+        sinuosity
+            .iter()
+            .find(|(k, _)| *k == c)
+            .map(|(_, v)| *v)
+            .unwrap_or(0.0)
+    };
+    assert!(
+        get(ReachClass::Cascade) < get(ReachClass::Meandering),
+        "a cascade is straighter than a meander"
+    );
+}
+
+/// The shared centreline cache gives the same ground whatever the thread count and order.
+#[test]
+fn the_carve_is_the_same_for_any_thread_count() {
+    let reference = river_sampler();
+    let points: Vec<DVec3> = metre_points(&reference)
+        .into_iter()
+        .step_by(37)
+        .map(|(d, _)| d)
+        .collect();
+    let single: Vec<u64> = points
+        .iter()
+        .map(|d| reference.grid_height_m(0, *d).to_bits())
+        .collect();
+    for threads in [2usize, 7] {
+        let s = river_sampler();
+        let mut out = vec![0u64; points.len()];
+        std::thread::scope(|scope| {
+            for (t, chunk) in out.chunks_mut(points.len().div_ceil(threads)).enumerate() {
+                let (s, points) = (&s, &points);
+                scope.spawn(move || {
+                    let base = t * points.len().div_ceil(threads);
+                    for (i, slot) in chunk.iter_mut().enumerate().rev() {
+                        *slot = s.grid_height_m(0, points[base + i]).to_bits();
+                    }
+                });
+            }
+        });
+        assert_eq!(out, single, "{threads} threads");
+    }
+}
+
+/// The water level never rises downstream along any river of the real atlas.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "builds the atlas: release only")]
+fn the_water_level_is_monotone_along_every_real_river() {
+    let params = PlanetParams::default();
+    let (atlas, _) = PlanetAtlas::load_or_build(
+        PlanetAtlas::default_cache_dir().as_deref(),
+        SEED,
+        &params,
+        4,
+        &crate::atlas::AtlasProgress::default(),
+    );
+    let shape = RiverShape::new(SEED, &params);
+    let (mut rivers, mut samples) = (0, 0);
+    for river in atlas.rivers().iter().step_by(23) {
+        let phases = crate::rivers::river_phases(&river.points, &shape);
+        let mut last = f64::MAX;
+        for from in 0..river.points.len() - 1 {
+            let line =
+                crate::rivers::centreline_at_phase(&river.points, from, phases[from], &shape);
+            for k in 0..=line.pieces * 3 {
+                let level = line.profile_at(k as f64 / (line.pieces * 3) as f64).level_m;
+                assert!(level <= last + 1e-6, "river level rises: {last} to {level}");
+                last = level;
+                samples += 1;
+            }
+        }
+        rivers += 1;
+    }
+    println!("monotone over {rivers} rivers, {samples} samples");
 }
 
 fn river_sampler_height(s: &PlanetSampler, dir: DVec3) -> f64 {

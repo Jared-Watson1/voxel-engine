@@ -63,6 +63,8 @@
                 riffle_slope: 0.02,
                 braid_slope_coefficient: 0.0125,
                 cascade_step_widths: 5.0,
+                // Smallest carved channel depth in metres (D52).
+                river_min_depth_m: 0.6,
             ),
             // The planet atlas (D31): plates, erosion, rivers, climate and biomes on a cube
             // sphere grid, cached under ~/.cache/voxel-engine/atlas.

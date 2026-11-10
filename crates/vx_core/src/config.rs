@@ -442,6 +442,12 @@ pub struct TerrainParams {
     /// Spacing of the sills of a cascade in river widths (D53). Design default 5.0. Range
     /// [`TerrainParams::CASCADE_STEP_RANGE_WIDTHS`].
     pub cascade_step_widths: f64,
+    /// Smallest depth in metres the carve gives a river channel (D52): the atlas depth of a
+    /// threshold stream is a few decimetres, which a 1 m node grid cannot hold as visible water.
+    /// The carved bed lies at least this far under the water level wherever the channel is
+    /// represented at all. Design default 0.6 (scaled with the square root of the radius). Range
+    /// [`TerrainParams::RIVER_MIN_DEPTH_RANGE_M`].
+    pub river_min_depth_m: f64,
 }
 
 impl Default for WorldConfig {
@@ -842,6 +848,7 @@ impl Default for TerrainParams {
             riffle_slope: 0.02,
             braid_slope_coefficient: 0.0125,
             cascade_step_widths: 5.0,
+            river_min_depth_m: 0.6,
         }
     }
 }
@@ -897,6 +904,8 @@ impl TerrainParams {
     pub const RIFFLE_SLOPE_RANGE: RangeInclusive<f64> = 0.002..=0.1;
     /// Supported range of `braid_slope_coefficient`.
     pub const BRAID_COEFFICIENT_RANGE: RangeInclusive<f64> = 0.001..=0.1;
+    /// Supported range of `river_min_depth_m`.
+    pub const RIVER_MIN_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=5.0;
     /// Supported range of `cascade_step_widths`.
     pub const CASCADE_STEP_RANGE_WIDTHS: RangeInclusive<f64> = 1.0..=30.0;
 
@@ -1053,6 +1062,11 @@ impl TerrainParams {
             "terrain.cascade_step_widths",
             self.cascade_step_widths,
             &Self::CASCADE_STEP_RANGE_WIDTHS,
+        )?;
+        check(
+            "terrain.river_min_depth_m",
+            self.river_min_depth_m,
+            &Self::RIVER_MIN_DEPTH_RANGE_M,
         )
     }
 }
@@ -1115,6 +1129,10 @@ impl PlanetParams {
         t.river_depth_coeff = clamp(
             t.river_depth_coeff / ratio.sqrt().sqrt(),
             &TerrainParams::RIVER_DEPTH_COEFF_RANGE,
+        );
+        t.river_min_depth_m = clamp(
+            t.river_min_depth_m * height,
+            &TerrainParams::RIVER_MIN_DEPTH_RANGE_M,
         );
         t.meander_min_wavelength_m = clamp(
             t.meander_min_wavelength_m * ratio,
@@ -1885,6 +1903,15 @@ mod tests {
             ("river_width_cap_m", TerrainParams::RIVER_WIDTH_RANGE_M),
             ("river_depth_coeff", TerrainParams::RIVER_DEPTH_COEFF_RANGE),
             ("river_depth_cap_m", TerrainParams::RIVER_DEPTH_RANGE_M),
+            ("river_min_depth_m", TerrainParams::RIVER_MIN_DEPTH_RANGE_M),
+            (
+                "cascade_step_widths",
+                TerrainParams::CASCADE_STEP_RANGE_WIDTHS,
+            ),
+            (
+                "meander_min_wavelength_m",
+                TerrainParams::MEANDER_MIN_WAVELENGTH_RANGE_M,
+            ),
             (
                 "valley_width_factor",
                 TerrainParams::VALLEY_WIDTH_FACTOR_RANGE,
