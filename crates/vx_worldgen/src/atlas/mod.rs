@@ -20,6 +20,7 @@ mod drainage;
 mod erosion;
 mod file;
 mod graph;
+mod hydrology;
 mod pipeline;
 mod placeholder;
 mod plates;
@@ -37,6 +38,7 @@ use crate::cubemap::{
     CubeFace, face_of, gnomonic_from_grid, grid_from_gnomonic, map_inv_denominator,
     node_direction_from, node_grid_coordinate,
 };
+use crate::hydro::{LakeRecord, WaterMix, WaterOptics};
 
 pub(crate) use pyramid::{FaceGrids, RiverCells, river_cells};
 
@@ -44,8 +46,10 @@ pub(crate) use pyramid::{FaceGrids, RiverCells, river_cells};
 /// rebuilt (D31). The test `the_version_is_pinned_to_the_output` fails on any change of the output
 /// until the version and its fingerprints move together. Version 3: the elevation mips agree on
 /// the shared cube edge nodes. Version 4: river widths are capped at `river_width_cap_m` and the
-/// depth stops growing with them.
-pub const ATLAS_VERSION: u32 = 4;
+/// depth stops growing with them. Version 5: the hydrology is kept (D51): precipitation, discharge,
+/// flow direction, slope, HAND, Strahler order, lake table, water mix; river width and depth follow
+/// the discharge (D53); the erodibility follows the precipitation.
+pub const ATLAS_VERSION: u32 = 5;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
 /// the cache file.
@@ -68,6 +72,8 @@ pub enum AtlasStage {
     Climate,
     /// Biome classification from elevation, temperature and moisture.
     Biomes,
+    /// Discharge, hydraulic geometry, HAND, Strahler order, the lake table and the water mixes.
+    Hydrology,
     /// Mips, bounds, river cell lists and the GPU water levels.
     Finishing,
     /// The atlas is complete.
@@ -76,13 +82,14 @@ pub enum AtlasStage {
 
 impl AtlasStage {
     /// Every stage in build order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Plates,
         Self::Uplift,
         Self::Erosion,
         Self::Drainage,
         Self::Climate,
         Self::Biomes,
+        Self::Hydrology,
         Self::Finishing,
         Self::Done,
     ];
@@ -96,6 +103,7 @@ impl AtlasStage {
             Self::Drainage => "drainage",
             Self::Climate => "climate",
             Self::Biomes => "biomes",
+            Self::Hydrology => "hydrology",
             Self::Finishing => "finishing",
             Self::Done => "done",
         }
@@ -247,6 +255,30 @@ pub enum AtlasChannel {
     Moisture,
     /// Metres to the nearest ocean node.
     CoastDistance,
+    /// `log10` of the drainage area in square metres (0 on the sea). Interpolates well.
+    LogDrainageArea,
+    /// X component of the unit tangent towards the receiver, body fixed frame (D51). The three
+    /// components interpolate across faces; the interpolated vector is shorter than 1 where
+    /// flow converges or diverges, so project to the tangent plane and normalise it when a
+    /// direction is wanted, and treat a length under about 0.2 as no direction.
+    FlowX,
+    /// Y component of the flow direction, see [`AtlasChannel::FlowX`].
+    FlowY,
+    /// Z component of the flow direction, see [`AtlasChannel::FlowX`].
+    FlowZ,
+    /// Drop over distance towards the receiver on the filled surface (dimensionless, 0 on the
+    /// sea and on lakes).
+    Slope,
+    /// Height above the nearest drainage downstream (river, lake or sea vertex) in metres, 0 on
+    /// the drainage.
+    Hand,
+    /// Annual precipitation in metres (D51, D61).
+    Precipitation,
+    /// Discharge in m^3/s: precipitation times area accumulated down the receiver graph, 0 on
+    /// the sea. Spans nine decades, so the Catmull-Rom interpolant rings next to rivers (clamped
+    /// at 0 by the samplers); prefer [`AtlasChannel::LogDrainageArea`] for smooth lookups and
+    /// the river points for the discharge of a reach.
+    Discharge,
 }
 
 /// Every channel interpolated at one direction.
@@ -284,10 +316,99 @@ pub struct RiverPoint {
     pub dir: DVec3,
     /// Water surface level, metres relative to the sea level; non increasing downstream.
     pub level_m: f32,
+    /// Discharge at the point in cubic metres per second (D51, D53).
+    pub discharge_m3_s: f32,
     /// Width of the water surface in metres.
     pub width_m: f32,
     /// Depth of the channel under the water surface in metres.
     pub depth_m: f32,
+}
+
+/// Summary of the hydrology channels, for the viewer and the tests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HydroStats {
+    /// Lowest precipitation over the nodes in metres a year.
+    pub precipitation_min_m: f64,
+    /// Highest precipitation over the nodes in metres a year.
+    pub precipitation_max_m: f64,
+    /// Mean precipitation over the land nodes in metres a year.
+    pub land_precipitation_mean_m: f64,
+    /// Highest Strahler order.
+    pub max_strahler: u8,
+    /// Number of lakes.
+    pub lakes: usize,
+    /// Total surface of the lakes in square kilometres.
+    pub lake_area_km2: f64,
+}
+
+/// The hydrology channels sampled by [`PlanetAtlas::hydro_sample`] (D51).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HydroSample {
+    /// `log10` of the drainage area in square metres, interpolated.
+    pub log10_area_m2: f64,
+    /// Unit tangent towards the receiver, or zero where the interpolated flow vectors cancel.
+    pub flow_dir: DVec3,
+    /// Slope of the receiver link, interpolated.
+    pub slope: f64,
+    /// Height above the nearest drainage in metres, interpolated.
+    pub hand_m: f64,
+    /// Annual precipitation in metres, interpolated.
+    pub precipitation_m: f64,
+    /// Discharge in m^3/s, interpolated and clamped at 0.
+    pub discharge_m3_s: f64,
+    /// Strahler order of the nearest node, 0 off the stream network.
+    pub strahler: u8,
+    /// Lake of the nearest node.
+    pub lake: Option<u32>,
+}
+
+/// The hydrology of D51 stored with the atlas, in the layout of the scalar channels.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct HydroData {
+    pub(crate) log_area: FaceGrids,
+    pub(crate) flow_x: FaceGrids,
+    pub(crate) flow_y: FaceGrids,
+    pub(crate) flow_z: FaceGrids,
+    pub(crate) slope: FaceGrids,
+    pub(crate) hand: FaceGrids,
+    pub(crate) precipitation: FaceGrids,
+    pub(crate) discharge: FaceGrids,
+    /// Strahler order per node (nearest, never interpolated).
+    pub(crate) strahler: Vec<u8>,
+    /// Lake id per node, `u32::MAX` off lakes (nearest, never interpolated).
+    pub(crate) lake_id: Vec<u32>,
+    pub(crate) lakes: Vec<LakeRecord>,
+    pub(crate) lake_outlet_dirs: Vec<DVec3>,
+    pub(crate) lake_mix: Vec<WaterMix>,
+    /// Water mix per river point, rivers concatenated.
+    pub(crate) river_mix: Vec<WaterMix>,
+    /// First point of each river in `river_mix`, one more entry than rivers.
+    pub(crate) river_offsets: Vec<u32>,
+}
+
+impl HydroData {
+    /// No hydrology: zero channels, no lakes (the placeholder atlas).
+    pub(crate) fn empty(cells: u32) -> Self {
+        let g = || FaceGrids::new(cells, 0.0);
+        let len = g().data.len();
+        Self {
+            log_area: g(),
+            flow_x: g(),
+            flow_y: g(),
+            flow_z: g(),
+            slope: g(),
+            hand: g(),
+            precipitation: g(),
+            discharge: g(),
+            strahler: vec![0; len],
+            lake_id: vec![u32::MAX; len],
+            lakes: Vec::new(),
+            lake_outlet_dirs: Vec::new(),
+            lake_mix: Vec::new(),
+            river_mix: Vec::new(),
+            river_offsets: vec![0],
+        }
+    }
 }
 
 /// The segment from `points[from]` to `points[from + 1]` of river `river`.
@@ -326,6 +447,7 @@ pub struct PlanetAtlas {
     pub(crate) river_cell_offsets: Vec<u32>,
     pub(crate) river_cell_segments: Vec<RiverSegment>,
     pub(crate) lakes: usize,
+    pub(crate) hydro: HydroData,
     /// Water levels for the GPU: six faces of `(cells + 1)^2` nodes without the ghost ring.
     pub(crate) water_level_layers: Vec<f32>,
 }
@@ -419,6 +541,14 @@ impl PlanetAtlas {
             AtlasChannel::Temperature => &self.temperature,
             AtlasChannel::Moisture => &self.moisture,
             AtlasChannel::CoastDistance => &self.coast_distance,
+            AtlasChannel::LogDrainageArea => &self.hydro.log_area,
+            AtlasChannel::FlowX => &self.hydro.flow_x,
+            AtlasChannel::FlowY => &self.hydro.flow_y,
+            AtlasChannel::FlowZ => &self.hydro.flow_z,
+            AtlasChannel::Slope => &self.hydro.slope,
+            AtlasChannel::Hand => &self.hydro.hand,
+            AtlasChannel::Precipitation => &self.hydro.precipitation,
+            AtlasChannel::Discharge => &self.hydro.discharge,
         }
     }
 
@@ -496,6 +626,93 @@ impl PlanetAtlas {
             biome: Biome::from_u8(self.biome[self.elevation.index(face, i, j)]),
             coast_distance_m: at(&self.coast_distance).max(0.0),
         }
+    }
+
+    /// The hydrology channels at `dir` (D51).
+    pub fn hydro_sample(&self, dir: DVec3) -> HydroSample {
+        let (face, x, y) = locate(dir);
+        let weights = FaceGrids::weights(self.cells, x, y);
+        let h = &self.hydro;
+        let at = |grid: &FaceGrids| grid.apply(face, &weights);
+        let (i, j) = self.elevation.nearest_node(x, y);
+        let k = self.elevation.index(face, i, j);
+        let mut flow = DVec3::new(at(&h.flow_x), at(&h.flow_y), at(&h.flow_z));
+        let up = dir.normalize();
+        flow -= up * flow.dot(up);
+        let flow_dir = if flow.length() > 0.2 {
+            flow.normalize()
+        } else {
+            DVec3::ZERO
+        };
+        HydroSample {
+            log10_area_m2: at(&h.log_area),
+            flow_dir,
+            slope: at(&h.slope).max(0.0),
+            hand_m: at(&h.hand).max(0.0),
+            precipitation_m: at(&h.precipitation).max(0.0),
+            discharge_m3_s: at(&h.discharge).max(0.0),
+            strahler: h.strahler[k],
+            lake: (h.lake_id[k] != u32::MAX).then_some(h.lake_id[k]),
+        }
+    }
+
+    /// Annual precipitation in metres at `dir`, interpolated.
+    pub fn precipitation_m(&self, dir: DVec3) -> f64 {
+        self.interpolate(AtlasChannel::Precipitation, dir).max(0.0)
+    }
+
+    /// The lake of the node nearest to `dir`, an index into [`PlanetAtlas::lake_table`].
+    pub fn lake_at(&self, dir: DVec3) -> Option<u32> {
+        let (face, x, y) = locate(dir);
+        let (i, j) = self.elevation.nearest_node(x, y);
+        let id = self.hydro.lake_id[self.elevation.index(face, i, j)];
+        (id != u32::MAX).then_some(id)
+    }
+
+    /// One record per lake (D56); `outlet_vertex` is the face major node index
+    /// (`face (cells + 1)^2 + j (cells + 1) + i`) of the first vertex below the lake, and
+    /// [`PlanetAtlas::lake_outlet_dir`] gives its direction.
+    pub fn lake_table(&self) -> &[LakeRecord] {
+        &self.hydro.lakes
+    }
+
+    /// Unit direction of the outlet vertex of lake `id`, `None` without an outlet.
+    pub fn lake_outlet_dir(&self, id: u32) -> Option<DVec3> {
+        self.hydro
+            .lake_outlet_dirs
+            .get(id as usize)
+            .copied()
+            .filter(|d| d.length_squared() > 0.5)
+    }
+
+    /// Optical parameters of lake `id` (D57), derived from its catchment.
+    pub fn lake_optics(&self, id: u32) -> WaterOptics {
+        self.hydro
+            .lake_mix
+            .get(id as usize)
+            .map_or(WaterOptics::CLEAR, |m| m.optics())
+    }
+
+    /// The water mix of point `point` of river `river`.
+    pub fn river_water_mix(&self, river: usize, point: usize) -> WaterMix {
+        let h = &self.hydro;
+        match (h.river_offsets.get(river), h.river_offsets.get(river + 1)) {
+            (Some(&a), Some(&b)) if a as usize + point < b as usize => {
+                h.river_mix[a as usize + point]
+            }
+            _ => WaterMix::default(),
+        }
+    }
+
+    /// Optical parameters of point `point` of river `river` (D57): they change along the course
+    /// as the discharge and the slope do.
+    pub fn river_optics(&self, river: usize, point: usize) -> WaterOptics {
+        self.river_water_mix(river, point).optics()
+    }
+
+    /// Optical parameters of the open sea (D57).
+    pub fn sea_optics(&self) -> WaterOptics {
+        WaterOptics::SEA
     }
 
     /// Every river, indexed by [`RiverSegment::river`].
@@ -721,6 +938,39 @@ impl PlanetAtlas {
             min_elevation_m: min,
             max_elevation_m: max,
             biome_fractions: biomes.map(|c| c as f64 / total_f),
+        }
+    }
+
+    /// Summary of the hydrology channels, computed on each call.
+    pub fn hydro_stats(&self) -> HydroStats {
+        let identity = pyramid::NodeIdentity::new(self.cells);
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        let (mut sum, mut land) = (0.0f64, 0usize);
+        let mut order = 0u8;
+        for &slot in &identity.rep {
+            let k = identity.data_index(slot as usize);
+            let p = f64::from(self.hydro.precipitation.data[k]);
+            lo = lo.min(p);
+            hi = hi.max(p);
+            if self.elevation.data[k] > 0.0 {
+                sum += p;
+                land += 1;
+            }
+            order = order.max(self.hydro.strahler[k]);
+        }
+        HydroStats {
+            precipitation_min_m: lo,
+            precipitation_max_m: hi,
+            land_precipitation_mean_m: sum / land.max(1) as f64,
+            max_strahler: order,
+            lakes: self.hydro.lakes.len(),
+            lake_area_km2: self
+                .hydro
+                .lakes
+                .iter()
+                .map(|l| f64::from(l.area_m2))
+                .sum::<f64>()
+                / 1.0e6,
         }
     }
 

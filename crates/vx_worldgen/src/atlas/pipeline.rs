@@ -9,11 +9,14 @@ use vx_core::PlanetParams;
 
 #[cfg(test)]
 use super::FaceGrids;
+use super::climate::ClimateGrid;
 use super::drainage::{self, Surface, quantile_level};
 use super::erosion::{self, ErosionSettings};
 use super::graph::{NONE, SphereGraph};
 use super::placeholder;
-use super::{AtlasProgress, AtlasReport, AtlasStage, PlanetAtlas, plates, rivers};
+use super::{
+    AtlasProgress, AtlasReport, AtlasStage, HydroData, PlanetAtlas, hydrology, plates, rivers,
+};
 
 impl PlanetAtlas {
     /// [`PlanetAtlas::build`] with the wall time of every stage.
@@ -124,6 +127,26 @@ fn build(
         let sea_level = quantile_level(&raised, params.atlas.ocean_fraction);
         drop(raised);
         let mut h: Vec<f64> = fields.crust_m.iter().map(|c| c - sea_level).collect();
+        let climate_grid = ClimateGrid::new(cells);
+        let mut rain = |h: &[f64]| -> Vec<f64> {
+            // The land is scaled to `relief_m` as `finalise` does, so the orography is in
+            // the metres the final surface has.
+            let top = h.iter().copied().fold(0.0f64, f64::max);
+            let scale = if top > 0.0 { relief / top } else { 1.0 };
+            let metres: Vec<f32> = h
+                .iter()
+                .map(|&x| {
+                    if x > 0.0 {
+                        (x * scale) as f32
+                    } else {
+                        x as f32
+                    }
+                })
+                .collect();
+            let grid = graph.to_face_grids(&metres, 0.0, threads);
+            let p = climate_grid.precipitation_without_sources(&grid, params);
+            graph.vertex_values(&p).into_iter().map(f64::from).collect()
+        };
         erosion::erode(
             &graph,
             &mut h,
@@ -132,16 +155,18 @@ fn build(
                 steps: params.atlas.erosion_steps,
                 strength: params.atlas.erosion_strength,
                 relief_m: relief,
+                precipitation_share: params.atlas.precipitation_erosion,
             },
             threads,
             progress,
+            Some(&mut rain),
         );
         h
     };
     end_stage(AtlasStage::Erosion, &mut lap);
 
     progress.set(AtlasStage::Drainage, 0);
-    let (surface, rivers, roughness) = {
+    let (surface, rivers, river_vertices, roughness) = {
         profiling::scope!("atlas drainage");
         let mut eroded = eroded;
         for (h, s) in eroded.iter_mut().zip(&fields.subsidence_m) {
@@ -149,9 +174,9 @@ fn build(
         }
         let surface = drainage::finalise(&graph, eroded, params, seed, threads);
         progress.set(AtlasStage::Drainage, 50);
-        let rivers = rivers::trace(&graph, &surface, params);
+        let (rivers, river_vertices) = rivers::trace(&graph, &surface, params);
         let roughness = drainage::roughness(&graph, &surface, &fields.hardness, params, threads);
-        (surface, rivers, roughness)
+        (surface, rivers, river_vertices, roughness)
     };
     end_stage(AtlasStage::Drainage, &mut lap);
 
@@ -172,12 +197,77 @@ fn build(
     };
     end_stage(AtlasStage::Biomes, &mut lap);
 
+    progress.set(AtlasStage::Hydrology, 0);
+    let mut rivers = rivers;
+    let hydro = {
+        profiling::scope!("atlas hydrology");
+        let precipitation_m = graph.vertex_values(&climate.precipitation);
+        let temperature_c = graph.vertex_values(&climate.temperature);
+        let h = hydrology::compute(&hydrology::Inputs {
+            graph: &graph,
+            surface: &surface,
+            precipitation_m: &precipitation_m,
+            temperature_c: &temperature_c,
+            threshold_m2: rivers::threshold_m2(&graph, params),
+            params,
+        });
+        let mut river_mix = Vec::new();
+        let mut river_offsets = vec![0u32];
+        for (river, ids) in rivers.iter_mut().zip(&river_vertices) {
+            for (point, &v) in river.points.iter_mut().zip(ids) {
+                point.discharge_m3_s = h.discharge[v as usize] as f32;
+                river_mix.push(h.vertex_mix[v as usize]);
+            }
+            river_offsets.push(river_mix.len() as u32);
+        }
+        rivers::apply_hydraulic_geometry(&mut rivers, params);
+        let grid = |values: &[f32]| graph.to_face_grids(values, 0.0, threads);
+        let discharge: Vec<f32> = h.discharge.iter().map(|&q| q as f32).collect();
+        let lake_ids = graph.to_face_grids(
+            &h.lake_id
+                .iter()
+                .map(|&l| if l == NONE { -1.0 } else { l as f32 })
+                .collect::<Vec<f32>>(),
+            -1.0,
+            threads,
+        );
+        let strahler = graph.to_face_grids(
+            &h.strahler
+                .iter()
+                .map(|&o| f32::from(o))
+                .collect::<Vec<f32>>(),
+            0.0,
+            threads,
+        );
+        HydroData {
+            log_area: grid(&h.log_area),
+            flow_x: grid(&h.flow[0]),
+            flow_y: grid(&h.flow[1]),
+            flow_z: grid(&h.flow[2]),
+            slope: grid(&h.slope),
+            hand: grid(&h.hand),
+            precipitation: climate.precipitation.clone(),
+            discharge: grid(&discharge),
+            strahler: strahler.data.iter().map(|&o| o as u8).collect(),
+            lake_id: lake_ids
+                .data
+                .iter()
+                .map(|&l| if l < 0.0 { NONE } else { l as u32 })
+                .collect(),
+            lakes: h.lakes,
+            lake_outlet_dirs: h.lake_outlet_dirs,
+            lake_mix: h.lake_mix,
+            river_mix,
+            river_offsets,
+        }
+    };
+    end_stage(AtlasStage::Hydrology, &mut lap);
+
     progress.set(AtlasStage::Finishing, 0);
     let atlas = {
         profiling::scope!("atlas finish");
         let roughness = graph.to_face_grids(&to_f32(&roughness), 0.0, threads);
         let hardness = graph.to_face_grids(&to_f32(&fields.hardness), 0.0, threads);
-        let lakes = surface.lake_level_m.len();
         drop(surface);
         drop(graph);
         placeholder::finish(
@@ -194,7 +284,7 @@ fn build(
             climate.coast_distance,
             biome,
             rivers,
-            lakes,
+            hydro,
         )
     };
     end_stage(AtlasStage::Finishing, &mut lap);
@@ -270,8 +360,44 @@ mod tests {
             &atlas.temperature,
             &atlas.moisture,
             &atlas.coast_distance,
+            &atlas.hydro.log_area,
+            &atlas.hydro.flow_x,
+            &atlas.hydro.flow_y,
+            &atlas.hydro.flow_z,
+            &atlas.hydro.slope,
+            &atlas.hydro.hand,
+            &atlas.hydro.precipitation,
+            &atlas.hydro.discharge,
         ] {
             grid(g, &mut mix);
+        }
+        for &s in &atlas.hydro.strahler {
+            mix(u64::from(s));
+        }
+        for &l in &atlas.hydro.lake_id {
+            mix(u64::from(l));
+        }
+        for (l, (d, m)) in atlas.hydro.lakes.iter().zip(
+            atlas
+                .hydro
+                .lake_outlet_dirs
+                .iter()
+                .zip(&atlas.hydro.lake_mix),
+        ) {
+            mix(u64::from(l.level_m.to_bits()) << 32 | u64::from(l.area_m2.to_bits()));
+            mix(u64::from(l.inflow_m3_s.to_bits()) << 32 | u64::from(l.catchment_m2.to_bits()));
+            mix(u64::from(l.outlet_vertex) << 8 | l.kind as u64);
+            mix(d.x.to_bits() ^ d.y.to_bits().rotate_left(21) ^ d.z.to_bits().rotate_left(42));
+            mix(u64::from(m.sediment) << 24
+                | u64::from(m.glacial) << 16
+                | u64::from(m.tannin) << 8
+                | u64::from(m.algae));
+        }
+        for m in &atlas.hydro.river_mix {
+            mix(u64::from(m.sediment) << 24
+                | u64::from(m.glacial) << 16
+                | u64::from(m.tannin) << 8
+                | u64::from(m.algae));
         }
         for g in &atlas.elevation_mips {
             grid(g, &mut mix);
@@ -290,7 +416,7 @@ mod tests {
                 mix(p.dir.x.to_bits());
                 mix(p.dir.y.to_bits());
                 mix(p.dir.z.to_bits());
-                mix(u64::from(p.level_m.to_bits()));
+                mix(u64::from(p.level_m.to_bits()) << 32 | u64::from(p.discharge_m3_s.to_bits()));
                 mix(u64::from(p.width_m.to_bits()) << 32 | u64::from(p.depth_m.to_bits()));
             }
         }
@@ -329,6 +455,7 @@ mod tests {
         const PINNED: &[(u32, u64, u64)] = &[
             (3, 0x204a_6f12_e27f_18bf, 0x8b30_4943_d92a_c06b),
             (4, 0x700d_e561_eeb7_94b1, 0x8b30_4943_d92a_c06b),
+            (5, 0xe478_2c90_ee65_cd0e, 0x44f6_9f17_ee53_e79b),
         ];
         let built = fingerprint(&shared().0);
         let placeholder = fingerprint(&PlanetAtlas::placeholder(1, &params(64)));
@@ -341,6 +468,77 @@ mod tests {
             Some(&(ATLAS_VERSION, built, placeholder)),
             "the atlas output changed: bump ATLAS_VERSION and pin the new fingerprints"
         );
+    }
+
+    #[test]
+    fn the_hydrology_channels_are_consistent() {
+        let (atlas, _) = shared();
+        let h = &atlas.hydro;
+        assert_eq!(h.lakes.len(), atlas.lakes);
+        assert_eq!(h.lake_outlet_dirs.len(), atlas.lakes);
+        assert!(atlas.lakes > 0);
+        for g in [
+            &h.log_area,
+            &h.flow_x,
+            &h.slope,
+            &h.hand,
+            &h.precipitation,
+            &h.discharge,
+        ] {
+            assert!(g.data.iter().all(|x| x.is_finite()));
+        }
+        assert!(h.hand.interior().iter().all(|&x| x >= 0.0));
+        assert!(h.slope.interior().iter().all(|&x| x >= 0.0));
+        let precipitation = &h.precipitation.interior();
+        let (lo, hi) = precipitation
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        println!("precipitation {lo} to {hi} m");
+        assert!(lo > 0.0 && hi <= 1.3 * AtlasParams::default().precipitation_m as f32);
+        // Discharge never falls along a river, and is the sum of the rain upstream.
+        let mut points = 0;
+        for (i, river) in atlas.rivers.iter().enumerate() {
+            for pair in river.points.windows(2) {
+                assert!(
+                    pair[1].discharge_m3_s >= pair[0].discharge_m3_s * (1.0 - 1e-5),
+                    "river {i}"
+                );
+            }
+            assert!(river.points[0].discharge_m3_s > 0.0);
+            points += river.points.len();
+        }
+        assert_eq!(h.river_mix.len(), points);
+        assert_eq!(h.river_offsets.len(), atlas.rivers.len() + 1);
+        // A lake's outlet lies outside it and its inflow is at least its own rain.
+        for (id, lake) in h.lakes.iter().enumerate() {
+            assert!(lake.area_m2 > 0.0 && lake.catchment_m2 >= lake.area_m2);
+            assert!(lake.inflow_m3_s > 0.0, "lake {id}");
+            if let Some(dir) = atlas.lake_outlet_dir(id as u32) {
+                assert_ne!(atlas.lake_at(dir), Some(id as u32));
+            }
+        }
+        // Nodes of a lake carry its id and its water level.
+        let n = atlas.cells as i32;
+        let mut checked = 0;
+        for face in 0..6u8 {
+            for j in (0..=n).step_by(3) {
+                for i in (0..=n).step_by(3) {
+                    let k = atlas.elevation.index(face, i, j);
+                    let id = h.lake_id[k];
+                    if id != u32::MAX {
+                        let level = atlas.water_level.get(face, i, j);
+                        assert!((level - h.lakes[id as usize].level_m).abs() < 1e-3);
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+        // The stream network has orders and the trunk rivers are of higher order than sources.
+        let max_order = h.strahler.iter().copied().max().unwrap_or(0);
+        assert!(max_order >= 3, "{max_order}");
+        let hand_max = h.hand.interior().iter().copied().fold(0.0f32, f32::max);
+        assert!(hand_max > 100.0);
     }
 
     #[test]
@@ -395,8 +593,17 @@ mod tests {
             steps: p.atlas.erosion_steps,
             strength: p.atlas.erosion_strength,
             relief_m: p.atlas.relief_m,
+            precipitation_share: p.atlas.precipitation_erosion,
         };
-        erosion::erode(&graph, &mut h, &f, &settings, 3, &AtlasProgress::default());
+        erosion::erode(
+            &graph,
+            &mut h,
+            &f,
+            &settings,
+            3,
+            &AtlasProgress::default(),
+            None,
+        );
         let s = drainage::finalise(&graph, h, &p, 3, 3);
         let net = &s.network;
         let land: Vec<usize> = (0..graph.len()).filter(|&v| !s.sea[v]).collect();
@@ -425,7 +632,7 @@ mod tests {
             .sum();
         assert!((drained - land_area).abs() < 1e-6 * land_area);
 
-        let rivers = rivers::trace(&graph, &s, &p);
+        let (rivers, _) = rivers::trace(&graph, &s, &p);
         assert!(!rivers.is_empty());
         let threshold = rivers::threshold_m2(&graph, &p);
         for river in &rivers {
@@ -435,7 +642,6 @@ mod tests {
                     pair[1].level_m <= pair[0].level_m,
                     "river levels rise downstream"
                 );
-                assert!(pair[0].width_m > 0.0 && pair[0].depth_m > 0.0);
             }
             // The last point is the sea, a lake or a vertex continuing another river.
             let last = river.points.last().unwrap();
@@ -446,33 +652,102 @@ mod tests {
                 assert_eq!(last.level_m, 0.0);
             }
         }
-        // The width cap holds at both ends of its range and below the base width, and the depth
-        // stops growing with the width (a capped reach keeps the aspect ratio of the largest
-        // uncapped one).
-        let t = &p.terrain;
-        for cap_m in [
-            *TerrainParams::RIVER_WIDTH_RANGE_M.start(),
-            30.0,
-            t.river_width_cap_m,
-            *TerrainParams::RIVER_WIDTH_RANGE_M.end(),
+    }
+
+    /// The erosion at 64 cells: the surface after the solve for a precipitation share and a rain
+    /// source.
+    fn eroded(share: f64, rain: Option<erosion::RainFn<'_>>) -> Vec<f64> {
+        let mut p = params(64);
+        p.atlas.precipitation_erosion = share;
+        let graph = SphereGraph::new(64, p.radius_m(), 3, 3);
+        let plates = plates::assign_plates(&graph, 3, &p, 3);
+        let f = plates::crust_and_uplift(&graph, &plates, 3, &p, 3);
+        let sea_level = quantile_level(&f.crust_m, p.atlas.ocean_fraction);
+        let mut h: Vec<f64> = f.crust_m.iter().map(|c| c - sea_level).collect();
+        let settings = ErosionSettings {
+            steps: 48,
+            strength: p.atlas.erosion_strength,
+            relief_m: p.atlas.relief_m,
+            precipitation_share: share,
+        };
+        erosion::erode(
+            &graph,
+            &mut h,
+            &f,
+            &settings,
+            3,
+            &AtlasProgress::default(),
+            rain,
+        );
+        h
+    }
+
+    #[test]
+    fn a_zero_precipitation_share_is_the_uniform_rain_solve_bit_for_bit() {
+        let plain = eroded(0.0, None);
+        let mut never = |_: &[f64]| -> Vec<f64> { panic!("asked for rain at a share of 0") };
+        let with_source = eroded(0.0, Some(&mut never));
+        assert!(plain == with_source);
+        // A share over 0 with a rain source moves the surface; without a source it does not.
+        let mut asked = 0;
+        let mut rain = |h: &[f64]| -> Vec<f64> {
+            asked += 1;
+            // Wet where high: the ranges incise faster than the plains.
+            h.iter().map(|&x| 0.2 + x.max(0.0) / 1000.0).collect()
+        };
+        let wet = eroded(0.6, Some(&mut rain));
+        assert_eq!(
+            asked, 3,
+            "refreshed at a quarter, a half and three quarters"
+        );
+        assert!(wet != plain);
+        assert!(wet.iter().all(|x| x.is_finite()));
+        assert!(eroded(0.6, None) == plain);
+    }
+
+    #[test]
+    fn hydraulic_geometry_follows_the_discharge_and_the_caps() {
+        let mut p = params(64);
+        let mut rivers = vec![super::super::River {
+            points: [0.5f32, 1.3, 100.0, 1.0e4, 1.0e7]
+                .iter()
+                .map(|&q| super::super::RiverPoint {
+                    dir: DVec3::X,
+                    level_m: 0.0,
+                    discharge_m3_s: q,
+                    width_m: 0.0,
+                    depth_m: 0.0,
+                })
+                .collect(),
+        }];
+        for (cap_w, cap_d) in [
+            (
+                *TerrainParams::RIVER_WIDTH_RANGE_M.start(),
+                *TerrainParams::RIVER_DEPTH_RANGE_M.start(),
+            ),
+            (150.0, 25.0),
+            (
+                *TerrainParams::RIVER_WIDTH_RANGE_M.end(),
+                *TerrainParams::RIVER_DEPTH_RANGE_M.end(),
+            ),
         ] {
-            let mut q = p;
-            q.terrain.river_width_cap_m = cap_m;
-            let mut widest = 0.0f64;
-            for river in rivers::trace(&graph, &s, &q) {
-                for pt in &river.points {
-                    let (w, d) = (f64::from(pt.width_m), f64::from(pt.depth_m));
-                    assert!(w <= cap_m * (1.0 + 1e-6), "width {w} over the cap {cap_m}");
-                    assert!(
-                        d <= t.river_depth_m * (cap_m / t.river_width_m) * (1.0 + 1e-6),
-                        "depth {d} at the cap {cap_m}"
-                    );
-                    widest = widest.max(w);
-                }
+            p.terrain.river_width_cap_m = cap_w;
+            p.terrain.river_depth_cap_m = cap_d;
+            rivers::apply_hydraulic_geometry(&mut rivers, &p);
+            let pts = &rivers[0].points;
+            for pair in pts.windows(2) {
+                assert!(pair[1].width_m >= pair[0].width_m && pair[1].depth_m >= pair[0].depth_m);
             }
-            println!("cap {cap_m} m: widest river {widest} m");
-            if cap_m <= 30.0 {
-                assert!(widest >= 0.99 * cap_m.min(30.0), "the cap never bites");
+            for pt in pts {
+                assert!(f64::from(pt.width_m) <= cap_w * (1.0 + 1e-6));
+                assert!(f64::from(pt.depth_m) <= cap_d * (1.0 + 1e-6));
+            }
+            if cap_w == 150.0 {
+                assert!((f64::from(pts[1].width_m) - 4.0 * 1.3f64.sqrt()).abs() < 1e-4);
+                assert!((f64::from(pts[2].width_m) - 40.0).abs() < 1e-4);
+                assert!((f64::from(pts[2].depth_m) - 0.3 * 6.309_573_444_8).abs() < 1e-4);
+                assert_eq!(pts[4].width_m, 150.0);
+                assert_eq!(pts[4].depth_m, 25.0);
             }
         }
     }
@@ -480,7 +755,15 @@ mod tests {
     #[test]
     fn range_ends_build() {
         type Edit = fn(&mut AtlasParams);
-        let cases: [(&str, Edit); 13] = [
+        let cases: [(&str, Edit); 17] = [
+            ("dry", |a| {
+                a.precipitation_m = *AtlasParams::PRECIPITATION_RANGE_M.start()
+            }),
+            ("wet", |a| {
+                a.precipitation_m = *AtlasParams::PRECIPITATION_RANGE_M.end()
+            }),
+            ("uniform rain erosion", |a| a.precipitation_erosion = 0.0),
+            ("rain erosion only", |a| a.precipitation_erosion = 1.0),
             ("4 plates", |a| a.plate_count = 4),
             ("64 plates", |a| a.plate_count = 64),
             ("no ocean", |a| a.ocean_fraction = 0.0),
@@ -518,6 +801,52 @@ mod tests {
             let stats = PlanetAtlas::build(1, &p, 2, &AtlasProgress::default()).stats();
             println!("radius {radius_km} km: {stats:?}");
             assert!((stats.land_fraction - 0.38).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn the_river_geometry_ranges_build_and_bound_the_rivers() {
+        type Edit = fn(&mut TerrainParams);
+        let cases: [(&str, Edit); 6] = [
+            ("narrowest", |t| {
+                t.river_width_coeff = *TerrainParams::RIVER_WIDTH_COEFF_RANGE.start()
+            }),
+            ("widest", |t| {
+                t.river_width_coeff = *TerrainParams::RIVER_WIDTH_COEFF_RANGE.end()
+            }),
+            ("shallowest", |t| {
+                t.river_depth_coeff = *TerrainParams::RIVER_DEPTH_COEFF_RANGE.start()
+            }),
+            ("deepest", |t| {
+                t.river_depth_coeff = *TerrainParams::RIVER_DEPTH_COEFF_RANGE.end()
+            }),
+            ("least depth cap", |t| {
+                t.river_depth_cap_m = *TerrainParams::RIVER_DEPTH_RANGE_M.start()
+            }),
+            ("most depth cap", |t| {
+                t.river_depth_cap_m = *TerrainParams::RIVER_DEPTH_RANGE_M.end()
+            }),
+        ];
+        for (name, edit) in cases {
+            let mut p = params(64);
+            p.atlas.erosion_steps = 24;
+            edit(&mut p.terrain);
+            let atlas = PlanetAtlas::build(5, &p, 2, &AtlasProgress::default());
+            let t = &p.terrain;
+            let mut seen = 0;
+            for pt in atlas.rivers.iter().flat_map(|r| &r.points) {
+                assert!(pt.width_m.is_finite() && pt.depth_m.is_finite(), "{name}");
+                assert!(
+                    f64::from(pt.width_m) <= t.river_width_cap_m * (1.0 + 1e-6),
+                    "{name}"
+                );
+                assert!(
+                    f64::from(pt.depth_m) <= t.river_depth_cap_m * (1.0 + 1e-6),
+                    "{name}"
+                );
+                seen += 1;
+            }
+            assert!(seen > 0, "{name}");
         }
     }
 

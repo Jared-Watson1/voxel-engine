@@ -247,6 +247,16 @@ pub struct AtlasParams {
     /// (mid latitude peaks above about 2 km, equatorial peaks only above 5.5 km). Range
     /// [`AtlasParams::TEMPERATURE_RANGE_C`].
     pub snow_temperature_c: f64,
+    /// Annual precipitation in metres where the air is saturated and rises over a range (the
+    /// wettest windward slopes; a flat saturated coast receives 0.7 of it). Scales the whole
+    /// precipitation channel and so the discharge of every river (D51, D61). Design default 3.0.
+    /// Range [`AtlasParams::PRECIPITATION_RANGE_M`].
+    pub precipitation_m: f64,
+    /// Share of the stream power erodibility that follows the precipitation: the drainage area
+    /// each vertex erodes with is weighted by `(1 - s) + s P / mean P`, so wet ranges incise and
+    /// dry ranges stay steep (Braun and Willett 2013). 0 reproduces the uniform rain of
+    /// version 4. Design default 0.6. Range [`AtlasParams::UNIT_RANGE`].
+    pub precipitation_erosion: f64,
 }
 
 /// Atmosphere of one planet for the Hillaire sky (D8, D25), given as zenith optical depths and
@@ -341,18 +351,27 @@ pub struct TerrainParams {
     /// Slopes steeper than this (rise over run) are bare rock. Design default 0.6 (about 31
     /// degrees, about 3 % of the M2 surface). Range [`TerrainParams::ROCK_SLOPE_RANGE`].
     pub rock_slope: f64,
-    /// Width of a river where its drainage area equals `AtlasParams::river_area_km2`; it grows
-    /// with the square root of the area. Design default 60.0.
-    /// Range [`TerrainParams::RIVER_WIDTH_RANGE_M`].
-    pub river_width_m: f64,
-    /// Largest width a river reaches however large its basin; the depth of a capped reach is
-    /// capped in proportion (the width over this cap) so a capped river does not become a
-    /// trench. Scales with the radius like `river_width_m`. Design default 150.0.
-    /// Range [`TerrainParams::RIVER_WIDTH_RANGE_M`].
+    /// Hydraulic geometry of D53: a river of discharge `Q` m^3/s is `river_width_coeff * Q^0.5`
+    /// metres wide (Leopold and Maddock 1953; their `k` is 3 to 4.75 in metric units). The
+    /// width is a length over the surface and discharge scales with the area, so the coefficient
+    /// needs no scaling with the radius. Design default 4.0, so a river at the 40 km^2
+    /// threshold (about 1.3 m^3/s at 1 m of rain a year) is 4.6 m wide. Range
+    /// [`TerrainParams::RIVER_WIDTH_COEFF_RANGE`].
+    pub river_width_coeff: f64,
+    /// Largest width a river reaches however large its discharge; the depth of a capped reach
+    /// is capped in proportion so a capped river does not become a trench. Scales with the
+    /// radius. Design default 150.0. Range [`TerrainParams::RIVER_WIDTH_RANGE_M`].
     pub river_width_cap_m: f64,
-    /// Channel depth of a river at the same reference area, growing likewise. Design default 6.0.
-    /// Range [`TerrainParams::RIVER_DEPTH_RANGE_M`].
-    pub river_depth_m: f64,
+    /// Channel depth `river_depth_coeff * Q^0.4` metres (D53, `c` after Leopold and Maddock
+    /// 1953, about 0.2 to 0.3). Divided by the fourth root of the radius ratio under a
+    /// radius override so the depth keeps pace with the relief (which scales with the square
+    /// root of the radius) while the discharge scales with its square. Design default 0.3, so
+    /// a threshold stream is 0.3 m deep and a 100 m^3/s river 1.9 m. Range
+    /// [`TerrainParams::RIVER_DEPTH_COEFF_RANGE`].
+    pub river_depth_coeff: f64,
+    /// Deepest channel of any river. Scales with the square root of the radius like the relief.
+    /// Design default 25.0. Range [`TerrainParams::RIVER_DEPTH_RANGE_M`].
+    pub river_depth_cap_m: f64,
     /// Width of the carved valley over the river's width. Design default 8.0. The range starts
     /// at 2 so the valley always reaches past the water strip's widest edge (1.3 half widths with
     /// the bank shift of D50) and keeps a fade band to the natural ground; under that the carve
@@ -634,11 +653,15 @@ impl Default for AtlasParams {
             lapse_rate_c_per_km: 6.5,
             moisture_range_km: 800.0,
             snow_temperature_c: -6.0,
+            precipitation_m: 3.0,
+            precipitation_erosion: 0.6,
         }
     }
 }
 
 impl AtlasParams {
+    /// Supported range of `precipitation_m`.
+    pub const PRECIPITATION_RANGE_M: RangeInclusive<f64> = 0.1..=20.0;
     /// Supported range of `cells_per_face`.
     pub const CELLS_PER_FACE_RANGE: RangeInclusive<u32> = 64..=2048;
     /// Supported range of `plate_count`.
@@ -725,6 +748,16 @@ impl AtlasParams {
             "atlas.snow_temperature_c",
             self.snow_temperature_c,
             &Self::TEMPERATURE_RANGE_C,
+        )?;
+        check(
+            "atlas.precipitation_m",
+            self.precipitation_m,
+            &Self::PRECIPITATION_RANGE_M,
+        )?;
+        check(
+            "atlas.precipitation_erosion",
+            self.precipitation_erosion,
+            &Self::UNIT_RANGE,
         )
     }
 }
@@ -753,8 +786,8 @@ impl Default for AtmosphereParams {
 impl Default for TerrainParams {
     /// Design defaults for the 600 km M3 planet (D30, D32): shape noise of up to 500 m over 6 km
     /// wavelengths in eight octaves on rough ground and 40 m on plains, pale rock outcrops on slopes steeper than
-    /// 0.6 (the Lay of the Land reference), 3 m beaches, rivers 60 m wide and 6 m deep at the
-    /// reference drainage area in valleys eight times their width.
+    /// 0.6 (the Lay of the Land reference), 3 m beaches, rivers 4.6 m wide and 0.3 m deep at the
+    /// threshold discharge (growing with its square root and the 0.4 power) in valleys eight times their width.
     fn default() -> Self {
         Self {
             relief_noise_m: 500.0,
@@ -767,9 +800,10 @@ impl Default for TerrainParams {
             grass_depth_m: 1.5,
             soil_depth_m: 4.0,
             rock_slope: 0.6,
-            river_width_m: 60.0,
+            river_width_coeff: 4.0,
             river_width_cap_m: 150.0,
-            river_depth_m: 6.0,
+            river_depth_coeff: 0.3,
+            river_depth_cap_m: 25.0,
             valley_width_factor: 8.0,
             biome_band_c: 1.0,
             biome_band_moisture: 0.03,
@@ -806,10 +840,14 @@ impl TerrainParams {
     pub const SOIL_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=64.0;
     /// Supported range of `rock_slope`.
     pub const ROCK_SLOPE_RANGE: RangeInclusive<f64> = 0.1..=10.0;
-    /// Supported range of `river_width_m`.
+    /// Supported range of `river_width_cap_m`.
     pub const RIVER_WIDTH_RANGE_M: RangeInclusive<f64> = 1.0..=2000.0;
-    /// Supported range of `river_depth_m`.
-    pub const RIVER_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=200.0;
+    /// Supported range of `river_width_coeff`.
+    pub const RIVER_WIDTH_COEFF_RANGE: RangeInclusive<f64> = 0.5..=20.0;
+    /// Supported range of `river_depth_coeff`.
+    pub const RIVER_DEPTH_COEFF_RANGE: RangeInclusive<f64> = 0.02..=3.0;
+    /// Supported range of `river_depth_cap_m`.
+    pub const RIVER_DEPTH_RANGE_M: RangeInclusive<f64> = 0.1..=500.0;
     /// Supported range of `valley_width_factor`.
     pub const VALLEY_WIDTH_FACTOR_RANGE: RangeInclusive<f64> = 2.0..=100.0;
     /// Supported range of `biome_band_c`; 0 keeps the hard border.
@@ -890,9 +928,9 @@ impl TerrainParams {
             &Self::ROCK_SLOPE_RANGE,
         )?;
         check(
-            "terrain.river_width_m",
-            self.river_width_m,
-            &Self::RIVER_WIDTH_RANGE_M,
+            "terrain.river_width_coeff",
+            self.river_width_coeff,
+            &Self::RIVER_WIDTH_COEFF_RANGE,
         )?;
         check(
             "terrain.river_width_cap_m",
@@ -900,8 +938,13 @@ impl TerrainParams {
             &Self::RIVER_WIDTH_RANGE_M,
         )?;
         check(
-            "terrain.river_depth_m",
-            self.river_depth_m,
+            "terrain.river_depth_coeff",
+            self.river_depth_coeff,
+            &Self::RIVER_DEPTH_COEFF_RANGE,
+        )?;
+        check(
+            "terrain.river_depth_cap_m",
+            self.river_depth_cap_m,
             &Self::RIVER_DEPTH_RANGE_M,
         )?;
         check(
@@ -993,14 +1036,17 @@ impl PlanetParams {
             &AtlasParams::MOISTURE_RANGE_RANGE_KM,
         );
         let t = &mut out.terrain;
-        t.river_width_m = clamp(t.river_width_m * ratio, &TerrainParams::RIVER_WIDTH_RANGE_M);
         t.river_width_cap_m = clamp(
             t.river_width_cap_m * ratio,
             &TerrainParams::RIVER_WIDTH_RANGE_M,
         );
-        t.river_depth_m = clamp(
-            t.river_depth_m * height,
+        t.river_depth_cap_m = clamp(
+            t.river_depth_cap_m * height,
             &TerrainParams::RIVER_DEPTH_RANGE_M,
+        );
+        t.river_depth_coeff = clamp(
+            t.river_depth_coeff / ratio.sqrt().sqrt(),
+            &TerrainParams::RIVER_DEPTH_COEFF_RANGE,
         );
         t.relief_noise_m = clamp(t.relief_noise_m * height, &TerrainParams::AMPLITUDE_RANGE_M);
         t.wavelength_m = clamp(t.wavelength_m * height, &TerrainParams::WAVELENGTH_RANGE_M);
@@ -1434,9 +1480,10 @@ mod tests {
         assert!((p.terrain.wavelength_m - 6000.0 * height).abs() < 1e-9);
         assert!((p.atlas.river_area_km2 - 40.0 / 3600.0).abs() < 1e-9);
         assert!((p.atlas.moisture_range_km - 800.0 / 60.0).abs() < 1e-9);
-        assert!((p.terrain.river_width_m - 60.0 / 60.0).abs() < 1e-9);
+        assert_eq!(p.terrain.river_width_coeff, 4.0);
         assert!((p.terrain.river_width_cap_m - 150.0 / 60.0).abs() < 1e-9);
-        assert!((p.terrain.river_depth_m - 6.0 * height).abs() < 1e-9);
+        assert!((p.terrain.river_depth_cap_m - 25.0 * height).abs() < 1e-9);
+        assert!((p.terrain.river_depth_coeff - 0.3 * 60.0f64.sqrt().sqrt()).abs() < 1e-9);
         let same = PlanetParams::default().with_radius_km(600.0);
         assert_eq!(same, PlanetParams::default());
         PlanetParams::default()
@@ -1762,9 +1809,10 @@ mod tests {
             ("grass_depth_m", TerrainParams::SOIL_DEPTH_RANGE_M),
             ("soil_depth_m", TerrainParams::SOIL_DEPTH_RANGE_M),
             ("rock_slope", TerrainParams::ROCK_SLOPE_RANGE),
-            ("river_width_m", TerrainParams::RIVER_WIDTH_RANGE_M),
+            ("river_width_coeff", TerrainParams::RIVER_WIDTH_COEFF_RANGE),
             ("river_width_cap_m", TerrainParams::RIVER_WIDTH_RANGE_M),
-            ("river_depth_m", TerrainParams::RIVER_DEPTH_RANGE_M),
+            ("river_depth_coeff", TerrainParams::RIVER_DEPTH_COEFF_RANGE),
+            ("river_depth_cap_m", TerrainParams::RIVER_DEPTH_RANGE_M),
             (
                 "valley_width_factor",
                 TerrainParams::VALLEY_WIDTH_FACTOR_RANGE,
@@ -1789,6 +1837,8 @@ mod tests {
             ),
             ("moisture_range_km", AtlasParams::MOISTURE_RANGE_RANGE_KM),
             ("snow_temperature_c", AtlasParams::TEMPERATURE_RANGE_C),
+            ("precipitation_m", AtlasParams::PRECIPITATION_RANGE_M),
+            ("precipitation_erosion", AtlasParams::UNIT_RANGE),
         ] {
             for v in [*range.start(), *range.end()] {
                 planet(&format!("(atlas: ({field}: {v:?}))"))

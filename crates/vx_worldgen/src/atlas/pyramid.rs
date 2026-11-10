@@ -1005,6 +1005,7 @@ mod tests {
                 .map(|k| RiverPoint {
                     dir: DVec3::new(1.0, 0.0, -(k as f64) * step).normalize(),
                     level_m: 100.0 - k as f32,
+                    discharge_m3_s: 0.0,
                     width_m,
                     depth_m,
                 })

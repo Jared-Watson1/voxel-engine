@@ -10,27 +10,29 @@ use vx_core::PlanetParams;
 
 use super::drainage::Surface;
 use super::graph::{NONE, SphereGraph};
+use super::hydrology::pow_det;
 use super::{River, RiverPoint};
 
 /// A river needs the drainage of at least this many mean vertex areas, so on a coarse grid (where
 /// one vertex already exceeds `river_area_km2`) a single hilltop vertex is not a river.
 const MIN_RIVER_VERTICES: f64 = 2.5;
-/// The channel depth grows like the width up to this multiple of `river_depth_m` (the square root
-/// of the largest basins would give channels of hundreds of metres).
-const DEPTH_GROWTH_MAX: f64 = 8.0;
-
 /// Drainage area in square metres at which a vertex becomes a river.
 pub(crate) fn threshold_m2(graph: &SphereGraph, params: &PlanetParams) -> f64 {
     let mean = graph.area_m2.iter().sum::<f64>() / graph.len() as f64;
     (params.atlas.river_area_km2 * 1.0e6).max(MIN_RIVER_VERTICES * mean)
 }
 
-pub(crate) fn trace(graph: &SphereGraph, surface: &Surface, params: &PlanetParams) -> Vec<River> {
+/// The rivers of the final surface and, per river point, the graph vertex it stands for (a
+/// last point that continues past the river repeats the vertex before it), so the hydrology can
+/// fill in what depends on the discharge.
+pub(crate) fn trace(
+    graph: &SphereGraph,
+    surface: &Surface,
+    params: &PlanetParams,
+) -> (Vec<River>, Vec<Vec<u32>>) {
     let count = graph.len();
     let net = &surface.network;
     let threshold = threshold_m2(graph, params);
-    let reference_m2 = params.atlas.river_area_km2 * 1.0e6;
-    let terrain = &params.terrain;
     let is_river: Vec<bool> = (0..count)
         .map(|v| !surface.sea[v] && surface.lake[v] == NONE && net.area_m2[v] >= threshold)
         .collect();
@@ -49,36 +51,26 @@ pub(crate) fn trace(graph: &SphereGraph, surface: &Surface, params: &PlanetParam
         }
         main_donor[v] = best;
     }
-    let size = |area: f64| -> (f32, f32) {
-        // Width and depth stop growing together once the width reaches its cap, so a capped
-        // reach keeps the aspect ratio of the largest uncapped one instead of becoming a trench.
-        let growth = (area / reference_m2)
-            .max(0.0)
-            .sqrt()
-            .min((terrain.river_width_cap_m / terrain.river_width_m).max(0.0));
-        (
-            (terrain.river_width_m * growth) as f32,
-            (terrain.river_depth_m * growth.min(DEPTH_GROWTH_MAX)) as f32,
-        )
-    };
-
     let mut rivers = Vec::new();
+    let mut vertices: Vec<Vec<u32>> = Vec::new();
     for source in 0..count {
         if !is_river[source] || main_donor[source] != NONE {
             continue;
         }
         let mut points: Vec<RiverPoint> = Vec::new();
+        let mut ids: Vec<u32> = Vec::new();
         let mut v = source;
         let mut level = f32::MAX;
         loop {
-            let (width_m, depth_m) = size(net.area_m2[v]);
             level = level.min(surface.fill[v] as f32);
             points.push(RiverPoint {
                 dir: graph.dirs[v],
                 level_m: level,
-                width_m,
-                depth_m,
+                discharge_m3_s: 0.0,
+                width_m: 0.0,
+                depth_m: 0.0,
             });
+            ids.push(v as u32);
             let r = net.receiver[v];
             if r == NONE {
                 break;
@@ -100,13 +92,29 @@ pub(crate) fn trace(graph: &SphereGraph, surface: &Surface, params: &PlanetParam
                     level_m: end.min(last.level_m),
                     ..last
                 });
+                ids.push(v as u32);
                 break;
             }
             v = r;
         }
         if points.len() >= 2 {
             rivers.push(River { points });
+            vertices.push(ids);
         }
     }
-    rivers
+    (rivers, vertices)
+}
+
+/// Sets the width and depth of every point from its discharge (D53, Leopold and Maddock 1953):
+/// `w = river_width_coeff Q^0.5` capped at `river_width_cap_m`, `d = river_depth_coeff Q^0.4`
+/// capped at `river_depth_cap_m`.
+pub(crate) fn apply_hydraulic_geometry(rivers: &mut [River], params: &PlanetParams) {
+    let t = &params.terrain;
+    for river in rivers {
+        for p in &mut river.points {
+            let q = f64::from(p.discharge_m3_s);
+            p.width_m = (t.river_width_coeff * q.sqrt()).min(t.river_width_cap_m) as f32;
+            p.depth_m = (t.river_depth_coeff * pow_det(q, 0.4)).min(t.river_depth_cap_m) as f32;
+        }
+    }
 }

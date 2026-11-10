@@ -33,9 +33,10 @@ use crate::seed::splitmix64;
 
 use super::pyramid::{BoundsLevel, BoundsPyramid, FaceGrids};
 use super::{
-    ATLAS_VERSION, AtlasKey, AtlasProgress, AtlasReport, AtlasStage, PlanetAtlas, River,
+    ATLAS_VERSION, AtlasKey, AtlasProgress, AtlasReport, AtlasStage, HydroData, PlanetAtlas, River,
     RiverPoint, RiverSegment,
 };
+use crate::hydro::{LakeRecord, LakeType, WaterMix};
 
 const _: () = assert!(
     cfg!(target_endian = "little"),
@@ -68,6 +69,20 @@ const ID_RIVER_DEPTHS: u32 = 132;
 const ID_CELL_OFFSETS: u32 = 133;
 const ID_CELL_SEGMENTS: u32 = 134;
 const ID_WATER_LAYERS: u32 = 135;
+const ID_LOG_AREA: u32 = 136;
+const ID_FLOW_X: u32 = 137;
+const ID_FLOW_Y: u32 = 138;
+const ID_FLOW_Z: u32 = 139;
+const ID_SLOPE: u32 = 140;
+const ID_HAND: u32 = 141;
+const ID_PRECIPITATION: u32 = 142;
+const ID_DISCHARGE: u32 = 143;
+const ID_STRAHLER: u32 = 144;
+const ID_LAKE_ID: u32 = 145;
+const ID_LAKES: u32 = 146;
+const ID_LAKE_DIRS: u32 = 147;
+const ID_RIVER_DISCHARGE: u32 = 148;
+const ID_RIVER_MIX: u32 = 149;
 
 /// Hashes the seed, the version and the bit patterns of every parameter the atlas reads.
 pub(crate) fn cache_key(seed: u64, params: &PlanetParams) -> AtlasKey {
@@ -91,13 +106,16 @@ pub(crate) fn cache_key(seed: u64, params: &PlanetParams) -> AtlasKey {
     mix(f(a.lapse_rate_c_per_km));
     mix(f(a.moisture_range_km));
     mix(f(a.snow_temperature_c));
+    mix(f(a.precipitation_m));
+    mix(f(a.precipitation_erosion));
     let t = &params.terrain;
     mix(f(t.relief_noise_m));
     mix(f(t.plains_roughness));
     mix(f(t.detail_amplitude_m));
-    mix(f(t.river_width_m));
+    mix(f(t.river_width_coeff));
     mix(f(t.river_width_cap_m));
-    mix(f(t.river_depth_m));
+    mix(f(t.river_depth_coeff));
+    mix(f(t.river_depth_cap_m));
     mix(f(t.valley_width_factor));
     AtlasKey(h)
 }
@@ -218,6 +236,22 @@ fn owned_blob<T: Pod>(id: u32, data: &[T]) -> Blob<'static> {
     }
 }
 
+fn pack_mix(m: WaterMix) -> u32 {
+    u32::from(m.sediment)
+        | u32::from(m.glacial) << 8
+        | u32::from(m.tannin) << 16
+        | u32::from(m.algae) << 24
+}
+
+fn unpack_mix(v: u32) -> WaterMix {
+    WaterMix {
+        sediment: v as u8,
+        glacial: (v >> 8) as u8,
+        tannin: (v >> 16) as u8,
+        algae: (v >> 24) as u8,
+    }
+}
+
 fn align8(v: u64) -> u64 {
     v.div_ceil(8) * 8
 }
@@ -253,6 +287,7 @@ pub(crate) fn write_to(atlas: &PlanetAtlas, writer: &mut impl Write) -> io::Resu
     let mut levels: Vec<f32> = Vec::with_capacity(river_points);
     let mut widths: Vec<f32> = Vec::with_capacity(river_points);
     let mut depths: Vec<f32> = Vec::with_capacity(river_points);
+    let mut river_discharge: Vec<f32> = Vec::with_capacity(river_points);
     river_offsets.push(0);
     for river in &atlas.rivers {
         for p in &river.points {
@@ -260,6 +295,7 @@ pub(crate) fn write_to(atlas: &PlanetAtlas, writer: &mut impl Write) -> io::Resu
             levels.push(p.level_m);
             widths.push(p.width_m);
             depths.push(p.depth_m);
+            river_discharge.push(p.discharge_m3_s);
         }
         river_offsets.push(levels.len() as u32);
     }
@@ -294,6 +330,48 @@ pub(crate) fn write_to(atlas: &PlanetAtlas, writer: &mut impl Write) -> io::Resu
     blobs.push(blob(ID_CELL_OFFSETS, &atlas.river_cell_offsets));
     blobs.push(owned_blob(ID_CELL_SEGMENTS, &segments));
     blobs.push(blob(ID_WATER_LAYERS, &atlas.water_level_layers));
+    let hy = &atlas.hydro;
+    for (id, grid) in [
+        (ID_LOG_AREA, &hy.log_area),
+        (ID_FLOW_X, &hy.flow_x),
+        (ID_FLOW_Y, &hy.flow_y),
+        (ID_FLOW_Z, &hy.flow_z),
+        (ID_SLOPE, &hy.slope),
+        (ID_HAND, &hy.hand),
+        (ID_PRECIPITATION, &hy.precipitation),
+        (ID_DISCHARGE, &hy.discharge),
+    ] {
+        blobs.push(blob(id, &grid.data));
+    }
+    blobs.push(blob(ID_STRAHLER, &hy.strahler));
+    blobs.push(blob(ID_LAKE_ID, &hy.lake_id));
+    let lake_rows: Vec<[u32; 8]> = hy
+        .lakes
+        .iter()
+        .zip(&hy.lake_mix)
+        .map(|(l, m)| {
+            [
+                l.level_m.to_bits(),
+                l.area_m2.to_bits(),
+                l.outlet_vertex,
+                l.inflow_m3_s.to_bits(),
+                l.catchment_m2.to_bits(),
+                l.kind as u32,
+                pack_mix(*m),
+                0,
+            ]
+        })
+        .collect();
+    blobs.push(owned_blob(ID_LAKES, &lake_rows));
+    let lake_dirs: Vec<f64> = hy
+        .lake_outlet_dirs
+        .iter()
+        .flat_map(|d| d.to_array())
+        .collect();
+    blobs.push(owned_blob(ID_LAKE_DIRS, &lake_dirs));
+    blobs.push(owned_blob(ID_RIVER_DISCHARGE, &river_discharge));
+    let river_mix: Vec<u32> = hy.river_mix.iter().map(|m| pack_mix(*m)).collect();
+    blobs.push(owned_blob(ID_RIVER_MIX, &river_mix));
 
     let mut header = Vec::with_capacity(HEADER_BYTES + ENTRY_BYTES * blobs.len());
     header.extend_from_slice(&MAGIC);
@@ -356,8 +434,12 @@ fn expected(id: u32, cells: u32, mips: &[u32], bounds: &[u32]) -> Option<(u32, O
     let grid = Some(grid_len(cells));
     match id {
         ID_ELEVATION | ID_WATER_LEVEL | ID_ROUGHNESS | ID_HARDNESS | ID_TEMPERATURE
-        | ID_MOISTURE | ID_COAST_DISTANCE => Some((4, grid)),
-        ID_BIOME => Some((1, grid)),
+        | ID_MOISTURE | ID_COAST_DISTANCE | ID_LOG_AREA | ID_FLOW_X | ID_FLOW_Y | ID_FLOW_Z
+        | ID_SLOPE | ID_HAND | ID_PRECIPITATION | ID_DISCHARGE | ID_LAKE_ID => Some((4, grid)),
+        ID_BIOME | ID_STRAHLER => Some((1, grid)),
+        ID_LAKES => Some((32, None)),
+        ID_LAKE_DIRS => Some((8, None)),
+        ID_RIVER_DISCHARGE | ID_RIVER_MIX => Some((4, None)),
         ID_RIVER_OFFSETS | ID_RIVER_LEVELS | ID_RIVER_WIDTHS | ID_RIVER_DEPTHS
         | ID_CELL_OFFSETS => Some((4, None)),
         ID_RIVER_DIRS => Some((8, None)),
@@ -379,6 +461,7 @@ enum Loaded {
     F64(Vec<f64>),
     U8(Vec<u8>),
     U32(Vec<u32>),
+    Lakes(Vec<[u32; 8]>),
     Pairs(Vec<[u32; 2]>),
 }
 
@@ -462,9 +545,12 @@ pub(crate) fn read_from(reader: &mut impl Read, expected_key: AtlasKey) -> io::R
         let count = usize::try_from(count).map_err(|_| invalid("channel too large"))?;
         let data = match (id, size) {
             (ID_CELL_SEGMENTS, _) => Loaded::Pairs(read_pod(&mut r, count)?),
-            (ID_RIVER_DIRS, _) => Loaded::F64(read_pod(&mut r, count)?),
-            (ID_BIOME, _) => Loaded::U8(read_pod(&mut r, count)?),
-            (ID_RIVER_OFFSETS | ID_CELL_OFFSETS, _) => Loaded::U32(read_pod(&mut r, count)?),
+            (ID_RIVER_DIRS | ID_LAKE_DIRS, _) => Loaded::F64(read_pod(&mut r, count)?),
+            (ID_LAKES, _) => Loaded::Lakes(read_pod(&mut r, count)?),
+            (ID_BIOME | ID_STRAHLER, _) => Loaded::U8(read_pod(&mut r, count)?),
+            (ID_RIVER_OFFSETS | ID_CELL_OFFSETS | ID_LAKE_ID | ID_RIVER_MIX, _) => {
+                Loaded::U32(read_pod(&mut r, count)?)
+            }
             _ => Loaded::F32(read_pod(&mut r, count)?),
         };
         pos = offset + (count as u64) * u64::from(size);
@@ -510,6 +596,7 @@ pub(crate) fn read_from(reader: &mut impl Read, expected_key: AtlasKey) -> io::R
     let levels_m = take_f32(&mut loaded, ID_RIVER_LEVELS)?;
     let widths_m = take_f32(&mut loaded, ID_RIVER_WIDTHS)?;
     let depths_m = take_f32(&mut loaded, ID_RIVER_DEPTHS)?;
+    let discharges = take_f32(&mut loaded, ID_RIVER_DISCHARGE)?;
     let Some(Loaded::U32(cell_offsets)) = loaded.remove(&ID_CELL_OFFSETS) else {
         return Err(missing(ID_CELL_OFFSETS));
     };
@@ -524,6 +611,7 @@ pub(crate) fn read_from(reader: &mut impl Read, expected_key: AtlasKey) -> io::R
         || dirs.len() != 3 * points
         || widths_m.len() != points
         || depths_m.len() != points
+        || discharges.len() != points
     {
         return Err(invalid("atlas file with inconsistent rivers"));
     }
@@ -534,6 +622,7 @@ pub(crate) fn read_from(reader: &mut impl Read, expected_key: AtlasKey) -> io::R
                 .map(|k| RiverPoint {
                     dir: DVec3::new(dirs[3 * k], dirs[3 * k + 1], dirs[3 * k + 2]),
                     level_m: levels_m[k],
+                    discharge_m3_s: discharges[k],
                     width_m: widths_m[k],
                     depth_m: depths_m[k],
                 })
@@ -557,10 +646,12 @@ pub(crate) fn read_from(reader: &mut impl Read, expected_key: AtlasKey) -> io::R
         return Err(invalid("atlas file with inconsistent river lists"));
     }
 
+    let hydro = read_hydro(&mut loaded, cells, lakes, &river_offsets)?;
     Ok(PlanetAtlas {
         key,
         radius_m,
         cells,
+        hydro,
         water_level: take_grid(&mut loaded, ID_WATER_LEVEL, cells)?,
         roughness: take_grid(&mut loaded, ID_ROUGHNESS, cells)?,
         hardness: take_grid(&mut loaded, ID_HARDNESS, cells)?,
@@ -579,6 +670,87 @@ pub(crate) fn read_from(reader: &mut impl Read, expected_key: AtlasKey) -> io::R
             .collect(),
         lakes: usize::try_from(lakes).map_err(|_| invalid("lake count too large"))?,
         water_level_layers: take_f32(&mut loaded, ID_WATER_LAYERS)?,
+    })
+}
+
+fn read_hydro(
+    loaded: &mut std::collections::BTreeMap<u32, Loaded>,
+    cells: u32,
+    lake_count: u64,
+    river_offsets: &[u32],
+) -> io::Result<HydroData> {
+    let mut grid = |id: u32| match loaded.remove(&id) {
+        Some(Loaded::F32(data)) => Ok(FaceGrids { cells, data }),
+        _ => Err(missing(id)),
+    };
+    let log_area = grid(ID_LOG_AREA)?;
+    let flow_x = grid(ID_FLOW_X)?;
+    let flow_y = grid(ID_FLOW_Y)?;
+    let flow_z = grid(ID_FLOW_Z)?;
+    let slope = grid(ID_SLOPE)?;
+    let hand = grid(ID_HAND)?;
+    let precipitation = grid(ID_PRECIPITATION)?;
+    let discharge = grid(ID_DISCHARGE)?;
+    let Some(Loaded::U8(strahler)) = loaded.remove(&ID_STRAHLER) else {
+        return Err(missing(ID_STRAHLER));
+    };
+    let Some(Loaded::U32(lake_id)) = loaded.remove(&ID_LAKE_ID) else {
+        return Err(missing(ID_LAKE_ID));
+    };
+    let Some(Loaded::Lakes(rows)) = loaded.remove(&ID_LAKES) else {
+        return Err(missing(ID_LAKES));
+    };
+    let Some(Loaded::F64(dirs)) = loaded.remove(&ID_LAKE_DIRS) else {
+        return Err(missing(ID_LAKE_DIRS));
+    };
+    let Some(Loaded::U32(river_mix)) = loaded.remove(&ID_RIVER_MIX) else {
+        return Err(missing(ID_RIVER_MIX));
+    };
+    if rows.len() as u64 != lake_count
+        || dirs.len() != 3 * rows.len()
+        || lake_id
+            .iter()
+            .any(|&l| l != u32::MAX && l as usize >= rows.len())
+        || river_offsets.last().map(|&v| v as usize) != Some(river_mix.len())
+    {
+        return Err(invalid("atlas file with an inconsistent lake table"));
+    }
+    let mut lakes = Vec::with_capacity(rows.len());
+    let mut lake_mix = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let kind = u8::try_from(row[5])
+            .ok()
+            .and_then(LakeType::from_index)
+            .ok_or_else(|| invalid("atlas file with an unknown lake type"))?;
+        lakes.push(LakeRecord {
+            level_m: f32::from_bits(row[0]),
+            area_m2: f32::from_bits(row[1]),
+            outlet_vertex: row[2],
+            inflow_m3_s: f32::from_bits(row[3]),
+            catchment_m2: f32::from_bits(row[4]),
+            kind,
+        });
+        lake_mix.push(unpack_mix(row[6]));
+    }
+    Ok(HydroData {
+        log_area,
+        flow_x,
+        flow_y,
+        flow_z,
+        slope,
+        hand,
+        precipitation,
+        discharge,
+        strahler,
+        lake_id,
+        lakes,
+        lake_outlet_dirs: dirs
+            .chunks_exact(3)
+            .map(|d| DVec3::new(d[0], d[1], d[2]))
+            .collect(),
+        lake_mix,
+        river_mix: river_mix.into_iter().map(unpack_mix).collect(),
+        river_offsets: river_offsets.to_vec(),
     })
 }
 
@@ -726,6 +898,7 @@ mod tests {
                 .map(|k| RiverPoint {
                     dir: DVec3::new(1.0, 0.02 * k as f64, -0.1).normalize(),
                     level_m: 50.0 - k as f32,
+                    discharge_m3_s: 0.0,
                     width_m: 80.0 + k as f32,
                     depth_m: 4.0,
                 })
@@ -745,7 +918,30 @@ mod tests {
             base.coast_distance.clone(),
             base.biome.clone(),
             vec![river.clone(), river],
-            3,
+            {
+                let mut hydro = HydroData::empty(base.cells);
+                hydro.lakes = (0..3)
+                    .map(|k| LakeRecord {
+                        level_m: 10.0 * k as f32,
+                        area_m2: 1.0e6,
+                        outlet_vertex: if k == 1 { u32::MAX } else { 7 },
+                        inflow_m3_s: 2.5,
+                        catchment_m2: 4.0e7,
+                        kind: LakeType::FloodBasin,
+                    })
+                    .collect();
+                hydro.lake_outlet_dirs = vec![glam::DVec3::X, glam::DVec3::ZERO, glam::DVec3::Y];
+                hydro.lake_mix = vec![
+                    WaterMix {
+                        sediment: 1,
+                        glacial: 2,
+                        tannin: 3,
+                        algae: 4,
+                    };
+                    3
+                ];
+                hydro
+            },
         );
         assert!(!atlas.river_cell_segments.is_empty());
         let bytes = bytes_of(&atlas);

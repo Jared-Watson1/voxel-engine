@@ -12,7 +12,7 @@ use super::climate::Climate;
 use super::pyramid::{
     BoundsPyramid, CATMULL_ROM_OVERSHOOT, FaceGrids, NodeIdentity, fill_ghosts_nearest, river_cells,
 };
-use super::{PlanetAtlas, River, node_direction};
+use super::{HydroData, PlanetAtlas, River, node_direction};
 
 /// Seed stream of the placeholder's continent noise (the real pipeline has its own streams).
 const STREAM_PLACEHOLDER: u64 = 0x30;
@@ -127,7 +127,11 @@ pub(crate) fn build(seed: u64, params: &PlanetParams) -> PlanetAtlas {
         climate.coast_distance,
         biome,
         Vec::new(),
-        0,
+        {
+            let mut hydro = HydroData::empty(n);
+            hydro.precipitation = climate.precipitation.clone();
+            hydro
+        },
     )
 }
 
@@ -163,7 +167,7 @@ pub(crate) fn finish(
     mut coast: FaceGrids,
     mut biome: Vec<u8>,
     rivers: Vec<River>,
-    lakes: usize,
+    mut hydro: HydroData,
 ) -> PlanetAtlas {
     assert_eq!(biome.len(), elevation.data.len(), "biome channel size");
     let identity = NodeIdentity::new(n);
@@ -179,6 +183,40 @@ pub(crate) fn finish(
         identity.sync(&mut g.data);
     }
     identity.sync(&mut biome);
+    for g in [
+        &mut hydro.log_area,
+        &mut hydro.flow_x,
+        &mut hydro.flow_y,
+        &mut hydro.flow_z,
+        &mut hydro.slope,
+        &mut hydro.hand,
+        &mut hydro.precipitation,
+        &mut hydro.discharge,
+    ] {
+        identity.sync(&mut g.data);
+        g.fill_ghosts();
+    }
+    identity.sync(&mut hydro.strahler);
+    identity.sync(&mut hydro.lake_id);
+    fill_ghosts_nearest(&mut hydro.strahler, n);
+    fill_ghosts_nearest(&mut hydro.lake_id, n);
+    let points: usize = rivers.iter().map(|r| r.points.len()).sum();
+    let shaped = hydro.river_mix.len() == points
+        && hydro.river_offsets.len() == rivers.len() + 1
+        && hydro
+            .river_offsets
+            .windows(2)
+            .zip(&rivers)
+            .all(|(w, r)| (w[1] - w[0]) as usize == r.points.len());
+    if !shaped {
+        hydro.river_mix = vec![Default::default(); points];
+        hydro.river_offsets = std::iter::once(0)
+            .chain(rivers.iter().scan(0u32, |acc, r| {
+                *acc += r.points.len() as u32;
+                Some(*acc)
+            }))
+            .collect();
+    }
     for g in [
         &mut elevation,
         &mut roughness,
@@ -234,7 +272,8 @@ pub(crate) fn finish(
         rivers,
         river_cell_offsets: cells.offsets,
         river_cell_segments: cells.segments,
-        lakes,
+        lakes: hydro.lakes.len(),
+        hydro,
         water_level_layers,
     }
 }
@@ -273,7 +312,7 @@ mod tests {
             base.coast_distance.clone(),
             base.biome.clone(),
             rivers,
-            0,
+            base.hydro.clone(),
         )
     }
 
@@ -283,6 +322,7 @@ mod tests {
                 .map(|k| RiverPoint {
                     dir: DVec3::new(1.0, from_y, -(k as f64) * step).normalize(),
                     level_m: 100.0 - 2.0 * k as f32,
+                    discharge_m3_s: 0.0,
                     width_m,
                     depth_m,
                 })
@@ -434,7 +474,7 @@ mod tests {
             base.coast_distance.clone(),
             vec![Biome::Temperate as u8; base.biome.len()],
             rivers,
-            0,
+            HydroData::empty(n),
         )
     }
 
@@ -695,6 +735,7 @@ mod tests {
                         .map(|s| RiverPoint {
                             dir: (start + tangent * (s as f64 * 0.0028)).normalize(),
                             level_m: 500.0 - s as f32,
+                            discharge_m3_s: 0.0,
                             width_m: 60.0 + s as f32 * 0.5,
                             depth_m: 6.0 + s as f32 * 0.05,
                         })

@@ -21,11 +21,11 @@ mod textures;
 
 pub use atlas::{
     ATLAS_VERSION, AtlasChannel, AtlasKey, AtlasProgress, AtlasReport, AtlasSample, AtlasStage,
-    AtlasStats, Biome, PlanetAtlas, River, RiverPoint, RiverSegment,
+    AtlasStats, Biome, HydroSample, HydroStats, PlanetAtlas, River, RiverPoint, RiverSegment,
 };
 pub use blend::mesh_surface_chunk;
 pub use cache::HeightCacheStats;
-pub use hydro::{LakeRecord, LakeType, ReachClass, RiverSample, WaterOptics};
+pub use hydro::{LakeRecord, LakeType, ReachClass, RiverSample, WaterMix, WaterOptics};
 pub use planet::{ChunkClass, PlanetSampler};
 pub use rivers::{RiverTile, RiverVertex, river_tiles};
 pub use textures::{MaterialTextureSet, material_roughness, material_textures};
@@ -164,6 +164,27 @@ mod tests {
             count: 1,
             after: "fn coast_distance_grows_inland_at_the_arc_length",
             reason: "test only direction of the probe",
+        },
+        Allowed {
+            file: "atlas/hydrology.rs",
+            call: "ln",
+            count: 1,
+            after: "fn ln_and_pow_agree_with_the_exact_values",
+            reason: "test only reference values of the deterministic kernels",
+        },
+        Allowed {
+            file: "atlas/hydrology.rs",
+            call: "log10",
+            count: 1,
+            after: "fn ln_and_pow_agree_with_the_exact_values",
+            reason: "test only reference values of the deterministic kernels",
+        },
+        Allowed {
+            file: "atlas/hydrology.rs",
+            call: "powf",
+            count: 2,
+            after: "fn ln_and_pow_agree_with_the_exact_values",
+            reason: "test only reference values of the deterministic kernels",
         },
     ];
 

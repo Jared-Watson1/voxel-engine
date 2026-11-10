@@ -221,13 +221,40 @@ pub(crate) fn network(graph: &SphereGraph, fill: &[f64], sea: &[bool], threads: 
     }
 }
 
+/// Drainage area weighted by `w` per vertex: the area of each land vertex times its weight,
+/// accumulated down the receivers.
+fn accumulate_areas(net: &Network, graph: &SphereGraph, w: &[f64], sea: &[bool]) -> Vec<f64> {
+    let mut area: Vec<f64> = (0..graph.len())
+        .map(|v| {
+            if sea[v] {
+                graph.area_m2[v]
+            } else {
+                graph.area_m2[v] * w[v]
+            }
+        })
+        .collect();
+    for &v in net.stack.iter().rev() {
+        let r = net.receiver[v as usize];
+        if r != NONE {
+            area[r as usize] += area[v as usize];
+        }
+    }
+    area
+}
+
 /// Parameters of one solve.
 pub(crate) struct ErosionSettings {
     pub(crate) steps: u32,
     pub(crate) strength: f64,
     /// Metres the reference uplift rate raises over the erosion time.
     pub(crate) relief_m: f64,
+    /// Share of the erodibility that follows the precipitation (`precipitation_erosion`).
+    pub(crate) precipitation_share: f64,
 }
+
+/// Rain per vertex (any positive unit) from the current elevation, asked for at fixed points of
+/// the solve once the relief has formed.
+pub(crate) type RainFn<'a> = &'a mut dyn FnMut(&[f64]) -> Vec<f64>;
 
 /// Runs the solve on `h` (metres, the sea at or under 0) with the uplift rates (land and sea, in
 /// shares of the reference rate) and the hardness of `fields`.
@@ -238,6 +265,7 @@ pub(crate) fn erode(
     settings: &ErosionSettings,
     threads: usize,
     progress: &AtlasProgress,
+    mut rain: Option<RainFn<'_>>,
 ) {
     let count = graph.len();
     let per_time = |u: &[f64]| -> Vec<f64> {
@@ -265,6 +293,17 @@ pub(crate) fn erode(
     let mut sea = vec![false; count];
     let mut factor = vec![0.0f64; count];
     let mut net: Option<Network> = None;
+    // The stream power runs on the precipitation weighted drainage area `sum w A` with
+    // `w = (1 - s) + s P / mean P` (Braun and Willett 2013, `K P^m A^m` with `m = 0.5`), so a
+    // big river leaving a wet range keeps incising in a desert. The rain is refreshed at a
+    // quarter, a half and three quarters of the solve, when the ranges that shape it exist; before
+    // the first refresh and at `s = 0` every weight is exactly 1 and the solve is the uniform rain
+    // one bit for bit.
+    let share = settings.precipitation_share.clamp(0.0, 1.0);
+    let refresh_at: Vec<u32> = [1, 2, 3]
+        .map(|q| settings.steps * q / 4 / FILL_EVERY * FILL_EVERY)
+        .to_vec();
+    let mut weight: Option<Vec<f64>> = None;
     let mut next = vec![0.0f64; count];
     for step in 0..settings.steps {
         if step % FILL_EVERY == 0 {
@@ -273,13 +312,38 @@ pub(crate) fn erode(
             }
             let fill = priority_flood(graph, h, &sea);
             let n = network(graph, &fill, &sea, threads);
+            if let (true, Some(rain)) = (
+                share > 0.0 && step > 0 && refresh_at.contains(&step),
+                rain.as_mut(),
+            ) {
+                {
+                    let p = rain(h);
+                    let (mut sum, mut land) = (0.0f64, 0usize);
+                    for (v, &x) in p.iter().enumerate() {
+                        if !sea[v] {
+                            sum += x;
+                            land += 1;
+                        }
+                    }
+                    let mean = sum / land.max(1) as f64;
+                    weight = (mean > 0.0).then(|| {
+                        p.iter()
+                            .map(|&x| (1.0 - share) + share * x / mean)
+                            .collect()
+                    });
+                }
+            }
+            let weighted = weight
+                .as_ref()
+                .map(|w| accumulate_areas(&n, graph, w, &sea));
+            let area = weighted.as_deref().unwrap_or(&n.area_m2);
             par_chunks(threads, &mut factor, 1, |start, out| {
                 for (o, f) in out.iter_mut().enumerate() {
                     let v = start + o;
                     *f = if n.receiver[v] == NONE || sea[v] {
                         0.0
                     } else {
-                        erodibility[v] * dt * n.area_m2[v].sqrt() / n.receiver_distance_m[v]
+                        erodibility[v] * dt * area[v].sqrt() / n.receiver_distance_m[v]
                     };
                 }
             });
