@@ -541,6 +541,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     hit.t = FAR;
     hit.level = 0.0;
     hit.ground = vec2<f32>(NO_LEVEL, 0.0);
+    hit.river = false;
     var under = false;
     var b = 0.0;
     var t_ground = FAR;

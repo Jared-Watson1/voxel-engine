@@ -30,6 +30,7 @@
                 soil_depth_m: 4.0,
                 rock_slope: 0.6,
                 river_width_m: 60.0,
+                river_width_cap_m: 150.0,
                 river_depth_m: 6.0,
                 valley_width_factor: 8.0,
                 // Half widths of the biome and snow line border blend (D45): degrees Celsius of

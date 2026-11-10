@@ -22,7 +22,7 @@ use crate::cubemap::{
 use crate::height::{HeightNoise, ShapeWeights};
 use crate::rivers::{
     BANK_SHARE, Centreline, FLOODPLAIN_SLOPE, MAX_PIECES, RiverShape, VALLEY_SIDE_SLOPE,
-    centreline_at_phase, controls, river_phases,
+    centreline_at_phase, channel_centre_offset_m, controls, river_phases,
 };
 use crate::simplex::LANES;
 
@@ -2188,7 +2188,7 @@ impl PlanetSampler {
         let a = (0.5 * width).max(1e-3);
         let b = 0.5 * factor * width;
         let y = side * d_sq.sqrt() * self.radius_m;
-        let z = (y + BANK_SHARE * reach.bank * a) / a;
+        let z = (y - channel_centre_offset_m(a, reach.bank)) / a;
         let d = z.abs() * a;
         if valley_strength <= 0.0 || d >= b.max(a) {
             return None;
@@ -2199,9 +2199,9 @@ impl PlanetSampler {
             let target = level + depth_here * (x * x - 1.0) * carve_strength(width, lv.spacing_m);
             (1.0, target, target)
         } else {
-            // The water strip spans the unshifted half width, so it reaches `BANK_SHARE |bank|`
-            // of the half width beyond the shifted channel: the plain is level that far, rises
-            // 1 % to the floodplain's edge and then as a straight valley side (D50).
+            // The plain is level `BANK_SHARE |bank|` of the half width beyond the channel (a
+            // margin of the unshifted strip of D50, kept so the banks stay as tuned), rises 1 %
+            // to the floodplain's edge and then as a straight valley side (D50).
             let strip_edge = a * (1.0 + BANK_SHARE * reach.bank.abs());
             let flat = (a + terrain.floodplain_share * (b - a))
                 .max(strip_edge)

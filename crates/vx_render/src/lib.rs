@@ -68,7 +68,7 @@ pub use shadow::{
 };
 pub use stars::{NightView, PreparedStarCatalogue, StarRecord};
 pub use terrain::FrameUniform;
-pub use water::{WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook, WaterView};
+pub use water::{RiverLook, WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook, WaterView};
 
 /// Sizes of the pooled terrain buffers. The sum, plus material textures, stays under
 /// [`Budgets::GPU_TERRAIN_BYTES`].
@@ -1047,6 +1047,11 @@ impl Renderer {
     /// Replaces the water's colours, foam and waves (D33); [`WaterLook::default`] until called.
     pub fn set_water_look(&mut self, look: &WaterLook) {
         self.passes.water.set_look(look);
+    }
+
+    /// Replaces the colour and extinction of river water; [`RiverLook::default`] until called.
+    pub fn set_river_look(&mut self, look: &RiverLook) {
+        self.passes.water.set_river_look(look);
     }
 
     /// Copies a river strip mesh into the river pools with its placement and returns its handle;

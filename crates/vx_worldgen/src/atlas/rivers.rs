@@ -50,7 +50,12 @@ pub(crate) fn trace(graph: &SphereGraph, surface: &Surface, params: &PlanetParam
         main_donor[v] = best;
     }
     let size = |area: f64| -> (f32, f32) {
-        let growth = (area / reference_m2).max(0.0).sqrt();
+        // Width and depth stop growing together once the width reaches its cap, so a capped
+        // reach keeps the aspect ratio of the largest uncapped one instead of becoming a trench.
+        let growth = (area / reference_m2)
+            .max(0.0)
+            .sqrt()
+            .min((terrain.river_width_cap_m / terrain.river_width_m).max(0.0));
         (
             (terrain.river_width_m * growth) as f32,
             (terrain.river_depth_m * growth.min(DEPTH_GROWTH_MAX)) as f32,

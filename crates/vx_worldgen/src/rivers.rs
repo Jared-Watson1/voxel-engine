@@ -35,6 +35,15 @@ pub(crate) const BANK_GAIN: f64 = 4.0;
 /// asymmetry, and by which the depth grows on the outer side and shrinks on the inner side.
 pub(crate) const BANK_SHARE: f64 = 0.3;
 
+/// Sideways distance in metres, positive to the left, from a reach's centreline to the centre of
+/// its channel: `BANK_SHARE` of the half width times the bank asymmetry, towards the outer bank
+/// (a left bend, positive asymmetry, moves the channel to the right). The carve and the water
+/// strip both read it, so the strip spans the carved channel.
+#[inline(always)]
+pub(crate) fn channel_centre_offset_m(half_width_m: f64, bank: f64) -> f64 {
+    -BANK_SHARE * bank * half_width_m
+}
+
 /// Rise per metre across the floodplain beyond the waterline, so the plain drains.
 pub(crate) const FLOODPLAIN_SLOPE: f64 = 0.01;
 /// Rise over run of the valley sides beyond the floodplain (D50): the parabola of D32 continued
@@ -290,10 +299,10 @@ const FINE_PER_WAVELENGTH: f64 = 12.0;
 
 /// Largest turn in radians between consecutive chords of the centreline where the curve bends:
 /// the chords of a bend are short enough that the corners stay soft.
-const TURN_LIMIT: f64 = 0.5;
+const TURN_LIMIT: f64 = 0.25;
 
 /// Longest chord in river widths where the curve is straight.
-const LENGTH_LIMIT_WIDTHS: f64 = 6.0;
+const LENGTH_LIMIT_WIDTHS: f64 = 3.0;
 
 /// Phase of the meander noise at each river point: the river's length from its source in
 /// meander wavelengths of the local width (`meander_wavelength_widths` times the width), so
@@ -606,6 +615,9 @@ struct Section {
     dir: DVec3,
     tangent: DVec3,
     half_width_rad: f64,
+    /// Offset of the channel's centre from the centreline in radians, positive to the left
+    /// ([`channel_centre_offset_m`]).
+    centre_offset_rad: f64,
     /// Level of the left and right edge vertices.
     edge_level_m: [f64; 2],
 }
@@ -696,29 +708,30 @@ fn river_sections(points: &[RiverPoint], shape: &RiverShape) -> Vec<Section> {
     let lines: Vec<Centreline> = (0..points.len().saturating_sub(1))
         .map(|from| centreline_at_phase(points, from, phases[from], shape))
         .collect();
-    // (segment, index in the segment, direction, width)
-    let mut centre: Vec<(usize, usize, DVec3, f64)> = Vec::new();
+    // (segment, index in the segment, direction, width, bank asymmetry)
+    let mut centre: Vec<(usize, usize, DVec3, f64, f64)> = Vec::new();
     for (from, line) in lines.iter().enumerate() {
         let first = if from == 0 { 0 } else { 1 };
         for k in first..=line.pieces {
             let p = line.profile_at(k as f64 / line.pieces as f64);
-            centre.push((from, k, line.dirs[k], p.width_m));
+            centre.push((from, k, line.dirs[k], p.width_m, p.bank));
         }
     }
     let n = centre.len();
     (0..n)
         .map(|k| {
-            let (seg, index, dir, width_m) = centre[k];
+            let (seg, index, dir, width_m, bank) = centre[k];
             let ahead = centre[(k + 1).min(n - 1)].2;
             let behind = centre[k.saturating_sub(1)].2;
             let along = ahead - behind;
             // The downstream direction in the tangent plane at the section.
             let tangent = (along - dir * along.dot(dir)).normalize_or(DVec3::ZERO);
             let half_width_rad = 0.5 * width_m / radius_m;
+            let centre_offset_rad = channel_centre_offset_m(0.5 * width_m, bank) / radius_m;
             let line = &lines[seg];
             let left = dir.cross(tangent);
             let edge_level_m = [1.0, -1.0].map(|side| {
-                let edge = (dir + left * (side * half_width_rad)).normalize();
+                let edge = (dir + left * (centre_offset_rad + side * half_width_rad)).normalize();
                 let lo = index.saturating_sub(EDGE_SEARCH_PIECES);
                 let hi = (index + EDGE_SEARCH_PIECES).min(line.pieces - 1);
                 let mut window = [0u8; 2 * EDGE_SEARCH_PIECES + 1];
@@ -732,6 +745,7 @@ fn river_sections(points: &[RiverPoint], shape: &RiverShape) -> Vec<Section> {
                 dir,
                 tangent,
                 half_width_rad,
+                centre_offset_rad,
                 edge_level_m,
             }
         })
@@ -770,7 +784,7 @@ fn build_tile(
         // Left of the flow seen from above is `up x tangent`.
         let left = s.dir.cross(s.tangent);
         for (side, level_m) in [1.0, -1.0].into_iter().zip(s.edge_level_m) {
-            let dir = (s.dir + left * (side * s.half_width_rad)).normalize();
+            let dir = (s.dir + left * (s.centre_offset_rad + side * s.half_width_rad)).normalize();
             let p = dir * (radius_m + level_m) - origin_m;
             radius_sq = radius_sq.max(p.length_squared());
             vertices.push(RiverVertex {

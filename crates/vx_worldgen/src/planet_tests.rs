@@ -497,7 +497,7 @@ fn golden_river_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_RIVER_CHECKSUM: u64 = 0x3e67_1c28_8fbb_659e;
+const GOLDEN_RIVER_CHECKSUM: u64 = 0x1f07_3d8f_66bc_ab6c;
 
 /// Bytes of a few chunks at the design defaults, fixed so a change of the generator, the noise
 /// crate or the platform shows up as a failure. Update only with a deliberate change of the world.
@@ -1227,8 +1227,113 @@ fn a_river_carves_its_channel_and_its_strip_lies_in_it() {
     let plain = sampler();
     for (name, terrain) in river_shape_terrains() {
         println!("river carve with {name}");
-        check_river_carve(&river_sampler_with(terrain), &plain);
+        let river = river_sampler_with(terrain);
+        check_river_carve(&river, &plain);
+        check_no_carve_outside_the_strip(&river, &name);
     }
+}
+
+/// Whether `p` (a point at the planet's surface) lies inside the triangle `a b c` seen from
+/// above, along the direction of `p`.
+fn above_triangle(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> bool {
+    let up = p.normalize();
+    let e1 = up.cross(DVec3::Y).normalize_or(DVec3::X);
+    let e2 = up.cross(e1);
+    let flat = |q: DVec3| {
+        let d = q - p;
+        (d.dot(e1), d.dot(e2))
+    };
+    let (a, b, c) = (flat(a), flat(b), flat(c));
+    let cross = |u: (f64, f64), v: (f64, f64)| u.0 * v.1 - u.1 * v.0;
+    let s = [
+        cross((b.0 - a.0, b.1 - a.1), (-a.0, -a.1)),
+        cross((c.0 - b.0, c.1 - b.1), (-b.0, -b.1)),
+        cross((a.0 - c.0, a.1 - c.1), (-c.0, -c.1)),
+    ];
+    s.iter().all(|&v| v >= -1e-6) || s.iter().all(|&v| v <= 1e-6)
+}
+
+/// Every ground point the carve cuts more than a voxel below the river's level lies under a strip
+/// triangle (the strip spans the carved channel, including the shift towards the outer bank of a
+/// bend). Samples across the channel and the floodplain at every centreline piece of the test
+/// river out to 1.3 half widths either side (the channel's reach with the full shift), less the first and last
+/// piece of each segment and the points whose nearest centreline vertex of the whole river is not
+/// beside the piece (a point nearer to another reach, or to the next segment, is carved to that
+/// reach's lower level, up to a metre or two lower on a steep reach); returns the number of such points, of those outside the strip and the deepest of them.
+fn carved_points_outside_the_strip(river: &PlanetSampler) -> (usize, usize, f64) {
+    let r = river.radius_m();
+    let tiles = river_tiles(river.atlas(), river.params(), SEED, 4);
+    let mut triangles: Vec<[DVec3; 3]> = Vec::new();
+    for tile in &tiles {
+        let at = |i: u32| {
+            let v = tile.vertices[i as usize].position_m;
+            tile.origin_m + DVec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]))
+        };
+        for q in tile.indices.chunks_exact(3) {
+            triangles.push([at(q[0]), at(q[1]), at(q[2])]);
+        }
+    }
+    let points = &river.atlas().rivers()[0].points;
+    let lines: Vec<_> = (0..points.len() - 1)
+        .map(|from| centreline(points, from, river.river_shape()))
+        .collect();
+    let (mut carved, mut outside, mut worst_m) = (0, 0, 0.0f64);
+    for (from, line) in lines.iter().enumerate() {
+        for k in 1..line.pieces.saturating_sub(1) {
+            let u = (k as f64 + 0.5) / line.pieces as f64;
+            let reach = line.profile_at(u);
+            let dir = (line.dirs[k] + line.dirs[k + 1]).normalize();
+            let tangent = line.dirs[k + 1] - line.dirs[k];
+            let left = dir.cross(tangent).normalize();
+            let a = 0.5 * reach.width_m;
+            for step in -13..=13 {
+                let y = 1.3 * a * f64::from(step) / 13.0;
+                let n = (dir + left * (y / r)).normalize();
+                let ground = river.grid_height_m(0, n);
+                if ground >= reach.level_m - BASE_VOXEL_M {
+                    continue;
+                }
+                let mut nearest = (f64::MAX, 0, 0);
+                for (other, l) in lines.iter().enumerate() {
+                    for (i, d) in l.dirs[..=l.pieces].iter().enumerate() {
+                        let dist = (*d - n).length_squared();
+                        if dist < nearest.0 {
+                            nearest = (dist, other, i);
+                        }
+                    }
+                }
+                if nearest.1 != from || nearest.2 + 1 < k || nearest.2 > k + 2 {
+                    continue;
+                }
+                carved += 1;
+                let p = n * (r + reach.level_m);
+                let covered = triangles.iter().any(|t| {
+                    t.iter().all(|v| (*v - p).length() < 2000.0)
+                        && above_triangle(p, t[0], t[1], t[2])
+                });
+                if !covered {
+                    outside += 1;
+                    worst_m = worst_m.max(reach.level_m - ground);
+                }
+            }
+        }
+    }
+    (carved, outside, worst_m)
+}
+
+fn check_no_carve_outside_the_strip(river: &PlanetSampler, name: &str) {
+    let (carved, outside, worst_m) = carved_points_outside_the_strip(river);
+    println!("{name}: {outside} of {carved} carved points outside the strip, worst {worst_m} m");
+    assert!(carved > 100, "{carved}");
+    // The strip's straight chords cut the corner of a tight bend (a wavelength of two widths,
+    // the sharpest meander shares), so the range ends allow a sliver of the samples, none more
+    // than 3 m under the level; before the strip followed the channel's shift 6 % of the
+    // samples at the defaults lay outside, up to 5.4 m under the level.
+    let allowed = if name == "defaults" { 0 } else { carved / 200 };
+    assert!(
+        outside <= allowed && worst_m < 3.0,
+        "{name}: {outside} of {carved} carved points outside the strip, worst {worst_m} m"
+    );
 }
 
 fn check_river_carve(river: &PlanetSampler, plain: &PlanetSampler) {
