@@ -148,6 +148,12 @@ pub struct LightingParams {
     /// of the material cavity (D49); 0 disables it. Design default 0.5.
     /// Range [`LightingParams::DETAIL_NORMAL_RANGE`].
     pub detail_normal_strength: f64,
+    /// Whether the lighting pass shades its low frequency terms (the sky ambient, the ground
+    /// bounce, the specular sky ambient and the aerial perspective) at half resolution and
+    /// upsamples them with a depth aware filter, keeping the sun's direct light and the albedo
+    /// at full resolution (D39, D40 and D44 as amended, M4.6). Design default true; false is the
+    /// per pixel reference (`--full-res-lighting`).
+    pub half_res_ambient: bool,
 }
 
 /// Physical inputs of an atmosphere (D44), from which [`AtmosphereParams::from_physical`]
@@ -439,6 +445,7 @@ impl Default for LightingParams {
             star_magnitude_limit: 6.5,
             albedo_variation: 0.12,
             detail_normal_strength: 0.5,
+            half_res_ambient: true,
         }
     }
 }

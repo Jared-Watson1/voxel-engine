@@ -411,6 +411,9 @@ impl Running {
             },
         )?;
         renderer.set_ao_enabled(!args.no_ao);
+        if args.full_res_lighting {
+            renderer.force_full_res_lighting();
+        }
 
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -1360,6 +1363,7 @@ impl Running {
                 self.renderer
                     .set_post_params(&self.exposure.post_params(&config.lighting));
                 self.renderer.set_ao_params(&config.lighting);
+                self.renderer.set_lighting_params(&config.lighting);
                 self.renderer.set_surface_params(&config.lighting);
                 if old.planet().atmosphere != planet.atmosphere {
                     self.renderer
@@ -1378,6 +1382,7 @@ impl Running {
         self.renderer
             .set_post_params(&self.exposure.post_params(&config.lighting));
         self.renderer.set_ao_params(&config.lighting);
+        self.renderer.set_lighting_params(&config.lighting);
         self.renderer.set_surface_params(&config.lighting);
         self.renderer.set_water_level_map(&water_map);
         let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);

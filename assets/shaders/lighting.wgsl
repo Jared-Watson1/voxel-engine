@@ -34,6 +34,19 @@
 @group(2) @binding(4) var normal_tex: texture_2d<f32>;
 @group(2) @binding(5) var depth_tex: texture_depth_2d;
 @group(2) @binding(6) var<storage, read> sky_sh: SkySh;
+// The half resolution low frequency terms of `fs_ambient` (D39, D40, D44 as amended), four layers
+// of Rgba16Float, each texel standing for the top left pixel of its 2 x 2 quad as the AO target
+// does: 0 the sky ambient (rgb, under the AO, per unit albedo over pi) and the texel's distance
+// from the camera in metres (a), 1 the specular sky ambient, 2 the aerial perspective's
+// in-scattering, 3 its transmittance; rgb of layers 0 to 2 are pre-exposed (times `exposure.pre`)
+// so the night's small values keep f16 precision. Bound to a 1 x 1 dummy while `fs_ambient`
+// itself renders into it.
+@group(2) @binding(7) var ambient_tex: texture_2d_array<f32>;
+
+// Whether `fs_main` reads the low frequency terms from `ambient_tex` (the half resolution
+// lighting, true) or computes them per pixel (false, the image of the M4 lighting bit for bit).
+// Set per pipeline by `LightingPass`.
+override SPLIT_LIGHTING: bool = false;
 
 // Steps of the per pixel march; uniform from outside the atmosphere, quadratic from inside.
 const VIEW_STEPS: f32 = 24.0;
@@ -414,6 +427,88 @@ fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial
     return radiance + m.albedo * atmosphere_frame.night_radiance.rgb * hemisphere;
 }
 
+// The terms of `surface_radiance` that vary slowly over the screen, split out for the half
+// resolution lighting (`fs_ambient`). `surface_direct` is the sun's and the moon's light through
+// the BRDF at full resolution. `ambient_terms` is the sky ambient, the ground bounce and the
+// specular sky ambient: `diffuse` is `e_horizontal * shape + bounce` under the ambient occlusion
+// `ao`, still to be multiplied by `albedo / pi * (1 - cavity)`; `specular` is the sky the GGX lobe
+// reflects with its environment BRDF and specular occlusion (cavity included), for a glossy
+// surface. The sum `surface_direct + albedo / pi * (1 - cavity) * diffuse + specular + albedo *
+// night_radiance * hemisphere` is `surface_radiance`'s result, which the render comparison test in
+// `crates/vx_render/src/lighting.rs` bounds; the expressions repeat its own, in its order.
+fn surface_direct(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial, vis: f32) -> vec3<f32> {
+    let r = max(length(p), bottom_radius() + ground_offset());
+    let up = normalize(p);
+    let sun = frame.sun_direction.xyz;
+    let mu_sun = dot(up, sun);
+    let e_sun = frame.sun_illuminance.rgb;
+    let sun_transmittance = transmittance_to_top(r, mu_sun) * planet_shadow(r, mu_sun);
+    var radiance = reflect_light(n, v, sun, m, e_sun * sun_transmittance * (max(dot(n, sun), 0.0) * vis));
+    if frame.moon.w > 0.0 {
+        let e_horizontal = sky_irradiance(r, mu_sun) * e_sun * frame.params.z;
+        let sun_light = max(max(e_horizontal.r, max(e_horizontal.g, e_horizontal.b)), max(e_sun.r, max(e_sun.g, e_sun.b)) * max(sun_transmittance.r, max(sun_transmittance.g, sun_transmittance.b)));
+        let second_e = atmosphere_frame.second_illuminance.rgb * second_light_weight();
+        let moon_lights = max(frame.moon_light.rgb, second_e);
+        let moon_max = max(moon_lights.r, max(moon_lights.g, moon_lights.b));
+        if moon_max > MOON_NEGLIGIBLE * sun_light {
+            let e_moon = moon_light(p, n);
+            if any(e_moon > vec3<f32>(0.0)) {
+                radiance += reflect_light(n, v, normalize(frame.moon.xyz), m, e_moon * vis);
+            }
+        }
+    }
+    return radiance;
+}
+
+struct AmbientTerms {
+    diffuse: vec3<f32>,
+    specular: vec3<f32>,
+};
+
+fn ambient_terms(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, roughness: f32, cavity: f32, ao: f32, sky: SkyFrame) -> AmbientTerms {
+    let r = max(length(p), bottom_radius() + ground_offset());
+    let up = normalize(p);
+    let sun = frame.sun_direction.xyz;
+    let mu_sun = dot(up, sun);
+    let e_sun = frame.sun_illuminance.rgb;
+    let sun_transmittance = transmittance_to_top(r, mu_sun) * planet_shadow(r, mu_sun);
+    var e_horizontal = sky_irradiance(r, mu_sun) * e_sun * frame.params.z;
+    let sun_light = max(max(e_horizontal.r, max(e_horizontal.g, e_horizontal.b)), max(e_sun.r, max(e_sun.g, e_sun.b)) * max(sun_transmittance.r, max(sun_transmittance.g, sun_transmittance.b)));
+    let second_e = atmosphere_frame.second_illuminance.rgb * second_light_weight();
+    let moon_lights = max(frame.moon_light.rgb, second_e);
+    let moon_max = max(moon_lights.r, max(moon_lights.g, moon_lights.b));
+    let moon_counts = moon_max > MOON_NEGLIGIBLE * sun_light;
+    var ground_irradiance = e_sun * sun_transmittance * max(mu_sun, 0.0);
+    let blend = second_light_weight();
+    if blend > 0.0 && moon_counts {
+        let second = atmosphere_frame.second_light.xyz;
+        e_horizontal += sky_irradiance(r, dot(up, second)) * atmosphere_frame.second_illuminance.rgb * blend * frame.params.z;
+        ground_irradiance += moon_light(p, up) * blend;
+    }
+    let hemisphere = 0.5 + 0.5 * dot(n, up);
+    ground_irradiance = e_horizontal + ground_irradiance;
+    let bounce = atmosphere.ground.rgb * ground_irradiance * (1.0 - hemisphere);
+    var reflected = reflect(-v, n);
+    let rise = dot(reflected, up);
+    if rise < 0.01 {
+        reflected = normalize(reflected + up * (0.01 - rise));
+    }
+    let shapes = sky_shapes(n, reflected, up, sky);
+    var out: AmbientTerms;
+    out.diffuse = (e_horizontal * shapes.n + bounce) * ao;
+
+    let occlusion = ao * (1.0 - cavity);
+    let n_v = max(dot(n, v), 1.0e-4);
+    var env = e_horizontal * shapes.r / PI;
+    let sharp = sky.sharp * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, roughness));
+    if sharp > 0.0 {
+        let lut = sky_view_lights(sky_view_lut, sky.lut_camera, rotate_onto(reflected, up, sky.up), false) * frame.params.z;
+        env = mix(env, lut, sharp);
+    }
+    out.specular = env * (env_brdf(F0_DIELECTRIC, roughness, n_v) * specular_occlusion(n_v, occlusion, roughness));
+    return out;
+}
+
 // How wet the terrain is at `h_ground` above the mean radius (D39): in a band up to `WET_BAND_M`
 // above the local water level `ground.x` (`water_at` at the terrain's direction, NO_LEVEL without
 // water there or where the terrain lies under a water surface). Submerged terrain keeps its dry
@@ -497,6 +592,183 @@ fn air_with_march(aerial: AerialFroxel, dir: vec3<f32>, distance: f32, camera: v
         out.transmittance = mix(out.transmittance, march.transmittance, march_weight);
         out.luminance = mix(out.luminance, march.luminance, march_weight);
     }
+    return out;
+}
+
+// What the aerial perspective and the terrain terms need of the camera, the same for every
+// pixel (the lines `fs_main` computes inline).
+struct CameraSetup {
+    camera_raw: vec3<f32>,
+    camera: vec3<f32>,
+    lut_camera: vec3<f32>,
+    camera_up: vec3<f32>,
+    inside: bool,
+    lut_weight: f32,
+    atmosphere_radius_rad: f32,
+};
+
+fn camera_setup() -> CameraSetup {
+    var out: CameraSetup;
+    out.camera_raw = frame.camera.xyz;
+    out.camera = lift_above_view_ground(out.camera_raw);
+    out.lut_camera = lift_above_ground(out.camera_raw);
+    let camera_r = length(out.camera);
+    out.camera_up = out.camera / camera_r;
+    out.inside = camera_r < top_radius();
+    out.lut_weight = 1.0;
+    out.atmosphere_radius_rad = PI;
+    if !out.inside {
+        out.atmosphere_radius_rad = asin(min(top_radius() / camera_r, 1.0));
+        out.lut_weight = smoothstep(MARCH_BELOW_RAD, LUTS_ABOVE_RAD, out.atmosphere_radius_rad);
+    }
+    return out;
+}
+
+// The slowly varying terms of one terrain pixel: the ambient terms and the air in front of it.
+struct LowFrequency {
+    ambient: AmbientTerms,
+    air: AirPath,
+};
+
+fn low_frequency(
+    uv: vec2<f32>,
+    pos: vec3<f32>,
+    distance: f32,
+    dir: vec3<f32>,
+    normal: vec3<f32>,
+    roughness: f32,
+    cavity: f32,
+    ao: f32,
+    sky: SkyFrame,
+    cam: CameraSetup,
+) -> LowFrequency {
+    var out: LowFrequency;
+    out.ambient = ambient_terms(cam.camera_raw + pos, normal, -dir, roughness, cavity, ao, sky);
+    out.air = air_path(uv, dir, distance, cam.camera, cam.camera_up, cam.inside, cam.lut_weight, cam.atmosphere_radius_rad);
+    return out;
+}
+
+struct AmbientOut {
+    @location(0) layer0: vec4<f32>,
+    @location(1) layer1: vec4<f32>,
+    @location(2) layer2: vec4<f32>,
+    @location(3) layer3: vec4<f32>,
+};
+
+// The half resolution diffuse ambient is stored divided by the hemisphere weight `0.5 + 0.5 n.up`
+// of its texel's normal and multiplied by that of the pixel's own normal, so the pixel scale
+// relief of the normals (the detail normal of D49) survives the upsample; the weight is floored
+// so a normal facing down never divides by a value near zero.
+const RELIEF_FLOOR: f32 = 0.2;
+
+fn relief_weight(n: vec3<f32>, p: vec3<f32>) -> f32 {
+    return max(0.5 + 0.5 * dot(n, normalize(p)), RELIEF_FLOOR);
+}
+
+// Largest distance the f16 distance channel holds.
+const AMBIENT_MAX_DISTANCE_M: f32 = 60000.0;
+
+// Half resolution pass: the low frequency terms of the pixel at the top left of each 2 x 2 quad
+// into `ambient_tex`'s four layers. Sky pixels and the ground fallback write distance 0, which the
+// upsample treats as no data; those pixels are shaded at full resolution.
+@fragment
+fn fs_ambient(in: VertexOut) -> AmbientOut {
+    var out: AmbientOut;
+    out.layer0 = vec4<f32>(0.0);
+    out.layer1 = vec4<f32>(0.0);
+    out.layer2 = vec4<f32>(0.0);
+    out.layer3 = vec4<f32>(0.0);
+    let texel = vec2<i32>(in.clip.xy);
+    let coord = min(texel * 2, vec2<i32>(frame.params.xy) - 1);
+    let depth = textureLoad(depth_tex, coord, 0);
+    if depth == 0.0 {
+        return out;
+    }
+    let uv = (vec2<f32>(coord) + 0.5) / frame.params.xy;
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let pos = unproject(ndc, depth);
+    let distance = length(pos);
+    let dir = pos / max(distance, 1.0e-6);
+    let cam = camera_setup();
+    let sky = sky_frame(cam.lut_camera);
+    let albedo = textureLoad(albedo_tex, coord, 0);
+    let packed = textureLoad(normal_tex, coord, 0);
+    let normal = normalize(packed.xyz);
+    let ao_last = vec2<i32>(textureDimensions(ao_tex)) - 1;
+    let ao = textureLoad(ao_tex, min(texel, ao_last), 0).x;
+    let low = low_frequency(uv, pos, distance, dir, normal, albedo.a, packed.w, ao, sky, cam);
+    let pre = exposure.pre;
+    out.layer0 = vec4<f32>(low.ambient.diffuse / relief_weight(normal, cam.camera_raw + pos) * pre, min(distance, AMBIENT_MAX_DISTANCE_M));
+    out.layer1 = vec4<f32>(low.ambient.specular * pre, 0.0);
+    out.layer2 = vec4<f32>(low.air.luminance * pre, 0.0);
+    out.layer3 = vec4<f32>(low.air.transmittance, 0.0);
+    return out;
+}
+
+// Relative distance difference under which all four taps of the quad blend by the hardware
+// bilinear filter; beyond it the taps are weighed by a Gaussian of the difference (sigma
+// `UPSAMPLE_SIGMA`), and a pixel whose best tap weighs under `UPSAMPLE_MIN_MATCH` has no match
+// and is shaded at full resolution.
+const UPSAMPLE_CONSISTENT: f32 = 0.15;
+const UPSAMPLE_SIGMA: f32 = 0.1;
+const UPSAMPLE_MIN_MATCH: f32 = 0.3;
+
+struct Upsampled {
+    valid: bool,
+    diffuse: vec3<f32>,
+    specular: vec3<f32>,
+    luminance: vec3<f32>,
+    transmittance: vec3<f32>,
+};
+
+// The low frequency terms at full resolution pixel `coord`, `distance` metres from the camera,
+// from the half resolution layers, in the units of `low_frequency` (the pre-exposure divided out).
+// Uses only `textureLoad` and `textureSampleLevel`, valid in non uniform control flow.
+fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
+    var out: Upsampled;
+    out.valid = false;
+    out.diffuse = vec3<f32>(0.0);
+    out.specular = vec3<f32>(0.0);
+    out.luminance = vec3<f32>(0.0);
+    out.transmittance = vec3<f32>(1.0);
+    let size = vec2<i32>(textureDimensions(ambient_tex));
+    let last = size - 1;
+    let base = min(coord >> vec2<u32>(1u), last);
+    let far = min(base + 1, last);
+    let t00 = textureLoad(ambient_tex, base, 0, 0);
+    let t10 = textureLoad(ambient_tex, vec2<i32>(far.x, base.y), 0, 0);
+    let t01 = textureLoad(ambient_tex, vec2<i32>(base.x, far.y), 0, 0);
+    let t11 = textureLoad(ambient_tex, far, 0, 0);
+    let f = vec2<f32>(coord & vec2<i32>(1)) * 0.5;
+    let g = 1.0 - f;
+    let w = vec4<f32>(g.x * g.y, f.x * g.y, g.x * f.y, f.x * f.y);
+    let used = w > vec4<f32>(0.0);
+    let error = (vec4<f32>(t00.a, t10.a, t01.a, t11.a) - distance) / distance;
+    let inv_pre = 1.0 / max(exposure.pre, 1.0e-30);
+    if all((abs(error) <= vec4<f32>(UPSAMPLE_CONSISTENT)) | !used) {
+        let uv = (vec2<f32>(coord) * 0.5 + 0.5) / vec2<f32>(size);
+        out.valid = true;
+        out.diffuse = (t00.rgb * w.x + t10.rgb * w.y + t01.rgb * w.z + t11.rgb * w.w) * inv_pre;
+        out.specular = textureSampleLevel(ambient_tex, lut_sampler, uv, 1, 0.0).rgb * inv_pre;
+        out.luminance = textureSampleLevel(ambient_tex, lut_sampler, uv, 2, 0.0).rgb * inv_pre;
+        out.transmittance = textureSampleLevel(ambient_tex, lut_sampler, uv, 3, 0.0).rgb;
+        return out;
+    }
+    let scaled = error / UPSAMPLE_SIGMA;
+    let gauss = exp(-scaled * scaled);
+    let best = max(max(select(0.0, gauss.x, used.x), select(0.0, gauss.y, used.y)), max(select(0.0, gauss.z, used.z), select(0.0, gauss.w, used.w)));
+    if best < UPSAMPLE_MIN_MATCH {
+        return out;
+    }
+    let ws = w * gauss;
+    let k = ws / (ws.x + ws.y + ws.z + ws.w);
+    out.valid = true;
+    out.diffuse = (t00.rgb * k.x + t10.rgb * k.y + t01.rgb * k.z + t11.rgb * k.w) * inv_pre;
+    let p10 = vec2<i32>(far.x, base.y);
+    let p01 = vec2<i32>(base.x, far.y);
+    out.specular = (textureLoad(ambient_tex, base, 1, 0).rgb * k.x + textureLoad(ambient_tex, p10, 1, 0).rgb * k.y + textureLoad(ambient_tex, p01, 1, 0).rgb * k.z + textureLoad(ambient_tex, far, 1, 0).rgb * k.w) * inv_pre;
+    out.luminance = (textureLoad(ambient_tex, base, 2, 0).rgb * k.x + textureLoad(ambient_tex, p10, 2, 0).rgb * k.y + textureLoad(ambient_tex, p01, 2, 0).rgb * k.z + textureLoad(ambient_tex, far, 2, 0).rgb * k.w) * inv_pre;
+    out.transmittance = textureLoad(ambient_tex, base, 3, 0).rgb * k.x + textureLoad(ambient_tex, p10, 3, 0).rgb * k.y + textureLoad(ambient_tex, p01, 3, 0).rgb * k.z + textureLoad(ambient_tex, far, 3, 0).rgb * k.w;
     return out;
 }
 
@@ -588,6 +860,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         shade = shade_water(ray, hit, t_ground, h_ground);
     }
 
+    // The half resolution lighting's air in front of the terrain (SPLIT_LIGHTING), where found.
+    var split_air: AirPath;
+    split_air.transmittance = vec3<f32>(1.0);
+    split_air.luminance = vec3<f32>(0.0);
+    var have_air = false;
     // The surface's own radiance, skipped where the water hides it.
     var colour = vec3<f32>(0.0);
     if surface && max(shade.through.r, max(shade.through.g, shade.through.b)) > THROUGH_MIN {
@@ -615,8 +892,34 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 m.roughness = mix(m.roughness, WET_ROUGHNESS, w);
             }
             let sun_vis = sun_visibility(pos, normal, distance);
-            let ao = ao_at(coord, distance, normal);
-            colour = surface_radiance(camera_raw + pos, normal, -dir, m, sun_vis, ao, sky);
+            if SPLIT_LIGHTING {
+                let p = camera_raw + pos;
+                var diffuse: vec3<f32>;
+                var specular: vec3<f32>;
+                let up = upsample_low_frequency(coord, distance);
+                if up.valid {
+                    diffuse = up.diffuse * relief_weight(normal, p);
+                    specular = up.specular;
+                    split_air.luminance = up.luminance;
+                    split_air.transmittance = up.transmittance;
+                } else {
+                    let cam = camera_setup();
+                    let ao_full = ao_at(coord, distance, normal);
+                    let low = low_frequency(uv, pos, distance, dir, normal, m.roughness, m.cavity, ao_full, sky, cam);
+                    diffuse = low.ambient.diffuse;
+                    specular = low.ambient.specular;
+                    split_air = low.air;
+                }
+                have_air = true;
+                let hemisphere = 0.5 + 0.5 * dot(normal, normalize(p));
+                colour = surface_direct(p, normal, -dir, m, sun_vis)
+                    + m.albedo / PI * (1.0 - m.cavity) * diffuse
+                    + select(vec3<f32>(0.0), specular, m.glossy)
+                    + m.albedo * atmosphere_frame.night_radiance.rgb * hemisphere;
+            } else {
+                let ao = ao_at(coord, distance, normal);
+                colour = surface_radiance(camera_raw + pos, normal, -dir, m, sun_vis, ao, sky);
+            }
         }
     }
 
@@ -626,6 +929,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         var air: AirPath;
         if wet {
             air = air_path(uv, ray, hit.t, camera, camera_up, inside, lut_weight, atmosphere_radius_rad);
+        } else if SPLIT_LIGHTING && have_air {
+            air = split_air;
         } else {
             air = air_path(uv, dir, distance, camera, camera_up, inside, lut_weight, atmosphere_radius_rad);
         }

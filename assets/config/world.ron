@@ -48,5 +48,7 @@
         // the luminance and the cavity derived detail normal's strength (0 off).
         albedo_variation: 0.12,
         detail_normal_strength: 0.5,
+        // Shade the sky ambient and the aerial perspective at half resolution (M4.6).
+        half_res_ambient: true,
     ),
 )

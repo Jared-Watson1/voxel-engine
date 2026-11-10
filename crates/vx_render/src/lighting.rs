@@ -12,8 +12,9 @@
 //! and aerial perspective LUTs, the G-buffer, depth, the sky SH buffer); 3 the lights in the
 //! order frozen at the interface commit: 0 shadow array, 1 its comparison sampler, 2 far shadow
 //! map, 3 AO, 4 water uniform, 5 river depth, 6 water level map, 7 its sampler, 8 wave pattern,
-//! 9 its sampler, 10 star buckets, 11 shadow uniform. Fourteen sampled textures reach the
-//! fragment stage, under the default limit of 16.
+//! 9 its sampler, 10 star buckets, 11 shadow uniform. Seventeen sampled textures reach the
+//! fragment stage with the half resolution target at group 2 binding 7 (M4.6), over the default
+//! limit of 16 ([`crate::SAMPLED_TEXTURES_PER_STAGE`] is requested).
 //!
 //! The G-buffer carries the material model of D39: albedo rgb with the GGX roughness in alpha,
 //! the unit normal with the cavity (the share of the ambient light the surface's small scale
@@ -21,7 +22,6 @@
 
 use crate::ao::{AO_SAMPLE_WGSL, AoPass};
 use crate::atmosphere::{ATMOSPHERE_WGSL, AtmospherePass, sampled_entry};
-use crate::post::fullscreen_pipeline;
 use crate::shadow::{SHADOW_SAMPLE_WGSL, ShadowPass, ShadowUniform};
 use crate::stars::{NIGHT_WGSL, StarBuffer};
 use crate::timing::GpuTimer;
@@ -188,12 +188,90 @@ fn water_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     ]
 }
 
+/// Layers of the half resolution target (see `ambient_tex` in `lighting.wgsl`).
+pub(crate) const AMBIENT_LAYERS: u32 = 4;
+/// Format of the half resolution target.
+pub(crate) const AMBIENT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Bytes of the half resolution target for a full resolution `size`.
+pub(crate) fn ambient_bytes(size: (u32, u32)) -> usize {
+    let (w, h) = crate::ao::half_size(size);
+    w as usize * h as usize * 8 * AMBIENT_LAYERS as usize
+}
+
+/// The three pipelines of the lighting module: the full resolution pass with every term per
+/// pixel, the same pass reading the half resolution terms, and the half resolution pass.
+pub(crate) struct LightingPipelines {
+    full: wgpu::RenderPipeline,
+    split: wgpu::RenderPipeline,
+    ambient: wgpu::RenderPipeline,
+}
+
+struct AmbientTarget {
+    generation: u64,
+    size: (u32, u32),
+    _texture: wgpu::Texture,
+    array: wgpu::TextureView,
+    layers: [wgpu::TextureView; AMBIENT_LAYERS as usize],
+}
+
+impl AmbientTarget {
+    fn new(device: &wgpu::Device, targets: &FrameTargets) -> Self {
+        let (w, h) = crate::ao::half_size(targets.size);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lighting ambient"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: AMBIENT_LAYERS,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: AMBIENT_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let array = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let layers = std::array::from_fn(|i| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: i as u32,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        });
+        Self {
+            generation: targets.generation,
+            size: targets.size,
+            _texture: texture,
+            array,
+            layers,
+        }
+    }
+}
+
 pub(crate) struct LightingPass {
     inputs_layout: wgpu::BindGroupLayout,
     lights_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
-    pipeline: wgpu::RenderPipeline,
+    pipelines: LightingPipelines,
     sources: LightingSources,
+    /// Whether the low frequency terms are shaded at half resolution (D39, D40, D44 as amended).
+    half_res: bool,
+    /// Set by `--full-res-lighting`: the configuration can no longer turn the half resolution on.
+    forbidden: bool,
+    /// The half resolution target of [`AMBIENT_LAYERS`] layers, with the targets generation it
+    /// was built for.
+    ambient: Option<AmbientTarget>,
+    /// A 1 x 1 stand in for the ambient target at binding 7 while the half resolution pass
+    /// renders into it.
+    ambient_dummy: wgpu::TextureView,
+    /// Group 2 for the half resolution pass (the dummy at binding 7), with the generation.
+    inputs_ambient: Option<(u64, wgpu::BindGroup)>,
     /// Group 2, with the targets generation it was built for.
     inputs: Option<(u64, wgpu::BindGroup)>,
     /// Group 3, with the key of [`LightResources`] it was built for.
@@ -214,6 +292,14 @@ impl LightingPass {
                 gbuffer_entry(4, false),
                 gbuffer_entry(5, true),
                 entry(6, S::FRAGMENT, read_only_storage()),
+                entry(
+                    7,
+                    S::FRAGMENT,
+                    texture(
+                        wgpu::TextureSampleType::Float { filterable: true },
+                        D::D2Array,
+                    ),
+                ),
             ],
         });
         let filterable = wgpu::TextureSampleType::Float { filterable: true };
@@ -254,14 +340,37 @@ impl LightingPass {
             immediate_size: 0,
         });
         let sources = LightingSources::builtin();
-        let pipeline = build(device, &pipeline_layout, &sources)
+        let pipelines = build(device, &pipeline_layout, &sources)
             .expect("the built in lighting shader must compile");
+        let dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lighting ambient dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: AMBIENT_LAYERS,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: AMBIENT_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let ambient_dummy = dummy.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         Self {
             inputs_layout,
             lights_layout,
             pipeline_layout,
-            pipeline,
+            pipelines,
             sources,
+            half_res: true,
+            forbidden: false,
+            ambient: None,
+            ambient_dummy,
+            inputs_ambient: None,
             inputs: None,
             lights: None,
         }
@@ -277,14 +386,31 @@ impl LightingPass {
         &self,
         device: &wgpu::Device,
         sources: &LightingSources,
-    ) -> Result<wgpu::RenderPipeline, String> {
+    ) -> Result<LightingPipelines, String> {
         build(device, &self.pipeline_layout, sources)
     }
 
+    /// Chooses between the half resolution shading of the low frequency terms and the full
+    /// resolution reference (`LightingParams::half_res_ambient`).
+    pub(crate) fn set_half_res(&mut self, half_res: bool) {
+        self.half_res = half_res && !self.forbidden;
+    }
+
+    /// Keeps the half resolution off whatever the configuration says (`--full-res-lighting`).
+    pub(crate) fn forbid_half_res(&mut self) {
+        self.forbidden = true;
+        self.half_res = false;
+    }
+
+    /// Bytes of the half resolution target now allocated.
+    pub(crate) fn ambient_bytes(&self) -> usize {
+        self.ambient.as_ref().map_or(0, |a| ambient_bytes(a.size))
+    }
+
     /// Replaces the pipeline with one [`LightingPass::build`] made from `sources`.
-    pub(crate) fn commit(&mut self, sources: LightingSources, pipeline: wgpu::RenderPipeline) {
+    pub(crate) fn commit(&mut self, sources: LightingSources, pipelines: LightingPipelines) {
         self.sources = sources;
-        self.pipeline = pipeline;
+        self.pipelines = pipelines;
     }
 
     /// Replaces one file of the module; on any error the previous pipeline stays.
@@ -328,26 +454,49 @@ impl LightingPass {
             resource: wgpu::BindingResource::Sampler(sampler),
         };
         let buffer = buffer_entry;
+        if self.half_res
+            && self
+                .ambient
+                .as_ref()
+                .is_none_or(|a| a.generation != targets.generation || a.size != targets.size)
+        {
+            self.ambient = Some(AmbientTarget::new(device, targets));
+            self.inputs = None;
+        }
+        let ambient_generation = self.ambient.as_ref().map_or(0, |a| a.generation);
         if self
             .inputs
             .as_ref()
-            .is_none_or(|(generation, _)| *generation != targets.generation)
+            .is_none_or(|(generation, _)| *generation != targets.generation + ambient_generation)
         {
             let (irradiance, sky_view, aerial) = atmosphere.lut_views();
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("lighting inputs"),
-                layout: &self.inputs_layout,
-                entries: &[
-                    view(0, irradiance),
-                    view(1, sky_view),
-                    view(2, aerial),
-                    view(3, &targets.albedo),
-                    view(4, &targets.normal),
-                    view(5, &targets.depth),
-                    buffer(6, atmosphere.sky_sh_buffer()),
-                ],
-            });
-            self.inputs = Some((targets.generation, group));
+            let ambient_view = self
+                .ambient
+                .as_ref()
+                .map_or(&self.ambient_dummy, |a| &a.array);
+            let make = |label, ambient_view: &wgpu::TextureView| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &self.inputs_layout,
+                    entries: &[
+                        view(0, irradiance),
+                        view(1, sky_view),
+                        view(2, aerial),
+                        view(3, &targets.albedo),
+                        view(4, &targets.normal),
+                        view(5, &targets.depth),
+                        buffer(6, atmosphere.sky_sh_buffer()),
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: wgpu::BindingResource::TextureView(ambient_view),
+                        },
+                    ],
+                })
+            };
+            let group = make("lighting inputs", ambient_view);
+            let for_ambient = make("lighting inputs (ambient pass)", &self.ambient_dummy);
+            self.inputs = Some((targets.generation + ambient_generation, group));
+            self.inputs_ambient = Some((targets.generation, for_ambient));
         }
         let key = resources.key(targets);
         if self.lights.as_ref().is_none_or(|(k, _)| *k != key) {
@@ -375,6 +524,34 @@ impl LightingPass {
         let (Some((_, inputs)), Some((_, lights))) = (&self.inputs, &self.lights) else {
             return;
         };
+        if let (true, Some(ambient), Some((_, inputs_ambient))) =
+            (self.half_res, &self.ambient, &self.inputs_ambient)
+        {
+            let attachment = |i: usize| {
+                Some(wgpu::RenderPassColorAttachment {
+                    view: &ambient.layers[i],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lighting ambient"),
+                color_attachments: &[attachment(0), attachment(1), attachment(2), attachment(3)],
+                depth_stencil_attachment: None,
+                timestamp_writes: timer.render_writes("lighting ambient"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipelines.ambient);
+            pass.set_bind_group(0, atmosphere.shared_full(parity), &[]);
+            pass.set_bind_group(2, inputs_ambient, &[]);
+            pass.set_bind_group(3, lights, &[]);
+            pass.draw(0..3, 0..1);
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("lighting"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -391,7 +568,12 @@ impl LightingPass {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
+        let split = self.half_res && self.ambient.is_some();
+        pass.set_pipeline(if split {
+            &self.pipelines.split
+        } else {
+            &self.pipelines.full
+        });
         pass.set_bind_group(0, atmosphere.shared_full(parity), &[]);
         pass.set_bind_group(2, inputs, &[]);
         pass.set_bind_group(3, lights, &[]);
@@ -410,14 +592,66 @@ fn build(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     sources: &LightingSources,
-) -> Result<wgpu::RenderPipeline, String> {
-    fullscreen_pipeline(
-        device,
-        layout,
-        "lighting.wgsl",
-        &sources.assembled(),
-        HDR_FORMAT,
-    )
+) -> Result<LightingPipelines, String> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("lighting.wgsl"),
+        source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(sources.assembled())),
+    });
+    let make =
+        |label: &str, fragment: &str, split: bool, targets: &[Option<wgpu::ColorTargetState>]| {
+            let constants = [("SPLIT_LIGHTING", if split { 1.0 } else { 0.0 })];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(fragment),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &constants,
+                        ..Default::default()
+                    },
+                    targets,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+    let target = |format| {
+        Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })
+    };
+    let pipelines = LightingPipelines {
+        full: make("lighting", "fs_main", false, &[target(HDR_FORMAT)]),
+        split: make(
+            "lighting (half resolution terms)",
+            "fs_main",
+            true,
+            &[target(HDR_FORMAT)],
+        ),
+        ambient: make(
+            "lighting ambient",
+            "fs_ambient",
+            false,
+            &std::array::from_fn::<_, { AMBIENT_LAYERS as usize }, _>(|_| target(AMBIENT_FORMAT)),
+        ),
+    };
+    match pollster::block_on(scope.pop()) {
+        None => Ok(pipelines),
+        Some(error) => Err(error.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -873,6 +1107,72 @@ fn shape_probe() {{
                 .expect("poll");
             let data = buffer.get_mapped_range(..).expect("mapped");
             bytemuck::pod_read_unaligned(&data[..144])
+        }
+    }
+
+    /// Mean absolute difference per channel (of 255) and the share of channel values differing
+    /// by more than 8, between two displays.
+    fn image_difference(a: &[[u8; 3]], b: &[[u8; 3]]) -> (f64, f64) {
+        assert_eq!(a.len(), b.len());
+        let mut sum = 0.0;
+        let mut over = 0usize;
+        for (p, q) in a.iter().zip(b) {
+            for c in 0..3 {
+                let d = (i32::from(p[c]) - i32::from(q[c])).abs();
+                sum += f64::from(d);
+                over += usize::from(d > 8);
+            }
+        }
+        let n = (a.len() * 3) as f64;
+        (sum / n, over as f64 / n)
+    }
+
+    /// The half resolution path (`half_res_ambient` true) renders the same scene as the per
+    /// pixel path within a small tolerance, with the switch at both values, on rolling terrain
+    /// under the sky with the sun low enough for a shaded side.
+    #[test]
+    fn half_resolution_terms_match_the_full_resolution_pass() {
+        use crate::atmosphere::tests::frame_input;
+        use crate::water::tests::frames::Scene;
+        use glam::Vec3;
+        let Some(mut s) = Scene::new(160, 96) else {
+            eprintln!("no GPU adapter available, skipping half_resolution_terms_match");
+            return;
+        };
+        s.terrain(
+            Vec3::new(-40.0, -5.0, -70.0),
+            80.0,
+            32,
+            |x, z| 3.0 * ((x * 0.25).sin() + (z * 0.2).cos()),
+            |_| 3,
+        );
+        for (sun, altitude) in [
+            (Vec3::new(0.3, 0.8, 0.5), 2.0),
+            (Vec3::new(0.8, 0.25, 0.3), 2.0),
+            (Vec3::new(0.3, 0.8, 0.5), 400.0),
+        ] {
+            let frame = frame_input(
+                600_000.0,
+                altitude,
+                sun,
+                Vec3::new(0.0, -0.3, -1.0),
+                s.width,
+                s.height,
+            );
+            s.passes.lighting.set_half_res(false);
+            s.render(&frame, 3);
+            let full = s.read_display();
+            s.passes.lighting.set_half_res(true);
+            s.render(&frame, 3);
+            let half = s.read_display();
+            assert!(
+                s.passes.lighting.ambient_bytes() > 0,
+                "the half resolution target exists"
+            );
+            let (mean, over) = image_difference(&full, &half);
+            eprintln!("sun {sun:?} altitude {altitude}: mean {mean:.3}, over 8: {over:.4}");
+            assert!(mean < 1.5, "mean difference {mean} at altitude {altitude}");
+            assert!(over < 0.02, "share over 8: {over} at altitude {altitude}");
         }
     }
 }

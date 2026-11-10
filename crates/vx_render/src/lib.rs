@@ -37,6 +37,11 @@ mod ao;
 mod atmosphere;
 mod capture;
 mod cull;
+/// Sampled textures the lighting pass reaches in its fragment stage: 17 since the half
+/// resolution ambient target (M4.6), over the WebGPU default of 16. Metal, Vulkan and DX12
+/// adapters on desktop offer far more.
+pub(crate) const SAMPLED_TEXTURES_PER_STAGE: u32 = 24;
+
 mod lighting;
 mod materials;
 mod pool;
@@ -331,7 +336,7 @@ impl GpuTimings {
     /// passes (the static two only on frames after a parameter change), the second light's sky
     /// view and aerial perspective LUTs (only where the dominant light changes, D43), the sky SH
     /// projection (D39) and the lighting pass.
-    pub const SKY_AND_LIGHTING_PASSES: [&'static str; 8] = [
+    pub const SKY_AND_LIGHTING_PASSES: [&'static str; 9] = [
         "transmittance lut",
         "multiple scattering lut",
         "sky view lut",
@@ -339,6 +344,7 @@ impl GpuTimings {
         "sky view lut (second light)",
         "aerial perspective lut (second light)",
         "sky sh",
+        "lighting ambient",
         "lighting",
     ];
     /// Names of the passes that count against [`Budgets::CULL_MS`]: the main view's cull and
@@ -505,6 +511,10 @@ pub struct GpuMemory {
     /// intermediates and the target the lighting reads, part of
     /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 6.4 MB at 1920x1080.
     pub ao_bytes: usize,
+    /// The half resolution target of the lighting's low frequency terms (four Rgba16Float
+    /// layers, M4.6), part of [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 16.6 MB at 1920x1080, 0
+    /// with `half_res_ambient` off.
+    pub ambient_bytes: usize,
     /// The shadow array (D37), part of [`Budgets::GPU_FRAME_RESOURCES_BYTES`] (D46): 33.6 MB at
     /// the defaults, 0 until the game sizes it and with `--no-shadows`.
     pub shadow_bytes: usize,
@@ -530,6 +540,7 @@ impl GpuMemory {
             + self.frame_target_bytes
             + self.post_bytes
             + self.ao_bytes
+            + self.ambient_bytes
             + self.shadow_bytes
             + self.star_bytes
             + self.lut_bytes
@@ -737,6 +748,8 @@ impl Renderer {
         let pool_bytes = settings.pools.vertex_bytes.max(settings.pools.index_bytes) as u64;
         let adapter_limits = adapter.limits();
         let mut required_limits = wgpu::Limits::default();
+        required_limits.max_sampled_textures_per_shader_stage =
+            SAMPLED_TEXTURES_PER_STAGE.min(adapter_limits.max_sampled_textures_per_shader_stage);
         required_limits.max_storage_buffer_binding_size = required_limits
             .max_storage_buffer_binding_size
             .max(pool_bytes);
@@ -926,6 +939,18 @@ impl Renderer {
             lighting.albedo_variation as f32,
             lighting.detail_normal_strength as f32,
         );
+    }
+
+    /// Keeps the lighting at full resolution whatever the configuration says (the A/B of
+    /// `--full-res-lighting`).
+    pub fn force_full_res_lighting(&mut self) {
+        self.passes.lighting.forbid_half_res();
+    }
+
+    /// Takes `half_res_ambient` of the lighting parameters: whether the lighting pass shades its
+    /// low frequency terms at half resolution (true) or per pixel.
+    pub fn set_lighting_params(&mut self, lighting: &LightingParams) {
+        self.passes.lighting.set_half_res(lighting.half_res_ambient);
     }
 
     /// Takes the ambient occlusion fields of the lighting parameters (D40): `ao_radius_m` and
@@ -1309,6 +1334,7 @@ impl FramePasses {
             frame_target_bytes: self.targets.bytes(),
             post_bytes: post::post_bytes(self.targets.size),
             ao_bytes: ao::ao_bytes(self.targets.size),
+            ambient_bytes: self.lighting.ambient_bytes(),
             shadow_bytes: self.shadow.bytes(),
             star_bytes: self.stars.bytes(),
             lut_bytes: atmosphere::lut_bytes(),
@@ -1926,6 +1952,7 @@ mod tests {
             frame_target_bytes: frame_target_bytes(size),
             post_bytes: post::post_bytes(size),
             ao_bytes: ao::ao_bytes(size),
+            ambient_bytes: lighting::ambient_bytes(size),
             shadow_bytes: shadows.bytes(),
             star_bytes: stars.bytes(),
             lut_bytes: atmosphere::lut_bytes(),
@@ -2109,6 +2136,7 @@ mod tests {
                 + full.frame_target_bytes
                 + full.post_bytes
                 + full.ao_bytes
+                + full.ambient_bytes
                 + full.shadow_bytes
                 + full.star_bytes
                 + full.lut_bytes
