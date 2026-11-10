@@ -192,6 +192,35 @@ impl Default for WaterLook {
     }
 }
 
+/// The colour and extinction of river water (phase 0 of M4.6): rivers are narrow and shallow
+/// against the sea, so the sea's extinction turned any river into an opaque saturated blue sheet
+/// that hid its bed. River water is clearer, so beds show through the shallows, and its colour is
+/// less saturated and leans towards green. Waves, foam, glint and Fresnel are the
+/// [`WaterLook`]'s. The shader uses these where a river strip is the water surface and the
+/// [`WaterLook`] terms for the sea and the lakes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RiverLook {
+    /// As [`WaterLook::absorption_shallow_per_m`]: how fast the bed fades per metre of path.
+    pub absorption_shallow_per_m: Vec3,
+    /// As [`WaterLook::absorption_deep_per_m`]: how fast the water's own colour takes over.
+    pub absorption_deep_per_m: Vec3,
+    /// As [`WaterLook::scattering`]: the linear albedo of deep river water.
+    pub scattering: Vec3,
+}
+
+impl Default for RiverLook {
+    /// Half the sea's extinction in green and blue and less in red than a lake, a bed visible
+    /// through a few metres (the bed keeps 74 % of its blue at 5 m against 70 %, but the own
+    /// colour reaches 30 % at 5 m against 53 %), and a river green blue rather than ocean blue.
+    fn default() -> Self {
+        Self {
+            absorption_shallow_per_m: Vec3::new(0.35, 0.06, 0.04),
+            absorption_deep_per_m: Vec3::new(0.35, 0.07, 0.07),
+            scattering: Vec3::new(0.02, 0.09, 0.16),
+        }
+    }
+}
+
 /// Matches `struct Water` in `assets/shaders/water.wgsl` (engineering rule 9).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -234,9 +263,16 @@ pub(crate) struct WaterUniform {
     pub wave_layers: [[f32; 4]; 2],
     /// Per layer, xyz: drift in pattern periods per time period (whole numbers). w: unused.
     pub wave_drift: [[f32; 4]; 2],
+    /// rgb: [`RiverLook::absorption_shallow_per_m`]. w: unused.
+    pub river_absorption_shallow: [f32; 4],
+    /// rgb: [`RiverLook::absorption_deep_per_m`]. w: unused.
+    pub river_absorption_deep: [f32; 4],
+    /// rgb: [`RiverLook::scattering`]. w: unused.
+    pub river_scattering: [f32; 4],
 }
 
-const _: () = assert!(size_of::<WaterUniform>() == 272);
+const _: () = assert!(size_of::<WaterUniform>() == 320);
+const _: () = assert!(std::mem::offset_of!(WaterUniform, river_absorption_shallow) == 272);
 const _: () = assert!(std::mem::offset_of!(WaterUniform, camera) == 16);
 const _: () = assert!(std::mem::offset_of!(WaterUniform, view) == 32);
 const _: () = assert!(std::mem::offset_of!(WaterUniform, wave_origin) == 112);
@@ -351,6 +387,7 @@ pub(crate) struct WaterBindings<'a> {
 /// The water's resources and the wave pattern pipeline; the shading runs in the lighting pass.
 pub(crate) struct WaterPass {
     look: WaterLook,
+    river_look: RiverLook,
     layers: WaveLayers,
     uniform: wgpu::Buffer,
     pattern_pipeline_layout: wgpu::PipelineLayout,
@@ -454,6 +491,7 @@ impl WaterPass {
         Self {
             layers: wave_layers(&look),
             look,
+            river_look: RiverLook::default(),
             uniform,
             pattern_pipeline_layout,
             pattern_pipeline,
@@ -531,6 +569,10 @@ impl WaterPass {
         self.layers = wave_layers(look);
     }
 
+    pub(crate) fn set_river_look(&mut self, look: &RiverLook) {
+        self.river_look = *look;
+    }
+
     /// Writes the frame's uniform, every frame: with [`WaterView::enabled`] false it tells the
     /// lighting to skip the water. `rivers` says whether the river depth pass draws strips this
     /// frame. Runs after the atmosphere's `prepare_frame`, whose radii it reads.
@@ -584,6 +626,7 @@ impl WaterPass {
         let time = (f64::from(frame.water.time_s) / WATER_TIME_PERIOD_S).rem_euclid(1.0);
         let view = ViewTerms::new(frame, bottom_m, top_m);
         let look = &self.look;
+        let river = &self.river_look;
         let rgb = |v: Vec3, w: f32| v.extend(w).to_array();
         let flag = |b: bool| if b { 1.0 } else { 0.0 };
         WaterUniform {
@@ -624,6 +667,9 @@ impl WaterPass {
             ],
             wave_layers: self.layers.0,
             wave_drift: self.layers.1,
+            river_absorption_shallow: rgb(river.absorption_shallow_per_m, 0.0),
+            river_absorption_deep: rgb(river.absorption_deep_per_m, 0.0),
+            river_scattering: rgb(river.scattering, 0.0),
         }
     }
 

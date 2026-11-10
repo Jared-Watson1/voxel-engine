@@ -71,6 +71,11 @@ struct Water {
     // Per wave layer, xyz: drift of the pattern in periods per time period (whole numbers, so
     // the pattern wraps with the time). w: unused.
     wave_drift: array<vec4<f32>, 2>,
+    // rgb: the same three terms for river water (a river strip is the surface): shallow
+    // absorption, deep absorption and the albedo of deep water. w: unused.
+    river_absorption_shallow: vec4<f32>,
+    river_absorption_deep: vec4<f32>,
+    river_scattering: vec4<f32>,
 };
 
 @group(3) @binding(4) var<uniform> water: Water;
@@ -368,6 +373,8 @@ struct WaterHit {
     // under the highest level plus the caller's band), else NO_LEVEL; the lighting's wet band
     // reads it.
     ground: vec2<f32>,
+    // True where a river strip is the surface (its own absorption and colour).
+    river: bool,
 };
 
 // The water surface along the unit view `ray` through pixel `coord`: first where the ray meets
@@ -394,6 +401,7 @@ fn find_water(
     hit.t = FAR;
     hit.level = 0.0;
     hit.ground = vec2<f32>(NO_LEVEL, 0.0);
+    hit.river = false;
     if water.params.y > 0.5 {
         if h_cam > 0.0 {
             let t_sea = sphere_root(0.0, b, true);
@@ -436,6 +444,7 @@ fn find_water(
             if t < hit.t && h < h_cam {
                 hit.t = t;
                 hit.level = h;
+                hit.river = true;
             }
         }
     }
@@ -492,9 +501,17 @@ fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> W
 
     // The bottom fades with the shallow absorption while the water's own colour builds up with
     // the deep absorption, lit like a horizontal surface.
-    let bottom = exp(-water.absorption_shallow.rgb * path);
-    let own = vec3<f32>(1.0) - exp(-water.absorption_deep.rgb * path);
-    surface += (1.0 - fresnel) * lambert(water.scattering.rgb, up, up, light) * own;
+    var absorption_shallow = water.absorption_shallow.rgb;
+    var absorption_deep = water.absorption_deep.rgb;
+    var scattering = water.scattering.rgb;
+    if hit.river {
+        absorption_shallow = water.river_absorption_shallow.rgb;
+        absorption_deep = water.river_absorption_deep.rgb;
+        scattering = water.river_scattering.rgb;
+    }
+    let bottom = exp(-absorption_shallow * path);
+    let own = vec3<f32>(1.0) - exp(-absorption_deep * path);
+    surface += (1.0 - fresnel) * lambert(scattering, up, up, light) * own;
 
     // Foam where the water is shallow: a solid line along the shore whose soft outer edge
     // wanders a little with the waves, gone by the foam depth.

@@ -29,6 +29,9 @@ fn uniform_layout_matches_the_wgsl() {
             std::mem::offset_of!(WaterUniform, waves),
             std::mem::offset_of!(WaterUniform, wave_layers),
             std::mem::offset_of!(WaterUniform, wave_drift),
+            std::mem::offset_of!(WaterUniform, river_absorption_shallow),
+            std::mem::offset_of!(WaterUniform, river_absorption_deep),
+            std::mem::offset_of!(WaterUniform, river_scattering),
         ]
         .map(|o| o as u32)
     );
@@ -46,6 +49,44 @@ fn uniform_layout_matches_the_wgsl() {
         WATER_WGSL.contains(&lengths),
         "pattern lengths mirrored in water.wgsl: {lengths}"
     );
+}
+
+/// River water is clearer than the sea at every path length that matters for a river's bed, and
+/// the look reaches the shader through the uniform's river terms.
+#[test]
+fn river_water_is_clearer_than_the_sea() {
+    let (sea, river) = (WaterLook::default(), RiverLook::default());
+    assert!(
+        river
+            .absorption_deep_per_m
+            .cmple(sea.absorption_deep_per_m)
+            .all()
+    );
+    assert!(
+        river
+            .absorption_shallow_per_m
+            .cmple(sea.absorption_shallow_per_m)
+            .all()
+    );
+    // A 6.7 m path (a mid depth river at a glance): the sea's own colour reaches 63 % in green.
+    let own = |k: f32| 1.0 - (-k * 6.7).exp();
+    assert!(own(sea.absorption_deep_per_m.y) > 0.6);
+    assert!(
+        own(river.absorption_deep_per_m.y) < 0.4,
+        "{}",
+        own(river.absorption_deep_per_m.y)
+    );
+    // A bed 3 m down keeps most of its green and blue.
+    let kept = |k: f32| (-k * 3.0).exp();
+    assert!(kept(river.absorption_shallow_per_m.y) > 0.8);
+    assert!(kept(river.absorption_shallow_per_m.z) > 0.85);
+    for v in [
+        river.absorption_shallow_per_m,
+        river.absorption_deep_per_m,
+        river.scattering,
+    ] {
+        assert!(v.min_element() >= 0.0 && v.is_finite());
+    }
 }
 
 /// CPU mirror of `level_texel` in water.wgsl: the face, the gnomonic coordinates, the grid
