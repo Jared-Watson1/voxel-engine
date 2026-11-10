@@ -367,8 +367,10 @@ pub struct TerrainParams {
     /// Design default 0.5. Range [`TerrainParams::UNIT_RANGE`].
     pub terrace_share: f64,
     /// Lateral reach in metres at the surface of the domain warp that bends the shape noise's
-    /// features (D48); 0 disables the warp and its kernel call. Design default 0.0 until the
-    /// M4.5 measurement sets it. Range [`TerrainParams::WARP_RANGE_M`].
+    /// features (D48): the octaves after the first sample the direction shifted by up to this
+    /// distance; 0 disables the warp and its kernel call. Design default 300.0 (5 % of the
+    /// default 6 km wavelength), the largest tried that keeps the cold chunk medians within 15 %
+    /// of the M3 close. Range [`TerrainParams::WARP_RANGE_M`].
     pub warp_m: f64,
     /// Wavelength of the patch noise that breaks the biome surface into soil and rock patches on
     /// moderate slopes (D49). Design default 60.0.
@@ -764,7 +766,7 @@ impl Default for TerrainParams {
             biome_band_moisture: 0.03,
             ridge_share: 0.7,
             terrace_share: 0.5,
-            warp_m: 0.0,
+            warp_m: 300.0,
             patch_wavelength_m: 60.0,
             patch_share: 0.35,
             strata_m: 12.0,

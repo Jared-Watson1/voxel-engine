@@ -15,7 +15,7 @@ use crate::cubemap::{
     gnomonic_on, grid_derivative, grid_from_gnomonic, map_inv_denominator, node_direction_from,
     node_grid_coordinate,
 };
-use crate::height::HeightNoise;
+use crate::height::{HeightNoise, ShapeWeights};
 use crate::rivers::{Centreline, MAX_PIECES, centreline, controls};
 use crate::simplex::LANES;
 
@@ -25,6 +25,10 @@ use crate::simplex::LANES;
 /// moves the zero set only through the detail term, by at most a factor of two of the detail
 /// amplitude, and only on slopes steeper than 60 degrees.
 pub(crate) const SLOPE_FACTOR_MIN: f64 = 0.5;
+
+/// Atlas moisture (0 to 1) under which ground counts as dry enough to terrace: the terrace share
+/// ramps from 0 at this moisture to its full value at 0 (D48).
+const DRY_MOISTURE: f64 = 0.35;
 
 /// A Catmull-Rom patch exceeds the range of its 16 nodes by at most this fraction of the range:
 /// the 1D weights' negative part sums to `t (1 - t) / 2 <= 1/8`, and the tensor product's
@@ -1036,8 +1040,9 @@ impl PlanetSampler {
         let (face, x, y) = locate(unit);
         let gx = grid_from_gnomonic(x, map_inv_denominator(x));
         let gy = grid_from_gnomonic(y, map_inv_denominator(y));
-        let (elevation, scale) = self.atlas_base(&lv, face, gx, gy, &mut StencilMemo::new());
-        let noise = self.noise.height(unit, self.noise.octave_count()) * scale;
+        let (elevation, scale, weights) =
+            self.atlas_base(&lv, face, gx, gy, &mut StencilMemo::new());
+        let noise = self.noise.height(unit, self.noise.octave_count(), weights) * scale;
         if !lv.rivers.carves {
             return elevation + noise;
         }
@@ -1711,7 +1716,15 @@ impl PlanetSampler {
     /// The roughness overshoots its 16 nodes by at most 9/32 of their range (and stays at least
     /// 0), so the shape noise stays within `(1 + 9/32) * relief_noise_m * mix(plains_roughness,
     /// 1, r)`, `r` the stencil's largest roughness: the atlas pyramid's noise reach must cover
-    /// that (D32, checked by `atlas_bounds_hold_the_node_function`).
+    /// that (D32, checked by `atlas_bounds_hold_the_node_function`). Every shape of D48 stays
+    /// within -1 to 1, so the bound holds for any blend.
+    ///
+    /// The third value is the blend of the shape noise (D48), from the hardness, the roughness
+    /// `r` and the moisture interpolated the same way (clamped to 0 to 1): `ridge = ridge_share *
+    /// hardness * r`, `terrace = terrace_share * hardness * (1 - r) * dryness` with `dryness =
+    /// clamp((0.35 - moisture) / 0.35, 0, 1)`, and the rest smooth. Their sum is at most
+    /// `max(ridge_share, terrace_share)`, so no weight leaves 0 to 1, and all are continuous in
+    /// the atlas channels.
     #[inline(always)]
     fn atlas_base(
         &self,
@@ -1720,7 +1733,7 @@ impl PlanetSampler {
         gx: f64,
         gy: f64,
         memo: &mut StencilMemo,
-    ) -> (f64, f64) {
+    ) -> (f64, f64, ShapeWeights) {
         let (ei, es) = atlas_cell(gx, lv.mip_cells);
         let (ej, et) = atlas_cell(gy, lv.mip_cells);
         let n0 = f64::from(self.atlas.cells_per_face());
@@ -1737,8 +1750,21 @@ impl PlanetSampler {
         };
         let roughness = memo.roughness(&self.atlas, face, ri, rj);
         let r = interpolate_stencil(roughness, &ws, &wt).clamp(0.0, 1.0);
-        let plains = self.params.terrain.plains_roughness;
-        (elevation_m, plains + (1.0 - plains) * r)
+        let hardness = memo.hardness(&self.atlas, face, ri, rj);
+        let h = interpolate_stencil(hardness, &ws, &wt).clamp(0.0, 1.0);
+        let moisture = memo.moisture(&self.atlas, face, ri, rj);
+        let m = interpolate_stencil(moisture, &ws, &wt).clamp(0.0, 1.0);
+        let t = &self.params.terrain;
+        let dryness = ((DRY_MOISTURE - m) / DRY_MOISTURE).clamp(0.0, 1.0);
+        let weights = ShapeWeights::new(
+            t.ridge_share * h * r,
+            t.terrace_share * h * (1.0 - r) * dryness,
+        );
+        (
+            elevation_m,
+            t.plains_roughness + (1.0 - t.plains_roughness) * r,
+            weights,
+        )
     }
 
     /// Computes a tile's nodes: the atlas elevation and roughness per node, the shape noise one
@@ -1776,6 +1802,7 @@ impl PlanetSampler {
         let mut places = [(key.face, 0.0, 0.0); TILE_NODES];
         let mut elevation = [0.0; TILE_NODES];
         let mut scale = [0.0; TILE_NODES];
+        let mut shapes = [ShapeWeights::SMOOTH; TILE_NODES];
         let mut memo = StencilMemo::new();
         let interior = 0..=lv.cells;
         for k in (0..TILE_NODES).filter(|&k| valid[k]) {
@@ -1798,7 +1825,7 @@ impl PlanetSampler {
                 )
             };
             let (face, gx, gy) = places[k];
-            (elevation[k], scale[k]) = self.atlas_base(lv, face, gx, gy, &mut memo);
+            (elevation[k], scale[k], shapes[k]) = self.atlas_base(lv, face, gx, gy, &mut memo);
         }
 
         let mut noise = [0.0; TILE_NODES];
@@ -1807,7 +1834,8 @@ impl PlanetSampler {
                 continue;
             }
             let lanes: [DVec3; LANES] = std::array::from_fn(|l| dirs[row + l]);
-            let heights = self.noise.height_lanes(lanes, lv.octaves);
+            let lane_shapes: [ShapeWeights; LANES] = std::array::from_fn(|l| shapes[row + l]);
+            let heights = self.noise.height_lanes(lanes, lv.octaves, lane_shapes);
             for l in (0..LANES).filter(|&l| valid[row + l]) {
                 let k = row + l;
                 noise[k] = heights[l] * scale[k];
@@ -2563,6 +2591,10 @@ struct StencilMemo {
     elevation: [f32; 16],
     roughness_key: (CubeFace, i32, i32),
     roughness: [f32; 16],
+    hardness_key: (CubeFace, i32, i32),
+    hardness: [f32; 16],
+    moisture_key: (CubeFace, i32, i32),
+    moisture: [f32; 16],
 }
 
 impl StencilMemo {
@@ -2572,6 +2604,10 @@ impl StencilMemo {
             elevation: [0.0; 16],
             roughness_key: (u8::MAX, 0, 0),
             roughness: [0.0; 16],
+            hardness_key: (u8::MAX, 0, 0),
+            hardness: [0.0; 16],
+            moisture_key: (u8::MAX, 0, 0),
+            moisture: [0.0; 16],
         }
     }
 
@@ -2598,6 +2634,24 @@ impl StencilMemo {
             self.roughness_key = (face, i, j);
         }
         &self.roughness
+    }
+
+    #[inline(always)]
+    fn hardness(&mut self, atlas: &PlanetAtlas, face: CubeFace, i: i32, j: i32) -> &[f32; 16] {
+        if self.hardness_key != (face, i, j) {
+            self.hardness = atlas.stencil(AtlasChannel::Hardness, 0, face, i, j);
+            self.hardness_key = (face, i, j);
+        }
+        &self.hardness
+    }
+
+    #[inline(always)]
+    fn moisture(&mut self, atlas: &PlanetAtlas, face: CubeFace, i: i32, j: i32) -> &[f32; 16] {
+        if self.moisture_key != (face, i, j) {
+            self.moisture = atlas.stencil(AtlasChannel::Moisture, 0, face, i, j);
+            self.moisture_key = (face, i, j);
+        }
+        &self.moisture
     }
 }
 

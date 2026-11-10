@@ -984,7 +984,7 @@ mod tests {
     fn seams_hold_after_an_edit_on_one_side_of_a_face() {
         let s = wide();
         let config = config();
-        let dir = land_directions(s, 300, 1)[0];
+        let dir = land_directions(s, 300, 2)[1];
         let key = surface_key(s, dir, 0);
         let a = Meshed::new(s, key, &[]);
         let (face, b, shared) = Face::ALL
@@ -1105,10 +1105,11 @@ mod tests {
     /// `ChunkKey { level: 0, x: -9852, y: -9490, z: -12854 }` with 2,318 vertices, all blended,
     /// and `ChunkKey { level: 0, x: 5107, y: 7768, z: 16303 }` with 1,990 vertices, none blended.
     ///
-    /// Re-pinned 2026-11-09 by M4.5 workstream M (D49): the slope scaled detail changes both
-    /// meshes (2,317 and 2,000 vertices, the border chunk still all blended, the plain chunk none).
-    const BORDER_CHECKSUM: u64 = 0xeac5_bdf0_e0c0_377f;
-    const PLAIN_CHECKSUM: u64 = 0x9e6b_dd16_ab8d_b27e;
+    /// Re-pinned 2026-11-09 by M4.5 (D48, D49, D50): the chunks are `ChunkKey { level: 0, x: -9852,
+    /// y: -9489, z: -12853 }` (all blended) and `ChunkKey { level: 0, x: 5107, y: 7767, z: 16303 }`
+    /// (none blended); the shapes, the slope scaled detail and the river character change both.
+    const BORDER_CHECKSUM: u64 = 0x8a5c_55d0_eded_f7b5;
+    const PLAIN_CHECKSUM: u64 = 0x2255_ef3a_f9f4_604e;
 
     #[test]
     fn the_early_out_never_skips_a_vertex_the_full_pass_changes() {

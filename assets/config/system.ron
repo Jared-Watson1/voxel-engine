@@ -40,7 +40,7 @@
                 // share on hard dry lowland, the domain warp's reach (0 off).
                 ridge_share: 0.7,
                 terrace_share: 0.5,
-                warp_m: 0.0,
+                warp_m: 300.0,
                 // Surface variation (D49): soil and rock patches on moderate slopes, strata on
                 // steep rock (0 off).
                 patch_wavelength_m: 60.0,

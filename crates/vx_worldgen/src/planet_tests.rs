@@ -446,7 +446,9 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
 /// the shape noise scales with the atlas roughness, rivers carve and the materials follow the
 /// atlas climate (D32, D34), on the 64 cell placeholder atlas of seed 1. Re-pinned again by the
 /// lead at the merge: A2's placeholder climate, the tuned climate defaults and eight octaves.
-/// Re-pinned 2026-11-09 by M4.5 workstream M (D49): the detail noise scales with the slope.
+/// Re-pinned 2026-11-09 by M4.5 (D48, D49, D50): ridged and terraced shapes by the atlas
+/// hardness, roughness and moisture with the domain warp at 300 m; the detail noise scaled by
+/// the slope with strata and patches; the river character.
 #[test]
 fn golden_checksum_at_the_defaults() {
     let s = sampler();
@@ -463,7 +465,7 @@ fn golden_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_CHECKSUM: u64 = 0xc098_4d50_f5d1_8ffc;
+const GOLDEN_CHECKSUM: u64 = 0xd006_115a_ac72_3c68;
 
 /// Walks a radial line away from the surface in steps of half a chunk until three keys in a row
 /// are classified `class`, checking every such key's fill is uniform; returns the keys visited.
@@ -1542,6 +1544,127 @@ fn level_gap_allows_the_slab_skip_at_the_defaults_but_not_at_rough_range_ends() 
     };
     let rough = new_sampler(1, &rough_params, 1.0);
     assert!(rough.level_gap_m(4) > 2.0 * 16.0);
+}
+
+/// Parameter sets at the defaults and at both ends of `ridge_share`, `terrace_share` and
+/// `warp_m` (D48).
+fn character_params() -> Vec<(&'static str, PlanetParams)> {
+    let base = test_params();
+    let with = |f: &dyn Fn(&mut TerrainParams)| {
+        let mut p = base;
+        f(&mut p.terrain);
+        p
+    };
+    vec![
+        ("defaults", base),
+        ("ridge 0", with(&|t| t.ridge_share = 0.0)),
+        ("ridge 1", with(&|t| t.ridge_share = 1.0)),
+        ("terrace 0", with(&|t| t.terrace_share = 0.0)),
+        ("terrace 1", with(&|t| t.terrace_share = 1.0)),
+        (
+            "both 1",
+            with(&|t| (t.ridge_share, t.terrace_share) = (1.0, 1.0)),
+        ),
+        (
+            "warp 0",
+            with(&|t| t.warp_m = *TerrainParams::WARP_RANGE_M.start()),
+        ),
+        ("warp 300", with(&|t| t.warp_m = 300.0)),
+        (
+            "warp max",
+            with(&|t| t.warp_m = *TerrainParams::WARP_RANGE_M.end()),
+        ),
+    ]
+}
+
+/// The full height at level `L` against level `L - 1` at the same direction stays under
+/// `level_gap_m(L)` for every level up to 13, at the defaults and at both ends of the D48 ranges.
+#[test]
+fn level_heights_differ_by_less_than_the_level_gap() {
+    let count = if cfg!(debug_assertions) { 300 } else { 10_000 };
+    for (name, params) in character_params() {
+        let s = new_sampler(SEED, &params, BASE_VOXEL_M);
+        for level in 1..=MAX_LEVEL {
+            let gap = s.level_gap_m(level);
+            let mut worst = 0.0f64;
+            for k in 0..count {
+                let dir = direction(900_000 + 31 * k + u64::from(level));
+                let d = (s.grid_height_m(level, dir) - s.grid_height_m(level - 1, dir)).abs();
+                worst = worst.max(d);
+            }
+            println!("{name} level {level}: worst {worst:.2} m, gap {gap:.2} m");
+            // The estimate leaves out the interpolation error of octaves sampled at eight or more
+            // nodes per wavelength, so the first levels have a gap of 0: a quarter voxel of the
+            // level is allowed on top.
+            let allowed = gap + 0.25 * s.base_voxel_size_m() * f64::from(1u32 << level);
+            assert!(
+                worst < allowed,
+                "{name} level {level}: {worst} m against a gap of {gap} m"
+            );
+        }
+    }
+}
+
+/// The gap in voxels per level and the share of ground the D48 shapes reach, on the cached real
+/// atlas of seed 1 at the design defaults: `cargo test -p vx_worldgen --release -- --ignored
+/// --nocapture real_atlas_gap_and_character`.
+#[test]
+#[ignore = "needs the cached real atlas (a 5 s build otherwise)"]
+fn real_atlas_gap_and_character() {
+    let params = PlanetParams::default();
+    let (atlas, _) = PlanetAtlas::load_or_build(
+        PlanetAtlas::default_cache_dir().as_deref(),
+        SEED,
+        &params,
+        4,
+        &crate::atlas::AtlasProgress::default(),
+    );
+    let s = PlanetSampler::new(SEED, &params, BASE_VOXEL_M, Arc::new(atlas));
+    // Smooth shape alone and no warp: the gap of the M4 form (slope 1.5).
+    let mut m4 = params;
+    (
+        m4.terrain.ridge_share,
+        m4.terrain.terrace_share,
+        m4.terrain.warp_m,
+    ) = (0.0, 0.0, 0.0);
+    let old = PlanetSampler::new(SEED, &m4, BASE_VOXEL_M, Arc::clone(s.atlas()));
+    for level in 1..=MAX_LEVEL {
+        let voxel = s.base_voxel_size_m() * f64::from(1u32 << level);
+        println!(
+            "level {level}: gap {:.1} m, {:.2} voxels (smooth only {:.2})",
+            s.level_gap_m(level),
+            s.level_gap_m(level) / voxel,
+            old.level_gap_m(level) / voxel
+        );
+    }
+    let lv = s.level(0);
+    let mut memo = StencilMemo::new();
+    let (mut land, mut ridged, mut terraced, mut some_terrace) = (0u32, 0u32, 0u32, 0u32);
+    let (mut max_ridge, mut max_terrace) = (0.0f64, 0.0f64);
+    let total = 100_000;
+    for k in 0..total {
+        let dir = direction(1_000_000 + k);
+        if s.atlas().elevation_m(dir) <= 0.0 {
+            continue;
+        }
+        land += 1;
+        let (face, x, y) = locate(dir);
+        let gx = grid_from_gnomonic(x, map_inv_denominator(x));
+        let gy = grid_from_gnomonic(y, map_inv_denominator(y));
+        let (_, _, w) = s.atlas_base(&lv, face, gx, gy, &mut memo);
+        ridged += u32::from(w.ridge > 0.2);
+        terraced += u32::from(w.terrace > 0.2);
+        some_terrace += u32::from(w.terrace > 0.05);
+        max_ridge = max_ridge.max(w.ridge);
+        max_terrace = max_terrace.max(w.terrace);
+    }
+    let pct = |n: u32| 100.0 * f64::from(n) / f64::from(land);
+    println!(
+        "land samples {land}: ridge weight over 0.2 on {:.1} % (max {max_ridge:.2}), terrace weight over 0.2 on {:.1} % and over 0.05 on {:.1} % (max {max_terrace:.2})",
+        pct(ridged),
+        pct(terraced),
+        pct(some_terrace)
+    );
 }
 
 /// Along the rivers of the real atlas pipeline (`PlanetAtlas::build`, workstream A1, at 128 cells
