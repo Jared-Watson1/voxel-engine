@@ -288,9 +288,27 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
             let indices: usize = tiles.iter().map(|t| t.indices.len()).sum();
             let widest = tiles.iter().map(|t| t.radius_m).fold(0.0f64, f64::max);
             let most = tiles.iter().map(|t| t.vertices.len()).max().unwrap_or(0);
+            // Vertices a camera at a tile's centre keeps resident when the game uploads the tiles
+            // whose bounding sphere comes within RESIDENT_KM (the densest such disc).
+            const RESIDENT_KM: f64 = 48.0;
+            let densest = tiles
+                .iter()
+                .map(|centre| {
+                    tiles
+                        .iter()
+                        .filter(|t| {
+                            (t.origin_m - centre.origin_m).length() - t.radius_m
+                                <= RESIDENT_KM * 1e3
+                        })
+                        .map(|t| t.vertices.len())
+                        .sum::<usize>()
+                })
+                .max()
+                .unwrap_or(0);
             println!(
                 "river tiles of {cells_per_tile} cells: {} tiles, {vertices} vertices ({most} in the largest), \
-                 {indices} indices, largest radius {:.0} m, built in {built_ms:.0} ms",
+                 {indices} indices, largest radius {:.0} m, densest {RESIDENT_KM} km disc {densest} vertices, \
+                 built in {built_ms:.0} ms",
                 tiles.len(),
                 widest
             );
