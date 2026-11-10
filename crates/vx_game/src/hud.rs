@@ -31,6 +31,8 @@ pub struct HudData {
     pub grounded: bool,
     pub heading_deg: f64,
     pub speed_m_s: f64,
+    /// Fly cruise speed factor from scrolling; shown when it is not 1.
+    pub speed_scale: f64,
     /// Height above the terrain.
     pub altitude_m: f64,
     /// Height above the planet's mean radius.
@@ -239,7 +241,7 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     };
     let lines_left = [
         mode,
-        speed_text(d.speed_m_s),
+        speed_line(d.speed_m_s, d.speed_scale),
         format!(
             "alt {}  elev {}",
             distance_text(d.altitude_m),
@@ -314,6 +316,15 @@ pub fn distance_text(m: f64) -> String {
     }
 }
 
+fn speed_line(m_s: f64, scale: f64) -> String {
+    let text = speed_text(m_s);
+    if (scale - 1.0).abs() > 0.01 {
+        format!("{text} x{scale:.2}")
+    } else {
+        text
+    }
+}
+
 fn speed_text(m_s: f64) -> String {
     if m_s >= 1000.0 {
         format!("{:.1} km/s", m_s / 1000.0)
@@ -333,5 +344,7 @@ mod tests {
         assert_eq!(distance_text(123_456.0), "123.5 km");
         assert_eq!(speed_text(4.0), "4.0 m/s");
         assert_eq!(speed_text(2500.0), "2.5 km/s");
+        assert_eq!(speed_line(4.0, 1.005), "4.0 m/s");
+        assert_eq!(speed_line(4.0, 1.25), "4.0 m/s x1.25");
     }
 }

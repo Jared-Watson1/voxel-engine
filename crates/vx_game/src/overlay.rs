@@ -361,7 +361,7 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
             ui.weak(
-                "RMB look, WASD move, scroll speed, LMB brush, B dig/place, [ ] radius, \
+                "RMB look, WASD move, Space/E up, Q/C down, Shift boost, Ctrl slow, scroll speed, LMB brush, B dig/place, [ ] radius, \
                  , . time, - = exposure, F12 screenshot",
             );
         });

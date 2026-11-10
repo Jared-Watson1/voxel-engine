@@ -10,11 +10,25 @@ const SCROLL_SPEED_FACTOR: f64 = 1.25;
 const LOOK_RAD_PER_PIXEL: f64 = 0.0025;
 /// Pitch stops this far short of straight up or down so the heading stays defined.
 const PITCH_LIMIT_RAD: f64 = 0.01;
-/// Fly speed per metre of altitude at a speed scale of 1, so a dive from orbit and a stroll over
-/// the grass both take seconds: 20 m/s near the ground, 1 km/s at 1 km, 100 km/s at 100 km.
-const SPEED_PER_ALTITUDE_PER_S: f64 = 1.0;
+/// Cruise speed at and below `FLY_FLOOR_ALTITUDE_M` at a speed scale of 1 (D47).
+pub const FLY_BASE_M_S: f64 = 12.0;
 /// Altitudes below this fly as if at this altitude, so the camera never stalls on the ground.
-const SPEED_FLOOR_ALTITUDE_M: f64 = 20.0;
+pub const FLY_FLOOR_ALTITUDE_M: f64 = 20.0;
+/// Exponent of the cruise speed over the altitude ratio: sublinear, so a climb raises the speed
+/// gently (about 152 m/s at 1 km, 3.0 km/s at 100 km).
+pub const FLY_ALTITUDE_EXPONENT: f64 = 0.65;
+/// Speed multiplier while the boost key is held; the precision key divides by the same factor.
+pub const BOOST_FACTOR: f64 = 4.0;
+/// Time constant of the velocity easing while the target speed is higher than the current one.
+const ACCEL_TAU_S: f64 = 0.3;
+/// Time constant of the velocity easing otherwise, so the camera glides to rest after release.
+const BRAKE_TAU_S: f64 = 0.2;
+
+/// Cruise speed in metres per second at `altitude_m` above the terrain for a speed scale of 1.
+pub fn cruise_speed_m_s(altitude_m: f64) -> f64 {
+    FLY_BASE_M_S
+        * (altitude_m.max(FLY_FLOOR_ALTITUDE_M) / FLY_FLOOR_ALTITUDE_M).powf(FLY_ALTITUDE_EXPONENT)
+}
 
 /// Movement keys held this frame, in camera local axes; up and down follow the local vertical.
 /// `boost` (Shift) multiplies the fly speed and sprints on foot, `slow` (Control) divides the
@@ -40,8 +54,10 @@ pub struct MoveInput {
 pub struct FlyCamera {
     pub position: WorldPos,
     orientation: DQuat,
-    /// Multiplies the altitude based speed; scrolling changes it.
+    /// Multiplies the cruise speed; scrolling changes it.
     pub speed_scale: f64,
+    /// Velocity in the body fixed frame, eased towards the held keys' target (D47).
+    pub velocity_m_s: DVec3,
     /// Speed of the last update in metres per second, for the overlay.
     pub speed_m_s: f64,
     pub projection: Projection,
@@ -53,6 +69,7 @@ impl FlyCamera {
             position,
             orientation: DQuat::IDENTITY,
             speed_scale: 1.0,
+            velocity_m_s: DVec3::ZERO,
             speed_m_s: 0.0,
             projection,
         };
@@ -95,7 +112,24 @@ impl FlyCamera {
             .clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE);
     }
 
-    /// Moves by the held keys for `dt_s` at a speed proportional to `altitude_m`, then keeps the
+    /// Zeroes the velocity, for modes that move the camera by other means.
+    pub fn stop(&mut self) {
+        self.velocity_m_s = DVec3::ZERO;
+        self.speed_m_s = 0.0;
+    }
+
+    /// Removes the velocity component along `direction` when it points the opposite way, so a
+    /// clearance push does not leave the camera driving into the ground.
+    pub fn cancel_velocity_against(&mut self, direction: DVec3) {
+        let into = self.velocity_m_s.dot(direction);
+        if into < 0.0 {
+            self.velocity_m_s -= direction * into;
+            self.speed_m_s = self.velocity_m_s.length();
+        }
+    }
+
+    /// Eases the velocity towards the held keys at the cruise speed for `altitude_m` (time
+    /// constants 0.3 s accelerating, 0.2 s braking), advances the position, then keeps the
     /// horizon level against the new radial up.
     pub fn update(&mut self, input: MoveInput, dt_s: f64, altitude_m: f64) {
         let axis = |pos: bool, neg: bool| f64::from(u8::from(pos)) - f64::from(u8::from(neg));
@@ -105,22 +139,25 @@ impl FlyCamera {
             axis(input.back, input.forward),
         );
         let up = self.up();
-        let direction = self.orientation * local + up * axis(input.up, input.down);
-        // Shift and Control scale the speed until the D47 camera lands (M4.5 workstream N).
+        let direction =
+            (self.orientation * local + up * axis(input.up, input.down)).normalize_or_zero();
         let modifier = if input.boost {
-            4.0
+            BOOST_FACTOR
         } else if input.slow {
-            0.25
+            1.0 / BOOST_FACTOR
         } else {
             1.0
         };
-        self.speed_m_s = modifier
-            * self.speed_scale
-            * SPEED_PER_ALTITUDE_PER_S
-            * altitude_m.max(SPEED_FLOOR_ALTITUDE_M);
-        if direction != DVec3::ZERO {
-            self.position.m += direction.normalize() * self.speed_m_s * dt_s;
-        }
+        let cruise = modifier * self.speed_scale * cruise_speed_m_s(altitude_m);
+        let target = direction * cruise;
+        let tau_s = if target.length() > self.velocity_m_s.length() {
+            ACCEL_TAU_S
+        } else {
+            BRAKE_TAU_S
+        };
+        self.velocity_m_s += (target - self.velocity_m_s) * (1.0 - (-dt_s / tau_s).exp());
+        self.speed_m_s = self.velocity_m_s.length();
+        self.position.m += self.velocity_m_s * dt_s;
         // Carry the view with the turn of the local vertical, so flying around the planet keeps
         // the pitch relative to the horizon instead of a fixed direction in space.
         let transport = DQuat::from_rotation_arc(up, self.up());
@@ -246,18 +283,100 @@ mod tests {
         assert!(f > -1.0 && f < -0.99, "{f}");
     }
 
-    #[test]
-    fn speed_follows_altitude_and_scroll_clamps() {
+    fn camera_at_rest() -> FlyCamera {
         let p = DVec3::new(0.0, 10_000.0, 0.0);
-        let mut camera = FlyCamera::looking_at(WorldPos::body_fixed(p), p + DVec3::X, projection());
-        camera.update(MoveInput::default(), 0.0, 1000.0);
-        assert_eq!(camera.speed_m_s, 1000.0);
-        camera.update(MoveInput::default(), 0.0, 0.5);
-        assert_eq!(camera.speed_m_s, SPEED_FLOOR_ALTITUDE_M);
+        FlyCamera::looking_at(WorldPos::body_fixed(p), p + DVec3::X, projection())
+    }
+
+    fn forward_input() -> MoveInput {
+        MoveInput {
+            forward: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cruise_speed_follows_the_sublinear_curve() {
+        assert_eq!(cruise_speed_m_s(20.0), 12.0);
+        assert_eq!(cruise_speed_m_s(0.5), 12.0);
+        let at_1km = 12.0 * 50.0_f64.powf(0.65);
+        assert!((cruise_speed_m_s(1000.0) - at_1km).abs() < 1.0e-9);
+        assert!((at_1km - 152.0).abs() < 2.0, "{at_1km}");
+        let at_100km = 12.0 * 5000.0_f64.powf(0.65);
+        assert!((cruise_speed_m_s(100_000.0) - at_100km).abs() < 1.0e-6);
+        assert!((at_100km - 3000.0).abs() < 60.0, "{at_100km}");
+    }
+
+    #[test]
+    fn velocity_eases_in_and_glides_to_rest() {
+        let mut camera = camera_at_rest();
+        let cruise = cruise_speed_m_s(20.0);
+        let dt = 1.0 / 120.0;
+        for _ in 0..(3.0 * ACCEL_TAU_S / dt).ceil() as usize + 1 {
+            camera.update(forward_input(), dt, 20.0);
+        }
+        assert!(camera.speed_m_s > 0.95 * cruise, "{}", camera.speed_m_s);
+        assert!(camera.speed_m_s < cruise);
+        for _ in 0..(5.0 * BRAKE_TAU_S / dt).ceil() as usize + 1 {
+            camera.update(MoveInput::default(), dt, 20.0);
+        }
+        assert!(camera.speed_m_s < 0.01 * cruise, "{}", camera.speed_m_s);
+        assert!(
+            camera.speed_m_s > 0.0,
+            "the camera glides instead of stopping dead"
+        );
+    }
+
+    #[test]
+    fn boost_multiplies_and_slow_divides_the_cruise_speed() {
+        let settle = |input: MoveInput| {
+            let mut camera = camera_at_rest();
+            for _ in 0..2400 {
+                camera.update(input, 1.0 / 120.0, 20.0);
+            }
+            camera.speed_m_s
+        };
+        let base = settle(forward_input());
+        let boosted = settle(MoveInput {
+            boost: true,
+            ..forward_input()
+        });
+        let slowed = settle(MoveInput {
+            slow: true,
+            ..forward_input()
+        });
+        assert!((base - 12.0).abs() < 0.05, "{base}");
+        assert!((boosted / base - 4.0).abs() < 1.0e-2, "{boosted}");
+        assert!((base / slowed - 4.0).abs() < 1.0e-2, "{slowed}");
+    }
+
+    #[test]
+    fn clearance_cancels_only_the_inward_velocity() {
+        let mut camera = camera_at_rest();
+        camera.velocity_m_s = DVec3::new(3.0, -5.0, 0.0);
+        camera.cancel_velocity_against(DVec3::Y);
+        assert_eq!(camera.velocity_m_s, DVec3::new(3.0, 0.0, 0.0));
+        camera.velocity_m_s = DVec3::new(3.0, 5.0, 0.0);
+        camera.cancel_velocity_against(DVec3::Y);
+        assert_eq!(camera.velocity_m_s.y, 5.0);
+    }
+
+    #[test]
+    fn scroll_clamps_and_scales_the_cruise_speed() {
+        let mut camera = camera_at_rest();
         camera.scroll(1000.0);
         assert_eq!(camera.speed_scale, MAX_SPEED_SCALE);
         camera.scroll(-1000.0);
         assert_eq!(camera.speed_scale, MIN_SPEED_SCALE);
+        camera.speed_scale = 2.0;
+        for _ in 0..2400 {
+            camera.update(forward_input(), 1.0 / 120.0, 20.0);
+        }
+        assert!(
+            (camera.speed_m_s - 24.0).abs() < 0.1,
+            "{}",
+            camera.speed_m_s
+        );
     }
 
     #[test]

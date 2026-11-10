@@ -22,6 +22,8 @@ pub const EYE_ABOVE_FEET_M: f64 = 1.3;
 pub const WALK_SPEED_M_S: f64 = 4.0;
 pub const SPRINT_SPEED_M_S: f64 = 8.0;
 /// Upward speed of a jump: about 1.3 m high at 9.81 m/s^2.
+/// Time constant of the ground speed easing, so a start or a stop takes about 0.3 s (D47).
+const GROUND_ACCEL_TAU_S: f64 = 0.1;
 pub const JUMP_SPEED_M_S: f64 = 5.0;
 /// Cosine of the steepest ground that counts as standing, 50 degrees from the horizontal;
 /// steeper ground is slid down under gravity.
@@ -74,6 +76,9 @@ pub struct Player {
     /// Centre of the feet sphere, body fixed.
     pub feet: WorldPos,
     pub velocity_m_s: DVec3,
+    /// Level velocity the legs drive, eased towards the keys' target. Kept apart from
+    /// `velocity_m_s` so a contact that redirects the velocity does not drain the ease.
+    drive_m_s: DVec3,
     pub grounded: bool,
     ground_normal: DVec3,
     jump_held: bool,
@@ -88,6 +93,7 @@ impl Player {
             mode,
             feet,
             velocity_m_s: DVec3::ZERO,
+            drive_m_s: DVec3::ZERO,
             grounded: false,
             ground_normal: feet.m.normalize_or(DVec3::Y),
             jump_held: false,
@@ -110,6 +116,7 @@ impl Player {
         let up = eye_m.normalize_or(DVec3::Y);
         self.feet.m = eye_m - up * EYE_ABOVE_FEET_M;
         self.velocity_m_s = DVec3::ZERO;
+        self.drive_m_s = DVec3::ZERO;
         self.grounded = false;
     }
 
@@ -162,7 +169,10 @@ impl Player {
             // radial part at the foot of a wall, where the gradient blends the floor and the
             // wall, and launch the body.
             let along = (wish - up * wish.dot(up)).normalize_or_zero();
-            self.velocity_m_s = along * speed;
+            let blend = 1.0 - (-dt_s / GROUND_ACCEL_TAU_S).exp();
+            let level = self.drive_m_s - up * self.drive_m_s.dot(up);
+            self.drive_m_s = level + (along * speed - level) * blend;
+            self.velocity_m_s = self.drive_m_s;
             if jump {
                 self.velocity_m_s += up * JUMP_SPEED_M_S;
                 self.grounded = false;
@@ -177,6 +187,7 @@ impl Player {
                 tangent *= speed / tangent_speed;
             }
             v = tangent + up * v_up.max(-TERMINAL_SPEED_M_S);
+            self.drive_m_s = tangent;
             self.velocity_m_s = v;
         }
 

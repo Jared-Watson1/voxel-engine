@@ -934,6 +934,7 @@ impl Running {
                         .advance(self.input, self.camera.forward(), dt_s, g, &field);
                     self.camera.position.m = self.player.eye_m();
                     let altitude = world.altitude_m(self.camera.position.m);
+                    self.camera.stop();
                     self.camera.update(MoveInput::default(), dt_s, altitude);
                     self.camera.speed_m_s = self.player.speed_m_s();
                 }
@@ -942,11 +943,12 @@ impl Running {
                     self.camera.update(self.input, dt_s, altitude);
                     // Automated runs keep the M2 start pose for comparable numbers and captures.
                     if self.fly_clearance {
-                        self.camera.position.m = player::keep_clear(
-                            self.camera.position.m,
-                            player::FLY_CLEARANCE_M,
-                            &field,
-                        );
+                        let before = self.camera.position.m;
+                        let cleared = player::keep_clear(before, player::FLY_CLEARANCE_M, &field);
+                        if cleared != before {
+                            self.camera.cancel_velocity_against(cleared - before);
+                        }
+                        self.camera.position.m = cleared;
                     }
                 }
             }
@@ -986,6 +988,7 @@ impl Running {
             grounded: self.player.grounded,
             heading_deg: nav::heading_deg(camera_m, self.camera.forward()),
             speed_m_s: self.camera.speed_m_s,
+            speed_scale: self.camera.speed_scale,
             altitude_m: self.world.as_ref().map_or(0.0, |w| {
                 // On foot the eye's clearance from the nearest terrain, while the resident field
                 // can measure it (its samples saturate a few voxels out); in flight, or beyond
