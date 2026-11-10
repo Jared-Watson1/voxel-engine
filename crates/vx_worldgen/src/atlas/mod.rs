@@ -318,6 +318,23 @@ pub struct RiverPoint {
     pub depth_m: f32,
 }
 
+/// Summary of the hydrology channels, for the viewer and the tests.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HydroStats {
+    /// Lowest precipitation over the nodes in metres a year.
+    pub precipitation_min_m: f64,
+    /// Highest precipitation over the nodes in metres a year.
+    pub precipitation_max_m: f64,
+    /// Mean precipitation over the land nodes in metres a year.
+    pub land_precipitation_mean_m: f64,
+    /// Highest Strahler order.
+    pub max_strahler: u8,
+    /// Number of lakes.
+    pub lakes: usize,
+    /// Total surface of the lakes in square kilometres.
+    pub lake_area_km2: f64,
+}
+
 /// The hydrology channels sampled by [`PlanetAtlas::hydro_sample`] (D51).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HydroSample {
@@ -915,6 +932,39 @@ impl PlanetAtlas {
             min_elevation_m: min,
             max_elevation_m: max,
             biome_fractions: biomes.map(|c| c as f64 / total_f),
+        }
+    }
+
+    /// Summary of the hydrology channels, computed on each call.
+    pub fn hydro_stats(&self) -> HydroStats {
+        let identity = pyramid::NodeIdentity::new(self.cells);
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        let (mut sum, mut land) = (0.0f64, 0usize);
+        let mut order = 0u8;
+        for &slot in &identity.rep {
+            let k = identity.data_index(slot as usize);
+            let p = f64::from(self.hydro.precipitation.data[k]);
+            lo = lo.min(p);
+            hi = hi.max(p);
+            if self.elevation.data[k] > 0.0 {
+                sum += p;
+                land += 1;
+            }
+            order = order.max(self.hydro.strahler[k]);
+        }
+        HydroStats {
+            precipitation_min_m: lo,
+            precipitation_max_m: hi,
+            land_precipitation_mean_m: sum / land.max(1) as f64,
+            max_strahler: order,
+            lakes: self.hydro.lakes.len(),
+            lake_area_km2: self
+                .hydro
+                .lakes
+                .iter()
+                .map(|l| f64::from(l.area_m2))
+                .sum::<f64>()
+                / 1.0e6,
         }
     }
 

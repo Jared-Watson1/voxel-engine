@@ -126,6 +126,37 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         .flat_map(|r| r.points.iter())
         .fold(0.0f32, |w, p| w.max(p.width_m));
     println!("  river points {points}, widest {widest:.0} m");
+    let mut decades = [0usize; 5];
+    for p in atlas.rivers().iter().flat_map(|r| r.points.iter()) {
+        let k = match p.width_m {
+            w if w < 1.0 => 0,
+            w if w < 10.0 => 1,
+            w if w < 100.0 => 2,
+            w if w < 150.0 => 3,
+            _ => 4,
+        };
+        decades[k] += 1;
+    }
+    println!(
+        "  river points by width: under 1 m {}, 1 to 10 m {}, 10 to 100 m {}, 100 to 150 m {}, at the cap {}",
+        decades[0], decades[1], decades[2], decades[3], decades[4]
+    );
+    let (mut q_min, mut q_max) = (f32::MAX, 0.0f32);
+    for p in atlas.rivers().iter().flat_map(|r| r.points.iter()) {
+        q_min = q_min.min(p.discharge_m3_s);
+        q_max = q_max.max(p.discharge_m3_s);
+    }
+    println!("  river discharge {q_min:.2} to {q_max:.0} m^3/s");
+    let hy = atlas.hydro_stats();
+    println!(
+        "  precipitation {:.2} to {:.2} m (land mean {:.2}), max strahler {}, lakes {} (area {:.0} km^2)",
+        hy.precipitation_min_m,
+        hy.precipitation_max_m,
+        hy.land_precipitation_mean_m,
+        hy.max_strahler,
+        hy.lakes,
+        hy.lake_area_km2
+    );
     let mut land = land_elevations(&atlas);
     if !land.is_empty() {
         land.sort_by(f64::total_cmp);
@@ -197,7 +228,12 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             "elevation" => elevation_image(&samples, &planet, &view),
             "rivers" => {
                 let mut image = elevation_image(&samples, &planet, &view);
-                draw_rivers(&mut image, &atlas, &view, planet.terrain.river_width_m);
+                draw_rivers(
+                    &mut image,
+                    &atlas,
+                    &view,
+                    0.25 * planet.terrain.river_width_cap_m,
+                );
                 image
             }
             "water" => map(&samples, |s| {

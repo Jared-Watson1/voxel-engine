@@ -197,6 +197,7 @@ fn build(
             }
             river_offsets.push(river_mix.len() as u32);
         }
+        rivers::apply_hydraulic_geometry(&mut rivers, params);
         let grid = |values: &[f32]| graph.to_face_grids(values, 0.0, threads);
         let discharge: Vec<f32> = h.discharge.iter().map(|&q| q as f32).collect();
         let lake_ids = graph.to_face_grids(
@@ -569,7 +570,6 @@ mod tests {
                     pair[1].level_m <= pair[0].level_m,
                     "river levels rise downstream"
                 );
-                assert!(pair[0].width_m > 0.0 && pair[0].depth_m > 0.0);
             }
             // The last point is the sea, a lake or a vertex continuing another river.
             let last = river.points.last().unwrap();
@@ -580,33 +580,51 @@ mod tests {
                 assert_eq!(last.level_m, 0.0);
             }
         }
-        // The width cap holds at both ends of its range and below the base width, and the depth
-        // stops growing with the width (a capped reach keeps the aspect ratio of the largest
-        // uncapped one).
-        let t = &p.terrain;
-        for cap_m in [
-            *TerrainParams::RIVER_WIDTH_RANGE_M.start(),
-            30.0,
-            t.river_width_cap_m,
-            *TerrainParams::RIVER_WIDTH_RANGE_M.end(),
+    }
+
+    #[test]
+    fn hydraulic_geometry_follows_the_discharge_and_the_caps() {
+        let mut p = params(64);
+        let mut rivers = vec![super::super::River {
+            points: [0.5f32, 1.3, 100.0, 1.0e4, 1.0e7]
+                .iter()
+                .map(|&q| super::super::RiverPoint {
+                    dir: DVec3::X,
+                    level_m: 0.0,
+                    discharge_m3_s: q,
+                    width_m: 0.0,
+                    depth_m: 0.0,
+                })
+                .collect(),
+        }];
+        for (cap_w, cap_d) in [
+            (
+                *TerrainParams::RIVER_WIDTH_RANGE_M.start(),
+                *TerrainParams::RIVER_DEPTH_RANGE_M.start(),
+            ),
+            (150.0, 25.0),
+            (
+                *TerrainParams::RIVER_WIDTH_RANGE_M.end(),
+                *TerrainParams::RIVER_DEPTH_RANGE_M.end(),
+            ),
         ] {
-            let mut q = p;
-            q.terrain.river_width_cap_m = cap_m;
-            let mut widest = 0.0f64;
-            for river in rivers::trace(&graph, &s, &q).0 {
-                for pt in &river.points {
-                    let (w, d) = (f64::from(pt.width_m), f64::from(pt.depth_m));
-                    assert!(w <= cap_m * (1.0 + 1e-6), "width {w} over the cap {cap_m}");
-                    assert!(
-                        d <= t.river_depth_m * (cap_m / t.river_width_m) * (1.0 + 1e-6),
-                        "depth {d} at the cap {cap_m}"
-                    );
-                    widest = widest.max(w);
-                }
+            p.terrain.river_width_cap_m = cap_w;
+            p.terrain.river_depth_cap_m = cap_d;
+            rivers::apply_hydraulic_geometry(&mut rivers, &p);
+            let pts = &rivers[0].points;
+            for pair in pts.windows(2) {
+                assert!(pair[1].width_m >= pair[0].width_m && pair[1].depth_m >= pair[0].depth_m);
             }
-            println!("cap {cap_m} m: widest river {widest} m");
-            if cap_m <= 30.0 {
-                assert!(widest >= 0.99 * cap_m.min(30.0), "the cap never bites");
+            for pt in pts {
+                assert!(f64::from(pt.width_m) <= cap_w * (1.0 + 1e-6));
+                assert!(f64::from(pt.depth_m) <= cap_d * (1.0 + 1e-6));
+            }
+            if cap_w == 150.0 {
+                assert!((f64::from(pts[1].width_m) - 4.0 * 1.3f64.sqrt()).abs() < 1e-4);
+                assert!((f64::from(pts[2].width_m) - 40.0).abs() < 1e-4);
+                assert!((f64::from(pts[2].depth_m) - 0.3 * 6.309_573_444_8).abs() < 1e-4);
+                assert_eq!(pts[4].width_m, 150.0);
+                assert_eq!(pts[4].depth_m, 25.0);
             }
         }
     }

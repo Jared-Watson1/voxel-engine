@@ -21,7 +21,7 @@ mod textures;
 
 pub use atlas::{
     ATLAS_VERSION, AtlasChannel, AtlasKey, AtlasProgress, AtlasReport, AtlasSample, AtlasStage,
-    AtlasStats, Biome, HydroSample, PlanetAtlas, River, RiverPoint, RiverSegment,
+    AtlasStats, Biome, HydroSample, HydroStats, PlanetAtlas, River, RiverPoint, RiverSegment,
 };
 pub use blend::mesh_surface_chunk;
 pub use cache::HeightCacheStats;
