@@ -8,12 +8,14 @@ use std::time::Instant;
 
 use glam::DVec3;
 use vx_core::PlanetParams;
-use vx_worldgen::{AtlasProgress, AtlasReport, AtlasSample, AtlasStage, Biome, PlanetAtlas};
+use vx_worldgen::{
+    AtlasProgress, AtlasReport, AtlasSample, AtlasStage, Biome, HydroSample, PlanetAtlas,
+};
 
 const WIDTH: usize = 2048;
 const HEIGHT: usize = 1024;
 
-const CHANNELS: [&str; 12] = [
+const CHANNELS: [&str; 20] = [
     "elevation",
     "rivers",
     "water",
@@ -26,6 +28,14 @@ const CHANNELS: [&str; 12] = [
     "plates",
     "boundaries",
     "uplift",
+    "precipitation",
+    "discharge",
+    "area",
+    "flow",
+    "hand",
+    "slope",
+    "strahler",
+    "lakes",
 ];
 
 struct Options {
@@ -182,7 +192,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             .sum()
     };
     println!(
-        "BENCH-ATLAS cells={} radius_km={} seed={} threads={} cached={} total_ms={:.0} plates_ms={:.0} uplift_ms={:.0} erosion_ms={:.0} drainage_ms={:.0} climate_ms={:.0} finish_ms={:.0} land_fraction={:.4} continents={} rivers={} lakes={}",
+        "BENCH-ATLAS cells={} radius_km={} seed={} threads={} cached={} total_ms={:.0} plates_ms={:.0} uplift_ms={:.0} erosion_ms={:.0} drainage_ms={:.0} hydrology_ms={:.0} climate_ms={:.0} finish_ms={:.0} land_fraction={:.4} continents={} rivers={} river_points={} lakes={} precipitation_land_mean_m={:.3} max_strahler={}",
         atlas.cells_per_face(),
         planet.radius_km,
         options.seed,
@@ -193,12 +203,16 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         stage(AtlasStage::Uplift),
         stage(AtlasStage::Erosion),
         stage(AtlasStage::Drainage),
+        stage(AtlasStage::Hydrology),
         stage(AtlasStage::Climate) + stage(AtlasStage::Biomes),
         stage(AtlasStage::Finishing),
         stats.land_fraction,
         stats.continents,
         stats.rivers,
-        stats.lakes
+        points,
+        stats.lakes,
+        hy.land_precipitation_mean_m,
+        hy.max_strahler
     );
 
     let wanted: Vec<&str> = if options.channel == "all" {
@@ -217,6 +231,20 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let view = View::new(options.view);
     let t0 = Instant::now();
     let samples = sample_all(&atlas, &view, options.threads);
+    let hydro_channels = [
+        "precipitation",
+        "discharge",
+        "area",
+        "flow",
+        "hand",
+        "slope",
+        "strahler",
+        "lakes",
+    ];
+    let hydro = wanted
+        .iter()
+        .any(|c| hydro_channels.contains(c))
+        .then(|| sample_hydro(&atlas, &view, options.threads));
     let tectonic_channels = ["plates", "boundaries", "uplift"];
     let tectonics = (!options.placeholder && wanted.iter().any(|c| tectonic_channels.contains(c)))
         .then(|| PlanetAtlas::tectonics(options.seed, &planet, options.threads));
@@ -264,6 +292,13 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                     lerp3([250, 240, 200], [120, 30, 20], t)
                 }
             }),
+            "precipitation" | "discharge" | "area" | "flow" | "hand" | "slope" | "strahler"
+            | "lakes" => {
+                let Some(hy) = &hydro else {
+                    continue;
+                };
+                hydro_image(channel, &samples, hy, &view)
+            }
             "plates" | "boundaries" | "uplift" => {
                 let Some(t) = &tectonics else {
                     continue;
@@ -423,6 +458,125 @@ fn sample_all(atlas: &PlanetAtlas, view: &View, threads: usize) -> Vec<AtlasSamp
         }
     });
     out
+}
+
+fn sample_hydro(atlas: &PlanetAtlas, view: &View, threads: usize) -> Vec<HydroSample> {
+    let blank = atlas.hydro_sample(DVec3::Y);
+    let mut out = vec![blank; WIDTH * HEIGHT];
+    let rows_per = HEIGHT.div_ceil(threads.max(1));
+    std::thread::scope(|scope| {
+        for (chunk_index, chunk) in out.chunks_mut(rows_per * WIDTH).enumerate() {
+            scope.spawn(move || {
+                for (k, s) in chunk.iter_mut().enumerate() {
+                    let y = chunk_index * rows_per + k / WIDTH;
+                    *s = atlas.hydro_sample(view.dir((k % WIDTH) as f64, y as f64));
+                }
+            });
+        }
+    });
+    out
+}
+
+/// One hydrology channel as an image; the ocean is a dark blue in all of them.
+fn hydro_image(channel: &str, samples: &[AtlasSample], hy: &[HydroSample], view: &View) -> Image {
+    let sea = [20, 40, 90];
+    let mut image: Image = Vec::with_capacity(samples.len());
+    for (k, (s, h)) in samples.iter().zip(hy).enumerate() {
+        if s.elevation_m <= 0.0 {
+            image.push(sea);
+            continue;
+        }
+        let colour = match channel {
+            "precipitation" => ramp(
+                &[
+                    (0.0, [150, 110, 60]),
+                    (0.4, [220, 200, 120]),
+                    (1.0, [90, 170, 90]),
+                    (2.0, [40, 110, 200]),
+                    (3.0, [120, 60, 200]),
+                ],
+                h.precipitation_m,
+            ),
+            "discharge" => {
+                let l = (h.discharge_m3_s.max(1.0e-3).log10() + 3.0) / 7.0;
+                ramp(
+                    &[
+                        (0.0, [30, 30, 30]),
+                        (0.5, [40, 90, 160]),
+                        (1.0, [240, 250, 255]),
+                    ],
+                    l,
+                )
+            }
+            "area" => ramp(
+                &[
+                    (5.0, [30, 30, 30]),
+                    (8.0, [40, 90, 160]),
+                    (12.0, [240, 250, 255]),
+                ],
+                h.log10_area_m2,
+            ),
+            "flow" => {
+                let d = h.flow_dir;
+                if d.length_squared() < 0.5 {
+                    [40, 40, 40]
+                } else {
+                    // East and north components of the flow at the pixel.
+                    let dir = view.dir((k % WIDTH) as f64, (k / WIDTH) as f64);
+                    let east = DVec3::Y.cross(dir).normalize_or_zero();
+                    let north = dir.cross(east);
+                    let angle = d.dot(north).atan2(d.dot(east)).to_degrees() + 180.0;
+                    hue(angle)
+                }
+            }
+            "hand" => ramp(
+                &[
+                    (0.0, [40, 90, 200]),
+                    (20.0, [90, 170, 90]),
+                    (150.0, [200, 190, 110]),
+                    (600.0, [240, 240, 240]),
+                ],
+                h.hand_m,
+            ),
+            "slope" => grey((h.slope * 8.0).sqrt()),
+            "strahler" => ramp(
+                &[
+                    (0.0, [30, 30, 30]),
+                    (1.0, [70, 110, 190]),
+                    (3.0, [60, 200, 200]),
+                    (6.0, [250, 230, 80]),
+                ],
+                f64::from(h.strahler),
+            ),
+            _ => match h.lake {
+                Some(id) => {
+                    let x = (u64::from(id) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    [
+                        (x >> 56) as u8 | 0x40,
+                        (x >> 48) as u8 | 0x40,
+                        (x >> 40) as u8 | 0x80,
+                    ]
+                }
+                None => [60, 60, 60],
+            },
+        };
+        image.push(colour);
+    }
+    image
+}
+
+fn hue(degrees: f64) -> [u8; 3] {
+    let h = degrees.rem_euclid(360.0) / 60.0;
+    let x = 1.0 - (h % 2.0 - 1.0).abs();
+    let (r, g, b) = match h as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    [(r * 230.0) as u8, (g * 230.0) as u8, (b * 230.0) as u8]
 }
 
 type Image = Vec<[u8; 3]>;

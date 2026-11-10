@@ -290,6 +290,7 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
     let mut temp_sum = vec![0.0f64; lake_count];
     let mut members = vec![0u32; lake_count];
     let mut exit: Vec<(u32, f64)> = vec![(NONE, -1.0); lake_count];
+    #[allow(clippy::needless_range_loop)]
     for v in 0..count {
         let id = surface.lake[v];
         if id == NONE || surface.sea[v] {
@@ -387,7 +388,7 @@ mod tests {
             assert!((a - b).abs() <= tol * b.abs().max(1.0), "{a} vs {b}")
         };
         for &x in &[
-            1.0e-6, 0.3, 1.0, 1.0001, 1.4142, 1.5, 2.0, 10.0, 1234.5, 6.0e9, 1.0e16,
+            1.0e-6, 0.3, 1.0, 1.0001, 1.4143, 1.5, 2.0, 10.0, 1234.5, 6.0e9, 1.0e16,
         ] {
             allow(ln_det(x), x.ln(), 1e-9);
             allow(log10_det(x), x.log10(), 1e-9);

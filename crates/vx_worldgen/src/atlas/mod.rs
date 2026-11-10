@@ -72,6 +72,8 @@ pub enum AtlasStage {
     Climate,
     /// Biome classification from elevation, temperature and moisture.
     Biomes,
+    /// Discharge, hydraulic geometry, HAND, Strahler order, the lake table and the water mixes.
+    Hydrology,
     /// Mips, bounds, river cell lists and the GPU water levels.
     Finishing,
     /// The atlas is complete.
@@ -80,13 +82,14 @@ pub enum AtlasStage {
 
 impl AtlasStage {
     /// Every stage in build order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Plates,
         Self::Uplift,
         Self::Erosion,
         Self::Drainage,
         Self::Climate,
         Self::Biomes,
+        Self::Hydrology,
         Self::Finishing,
         Self::Done,
     ];
@@ -100,6 +103,7 @@ impl AtlasStage {
             Self::Drainage => "drainage",
             Self::Climate => "climate",
             Self::Biomes => "biomes",
+            Self::Hydrology => "hydrology",
             Self::Finishing => "finishing",
             Self::Done => "done",
         }

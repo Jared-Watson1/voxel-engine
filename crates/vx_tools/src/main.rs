@@ -21,7 +21,7 @@ USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [
                             [--atlas-cells <n>] [--placeholder] [--cold-only] [--no-blend]
                             [--borders]
        vx_tools scenic [--radius-km <km>] [--seed <n>] [--count <n>] [--latitude <deg> --longitude <deg>]
-       vx_tools atlas [--radius-km <km>] [--seed <n>] [--cells <n>] [--threads <n>] [--out <dir>]
+       vx_tools atlas [--radius-km <km>] [--seed <n>] [--cells <n>] [--precipitation-erosion <0..1>] [--threads <n>] [--out <dir>]
                       [--channel <name|all>] [--no-cache] [--placeholder]
                       [--view <lon>,<lat>,<width degrees>]
 
@@ -53,7 +53,8 @@ planet (seed 1, --threads up to 7), prints its stage times, statistics, land hyp
 BENCH-ATLAS line, and writes 2048 x 1024 equirectangular PNGs into --out (default atlas-out) of
 --channel: elevation, rivers (over the elevation), water, biome, temperature, moisture,
 roughness, hardness, coast, plates, boundaries (convergent red, divergent green, transform
-yellow), uplift, or all (the default). --view centres the image on a longitude and latitude
+yellow), uplift, precipitation, discharge (log scale), area (log drainage area), flow (hue of
+the downslope direction), hand, slope, strahler, lakes, or all (the default). --view centres the image on a longitude and latitude
 and spans the given width in degrees (360 by default).";
 
 struct Options {

@@ -312,8 +312,11 @@ pub(crate) fn erode(
             }
             let fill = priority_flood(graph, h, &sea);
             let n = network(graph, &fill, &sea, threads);
-            if share > 0.0 && step > 0 && refresh_at.contains(&step) {
-                if let Some(rain) = rain.as_mut() {
+            if let (true, Some(rain)) = (
+                share > 0.0 && step > 0 && refresh_at.contains(&step),
+                rain.as_mut(),
+            ) {
+                {
                     let p = rain(h);
                     let (mut sum, mut land) = (0.0f64, 0usize);
                     for (v, &x) in p.iter().enumerate() {

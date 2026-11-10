@@ -301,7 +301,7 @@ impl SphereGraph {
 
     /// One value per vertex from the interior nodes of a face grid (the inverse of
     /// [`SphereGraph::to_face_grids`]); the nodes a vertex shares hold equal values.
-    pub(crate) fn from_face_grids(&self, grids: &FaceGrids) -> Vec<f32> {
+    pub(crate) fn vertex_values(&self, grids: &FaceGrids) -> Vec<f32> {
         let n = self.cells as usize;
         let side = n + 1;
         let stride = grids.stride();
@@ -569,7 +569,7 @@ mod tests {
         let g = SphereGraph::new(16, 1.0e5, 3, 2);
         let values: Vec<f32> = (0..g.len()).map(|v| (v as f32).sqrt() + 0.5).collect();
         let grids = g.to_face_grids(&values, -1.0, 2);
-        assert_eq!(g.from_face_grids(&grids), values);
+        assert_eq!(g.vertex_values(&grids), values);
     }
 
     #[test]

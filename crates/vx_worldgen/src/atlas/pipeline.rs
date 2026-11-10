@@ -145,11 +145,7 @@ fn build(
                 .collect();
             let grid = graph.to_face_grids(&metres, 0.0, threads);
             let p = climate_grid.precipitation_without_sources(&grid, params);
-            graph
-                .from_face_grids(&p)
-                .into_iter()
-                .map(f64::from)
-                .collect()
+            graph.vertex_values(&p).into_iter().map(f64::from).collect()
         };
         erosion::erode(
             &graph,
@@ -201,12 +197,12 @@ fn build(
     };
     end_stage(AtlasStage::Biomes, &mut lap);
 
-    progress.set(AtlasStage::Finishing, 0);
+    progress.set(AtlasStage::Hydrology, 0);
     let mut rivers = rivers;
     let hydro = {
         profiling::scope!("atlas hydrology");
-        let precipitation_m = graph.from_face_grids(&climate.precipitation);
-        let temperature_c = graph.from_face_grids(&climate.temperature);
+        let precipitation_m = graph.vertex_values(&climate.precipitation);
+        let temperature_c = graph.vertex_values(&climate.temperature);
         let h = hydrology::compute(&hydrology::Inputs {
             graph: &graph,
             surface: &surface,
@@ -265,6 +261,9 @@ fn build(
             river_offsets,
         }
     };
+    end_stage(AtlasStage::Hydrology, &mut lap);
+
+    progress.set(AtlasStage::Finishing, 0);
     let atlas = {
         profiling::scope!("atlas finish");
         let roughness = graph.to_face_grids(&to_f32(&roughness), 0.0, threads);
