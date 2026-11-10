@@ -34,11 +34,11 @@
 @group(2) @binding(4) var normal_tex: texture_2d<f32>;
 @group(2) @binding(5) var depth_tex: texture_depth_2d;
 @group(2) @binding(6) var<storage, read> sky_sh: SkySh;
-// The half resolution low frequency terms of `fs_ambient` (D39, D40, D44 as amended), four layers
+// The half resolution low frequency terms of `fs_ambient` (D39, D40, D44 as amended), three layers
 // of Rgba16Float, each texel standing for the top left pixel of its 2 x 2 quad as the AO target
 // does: 0 the sky ambient (rgb, under the AO, per unit albedo over pi) and the texel's distance
-// from the camera in metres (a), 1 the specular sky ambient, 2 the aerial perspective's
-// in-scattering, 3 its transmittance; rgb of layers 0 to 2 are pre-exposed (times `exposure.pre`)
+// from the camera in metres (a), 1 the specular sky ambient (rgb) and the aerial perspective's
+// grey transmittance (a), 2 its in-scattering; rgb of layers 0 to 2 are pre-exposed (times `exposure.pre`)
 // so the night's small values keep f16 precision. Bound to a 1 x 1 dummy while `fs_ambient`
 // itself renders into it.
 @group(2) @binding(7) var ambient_tex: texture_2d_array<f32>;
@@ -652,7 +652,6 @@ struct AmbientOut {
     @location(0) layer0: vec4<f32>,
     @location(1) layer1: vec4<f32>,
     @location(2) layer2: vec4<f32>,
-    @location(3) layer3: vec4<f32>,
 };
 
 // The half resolution diffuse ambient is stored divided by the hemisphere weight `0.5 + 0.5 n.up`
@@ -669,7 +668,7 @@ fn relief_weight(n: vec3<f32>, p: vec3<f32>) -> f32 {
 const AMBIENT_MAX_DISTANCE_M: f32 = 60000.0;
 
 // Half resolution pass: the low frequency terms of the pixel at the top left of each 2 x 2 quad
-// into `ambient_tex`'s four layers. Sky pixels and the ground fallback write distance 0, which the
+// into `ambient_tex`'s three layers. Sky pixels and the ground fallback write distance 0, which the
 // upsample treats as no data; those pixels are shaded at full resolution.
 @fragment
 fn fs_ambient(in: VertexOut) -> AmbientOut {
@@ -677,7 +676,6 @@ fn fs_ambient(in: VertexOut) -> AmbientOut {
     out.layer0 = vec4<f32>(0.0);
     out.layer1 = vec4<f32>(0.0);
     out.layer2 = vec4<f32>(0.0);
-    out.layer3 = vec4<f32>(0.0);
     let texel = vec2<i32>(in.clip.xy);
     let coord = min(texel * 2, vec2<i32>(frame.params.xy) - 1);
     let depth = textureLoad(depth_tex, coord, 0);
@@ -699,22 +697,23 @@ fn fs_ambient(in: VertexOut) -> AmbientOut {
     let low = low_frequency(uv, pos, distance, dir, normal, albedo.a, packed.w, ao, sky, cam);
     let pre = exposure.pre;
     out.layer0 = vec4<f32>(low.ambient.diffuse / relief_weight(normal, cam.camera_raw + pos) * pre, min(distance, AMBIENT_MAX_DISTANCE_M));
-    out.layer1 = vec4<f32>(low.ambient.specular * pre, 0.0);
+    // Inside the atmosphere the froxels' transmittance is grey; the mean stands for it.
+    let transmittance = dot(low.air.transmittance, vec3<f32>(1.0 / 3.0));
+    out.layer1 = vec4<f32>(low.ambient.specular * pre, transmittance);
     out.layer2 = vec4<f32>(low.air.luminance * pre, 0.0);
-    out.layer3 = vec4<f32>(low.air.transmittance, 0.0);
     return out;
 }
 
 // Relative distance difference under which all four taps of the quad blend by the hardware
 // bilinear filter; beyond it the taps are weighed by a Gaussian of the difference (sigma
 // `UPSAMPLE_SIGMA`), and a pixel whose best tap weighs under `UPSAMPLE_MIN_MATCH` has no match
-// and is shaded at full resolution.
+// and takes the tap closest in distance. (An inline full resolution fallback for such pixels
+// measured 0.5 ms slower in total: its code kept the whole pass at its register count.)
 const UPSAMPLE_CONSISTENT: f32 = 0.15;
 const UPSAMPLE_SIGMA: f32 = 0.1;
 const UPSAMPLE_MIN_MATCH: f32 = 0.3;
 
 struct Upsampled {
-    valid: bool,
     diffuse: vec3<f32>,
     specular: vec3<f32>,
     luminance: vec3<f32>,
@@ -726,7 +725,6 @@ struct Upsampled {
 // Uses only `textureLoad` and `textureSampleLevel`, valid in non uniform control flow.
 fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
     var out: Upsampled;
-    out.valid = false;
     out.diffuse = vec3<f32>(0.0);
     out.specular = vec3<f32>(0.0);
     out.luminance = vec3<f32>(0.0);
@@ -747,28 +745,32 @@ fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
     let inv_pre = 1.0 / max(exposure.pre, 1.0e-30);
     if all((abs(error) <= vec4<f32>(UPSAMPLE_CONSISTENT)) | !used) {
         let uv = (vec2<f32>(coord) * 0.5 + 0.5) / vec2<f32>(size);
-        out.valid = true;
         out.diffuse = (t00.rgb * w.x + t10.rgb * w.y + t01.rgb * w.z + t11.rgb * w.w) * inv_pre;
         out.specular = textureSampleLevel(ambient_tex, lut_sampler, uv, 1, 0.0).rgb * inv_pre;
         out.luminance = textureSampleLevel(ambient_tex, lut_sampler, uv, 2, 0.0).rgb * inv_pre;
-        out.transmittance = textureSampleLevel(ambient_tex, lut_sampler, uv, 3, 0.0).rgb;
+        out.transmittance = vec3<f32>(textureSampleLevel(ambient_tex, lut_sampler, uv, 1, 0.0).a);
         return out;
     }
     let scaled = error / UPSAMPLE_SIGMA;
     let gauss = exp(-scaled * scaled);
     let best = max(max(select(0.0, gauss.x, used.x), select(0.0, gauss.y, used.y)), max(select(0.0, gauss.z, used.z), select(0.0, gauss.w, used.w)));
+    var k: vec4<f32>;
     if best < UPSAMPLE_MIN_MATCH {
-        return out;
+        // No tap matches (a thin feature, or only sky taps): the tap closest in distance.
+        let miss = select(vec4<f32>(1.0e30), abs(error), used);
+        let nearest = min(min(miss.x, miss.y), min(miss.z, miss.w));
+        k = select(vec4<f32>(0.0), vec4<f32>(1.0), miss == vec4<f32>(nearest));
+        k = k / (k.x + k.y + k.z + k.w);
+    } else {
+        let ws = w * gauss;
+        k = ws / (ws.x + ws.y + ws.z + ws.w);
     }
-    let ws = w * gauss;
-    let k = ws / (ws.x + ws.y + ws.z + ws.w);
-    out.valid = true;
     out.diffuse = (t00.rgb * k.x + t10.rgb * k.y + t01.rgb * k.z + t11.rgb * k.w) * inv_pre;
     let p10 = vec2<i32>(far.x, base.y);
     let p01 = vec2<i32>(base.x, far.y);
     out.specular = (textureLoad(ambient_tex, base, 1, 0).rgb * k.x + textureLoad(ambient_tex, p10, 1, 0).rgb * k.y + textureLoad(ambient_tex, p01, 1, 0).rgb * k.z + textureLoad(ambient_tex, far, 1, 0).rgb * k.w) * inv_pre;
     out.luminance = (textureLoad(ambient_tex, base, 2, 0).rgb * k.x + textureLoad(ambient_tex, p10, 2, 0).rgb * k.y + textureLoad(ambient_tex, p01, 2, 0).rgb * k.z + textureLoad(ambient_tex, far, 2, 0).rgb * k.w) * inv_pre;
-    out.transmittance = textureLoad(ambient_tex, base, 3, 0).rgb * k.x + textureLoad(ambient_tex, p10, 3, 0).rgb * k.y + textureLoad(ambient_tex, p01, 3, 0).rgb * k.z + textureLoad(ambient_tex, far, 3, 0).rgb * k.w;
+    out.transmittance = vec3<f32>(textureLoad(ambient_tex, base, 1, 0).a * k.x + textureLoad(ambient_tex, p10, 1, 0).a * k.y + textureLoad(ambient_tex, p01, 1, 0).a * k.z + textureLoad(ambient_tex, far, 1, 0).a * k.w);
     return out;
 }
 
@@ -894,22 +896,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             let sun_vis = sun_visibility(pos, normal, distance);
             if SPLIT_LIGHTING {
                 let p = camera_raw + pos;
-                var diffuse: vec3<f32>;
-                var specular: vec3<f32>;
                 let up = upsample_low_frequency(coord, distance);
-                if up.valid {
-                    diffuse = up.diffuse * relief_weight(normal, p);
-                    specular = up.specular;
-                    split_air.luminance = up.luminance;
-                    split_air.transmittance = up.transmittance;
-                } else {
-                    let cam = camera_setup();
-                    let ao_full = ao_at(coord, distance, normal);
-                    let low = low_frequency(uv, pos, distance, dir, normal, m.roughness, m.cavity, ao_full, sky, cam);
-                    diffuse = low.ambient.diffuse;
-                    specular = low.ambient.specular;
-                    split_air = low.air;
-                }
+                let diffuse = up.diffuse * relief_weight(normal, p);
+                let specular = up.specular;
+                split_air.luminance = up.luminance;
+                split_air.transmittance = up.transmittance;
                 have_air = true;
                 let hemisphere = 0.5 + 0.5 * dot(normal, normalize(p));
                 colour = surface_direct(p, normal, -dir, m, sun_vis)
@@ -929,7 +920,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         var air: AirPath;
         if wet {
             air = air_path(uv, ray, hit.t, camera, camera_up, inside, lut_weight, atmosphere_radius_rad);
-        } else if SPLIT_LIGHTING && have_air {
+        } else if SPLIT_LIGHTING && have_air && inside {
             air = split_air;
         } else {
             air = air_path(uv, dir, distance, camera, camera_up, inside, lut_weight, atmosphere_radius_rad);

@@ -511,8 +511,8 @@ pub struct GpuMemory {
     /// intermediates and the target the lighting reads, part of
     /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 6.4 MB at 1920x1080.
     pub ao_bytes: usize,
-    /// The half resolution target of the lighting's low frequency terms (four Rgba16Float
-    /// layers, M4.6), part of [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 16.6 MB at 1920x1080, 0
+    /// The half resolution target of the lighting's low frequency terms (three Rgba16Float
+    /// layers, M4.6), part of [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 12.4 MB at 1920x1080, 0
     /// with `half_res_ambient` off.
     pub ambient_bytes: usize,
     /// The shadow array (D37), part of [`Budgets::GPU_FRAME_RESOURCES_BYTES`] (D46): 33.6 MB at

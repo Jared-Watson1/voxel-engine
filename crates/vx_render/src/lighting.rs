@@ -189,7 +189,7 @@ fn water_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
 }
 
 /// Layers of the half resolution target (see `ambient_tex` in `lighting.wgsl`).
-pub(crate) const AMBIENT_LAYERS: u32 = 4;
+pub(crate) const AMBIENT_LAYERS: u32 = 3;
 /// Format of the half resolution target.
 pub(crate) const AMBIENT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -540,7 +540,7 @@ impl LightingPass {
             };
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lighting ambient"),
-                color_attachments: &[attachment(0), attachment(1), attachment(2), attachment(3)],
+                color_attachments: &[attachment(0), attachment(1), attachment(2)],
                 depth_stencil_attachment: None,
                 timestamp_writes: timer.render_writes("lighting ambient"),
                 occlusion_query_set: None,
