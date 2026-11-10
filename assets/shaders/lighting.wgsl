@@ -73,6 +73,8 @@ const HEMISPHERE_SKY_ABOVE: f32 = 0.06;
 // 2 (a vertical face towards a low sun).
 const SH_HORIZONTAL_FLOOR: f32 = 0.1;
 const SHAPE_MAX: f32 = 4.0;
+// Share of the sun's light under which the moon's is dropped (see `surface_radiance`).
+const MOON_NEGLIGIBLE: f32 = 1.0e-3;
 
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
@@ -322,7 +324,18 @@ fn sky_shapes(n: vec3<f32>, r: vec3<f32>, up: vec3<f32>, sky: SkyFrame) -> SkySh
     out.n = vec3<f32>(0.5 + 0.5 * dot(n, up));
     out.r = vec3<f32>(0.5 + 0.5 * dot(r, up));
     if sky.sh && sky.directional > 0.0 {
-        let e = sh_irradiance3(rotate_onto(n, up, sky.up), rotate_onto(r, up, sky.up), sky.up);
+        // The horizontal irradiance is the same for every pixel, so the SH pass leaves it in the
+        // w of the coefficients (marked by the w of the fourth); a buffer without it (a test
+        // that writes the coefficients itself) is evaluated here.
+        var e: ShTriple;
+        if sky_sh.coefficients[3].w == 1.0 {
+            let pair = sh_irradiance3(rotate_onto(n, up, sky.up), rotate_onto(r, up, sky.up), vec3<f32>(0.0, 0.0, 1.0));
+            e.a = pair.a;
+            e.b = pair.b;
+            e.c = vec3<f32>(sky_sh.coefficients[0].w, sky_sh.coefficients[1].w, sky_sh.coefficients[2].w);
+        } else {
+            e = sh_irradiance3(rotate_onto(n, up, sky.up), rotate_onto(r, up, sky.up), sky.up);
+        }
         let mean = sky_sh.coefficients[0].rgb * 0.282095;
         let horizontal = max(e.c, max(SH_HORIZONTAL_FLOOR * mean, vec3<f32>(SH_MIN)));
         out.n = mix(out.n, clamp(e.a / horizontal, vec3<f32>(0.0), vec3<f32>(SHAPE_MAX)), sky.directional);
@@ -349,17 +362,24 @@ fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial
     let e_sun = frame.sun_illuminance.rgb;
     let sun_transmittance = transmittance_to_top(r, mu_sun) * planet_shadow(r, mu_sun);
     var radiance = reflect_light(n, v, sun, m, e_sun * sun_transmittance * (max(dot(n, sun), 0.0) * vis));
-    if frame.moon.w > 0.0 {
+    var e_horizontal = sky_irradiance(r, mu_sun) * e_sun * frame.params.z;
+    // The moon's light, at most `frame.moon_light` or the second light's illuminance before its
+    // transmittance, counts only against the sun's: where the sun's direct and sky light exceed it by more than `MOON_NEGLIGIBLE`
+    // the moon's lookups are skipped (a full moon is about 1e-6 of the sun).
+    let sun_light = max(max(e_horizontal.r, max(e_horizontal.g, e_horizontal.b)), max(e_sun.r, max(e_sun.g, e_sun.b)) * max(sun_transmittance.r, max(sun_transmittance.g, sun_transmittance.b)));
+    let second_e = atmosphere_frame.second_illuminance.rgb * second_light_weight();
+    let moon_lights = max(frame.moon_light.rgb, second_e);
+    let moon_max = max(moon_lights.r, max(moon_lights.g, moon_lights.b));
+    let moon_counts = moon_max > MOON_NEGLIGIBLE * sun_light;
+    if frame.moon.w > 0.0 && moon_counts {
         let e_moon = moon_light(p, n);
         if any(e_moon > vec3<f32>(0.0)) {
             radiance += reflect_light(n, v, normalize(frame.moon.xyz), m, e_moon * vis);
         }
     }
-
-    var e_horizontal = sky_irradiance(r, mu_sun) * e_sun * frame.params.z;
     var ground_irradiance = e_sun * sun_transmittance * max(mu_sun, 0.0);
     let blend = second_light_weight();
-    if blend > 0.0 {
+    if blend > 0.0 && moon_counts {
         let second = atmosphere_frame.second_light.xyz;
         e_horizontal += sky_irradiance(r, dot(up, second)) * atmosphere_frame.second_illuminance.rgb * blend * frame.params.z;
         ground_irradiance += moon_light(p, up) * blend;
