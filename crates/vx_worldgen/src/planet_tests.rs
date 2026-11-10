@@ -498,7 +498,9 @@ fn golden_river_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_RIVER_CHECKSUM: u64 = 0x1f07_3d8f_66bc_ab6c;
+/// Re-pinned 2026-11-10 by M4.6 workstream M (D58): the voxel soil and rock patches on moderate
+/// slopes are gone (they are vertex weights now), was `0x1f07_3d8f_66bc_ab6c`.
+const GOLDEN_RIVER_CHECKSUM: u64 = 0x0fe3_8ff4_eaf6_6f55;
 
 /// Bytes of a few chunks at the design defaults, fixed so a change of the generator, the noise
 /// crate or the platform shows up as a failure. Update only with a deliberate change of the world.
@@ -2204,8 +2206,8 @@ fn moderate_slope_materials(s: &PlanetSampler) -> ([usize; Material::COUNT], usi
     (counts, moderate)
 }
 
-/// Soil and rock patches appear in the surface layer on moderate slopes at the default patch
-/// parameters and vanish with `patch_share` 0 (D49): soil never forms the surface layer otherwise,
+/// The voxel surface layer holds no soil or rock patches on moderate slopes at any patch share
+/// (D49 amended by D58: they are blended vertex weights): soil never forms the surface layer,
 /// and rock only on steep slopes and under water. The 64 cell test atlas has few slopes over the
 /// default 0.3 moderate slope, so `rock_slope` is lowered to 0.12 (a supported value) to make
 /// moderate slopes common.
@@ -2223,13 +2225,11 @@ fn patches_appear_on_moderate_slopes_and_vanish_without_a_share() {
         with[soil], with[rock], with[gravel], without[soil], without[rock], without[gravel]
     );
     assert!(moderate > 100 && moderate == moderate_off, "{moderate}");
-    assert!(
-        with[soil] > 0 && with[rock] > 0,
-        "no patches at the defaults"
-    );
+    // The patches are blended vertex weights since D58 (`blend` tests): the voxels hold none.
+    assert_eq!(with[soil], 0);
     assert_eq!(without[soil], 0);
-    assert!(without[rock] <= with[rock]);
-    assert!(with[gravel] >= without[gravel]);
+    assert_eq!(with[rock], without[rock]);
+    assert_eq!(with[gravel], without[gravel]);
 }
 
 /// The slope scaled detail never exceeds the atlas scale's bound of 1 or the amplitude, so the

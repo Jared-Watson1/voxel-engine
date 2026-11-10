@@ -406,6 +406,22 @@ pub struct TerrainParams {
     /// Share of the moderate slopes that show soil or rock patches instead of the biome surface
     /// (D49). Design default 0.35. Range [`TerrainParams::UNIT_RANGE`].
     pub patch_share: f64,
+    /// Height above the nearest drainage (HAND) at which the riparian wetness of the ground
+    /// moisture has fallen to a half (D58): valley floors and shores stay green within about this
+    /// height of the water. Design default 8.0. Range [`TerrainParams::RIPARIAN_HEIGHT_RANGE_M`].
+    pub riparian_height_m: f64,
+    /// Share of the dryness the riparian wetness removes next to water (D58): 1 makes the ground
+    /// at the water saturated whatever the climate. Design default 0.85.
+    /// Range [`TerrainParams::UNIT_RANGE`].
+    pub riparian_gain: f64,
+    /// Ground moisture at which the soil and rock patches of moderate slopes have closed under
+    /// grass (D58); drier ground shows them in proportion. Design default 0.85.
+    /// Range [`TerrainParams::PATCH_CLOSE_RANGE`].
+    pub patch_moisture_close: f64,
+    /// Height above the nearest drainage under which wet, flat ground reads as marsh (D58): mud
+    /// blends into the grass. 0 disables marsh. Design default 3.0.
+    /// Range [`TerrainParams::MARSH_HEIGHT_RANGE_M`].
+    pub marsh_hand_m: f64,
     /// Vertical period of the rock strata that modulate the detail noise on steep rock (D49); 0
     /// disables the strata. Design default 12.0. Range [`TerrainParams::STRATA_RANGE_M`].
     pub strata_m: f64,
@@ -812,6 +828,10 @@ impl Default for TerrainParams {
             warp_m: 300.0,
             patch_wavelength_m: 60.0,
             patch_share: 0.35,
+            riparian_height_m: 8.0,
+            riparian_gain: 0.85,
+            patch_moisture_close: 0.85,
+            marsh_hand_m: 3.0,
             strata_m: 12.0,
             meander_share: 0.35,
             meander_wavelength_widths: 11.0,
@@ -858,6 +878,12 @@ impl TerrainParams {
     pub const WARP_RANGE_M: RangeInclusive<f64> = 0.0..=5000.0;
     /// Supported range of `patch_wavelength_m`.
     pub const PATCH_WAVELENGTH_RANGE_M: RangeInclusive<f64> = 4.0..=2000.0;
+    /// Supported range of `riparian_height_m`.
+    pub const RIPARIAN_HEIGHT_RANGE_M: RangeInclusive<f64> = 1.0..=100.0;
+    /// Supported range of `patch_moisture_close`.
+    pub const PATCH_CLOSE_RANGE: RangeInclusive<f64> = 0.1..=1.0;
+    /// Supported range of `marsh_hand_m`.
+    pub const MARSH_HEIGHT_RANGE_M: RangeInclusive<f64> = 0.0..=50.0;
     /// Supported range of `strata_m`.
     pub const STRATA_RANGE_M: RangeInclusive<f64> = 0.0..=500.0;
     /// Supported range of `meander_share`, `width_variation` and `floodplain_share`.
@@ -965,6 +991,26 @@ impl TerrainParams {
             &Self::PATCH_WAVELENGTH_RANGE_M,
         )?;
         check("terrain.patch_share", self.patch_share, &Self::UNIT_RANGE)?;
+        check(
+            "terrain.riparian_height_m",
+            self.riparian_height_m,
+            &Self::RIPARIAN_HEIGHT_RANGE_M,
+        )?;
+        check(
+            "terrain.riparian_gain",
+            self.riparian_gain,
+            &Self::UNIT_RANGE,
+        )?;
+        check(
+            "terrain.patch_moisture_close",
+            self.patch_moisture_close,
+            &Self::PATCH_CLOSE_RANGE,
+        )?;
+        check(
+            "terrain.marsh_hand_m",
+            self.marsh_hand_m,
+            &Self::MARSH_HEIGHT_RANGE_M,
+        )?;
         check("terrain.strata_m", self.strata_m, &Self::STRATA_RANGE_M)?;
         check(
             "terrain.meander_share",
@@ -1813,6 +1859,10 @@ mod tests {
             ("river_width_cap_m", TerrainParams::RIVER_WIDTH_RANGE_M),
             ("river_depth_coeff", TerrainParams::RIVER_DEPTH_COEFF_RANGE),
             ("river_depth_cap_m", TerrainParams::RIVER_DEPTH_RANGE_M),
+            ("riparian_height_m", TerrainParams::RIPARIAN_HEIGHT_RANGE_M),
+            ("riparian_gain", TerrainParams::UNIT_RANGE),
+            ("patch_moisture_close", TerrainParams::PATCH_CLOSE_RANGE),
+            ("marsh_hand_m", TerrainParams::MARSH_HEIGHT_RANGE_M),
             (
                 "valley_width_factor",
                 TerrainParams::VALLEY_WIDTH_FACTOR_RANGE,

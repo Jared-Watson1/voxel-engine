@@ -11,6 +11,7 @@ pub mod atlas;
 mod blend;
 mod cache;
 mod cubemap;
+mod ground;
 mod height;
 pub mod hydro;
 mod planet;
@@ -25,6 +26,7 @@ pub use atlas::{
 };
 pub use blend::mesh_surface_chunk;
 pub use cache::HeightCacheStats;
+pub use ground::GroundMemo;
 pub use hydro::{LakeRecord, LakeType, ReachClass, RiverSample, WaterMix, WaterOptics};
 pub use planet::{ChunkClass, PlanetSampler};
 pub use rivers::{RiverTile, RiverVertex, river_tiles};

@@ -43,12 +43,15 @@
 
 use glam::DVec3;
 use vx_core::CHUNK_SIZE;
-use vx_core::mesh::{MAX_MATERIAL_WEIGHT, POSITION_UNITS_PER_VOXEL, decode_octahedral};
+use vx_core::mesh::{
+    MAX_GROUND_MOISTURE, MAX_MATERIAL_WEIGHT, POSITION_UNITS_PER_VOXEL, decode_octahedral,
+};
 use vx_voxel::{Chunk, ChunkKey, Material, PackedMesh, SampleBlock, mesh_chunk_lod};
 
+use crate::ground::{CoverShares, GroundMemo, quantise_moisture, warmth_class};
 use crate::planet::{
-    ALPINE_MIN_LIFT_C, BOREAL_ABOVE, COOL_BELOW_C, ClimateMemo, FILL_CLIMATE_SIDE, GRASSLAND_ABOVE,
-    SAVANNA_ABOVE, TEMPERATE_ABOVE, TEMPERATE_BELOW_C, TROPICAL_ABOVE, TUNDRA_BAND_C, land_biome,
+    ALPINE_MIN_LIFT_C, BOREAL_ABOVE, COOL_BELOW_C, ClimateMemo, GRASSLAND_ABOVE, SAVANNA_ABOVE,
+    TEMPERATE_ABOVE, TEMPERATE_BELOW_C, TROPICAL_ABOVE, TUNDRA_BAND_C, land_biome,
     land_surface_material,
 };
 use crate::seed::splitmix64;
@@ -412,6 +415,61 @@ const ALWAYS_REWRITABLE: MaterialSet = MaterialSet::of(&[
     Material::RED_ROCK,
 ]);
 
+/// Dominant materials whose weight can turn to soil, rock, gravel or mud (D58): the biome ground
+/// and the moderate slope materials.
+const COVER_BASE: MaterialSet = MaterialSet::of(&[
+    Material::GRASS,
+    Material::DRY_GRASS,
+    Material::TUNDRA,
+    Material::GRAVEL,
+    Material::RED_ROCK,
+]);
+
+/// Materials whose presence in any slot keeps the cover off a vertex: snow, ice and sand (the
+/// snow line, frozen water and beaches).
+const COVER_EXCLUDED: MaterialSet =
+    MaterialSet::of(&[Material::SNOW, Material::ICE, Material::SAND]);
+
+/// Word 2 after the cover `shares` take their parts of the dominant slot's weight, rounded
+/// stochastically with the world anchored `dither` (cumulative, so the parts never exceed the
+/// weight), into a slot already holding the material or an empty one; a part with no slot stays
+/// with the dominant material. The slots are then ordered by weight, the dominant first.
+fn apply_cover(word: u32, shares: &CoverShares, dither: f64) -> u32 {
+    let mut slots = unpack_slots(word);
+    let base = slots[0].1;
+    let parts = [
+        (Material::ROCK, shares.rock),
+        (Material::SOIL, shares.soil),
+        (Material::GRAVEL, shares.gravel),
+        (Material::MUD, shares.mud),
+    ];
+    let (mut cumulative, mut taken) = (0.0, 0u32);
+    for (material, share) in parts {
+        cumulative += share;
+        let upto = ((f64::from(base) * cumulative + dither).floor() as u32).min(u32::from(base));
+        let part = upto - taken;
+        if part == 0 {
+            continue;
+        }
+        let target = (1..4)
+            .find(|&i| Material(slots[i].0) == material && slots[i].1 > 0)
+            .or_else(|| (1..4).find(|&i| slots[i].1 == 0));
+        if let Some(i) = target {
+            slots[i] = (material.0, (u32::from(slots[i].1) + part).min(15) as u8);
+            slots[0].1 -= part as u8;
+            taken = upto;
+        }
+    }
+    // Stable, so equal weights keep their order.
+    slots.sort_by_key(|s| std::cmp::Reverse(s.1));
+    for slot in &mut slots {
+        if slot.1 == 0 {
+            *slot = (0, 0);
+        }
+    }
+    pack_slots(&slots)
+}
+
 /// Dominant materials worth a closer look: the rewritable ones and sand.
 const CANDIDATES: MaterialSet = MaterialSet(ALWAYS_REWRITABLE.0 | (1 << Material::SAND.0));
 
@@ -464,51 +522,105 @@ impl PlanetSampler {
     fn blend(&self, key: ChunkKey, mesh: &mut PackedMesh, early_out: bool) -> BlendStats {
         debug_assert_eq!(key, mesh.key, "the mesh of another key");
         let mut stats = BlendStats::default();
+        if mesh.vertices.is_empty() {
+            return stats;
+        }
         let mut rules = Rules::new(self);
-        if (rules.band_c <= 0.0 && rules.band_moisture <= 0.0) || mesh.vertices.is_empty() {
-            return stats;
-        }
-        let mut memo = ClimateMemo::new(FILL_CLIMATE_SIDE);
-        if early_out && !self.keep_chunk_thresholds(key, &mut rules, &mut memo) {
-            stats.early_out = true;
-            return stats;
-        }
+        let mut memo = GroundMemo::new();
+        // The biome borders are skipped for a chunk whose climate keeps every vertex out of every
+        // band; the ground tint and cover (D58) still run on every vertex.
+        let skip_borders = (rules.band_c <= 0.0 && rules.band_moisture <= 0.0)
+            || (early_out && !self.keep_chunk_thresholds(key, &mut rules, &mut memo.climate));
+        stats.early_out = skip_borders;
+        let patch_lift = self.patch_lift_at(key.level);
         let unit_m = self.base_voxel_size_m() / UNITS_PER_VOXEL as f64;
         let scale = 1i64 << key.level;
         let chunk_units = UNITS_PER_VOXEL * CHUNK_SIZE as i64;
         let origin = [key.x, key.y, key.z].map(|c| i64::from(c) * chunk_units);
         for v in &mut mesh.vertices {
             let [w0, w1, w2, _] = v.words;
-            if !CANDIDATES.has(Material((w2 & 0xF) as u8)) || (w2 >> 16) & 0xF == 0 {
-                continue;
-            }
-            stats.evaluated += 1;
             let local = [w0 & 0xFFFF, w0 >> 16, w1 & 0xFFFF];
             let coordinate = |a: usize| ((origin[a] + i64::from(local[a])) * scale) as f64 * unit_m;
             let p = DVec3::new(coordinate(0), coordinate(1), coordinate(2));
             let r = (p.x * p.x + p.y * p.y + p.z * p.z).sqrt();
-            let Some(site) = self.site(&rules, p, r, &mut memo) else {
+            if r <= 0.0 {
                 continue;
+            }
+            let point = self.atlas_point_at(p);
+            let climate = self.climate_of(&point, &mut memo.climate);
+            let altitude_m = r - rules.radius_m;
+            let water = climate.water_m();
+            if water.is_some_and(|level| altitude_m < level) {
+                // Under standing water: saturated, so the shore's grass is not dried by the
+                // interpolation towards a zero.
+                *v = v.with_ground_tint(MAX_GROUND_MOISTURE, 1);
+                continue;
+            }
+            let lift_c = rules.lapse_c_per_m * altitude_m.max(0.0);
+            let temperature_c = climate.sea_level_c() - lift_c;
+            let site = Site {
+                temperature_c,
+                lift_c,
+                moisture: climate.moisture(),
+                beach: water.is_some_and(|level| altitude_m < level + rules.beach_m),
+                sand_free: water.is_none_or(|level| altitude_m >= level + rules.sand_guard_m),
             };
+            let normal = decode_octahedral([(w1 >> 16) as u8 as i8, (w1 >> 24) as u8 as i8]);
+            let normal_up =
+                (f64::from(normal.x) * p.x + f64::from(normal.y) * p.y + f64::from(normal.z) * p.z)
+                    / r;
             let normal_moderate = || {
-                let n = decode_octahedral([(w1 >> 16) as u8 as i8, (w1 >> 24) as u8 as i8]);
-                let c = (f64::from(n.x) * p.x + f64::from(n.y) * p.y + f64::from(n.z) * p.z) / r;
-                let c_sq = c * c;
-                c <= 0.0 || 1.0 - c_sq > rules.moderate_slope_sq * c_sq
+                let c_sq = normal_up * normal_up;
+                normal_up <= 0.0 || 1.0 - c_sq > rules.moderate_slope_sq * c_sq
             };
-            if let Some(word) = rules.blend_word(w2, &site, normal_moderate, || dither(p))
-                && word != w2
+            let mut word = w2;
+            if !skip_borders && CANDIDATES.has(Material((w2 & 0xF) as u8)) && (w2 >> 16) & 0xF != 0
             {
+                stats.evaluated += 1;
+                if let Some(blended) = rules.blend_word(w2, &site, normal_moderate, || dither(p))
+                    && blended != w2
+                {
+                    word = blended;
+                }
+            }
+            let ground = self.ground_site(
+                &point,
+                site.moisture,
+                p,
+                r,
+                Some(normal.as_dvec3()),
+                None,
+                &mut memo,
+            );
+            let mut moisture = ground.moisture;
+            let dominant = Material((word & 0xF) as u8);
+            let frozen_or_sandy = unpack_slots(word)
+                .iter()
+                .any(|&(m, w)| w > 0 && COVER_EXCLUDED.has(Material(m)));
+            if COVER_BASE.has(dominant)
+                && (word >> 16) & 0xF != 0
+                && !site.beach
+                && !frozen_or_sandy
+                && temperature_c >= rules.snow_c + rules.band_c
+            {
+                let shares = self.cover_shares(&ground, self.patch_at(p), patch_lift, normal_up);
+                if shares.total() > 0.0 {
+                    word = apply_cover(word, &shares, dither(p));
+                    moisture = Self::marsh_moisture(moisture, shares.mud);
+                }
+            }
+            if word != w2 {
                 v.words[2] = word;
                 stats.changed += 1;
             }
+            *v = v.with_ground_tint(quantise_moisture(moisture), warmth_class(temperature_c));
         }
         stats
     }
 
     /// The decision's inputs at body fixed `p`, `r` from the centre: the climate there and the
     /// temperature at that radial height. `None` at the centre and under standing water.
-    #[inline(always)]
+    #[cfg(test)]
     fn site(&self, rules: &Rules, p: DVec3, r: f64, memo: &mut ClimateMemo) -> Option<Site> {
         if r <= 0.0 {
             return None;
@@ -566,13 +678,24 @@ mod tests {
 
     use super::*;
     use crate::PlanetAtlas;
+    use crate::ground::GroundSite;
+    use crate::planet::FILL_CLIMATE_SIDE;
 
     const SEED: u64 = 1;
     const BASE_VOXEL_M: f64 = 1.0;
 
     /// The design defaults with a 64 cell placeholder atlas (as the sampler tests) and the given
     /// bands.
+    /// Parameters with the soil, rock, gravel and mud cover (D58) off, so the D45 tests see the
+    /// biome blend alone; [`cover`] has it on.
     fn params(band_c: f64, band_moisture: f64) -> PlanetParams {
+        let mut p = cover_params(band_c, band_moisture);
+        p.terrain.patch_share = 0.0;
+        p.terrain.marsh_hand_m = 0.0;
+        p
+    }
+
+    fn cover_params(band_c: f64, band_moisture: f64) -> PlanetParams {
         PlanetParams {
             atlas: AtlasParams {
                 cells_per_face: 64,
@@ -581,10 +704,27 @@ mod tests {
             terrain: TerrainParams {
                 biome_band_c: band_c,
                 biome_band_moisture: band_moisture,
+                // The 64 cell test atlas has few slopes over the default moderate slope.
+                rock_slope: 0.12,
                 ..TerrainParams::default()
             },
             ..PlanetParams::default()
         }
+    }
+
+    /// The default cover on slopes that are common on the test planet.
+    fn cover() -> &'static PlanetSampler {
+        static S: OnceLock<PlanetSampler> = OnceLock::new();
+        S.get_or_init(|| {
+            let t = TerrainParams::default();
+            let p = cover_params(t.biome_band_c, t.biome_band_moisture);
+            PlanetSampler::new(
+                SEED,
+                &p,
+                BASE_VOXEL_M,
+                Arc::new(PlanetAtlas::placeholder(SEED, &p)),
+            )
+        })
     }
 
     fn new_sampler(band_c: f64, band_moisture: f64) -> PlanetSampler {
@@ -736,7 +876,7 @@ mod tests {
             if v.unpack().position_voxels[axis] != plane {
                 continue;
             }
-            let value = (v.words[1] >> 16, v.words[2]);
+            let value = ((v.words[1] >> 16) | ((v.words[3] >> 24) << 16), v.words[2]);
             if let Some(old) = out.insert(world_bits(m.key, *v), value) {
                 assert_eq!(old, value, "two vertices of {:?} at one position", m.key);
             }
@@ -1053,7 +1193,7 @@ mod tests {
                 for (after, before) in m.mesh.vertices.iter().zip(&m.unblended.vertices) {
                     assert_eq!(after.words[0], before.words[0]);
                     assert_eq!(after.words[1], before.words[1]);
-                    assert_eq!(after.words[3], before.words[3]);
+                    assert_eq!(after.words[3] & 0x00FF_FFFF, before.words[3]);
                     if after.words[2] == before.words[2] {
                         continue;
                     }
@@ -1108,8 +1248,14 @@ mod tests {
     /// Re-pinned 2026-11-09 by M4.5 (D48, D49, D50): the chunks are `ChunkKey { level: 0, x: -9852,
     /// y: -9489, z: -12853 }` (all blended) and `ChunkKey { level: 0, x: 5107, y: 7767, z: 16303 }`
     /// (none blended); the shapes, the slope scaled detail and the river character change both.
-    const BORDER_CHECKSUM: u64 = 0x8a5c_55d0_eded_f7b5;
-    const PLAIN_CHECKSUM: u64 = 0x2255_ef3a_f9f4_604e;
+    ///
+    /// Re-pinned 2026-11-10 by M4.6 workstream M (D58): the vertex carries its ground tint in
+    /// word 3 and the voxel patches are gone (soil and rock are vertex weights now, `ground.rs`),
+    /// so the checksums move to `0x4118_93fb_62d4_25b1` (was `0x8a5c_55d0_eded_f7b5`, the same
+    /// border chunk) and `0xc97f_627c_2515_42c4` (was `0x2255_ef3a_f9f4_604e`; the plain chunk is
+    /// now `ChunkKey { level: 0, x: 183, y: 14795, z: -11550 }`). The tests run with the cover off.
+    const BORDER_CHECKSUM: u64 = 0x4118_93fb_62d4_25b1;
+    const PLAIN_CHECKSUM: u64 = 0xc97f_627c_2515_42c4;
 
     #[test]
     fn the_early_out_never_skips_a_vertex_the_full_pass_changes() {
@@ -1663,7 +1809,277 @@ mod tests {
         let s = new_sampler(0.0, 0.0);
         for dir in land_directions(&s, 2100, 3) {
             let m = Meshed::new(&s, surface_key(&s, dir, 0), &[]);
-            assert_eq!(m.mesh, m.unblended);
+            let tint_free =
+                |v: &PackedVertex| [v.words[0], v.words[1], v.words[2], v.words[3] & 0x00FF_FFFF];
+            let a: Vec<_> = m.mesh.vertices.iter().map(tint_free).collect();
+            let b: Vec<_> = m.unblended.vertices.iter().map(tint_free).collect();
+            assert_eq!(a, b);
+            assert_eq!(m.mesh.indices, m.unblended.indices);
         }
+    }
+
+    fn ground_site(moisture: f64, climate: f64, hand_m: f64) -> GroundSite {
+        GroundSite {
+            climate,
+            hand_m,
+            moisture,
+        }
+    }
+
+    /// Cosine between the normal and the up of a surface with the given slope.
+    fn cos_of(slope: f64) -> f64 {
+        1.0 / (1.0 + slope * slope).sqrt()
+    }
+
+    #[test]
+    fn patches_show_on_dry_moderate_slopes_and_close_over_on_wet_ones() {
+        let s = cover();
+        let t = &s.params().terrain;
+        let slope = 0.75 * t.rock_slope;
+        let dry = s.cover_shares(&ground_site(0.05, 0.05, 50.0), 1.0, 0.0, cos_of(slope));
+        assert!(dry.rock + dry.soil > 0.9, "{dry:?}");
+        let wet = s.cover_shares(
+            &ground_site(t.patch_moisture_close, 0.9, 50.0),
+            1.0,
+            0.0,
+            cos_of(slope),
+        );
+        assert_eq!(wet.rock + wet.soil, 0.0, "{wet:?}");
+        let flat = s.cover_shares(&ground_site(0.05, 0.05, 50.0), 1.0, 0.0, cos_of(0.02));
+        assert_eq!(flat.rock + flat.soil + flat.gravel, 0.0, "{flat:?}");
+        let faded = s.cover_shares(&ground_site(0.05, 0.05, 50.0), 1.0, 1.0, cos_of(slope));
+        assert_eq!(faded.rock + faded.soil, 0.0, "{faded:?}");
+        let no_noise = s.cover_shares(&ground_site(0.05, 0.05, 50.0), -1.0, 0.0, cos_of(slope));
+        assert_eq!(no_noise.rock + no_noise.soil, 0.0, "{no_noise:?}");
+        // The shares are continuous in the patch value: no step wider than the edge allows.
+        let mut last = s.cover_shares(&ground_site(0.05, 0.05, 50.0), -1.0, 0.0, cos_of(slope));
+        for k in 1..=2000 {
+            let v = -1.0 + 2.0 * f64::from(k) / 2000.0;
+            let now = s.cover_shares(&ground_site(0.05, 0.05, 50.0), v, 0.0, cos_of(slope));
+            assert!(
+                (now.total() - last.total()).abs() < 0.05,
+                "{v}: {last:?} {now:?}"
+            );
+            last = now;
+        }
+    }
+
+    #[test]
+    fn marsh_needs_low_hand_wet_climate_and_flat_ground() {
+        let s = cover();
+        let marsh = |hand, climate, slope| {
+            s.cover_shares(&ground_site(0.9, climate, hand), -1.0, 0.0, cos_of(slope))
+                .mud
+        };
+        assert!(marsh(0.5, 0.9, 0.0) > 0.5);
+        assert_eq!(marsh(30.0, 0.9, 0.0), 0.0);
+        assert_eq!(marsh(0.5, 0.2, 0.0), 0.0);
+        assert_eq!(marsh(0.5, 0.9, 0.4), 0.0);
+        let mut off = TerrainParams::default();
+        off.marsh_hand_m = 0.0;
+        let p = params(off.biome_band_c, off.biome_band_moisture);
+        let mut p = p;
+        p.terrain.marsh_hand_m = 0.0;
+        let none = PlanetSampler::new(
+            SEED,
+            &p,
+            BASE_VOXEL_M,
+            Arc::new(PlanetAtlas::placeholder(SEED, &p)),
+        );
+        assert_eq!(
+            none.cover_shares(&ground_site(0.9, 0.9, 0.5), -1.0, 0.0, 1.0)
+                .mud,
+            0.0
+        );
+    }
+
+    #[test]
+    fn apply_cover_conserves_the_weight_and_orders_the_slots() {
+        let grass = word(&[(Material::GRASS, 15)]);
+        for d in [0.0, 0.3, 0.99] {
+            let shares = CoverShares {
+                rock: 0.2,
+                soil: 0.3,
+                gravel: 0.1,
+                mud: 0.1,
+            };
+            let out = apply_cover(grass, &shares, d);
+            let slots = unpack_slots(out);
+            let total: u32 = slots.iter().map(|s| u32::from(s.1)).sum();
+            assert_eq!(total, 15, "{d}: {slots:?}");
+            assert!(slots.windows(2).all(|w| w[0].1 >= w[1].1), "{slots:?}");
+            assert_eq!(slots[0].0, Material::GRASS.0, "{slots:?}");
+        }
+        let none = apply_cover(grass, &CoverShares::default(), 0.5);
+        assert_eq!(none, grass);
+    }
+
+    /// The test planet with the same slopes as [`cover`] and the cover off.
+    fn cover_off() -> &'static PlanetSampler {
+        static S: OnceLock<PlanetSampler> = OnceLock::new();
+        S.get_or_init(|| {
+            let t = TerrainParams::default();
+            let mut p = cover_params(t.biome_band_c, t.biome_band_moisture);
+            p.terrain.patch_share = 0.0;
+            p.terrain.marsh_hand_m = 0.0;
+            PlanetSampler::new(
+                SEED,
+                &p,
+                BASE_VOXEL_M,
+                Arc::new(PlanetAtlas::placeholder(SEED, &p)),
+            )
+        })
+    }
+
+    #[test]
+    fn vertices_carry_the_tint_and_the_cover_never_forms_under_water_beaches_or_snow() {
+        let (s, off) = (cover(), cover_off());
+        let (mut checked, mut protected, mut tinted, mut covered) = (0, 0, 0, 0);
+        for dir in (0..6000u64).map(|k| direction(90_000 + k)) {
+            let (m, _, _) = s.surface_material_at(0, dir);
+            if !matches!(
+                m,
+                Material::SNOW | Material::SAND | Material::ICE | Material::MUD
+            ) {
+                continue;
+            }
+            let key = surface_key(s, dir, 0);
+            let (with, without) = (Meshed::new(s, key, &[]), Meshed::new(off, key, &[]));
+            for ((a, b), raw) in with
+                .mesh
+                .vertices
+                .iter()
+                .zip(&without.mesh.vertices)
+                .zip(&with.unblended.vertices)
+            {
+                tinted += usize::from(a.ground_moisture() > 0);
+                let dominant = Material(unpack_slots(raw.words[2])[0].0);
+                let sealed = matches!(
+                    dominant,
+                    Material::SNOW
+                        | Material::SAND
+                        | Material::ICE
+                        | Material::MUD
+                        | Material::BASALT
+                );
+                if sealed {
+                    assert_eq!(a.words[2], b.words[2], "{dominant:?} covered");
+                    protected += 1;
+                } else {
+                    covered += usize::from(a.words[2] != b.words[2]);
+                }
+            }
+            checked += 1;
+            if checked >= 12 {
+                break;
+            }
+        }
+        assert!(
+            checked >= 4 && protected > 100 && tinted > 0,
+            "{checked} {protected} {tinted} {covered}"
+        );
+    }
+
+    #[test]
+    fn ground_moisture_is_in_range_continuous_and_wetter_near_drainage() {
+        let s = cover();
+        let mut memo = GroundMemo::new();
+        let mut worst = 0.0f64;
+        for dir in land_directions(s, 7000, 6) {
+            let r = s.radius_m() + s.grid_height_m(0, dir);
+            let east = dir.cross(DVec3::Y).normalize_or(DVec3::X);
+            let mut last = None;
+            for k in 0..3000 {
+                let p = (dir * r + east * (10.0 * f64::from(k))).normalize() * r;
+                let g = s.ground_moisture_with(p, None, None, &mut memo);
+                assert!((0.0..=1.0).contains(&g), "{g}");
+                if let Some(l) = last {
+                    worst = worst.max((g - l as f64).abs());
+                }
+                last = Some(g);
+            }
+        }
+        assert!(worst < 0.02, "largest step in moisture over 10 m: {worst}");
+        // Wetter near drainage at any climate, and never drier than the climate.
+        for climate in [0.0, 0.2, 0.5, 0.8] {
+            let mut last = f64::MAX;
+            for hand in [0.0, 1.0, 4.0, 8.0, 20.0, 80.0, 400.0] {
+                let g = s.wetted(climate, s.riparian_wetness(hand));
+                assert!(
+                    g <= last + 1e-12 && g >= climate && g <= 1.0,
+                    "{climate} {hand} {g}"
+                );
+                last = g;
+            }
+            let at_water = s.wetted(climate, s.riparian_wetness(0.0));
+            let on_spur = s.wetted(climate, s.riparian_wetness(400.0));
+            assert!(at_water > on_spur + 0.5 * (1.0 - climate), "{climate}");
+        }
+    }
+
+    #[test]
+    fn ground_moisture_is_the_same_on_every_thread_and_river_samples_wet_the_bank() {
+        let s = cover();
+        let dirs = land_directions(s, 30_000, 64);
+        let run = || -> Vec<u64> {
+            let mut memo = GroundMemo::new();
+            dirs.iter()
+                .map(|&d| {
+                    s.ground_moisture_with(d * s.radius_m(), None, None, &mut memo)
+                        .to_bits()
+                })
+                .collect()
+        };
+        let base = run();
+        let threads: Vec<Vec<u64>> = std::thread::scope(|sc| {
+            (0..3)
+                .map(|_| sc.spawn(run))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        assert!(threads.iter().all(|t| *t == base));
+        let p = dirs[0] * s.radius_m();
+        let dry = s.ground_moisture(p, None, None);
+        let bank = crate::RiverSample {
+            surface_m: p.length() - s.radius_m() - 0.5,
+            depth_m: 0.0,
+            speed_m_s: 0.0,
+            across_m: 3.0,
+            class: crate::ReachClass::Meandering,
+        };
+        assert!(s.ground_moisture(p, None, Some(&bank)) >= dry);
+    }
+
+    #[test]
+    fn shared_words_agree_with_the_cover_on() {
+        let s = cover();
+        let mut dirs: Vec<(&str, DVec3)> = land_directions(s, 11, 2)
+            .into_iter()
+            .map(|d| ("land", d))
+            .collect();
+        dirs.push(("cube edge", cube_edge_land(s)));
+        shared_words_agree(s, dirs);
+    }
+
+    #[test]
+    fn the_cover_turns_dry_moderate_grass_to_soil_and_rock() {
+        let s = cover();
+        let (mut soil, mut rock, mut vertices) = (0usize, 0usize, 0usize);
+        for dir in land_directions(s, 3000, 30) {
+            let m = Meshed::new(s, surface_key(s, dir, 0), &[]);
+            for v in &m.mesh.vertices {
+                vertices += 1;
+                for (mat, w) in unpack_slots(v.words[2]) {
+                    soil += usize::from(Material(mat) == Material::SOIL && w > 0);
+                    rock += usize::from(Material(mat) == Material::ROCK && w > 0);
+                }
+            }
+        }
+        assert!(
+            vertices > 10_000 && soil > 0 && rock > 0,
+            "{vertices} {soil} {rock}"
+        );
     }
 }

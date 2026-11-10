@@ -92,6 +92,58 @@ const VARIATION_FINE_CELLS: i32 = 1000;
 // vx_render::VARIATION_PERIOD_M over 2^21: the unit of the packed chunk phase.
 const VARIATION_PHASE_UNIT_M: f32 = 30000.0 / 2097152.0;
 
+// vx_core::mesh::GROUND_TINT_SHIFT (24) and the shift of the warmth class above the six moisture
+// bits (30): the moisture in bits 24 to 29 and the warmth in bits 30 and 31 of word 3.
+const GROUND_MOISTURE_SHIFT: u32 = 24u;
+const GROUND_WARMTH_SHIFT: u32 = 30u;
+
+// Ground tint (D58): multipliers of the linear albedo of a ground material that move its mean
+// colour to the dry, middle, wet and marsh stops (sRGB targets over the recipe bases in
+// vx_worldgen::textures: grass 80 146 44, dry grass 166 156 66, tundra 116 132 98). The stops sit
+// at moisture 0.15, 0.5, 0.85 and 1.0.
+const GRASS_DRY: vec3<f32> = vec3<f32>(3.372, 0.884, 1.794);
+const GRASS_MID: vec3<f32> = vec3<f32>(1.216, 0.941, 1.0);
+const GRASS_WET: vec3<f32> = vec3<f32>(0.368, 0.63, 0.7);
+const GRASS_MARSH: vec3<f32> = vec3<f32>(0.22, 0.372, 0.635);
+const DRY_DRY: vec3<f32> = vec3<f32>(1.448, 1.241, 1.964);
+const DRY_MID: vec3<f32> = vec3<f32>(0.8, 0.917, 0.941);
+const DRY_WET: vec3<f32> = vec3<f32>(0.281, 0.764, 0.585);
+const DRY_MARSH: vec3<f32> = vec3<f32>(0.078, 0.416, 0.356);
+const TUNDRA_DRY: vec3<f32> = vec3<f32>(1.321, 0.904, 1.0);
+const TUNDRA_MID: vec3<f32> = vec3<f32>(0.893, 0.936, 0.837);
+const TUNDRA_WET: vec3<f32> = vec3<f32>(0.414, 0.65, 0.473);
+const TUNDRA_MARSH: vec3<f32> = vec3<f32>(0.226, 0.443, 0.324);
+// Warmth multipliers at class 0 (cold, boreal) and 1 (hot, tropical); the middle is neutral.
+const WARMTH_COLD: vec3<f32> = vec3<f32>(0.92, 0.98, 1.1);
+const WARMTH_HOT: vec3<f32> = vec3<f32>(1.08, 1.02, 0.88);
+
+fn tint_stops(dry: vec3<f32>, mid: vec3<f32>, wet: vec3<f32>, marsh: vec3<f32>, m: f32) -> vec3<f32> {
+    var t = mix(dry, mid, smoothstep(0.15, 0.5, m));
+    t = mix(t, wet, smoothstep(0.5, 0.85, m));
+    return mix(t, marsh, smoothstep(0.85, 1.0, m));
+}
+
+// The albedo multiplier of material `id` at ground moisture `m` and warmth `w` (0 to 1). Only
+// the ground materials change: soil 2 darkens when wet, grass 3, dry grass 9 and tundra 10 follow
+// the stops. Moisture 0 and warmth 0.5 are not neutral: a vertex without a tint reads as dry
+// ground, which the blend never leaves (it sets every land vertex).
+fn ground_tint(id: u32, m: f32, w: f32) -> vec3<f32> {
+    var t = vec3<f32>(1.0);
+    if id == 3u {
+        t = tint_stops(GRASS_DRY, GRASS_MID, GRASS_WET, GRASS_MARSH, m);
+    } else if id == 9u {
+        t = tint_stops(DRY_DRY, DRY_MID, DRY_WET, DRY_MARSH, m);
+    } else if id == 10u {
+        t = tint_stops(TUNDRA_DRY, TUNDRA_MID, TUNDRA_WET, TUNDRA_MARSH, m);
+    } else if id == 2u {
+        return vec3<f32>(1.0 - 0.35 * m);
+    } else {
+        return t;
+    }
+    let warm = select(mix(WARMTH_COLD, vec3<f32>(1.0), w * 2.0), mix(vec3<f32>(1.0), WARMTH_HOT, w * 2.0 - 1.0), w > 0.5);
+    return t * warm;
+}
+
 // BEGIN vertex decoding and secondary position
 // Everything between the BEGIN and END markers is also compiled on its own by the parity test in
 // `crates/vx_render/src/terrain.rs`, which checks it bit for bit against
@@ -201,7 +253,9 @@ struct VertexOut {
     @location(2) weights0: vec4<f32>,
     @location(3) weights1: vec4<f32>,
     @location(4) weights2: vec4<f32>,
-    @location(5) weight12: f32,
+    // x: the weight of id 12. y: the ground moisture 0 to 1 and z: the warmth class 0 to 1 of the
+    // vertex's ground tint (D58, word 3 bits 24 to 31).
+    @location(5) weight12_tint: vec3<f32>,
     // Position modulo the variation period: the chunk's packed phase plus the chunk local
     // position, so the pattern is the same whatever the render origin (D49).
     @location(6) world_phase_m: vec3<f32>,
@@ -262,7 +316,11 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
     out.weights0 = vec4<f32>(w[0], w[1], w[2], w[3]);
     out.weights1 = vec4<f32>(w[4], w[5], w[6], w[7]);
     out.weights2 = vec4<f32>(w[8], w[9], w[10], w[11]);
-    out.weight12 = w[12];
+    out.weight12_tint = vec3<f32>(
+        w[12],
+        f32((v.w >> GROUND_MOISTURE_SHIFT) & 0x3fu) / 63.0,
+        f32(v.w >> GROUND_WARMTH_SHIFT) / 3.0,
+    );
     return out;
 }
 
@@ -412,11 +470,11 @@ fn fs_main(in: VertexOut) -> GBuffer {
         in.weights0,
         in.weights1,
         in.weights2,
-        vec4<f32>(in.weight12, 0.0, 0.0, 0.0),
+        vec4<f32>(in.weight12_tint.x, 0.0, 0.0, 0.0),
     );
     let ones = vec4<f32>(1.0);
     let total = dot(in.weights0, ones) + dot(in.weights1, ones) + dot(in.weights2, ones)
-        + in.weight12;
+        + in.weight12_tint.x;
     var albedo = vec4<f32>(0.0);
     var roughness = 0.0;
     var ground = 0.0;
@@ -425,7 +483,7 @@ fn fs_main(in: VertexOut) -> GBuffer {
             let weight = weights[i / 4u][i % 4u];
             if weight > 0.0 {
                 let share = weight / total;
-                albedo += triplanar(i, p, dx, dy, blend) * share;
+                albedo += triplanar(i, p, dx, dy, blend) * ground_tint(i, in.weight12_tint.y, in.weight12_tint.z) * share;
                 roughness += roughness_of(i) * share;
                 ground += f32((GROUND_MASK >> i) & 1u) * share;
             }
