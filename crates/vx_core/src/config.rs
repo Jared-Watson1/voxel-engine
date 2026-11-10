@@ -348,7 +348,10 @@ pub struct TerrainParams {
     /// Channel depth of a river at the same reference area, growing likewise. Design default 6.0.
     /// Range [`TerrainParams::RIVER_DEPTH_RANGE_M`].
     pub river_depth_m: f64,
-    /// Width of the carved valley over the river's width. Design default 8.0.
+    /// Width of the carved valley over the river's width. Design default 8.0. The range starts
+    /// at 2 so the valley always reaches past the water strip's widest edge (1.3 half widths with
+    /// the bank shift of D50) and keeps a fade band to the natural ground; under that the carve
+    /// weight would step to zero at the valley edge and cut a cliff.
     /// Range [`TerrainParams::VALLEY_WIDTH_FACTOR_RANGE`].
     pub valley_width_factor: f64,
     /// Half width of the band over which a biome or snow line border blends, in degrees Celsius
@@ -802,7 +805,7 @@ impl TerrainParams {
     /// Supported range of `river_depth_m`.
     pub const RIVER_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=200.0;
     /// Supported range of `valley_width_factor`.
-    pub const VALLEY_WIDTH_FACTOR_RANGE: RangeInclusive<f64> = 1.0..=100.0;
+    pub const VALLEY_WIDTH_FACTOR_RANGE: RangeInclusive<f64> = 2.0..=100.0;
     /// Supported range of `biome_band_c`; 0 keeps the hard border.
     pub const BIOME_BAND_RANGE_C: RangeInclusive<f64> = 0.0..=10.0;
     /// Supported range of `biome_band_moisture`; 0 keeps the hard border.

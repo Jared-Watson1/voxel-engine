@@ -59,7 +59,8 @@ pub(crate) const SMOOTH_SLOPE: f64 = 1.0 + HILL_SHARPNESS;
 
 /// Largest slope of the terrace transform with respect to the octave sum `n`: the riser is a
 /// smoothstep over `TERRACE_RISER` of a step that rises one step, so its output slope against the
-/// smooth shape is `1.5 / TERRACE_RISER` (6), times the smooth shape's own slope.
+/// smooth shape is `1.5 / TERRACE_RISER` (3 at the half step riser), times the smooth shape's
+/// own slope.
 pub(crate) const TERRACE_SLOPE: f64 = SMOOTH_SLOPE * 1.5 / TERRACE_RISER;
 
 /// Largest slope of the ridged transform (`2 s - 1`) with respect to the octave sum `n`, in the
@@ -71,7 +72,7 @@ pub(crate) const TERRACE_SLOPE: f64 = SMOOTH_SLOPE * 1.5 / TERRACE_RISER;
 /// no weight on the way has clamped at 1, which needs `G^(k-j) r_j prod < 1`, so a small
 /// `sqrt(r_j) = s` allows about `2 log2(1 / s)` later octaves. Maximising
 /// `2 s (1 + K)` with `s = 2^(-K/2)` over the octave count `K` gives 3 (at `K = 2`); doubled by
-/// `2 s - 1`, the slope is 6. `ridged_slope_stays_under_the_bound` searches for a counterexample.
+/// `2 s - 1`, the slope is 6. `slopes_stay_under_the_bounds` searches for a counterexample.
 pub(crate) const RIDGE_SLOPE: f64 = 6.0;
 
 /// Largest change of the ridged transform per unit of an octave's share of the amplitude sum

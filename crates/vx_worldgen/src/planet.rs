@@ -1815,10 +1815,12 @@ impl PlanetSampler {
     ///
     /// The third value is the blend of the shape noise (D48), from the hardness, the roughness
     /// `r` and the moisture interpolated the same way (clamped to 0 to 1): `ridge = ridge_share *
-    /// hardness * r`, `terrace = terrace_share * hardness * (1 - r) * dryness` with `dryness =
-    /// clamp((0.35 - moisture) / 0.35, 0, 1)`, and the rest smooth. Their sum is at most
-    /// `max(ridge_share, terrace_share)`, so no weight leaves 0 to 1, and all are continuous in
-    /// the atlas channels.
+    /// hardness * r`, `terrace = terrace_share * smoothstep((hardness * 4 r (1 - r) * dryness -
+    /// TERRACE_ENGAGE_FROM) / (TERRACE_ENGAGE_FULL - TERRACE_ENGAGE_FROM))` with `dryness =
+    /// clamp((0.35 - moisture) / 0.35, 0, 1)`, the pair scaled down where it would exceed
+    /// `max(ridge_share, terrace_share)`, and the rest smooth. So no weight leaves 0 to 1, their
+    /// sum stays under the larger share (the premise of `HeightNoise::blend_slope`), and all are
+    /// continuous in the atlas channels.
     #[inline(always)]
     fn atlas_base(
         &self,
