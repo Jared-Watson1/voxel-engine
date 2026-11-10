@@ -292,7 +292,7 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                                     "frame resources",
                                     format!(
                                         "{:.1} / {:.0} MB: targets {:.1}, water {:.1}, shadows \
-                                         {:.1}, AO {:.1}, bloom {:.1}, stars {:.2}, LUTs {:.2}, \
+                                         {:.1}, AO {:.1}, ambient {:.1}, bloom {:.1}, stars {:.2}, LUTs {:.2}, \
                                          cull {:.2}",
                                         m.frame_resources_bytes() as f64 / 1.0e6,
                                         Budgets::GPU_FRAME_RESOURCES_BYTES as f64 / 1.0e6,
@@ -300,6 +300,7 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                                         water.total() as f64 / 1.0e6,
                                         m.shadow_bytes as f64 / 1.0e6,
                                         m.ao_bytes as f64 / 1.0e6,
+                                        m.ambient_bytes as f64 / 1.0e6,
                                         m.post_bytes as f64 / 1.0e6,
                                         m.star_bytes as f64 / 1.0e6,
                                         m.lut_bytes as f64 / 1.0e6,

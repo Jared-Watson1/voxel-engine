@@ -1383,11 +1383,18 @@ pub(crate) mod tests {
         }))
         .ok()?;
         let required_features = adapter.features() & features;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("vx_render atmosphere test device"),
-            required_features,
-            ..Default::default()
-        }))
+        pollster::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("vx_render atmosphere test device"),
+                required_features,
+                required_limits: wgpu::Limits {
+                    max_sampled_textures_per_shader_stage: crate::SAMPLED_TEXTURES_PER_STAGE
+                        .min(adapter.limits().max_sampled_textures_per_shader_stage),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        )
         .ok()
     }
 

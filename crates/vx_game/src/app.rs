@@ -163,6 +163,8 @@ struct BenchPeaks {
     gpu_shadow_ms_sum: f64,
     gpu_ao_ms_sum: f64,
     gpu_post_ms_sum: f64,
+    gpu_lighting_ms_sum: f64,
+    gpu_ambient_ms_sum: f64,
     gpu_sky_and_post_ms_sum: f64,
     gpu_total_ms_max: f64,
     gpu_sky_ms_max: f64,
@@ -411,6 +413,9 @@ impl Running {
             },
         )?;
         renderer.set_ao_enabled(!args.no_ao);
+        if args.full_res_lighting {
+            renderer.force_full_res_lighting();
+        }
 
         let egui_ctx = egui::Context::default();
         let egui_state = egui_winit::State::new(
@@ -847,6 +852,8 @@ impl Running {
                     p.gpu_shadow_ms_sum += t.shadow_ms();
                     p.gpu_ao_ms_sum += t.ao_ms();
                     p.gpu_post_ms_sum += t.post_ms();
+                    p.gpu_lighting_ms_sum += t.pass_ms("lighting").unwrap_or(0.0);
+                    p.gpu_ambient_ms_sum += t.pass_ms("lighting ambient").unwrap_or(0.0);
                     p.gpu_sky_and_post_ms_sum += sky_and_post;
                     p.gpu_total_ms_max = p.gpu_total_ms_max.max(total);
                     p.gpu_sky_ms_max = p.gpu_sky_ms_max.max(sky);
@@ -1360,6 +1367,7 @@ impl Running {
                 self.renderer
                     .set_post_params(&self.exposure.post_params(&config.lighting));
                 self.renderer.set_ao_params(&config.lighting);
+                self.renderer.set_lighting_params(&config.lighting);
                 self.renderer.set_surface_params(&config.lighting);
                 if old.planet().atmosphere != planet.atmosphere {
                     self.renderer
@@ -1378,6 +1386,7 @@ impl Running {
         self.renderer
             .set_post_params(&self.exposure.post_params(&config.lighting));
         self.renderer.set_ao_params(&config.lighting);
+        self.renderer.set_lighting_params(&config.lighting);
         self.renderer.set_surface_params(&config.lighting);
         self.renderer.set_water_level_map(&water_map);
         let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);
@@ -1672,6 +1681,7 @@ impl Running {
              river_upload_failures={} river_uploads={} river_evictions={} gpu_water_mb={:.1} \
              gpu_frame_targets_mb={:.1} gpu_frame_resources_mb={:.1} gpu_cull_ms_mean={:.3} \
              gpu_shadow_ms_mean={:.3} gpu_ao_ms_mean={:.3} gpu_post_ms_mean={:.3} \
+             gpu_lighting_ms_mean={:.3} gpu_ambient_ms_mean={:.3} full_res_lighting={} \
              gpu_sky_and_post_ms_mean={:.3} gpu_sky_and_post_ms_max={:.3} no_shadows={} no_ao={} \
              no_bloom={} no_water={} auto_exposure={}",
             config.map_or(f64::NAN, |c| c.voxel_size_m),
@@ -1765,6 +1775,9 @@ impl Running {
             gpu_mean(self.peaks.gpu_shadow_ms_sum),
             gpu_mean(self.peaks.gpu_ao_ms_sum),
             gpu_mean(self.peaks.gpu_post_ms_sum),
+            gpu_mean(self.peaks.gpu_lighting_ms_sum),
+            gpu_mean(self.peaks.gpu_ambient_ms_sum),
+            args.full_res_lighting,
             gpu_mean(self.peaks.gpu_sky_and_post_ms_sum),
             self.peaks.gpu_sky_and_post_ms_max,
             args.no_shadows,

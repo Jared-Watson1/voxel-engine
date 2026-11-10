@@ -73,6 +73,9 @@ pub struct Args {
     /// Draw without ambient occlusion (M4, D40): the AO passes are skipped and the lighting
     /// reads a visibility of 1.
     pub no_ao: bool,
+    /// Shade the lighting's low frequency terms per pixel instead of at half resolution (M4.6),
+    /// the A/B of `LightingParams::half_res_ambient`.
+    pub full_res_lighting: bool,
     /// Draw without bloom (M4, D41): the bloom intensity is 0 and only the first bloom level
     /// runs, for the exposure histogram.
     pub no_bloom: bool,
@@ -136,6 +139,8 @@ OPTIONS:
     --no-shadows            draw without the shadow cascades (the sun's by day, the moon's at
                             night)
     --no-ao                 draw without ambient occlusion (the AO passes are skipped)
+    --full-res-lighting     shade the sky ambient and the aerial perspective per pixel instead of
+                            at half resolution (the A/B of lighting.half_res_ambient)
     --no-bloom              draw without bloom (the first level still feeds the exposure)
     --no-water              draw without the ocean, lakes and rivers (the A/B that measures the
                             water's share of the lighting pass)
@@ -200,6 +205,7 @@ impl Args {
             no_atlas_cache: false,
             no_shadows: false,
             no_ao: false,
+            full_res_lighting: false,
             no_bloom: false,
             no_water: false,
         };
@@ -247,6 +253,7 @@ impl Args {
                 "--no-atlas-cache" => args.no_atlas_cache = true,
                 "--no-shadows" => args.no_shadows = true,
                 "--no-ao" => args.no_ao = true,
+                "--full-res-lighting" => args.full_res_lighting = true,
                 "--no-bloom" => args.no_bloom = true,
                 "--no-water" => args.no_water = true,
                 other => bail!("unknown option {other}\n\n{USAGE}"),
