@@ -205,6 +205,10 @@ struct VertexOut {
     // Position modulo the variation period: the chunk's packed phase plus the chunk local
     // position, so the pattern is the same whatever the render origin (D49).
     @location(6) world_phase_m: vec3<f32>,
+    // The coarse octave of the variation at the vertex, interpolated across the triangle: a
+    // 300 m wavelength is smooth over a triangle at the levels where the octave has not faded
+    // out (D49).
+    @location(7) variation_coarse: f32,
 };
 
 @vertex
@@ -237,6 +241,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
         f32((chunk.pad0 >> 21u) | ((chunk.pad1 >> 21u) << 11u)),
     );
     out.world_phase_m = local_m + phase_units * VARIATION_PHASE_UNIT_M;
+    out.variation_coarse = value_noise(out.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
     var w = array<f32, 13>();
     for (var i = 0u; i < 4u; i++) {
         let id = min((v.z >> (4u * i)) & 0xfu, MAX_WEIGHTED_ID);
@@ -280,7 +285,13 @@ fn cell_hash(c: vec3<i32>) -> f32 {
 }
 
 fn wrap_cell(i: i32, cells: i32) -> i32 {
-    return ((i % cells) + cells) % cells;
+    let r = i % cells;
+    return select(r, r + cells, r < 0);
+}
+
+// The cell after `x` (already wrapped), wrapped, without a second remainder.
+fn next_cell(x: i32, cells: i32) -> i32 {
+    return select(x + 1, 0, x + 1 == cells);
 }
 
 // Smooth value noise in -1 to 1 with `cells` lattice cells per period on every axis, so a position
@@ -291,16 +302,47 @@ fn value_noise(x: vec3<f32>, cells: i32) -> f32 {
     let u = f * f * (3.0 - 2.0 * f);
     let i = vec3<i32>(base);
     let x0 = wrap_cell(i.x, cells);
-    let x1 = wrap_cell(i.x + 1, cells);
+    let x1 = next_cell(x0, cells);
     let y0 = wrap_cell(i.y, cells);
-    let y1 = wrap_cell(i.y + 1, cells);
+    let y1 = next_cell(y0, cells);
     let z0 = wrap_cell(i.z, cells);
-    let z1 = wrap_cell(i.z + 1, cells);
+    let z1 = next_cell(z0, cells);
     let a = mix(cell_hash(vec3<i32>(x0, y0, z0)), cell_hash(vec3<i32>(x1, y0, z0)), u.x);
     let b = mix(cell_hash(vec3<i32>(x0, y1, z0)), cell_hash(vec3<i32>(x1, y1, z0)), u.x);
     let c = mix(cell_hash(vec3<i32>(x0, y0, z1)), cell_hash(vec3<i32>(x1, y0, z1)), u.x);
     let d = mix(cell_hash(vec3<i32>(x0, y1, z1)), cell_hash(vec3<i32>(x1, y1, z1)), u.x);
     return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
+}
+
+// Smooth value noise in -1 to 1 on the plane of the dominant axis of the unit normal `n`, with
+// `cells` lattice cells per period: the fine octave of the variation, four lattice values
+// instead of eight. The pattern steps where the dominant axis changes, which at the octave's
+// amplitude is below the albedo's own texture contrast. `x` is in cells.
+fn value_noise_plane(x: vec3<f32>, n: vec3<f32>, cells: i32) -> f32 {
+    let a = abs(n);
+    var uv = x.xz;
+    var salt = 1;
+    if a.x >= a.y && a.x >= a.z {
+        uv = x.zy;
+        salt = 2;
+    } else if a.z > a.y {
+        uv = x.xy;
+        salt = 3;
+    }
+    let base = floor(uv);
+    let f = uv - base;
+    let u = f * f * (3.0 - 2.0 * f);
+    let i = vec2<i32>(base);
+    let x0 = wrap_cell(i.x, cells);
+    let x1 = next_cell(x0, cells);
+    let y0 = wrap_cell(i.y, cells);
+    let y1 = next_cell(y0, cells);
+    let p = mix(
+        mix(cell_hash(vec3<i32>(x0, y0, salt)), cell_hash(vec3<i32>(x1, y0, salt)), u.x),
+        mix(cell_hash(vec3<i32>(x0, y1, salt)), cell_hash(vec3<i32>(x1, y1, salt)), u.x),
+        u.y,
+    );
+    return p;
 }
 
 fn roughness_of(id: u32) -> f32 {
@@ -360,8 +402,11 @@ fn fs_main(in: VertexOut) -> GBuffer {
         let footprint_m = max(length(dx), length(dy)) * frame.camera_offset_m.w;
         let fade_coarse = 1.0 - smoothstep(0.25 * VARIATION_COARSE_M, VARIATION_COARSE_M, footprint_m);
         let fade_fine = 1.0 - smoothstep(0.25 * VARIATION_FINE_M, VARIATION_FINE_M, footprint_m);
-        let s = value_noise(in.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS) * fade_coarse;
-        let m = value_noise(in.world_phase_m / VARIATION_FINE_M, VARIATION_FINE_CELLS) * fade_fine;
+        let s = in.variation_coarse * fade_coarse;
+        var m = 0.0;
+        if fade_fine > 0.0 {
+            m = value_noise_plane(in.world_phase_m / VARIATION_FINE_M, n, VARIATION_FINE_CELLS) * fade_fine;
+        }
         let v = 1.0 + materials.variation * (0.7 * s + 0.3 * m);
         let tint = vec3<f32>(1.0 + 0.5 * materials.variation * s, 1.0, 1.0 - 0.5 * materials.variation * s);
         rgb = rgb * mix(vec3<f32>(1.0), v * tint, ground);

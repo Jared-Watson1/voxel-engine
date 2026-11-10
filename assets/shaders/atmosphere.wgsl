@@ -74,7 +74,7 @@ struct Exposure {
     histogram: array<u32, 256>,
 };
 
-// The sky's irradiance shape as nine L2 spherical harmonic coefficients (rgb, w unused), projected
+// The sky's irradiance shape as nine L2 spherical harmonic coefficients (rgb; the w of 0 to 2 hold the irradiance on the camera's horizontal and the w of 3 is 1 once it is there), projected
 // from the sky view LUT each frame (D39).
 struct SkySh {
     coefficients: array<vec4<f32>, 9>,
@@ -1139,18 +1139,31 @@ fn project_sky_sh_rows(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
 // band factors.
 @compute @workgroup_size(16, 1, 1)
 fn project_sky_sh(@builtin(local_invocation_index) index: u32) {
-    if index >= 9u {
-        return;
+    if index < 9u {
+        var sum = vec3<f32>(0.0);
+        for (var j = 0u; j < u32(SKY_VIEW_SIZE.y); j++) {
+            sum += sky_sh_rows[j * 9u + index].xyz;
+        }
+        var band = PI;
+        if index >= 4u {
+            band = 0.25 * PI;
+        } else if index >= 1u {
+            band = 2.0 / 3.0 * PI;
+        }
+        sky_sh_out.coefficients[index] = vec4<f32>(sum * band, 0.0);
     }
-    var sum = vec3<f32>(0.0);
-    for (var j = 0u; j < u32(SKY_VIEW_SIZE.y); j++) {
-        sum += sky_sh_rows[j * 9u + index].xyz;
+    storageBarrier();
+    workgroupBarrier();
+    if index == 0u {
+        // The irradiance on the camera's horizontal, the same for every pixel of the frame, goes
+        // in the unused w of coefficients 0 to 2 with 1 in the w of coefficient 3 as the mark
+        // that it is there, so the lighting evaluates the SH for two directions per pixel, not
+        // three (`sky_frame` in lighting.wgsl).
+        let camera = lift_above_ground(frame.camera.xyz);
+        let horizontal = sh_irradiance(sky_sh_out.coefficients, camera / length(camera));
+        sky_sh_out.coefficients[0].w = horizontal.x;
+        sky_sh_out.coefficients[1].w = horizontal.y;
+        sky_sh_out.coefficients[2].w = horizontal.z;
+        sky_sh_out.coefficients[3].w = 1.0;
     }
-    var band = PI;
-    if index >= 4u {
-        band = 0.25 * PI;
-    } else if index >= 1u {
-        band = 2.0 / 3.0 * PI;
-    }
-    sky_sh_out.coefficients[index] = vec4<f32>(sum * band, 0.0);
 }
