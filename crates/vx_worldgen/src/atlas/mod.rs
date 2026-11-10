@@ -38,7 +38,7 @@ use crate::cubemap::{
     node_direction_from, node_grid_coordinate,
 };
 
-pub(crate) use pyramid::FaceGrids;
+pub(crate) use pyramid::{FaceGrids, RiverCells, river_cells};
 
 /// Bumped whenever the pipeline changes what it writes, so cached files of an older pipeline are
 /// rebuilt (D31). The test `the_version_is_pinned_to_the_output` fails on any change of the output

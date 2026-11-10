@@ -7,7 +7,7 @@ use vx_voxel::{Face, mesh_chunk_lod, transition_slab};
 
 use super::*;
 use crate::atlas::{River, RiverPoint, node_direction};
-use crate::rivers::river_tiles;
+use crate::rivers::{RiverShape, centreline, river_tiles};
 use crate::seed::splitmix64;
 
 const SEED: u64 = 1;
@@ -173,8 +173,46 @@ fn list_river_cells(atlas: &mut PlanetAtlas, params: &PlanetParams) {
 }
 
 fn river_sampler() -> PlanetSampler {
-    let params = test_params();
+    river_sampler_with(TerrainParams::default())
+}
+
+/// The river sampler with `terrain` in place of the default terrain parameters.
+fn river_sampler_with(terrain: TerrainParams) -> PlanetSampler {
+    let params = PlanetParams {
+        terrain,
+        ..test_params()
+    };
     PlanetSampler::new(SEED, &params, BASE_VOXEL_M, river_atlas(&params))
+}
+
+/// The default terrain parameters and each of the four river shape parameters of D50 at both
+/// ends of its range, the others at their defaults (rule 11).
+fn river_shape_terrains() -> Vec<(String, TerrainParams)> {
+    let d = TerrainParams::default();
+    let mut out = vec![("defaults".to_string(), d)];
+    for (name, set) in [
+        (
+            "meander_share",
+            (|t: &mut TerrainParams, v: f64| t.meander_share = v) as fn(&mut TerrainParams, f64),
+        ),
+        ("width_variation", |t, v| t.width_variation = v),
+        ("floodplain_share", |t, v| t.floodplain_share = v),
+        ("meander_wavelength_widths", |t, v| {
+            t.meander_wavelength_widths = v;
+        }),
+    ] {
+        let range = if name == "meander_wavelength_widths" {
+            TerrainParams::MEANDER_WAVELENGTH_RANGE_WIDTHS
+        } else {
+            TerrainParams::SHARE_RANGE
+        };
+        for v in [*range.start(), *range.end()] {
+            let mut t = d;
+            set(&mut t, v);
+            out.push((format!("{name} {v}"), t));
+        }
+    }
+    out
 }
 
 /// Points along the test river's centreline (from its spline) and the level, width and depth
@@ -183,12 +221,12 @@ fn river_centre_points(s: &PlanetSampler) -> Vec<(DVec3, f64, f64, f64)> {
     let points = &s.atlas().rivers()[0].points;
     let mut out = Vec::new();
     for from in 0..points.len() - 1 {
-        let line = centreline(points, from, s.radius_m());
+        let line = centreline(points, from, s.river_shape());
         for k in 0..line.pieces {
             let u = (k as f64 + 0.5) / line.pieces as f64;
             let dir = (line.dirs[k] + line.dirs[k + 1]).normalize();
-            let (level, width, depth) = line.profile_at(u);
-            out.push((dir, level, width, depth));
+            let p = line.profile_at(u);
+            out.push((dir, p.level_m, p.width_m, p.depth_m));
         }
     }
     out
@@ -439,6 +477,27 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
     let make = move || PlanetSampler::new(SEED, &test_params(), BASE_VOXEL_M, Arc::clone(&atlas));
     assert_deterministic(make, &river_keys, Arc::clone(r.atlas()));
 }
+
+/// Bytes of chunks along the hand made river at the design defaults: the meanders, the width
+/// variation, the banks and the floodplain of D50 on the 64 cell placeholder atlas of seed 1.
+/// Pinned by M4.5 workstream R; update only with a deliberate change of the rivers.
+#[test]
+fn golden_river_checksum_at_the_defaults() {
+    let r = river_sampler();
+    let mut h = 0u64;
+    for &(dir, ..) in river_centre_points(&r).iter().step_by(9) {
+        for level in [0u8, 3] {
+            h = splitmix64(h ^ checksum(fast_fill(&r, surface_key(&r, dir, level)).samples()));
+        }
+    }
+    println!("golden river checksum {h:#018x}");
+    assert_eq!(
+        h, GOLDEN_RIVER_CHECKSUM,
+        "the rivers at the design defaults changed"
+    );
+}
+
+const GOLDEN_RIVER_CHECKSUM: u64 = 0x1780_665e_988c_777c;
 
 /// Bytes of a few chunks at the design defaults, fixed so a change of the generator, the noise
 /// crate or the platform shows up as a failure. Update only with a deliberate change of the world.
@@ -789,19 +848,26 @@ fn octaves_and_detail_drop_with_the_level() {
 /// elevation mip coarsens with the level so coarse levels never alias the atlas.
 #[test]
 fn carve_and_noise_obey_the_level_rule() {
-    let s = river_sampler();
+    for (name, terrain) in river_shape_terrains() {
+        println!("level rule with {name}");
+        check_level_rule(&river_sampler_with(terrain));
+    }
+}
+
+fn check_level_rule(s: &PlanetSampler) {
     let factor = s.params().terrain.valley_width_factor;
+    let variation = s.params().terrain.width_variation;
     let narrowest_valley = s.atlas().rivers()[0]
         .points
         .iter()
-        .map(|p| factor * f64::from(p.width_m))
+        .map(|p| factor * f64::from(p.width_m) * (1.0 - variation))
         .fold(f64::MAX, f64::min);
     let widest_valley = s.atlas().rivers()[0]
         .points
         .iter()
-        .map(|p| factor * f64::from(p.width_m))
+        .map(|p| factor * f64::from(p.width_m) * (1.0 + variation))
         .fold(0.0f64, f64::max);
-    let centre = river_centre_points(&s);
+    let centre = river_centre_points(s);
     let mut previous_mip = 0;
     let mut candidates = 0;
     for level in 0..=MAX_LEVEL {
@@ -1155,15 +1221,27 @@ fn material_layers_start_at_the_true_surface() {
 /// river level within a voxel, point downstream and stay within their tile's radius.
 #[test]
 fn a_river_carves_its_channel_and_its_strip_lies_in_it() {
-    let river = river_sampler();
     let plain = sampler();
+    for (name, terrain) in river_shape_terrains() {
+        println!("river carve with {name}");
+        check_river_carve(&river_sampler_with(terrain), &plain);
+    }
+}
+
+fn check_river_carve(river: &PlanetSampler, plain: &PlanetSampler) {
     let r = river.radius_m();
+    let terrain = river.params().terrain;
+    // The deepest bed under a strip vertex: the largest depth of the test river times the depth
+    // gain of the width variation and the outer bank.
+    let deepest_m = 8.0 * (1.0 + crate::rivers::BANK_SHARE) / (1.0 - terrain.width_variation);
     let mut incised = 0;
-    for &(dir, level_m, _, depth_m) in river_centre_points(&river).iter().step_by(5) {
+    for &(dir, level_m, _, depth_m) in river_centre_points(river).iter().step_by(5) {
         let carved = river.grid_height_m(0, dir);
         let uncarved = plain.grid_height_m(0, dir);
+        // The thalweg lies off the centreline on a bend (the shifted channel), where the bed is
+        // up to 17 % shallower; the deepest bed is the depth below the level.
         assert!(
-            (carved - (level_m - depth_m)).abs() < 0.5,
+            carved >= level_m - depth_m - 0.5 && carved <= level_m - 0.82 * depth_m + 0.5,
             "floor {carved} against {} (level {level_m}, depth {depth_m})",
             level_m - depth_m
         );
@@ -1180,17 +1258,17 @@ fn a_river_carves_its_channel_and_its_strip_lies_in_it() {
                 v.distance_voxels()
             };
             assert!(
-                near(&fast_fill(&river, key)) > 0.0,
+                near(&fast_fill(river, key)) > 0.0,
                 "the channel is not open"
             );
-            assert!(near(&fast_fill(&plain, key)) < 0.0, "no ground to carve");
+            assert!(near(&fast_fill(plain, key)) < 0.0, "no ground to carve");
         }
     }
     assert!(incised >= 3, "{incised}");
 
     let params = river.params();
     for cells_per_tile in [1u32, 4, 64] {
-        let tiles = river_tiles(river.atlas(), params, cells_per_tile);
+        let tiles = river_tiles(river.atlas(), params, SEED, cells_per_tile);
         assert!(!tiles.is_empty());
         let mut vertices = 0;
         for tile in &tiles {
@@ -1232,7 +1310,12 @@ fn a_river_carves_its_channel_and_its_strip_lies_in_it() {
                 let start = 0.5 * (l0 + r0);
                 let end = 0.5 * (l1 + r1);
                 let flow = east * f64::from(flow[0]) + north * f64::from(flow[1]);
-                assert!(flow.dot(end - start) > 0.0, "flow against the strip");
+                assert!(
+                    flow.dot(end - start) > 0.0,
+                    "flow against the strip: cos {} chord {} m",
+                    flow.dot((end - start).normalize()),
+                    (end - start).length()
+                );
                 // f32 positions round by a few millimetres at the tile's extent.
                 assert!(
                     end.length() <= start.length() + 0.02,
@@ -1260,7 +1343,7 @@ fn a_river_carves_its_channel_and_its_strip_lies_in_it() {
                     "strip vertex buried: ground {ground}, level {level_m}"
                 );
                 assert!(
-                    ground >= level_m - 8.0 - BASE_VOXEL_M,
+                    ground >= level_m - deepest_m - BASE_VOXEL_M,
                     "ground {ground} under the floor"
                 );
             }
@@ -1270,7 +1353,203 @@ fn a_river_carves_its_channel_and_its_strip_lies_in_it() {
             tiles.len()
         );
     }
-    assert!(river_tiles(plain.atlas(), plain.params(), 4).is_empty());
+    assert!(river_tiles(plain.atlas(), plain.params(), SEED, 4).is_empty());
+}
+
+/// Points of the river `points` placed on a great circle through `start` towards `east`, one
+/// atlas cell apart at the default 512 cells (1.84 km at 600 km), width 60 m.
+fn straight_river(start: DVec3, count: usize, width_m: f32) -> Vec<RiverPoint> {
+    let east = DVec3::Y.cross(start).normalize();
+    let step = 1840.0 / 600_000.0;
+    (0..count)
+        .map(|k| RiverPoint {
+            dir: (start + east * (k as f64 * step)).normalize(),
+            level_m: (500.0 - k as f32 * 2.0),
+            width_m,
+            depth_m: 6.0,
+        })
+        .collect()
+}
+
+/// The meander offset and the width variation are functions of the direction on the sphere, so
+/// the line, the width gain and the depth meet at segment ends (D50).
+#[test]
+fn the_centreline_is_continuous_across_segment_ends() {
+    let s = river_sampler();
+    let points = &s.atlas().rivers()[0].points;
+    let mut worst = 0.0f64;
+    for from in 0..points.len() - 2 {
+        let (a, b) = (
+            centreline(points, from, s.river_shape()),
+            centreline(points, from + 1, s.river_shape()),
+        );
+        let gap_m = (a.dirs[a.pieces] - b.dirs[0]).length() * s.radius_m();
+        worst = worst.max(gap_m);
+        let (end, start) = (a.profile_at(1.0), b.profile_at(0.0));
+        assert!(
+            (end.width_m - start.width_m).abs() < 1e-9,
+            "width at {from}"
+        );
+        assert!(
+            (end.depth_m - start.depth_m).abs() < 1e-9,
+            "depth at {from}"
+        );
+        assert!(
+            (end.level_m - start.level_m).abs() < 1e-9,
+            "level at {from}"
+        );
+    }
+    println!("largest gap between a segment's end and the next one's start: {worst:e} m");
+    assert!(worst < 1e-9 * s.radius_m(), "{worst}");
+    // The same on a straight river at the design width over long reaches.
+    let shape = RiverShape::new(SEED, &PlanetParams::default());
+    let points = straight_river(DVec3::new(0.3, 0.5, 0.8).normalize(), 40, 60.0);
+    for from in 0..points.len() - 2 {
+        let (a, b) = (
+            centreline(&points, from, &shape),
+            centreline(&points, from + 1, &shape),
+        );
+        let gap_m = (a.dirs[a.pieces] - b.dirs[0]).length() * shape.radius_m;
+        assert!(gap_m < 1e-9 * shape.radius_m, "segment {from}: {gap_m} m");
+    }
+}
+
+/// Width and depth stay within the variation's bounds and the bank asymmetry within -1 to 1 on
+/// every piece of every river of the test atlas, at both ends of `width_variation`.
+#[test]
+fn width_depth_and_bank_stay_within_their_bounds() {
+    for variation in [0.0, 0.3, *TerrainParams::SHARE_RANGE.end()] {
+        let s = river_sampler_with(TerrainParams {
+            width_variation: variation,
+            ..TerrainParams::default()
+        });
+        let points = &s.atlas().rivers()[0].points;
+        let mut checked = 0;
+        for from in 0..points.len() - 1 {
+            let line = centreline(points, from, s.river_shape());
+            let (a, b) = (points[from], points[from + 1]);
+            for k in 0..=line.pieces {
+                let p = line.profile_at(k as f64 / line.pieces as f64);
+                let (w_lo, w_hi) = (a.width_m.min(b.width_m), a.width_m.max(b.width_m));
+                let (d_lo, d_hi) = (a.depth_m.min(b.depth_m), a.depth_m.max(b.depth_m));
+                let (w_lo, w_hi) = (f64::from(w_lo), f64::from(w_hi));
+                let (d_lo, d_hi) = (f64::from(d_lo), f64::from(d_hi));
+                let slack = 1e-9;
+                assert!(
+                    p.width_m >= w_lo * (1.0 - variation) - slack
+                        && p.width_m <= w_hi * (1.0 + variation) + slack,
+                    "width {} at {from}/{k}",
+                    p.width_m
+                );
+                assert!(
+                    p.depth_m >= d_lo / (1.0 + variation) - slack
+                        && p.depth_m <= d_hi / (1.0 - variation) + slack,
+                    "depth {} at {from}/{k}",
+                    p.depth_m
+                );
+                assert!(p.depth_m > 0.0 && p.width_m > 0.0);
+                assert!(p.bank.abs() <= 1.0, "bank {}", p.bank);
+                // The discharge reads constant: width times depth is the atlas value, which
+                // here grows along the river with both.
+                let product = p.width_m * p.depth_m;
+                assert!(
+                    product >= w_lo * d_lo * (1.0 - 1e-6) && product <= w_hi * d_hi * (1.0 + 1e-6),
+                    "width times depth {product} at {from}/{k}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "{checked}");
+    }
+}
+
+/// A 60 m river over 1.84 km points winds by 5 to 60 % more than the straight line (D50).
+#[test]
+fn the_default_meanders_lengthen_a_river_by_a_natural_share() {
+    let shape = RiverShape::new(SEED, &PlanetParams::default());
+    let (mut line_m, mut chord_m) = (0.0, 0.0);
+    for (n, start) in [
+        DVec3::new(0.3, 0.5, 0.8),
+        DVec3::new(-0.7, 0.2, 0.4),
+        DVec3::new(0.1, -0.9, 0.3),
+        DVec3::new(0.6, 0.6, -0.5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let points = straight_river(start.normalize(), 41, 60.0);
+        for from in 0..points.len() - 1 {
+            let line = centreline(&points, from, &shape);
+            let length: f64 = line.dirs[..=line.pieces]
+                .windows(2)
+                .map(|w| (w[1] - w[0]).length() * shape.radius_m)
+                .sum();
+            let chord = (points[from + 1].dir - points[from].dir).length() * shape.radius_m;
+            assert!(
+                length >= chord - 1e-6 && length <= 1.9 * chord,
+                "river {n} segment {from}: {length} m over {chord} m"
+            );
+            line_m += length;
+            chord_m += chord;
+        }
+    }
+    let sinuosity = line_m / chord_m;
+    println!("sinuosity of a 60 m river at the defaults: {sinuosity:.3}");
+    assert!((1.05..1.6).contains(&sinuosity), "{sinuosity}");
+}
+
+/// The channel's deepest point shifts towards the outer bank of a bend, where the bed reaches
+/// the river's depth, while the centreline is shallower (D50).
+#[test]
+fn the_thalweg_shifts_to_the_outer_bank_of_a_bend() {
+    let s = river_sampler();
+    let points = &s.atlas().rivers()[0].points;
+    let mut checked = 0;
+    for from in 0..points.len() - 1 {
+        let line = centreline(points, from, s.river_shape());
+        for k in 0..line.pieces {
+            let u = (k as f64 + 0.5) / line.pieces as f64;
+            let p = line.profile_at(u);
+            // A sustained bend: both ends of the piece bend the same way at full asymmetry.
+            let ends = [k, k + 1].map(|v| line.profile_at(v as f64 / line.pieces as f64).bank);
+            if ends[0] * ends[1] < 0.9 {
+                continue;
+            }
+            let dir = (line.dirs[k] + line.dirs[k + 1]).normalize();
+            let chord = line.dirs[k + 1] - line.dirs[k];
+            // Left of the downstream direction, the side the strip and the carve call positive.
+            let left = dir.cross(chord).normalize();
+            let at = |y_m: f64| (dir + left * (y_m / s.radius_m())).normalize();
+            let thalweg = river_sampler_height(&s, at(-0.3 * p.bank * 0.5 * p.width_m));
+            let centre = river_sampler_height(&s, at(0.0));
+            let outer_bank = river_sampler_height(&s, at(-0.8 * p.bank.signum() * 0.5 * p.width_m));
+            let inner_bank = river_sampler_height(&s, at(0.8 * p.bank.signum() * 0.5 * p.width_m));
+            assert!(
+                (thalweg - (p.level_m - p.depth_m)).abs() < 0.6,
+                "thalweg {thalweg} against {} at {from}/{k}",
+                p.level_m - p.depth_m
+            );
+            assert!(
+                centre >= thalweg,
+                "centre {centre} under the thalweg {thalweg}"
+            );
+            assert!(
+                outer_bank <= inner_bank + 0.3,
+                "outer {outer_bank}, inner {inner_bank}, level {} depth {} bank {} width {} thalweg {thalweg} centre {centre}",
+                p.level_m,
+                p.depth_m,
+                p.bank,
+                p.width_m
+            );
+            checked += 1;
+        }
+    }
+    println!("bends checked: {checked}");
+    assert!(checked >= 3, "{checked}");
+}
+
+fn river_sampler_height(s: &PlanetSampler, dir: DVec3) -> f64 {
+    s.grid_height_m(0, dir)
 }
 
 #[test]
@@ -1612,7 +1891,7 @@ fn the_real_atlas_rivers_carve_exactly() {
     }
     assert!(checked > 20, "{checked}");
 
-    let tiles = river_tiles(s.atlas(), s.params(), 4);
+    let tiles = river_tiles(s.atlas(), s.params(), SEED, 4);
     let mut buried = 0;
     let mut vertices = 0;
     // How far each strip vertex lies above the ground (where the ground under a river's level

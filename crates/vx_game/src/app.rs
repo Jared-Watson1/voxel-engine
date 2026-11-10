@@ -1825,7 +1825,7 @@ fn spawn_startup(
                     &atlas.water_depth_layers(),
                 );
                 let spawn_dir = spawn_direction(&args, &sampler);
-                let mut river_tiles = river_tiles(&atlas, &params, RIVER_TILE_CELLS);
+                let mut river_tiles = river_tiles(&atlas, &params, config.seed, RIVER_TILE_CELLS);
                 order_for_streaming(&mut river_tiles, spawn_dir * params.radius_m());
                 Ok(Startup {
                     config,
