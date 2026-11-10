@@ -29,6 +29,12 @@ pub(crate) const SLOPE_FACTOR_MIN: f64 = 0.5;
 /// Atlas moisture (0 to 1) under which ground counts as dry enough to terrace: the terrace share
 /// ramps from 0 at this moisture to its full value at 0 (D48).
 const DRY_MOISTURE: f64 = 0.35;
+/// The terrace weight engages over this range of `hardness * 4 r (1 - r) * dryness`: none
+/// under the first value, the full `terrace_share` from the second. At seed 1 the product
+/// exceeds 0.05 on a third of the land, and a weight of a tenth already draws contour steps on
+/// rolling hills, so the benches are kept for the hardest, driest ground (D48).
+const TERRACE_ENGAGE_FROM: f64 = 0.25;
+const TERRACE_ENGAGE_FULL: f64 = 0.45;
 
 /// A Catmull-Rom patch exceeds the range of its 16 nodes by at most this fraction of the range:
 /// the 1D weights' negative part sums to `t (1 - t) / 2 <= 1/8`, and the tensor product's
@@ -226,6 +232,11 @@ struct Level {
     /// lie around the sample's direction.
     reach_rad: f64,
     rivers: RiverLevel,
+    /// Lift of the patch thresholds at this level, 0 where the node spacing is under an eighth
+    /// of the patch wavelength and 1 from half of it, so patches thin out over the coarse
+    /// levels instead of aliasing into speckle at 60 m wavelengths seen from kilometres away
+    /// (D49). A lift of 1 skips the patch kernel.
+    patch_lift: f64,
 }
 
 /// A sample's place on the cube sphere grid.
@@ -1080,7 +1091,7 @@ impl PlanetSampler {
         };
         (
             distance_m,
-            self.material(&e, p, Self::depth_m(&lv, distance_m), &mut memo),
+            self.material(&lv, &e, p, Self::depth_m(&lv, distance_m), &mut memo),
         )
     }
 
@@ -1172,6 +1183,10 @@ impl PlanetSampler {
             mip_cells,
             reach_rad,
             rivers,
+            patch_lift: {
+                let w = self.params.terrain.patch_wavelength_m;
+                ((spacing_m - w / 8.0) / (w / 2.0 - w / 8.0)).clamp(0.0, 1.0)
+            },
         }
     }
 
@@ -1526,10 +1541,17 @@ impl PlanetSampler {
     /// Material of a solid sample `depth_m` below the true surface: the surface layer down to
     /// `grass_depth_m`, soil down to `soil_depth_m`, rock below.
     #[inline(always)]
-    fn material(&self, e: &Evaluated, p: DVec3, depth_m: f64, memo: &mut ClimateMemo) -> Material {
+    fn material(
+        &self,
+        lv: &Level,
+        e: &Evaluated,
+        p: DVec3,
+        depth_m: f64,
+        memo: &mut ClimateMemo,
+    ) -> Material {
         let t = &self.params.terrain;
         if depth_m < t.grass_depth_m {
-            self.surface_material(e, p, memo)
+            self.surface_material(lv, e, p, memo)
         } else if depth_m < t.soil_depth_m {
             Material::SOIL
         } else {
@@ -1542,7 +1564,13 @@ impl PlanetSampler {
     /// shallows are ice); rock on slopes over `rock_slope` everywhere; snow where the
     /// temperature at the surface's height is under the snow temperature; sand within
     /// `beach_height_m` above standing water; otherwise the biome of the interpolated climate.
-    fn surface_material(&self, e: &Evaluated, p: DVec3, memo: &mut ClimateMemo) -> Material {
+    fn surface_material(
+        &self,
+        lv: &Level,
+        e: &Evaluated,
+        p: DVec3,
+        memo: &mut ClimateMemo,
+    ) -> Material {
         let t = &self.params.terrain;
         let snow_c = self.params.atlas.snow_temperature_c;
         let climate = self.climate_of(&e.point, memo);
@@ -1582,7 +1610,7 @@ impl PlanetSampler {
             return Material::SAND;
         }
         let moderate = e.slope_sq > self.moderate_slope_sq;
-        if moderate && t.patch_share > 0.0 {
+        if moderate && t.patch_share > 0.0 && lv.patch_lift < 1.0 {
             // Soil and rock patches break up the biome colour on moderate slopes (D49). The
             // patch noise is evaluated here only, once per sample, in `sample` and `fill_box`
             // alike.
@@ -1594,14 +1622,16 @@ impl PlanetSampler {
                 1.0
             };
             let patch = self.noise.patch(p);
-            let threshold = 1.0 - t.patch_share * (0.5 + 0.5 * slope_share);
+            let lift = lv.patch_lift;
+            let threshold = 1.0 - (1.0 - lift) * t.patch_share * (0.5 + 0.5 * slope_share);
+            let gravel_above = GRAVEL_PATCH_ABOVE + lift * (1.0 - GRAVEL_PATCH_ABOVE);
             if patch > threshold + PATCH_ROCK_STEP {
                 return Material::ROCK;
             }
             if patch > threshold {
                 return Material::SOIL;
             }
-            if slope >= GRAVEL_SLOPE_SHARE * self.rock_slope && patch > GRAVEL_PATCH_ABOVE {
+            if slope >= GRAVEL_SLOPE_SHARE * self.rock_slope && patch > gravel_above {
                 return Material::GRAVEL;
             }
         }
@@ -1756,9 +1786,17 @@ impl PlanetSampler {
         let m = interpolate_stencil(moisture, &ws, &wt).clamp(0.0, 1.0);
         let t = &self.params.terrain;
         let dryness = ((DRY_MOISTURE - m) / DRY_MOISTURE).clamp(0.0, 1.0);
+        // Hard dry ground with middling roughness: the flattest lowland has too little relief
+        // for benches to read and the roughest belongs to the ridges, so the selector peaks at
+        // roughness 0.5 (plateaus and desert foothills) and vanishes at both ends.
+        let terrace_ground = h * 4.0 * r * (1.0 - r) * dryness;
         let weights = ShapeWeights::new(
             t.ridge_share * h * r,
-            t.terrace_share * h * (1.0 - r) * dryness,
+            t.terrace_share
+                * smoothstep(
+                    (terrace_ground - TERRACE_ENGAGE_FROM)
+                        / (TERRACE_ENGAGE_FULL - TERRACE_ENGAGE_FROM),
+                ),
         );
         (
             elevation_m,
@@ -2395,7 +2433,7 @@ impl PlanetSampler {
     ) -> Voxel {
         let distance = Voxel::quantise_distance(distance_m * lv.inv_voxel);
         let material = if distance < 0 {
-            self.material(e, p, Self::depth_m(lv, distance_m), memo)
+            self.material(lv, e, p, Self::depth_m(lv, distance_m), memo)
         } else {
             Material::AIR
         };
@@ -2490,7 +2528,7 @@ impl PlanetSampler {
         let e = self.evaluate(&lv, dir * self.radius_m, &mut |face, i, j| {
             self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
-        let m = self.surface_material(&e, dir * self.radius_m, &mut ClimateMemo::new(2));
+        let m = self.surface_material(&lv, &e, dir * self.radius_m, &mut ClimateMemo::new(2));
         (m, e.h_m, e.slope_sq.sqrt())
     }
 
