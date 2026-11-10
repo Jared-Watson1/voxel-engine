@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, RwLock};
 
 use glam::{DVec3, IVec3, UVec3};
 use vx_core::{PlanetParams, WorldConfig};
@@ -6,7 +7,10 @@ use vx_voxel::{
     Chunk, ChunkKey, DISTANCE_UNITS_PER_VOXEL, Material, SAMPLES_PER_AXIS, SampleBlock, Voxel,
 };
 
-use crate::atlas::{AtlasChannel, Biome, PlanetAtlas, RiverSegment, grid_u, locate};
+use crate::atlas::{
+    AtlasChannel, Biome, PlanetAtlas, RiverCells, RiverPoint, RiverSegment, grid_u, locate,
+    river_cells,
+};
 use crate::cache::{
     DEFAULT_CAPACITY_TILES, HeightCacheStats, TILE, TILE_NODES, Tile, TileCache, TileKey,
 };
@@ -16,7 +20,10 @@ use crate::cubemap::{
     node_grid_coordinate,
 };
 use crate::height::{HeightNoise, ShapeWeights};
-use crate::rivers::{Centreline, MAX_PIECES, centreline, controls};
+use crate::rivers::{
+    BANK_SHARE, Centreline, FLOODPLAIN_SLOPE, MAX_PIECES, RiverShape, VALLEY_SIDE_SLOPE,
+    centreline_at_phase, controls, river_phases,
+};
 use crate::simplex::LANES;
 
 /// Lower limit of the slope factor `1 / sqrt(1 + slope^2)`, reached at slopes of sqrt(3) (60
@@ -183,6 +190,17 @@ pub struct PlanetSampler {
     lapse_c_per_m: f64,
     shelf_depth_m: f64,
     rivers: Vec<RiverLevel>,
+    /// Meander, width and bank shapes of the rivers (D50), shared with the strips.
+    river_shape: RiverShape,
+    /// Per cell lists of the segments whose valley, widened by the meander offset, the width
+    /// variation and the channel shift (D50), reaches the cell: the atlas's lists cover the
+    /// valley of the atlas's widths only.
+    river_cells: RiverCells,
+    /// Centrelines built so far, by river and segment index: pure results shared by every fill
+    /// (lookups only), emptied when full.
+    lines: RwLock<BTreeMap<(u32, u32), Arc<Centreline>>>,
+    /// Noise phase at each point of each river ([`river_phases`]).
+    river_phases: Vec<Vec<f64>>,
 }
 
 /// River constants of one level.
@@ -456,9 +474,12 @@ struct CarveMemo {
     ranges: Vec<(CubeFace, i32, i32, i32, i32)>,
     listed: Vec<RiverSegment>,
     /// Recently built centrelines, replaced in turn.
-    lines: Vec<(RiverSegment, Centreline)>,
+    lines: Vec<(RiverSegment, Arc<Centreline>)>,
     next: usize,
 }
+
+/// Centrelines the sampler keeps for all fills (about 10 KiB each).
+const SHARED_CENTRELINES: usize = 2048;
 
 /// Centrelines a [`CarveMemo`] keeps.
 const CARVE_MEMO_LINES: usize = 16;
@@ -788,48 +809,59 @@ struct Footprint {
 
 /// One river segment's centreline prepared for the nodes of a tile.
 struct CarveSegment {
-    line: Centreline,
-    /// `1 / |b - a|^2` per piece, 0 for a degenerate piece.
-    inv_len_sq: [f64; MAX_PIECES],
-    /// The pieces whose valley box reaches the query box: the nearest piece of any node there
-    /// that lies in the valley is among them, so the carve is the same as over every piece.
-    first: usize,
-    last: usize,
-    /// Bounding box of those pieces widened by the valley's half width (unit directions).
+    line: Arc<Centreline>,
+    /// The pieces that can be nearest to a node of the query box and whose valley box reaches
+    /// it, in increasing order: the nearest piece of any node there that lies in the valley is
+    /// among them, so the carve is the same as over every piece.
+    kept: [u8; MAX_PIECES],
+    count: usize,
+    /// Bounding box of those pieces' valley boxes (unit directions).
     lo: DVec3,
     hi: DVec3,
 }
 
 impl CarveSegment {
-    /// The segment's pieces whose box widened by `reach_rad` (the widest valley's half width)
-    /// meets the box of directions `query_lo` to `query_hi`; `None` when no piece does.
-    fn new(line: Centreline, reach_rad: f64, query_lo: DVec3, query_hi: DVec3) -> Option<Self> {
-        let mut inv_len_sq = [0.0; MAX_PIECES];
-        let pad = DVec3::splat(reach_rad);
-        let mut kept: Option<(usize, usize)> = None;
-        let mut lo = DVec3::splat(f64::MAX);
-        let mut hi = DVec3::splat(f64::MIN);
-        for (k, (inv, pair)) in inv_len_sq
-            .iter_mut()
-            .zip(line.dirs[..=line.pieces].windows(2))
-            .enumerate()
-        {
-            let len_sq = length_sq(pair[1] - pair[0]);
-            *inv = if len_sq > 0.0 { 1.0 / len_sq } else { 0.0 };
-            let piece_lo = pair[0].min(pair[1]) - pad;
-            let piece_hi = pair[0].max(pair[1]) + pad;
-            if boxes_meet(piece_lo, piece_hi, query_lo, query_hi) {
-                kept = Some(kept.map_or((k, k), |(first, _)| (first, k)));
-                lo = lo.min(piece_lo);
-                hi = hi.max(piece_hi);
+    /// The segment's pieces whose valley box (the centreline's own: half the wider end's varied
+    /// width times the valley factor plus the channel shift) meets the box of directions
+    /// `query_lo` to `query_hi`, less those too far from the box's centre to be nearest to any
+    /// node in it (a node within `rho` of the centre is nearer to the piece nearest the centre
+    /// than to any piece farther from the centre by more than `2 rho`); `None` when no piece
+    /// remains.
+    fn new(line: Arc<Centreline>, query_lo: DVec3, query_hi: DVec3) -> Option<Self> {
+        let centre = 0.5 * (query_lo + query_hi);
+        let rho = 0.5 * (query_hi - query_lo).length();
+        let mut candidate = [0u8; MAX_PIECES];
+        let mut distance = [0.0f64; MAX_PIECES];
+        let mut count = 0;
+        let mut nearest = f64::MAX;
+        for k in 0..line.pieces {
+            if boxes_meet(line.box_lo[k], line.box_hi[k], query_lo, query_hi) {
+                candidate[count] = k as u8;
+                distance[count] = line.piece_distance(centre, k);
+                nearest = nearest.min(distance[count]);
+                count += 1;
             }
         }
-        let (first, last) = kept?;
+        if count == 0 {
+            return None;
+        }
+        let limit = nearest + 2.0 * rho + 1e-15;
+        let mut kept = [0u8; MAX_PIECES];
+        let mut kept_count = 0;
+        let mut lo = DVec3::splat(f64::MAX);
+        let mut hi = DVec3::splat(f64::MIN);
+        for (&k, &d) in candidate[..count].iter().zip(&distance[..count]) {
+            if d <= limit {
+                kept[kept_count] = k;
+                kept_count += 1;
+                lo = lo.min(line.box_lo[usize::from(k)]);
+                hi = hi.max(line.box_hi[usize::from(k)]);
+            }
+        }
         Some(Self {
             line,
-            inv_len_sq,
-            first,
-            last,
+            kept,
+            count: kept_count,
             lo,
             hi,
         })
@@ -840,22 +872,12 @@ impl CarveSegment {
         boxes_meet(self.lo, self.hi, n, n)
     }
 
-    /// Squared chord distance (unit sphere) from `n` to the kept pieces of the centreline and
-    /// the spline parameter of the nearest point; the first nearest piece wins ties.
+    /// Squared chord distance (unit sphere) from `n` to the kept pieces of the centreline, the
+    /// spline parameter of the nearest point and the side of the line `n` lies on
+    /// ([`Centreline::nearest`]).
     #[inline(always)]
-    fn nearest(&self, n: DVec3) -> (f64, f64) {
-        let mut best = (f64::MAX, 0.0);
-        let pieces = self.line.pieces;
-        for k in self.first..=self.last {
-            let a = self.line.dirs[k];
-            let ab = self.line.dirs[k + 1] - a;
-            let t = ((n - a).dot(ab) * self.inv_len_sq[k]).clamp(0.0, 1.0);
-            let d_sq = length_sq(n - (a + ab * t));
-            if d_sq < best.0 {
-                best = (d_sq, (k as f64 + t) / pieces as f64);
-            }
-        }
-        best
+    fn nearest(&self, n: DVec3) -> (f64, f64, f64) {
+        self.line.nearest(n, &self.kept[..self.count])
     }
 }
 
@@ -901,7 +923,14 @@ impl PlanetSampler {
         // The pyramid is f32: a few ulps of its largest magnitude, plus f64 rounding.
         let slack_m = 1e-9 * (radius_m + span) + 1e-6 * span + 1e-3;
         let moderate = MODERATE_SLOPE_SHARE * terrain.rock_slope;
-        let rivers = river_levels(&atlas, params, base_voxel_size_m);
+        let river_shape = RiverShape::new(seed, params);
+        let river_cells = widened_river_cells(&atlas, params, &river_shape);
+        let river_phases = atlas
+            .rivers()
+            .iter()
+            .map(|r| river_phases(&r.points, &river_shape))
+            .collect();
+        let rivers = river_levels(&atlas, params, &river_shape, base_voxel_size_m);
         Self {
             seed,
             params: *params,
@@ -921,7 +950,28 @@ impl PlanetSampler {
             lapse_c_per_m: params.atlas.lapse_rate_c_per_km * 1e-3,
             shelf_depth_m: SHELF_DEPTH_SHARE * params.atlas.ocean_depth_m,
             rivers,
+            river_shape,
+            river_cells,
+            lines: RwLock::default(),
+            river_phases,
         }
+    }
+
+    /// The river shape parameters and seeds the carve and the strips share (D50).
+    #[cfg(test)]
+    pub(crate) fn river_shape(&self) -> &RiverShape {
+        &self.river_shape
+    }
+
+    /// Segments whose widened valley reaches cell `(i, j)` of `face` (cells of mip 0).
+    fn rivers_near(&self, face: u8, i: i32, j: i32) -> &[RiverSegment] {
+        let n = self.atlas.cells_per_face() as usize;
+        let offsets = &self.river_cells.offsets;
+        if i < 0 || j < 0 || i as usize >= n || j as usize >= n || offsets.len() < 2 {
+            return &[];
+        }
+        let cell = (usize::from(face) * n + j as usize) * n + i as usize;
+        &self.river_cells.segments[offsets[cell] as usize..offsets[cell + 1] as usize]
     }
 
     /// The seed the world is generated from.
@@ -1124,9 +1174,14 @@ impl PlanetSampler {
         self.fill_box(&lv, min, dims, block.voxels_mut());
     }
 
-    /// Drops every cached height tile (for cold cache measurements). Results do not change.
+    /// Drops every cached height tile and river centreline (for cold cache measurements). Results
+    /// do not change.
     pub fn clear_height_cache(&self) {
         self.cache.clear();
+        self.lines
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Hit and miss counters of the shared height tile cache since the last clear.
@@ -1160,7 +1215,15 @@ impl PlanetSampler {
             .rivers
             .get(usize::from(level))
             .copied()
-            .unwrap_or_else(|| river_level(&self.atlas, &self.params, spacing_m, None));
+            .unwrap_or_else(|| {
+                river_level(
+                    &self.atlas,
+                    &self.params,
+                    &self.river_shape,
+                    spacing_m,
+                    None,
+                )
+            });
         Level {
             level,
             voxel_size_m,
@@ -1318,7 +1381,7 @@ impl PlanetSampler {
             node_lo = node_lo.min(a);
             node_hi = node_hi.max(b);
             if lv.rivers.carves {
-                // A node gathers the segments listed one cell around its own (carve_tile).
+                // A node gathers the segments listed around its own cell (carve_tile).
                 let (i_lo, i_hi) = ((i_lo - 1).max(0), (i_hi + 1).min(last));
                 let (j_lo, j_hi) = ((j_lo - 1).max(0), (j_hi + 1).min(last));
                 let count = i64::from(i_hi - i_lo + 1) * i64::from(j_hi - j_lo + 1);
@@ -1328,7 +1391,7 @@ impl PlanetSampler {
                 } else {
                     for j in j_lo..=j_hi {
                         for i in i_lo..=i_hi {
-                            for s in self.atlas.rivers_near(face, i, j) {
+                            for s in self.rivers_near(face, i, j) {
                                 let (lowest, deepest) = self.segment_reach_m(s);
                                 floor = floor.min(lowest);
                                 raise = raise.max(deepest);
@@ -1349,9 +1412,10 @@ impl PlanetSampler {
     fn segment_reach_m(&self, s: &RiverSegment) -> (f64, f64) {
         let points = &self.atlas.rivers()[s.river as usize].points;
         let (a, b) = (points[s.from as usize], points[s.from as usize + 1]);
-        let floor = (f64::from(a.level_m) - f64::from(a.depth_m))
-            .min(f64::from(b.level_m) - f64::from(b.depth_m));
-        (floor, f64::from(a.depth_m.max(b.depth_m)))
+        let gain = self.river_shape.depth_gain_max();
+        let floor = (f64::from(a.level_m) - gain * f64::from(a.depth_m))
+            .min(f64::from(b.level_m) - gain * f64::from(b.depth_m));
+        (floor, gain * f64::from(a.depth_m.max(b.depth_m)))
     }
 
     /// The class of a box of samples and the interpolated height bounds it was decided from.
@@ -1790,14 +1854,18 @@ impl PlanetSampler {
         // for benches to read and the roughest belongs to the ridges, so the selector peaks at
         // roughness 0.5 (plateaus and desert foothills) and vanishes at both ends.
         let terrace_ground = h * 4.0 * r * (1.0 - r) * dryness;
-        let weights = ShapeWeights::new(
-            t.ridge_share * h * r,
-            t.terrace_share
-                * smoothstep(
-                    (terrace_ground - TERRACE_ENGAGE_FROM)
-                        / (TERRACE_ENGAGE_FULL - TERRACE_ENGAGE_FROM),
-                ),
-        );
+        let ridge = t.ridge_share * h * r;
+        let terrace = t.terrace_share
+            * smoothstep(
+                (terrace_ground - TERRACE_ENGAGE_FROM)
+                    / (TERRACE_ENGAGE_FULL - TERRACE_ENGAGE_FROM),
+            );
+        // The level gap bound of `HeightNoise::blend_slope` assumes the two weights sum to at
+        // most the larger share; where both engage the pair is scaled down to it (continuous).
+        let cap = t.ridge_share.max(t.terrace_share);
+        let sum = ridge + terrace;
+        let scale = if sum > cap { cap / sum } else { 1.0 };
+        let weights = ShapeWeights::new(ridge * scale, terrace * scale);
         (
             elevation_m,
             t.plains_roughness + (1.0 - t.plains_roughness) * r,
@@ -1888,6 +1956,30 @@ impl PlanetSampler {
         tile
     }
 
+    /// The centreline of segment `s` from the shared cache, built and kept on a miss. A lock
+    /// poisoned by a panicking thread leaves the cache usable: its entries are whole values.
+    fn shared_centreline(
+        &self,
+        s: RiverSegment,
+        points: &[RiverPoint],
+        from: usize,
+    ) -> Arc<Centreline> {
+        let key = (s.river, s.from);
+        let read = self.lines.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(line) = read.get(&key) {
+            return Arc::clone(line);
+        }
+        drop(read);
+        let phase0 = self.river_phases[s.river as usize][from];
+        let line = Arc::new(centreline_at_phase(points, from, phase0, &self.river_shape));
+        let mut write = self.lines.write().unwrap_or_else(|e| e.into_inner());
+        if write.len() >= SHARED_CENTRELINES {
+            write.clear();
+        }
+        write.insert(key, Arc::clone(&line));
+        line
+    }
+
     /// Gathers the segments listed in the cells around the given atlas cell ranges (one cell
     /// either way: the centreline departs from the straight segment the lists were built from),
     /// sorted and without duplicates, and keeps those whose valley box reaches the box of
@@ -1907,8 +1999,7 @@ impl PlanetSampler {
             for &(face, i_lo, i_hi, j_lo, j_hi) in ranges {
                 for j in (j_lo - 1).max(0)..=(j_hi + 1).min(last) {
                     for i in (i_lo - 1).max(0)..=(i_hi + 1).min(last) {
-                        memo.listed
-                            .extend_from_slice(self.atlas.rivers_near(face, i, j));
+                        memo.listed.extend_from_slice(self.rivers_near(face, i, j));
                     }
                 }
             }
@@ -1929,10 +2020,12 @@ impl PlanetSampler {
             let from = s.from as usize;
             let (a, b) = (points[from], points[from + 1]);
             let widest = f64::from(a.width_m.max(b.width_m));
-            if carve_strength(factor * widest, lv.spacing_m) <= 0.0 {
+            let shape = &self.river_shape;
+            if carve_strength(factor * widest * shape.width_gain_max(), lv.spacing_m) <= 0.0 {
                 continue;
             }
-            let reach_rad = 0.5 * factor * widest / self.radius_m;
+            let reach_rad = shape.reach_m(widest) / self.radius_m;
+            let offset_rad = shape.offset_max_m(widest) / self.radius_m;
             // The spline lies within `4/54 (|p0 - p1| + |p3 - p2|)` of its chord (the outer
             // Catmull-Rom weights never exceed 4/54 in magnitude), and normalising moves it by
             // that again plus the chord's sag, so a segment whose widened chord box misses the
@@ -1941,24 +2034,24 @@ impl PlanetSampler {
             let bulge = 0.15 * ((c[0] - c[1]).length() + (c[3] - c[2]).length())
                 + 0.125 * length_sq(c[2] - c[1])
                 + 1e-12;
-            let pad = DVec3::splat(reach_rad + bulge);
+            let pad = DVec3::splat(reach_rad + offset_rad + bulge);
             if !boxes_meet(c[1].min(c[2]) - pad, c[1].max(c[2]) + pad, lo, hi) {
                 continue;
             }
             let line = match lines.iter().find(|(key, _)| *key == s) {
-                Some((_, line)) => *line,
+                Some((_, line)) => Arc::clone(line),
                 None => {
-                    let line = centreline(points, from, self.radius_m);
+                    let line = self.shared_centreline(s, points, from);
                     if lines.len() < CARVE_MEMO_LINES {
-                        lines.push((s, line));
+                        lines.push((s, Arc::clone(&line)));
                     } else {
-                        lines[*next] = (s, line);
+                        lines[*next] = (s, Arc::clone(&line));
                         *next = (*next + 1) % CARVE_MEMO_LINES;
                     }
                     line
                 }
             };
-            out.extend(CarveSegment::new(line, reach_rad, lo, hi));
+            out.extend(CarveSegment::new(line, lo, hi));
         }
     }
 
@@ -2067,42 +2160,64 @@ impl PlanetSampler {
         out
     }
 
-    /// The carve of one segment at unit direction `n` (D32): the weight (the valley strength
-    /// times a smooth fall from 1 at the waterline to 0 at the valley edge), the target height, a
-    /// parabola through the floor (the level less the depth) and the level at the waterline
-    /// (half the river's width), rising beyond it to the valley's edge, and the fill target: the
-    /// channel's parabola inside the waterline, the level outside it, so ground under the river's
-    /// level is built up to banks at the level (by at most the depth, the cap) and the strip of
-    /// D33 never hangs over a low bank. `None` outside the valley or where the level drops the
-    /// valley.
+    /// The carve of one segment at unit direction `n` (D32, D50): the weight (the valley strength
+    /// times a smooth fall from 1 at the floodplain's edge to 0 at the valley edge), the target
+    /// height, a parabola through the floor (the level less the depth) and the level at the
+    /// waterline (half the river's width), then the floodplain (the level plus a 1 % rise) for
+    /// `floodplain_share` of the way to the valley's edge, rising beyond it to the edge, and the
+    /// fill target: the channel's parabola inside the waterline, the level outside it, so ground
+    /// under the river's level is built up to banks at the level (by at most the depth, the cap)
+    /// and the strip of D33 never hangs over a low bank. The channel is measured from a centre
+    /// that moves towards the outer bank of a bend by [`BANK_SHARE`] of the half width times the
+    /// bank asymmetry, and the depth scales from `1 + BANK_SHARE |bank|` on the outer side to
+    /// `1 - BANK_SHARE |bank|` on the inner side (the point bar), through 1 at the centre. `None`
+    /// outside the valley or where the level drops the valley.
     #[inline(always)]
     fn carve_profile(&self, lv: &Level, segment: &CarveSegment, n: DVec3) -> Option<Profile> {
         if !segment.may_reach(n) {
             return None;
         }
-        let (d_sq, u) = segment.nearest(n);
-        let (level, width, depth) = segment.line.profile_at(u);
-        let factor = self.params.terrain.valley_width_factor;
+        let (d_sq, u, side) = segment.nearest(n);
+        let reach = segment.line.profile_at(u);
+        let (level, width, depth) = (reach.level_m, reach.width_m, reach.depth_m);
+        let terrain = &self.params.terrain;
+        let factor = terrain.valley_width_factor;
         let valley_strength = carve_strength(factor * width, lv.spacing_m);
-        let d = d_sq.sqrt() * self.radius_m;
         let a = (0.5 * width).max(1e-3);
         let b = 0.5 * factor * width;
+        let y = side * d_sq.sqrt() * self.radius_m;
+        let z = (y + BANK_SHARE * reach.bank * a) / a;
+        let d = z.abs() * a;
         if valley_strength <= 0.0 || d >= b.max(a) {
             return None;
         }
-        let x = d / a;
-        let rise = depth * (x * x - 1.0);
+        let x = z.abs();
+        let depth_here = depth * (1.0 - BANK_SHARE * reach.bank * z.clamp(-1.0, 1.0));
         let (v, target, fill_target) = if d <= a {
-            let target = level + rise * carve_strength(width, lv.spacing_m);
+            let target = level + depth_here * (x * x - 1.0) * carve_strength(width, lv.spacing_m);
             (1.0, target, target)
         } else {
-            (1.0 - smoothstep((d - a) / (b - a)), level + rise, level)
+            // The water strip spans the unshifted half width, so it reaches `BANK_SHARE |bank|`
+            // of the half width beyond the shifted channel: the plain is level that far, rises
+            // 1 % to the floodplain's edge and then as a straight valley side (D50).
+            let strip_edge = a * (1.0 + BANK_SHARE * reach.bank.abs());
+            let flat = (a + terrain.floodplain_share * (b - a))
+                .max(strip_edge)
+                .min(b);
+            let rise = FLOODPLAIN_SLOPE * (d.min(flat) - strip_edge).max(0.0)
+                + VALLEY_SIDE_SLOPE * (d - flat).max(0.0);
+            let v = if d <= flat {
+                1.0
+            } else {
+                1.0 - smoothstep((d - flat) / (b - flat))
+            };
+            (v, level + rise, level)
         };
         Some(Profile {
             weight: valley_strength * v,
             target,
             fill_target,
-            cap: depth,
+            cap: depth * (1.0 + BANK_SHARE * reach.bank.abs()),
         })
     }
 
@@ -2746,32 +2861,64 @@ pub(crate) fn land_surface_material(biome: Biome, moderate: bool) -> Material {
     }
 }
 
+/// The atlas's river cell lists rebuilt for the valleys of D50: a segment's valley reaches the
+/// width variation, the meander offset and the channel shift beyond the atlas widths' valley
+/// ([`RiverShape::reach_m`] and `offset_max_m` over half the valley width, at the widest point),
+/// so the same cell reach rule runs with the valley factor scaled by that ratio.
+fn widened_river_cells(
+    atlas: &PlanetAtlas,
+    params: &PlanetParams,
+    shape: &RiverShape,
+) -> RiverCells {
+    let factor = params.terrain.valley_width_factor;
+    let growth = (shape.reach_m(1.0) + shape.offset_max_m(1.0)) / (0.5 * factor);
+    let mut cells = river_cells(
+        atlas.rivers(),
+        factor * growth.max(1.0),
+        params.radius_m(),
+        atlas.cells_per_face(),
+    );
+    // The per cell depth and floor bounds are the atlas's; only the lists are used here.
+    cells.depth_m = Vec::new();
+    cells.floor_m = Vec::new();
+    cells
+}
+
 /// River constants of every level up to [`RIVER_LEVELS`].
 fn river_levels(
     atlas: &PlanetAtlas,
     params: &PlanetParams,
+    shape: &RiverShape,
     base_voxel_size_m: f64,
 ) -> Vec<RiverLevel> {
     (0..RIVER_LEVELS)
         .map(|level| {
             let voxel = base_voxel_size_m * f64::from(1u32 << level);
             let finer = (level > 0).then_some(SPACING_MAX_OVER_MEAN * 0.5 * voxel);
-            river_level(atlas, params, SPACING_MAX_OVER_MEAN * voxel, finer)
+            river_level(atlas, params, shape, SPACING_MAX_OVER_MEAN * voxel, finer)
         })
         .collect()
 }
 
 /// River constants of a level of node spacing `spacing_m`, the gap estimate against the finer
-/// level of `finer_spacing_m`: at each river point, the valley share the two levels keep
-/// differently times a quarter of the valley's width (a valley side of slope 1/2 at most over
-/// the part the coarse level drops) and the channel share times the depth.
+/// level of `finer_spacing_m`. The carve of a level differs from the finer one's by the strength
+/// shares they keep differently times the change the profile makes. The change is the ground's
+/// rise above the river plus the depth: the ground rises at most 1/2 per metre from the atlas
+/// river (the assumption of D32) over the farthest the valley reaches from it (its widest
+/// half width, the meander offset and the channel shift, [`RiverShape::reach_m`] and
+/// `offset_max_m`), and the bed lies at most `depth_gain_max` times the atlas depth below the
+/// level. The channel's share keeps the depth term, the valley's share the rise. The strengths
+/// are piecewise linear in the width, so their differences peak at a kink or an end of the
+/// width range the variation spans.
 fn river_level(
     atlas: &PlanetAtlas,
     params: &PlanetParams,
+    shape: &RiverShape,
     spacing_m: f64,
     finer_spacing_m: Option<f64>,
 ) -> RiverLevel {
     let factor = params.terrain.valley_width_factor;
+    let (width_gain, depth_gain) = (shape.width_gain_max(), shape.depth_gain_max());
     let mut out = RiverLevel {
         carves: false,
         floor_m: f64::MAX,
@@ -2784,14 +2931,31 @@ fn river_level(
         let mut deepest = 0.0f64;
         for p in &river.points {
             let (width, depth) = (f64::from(p.width_m), f64::from(p.depth_m));
-            let valley = factor * width;
-            carves |= carve_strength(valley, spacing_m) > 0.0;
-            floor = floor.min(f64::from(p.level_m) - depth);
-            deepest = deepest.max(depth);
+            carves |= carve_strength(factor * width * width_gain, spacing_m) > 0.0;
+            floor = floor.min(f64::from(p.level_m) - depth * depth_gain);
+            deepest = deepest.max(depth * depth_gain);
             if let Some(fine) = finer_spacing_m {
-                let dv = carve_strength(valley, fine) - carve_strength(valley, spacing_m);
-                let dc = carve_strength(width, fine) - carve_strength(width, spacing_m);
-                out.gap_m = out.gap_m.max(dv * 0.25 * valley + dc.max(dv) * depth);
+                let (narrow, wide) = (width * (1.0 - shape.width_variation), width * width_gain);
+                let kinks = [2.0, 4.0].into_iter().flat_map(|k| {
+                    [
+                        k * spacing_m,
+                        k * fine,
+                        k * spacing_m / factor,
+                        k * fine / factor,
+                    ]
+                });
+                let (mut dv, mut dc) = (0.0f64, 0.0f64);
+                for w in [narrow, wide]
+                    .into_iter()
+                    .chain(kinks.filter(|w| (narrow..=wide).contains(w)))
+                {
+                    dv = dv.max(
+                        carve_strength(factor * w, fine) - carve_strength(factor * w, spacing_m),
+                    );
+                    dc = dc.max(carve_strength(w, fine) - carve_strength(w, spacing_m));
+                }
+                let rise = 0.5 * (shape.reach_m(width) + shape.offset_max_m(width));
+                out.gap_m = out.gap_m.max(dv * rise + dc.max(dv) * depth * depth_gain);
             }
         }
         if carves {

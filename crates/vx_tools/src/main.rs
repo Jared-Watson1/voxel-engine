@@ -282,7 +282,7 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
         // The river strips the game uploads (D33), at a few tile sizes.
         for cells_per_tile in [2u32, 4, 8] {
             let t0 = Instant::now();
-            let tiles = river_tiles(&atlas, &planet, cells_per_tile);
+            let tiles = river_tiles(&atlas, &planet, config.seed, cells_per_tile);
             let built_ms = ms(t0.elapsed());
             let vertices: usize = tiles.iter().map(|t| t.vertices.len()).sum();
             let indices: usize = tiles.iter().map(|t| t.indices.len()).sum();

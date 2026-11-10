@@ -6,6 +6,10 @@ pub(crate) const STREAM_DETAIL: u64 = 0x2;
 pub(crate) const STREAM_TEXTURES: u64 = 0x3;
 pub(crate) const STREAM_PATCH: u64 = 0x4;
 pub(crate) const STREAM_WARP: u64 = 0x48;
+/// River meander offset noise (D50).
+pub(crate) const STREAM_MEANDER: u64 = 0x50;
+/// River width variation noise (D50).
+pub(crate) const STREAM_RIVER_WIDTH: u64 = 0x51;
 
 /// splitmix64 finaliser (Steele, Lea and Flood, "Fast splittable pseudorandom number generators",
 /// 2014). Wrapping integer arithmetic only.

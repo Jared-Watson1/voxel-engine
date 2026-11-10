@@ -48,8 +48,11 @@ pub(crate) const RIDGE_GAIN: f64 = 2.0;
 /// strata on a mesa from the ground and few enough that a plateau shows two or three of them.
 pub(crate) const TERRACE_STEPS: f64 = 6.0;
 
-/// Share of a step the riser takes (a smoothstep), the rest is flat bench.
-pub(crate) const TERRACE_RISER: f64 = 0.25;
+/// Share of a step the riser takes (a smoothstep), the rest is flat bench. A quarter step riser
+/// put the merged level gap at the defaults over the two voxel slab skip (2.05 voxels at level 6
+/// beside a river) and drew the benches as sharp contour rings; half a step halves the terrace
+/// slope bound and softens the risers.
+pub(crate) const TERRACE_RISER: f64 = 0.5;
 
 /// Largest slope of the smooth shape `(1 - w) n + w n |n|` with respect to the octave sum `n`.
 pub(crate) const SMOOTH_SLOPE: f64 = 1.0 + HILL_SHARPNESS;
@@ -647,7 +650,12 @@ mod tests {
             }
             last = t;
         }
-        assert!(flat > steps / 2, "benches cover most of the range: {flat}");
+        // The benches cover the range the risers leave (`1 - TERRACE_RISER`), less the
+        // sampling of the riser ends.
+        assert!(
+            f64::from(flat) > f64::from(steps) * (1.0 - TERRACE_RISER) * 0.95,
+            "benches cover their share of the range: {flat} of {steps}"
+        );
         assert!(
             (terrace_shape(-1.0) + 1.0).abs() < 1e-12 && (terrace_shape(1.0) - 1.0).abs() < 1e-12
         );
