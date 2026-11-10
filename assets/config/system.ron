@@ -70,6 +70,10 @@
                 lapse_rate_c_per_km: 6.5,
                 moisture_range_km: 800.0,
                 snow_temperature_c: -6.0,
+                // Annual precipitation (m) at the wettest windward slopes, and the share of the
+                // erodibility that follows it (D51, D61).
+                precipitation_m: 3.0,
+                precipitation_erosion: 0.6,
             ),
             atmosphere: (
                 height_fraction: 0.1,

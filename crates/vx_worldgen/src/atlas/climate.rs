@@ -63,6 +63,8 @@ pub(crate) struct Climate {
     pub(crate) moisture: FaceGrids,
     /// Metres to the nearest ocean node, 0 on the ocean.
     pub(crate) coast_distance: FaceGrids,
+    /// Annual precipitation in metres (D51, D61).
+    pub(crate) precipitation: FaceGrids,
 }
 
 impl Climate {
@@ -75,10 +77,13 @@ impl Climate {
         seed: u64,
     ) -> Self {
         let grid = ClimateGrid::new(elevation.cells);
+        let (moisture, precipitation) =
+            grid.moisture_and_precipitation(elevation, water_level, rivers, params);
         Self {
             temperature: grid.temperature(elevation, params, seed),
-            moisture: grid.moisture(elevation, water_level, rivers, params),
+            moisture,
             coast_distance: grid.coast_distance(elevation, params),
+            precipitation,
         }
     }
 }
@@ -179,6 +184,7 @@ impl ClimateGrid {
     /// along the wind. Gauss-Seidel sweeps in the order of the wind (so one sweep carries a
     /// chain across a continent) repeat until the change is under [`SWEEP_TOLERANCE`] or
     /// [`MAX_SWEEPS`] sweeps have run.
+    #[cfg(test)]
     pub(crate) fn moisture(
         &self,
         elevation: &FaceGrids,
@@ -186,6 +192,45 @@ impl ClimateGrid {
         rivers: &[River],
         params: &PlanetParams,
     ) -> FaceGrids {
+        self.scatter(&self.advect(elevation, Some(water_level), rivers, params).0)
+    }
+
+    /// The moisture channel and the annual precipitation in metres (D51, D61) from the same
+    /// sweep: `precipitation_m (0.05 + 0.65 m^2 + 0.3 min(1, 3 d))` where `m` is the moisture
+    /// and `d` the share of the air's water that the climb over the upwind node dropped, so a
+    /// saturated flat coast receives 0.7 of `precipitation_m`, a windward slope up to the whole
+    /// of it, an arid interior and a rain shadow a twentieth.
+    pub(crate) fn moisture_and_precipitation(
+        &self,
+        elevation: &FaceGrids,
+        water_level: &FaceGrids,
+        rivers: &[River],
+        params: &PlanetParams,
+    ) -> (FaceGrids, FaceGrids) {
+        let (m, d) = self.advect(elevation, Some(water_level), rivers, params);
+        let p = precipitation_of(&m, &d, params.atlas.precipitation_m);
+        (self.scatter(&m), self.scatter(&p))
+    }
+
+    /// Precipitation from the air's moisture over the ocean alone, with no lake or river
+    /// sources: the proxy the erosion refreshes from its evolving surface.
+    pub(crate) fn precipitation_without_sources(
+        &self,
+        elevation: &FaceGrids,
+        params: &PlanetParams,
+    ) -> FaceGrids {
+        let (m, d) = self.advect(elevation, None, &[], params);
+        self.scatter(&precipitation_of(&m, &d, params.atlas.precipitation_m))
+    }
+
+    /// Per vertex moisture and the dropped share (see [`Self::moisture_and_precipitation`]).
+    fn advect(
+        &self,
+        elevation: &FaceGrids,
+        water_level: Option<&FaceGrids>,
+        rivers: &[River],
+        params: &PlanetParams,
+    ) -> (Vec<f32>, Vec<f32>) {
         let n = self.n;
         let cells = n as u32;
         let radius_m = params.radius_m();
@@ -194,11 +239,11 @@ impl ClimateGrid {
 
         let mut vapour = vec![0.0f32; count];
         let mut source = vec![0.0f32; count];
-        let lakes = self.gather(water_level);
+        let lakes = water_level.map(|w| self.gather(w));
         for v in 0..count {
             if elev[v] <= 0.0 {
                 vapour[v] = 1.0;
-            } else if lakes[v] > NO_WATER_BELOW {
+            } else if lakes.as_ref().is_some_and(|l| l[v] > NO_WATER_BELOW) {
                 source[v] = LAKE_SOURCE;
             }
         }
@@ -285,13 +330,15 @@ impl ClimateGrid {
         }
 
         let mut moisture = vapour.clone();
+        let mut shares = vec![0.0f32; count];
         for k in 0..taps.vertex.len() {
             let carried = taps.upwind(k, &vapour) * step_loss;
             let dropped = carried * (1.0 - taps.keep[k]);
             let v = taps.vertex[k] as usize;
             moisture[v] = (vapour[v] + RAIN_SHARE * dropped).clamp(0.0, 1.0);
+            shares[v] = dropped;
         }
-        self.scatter(&moisture)
+        (moisture, shares)
     }
 
     /// Distance in metres from each land node to the nearest ocean node (the elevation at or
@@ -399,6 +446,18 @@ impl ClimateGrid {
             .collect();
         self.scatter(&metres)
     }
+}
+
+/// Annual precipitation in metres per vertex from the moisture and the dropped share.
+fn precipitation_of(moisture: &[f32], dropped: &[f32], max_m: f64) -> Vec<f32> {
+    moisture
+        .iter()
+        .zip(dropped)
+        .map(|(&m, &d)| {
+            let oro = (3.0 * d).min(1.0);
+            (max_m * f64::from(0.05 + 0.65 * m * m + 0.3 * oro)) as f32
+        })
+        .collect()
 }
 
 /// The per land node data of the moisture sweeps, in sweep order.
@@ -737,6 +796,7 @@ mod tests {
             points: vec![RiverPoint {
                 dir: DVec3::new(0.2, 0.9, 0.3).normalize(),
                 level_m: 10.0,
+                discharge_m3_s: 0.0,
                 width_m: 50.0,
                 depth_m: 5.0,
             }],

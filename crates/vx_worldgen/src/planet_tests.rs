@@ -124,6 +124,7 @@ fn river_atlas(params: &PlanetParams) -> Arc<PlanetAtlas> {
             RiverPoint {
                 dir,
                 level_m: level as f32,
+                discharge_m3_s: 0.0,
                 width_m: 40.0 + 50.0 * share,
                 depth_m: 5.0 + 3.0 * share,
             }
@@ -1473,6 +1474,7 @@ fn straight_river(start: DVec3, count: usize, width_m: f32) -> Vec<RiverPoint> {
         .map(|k| RiverPoint {
             dir: (start + east * (k as f64 * step)).normalize(),
             level_m: (500.0 - k as f32 * 2.0),
+            discharge_m3_s: 0.0,
             width_m,
             depth_m: 6.0,
         })

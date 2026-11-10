@@ -299,6 +299,24 @@ impl SphereGraph {
         grids
     }
 
+    /// One value per vertex from the interior nodes of a face grid (the inverse of
+    /// [`SphereGraph::to_face_grids`]); the nodes a vertex shares hold equal values.
+    pub(crate) fn from_face_grids(&self, grids: &FaceGrids) -> Vec<f32> {
+        let n = self.cells as usize;
+        let side = n + 1;
+        let stride = grids.stride();
+        let mut out = vec![0.0f32; self.len()];
+        for f in 0..6usize {
+            for j in 0..side {
+                for i in 0..side {
+                    let v = self.face_vertex[f * side * side + j * side + i];
+                    out[v as usize] = grids.data[f * stride * stride + (j + 1) * stride + i + 1];
+                }
+            }
+        }
+        out
+    }
+
     /// The vertex nearest to node `(i, j)` of `face`, for any node index including ghosts.
     #[cfg(test)]
     pub(crate) fn vertex_near_node(&self, face: u8, i: i32, j: i32) -> u32 {
@@ -545,6 +563,14 @@ pub(crate) fn par_chunks_with<A: Send, B: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_grids_round_trip_per_vertex_values() {
+        let g = SphereGraph::new(16, 1.0e5, 3, 2);
+        let values: Vec<f32> = (0..g.len()).map(|v| (v as f32).sqrt() + 0.5).collect();
+        let grids = g.to_face_grids(&values, -1.0, 2);
+        assert_eq!(g.from_face_grids(&grids), values);
+    }
 
     #[test]
     fn graph_has_the_unique_vertices_and_symmetric_neighbours() {

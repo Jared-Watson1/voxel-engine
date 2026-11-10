@@ -247,6 +247,16 @@ pub struct AtlasParams {
     /// (mid latitude peaks above about 2 km, equatorial peaks only above 5.5 km). Range
     /// [`AtlasParams::TEMPERATURE_RANGE_C`].
     pub snow_temperature_c: f64,
+    /// Annual precipitation in metres where the air is saturated and rises over a range (the
+    /// wettest windward slopes; a flat saturated coast receives 0.7 of it). Scales the whole
+    /// precipitation channel and so the discharge of every river (D51, D61). Design default 3.0.
+    /// Range [`AtlasParams::PRECIPITATION_RANGE_M`].
+    pub precipitation_m: f64,
+    /// Share of the stream power erodibility that follows the precipitation: the drainage area
+    /// each vertex erodes with is weighted by `(1 - s) + s P / mean P`, so wet ranges incise and
+    /// dry ranges stay steep (Braun and Willett 2013). 0 reproduces the uniform rain of
+    /// version 4. Design default 0.6. Range [`AtlasParams::UNIT_RANGE`].
+    pub precipitation_erosion: f64,
 }
 
 /// Atmosphere of one planet for the Hillaire sky (D8, D25), given as zenith optical depths and
@@ -634,11 +644,15 @@ impl Default for AtlasParams {
             lapse_rate_c_per_km: 6.5,
             moisture_range_km: 800.0,
             snow_temperature_c: -6.0,
+            precipitation_m: 3.0,
+            precipitation_erosion: 0.6,
         }
     }
 }
 
 impl AtlasParams {
+    /// Supported range of `precipitation_m`.
+    pub const PRECIPITATION_RANGE_M: RangeInclusive<f64> = 0.1..=20.0;
     /// Supported range of `cells_per_face`.
     pub const CELLS_PER_FACE_RANGE: RangeInclusive<u32> = 64..=2048;
     /// Supported range of `plate_count`.
@@ -725,6 +739,16 @@ impl AtlasParams {
             "atlas.snow_temperature_c",
             self.snow_temperature_c,
             &Self::TEMPERATURE_RANGE_C,
+        )?;
+        check(
+            "atlas.precipitation_m",
+            self.precipitation_m,
+            &Self::PRECIPITATION_RANGE_M,
+        )?;
+        check(
+            "atlas.precipitation_erosion",
+            self.precipitation_erosion,
+            &Self::UNIT_RANGE,
         )
     }
 }
@@ -1789,6 +1813,8 @@ mod tests {
             ),
             ("moisture_range_km", AtlasParams::MOISTURE_RANGE_RANGE_KM),
             ("snow_temperature_c", AtlasParams::TEMPERATURE_RANGE_C),
+            ("precipitation_m", AtlasParams::PRECIPITATION_RANGE_M),
+            ("precipitation_erosion", AtlasParams::UNIT_RANGE),
         ] {
             for v in [*range.start(), *range.end()] {
                 planet(&format!("(atlas: ({field}: {v:?}))"))

@@ -25,7 +25,14 @@ pub(crate) fn threshold_m2(graph: &SphereGraph, params: &PlanetParams) -> f64 {
     (params.atlas.river_area_km2 * 1.0e6).max(MIN_RIVER_VERTICES * mean)
 }
 
-pub(crate) fn trace(graph: &SphereGraph, surface: &Surface, params: &PlanetParams) -> Vec<River> {
+/// The rivers of the final surface and, per river point, the graph vertex it stands for (a
+/// last point that continues past the river repeats the vertex before it), so the hydrology can
+/// fill in what depends on the discharge.
+pub(crate) fn trace(
+    graph: &SphereGraph,
+    surface: &Surface,
+    params: &PlanetParams,
+) -> (Vec<River>, Vec<Vec<u32>>) {
     let count = graph.len();
     let net = &surface.network;
     let threshold = threshold_m2(graph, params);
@@ -63,11 +70,13 @@ pub(crate) fn trace(graph: &SphereGraph, surface: &Surface, params: &PlanetParam
     };
 
     let mut rivers = Vec::new();
+    let mut vertices: Vec<Vec<u32>> = Vec::new();
     for source in 0..count {
         if !is_river[source] || main_donor[source] != NONE {
             continue;
         }
         let mut points: Vec<RiverPoint> = Vec::new();
+        let mut ids: Vec<u32> = Vec::new();
         let mut v = source;
         let mut level = f32::MAX;
         loop {
@@ -76,9 +85,11 @@ pub(crate) fn trace(graph: &SphereGraph, surface: &Surface, params: &PlanetParam
             points.push(RiverPoint {
                 dir: graph.dirs[v],
                 level_m: level,
+                discharge_m3_s: 0.0,
                 width_m,
                 depth_m,
             });
+            ids.push(v as u32);
             let r = net.receiver[v];
             if r == NONE {
                 break;
@@ -100,13 +111,15 @@ pub(crate) fn trace(graph: &SphereGraph, surface: &Surface, params: &PlanetParam
                     level_m: end.min(last.level_m),
                     ..last
                 });
+                ids.push(v as u32);
                 break;
             }
             v = r;
         }
         if points.len() >= 2 {
             rivers.push(River { points });
+            vertices.push(ids);
         }
     }
-    rivers
+    (rivers, vertices)
 }

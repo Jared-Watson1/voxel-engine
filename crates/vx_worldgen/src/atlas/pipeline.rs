@@ -13,7 +13,9 @@ use super::drainage::{self, Surface, quantile_level};
 use super::erosion::{self, ErosionSettings};
 use super::graph::{NONE, SphereGraph};
 use super::placeholder;
-use super::{AtlasProgress, AtlasReport, AtlasStage, PlanetAtlas, plates, rivers};
+use super::{
+    AtlasProgress, AtlasReport, AtlasStage, HydroData, PlanetAtlas, hydrology, plates, rivers,
+};
 
 impl PlanetAtlas {
     /// [`PlanetAtlas::build`] with the wall time of every stage.
@@ -141,7 +143,7 @@ fn build(
     end_stage(AtlasStage::Erosion, &mut lap);
 
     progress.set(AtlasStage::Drainage, 0);
-    let (surface, rivers, roughness) = {
+    let (surface, rivers, river_vertices, roughness) = {
         profiling::scope!("atlas drainage");
         let mut eroded = eroded;
         for (h, s) in eroded.iter_mut().zip(&fields.subsidence_m) {
@@ -149,9 +151,9 @@ fn build(
         }
         let surface = drainage::finalise(&graph, eroded, params, seed, threads);
         progress.set(AtlasStage::Drainage, 50);
-        let rivers = rivers::trace(&graph, &surface, params);
+        let (rivers, river_vertices) = rivers::trace(&graph, &surface, params);
         let roughness = drainage::roughness(&graph, &surface, &fields.hardness, params, threads);
-        (surface, rivers, roughness)
+        (surface, rivers, river_vertices, roughness)
     };
     end_stage(AtlasStage::Drainage, &mut lap);
 
@@ -173,11 +175,72 @@ fn build(
     end_stage(AtlasStage::Biomes, &mut lap);
 
     progress.set(AtlasStage::Finishing, 0);
+    let mut rivers = rivers;
+    let hydro = {
+        profiling::scope!("atlas hydrology");
+        let precipitation_m = graph.from_face_grids(&climate.precipitation);
+        let temperature_c = graph.from_face_grids(&climate.temperature);
+        let h = hydrology::compute(&hydrology::Inputs {
+            graph: &graph,
+            surface: &surface,
+            precipitation_m: &precipitation_m,
+            temperature_c: &temperature_c,
+            threshold_m2: rivers::threshold_m2(&graph, params),
+            params,
+        });
+        let mut river_mix = Vec::new();
+        let mut river_offsets = vec![0u32];
+        for (river, ids) in rivers.iter_mut().zip(&river_vertices) {
+            for (point, &v) in river.points.iter_mut().zip(ids) {
+                point.discharge_m3_s = h.discharge[v as usize] as f32;
+                river_mix.push(h.vertex_mix[v as usize]);
+            }
+            river_offsets.push(river_mix.len() as u32);
+        }
+        let grid = |values: &[f32]| graph.to_face_grids(values, 0.0, threads);
+        let discharge: Vec<f32> = h.discharge.iter().map(|&q| q as f32).collect();
+        let lake_ids = graph.to_face_grids(
+            &h.lake_id
+                .iter()
+                .map(|&l| if l == NONE { -1.0 } else { l as f32 })
+                .collect::<Vec<f32>>(),
+            -1.0,
+            threads,
+        );
+        let strahler = graph.to_face_grids(
+            &h.strahler
+                .iter()
+                .map(|&o| f32::from(o))
+                .collect::<Vec<f32>>(),
+            0.0,
+            threads,
+        );
+        HydroData {
+            log_area: grid(&h.log_area),
+            flow_x: grid(&h.flow[0]),
+            flow_y: grid(&h.flow[1]),
+            flow_z: grid(&h.flow[2]),
+            slope: grid(&h.slope),
+            hand: grid(&h.hand),
+            precipitation: climate.precipitation.clone(),
+            discharge: grid(&discharge),
+            strahler: strahler.data.iter().map(|&o| o as u8).collect(),
+            lake_id: lake_ids
+                .data
+                .iter()
+                .map(|&l| if l < 0.0 { NONE } else { l as u32 })
+                .collect(),
+            lakes: h.lakes,
+            lake_outlet_dirs: h.lake_outlet_dirs,
+            lake_mix: h.lake_mix,
+            river_mix,
+            river_offsets,
+        }
+    };
     let atlas = {
         profiling::scope!("atlas finish");
         let roughness = graph.to_face_grids(&to_f32(&roughness), 0.0, threads);
         let hardness = graph.to_face_grids(&to_f32(&fields.hardness), 0.0, threads);
-        let lakes = surface.lake_level_m.len();
         drop(surface);
         drop(graph);
         placeholder::finish(
@@ -194,7 +257,7 @@ fn build(
             climate.coast_distance,
             biome,
             rivers,
-            lakes,
+            hydro,
         )
     };
     end_stage(AtlasStage::Finishing, &mut lap);
@@ -344,6 +407,77 @@ mod tests {
     }
 
     #[test]
+    fn the_hydrology_channels_are_consistent() {
+        let (atlas, _) = shared();
+        let h = &atlas.hydro;
+        assert_eq!(h.lakes.len(), atlas.lakes);
+        assert_eq!(h.lake_outlet_dirs.len(), atlas.lakes);
+        assert!(atlas.lakes > 0);
+        for g in [
+            &h.log_area,
+            &h.flow_x,
+            &h.slope,
+            &h.hand,
+            &h.precipitation,
+            &h.discharge,
+        ] {
+            assert!(g.data.iter().all(|x| x.is_finite()));
+        }
+        assert!(h.hand.interior().iter().all(|&x| x >= 0.0));
+        assert!(h.slope.interior().iter().all(|&x| x >= 0.0));
+        let precipitation = &h.precipitation.interior();
+        let (lo, hi) = precipitation
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        println!("precipitation {lo} to {hi} m");
+        assert!(lo > 0.0 && hi <= 1.3 * AtlasParams::default().precipitation_m as f32);
+        // Discharge never falls along a river, and is the sum of the rain upstream.
+        let mut points = 0;
+        for (i, river) in atlas.rivers.iter().enumerate() {
+            for pair in river.points.windows(2) {
+                assert!(
+                    pair[1].discharge_m3_s >= pair[0].discharge_m3_s * (1.0 - 1e-5),
+                    "river {i}"
+                );
+            }
+            assert!(river.points[0].discharge_m3_s > 0.0);
+            points += river.points.len();
+        }
+        assert_eq!(h.river_mix.len(), points);
+        assert_eq!(h.river_offsets.len(), atlas.rivers.len() + 1);
+        // A lake's outlet lies outside it and its inflow is at least its own rain.
+        for (id, lake) in h.lakes.iter().enumerate() {
+            assert!(lake.area_m2 > 0.0 && lake.catchment_m2 >= lake.area_m2);
+            assert!(lake.inflow_m3_s > 0.0, "lake {id}");
+            if let Some(dir) = atlas.lake_outlet_dir(id as u32) {
+                assert_ne!(atlas.lake_at(dir), Some(id as u32));
+            }
+        }
+        // Nodes of a lake carry its id and its water level.
+        let n = atlas.cells as i32;
+        let mut checked = 0;
+        for face in 0..6u8 {
+            for j in (0..=n).step_by(3) {
+                for i in (0..=n).step_by(3) {
+                    let k = atlas.elevation.index(face, i, j);
+                    let id = h.lake_id[k];
+                    if id != u32::MAX {
+                        let level = atlas.water_level.get(face, i, j);
+                        assert!((level - h.lakes[id as usize].level_m).abs() < 1e-3);
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 0);
+        // The stream network has orders and the trunk rivers are of higher order than sources.
+        let max_order = h.strahler.iter().copied().max().unwrap_or(0);
+        assert!(max_order >= 3, "{max_order}");
+        let hand_max = h.hand.interior().iter().copied().fold(0.0f32, f32::max);
+        assert!(hand_max > 100.0);
+    }
+
+    #[test]
     fn atlas_stats_at_the_defaults() {
         let (atlas, report) = shared();
         let stats = atlas.stats();
@@ -425,7 +559,7 @@ mod tests {
             .sum();
         assert!((drained - land_area).abs() < 1e-6 * land_area);
 
-        let rivers = rivers::trace(&graph, &s, &p);
+        let (rivers, _) = rivers::trace(&graph, &s, &p);
         assert!(!rivers.is_empty());
         let threshold = rivers::threshold_m2(&graph, &p);
         for river in &rivers {
@@ -459,7 +593,7 @@ mod tests {
             let mut q = p;
             q.terrain.river_width_cap_m = cap_m;
             let mut widest = 0.0f64;
-            for river in rivers::trace(&graph, &s, &q) {
+            for river in rivers::trace(&graph, &s, &q).0 {
                 for pt in &river.points {
                     let (w, d) = (f64::from(pt.width_m), f64::from(pt.depth_m));
                     assert!(w <= cap_m * (1.0 + 1e-6), "width {w} over the cap {cap_m}");
