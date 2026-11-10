@@ -21,8 +21,8 @@ use crate::cubemap::{
 };
 use crate::height::{HeightNoise, ShapeWeights};
 use crate::rivers::{
-    BANK_SHARE, Centreline, FLOODPLAIN_SLOPE, MAX_PIECES, RiverShape, VALLEY_SIDE_SLOPE,
-    centreline_at_phase, channel_centre_offset_m, controls, river_phases,
+    BANK_SHARE, Centreline, FREEBOARD_M, MAX_PIECES, RiverShape, centreline_at_phase,
+    channel_centre_offset_m, controls, river_phases,
 };
 use crate::simplex::LANES;
 
@@ -845,7 +845,7 @@ impl CarveSegment {
         if count == 0 {
             return None;
         }
-        let limit = nearest + 2.0 * rho + 1e-15;
+        let limit = nearest + 2.0 * rho + 2.0 * line.max_bulge + 1e-15;
         let mut kept = [0u8; MAX_PIECES];
         let mut kept_count = 0;
         let mut lo = DVec3::splat(f64::MAX);
@@ -2193,27 +2193,15 @@ impl PlanetSampler {
         if valley_strength <= 0.0 || d >= b.max(a) {
             return None;
         }
-        let x = z.abs();
-        let depth_here = depth * (1.0 - BANK_SHARE * reach.bank * z.clamp(-1.0, 1.0));
-        let (v, target, fill_target) = if d <= a {
-            let target = level + depth_here * (x * x - 1.0) * carve_strength(width, lv.spacing_m);
-            (1.0, target, target)
+        let (section, _) = self.river_shape.cross_section(&reach, y);
+        let flat = section.flat;
+        let channel = carve_strength(width, lv.spacing_m);
+        let target = level + section.target(d, channel);
+        let fill_target = level + section.fill(d, channel, FREEBOARD_M);
+        let v = if d <= flat {
+            1.0
         } else {
-            // The plain is level `BANK_SHARE |bank|` of the half width beyond the channel (a
-            // margin of the unshifted strip of D50, kept so the banks stay as tuned), rises 1 %
-            // to the floodplain's edge and then as a straight valley side (D50).
-            let strip_edge = a * (1.0 + BANK_SHARE * reach.bank.abs());
-            let flat = (a + terrain.floodplain_share * (b - a))
-                .max(strip_edge)
-                .min(b);
-            let rise = FLOODPLAIN_SLOPE * (d.min(flat) - strip_edge).max(0.0)
-                + VALLEY_SIDE_SLOPE * (d - flat).max(0.0);
-            let v = if d <= flat {
-                1.0
-            } else {
-                1.0 - smoothstep((d - flat) / (b - flat))
-            };
-            (v, level + rise, level)
+            1.0 - smoothstep((d - flat) / (b - flat))
         };
         Some(Profile {
             weight: valley_strength * v,
