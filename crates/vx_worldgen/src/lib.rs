@@ -12,6 +12,7 @@ mod blend;
 mod cache;
 mod cubemap;
 mod height;
+pub mod hydro;
 mod planet;
 pub mod rivers;
 mod seed;
@@ -24,6 +25,7 @@ pub use atlas::{
 };
 pub use blend::mesh_surface_chunk;
 pub use cache::HeightCacheStats;
+pub use hydro::{LakeRecord, LakeType, ReachClass, RiverSample, WaterOptics};
 pub use planet::{ChunkClass, PlanetSampler};
 pub use rivers::{RiverTile, RiverVertex, river_tiles};
 pub use textures::{MaterialTextureSet, material_roughness, material_textures};
