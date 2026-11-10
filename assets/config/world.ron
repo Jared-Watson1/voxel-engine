@@ -44,5 +44,9 @@
         // The seeded star catalogue (D43): stars and the faintest magnitude.
         star_count: 6000,
         star_magnitude_limit: 6.5,
+        // Surface variation in the terrain pass (D49): the macro colour variation's share of
+        // the luminance and the cavity derived detail normal's strength (0 off).
+        albedo_variation: 0.12,
+        detail_normal_strength: 0.5,
     ),
 )

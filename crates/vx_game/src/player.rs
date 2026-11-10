@@ -148,7 +148,7 @@ impl Player {
         let wish = (forward * axis(input.forward, input.back)
             + right * axis(input.right, input.left))
         .normalize_or_zero();
-        let speed = if input.down {
+        let speed = if input.boost {
             SPRINT_SPEED_M_S
         } else {
             WALK_SPEED_M_S

@@ -17,6 +17,8 @@ const SPEED_PER_ALTITUDE_PER_S: f64 = 1.0;
 const SPEED_FLOOR_ALTITUDE_M: f64 = 20.0;
 
 /// Movement keys held this frame, in camera local axes; up and down follow the local vertical.
+/// `boost` (Shift) multiplies the fly speed and sprints on foot, `slow` (Control) divides the
+/// fly speed (D47).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MoveInput {
     pub forward: bool,
@@ -25,6 +27,8 @@ pub struct MoveInput {
     pub right: bool,
     pub up: bool,
     pub down: bool,
+    pub boost: bool,
+    pub slow: bool,
 }
 
 /// Free fly camera with an f64 position in the planet's body fixed frame (D4) whose horizon stays
@@ -102,8 +106,18 @@ impl FlyCamera {
         );
         let up = self.up();
         let direction = self.orientation * local + up * axis(input.up, input.down);
-        self.speed_m_s =
-            self.speed_scale * SPEED_PER_ALTITUDE_PER_S * altitude_m.max(SPEED_FLOOR_ALTITUDE_M);
+        // Shift and Control scale the speed until the D47 camera lands (M4.5 workstream N).
+        let modifier = if input.boost {
+            4.0
+        } else if input.slow {
+            0.25
+        } else {
+            1.0
+        };
+        self.speed_m_s = modifier
+            * self.speed_scale
+            * SPEED_PER_ALTITUDE_PER_S
+            * altitude_m.max(SPEED_FLOOR_ALTITUDE_M);
         if direction != DVec3::ZERO {
             self.position.m += direction.normalize() * self.speed_m_s * dt_s;
         }

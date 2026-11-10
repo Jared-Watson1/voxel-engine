@@ -140,6 +140,14 @@ pub struct LightingParams {
     /// Faintest apparent magnitude in the catalogue. Design default 6.5, the naked eye limit
     /// (D43). Range [`LightingParams::STAR_MAGNITUDE_RANGE`].
     pub star_magnitude_limit: f64,
+    /// Amplitude of the macro colour variation the terrain pass applies to the ground albedo at
+    /// about 30 and 300 m wavelengths, as a share of the luminance (D49); 0 disables it.
+    /// Design default 0.12. Range [`LightingParams::ALBEDO_VARIATION_RANGE`].
+    pub albedo_variation: f64,
+    /// Strength of the detail normal the terrain pass derives from the screen space derivatives
+    /// of the material cavity (D49); 0 disables it. Design default 0.5.
+    /// Range [`LightingParams::DETAIL_NORMAL_RANGE`].
+    pub detail_normal_strength: f64,
 }
 
 /// Physical inputs of an atmosphere (D44), from which [`AtmosphereParams::from_physical`]
@@ -351,6 +359,40 @@ pub struct TerrainParams {
     /// Design default 0.03 (about 24 km at the 800 km moisture range). Range
     /// [`TerrainParams::BIOME_BAND_MOISTURE_RANGE`].
     pub biome_band_moisture: f64,
+    /// Share of the shape noise on hard, rough ground (atlas roughness and hardness 1) that is
+    /// the ridged multifractal instead of the smooth fractal; plains keep the smooth fractal
+    /// (D48). Design default 0.7. Range [`TerrainParams::UNIT_RANGE`].
+    pub ridge_share: f64,
+    /// Strength of the terrace transform (benches with soft risers) on hard, dry lowland (D48).
+    /// Design default 0.5. Range [`TerrainParams::UNIT_RANGE`].
+    pub terrace_share: f64,
+    /// Lateral reach in metres at the surface of the domain warp that bends the shape noise's
+    /// features (D48); 0 disables the warp and its kernel call. Design default 0.0 until the
+    /// M4.5 measurement sets it. Range [`TerrainParams::WARP_RANGE_M`].
+    pub warp_m: f64,
+    /// Wavelength of the patch noise that breaks the biome surface into soil and rock patches on
+    /// moderate slopes (D49). Design default 60.0.
+    /// Range [`TerrainParams::PATCH_WAVELENGTH_RANGE_M`].
+    pub patch_wavelength_m: f64,
+    /// Share of the moderate slopes that show soil or rock patches instead of the biome surface
+    /// (D49). Design default 0.35. Range [`TerrainParams::UNIT_RANGE`].
+    pub patch_share: f64,
+    /// Vertical period of the rock strata that modulate the detail noise on steep rock (D49); 0
+    /// disables the strata. Design default 12.0. Range [`TerrainParams::STRATA_RANGE_M`].
+    pub strata_m: f64,
+    /// Lateral amplitude of the river meanders as a share of the valley half width (D50).
+    /// Design default 0.35. Range [`TerrainParams::SHARE_RANGE`].
+    pub meander_share: f64,
+    /// Wavelength of the meanders in river widths (D50; about 11 in nature). Design default
+    /// 11.0. Range [`TerrainParams::MEANDER_WAVELENGTH_RANGE_WIDTHS`].
+    pub meander_wavelength_widths: f64,
+    /// Relative variation of the river width along a reach; the depth varies inversely, so
+    /// narrow reaches are pools and wide ones riffles (D50). Design default 0.3.
+    /// Range [`TerrainParams::SHARE_RANGE`].
+    pub width_variation: f64,
+    /// Share of the valley half width beyond the channel that is a flat floodplain at the river
+    /// level (D50). Design default 0.3. Range [`TerrainParams::SHARE_RANGE`].
+    pub floodplain_share: f64,
 }
 
 impl Default for WorldConfig {
@@ -385,6 +427,8 @@ impl Default for LightingParams {
             adaptation_s: [1.0, 3.0],
             star_count: 6000,
             star_magnitude_limit: 6.5,
+            albedo_variation: 0.12,
+            detail_normal_strength: 0.5,
         }
     }
 }
@@ -418,6 +462,10 @@ impl LightingParams {
     pub const STAR_COUNT_RANGE: RangeInclusive<u32> = 0..=50_000;
     /// Supported range of `star_magnitude_limit`.
     pub const STAR_MAGNITUDE_RANGE: RangeInclusive<f64> = 0.0..=10.0;
+    /// Supported range of `albedo_variation`.
+    pub const ALBEDO_VARIATION_RANGE: RangeInclusive<f64> = 0.0..=0.5;
+    /// Supported range of `detail_normal_strength`.
+    pub const DETAIL_NORMAL_RANGE: RangeInclusive<f64> = 0.0..=2.0;
 
     /// Checks every field against its supported range and the orderings the fields document.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -519,6 +567,16 @@ impl LightingParams {
             "lighting.star_magnitude_limit",
             self.star_magnitude_limit,
             &Self::STAR_MAGNITUDE_RANGE,
+        )?;
+        check(
+            "lighting.albedo_variation",
+            self.albedo_variation,
+            &Self::ALBEDO_VARIATION_RANGE,
+        )?;
+        check(
+            "lighting.detail_normal_strength",
+            self.detail_normal_strength,
+            &Self::DETAIL_NORMAL_RANGE,
         )
     }
 }
@@ -704,6 +762,16 @@ impl Default for TerrainParams {
             valley_width_factor: 8.0,
             biome_band_c: 1.0,
             biome_band_moisture: 0.03,
+            ridge_share: 0.7,
+            terrace_share: 0.5,
+            warp_m: 0.0,
+            patch_wavelength_m: 60.0,
+            patch_share: 0.35,
+            strata_m: 12.0,
+            meander_share: 0.35,
+            meander_wavelength_widths: 11.0,
+            width_variation: 0.3,
+            floodplain_share: 0.3,
         }
     }
 }
@@ -737,6 +805,16 @@ impl TerrainParams {
     pub const BIOME_BAND_RANGE_C: RangeInclusive<f64> = 0.0..=10.0;
     /// Supported range of `biome_band_moisture`; 0 keeps the hard border.
     pub const BIOME_BAND_MOISTURE_RANGE: RangeInclusive<f64> = 0.0..=0.5;
+    /// Supported range of `warp_m`.
+    pub const WARP_RANGE_M: RangeInclusive<f64> = 0.0..=5000.0;
+    /// Supported range of `patch_wavelength_m`.
+    pub const PATCH_WAVELENGTH_RANGE_M: RangeInclusive<f64> = 4.0..=2000.0;
+    /// Supported range of `strata_m`.
+    pub const STRATA_RANGE_M: RangeInclusive<f64> = 0.0..=500.0;
+    /// Supported range of `meander_share`, `width_variation` and `floodplain_share`.
+    pub const SHARE_RANGE: RangeInclusive<f64> = 0.0..=0.9;
+    /// Supported range of `meander_wavelength_widths`.
+    pub const MEANDER_WAVELENGTH_RANGE_WIDTHS: RangeInclusive<f64> = 2.0..=50.0;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -814,6 +892,40 @@ impl TerrainParams {
             "terrain.valley_width_factor",
             self.valley_width_factor,
             &Self::VALLEY_WIDTH_FACTOR_RANGE,
+        )?;
+        check("terrain.ridge_share", self.ridge_share, &Self::UNIT_RANGE)?;
+        check(
+            "terrain.terrace_share",
+            self.terrace_share,
+            &Self::UNIT_RANGE,
+        )?;
+        check("terrain.warp_m", self.warp_m, &Self::WARP_RANGE_M)?;
+        check(
+            "terrain.patch_wavelength_m",
+            self.patch_wavelength_m,
+            &Self::PATCH_WAVELENGTH_RANGE_M,
+        )?;
+        check("terrain.patch_share", self.patch_share, &Self::UNIT_RANGE)?;
+        check("terrain.strata_m", self.strata_m, &Self::STRATA_RANGE_M)?;
+        check(
+            "terrain.meander_share",
+            self.meander_share,
+            &Self::SHARE_RANGE,
+        )?;
+        check(
+            "terrain.meander_wavelength_widths",
+            self.meander_wavelength_widths,
+            &Self::MEANDER_WAVELENGTH_RANGE_WIDTHS,
+        )?;
+        check(
+            "terrain.width_variation",
+            self.width_variation,
+            &Self::SHARE_RANGE,
+        )?;
+        check(
+            "terrain.floodplain_share",
+            self.floodplain_share,
+            &Self::SHARE_RANGE,
         )
     }
 }

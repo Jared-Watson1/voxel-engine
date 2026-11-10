@@ -546,7 +546,9 @@ impl Running {
             KeyCode::KeyA => input.left = pressed,
             KeyCode::KeyD => input.right = pressed,
             KeyCode::Space | KeyCode::KeyE => input.up = pressed,
-            KeyCode::ShiftLeft | KeyCode::KeyQ => input.down = pressed,
+            KeyCode::KeyQ | KeyCode::KeyC => input.down = pressed,
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => input.boost = pressed,
+            KeyCode::ControlLeft | KeyCode::ControlRight => input.slow = pressed,
             _ => {}
         }
     }
@@ -1047,7 +1049,7 @@ impl Running {
         let t = since.elapsed().as_secs_f64();
         self.input = MoveInput {
             forward: true,
-            down: (t / WALK_TEST_SPRINT_SPAN_S).floor().rem_euclid(2.0) == 1.0,
+            boost: (t / WALK_TEST_SPRINT_SPAN_S).floor().rem_euclid(2.0) == 1.0,
             up: t.rem_euclid(WALK_TEST_JUMP_EVERY_S) < WALK_TEST_JUMP_HOLD_S,
             ..Default::default()
         };

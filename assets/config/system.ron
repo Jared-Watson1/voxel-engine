@@ -36,6 +36,22 @@
                 // temperature and moisture units.
                 biome_band_c: 1.0,
                 biome_band_moisture: 0.03,
+                // Terrain character (D48): the ridged share on hard rough ground, the terrace
+                // share on hard dry lowland, the domain warp's reach (0 off).
+                ridge_share: 0.7,
+                terrace_share: 0.5,
+                warp_m: 0.0,
+                // Surface variation (D49): soil and rock patches on moderate slopes, strata on
+                // steep rock (0 off).
+                patch_wavelength_m: 60.0,
+                patch_share: 0.35,
+                strata_m: 12.0,
+                // River character (D50): meanders, width variation with inverse depth, the
+                // floodplain share of the valley half width.
+                meander_share: 0.35,
+                meander_wavelength_widths: 11.0,
+                width_variation: 0.3,
+                floodplain_share: 0.3,
             ),
             // The planet atlas (D31): plates, erosion, rivers, climate and biomes on a cube
             // sphere grid, cached under ~/.cache/voxel-engine/atlas.
