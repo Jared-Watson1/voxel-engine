@@ -1538,6 +1538,12 @@ impl Running {
             return None;
         }
         match self.automation {
+            // An automated run without a world would wait out the settle timeout and then
+            // measure or capture an empty planet: fail at once instead.
+            Automation::WaitingForWorld if self.world.is_none() && self.world_error.is_some() => {
+                tracing::error!("automated run aborted: the world failed to start");
+                Some(1)
+            }
             Automation::WaitingForWorld => {
                 let settled =
                     self.world.as_ref().is_some_and(World::is_settled) && self.rivers.is_complete();
