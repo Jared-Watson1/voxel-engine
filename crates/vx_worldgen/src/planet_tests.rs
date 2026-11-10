@@ -162,6 +162,7 @@ fn list_river_cells(atlas: &mut PlanetAtlas, params: &PlanetParams) {
                 let a = |k: i32| gnomonic_from_grid(f64::from(2 * k + 1 - n) / f64::from(n));
                 let centre = node_direction_from(face, a(i), a(j));
                 for (r, river) in atlas.rivers.iter().enumerate() {
+                    #[allow(clippy::needless_range_loop)]
                     for from in 0..river.points.len() - 1 {
                         let (p, q) = (river.points[from], river.points[from + 1]);
                         let valley = 0.5
@@ -1835,6 +1836,7 @@ fn real_atlas_class_distribution() {
     let mut length = [0.0f64; 5];
     for river in atlas.rivers().iter().step_by(7) {
         let phases = crate::rivers::river_phases(&river.points, &shape);
+        #[allow(clippy::needless_range_loop)]
         for from in 0..river.points.len() - 1 {
             let line =
                 crate::rivers::centreline_at_phase(&river.points, from, phases[from], &shape);
@@ -2198,6 +2200,7 @@ fn the_water_level_is_monotone_along_every_real_river() {
     for river in atlas.rivers().iter().step_by(23) {
         let phases = crate::rivers::river_phases(&river.points, &shape);
         let mut last = f64::MAX;
+        #[allow(clippy::needless_range_loop)]
         for from in 0..river.points.len() - 1 {
             let line =
                 crate::rivers::centreline_at_phase(&river.points, from, phases[from], &shape);
