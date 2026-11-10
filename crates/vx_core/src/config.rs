@@ -345,6 +345,11 @@ pub struct TerrainParams {
     /// with the square root of the area. Design default 60.0.
     /// Range [`TerrainParams::RIVER_WIDTH_RANGE_M`].
     pub river_width_m: f64,
+    /// Largest width a river reaches however large its basin; the depth of a capped reach is
+    /// capped in proportion (the width over this cap) so a capped river does not become a
+    /// trench. Scales with the radius like `river_width_m`. Design default 150.0.
+    /// Range [`TerrainParams::RIVER_WIDTH_RANGE_M`].
+    pub river_width_cap_m: f64,
     /// Channel depth of a river at the same reference area, growing likewise. Design default 6.0.
     /// Range [`TerrainParams::RIVER_DEPTH_RANGE_M`].
     pub river_depth_m: f64,
@@ -763,6 +768,7 @@ impl Default for TerrainParams {
             soil_depth_m: 4.0,
             rock_slope: 0.6,
             river_width_m: 60.0,
+            river_width_cap_m: 150.0,
             river_depth_m: 6.0,
             valley_width_factor: 8.0,
             biome_band_c: 1.0,
@@ -889,6 +895,11 @@ impl TerrainParams {
             &Self::RIVER_WIDTH_RANGE_M,
         )?;
         check(
+            "terrain.river_width_cap_m",
+            self.river_width_cap_m,
+            &Self::RIVER_WIDTH_RANGE_M,
+        )?;
+        check(
             "terrain.river_depth_m",
             self.river_depth_m,
             &Self::RIVER_DEPTH_RANGE_M,
@@ -983,6 +994,10 @@ impl PlanetParams {
         );
         let t = &mut out.terrain;
         t.river_width_m = clamp(t.river_width_m * ratio, &TerrainParams::RIVER_WIDTH_RANGE_M);
+        t.river_width_cap_m = clamp(
+            t.river_width_cap_m * ratio,
+            &TerrainParams::RIVER_WIDTH_RANGE_M,
+        );
         t.river_depth_m = clamp(
             t.river_depth_m * height,
             &TerrainParams::RIVER_DEPTH_RANGE_M,
@@ -1420,6 +1435,7 @@ mod tests {
         assert!((p.atlas.river_area_km2 - 40.0 / 3600.0).abs() < 1e-9);
         assert!((p.atlas.moisture_range_km - 800.0 / 60.0).abs() < 1e-9);
         assert!((p.terrain.river_width_m - 60.0 / 60.0).abs() < 1e-9);
+        assert!((p.terrain.river_width_cap_m - 150.0 / 60.0).abs() < 1e-9);
         assert!((p.terrain.river_depth_m - 6.0 * height).abs() < 1e-9);
         let same = PlanetParams::default().with_radius_km(600.0);
         assert_eq!(same, PlanetParams::default());
@@ -1747,6 +1763,7 @@ mod tests {
             ("soil_depth_m", TerrainParams::SOIL_DEPTH_RANGE_M),
             ("rock_slope", TerrainParams::ROCK_SLOPE_RANGE),
             ("river_width_m", TerrainParams::RIVER_WIDTH_RANGE_M),
+            ("river_width_cap_m", TerrainParams::RIVER_WIDTH_RANGE_M),
             ("river_depth_m", TerrainParams::RIVER_DEPTH_RANGE_M),
             (
                 "valley_width_factor",

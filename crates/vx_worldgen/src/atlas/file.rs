@@ -96,6 +96,7 @@ pub(crate) fn cache_key(seed: u64, params: &PlanetParams) -> AtlasKey {
     mix(f(t.plains_roughness));
     mix(f(t.detail_amplitude_m));
     mix(f(t.river_width_m));
+    mix(f(t.river_width_cap_m));
     mix(f(t.river_depth_m));
     mix(f(t.valley_width_factor));
     AtlasKey(h)

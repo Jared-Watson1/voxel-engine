@@ -232,7 +232,7 @@ mod tests {
     use super::*;
     use crate::atlas::ATLAS_VERSION;
     use crate::seed::splitmix64;
-    use vx_core::AtlasParams;
+    use vx_core::{AtlasParams, TerrainParams};
 
     fn params(cells: u32) -> PlanetParams {
         PlanetParams {
@@ -326,7 +326,10 @@ mod tests {
     /// cached files are rebuilt, then add the printed fingerprints for it here.
     #[test]
     fn the_version_is_pinned_to_the_output() {
-        const PINNED: &[(u32, u64, u64)] = &[(3, 0x204a_6f12_e27f_18bf, 0x8b30_4943_d92a_c06b)];
+        const PINNED: &[(u32, u64, u64)] = &[
+            (3, 0x204a_6f12_e27f_18bf, 0x8b30_4943_d92a_c06b),
+            (4, 0x700d_e561_eeb7_94b1, 0x8b30_4943_d92a_c06b),
+        ];
         let built = fingerprint(&shared().0);
         let placeholder = fingerprint(&PlanetAtlas::placeholder(1, &params(64)));
         println!(
@@ -441,6 +444,35 @@ mod tests {
             assert!(ends, "a river ends nowhere at {v}");
             if s.sea[v] {
                 assert_eq!(last.level_m, 0.0);
+            }
+        }
+        // The width cap holds at both ends of its range and below the base width, and the depth
+        // stops growing with the width (a capped reach keeps the aspect ratio of the largest
+        // uncapped one).
+        let t = &p.terrain;
+        for cap_m in [
+            *TerrainParams::RIVER_WIDTH_RANGE_M.start(),
+            30.0,
+            t.river_width_cap_m,
+            *TerrainParams::RIVER_WIDTH_RANGE_M.end(),
+        ] {
+            let mut q = p;
+            q.terrain.river_width_cap_m = cap_m;
+            let mut widest = 0.0f64;
+            for river in rivers::trace(&graph, &s, &q) {
+                for pt in &river.points {
+                    let (w, d) = (f64::from(pt.width_m), f64::from(pt.depth_m));
+                    assert!(w <= cap_m * (1.0 + 1e-6), "width {w} over the cap {cap_m}");
+                    assert!(
+                        d <= t.river_depth_m * (cap_m / t.river_width_m) * (1.0 + 1e-6),
+                        "depth {d} at the cap {cap_m}"
+                    );
+                    widest = widest.max(w);
+                }
+            }
+            println!("cap {cap_m} m: widest river {widest} m");
+            if cap_m <= 30.0 {
+                assert!(widest >= 0.99 * cap_m.min(30.0), "the cap never bites");
             }
         }
     }

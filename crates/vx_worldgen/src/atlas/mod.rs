@@ -43,8 +43,9 @@ pub(crate) use pyramid::{FaceGrids, RiverCells, river_cells};
 /// Bumped whenever the pipeline changes what it writes, so cached files of an older pipeline are
 /// rebuilt (D31). The test `the_version_is_pinned_to_the_output` fails on any change of the output
 /// until the version and its fingerprints move together. Version 3: the elevation mips agree on
-/// the shared cube edge nodes.
-pub const ATLAS_VERSION: u32 = 3;
+/// the shared cube edge nodes. Version 4: river widths are capped at `river_width_cap_m` and the
+/// depth stops growing with them.
+pub const ATLAS_VERSION: u32 = 4;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
 /// the cache file.
