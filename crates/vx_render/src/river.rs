@@ -27,9 +27,9 @@ use crate::{DEPTH_CLEAR, DEPTH_COMPARE, DEPTH_FORMAT, FrameInput, FrameTargets, 
 pub(crate) const RIVER_WGSL: &str = include_str!("../../../assets/shaders/river.wgsl");
 
 /// Bytes of the river vertex pool: 1 M strip vertices.
-pub(crate) const RIVER_VERTEX_POOL_BYTES: usize = 32 << 20;
+pub const RIVER_VERTEX_POOL_BYTES: usize = 32 << 20;
 /// Bytes of the river index pool: 4 M indices.
-pub(crate) const RIVER_INDEX_POOL_BYTES: usize = 16 << 20;
+pub const RIVER_INDEX_POOL_BYTES: usize = 16 << 20;
 
 const _: () = assert!(
     RIVER_VERTEX_POOL_BYTES + RIVER_INDEX_POOL_BYTES < Budgets::GPU_WATER_BYTES,

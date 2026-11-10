@@ -35,7 +35,7 @@ use crate::hud::{self, HudData, HudWaypoint};
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
-use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet, order_for_streaming};
+use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
 use crate::shadows::{ShadowBench, Shadows};
 use crate::sky::{Sky, clock_text, star_records};
 use crate::stats::{FrameSamples, Summary};
@@ -1494,12 +1494,13 @@ impl Running {
             budgets: self.budget_uses(self.samples.mean_cpu_ms()),
             atlas: self.atlas_stats.clone(),
             rivers: Some(format!(
-                "rivers: {} tiles, {} drawn, {} vertices{}",
+                "rivers: {} of {} tiles resident, {} drawn, {} vertices{}",
+                self.rivers.resident_count(),
                 self.rivers.tile_count(),
                 self.rivers.visible_count(),
                 self.rivers.vertex_count(),
                 if self.rivers.upload_failures() > 0 {
-                    format!(", {} tiles did not fit", self.rivers.upload_failures())
+                    format!(", {} uploads refused", self.rivers.upload_failures())
                 } else {
                     String::new()
                 }
@@ -1661,7 +1662,8 @@ impl Running {
              long_frames={} long_frame_cpu_ms_mean={:.1} long_frame_acquire_ms_mean={:.1} \
              walk_m={:.1} walk_grounded_pct={:.1} walk_penetration_m_max={:.3} \
              atlas_cells={} atlas_ms={:.0} atlas_cached={} gpu_river_depth_ms_mean={:.3} \
-             gpu_river_depth_ms_max={:.3} river_tiles={} river_tiles_drawn={} gpu_water_mb={:.1} \
+             gpu_river_depth_ms_max={:.3} river_tiles={} river_tiles_drawn={} river_tiles_resident={} \
+             river_upload_failures={} river_uploads={} river_evictions={} gpu_water_mb={:.1} \
              gpu_frame_targets_mb={:.1} gpu_frame_resources_mb={:.1} gpu_cull_ms_mean={:.3} \
              gpu_shadow_ms_mean={:.3} gpu_ao_ms_mean={:.3} gpu_post_ms_mean={:.3} \
              gpu_sky_and_post_ms_mean={:.3} gpu_sky_and_post_ms_max={:.3} no_shadows={} no_ao={} \
@@ -1746,6 +1748,10 @@ impl Running {
             self.peaks.gpu_river_depth_ms_max,
             self.rivers.tile_count(),
             self.rivers.visible_count(),
+            self.rivers.resident_count(),
+            self.rivers.upload_failures(),
+            self.rivers.churn().0,
+            self.rivers.churn().1,
             memory.water.total() as f64 / 1.0e6,
             memory.frame_target_bytes as f64 / 1.0e6,
             memory.frame_resources_bytes() as f64 / 1.0e6,
@@ -1830,8 +1836,7 @@ fn spawn_startup(
                     &atlas.water_depth_layers(),
                 );
                 let spawn_dir = spawn_direction(&args, &sampler);
-                let mut river_tiles = river_tiles(&atlas, &params, config.seed, RIVER_TILE_CELLS);
-                order_for_streaming(&mut river_tiles, spawn_dir * params.radius_m());
+                let river_tiles = river_tiles(&atlas, &params, config.seed, RIVER_TILE_CELLS);
                 Ok(Startup {
                     config,
                     system,

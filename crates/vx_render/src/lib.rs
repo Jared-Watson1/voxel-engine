@@ -58,7 +58,10 @@ use winit::window::Window;
 pub use capture::CapturedImage;
 pub use cull::frustum_planes;
 pub use post::{ExposureControl, ExposureReadout};
-pub use river::{RiverMeshHandle, RiverPlacement, RiverStats, RiverVertex};
+pub use river::{
+    RIVER_INDEX_POOL_BYTES, RIVER_VERTEX_POOL_BYTES, RiverMeshHandle, RiverPlacement, RiverStats,
+    RiverVertex,
+};
 pub use shadow::{
     CascadeRender, ElevationMap, RenderPart, SHADOW_FORMAT, ShadowCascade, ShadowLayer,
     ShadowLight, ShadowMaps, ShadowView,

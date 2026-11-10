@@ -1,8 +1,11 @@
 //! River surface strips in the game (D33): the tiles built from the atlas on the startup thread
-//! stream to the GPU nearest first within a share of the frame's upload budget, are placed
-//! relative to the render origin like chunks (D23), and culled on the CPU each frame by distance,
-//! against the planet's horizon and against the view frustum ([`RiverCull`]); the renderer draws
-//! the visible ones into the river depth target.
+//! stay in memory and a resident set of them lives on the GPU. Each frame the tiles within
+//! [`RIVER_RESIDENT_DISTANCE_M`] of the camera stream in nearest first within a share of the
+//! frame's upload budget, the tiles beyond [`RIVER_EVICT_DISTANCE_M`] are freed, and the resident
+//! ones are placed relative to the render origin like chunks (D23) and culled on the CPU by
+//! distance, against the planet's horizon and against the view frustum ([`RiverCull`]); the
+//! renderer draws the visible ones into the river depth target. The river pools therefore bound
+//! the strips near the camera, not the strips of the planet.
 
 use glam::{DVec3, Mat4};
 use vx_core::Budgets;
@@ -22,9 +25,21 @@ pub const RIVER_TILE_CELLS: u32 = 8;
 /// defaults; beyond, a strip would lie under the uncarved ground (M3 review).
 pub const RIVER_DRAW_DISTANCE_M: f64 = 32_000.0;
 
-/// River strip bytes uploaded per frame while the set streams in: a quarter of the frame's upload
-/// budget, so chunk uploads keep the rest (rule 4). About 20 MB of strips at the defaults arrive
-/// in a third of a second.
+/// A tile becomes resident on the GPU once its bounding sphere comes within this distance of the
+/// camera: the draw distance plus 8 km, so a tile is uploaded before it can be drawn (53 s of
+/// flight at the 150 m/s cruise of 1 km altitude, D47).
+pub const RIVER_RESIDENT_DISTANCE_M: f64 = RIVER_DRAW_DISTANCE_M + 8_000.0;
+
+/// A resident tile is freed once its bounding sphere is farther than this from the camera. The
+/// 8 km band beyond [`RIVER_RESIDENT_DISTANCE_M`] keeps a camera circling a tile's edge from
+/// uploading and freeing it every frame.
+pub const RIVER_EVICT_DISTANCE_M: f64 = RIVER_RESIDENT_DISTANCE_M + 8_000.0;
+
+const _: () = assert!(RIVER_DRAW_DISTANCE_M < RIVER_RESIDENT_DISTANCE_M);
+const _: () = assert!(RIVER_RESIDENT_DISTANCE_M < RIVER_EVICT_DISTANCE_M);
+
+/// River strip bytes uploaded per frame while tiles stream in: a quarter of the frame's upload
+/// budget, so chunk uploads keep the rest (rule 4).
 pub const RIVER_UPLOAD_BYTES_PER_FRAME: usize = Budgets::UPLOAD_BYTES_PER_FRAME / 4;
 
 /// The camera side of the per frame tile selection: distance, horizon and frustum tests on a
@@ -48,6 +63,12 @@ impl RiverCull {
             occluder_radius_m,
             planes: frustum_planes(view_proj).map(|p| p.map(f64::from)),
         }
+    }
+
+    /// Distance in metres from the camera to the bounding sphere (`origin_m`, `radius_m`);
+    /// negative inside it.
+    pub fn distance_m(&self, origin_m: DVec3, radius_m: f64) -> f64 {
+        (origin_m - self.camera_m).length() - radius_m
     }
 
     /// Whether a tile with the bounding sphere (`origin_m`, `radius_m`) is drawn: within
@@ -89,60 +110,152 @@ fn beyond_horizon(camera_m: DVec3, occluder_radius_m: f64, origin_m: DVec3, radi
     (along * occluder_radius_m - lateral * h_squared.sqrt()) / d > radius_m
 }
 
-/// Orders `tiles` for [`RiverSet::new`]: farthest from `point_m` first, so the set streams the
-/// nearest first. Run on the startup thread with the spawn point.
-pub fn order_for_streaming(tiles: &mut [RiverTile], point_m: DVec3) {
-    tiles.sort_by(|a, b| {
-        let da = (a.origin_m - point_m).length() - a.radius_m;
-        let db = (b.origin_m - point_m).length() - b.radius_m;
-        db.total_cmp(&da)
-    });
+/// Where the resident river meshes live: the renderer in the game, a model of its pools in tests.
+pub trait RiverPool {
+    /// Copies a strip mesh into the pools; fails without side effects when a pool is full.
+    fn upload(
+        &mut self,
+        vertices: &[RiverVertex],
+        indices: &[u32],
+        placement: RiverPlacement,
+    ) -> Result<RiverMeshHandle, PoolError>;
+    /// Replaces a resident mesh's placement.
+    fn place(&mut self, handle: RiverMeshHandle, placement: RiverPlacement);
+    /// Releases a resident mesh's ranges and slot.
+    fn free(&mut self, handle: RiverMeshHandle);
 }
 
-struct Placed {
-    origin_m: DVec3,
-    radius_m: f64,
-    handle: RiverMeshHandle,
+impl RiverPool for Renderer {
+    fn upload(
+        &mut self,
+        vertices: &[RiverVertex],
+        indices: &[u32],
+        placement: RiverPlacement,
+    ) -> Result<RiverMeshHandle, PoolError> {
+        self.upload_river_mesh(vertices, indices, placement)
+    }
+
+    fn place(&mut self, handle: RiverMeshHandle, placement: RiverPlacement) {
+        self.set_river_placement(handle, placement);
+    }
+
+    fn free(&mut self, handle: RiverMeshHandle) {
+        self.free_river_mesh(handle);
+    }
+}
+
+struct Tile {
+    mesh: RiverTile,
+    /// The mesh on the GPU while the tile is resident.
+    handle: Option<RiverMeshHandle>,
     visible: bool,
+    /// The value of [`RiverSet::evictions`] when the pools last refused the tile: it is tried
+    /// again only after an eviction has freed space.
+    refused_at: Option<u64>,
 }
 
-/// The planet's river tiles on the GPU.
+impl Tile {
+    fn upload_bytes(&self) -> usize {
+        self.mesh.vertices.len() * size_of::<RiverVertex>() + self.mesh.indices.len() * 4
+    }
+}
+
+/// The planet's river tiles and the resident set of them on the GPU.
 #[derive(Default)]
 pub struct RiverSet {
-    tiles: Vec<Placed>,
-    /// Tiles still to upload, the next one last.
-    pending: Vec<RiverTile>,
+    tiles: Vec<Tile>,
+    /// Scratch of a frame: the tiles to upload as (distance, index).
+    wanted: Vec<(f64, u32)>,
+    resident: usize,
+    resident_vertices: usize,
+    uploads: u64,
+    evictions: u64,
     upload_failures: usize,
-    vertices: usize,
+    /// Tiles in range that the last update left for a later frame.
+    backlog: usize,
 }
 
 impl RiverSet {
-    /// A set that streams `tiles` (static meshes, once per planet) to the GPU from the next
-    /// [`RiverSet::update`] on, the last tile first: order them with [`order_for_streaming`].
+    /// A set over `tiles` (static meshes, once per planet), none resident. Tiles without
+    /// triangles are dropped.
     pub fn new(tiles: Vec<RiverTile>) -> Self {
         Self {
-            pending: tiles,
+            tiles: tiles
+                .into_iter()
+                .filter(|t| !t.vertices.is_empty() && !t.indices.is_empty())
+                .map(|mesh| Tile {
+                    mesh,
+                    handle: None,
+                    visible: false,
+                    refused_at: None,
+                })
+                .collect(),
             ..Self::default()
         }
     }
 
-    /// Uploads pending tiles within [`RIVER_UPLOAD_BYTES_PER_FRAME`] (at least one per frame) with
-    /// placements relative to `origin`. A tile the pools cannot hold is counted, not fatal.
-    fn stream(&mut self, origin: DVec3, renderer: &mut Renderer) {
+    /// True once every tile within [`RIVER_RESIDENT_DISTANCE_M`] of the last update's camera is
+    /// resident (or was refused by the pools).
+    pub fn is_complete(&self) -> bool {
+        self.backlog == 0
+    }
+
+    /// One frame of the resident set for the camera of `cull`: frees the resident tiles beyond
+    /// [`RIVER_EVICT_DISTANCE_M`], uploads the missing tiles within
+    /// [`RIVER_RESIDENT_DISTANCE_M`] nearest first within [`RIVER_UPLOAD_BYTES_PER_FRAME`] (at
+    /// least one per frame), selects the visible ones and rewrites the placements that changed;
+    /// `rebased` rewrites every offset against the new render origin `origin`. A tile the pools
+    /// cannot hold is counted and logged, not fatal.
+    pub fn update(
+        &mut self,
+        cull: &RiverCull,
+        origin: DVec3,
+        rebased: bool,
+        pool: &mut impl RiverPool,
+    ) {
+        profiling::scope!("rivers");
+        self.wanted.clear();
+        for (index, tile) in self.tiles.iter_mut().enumerate() {
+            let distance_m = cull.distance_m(tile.mesh.origin_m, tile.mesh.radius_m);
+            let Some(handle) = tile.handle else {
+                if distance_m < RIVER_RESIDENT_DISTANCE_M && tile.refused_at != Some(self.evictions)
+                {
+                    self.wanted.push((distance_m, index as u32));
+                }
+                continue;
+            };
+            if distance_m > RIVER_EVICT_DISTANCE_M {
+                pool.free(handle);
+                tile.handle = None;
+                tile.visible = false;
+                self.resident -= 1;
+                self.resident_vertices -= tile.mesh.vertices.len();
+                self.evictions += 1;
+                continue;
+            }
+            let visible = cull.keeps(tile.mesh.origin_m, tile.mesh.radius_m);
+            if visible != tile.visible || rebased {
+                tile.visible = visible;
+                pool.place(handle, placement(&tile.mesh, origin, visible));
+            }
+        }
+        self.backlog = 0;
+        if self.wanted.is_empty() {
+            return;
+        }
+        self.wanted
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         let mut bytes = 0;
-        while let Some(tile) = self.pending.last() {
-            let size = tile.vertices.len() * size_of::<RiverVertex>() + tile.indices.len() * 4;
+        for (taken, &(_, index)) in self.wanted.iter().enumerate() {
+            let tile = &mut self.tiles[index as usize];
+            let size = tile.upload_bytes();
             if bytes > 0 && bytes + size > RIVER_UPLOAD_BYTES_PER_FRAME {
+                self.backlog = self.wanted.len() - taken;
                 break;
             }
             bytes += size;
-            let Some(tile) = self.pending.pop() else {
-                break;
-            };
-            if tile.vertices.is_empty() || tile.indices.is_empty() {
-                continue;
-            }
             let vertices: Vec<RiverVertex> = tile
+                .mesh
                 .vertices
                 .iter()
                 .map(|v| RiverVertex {
@@ -151,100 +264,81 @@ impl RiverSet {
                     pad: [0.0; 3],
                 })
                 .collect();
-            let placement = RiverPlacement {
-                offset_m: (tile.origin_m - origin).as_vec3(),
-                radius_m: tile.radius_m as f32,
-                visible: false,
-            };
-            match renderer.upload_river_mesh(&vertices, &tile.indices, placement) {
+            let visible = cull.keeps(tile.mesh.origin_m, tile.mesh.radius_m);
+            match pool.upload(
+                &vertices,
+                &tile.mesh.indices,
+                placement(&tile.mesh, origin, visible),
+            ) {
                 Ok(handle) => {
-                    self.vertices += vertices.len();
-                    self.tiles.push(Placed {
-                        origin_m: tile.origin_m,
-                        radius_m: tile.radius_m,
-                        handle,
-                        visible: false,
-                    });
-                }
-                Err(e @ (PoolError::VertexPoolFull { .. } | PoolError::IndexPoolFull { .. })) => {
-                    self.upload_failures += 1;
-                    if self.upload_failures == 1 {
-                        tracing::error!("river tile upload failed: {e}");
-                    }
+                    tile.handle = Some(handle);
+                    tile.visible = visible;
+                    tile.refused_at = None;
+                    self.resident += 1;
+                    self.resident_vertices += vertices.len();
+                    self.uploads += 1;
                 }
                 Err(e) => {
+                    tile.refused_at = Some(self.evictions);
                     self.upload_failures += 1;
-                    tracing::error!("river tile upload failed: {e}");
+                    if self.upload_failures == 1 {
+                        tracing::error!(
+                            "river tile upload failed with {} tiles and {} vertices resident: {e}",
+                            self.resident,
+                            self.resident_vertices
+                        );
+                    }
                 }
             }
         }
-        if bytes > 0 && self.pending.is_empty() {
-            tracing::info!(
-                "{} river tiles with {} vertices uploaded",
-                self.tiles.len(),
-                self.vertices
-            );
-            if self.upload_failures > 0 {
-                tracing::error!(
-                    "{} river tiles did not fit the river pools",
-                    self.upload_failures
-                );
-            }
-        }
     }
 
-    /// True once every tile is uploaded (or failed).
-    pub fn is_complete(&self) -> bool {
-        self.pending.is_empty()
-    }
-
-    /// Streams pending tiles, selects the visible ones with `cull` and rewrites the placements
-    /// that changed; `rebased` rewrites every offset against the new render origin.
-    pub fn update(
-        &mut self,
-        cull: &RiverCull,
-        origin: DVec3,
-        rebased: bool,
-        renderer: &mut Renderer,
-    ) {
-        self.stream(origin, renderer);
-        for tile in &mut self.tiles {
-            let visible = cull.keeps(tile.origin_m, tile.radius_m);
-            if visible != tile.visible || rebased {
-                tile.visible = visible;
-                renderer.set_river_placement(
-                    tile.handle,
-                    RiverPlacement {
-                        offset_m: (tile.origin_m - origin).as_vec3(),
-                        radius_m: tile.radius_m as f32,
-                        visible,
-                    },
-                );
-            }
-        }
-    }
-
+    /// Tiles of the planet that hold strips.
     pub fn tile_count(&self) -> usize {
         self.tiles.len()
     }
 
+    /// Tiles resident on the GPU.
+    pub fn resident_count(&self) -> usize {
+        self.resident
+    }
+
+    /// Resident tiles drawn by the last update's selection.
     pub fn visible_count(&self) -> usize {
         self.tiles.iter().filter(|t| t.visible).count()
     }
 
+    /// Strip vertices resident on the GPU.
     pub fn vertex_count(&self) -> usize {
-        self.vertices
+        self.resident_vertices
     }
 
+    /// Uploads the pools refused since the set was created.
     pub fn upload_failures(&self) -> usize {
         self.upload_failures
     }
 
-    pub fn release(&mut self, renderer: &mut Renderer) {
-        self.pending.clear();
+    /// Tiles uploaded and tiles freed since the set was created.
+    pub fn churn(&self) -> (u64, u64) {
+        (self.uploads, self.evictions)
+    }
+
+    /// Frees every resident tile and forgets the planet's tiles.
+    pub fn release(&mut self, pool: &mut impl RiverPool) {
         for tile in self.tiles.drain(..) {
-            renderer.free_river_mesh(tile.handle);
+            if let Some(handle) = tile.handle {
+                pool.free(handle);
+            }
         }
+        *self = Self::default();
+    }
+}
+
+fn placement(mesh: &RiverTile, origin: DVec3, visible: bool) -> RiverPlacement {
+    RiverPlacement {
+        offset_m: (mesh.origin_m - origin).as_vec3(),
+        radius_m: mesh.radius_m as f32,
+        visible,
     }
 }
 
@@ -432,5 +526,396 @@ mod tests {
         assert!(!cull.keeps(far, 500.0));
         let no_horizon = RiverCull::new(small, looking_down, 0.0);
         assert!(no_horizon.keeps(far, 500.0));
+    }
+
+    /// The renderer's river pools as far as the resident set sees them: two first fit byte
+    /// ranges of the real capacities with coalescing frees, so fragmentation counts.
+    struct ModelPool {
+        free: [Vec<(usize, usize)>; 2],
+        meshes: Vec<Option<[(usize, usize); 2]>>,
+        used: [usize; 2],
+        peak: [usize; 2],
+        visible: usize,
+    }
+
+    impl ModelPool {
+        fn new(vertex_bytes: usize, index_bytes: usize) -> Self {
+            Self {
+                free: [vec![(0, vertex_bytes)], vec![(0, index_bytes)]],
+                meshes: Vec::new(),
+                used: [0; 2],
+                peak: [0; 2],
+                visible: 0,
+            }
+        }
+
+        fn real() -> Self {
+            Self::new(
+                vx_render::RIVER_VERTEX_POOL_BYTES,
+                vx_render::RIVER_INDEX_POOL_BYTES,
+            )
+        }
+
+        fn take(&mut self, pool: usize, size: usize) -> Option<(usize, usize)> {
+            let at = self.free[pool].iter().position(|r| r.1 >= size)?;
+            let (offset, free) = self.free[pool][at];
+            if free == size {
+                self.free[pool].remove(at);
+            } else {
+                self.free[pool][at] = (offset + size, free - size);
+            }
+            self.used[pool] += size;
+            self.peak[pool] = self.peak[pool].max(self.used[pool]);
+            Some((offset, size))
+        }
+
+        fn give(&mut self, pool: usize, range: (usize, usize)) {
+            let ranges = &mut self.free[pool];
+            let at = ranges.partition_point(|r| r.0 < range.0);
+            ranges.insert(at, range);
+            if at + 1 < ranges.len() && ranges[at].0 + ranges[at].1 == ranges[at + 1].0 {
+                ranges[at].1 += ranges[at + 1].1;
+                ranges.remove(at + 1);
+            }
+            if at > 0 && ranges[at - 1].0 + ranges[at - 1].1 == ranges[at].0 {
+                ranges[at - 1].1 += ranges[at].1;
+                ranges.remove(at);
+            }
+            self.used[pool] -= range.1;
+        }
+    }
+
+    impl RiverPool for ModelPool {
+        fn upload(
+            &mut self,
+            vertices: &[RiverVertex],
+            indices: &[u32],
+            placement: RiverPlacement,
+        ) -> Result<RiverMeshHandle, PoolError> {
+            let needed = size_of_val(vertices);
+            let Some(vertex) = self.take(0, needed) else {
+                return Err(PoolError::VertexPoolFull {
+                    needed,
+                    largest_free: self.free[0].iter().map(|r| r.1).max().unwrap_or(0),
+                });
+            };
+            let needed = size_of_val(indices);
+            let Some(index) = self.take(1, needed) else {
+                self.give(0, vertex);
+                return Err(PoolError::IndexPoolFull {
+                    needed,
+                    largest_free: self.free[1].iter().map(|r| r.1).max().unwrap_or(0),
+                });
+            };
+            self.visible += usize::from(placement.visible);
+            self.meshes.push(Some([vertex, index]));
+            Ok(RiverMeshHandle(self.meshes.len() as u32 - 1))
+        }
+
+        fn place(&mut self, handle: RiverMeshHandle, _placement: RiverPlacement) {
+            assert!(
+                self.meshes[handle.0 as usize].is_some(),
+                "placed a freed mesh"
+            );
+        }
+
+        fn free(&mut self, handle: RiverMeshHandle) {
+            let [vertex, index] = self.meshes[handle.0 as usize]
+                .take()
+                .expect("freed a mesh twice");
+            self.give(0, vertex);
+            self.give(1, index);
+        }
+    }
+
+    const PLANET_M: f64 = 600_000.0;
+
+    /// A tile of `quads` strip pieces at `dir` on the 600 km sphere.
+    fn tile(dir: DVec3, radius_m: f64, quads: usize) -> RiverTile {
+        RiverTile {
+            origin_m: dir.normalize() * PLANET_M,
+            radius_m,
+            vertices: vec![
+                vx_worldgen::RiverVertex {
+                    position_m: [0.0; 3],
+                    flow: [1.0, 0.0],
+                };
+                2 * (quads + 1)
+            ],
+            indices: (0..quads as u32)
+                .flat_map(|q| [2 * q, 2 * q + 1, 2 * q + 2, 2 * q + 1, 2 * q + 3, 2 * q + 2])
+                .collect(),
+        }
+    }
+
+    /// A camera `altitude_m` above the 600 km sphere at `angle_rad` along the equator, looking
+    /// along the flight.
+    fn equator_cull(angle_rad: f64, altitude_m: f64) -> (RiverCull, DVec3) {
+        let up = DVec3::new(angle_rad.cos(), angle_rad.sin(), 0.0);
+        let forward = DVec3::new(-angle_rad.sin(), angle_rad.cos(), 0.0);
+        let camera = up * (PLANET_M + altitude_m);
+        (
+            RiverCull::new(
+                camera,
+                view_proj(forward.as_vec3(), up.as_vec3()),
+                PLANET_M - 4_000.0,
+            ),
+            camera,
+        )
+    }
+
+    /// Every resident tile lies within the evict distance, every tile within the resident
+    /// distance is resident once the backlog is empty, and the pool model's bytes match the set.
+    fn assert_resident_set(set: &RiverSet, cull: &RiverCull, pool: &ModelPool) {
+        let mut vertices = 0;
+        for tile in &set.tiles {
+            let distance_m = cull.distance_m(tile.mesh.origin_m, tile.mesh.radius_m);
+            if tile.handle.is_some() {
+                assert!(distance_m <= RIVER_EVICT_DISTANCE_M, "a far tile stayed");
+                vertices += tile.mesh.vertices.len();
+            } else {
+                assert!(!tile.visible, "a tile off the GPU is marked drawn");
+                if set.is_complete() && tile.refused_at.is_none() {
+                    assert!(
+                        distance_m >= RIVER_RESIDENT_DISTANCE_M,
+                        "a near tile is missing"
+                    );
+                }
+            }
+        }
+        assert_eq!(vertices, set.vertex_count());
+        assert_eq!(pool.used[0], vertices * size_of::<RiverVertex>());
+    }
+
+    #[test]
+    fn the_resident_set_follows_the_camera_and_frees_what_it_leaves() {
+        // Tiles every 0.01 rad (6 km) around the equator, 2,000 vertices each: 40 MB of
+        // vertices in all against a 32 MB pool, so the whole ring cannot be resident.
+        let tiles: Vec<RiverTile> = (0..628)
+            .map(|i| {
+                let a = f64::from(i) * 0.01;
+                tile(DVec3::new(a.cos(), a.sin(), 0.0), 4_000.0, 999)
+            })
+            .collect();
+        let total: usize = tiles.iter().map(|t| t.vertices.len()).sum();
+        assert!(total * size_of::<RiverVertex>() > vx_render::RIVER_VERTEX_POOL_BYTES);
+        let mut set = RiverSet::new(tiles);
+        let mut pool = ModelPool::real();
+        assert_eq!((set.tile_count(), set.resident_count()), (628, 0));
+
+        // The first frames bring in the surroundings of the start within the upload share.
+        let (cull, camera) = equator_cull(0.0, 1_000.0);
+        set.update(&cull, camera, false, &mut pool);
+        assert!(!set.is_complete() && set.resident_count() > 0);
+        set.update(&cull, camera, false, &mut pool);
+        assert!(set.is_complete());
+
+        // One lap at 600 m per frame (far faster than the fly camera near the ground).
+        let mut peak = 0;
+        for frame in 0..6_284 {
+            let (cull, camera) = equator_cull(f64::from(frame) * 0.001, 1_000.0);
+            set.update(&cull, camera, frame % 500 == 1, &mut pool);
+            assert_resident_set(&set, &cull, &pool);
+            assert!(
+                set.is_complete(),
+                "one tile per frame keeps up with the flight"
+            );
+            peak = peak.max(set.resident_count());
+        }
+        assert_eq!(set.upload_failures(), 0);
+        // 40 km either side plus the tile radius over a 6 km spacing.
+        assert!(
+            (12..=20).contains(&peak),
+            "{peak} tiles resident at the peak"
+        );
+        let (uploads, evictions) = set.churn();
+        assert!(
+            uploads > 628,
+            "the start of the lap is uploaded again at its end"
+        );
+        assert_eq!(uploads - evictions, set.resident_count() as u64);
+        assert!(set.visible_count() > 0 && set.visible_count() < set.resident_count());
+
+        // From orbit nothing is in range and everything is freed.
+        let (cull, camera) = equator_cull(0.0, 300_000.0);
+        set.update(&cull, camera, false, &mut pool);
+        assert_eq!((set.resident_count(), set.vertex_count()), (0, 0));
+        assert_eq!(pool.used, [0, 0]);
+        assert_eq!(pool.free[0], vec![(0, vx_render::RIVER_VERTEX_POOL_BYTES)]);
+
+        let (cull, camera) = equator_cull(1.0, 1_000.0);
+        set.update(&cull, camera, false, &mut pool);
+        assert!(set.resident_count() > 0);
+        set.release(&mut pool);
+        assert_eq!(pool.used, [0, 0]);
+        assert_eq!(set.tile_count(), 0);
+    }
+
+    #[test]
+    fn a_tile_hovering_at_the_resident_distance_is_not_churned() {
+        let mut set = RiverSet::new(vec![tile(DVec3::X, 4_000.0, 99)]);
+        let mut pool = ModelPool::real();
+        // The camera swings across the resident distance and back, inside the evict distance.
+        let near = (RIVER_RESIDENT_DISTANCE_M + 4_000.0 - 500.0) / PLANET_M;
+        let far = (RIVER_RESIDENT_DISTANCE_M + 4_000.0 + 3_000.0) / PLANET_M;
+        for frame in 0..200 {
+            let (cull, camera) = equator_cull(if frame % 2 == 0 { near } else { far }, 0.0);
+            set.update(&cull, camera, false, &mut pool);
+            assert_eq!(set.resident_count(), 1);
+        }
+        assert_eq!(set.churn(), (1, 0));
+    }
+
+    #[test]
+    fn uploads_respect_the_frame_budget_nearest_first() {
+        // Five tiles of 1.2 MB each around the camera: three fit a 1 MB frame share only one
+        // at a time (the first of a frame always goes), the nearest first.
+        let quads = 1_200_000 / (2 * size_of::<RiverVertex>() + 24);
+        let tiles: Vec<RiverTile> = [0.030, 0.010, 0.020, -0.015, 0.040]
+            .iter()
+            .map(|&a: &f64| tile(DVec3::new(a.cos(), a.sin(), 0.0), 1_000.0, quads))
+            .collect();
+        let mut set = RiverSet::new(tiles);
+        assert!(set.tiles[0].upload_bytes() > RIVER_UPLOAD_BYTES_PER_FRAME);
+        let mut pool = ModelPool::real();
+        let (cull, camera) = equator_cull(0.0, 100.0);
+        let mut order = Vec::new();
+        for frame in 0..5 {
+            assert!(!set.is_complete() || frame == 0);
+            set.update(&cull, camera, false, &mut pool);
+            assert_eq!(set.resident_count(), frame + 1);
+            let newest = (0..5)
+                .find(|i| set.tiles[*i].handle.is_some() && !order.contains(i))
+                .expect("one upload per frame");
+            order.push(newest);
+        }
+        assert_eq!(order, [1, 3, 2, 0, 4]);
+        assert!(set.is_complete());
+    }
+
+    #[test]
+    fn a_refused_tile_is_counted_once_and_retried_after_an_eviction() {
+        // A pool that holds one tile: the nearer tile goes in, the other is refused once and
+        // not tried again until the first leaves.
+        let near = tile(DVec3::new(1.0, 0.0, 0.0), 1_000.0, 99);
+        let other_angle: f64 = 0.06;
+        let other = tile(
+            DVec3::new(other_angle.cos(), other_angle.sin(), 0.0),
+            1_000.0,
+            99,
+        );
+        let bytes = near.vertices.len() * size_of::<RiverVertex>();
+        let mut set = RiverSet::new(vec![near, other]);
+        let mut pool = ModelPool::new(bytes + 32, 1 << 20);
+        let (cull, camera) = equator_cull(0.01, 0.0);
+        for _ in 0..10 {
+            set.update(&cull, camera, false, &mut pool);
+        }
+        assert_eq!((set.resident_count(), set.upload_failures()), (1, 1));
+        assert!(
+            set.is_complete(),
+            "a refused tile does not hold the automation back"
+        );
+
+        // Past the second tile the first is evicted and the second fits.
+        let (cull, camera) = equator_cull(0.06 + 0.06, 0.0);
+        set.update(&cull, camera, false, &mut pool);
+        set.update(&cull, camera, false, &mut pool);
+        assert_eq!((set.resident_count(), set.upload_failures()), (1, 1));
+        assert!(set.tiles[1].handle.is_some());
+    }
+
+    /// The live bug of 2026-11-09 (`vertex pool full`, 1,115 tiles without water): the strips
+    /// of the 600 km planet at seed 1 exceed the river vertex pool, so the whole set can never
+    /// be resident. Along three great circles at 1 km altitude and at stands over the densest
+    /// tiles the resident set never fills the pools.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "builds the 600 km atlas: release only")]
+    fn the_seed_1_planet_streams_along_a_flight_without_a_refused_upload() {
+        use vx_core::PlanetParams;
+        use vx_worldgen::{AtlasProgress, PlanetAtlas, river_tiles};
+
+        let params = PlanetParams::default();
+        assert_eq!(params.radius_km, 600.0);
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let atlas = PlanetAtlas::build(1, &params, threads, &AtlasProgress::default());
+        let tiles = river_tiles(&atlas, &params, 1, RIVER_TILE_CELLS);
+        let radius_m = params.radius_m();
+        let planet_vertices: usize = tiles.iter().map(|t| t.vertices.len()).sum();
+        let mut densest: Vec<(usize, DVec3)> = tiles
+            .iter()
+            .map(|t| (t.vertices.len(), t.origin_m.normalize()))
+            .collect();
+        densest.sort_unstable_by_key(|t| std::cmp::Reverse(t.0));
+        densest.truncate(32);
+
+        let mut set = RiverSet::new(tiles);
+        let mut pool = ModelPool::real();
+        let mut peak_resident = 0;
+        let mut frames = 0_u64;
+        let mut frame = |set: &mut RiverSet, pool: &mut ModelPool, up: DVec3, forward: DVec3| {
+            let camera = up * (radius_m + 1_000.0);
+            let cull = RiverCull::new(
+                camera,
+                view_proj(forward.as_vec3(), up.as_vec3()),
+                radius_m - 4_000.0,
+            );
+            set.update(&cull, camera, frames.is_multiple_of(1_000), pool);
+            frames += 1;
+            peak_resident = peak_resident.max(set.resident_count());
+        };
+
+        // Three great circles at 500 m per frame: about 200 times the cruise speed at 1 km
+        // (D47), so the upload share is the limit and the resident set lags behind.
+        let step_rad = 500.0 / radius_m;
+        let steps = (std::f64::consts::TAU / step_rad) as u32;
+        for (a, b) in [
+            (DVec3::X, DVec3::Y),
+            (DVec3::Y, DVec3::Z),
+            (DVec3::new(0.6, 0.0, 0.8), DVec3::new(-0.48, 0.8, 0.36)),
+        ] {
+            for i in 0..steps {
+                let angle = f64::from(i) * step_rad;
+                let up = a * angle.cos() + b * angle.sin();
+                let forward = b * angle.cos() - a * angle.sin();
+                frame(&mut set, &mut pool, up, forward);
+            }
+        }
+        // A stand over each of the densest tiles until its surroundings are resident.
+        for (_, up) in &densest {
+            let forward = up.cross(DVec3::new(0.3, 0.5, 0.81)).normalize();
+            let mut waited = 0;
+            loop {
+                frame(&mut set, &mut pool, *up, forward);
+                waited += 1;
+                if set.is_complete() {
+                    break;
+                }
+                assert!(
+                    waited < 600,
+                    "a stand did not settle within ten seconds of frames"
+                );
+            }
+            assert!(set.resident_count() > 0);
+        }
+
+        let (uploads, evictions) = set.churn();
+        println!(
+            "RIVER-RESIDENT planet_tiles={} planet_vertices={} frames={frames} uploads={uploads} \
+             evictions={evictions} peak_resident_tiles={peak_resident} peak_vertex_mb={:.2} of \
+             {:.0} peak_index_mb={:.2} of {:.0}",
+            set.tile_count(),
+            planet_vertices,
+            pool.peak[0] as f64 / 1.0e6,
+            vx_render::RIVER_VERTEX_POOL_BYTES as f64 / 1.0e6,
+            pool.peak[1] as f64 / 1.0e6,
+            vx_render::RIVER_INDEX_POOL_BYTES as f64 / 1.0e6,
+        );
+        assert_eq!(set.upload_failures(), 0);
+        assert!(
+            pool.peak[0] < vx_render::RIVER_VERTEX_POOL_BYTES / 2
+                && pool.peak[1] < vx_render::RIVER_INDEX_POOL_BYTES / 2,
+            "the resident set leaves less than half of a river pool free"
+        );
     }
 }
