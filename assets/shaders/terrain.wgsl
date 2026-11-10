@@ -205,11 +205,19 @@ struct VertexOut {
     // Position modulo the variation period: the chunk's packed phase plus the chunk local
     // position, so the pattern is the same whatever the render origin (D49).
     @location(6) world_phase_m: vec3<f32>,
-    // The coarse octave of the variation at the vertex, interpolated across the triangle: a
-    // 300 m wavelength is smooth over a triangle at the levels where the octave has not faded
-    // out (D49).
+    // The coarse octave of the variation at the vertex, interpolated across the triangle, in
+    // chunks of voxels up to `VARIATION_VERTEX_VOXEL_M`; `VARIATION_PER_PIXEL` in coarser chunks,
+    // where the fragment stage evaluates the octave (D49).
     @location(7) variation_coarse: f32,
 };
+
+// Largest voxel size whose chunks take the coarse octave per vertex. Linear interpolation of a
+// 300 m wave over a 16 m edge is off by at most (2 pi 16 / 300)^2 / 8 = 1.4 % of the octave,
+// 0.1 % of the albedo, so a level border shows no step; coarser chunks would undersample the
+// wave and step against their finer neighbours (rule 6).
+const VARIATION_VERTEX_VOXEL_M: f32 = 16.0;
+// Marks a chunk whose coarse octave is evaluated per pixel; the octave itself lies in -1 to 1.
+const VARIATION_PER_PIXEL: f32 = 2.0;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
@@ -241,7 +249,11 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
         f32((chunk.pad0 >> 21u) | ((chunk.pad1 >> 21u) << 11u)),
     );
     out.world_phase_m = local_m + phase_units * VARIATION_PHASE_UNIT_M;
-    out.variation_coarse = value_noise(out.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
+    out.variation_coarse = VARIATION_PER_PIXEL;
+    if chunk.voxel_size_m <= VARIATION_VERTEX_VOXEL_M {
+        out.variation_coarse =
+            value_noise(out.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
+    }
     var w = array<f32, 13>();
     for (var i = 0u; i < 4u; i++) {
         let id = min((v.z >> (4u * i)) & 0xfu, MAX_WEIGHTED_ID);
@@ -314,21 +326,9 @@ fn value_noise(x: vec3<f32>, cells: i32) -> f32 {
     return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
 }
 
-// Smooth value noise in -1 to 1 on the plane of the dominant axis of the unit normal `n`, with
-// `cells` lattice cells per period: the fine octave of the variation, four lattice values
-// instead of eight. The pattern steps where the dominant axis changes, which at the octave's
-// amplitude is below the albedo's own texture contrast. `x` is in cells.
-fn value_noise_plane(x: vec3<f32>, n: vec3<f32>, cells: i32) -> f32 {
-    let a = abs(n);
-    var uv = x.xz;
-    var salt = 1;
-    if a.x >= a.y && a.x >= a.z {
-        uv = x.zy;
-        salt = 2;
-    } else if a.z > a.y {
-        uv = x.xy;
-        salt = 3;
-    }
+// Smooth value noise in -1 to 1 of the plane position `uv` in cells, `cells` lattice cells per
+// period; `salt` separates the three axis planes.
+fn plane_noise(uv: vec2<f32>, salt: i32, cells: i32) -> f32 {
     let base = floor(uv);
     let f = uv - base;
     let u = f * f * (3.0 - 2.0 * f);
@@ -337,12 +337,53 @@ fn value_noise_plane(x: vec3<f32>, n: vec3<f32>, cells: i32) -> f32 {
     let x1 = next_cell(x0, cells);
     let y0 = wrap_cell(i.y, cells);
     let y1 = next_cell(y0, cells);
-    let p = mix(
+    return mix(
         mix(cell_hash(vec3<i32>(x0, y0, salt)), cell_hash(vec3<i32>(x1, y0, salt)), u.x),
         mix(cell_hash(vec3<i32>(x0, y1, salt)), cell_hash(vec3<i32>(x1, y1, salt)), u.x),
         u.y,
     );
-    return p;
+}
+
+// The plane position and salt of axis `axis` (0 x, 1 y, 2 z) for `plane_noise`.
+fn plane_uv(x: vec3<f32>, axis: u32) -> vec2<f32> {
+    if axis == 0u {
+        return x.zy;
+    }
+    if axis == 1u {
+        return x.xz;
+    }
+    return x.xy;
+}
+
+// Width of the band of the normal's two largest components in which the fine octave blends the
+// two planes, so the pattern has no line where the dominant axis changes (rule 6).
+const VARIATION_PLANE_BAND: f32 = 0.1;
+
+// Smooth value noise in -1 to 1 on the plane of the dominant axis of the unit normal `n`, with
+// `cells` lattice cells per period: the fine octave of the variation, four lattice values
+// instead of eight. Where the two largest components of `n` are within `VARIATION_PLANE_BAND`
+// the second plane is evaluated too and the two blend to equal shares at the switch. `x` is in
+// cells.
+fn value_noise_plane(x: vec3<f32>, n: vec3<f32>, cells: i32) -> f32 {
+    let a = abs(n);
+    var first = 1u;
+    var second = 2u;
+    if a.x >= a.y && a.x >= a.z {
+        first = 0u;
+        second = select(2u, 1u, a.y >= a.z);
+    } else if a.z > a.y {
+        first = 2u;
+        second = select(1u, 0u, a.x >= a.y);
+    } else {
+        second = select(2u, 0u, a.x >= a.z);
+    }
+    let p = plane_noise(plane_uv(x, first), i32(first) + 1, cells);
+    let lead = a[first] - a[second];
+    if lead >= VARIATION_PLANE_BAND {
+        return p;
+    }
+    let q = plane_noise(plane_uv(x, second), i32(second) + 1, cells);
+    return mix(q, p, 0.5 + 0.5 * lead / VARIATION_PLANE_BAND);
 }
 
 fn roughness_of(id: u32) -> f32 {
@@ -402,7 +443,11 @@ fn fs_main(in: VertexOut) -> GBuffer {
         let footprint_m = max(length(dx), length(dy)) * frame.camera_offset_m.w;
         let fade_coarse = 1.0 - smoothstep(0.25 * VARIATION_COARSE_M, VARIATION_COARSE_M, footprint_m);
         let fade_fine = 1.0 - smoothstep(0.25 * VARIATION_FINE_M, VARIATION_FINE_M, footprint_m);
-        let s = in.variation_coarse * fade_coarse;
+        var s = in.variation_coarse;
+        if s > 1.5 {
+            s = value_noise(in.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
+        }
+        s *= fade_coarse;
         var m = 0.0;
         if fade_fine > 0.0 {
             m = value_noise_plane(in.world_phase_m / VARIATION_FINE_M, n, VARIATION_FINE_CELLS) * fade_fine;

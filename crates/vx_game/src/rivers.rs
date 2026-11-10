@@ -38,6 +38,11 @@ pub const RIVER_EVICT_DISTANCE_M: f64 = RIVER_RESIDENT_DISTANCE_M + 8_000.0;
 const _: () = assert!(RIVER_DRAW_DISTANCE_M < RIVER_RESIDENT_DISTANCE_M);
 const _: () = assert!(RIVER_RESIDENT_DISTANCE_M < RIVER_EVICT_DISTANCE_M);
 
+/// Updates after which a tile the pools refused is tried again without an eviction: about ten
+/// seconds of frames, so a tile refused for want of one large enough free range does not stay
+/// without water while the camera stands still.
+const REFUSED_RETRY_UPDATES: u64 = 600;
+
 /// River strip bytes uploaded per frame while tiles stream in: a quarter of the frame's upload
 /// budget, so chunk uploads keep the rest (rule 4).
 pub const RIVER_UPLOAD_BYTES_PER_FRAME: usize = Budgets::UPLOAD_BYTES_PER_FRAME / 4;
@@ -149,9 +154,10 @@ struct Tile {
     /// The mesh on the GPU while the tile is resident.
     handle: Option<RiverMeshHandle>,
     visible: bool,
-    /// The value of [`RiverSet::evictions`] when the pools last refused the tile: it is tried
-    /// again only after an eviction has freed space.
-    refused_at: Option<u64>,
+    /// The values of [`RiverSet::evictions`] and [`RiverSet::updates`] when the pools last
+    /// refused the tile: it is tried again after an eviction has freed space, or after
+    /// [`REFUSED_RETRY_UPDATES`] (a refusal from fragmentation with nothing to evict).
+    refused_at: Option<(u64, u64)>,
 }
 
 impl Tile {
@@ -170,6 +176,8 @@ pub struct RiverSet {
     resident_vertices: usize,
     uploads: u64,
     evictions: u64,
+    /// Calls of [`RiverSet::update`].
+    updates: u64,
     upload_failures: usize,
     /// Tiles in range that the last update left for a later frame.
     backlog: usize,
@@ -214,12 +222,15 @@ impl RiverSet {
         pool: &mut impl RiverPool,
     ) {
         profiling::scope!("rivers");
+        self.updates += 1;
         self.wanted.clear();
         for (index, tile) in self.tiles.iter_mut().enumerate() {
             let distance_m = cull.distance_m(tile.mesh.origin_m, tile.mesh.radius_m);
             let Some(handle) = tile.handle else {
-                if distance_m < RIVER_RESIDENT_DISTANCE_M && tile.refused_at != Some(self.evictions)
-                {
+                let waits = tile.refused_at.is_some_and(|(evictions, update)| {
+                    evictions == self.evictions && self.updates - update < REFUSED_RETRY_UPDATES
+                });
+                if distance_m < RIVER_RESIDENT_DISTANCE_M && !waits {
                     self.wanted.push((distance_m, index as u32));
                 }
                 continue;
@@ -279,7 +290,7 @@ impl RiverSet {
                     self.uploads += 1;
                 }
                 Err(e) => {
-                    tile.refused_at = Some(self.evictions);
+                    tile.refused_at = Some((self.evictions, self.updates));
                     self.upload_failures += 1;
                     if self.upload_failures == 1 {
                         tracing::error!(
@@ -794,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_tile_is_counted_once_and_retried_after_an_eviction() {
+    fn a_refused_tile_is_retried_after_an_eviction_or_an_interval() {
         // A pool that holds one tile: the nearer tile goes in, the other is refused once and
         // not tried again until the first leaves.
         let near = tile(DVec3::new(1.0, 0.0, 0.0), 1_000.0, 99);
@@ -816,12 +827,17 @@ mod tests {
             set.is_complete(),
             "a refused tile does not hold the automation back"
         );
+        // Standing still, the refused tile is tried again once per retry interval.
+        for _ in 0..REFUSED_RETRY_UPDATES {
+            set.update(&cull, camera, false, &mut pool);
+        }
+        assert_eq!((set.resident_count(), set.upload_failures()), (1, 2));
 
         // Past the second tile the first is evicted and the second fits.
         let (cull, camera) = equator_cull(0.06 + 0.06, 0.0);
         set.update(&cull, camera, false, &mut pool);
         set.update(&cull, camera, false, &mut pool);
-        assert_eq!((set.resident_count(), set.upload_failures()), (1, 1));
+        assert_eq!((set.resident_count(), set.upload_failures()), (1, 2));
         assert!(set.tiles[1].handle.is_some());
     }
 
