@@ -2648,6 +2648,7 @@ mod tests {
                 crate::ChunkPlacement {
                     offset_m: Vec3::new(-1024.0, -30.0, -2048.0),
                     texture_phase_m: Vec3::ZERO,
+                    variation_phase_m: Vec3::ZERO,
                     voxel_size_m: 64.0,
                     transition_mask: 0,
                     visible: true,

@@ -1360,6 +1360,7 @@ impl Running {
                 self.renderer
                     .set_post_params(&self.exposure.post_params(&config.lighting));
                 self.renderer.set_ao_params(&config.lighting);
+                self.renderer.set_surface_params(&config.lighting);
                 if old.planet().atmosphere != planet.atmosphere {
                     self.renderer
                         .set_atmosphere(&planet.atmosphere, planet.radius_m());
@@ -1377,6 +1378,7 @@ impl Running {
         self.renderer
             .set_post_params(&self.exposure.post_params(&config.lighting));
         self.renderer.set_ao_params(&config.lighting);
+        self.renderer.set_surface_params(&config.lighting);
         self.renderer.set_water_level_map(&water_map);
         let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);
         if !self.camera_placed {

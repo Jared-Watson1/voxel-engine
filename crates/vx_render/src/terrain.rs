@@ -111,7 +111,9 @@ pub(crate) struct ChunkEntry {
     pub voxel_size_m: f32,
     /// [`FLAG_VISIBLE`] and the transition mask at [`CHUNK_MASK_SHIFT`].
     pub flags: u32,
-    pub padding: [u32; 2],
+    /// The chunk origin modulo [`crate::VARIATION_PERIOD_M`] packed by
+    /// [`crate::pack_variation_phase`].
+    pub variation_phase: [u32; 2],
 }
 
 const _: () = assert!(size_of::<ChunkEntry>() == 64);
@@ -137,7 +139,7 @@ impl ChunkEntry {
             transition_counts: [t[0] | t[1] << 16, t[2] | t[3] << 16, t[4] | t[5] << 16],
             voxel_size_m: placement.voxel_size_m,
             flags: visible | u32::from(placement.transition_mask & 0x3f) << CHUNK_MASK_SHIFT,
-            padding: [0; 2],
+            variation_phase: crate::pack_variation_phase(placement.variation_phase_m),
         }
     }
 }
@@ -427,6 +429,10 @@ impl TerrainPass {
             self.is_dirty[i] = true;
             self.dirty.push(slot);
         }
+    }
+
+    pub(crate) fn set_surface_look(&mut self, queue: &wgpu::Queue, variation: f32, bump: f32) {
+        self.materials.set_surface_look(queue, variation, bump);
     }
 
     pub(crate) fn set_material_textures(

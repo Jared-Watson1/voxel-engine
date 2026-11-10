@@ -446,6 +446,7 @@ fn chunks_are_identical_across_samplers_threads_orders_and_cache_states() {
 /// the shape noise scales with the atlas roughness, rivers carve and the materials follow the
 /// atlas climate (D32, D34), on the 64 cell placeholder atlas of seed 1. Re-pinned again by the
 /// lead at the merge: A2's placeholder climate, the tuned climate defaults and eight octaves.
+/// Re-pinned 2026-11-09 by M4.5 workstream M (D49): the detail noise scales with the slope.
 #[test]
 fn golden_checksum_at_the_defaults() {
     let s = sampler();
@@ -462,7 +463,7 @@ fn golden_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_CHECKSUM: u64 = 0x90ab_7b55_469a_9c10;
+const GOLDEN_CHECKSUM: u64 = 0xc098_4d50_f5d1_8ffc;
 
 /// Walks a radial line away from the surface in steps of half a chunk until three keys in a row
 /// are classified `class`, checking every such key's fill is uniform; returns the keys visited.
@@ -1651,4 +1652,150 @@ fn the_real_atlas_rivers_carve_exactly() {
     );
     assert!(vertices > 100, "{vertices}");
     assert_eq!(buried, 0, "strip vertices buried in the ground");
+}
+
+/// A sampler of the test planet with surface variation parameters (D49) changed.
+fn variation_sampler(patch_share: f64, patch_wavelength_m: f64, strata_m: f64) -> PlanetSampler {
+    variation_sampler_with_rock_slope(patch_share, patch_wavelength_m, strata_m, 0.6)
+}
+
+fn variation_sampler_with_rock_slope(
+    patch_share: f64,
+    patch_wavelength_m: f64,
+    strata_m: f64,
+    rock_slope: f64,
+) -> PlanetSampler {
+    let mut params = test_params();
+    params.terrain.rock_slope = rock_slope;
+    params.terrain.patch_share = patch_share;
+    params.terrain.patch_wavelength_m = patch_wavelength_m;
+    params.terrain.strata_m = strata_m;
+    new_sampler(SEED, &params, BASE_VOXEL_M)
+}
+
+/// Counts of the surface materials of 40,000 directions whose level 0 grid slope lies between
+/// the moderate and the rock slope, and the first direction of each of soil and rock found.
+fn moderate_slope_materials(s: &PlanetSampler) -> ([usize; Material::COUNT], usize) {
+    let mut counts = [0usize; Material::COUNT];
+    let mut moderate = 0;
+    let rock = s.params().terrain.rock_slope;
+    for k in 0..40_000 {
+        let (m, _, slope) = s.surface_material_at(0, direction(300_000 + k));
+        if slope > 0.5 * rock && slope < rock {
+            counts[usize::from(m.0)] += 1;
+            moderate += 1;
+        }
+    }
+    (counts, moderate)
+}
+
+/// Soil and rock patches appear in the surface layer on moderate slopes at the default patch
+/// parameters and vanish with `patch_share` 0 (D49): soil never forms the surface layer otherwise,
+/// and rock only on steep slopes and under water. The 64 cell test atlas has few slopes over the
+/// default 0.3 moderate slope, so `rock_slope` is lowered to 0.12 (a supported value) to make
+/// moderate slopes common.
+#[test]
+fn patches_appear_on_moderate_slopes_and_vanish_without_a_share() {
+    let (with, moderate) =
+        moderate_slope_materials(&variation_sampler_with_rock_slope(0.35, 60.0, 12.0, 0.12));
+    let (without, moderate_off) =
+        moderate_slope_materials(&variation_sampler_with_rock_slope(0.0, 60.0, 12.0, 0.12));
+    let soil = usize::from(Material::SOIL.0);
+    let rock = usize::from(Material::ROCK.0);
+    let gravel = usize::from(Material::GRAVEL.0);
+    println!(
+        "moderate slope samples {moderate}: soil {}, rock {}, gravel {} (no share: soil {}, rock {}, gravel {})",
+        with[soil], with[rock], with[gravel], without[soil], without[rock], without[gravel]
+    );
+    assert!(moderate > 100 && moderate == moderate_off, "{moderate}");
+    assert!(
+        with[soil] > 0 && with[rock] > 0,
+        "no patches at the defaults"
+    );
+    assert_eq!(without[soil], 0);
+    assert!(without[rock] <= with[rock]);
+    assert!(with[gravel] >= without[gravel]);
+}
+
+/// The slope scaled detail never exceeds the atlas scale's bound of 1 or the amplitude, so the
+/// shell and the thresholds hold, at the defaults and at both ends of `strata_m`,
+/// `patch_share` and `patch_wavelength_m` (D49); the scale is lower on flat ground than on steep
+/// slopes.
+#[test]
+fn detail_scale_never_exceeds_one_at_the_ends_of_the_ranges() {
+    use vx_core::TerrainParams;
+    for (share, wavelength, strata) in [
+        (0.35, 60.0, 12.0),
+        (0.0, *TerrainParams::PATCH_WAVELENGTH_RANGE_M.start(), 0.0),
+        (
+            0.9,
+            *TerrainParams::PATCH_WAVELENGTH_RANGE_M.end(),
+            *TerrainParams::STRATA_RANGE_M.end(),
+        ),
+        (0.9, 60.0, 0.5),
+    ] {
+        let s = variation_sampler(share, wavelength, strata);
+        let rock = s.params().terrain.rock_slope;
+        let (mut flat_max, mut steep_min) = (0.0f64, f64::MAX);
+        let mut steep_seen = 0;
+        for k in 0..6_000 {
+            let dir = direction(500_000 + k);
+            let (_, _, slope) = s.surface_material_at(0, dir);
+            for height in [0.0, 37.3] {
+                let p = dir * (s.radius_m() + s.grid_height_m(0, dir) + height);
+                let (scale, term, atlas) = s.detail_shares_at(0, p);
+                assert!(
+                    (0.0..=1.0).contains(&scale) && (0.0..=1.0).contains(&term),
+                    "{share} {wavelength} {strata}: {scale} {term}"
+                );
+                assert!(term <= scale * (1.0 + 1e-12));
+                if slope < 0.5 * rock {
+                    flat_max = flat_max.max(scale / atlas);
+                }
+                if slope > rock {
+                    steep_seen += 1;
+                    steep_min = steep_min.min(scale / atlas);
+                }
+            }
+        }
+        assert!(
+            flat_max <= 0.35 + 1e-9,
+            "flat ground keeps 0.35: {flat_max}"
+        );
+        if steep_seen > 0 {
+            assert!(steep_min >= 1.0 - 1e-9, "steep rock keeps all: {steep_min}");
+        }
+    }
+}
+
+/// `fill_chunk` equals `sample` on chunks of moderate slopes at both ends of `patch_wavelength_m`
+/// (the patch noise is one function of the position in both paths, D49).
+#[test]
+fn patch_wavelength_ends_keep_fills_equal_to_samples() {
+    use vx_core::TerrainParams;
+    for wavelength in [
+        *TerrainParams::PATCH_WAVELENGTH_RANGE_M.start(),
+        *TerrainParams::PATCH_WAVELENGTH_RANGE_M.end(),
+    ] {
+        let s = variation_sampler(0.9, wavelength, 12.0);
+        let rock = s.params().terrain.rock_slope;
+        let mut checked = 0;
+        for k in 0..20_000 {
+            let dir = direction(900_000 + k);
+            let (_, _, slope) = s.surface_material_at(0, dir);
+            if slope > 0.55 * rock && slope < 0.95 * rock {
+                let key = surface_key(&s, dir, 0);
+                assert_same(
+                    fast_fill(&s, key).samples(),
+                    slow_fill(&s, key).samples(),
+                    &format!("wavelength {wavelength}"),
+                );
+                checked += 1;
+                if checked == 2 {
+                    break;
+                }
+            }
+        }
+        assert!(checked > 0, "no moderate slope found");
+    }
 }

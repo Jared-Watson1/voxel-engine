@@ -365,6 +365,7 @@ fn a_caster_beyond_the_near_plane_still_shadows() {
                 crate::ChunkPlacement {
                     offset_m: Vec3::new(95.0, 0.0, -10.0),
                     texture_phase_m: Vec3::ZERO,
+                    variation_phase_m: Vec3::ZERO,
                     voxel_size_m: 2.0,
                     transition_mask: 0,
                     visible: true,

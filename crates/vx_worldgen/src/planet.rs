@@ -77,6 +77,17 @@ const NODE_SEGMENTS: usize = 8;
 /// rock in deserts (D34).
 const MODERATE_SLOPE_SHARE: f64 = 0.5;
 
+/// Share of the atlas detail amplitude kept on flat ground; it rises to 1 on steep rock (D49).
+const DETAIL_FLAT_SHARE: f64 = 0.35;
+/// Floor of the strata multiplier of the detail on steep rock (D49).
+const STRATA_FLOOR: f64 = 0.6;
+/// Patch value above which a moderate slope shows soil; rock lies `PATCH_ROCK_STEP` higher (D49).
+const PATCH_ROCK_STEP: f64 = 0.25;
+/// Slopes from this share of `rock_slope` up to it show gravel where the patch value exceeds
+/// `GRAVEL_PATCH_ABOVE` (D49).
+const GRAVEL_SLOPE_SHARE: f64 = 0.85;
+const GRAVEL_PATCH_ABOVE: f64 = 0.3;
+
 /// Water deeper than this share of `AtlasParams::ocean_depth_m` has a basalt floor; shallower
 /// water, below the sandy shore, a mud floor (D34).
 const SHELF_DEPTH_SHARE: f64 = 0.05;
@@ -155,7 +166,9 @@ pub struct PlanetSampler {
     /// Absolute slack for floating point rounding in the bounds (the f32 pyramid included).
     slack_m: f64,
     rock_depth_m: f64,
+    rock_slope: f64,
     rock_slope_sq: f64,
+    moderate_slope: f64,
     moderate_slope_sq: f64,
     lapse_c_per_m: f64,
     shelf_depth_m: f64,
@@ -886,7 +899,9 @@ impl PlanetSampler {
             atlas_hi_m,
             slack_m,
             rock_depth_m: terrain.grass_depth_m.max(terrain.soil_depth_m),
+            rock_slope: terrain.rock_slope,
             rock_slope_sq: terrain.rock_slope * terrain.rock_slope,
+            moderate_slope: moderate,
             moderate_slope_sq: moderate * moderate,
             lapse_c_per_m: params.atlas.lapse_rate_c_per_km * 1e-3,
             shelf_depth_m: SHELF_DEPTH_SHARE * params.atlas.ocean_depth_m,
@@ -1053,14 +1068,14 @@ impl PlanetSampler {
             self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
         let distance_m = if lv.detail {
-            e.detail_scale = self.detail_scale(&e.point, &mut memo);
-            e.base_m + self.noise.detail(p) * e.detail_scale
+            e.detail_scale = self.detail_scale(&e, &mut memo);
+            e.base_m + self.detail_term(&e, p, self.noise.detail(p))
         } else {
             e.base_m
         };
         (
             distance_m,
-            self.material(&e, Self::depth_m(&lv, distance_m), &mut memo),
+            self.material(&e, p, Self::depth_m(&lv, distance_m), &mut memo),
         )
     }
 
@@ -1457,11 +1472,43 @@ impl PlanetSampler {
         }
     }
 
-    /// The detail noise's share of its full amplitude at an atlas point.
+    /// The detail noise's share of its full amplitude at a sample: the atlas share at its point
+    /// times the slope scale, from `DETAIL_FLAT_SHARE` on gentle ground to 1 on steep rock (D49).
     #[inline(always)]
-    fn detail_scale(&self, p: &AtlasPoint, memo: &mut ClimateMemo) -> f64 {
-        let cell = memo.cell(self, p);
-        dot4(&p.weights(), &cell.detail_scale)
+    fn detail_scale(&self, e: &Evaluated, memo: &mut ClimateMemo) -> f64 {
+        let cell = memo.cell(self, &e.point);
+        let atlas = dot4(&e.point.weights(), &cell.detail_scale);
+        let span = self.rock_slope - self.moderate_slope;
+        let t = if span > 0.0 {
+            ((e.slope_sq.sqrt() - self.moderate_slope) / span).clamp(0.0, 1.0)
+        } else {
+            f64::from(u8::from(e.slope_sq > self.rock_slope_sq))
+        };
+        atlas * (DETAIL_FLAT_SHARE + (1.0 - DETAIL_FLAT_SHARE) * (t * t * (3.0 - 2.0 * t)))
+    }
+
+    /// The detail noise value `detail` at `p` scaled to the sample: by the slope scaled atlas
+    /// share, and on steep rock by the strata multiplier. Never larger in magnitude than
+    /// `detail * e.detail_scale`, so the amplitude bounds hold.
+    #[inline(always)]
+    fn detail_term(&self, e: &Evaluated, p: DVec3, detail: f64) -> f64 {
+        let v = detail * e.detail_scale;
+        let period = self.params.terrain.strata_m;
+        if period > 0.0 && e.slope_sq > self.rock_slope_sq {
+            v * self.strata_multiplier(length_sq(p).sqrt(), period)
+        } else {
+            v
+        }
+    }
+
+    /// `STRATA_FLOOR + (1 - STRATA_FLOOR) * strata(r)` where `strata` is a smooth periodic wave
+    /// of the radial height (1 at the ledges, 0 half a period between), built from a triangle
+    /// wave and a smoothstep because the cosine is platform dependent (D13).
+    #[inline(always)]
+    fn strata_multiplier(&self, r: f64, period_m: f64) -> f64 {
+        let f = r / period_m;
+        let t = ((f - f.floor()) * 2.0 - 1.0).abs();
+        STRATA_FLOOR + (1.0 - STRATA_FLOOR) * (t * t * (3.0 - 2.0 * t))
     }
 
     /// Depth below the true surface at which the material layers are read: the signed distance
@@ -1474,10 +1521,10 @@ impl PlanetSampler {
     /// Material of a solid sample `depth_m` below the true surface: the surface layer down to
     /// `grass_depth_m`, soil down to `soil_depth_m`, rock below.
     #[inline(always)]
-    fn material(&self, e: &Evaluated, depth_m: f64, memo: &mut ClimateMemo) -> Material {
+    fn material(&self, e: &Evaluated, p: DVec3, depth_m: f64, memo: &mut ClimateMemo) -> Material {
         let t = &self.params.terrain;
         if depth_m < t.grass_depth_m {
-            self.surface_material(e, memo)
+            self.surface_material(e, p, memo)
         } else if depth_m < t.soil_depth_m {
             Material::SOIL
         } else {
@@ -1490,7 +1537,7 @@ impl PlanetSampler {
     /// shallows are ice); rock on slopes over `rock_slope` everywhere; snow where the
     /// temperature at the surface's height is under the snow temperature; sand within
     /// `beach_height_m` above standing water; otherwise the biome of the interpolated climate.
-    fn surface_material(&self, e: &Evaluated, memo: &mut ClimateMemo) -> Material {
+    fn surface_material(&self, e: &Evaluated, p: DVec3, memo: &mut ClimateMemo) -> Material {
         let t = &self.params.terrain;
         let snow_c = self.params.atlas.snow_temperature_c;
         let climate = self.climate_of(&e.point, memo);
@@ -1530,6 +1577,29 @@ impl PlanetSampler {
             return Material::SAND;
         }
         let moderate = e.slope_sq > self.moderate_slope_sq;
+        if moderate && t.patch_share > 0.0 {
+            // Soil and rock patches break up the biome colour on moderate slopes (D49). The
+            // patch noise is evaluated here only, once per sample, in `sample` and `fill_box`
+            // alike.
+            let slope = e.slope_sq.sqrt();
+            let span = self.rock_slope - self.moderate_slope;
+            let slope_share = if span > 0.0 {
+                ((slope - self.moderate_slope) / span).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let patch = self.noise.patch(p);
+            let threshold = 1.0 - t.patch_share * (0.5 + 0.5 * slope_share);
+            if patch > threshold + PATCH_ROCK_STEP {
+                return Material::ROCK;
+            }
+            if patch > threshold {
+                return Material::SOIL;
+            }
+            if slope >= GRAVEL_SLOPE_SHARE * self.rock_slope && patch > GRAVEL_PATCH_ABOVE {
+                return Material::GRAVEL;
+            }
+        }
         land_surface_material(
             land_biome(temperature, lift_c, climate.moisture(), snow_c),
             moderate,
@@ -2273,8 +2343,14 @@ impl PlanetSampler {
         let details = self.noise.detail_lanes(ps);
         for l in 0..pending.count {
             let e = pending.evaluated[l];
-            out[pending.indices[l]] =
-                self.quantise(lv, &e, e.base_m + details[l] * e.detail_scale, memo);
+            let p = pending.positions[l];
+            out[pending.indices[l]] = self.quantise(
+                lv,
+                &e,
+                p,
+                e.base_m + self.detail_term(&e, p, details[l]),
+                memo,
+            );
         }
         pending.count = 0;
     }
@@ -2285,12 +2361,13 @@ impl PlanetSampler {
         &self,
         lv: &Level,
         e: &Evaluated,
+        p: DVec3,
         distance_m: f64,
         memo: &mut ClimateMemo,
     ) -> Voxel {
         let distance = Voxel::quantise_distance(distance_m * lv.inv_voxel);
         let material = if distance < 0 {
-            self.material(e, Self::depth_m(lv, distance_m), memo)
+            self.material(e, p, Self::depth_m(lv, distance_m), memo)
         } else {
             Material::AIR
         };
@@ -2328,7 +2405,7 @@ impl PlanetSampler {
         }
         let mut e = self.finish(lv, r_sq, &at, &patch);
         if lv.detail {
-            e.detail_scale = self.detail_scale(&e.point, memo);
+            e.detail_scale = self.detail_scale(&e, memo);
             let amplitude = lv.detail_amplitude_m * e.detail_scale;
             if e.base_m - amplitude > lv.skip_m {
                 return Sampled::Done(Voxel::AIR);
@@ -2340,7 +2417,7 @@ impl PlanetSampler {
             // Within the layer depths the detail noise decides the layer, saturated or not.
             Sampled::NeedsDetail(e)
         } else {
-            Sampled::Done(self.quantise(lv, &e, e.base_m, memo))
+            Sampled::Done(self.quantise(lv, &e, p, e.base_m, memo))
         }
     }
 
@@ -2385,8 +2462,29 @@ impl PlanetSampler {
         let e = self.evaluate(&lv, dir * self.radius_m, &mut |face, i, j| {
             self.stencil_from_cache(&lv, face, i, j, &mut carve)
         });
-        let m = self.surface_material(&e, &mut ClimateMemo::new(2));
+        let m = self.surface_material(&e, dir * self.radius_m, &mut ClimateMemo::new(2));
         (m, e.h_m, e.slope_sq.sqrt())
+    }
+
+    /// The detail noise's share of its amplitude at `p` on level `level`: the sample's detail
+    /// scale, the magnitude of [`PlanetSampler::detail_term`] for a full amplitude detail value
+    /// over the amplitude (both within 0 to 1) and the atlas share alone (D49).
+    #[cfg(test)]
+    pub(crate) fn detail_shares_at(&self, level: u8, p: DVec3) -> (f64, f64, f64) {
+        let lv = self.level(level);
+        let mut carve = CarveMemo::default();
+        let mut e = self.evaluate(&lv, p, &mut |face, i, j| {
+            self.stencil_from_cache(&lv, face, i, j, &mut carve)
+        });
+        let mut memo = ClimateMemo::new(2);
+        e.detail_scale = self.detail_scale(&e, &mut memo);
+        let atlas = dot4(&e.point.weights(), &memo.cell(self, &e.point).detail_scale);
+        let full = self.noise.detail_amplitude_m();
+        (
+            e.detail_scale,
+            self.detail_term(&e, p, full).abs() / full,
+            atlas,
+        )
     }
 
     /// The biome of the per sample table at the level's grid surface along `dir`, as land.

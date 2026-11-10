@@ -206,6 +206,23 @@ pub struct MeshUpload<'a> {
     pub transition_index_counts: [u32; 6],
 }
 
+/// Period in metres of the albedo variation noise of the terrain pass (D49): 100 cells of the
+/// 300 m octave and 1,000 cells of the 30 m octave, so the pattern repeats seamlessly and a chunk
+/// needs only its origin modulo this length.
+pub const VARIATION_PERIOD_M: f64 = 30_000.0;
+
+/// Packs a chunk's origin modulo [`VARIATION_PERIOD_M`] into two words: three 21 bit fractions of
+/// the period (x in the low bits of word 0, y of word 1, z split with its low 11 bits above x and
+/// its high 10 bits above y). Rounding to the nearest unit moves a position by at most 0.8 cm,
+/// far below the 30 m noise wavelength.
+pub fn pack_variation_phase(phase_m: Vec3) -> [u32; 2] {
+    const UNITS: f64 = (1u32 << 21) as f64;
+    let unit =
+        |v: f32| ((f64::from(v) / VARIATION_PERIOD_M * UNITS).round() as u32).min((1 << 21) - 1);
+    let (x, y, z) = (unit(phase_m.x), unit(phase_m.y), unit(phase_m.z));
+    [x | (z & 0x7ff) << 21, y | (z >> 11) << 21]
+}
+
 /// Where and how a resident chunk draws (D23). Written into the chunk table at upload and again
 /// only when it changes: on a rebase of the render origin, a transition mask change or a
 /// visibility change.
@@ -216,6 +233,9 @@ pub struct ChunkPlacement {
     /// Chunk origin modulo [`MATERIAL_TILE_M`] along each axis (0 to the tile length), computed in
     /// f64 by the caller, so texture coordinates do not depend on the camera or the origin.
     pub texture_phase_m: Vec3,
+    /// Chunk origin modulo [`VARIATION_PERIOD_M`] along each axis (0 to the period), computed in
+    /// f64 by the caller, so the albedo variation (D49) does not depend on the render origin.
+    pub variation_phase_m: Vec3,
     /// Sample spacing of the chunk's level; scales the packed positions.
     pub voxel_size_m: f32,
     /// Bit `face` set when the neighbour across that face is drawn one level finer: the vertex
@@ -894,6 +914,17 @@ impl Renderer {
         self.passes.post.set_params(lighting);
     }
 
+    /// Takes the surface fields of the lighting parameters (D49): `albedo_variation` and
+    /// `detail_normal_strength`, validated by [`LightingParams::validate`]. Both 0 until called,
+    /// which draws the terrain as in M4.
+    pub fn set_surface_params(&mut self, lighting: &LightingParams) {
+        self.passes.terrain.set_surface_look(
+            &self.queue,
+            lighting.albedo_variation as f32,
+            lighting.detail_normal_strength as f32,
+        );
+    }
+
     /// Takes the ambient occlusion fields of the lighting parameters (D40): `ao_radius_m` and
     /// `ao_fade_m`, validated by [`LightingParams::validate`]. [`LightingParams::default`] until
     /// called.
@@ -1548,6 +1579,25 @@ impl FrameTargets {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_variation_phase_packs_into_three_21_bit_fractions() {
+        let unit = VARIATION_PERIOD_M / f64::from(1u32 << 21);
+        for phase in [
+            Vec3::ZERO,
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::new(29_999.9, 15_000.0, 7_654.3),
+            Vec3::new(123.0, 29_999.99, 20_000.0),
+        ] {
+            let [a, b] = pack_variation_phase(phase);
+            let x = f64::from(a & 0x1f_ffff) * unit;
+            let y = f64::from(b & 0x1f_ffff) * unit;
+            let z = f64::from((a >> 21) | (b >> 21) << 11) * unit;
+            for (got, want) in [(x, phase.x), (y, phase.y), (z, phase.z)] {
+                assert!((got - f64::from(want)).abs() <= unit, "{got} {want}");
+            }
+        }
+    }
+
     use super::*;
     use crate::atmosphere::tests::{frame_input, headless_device};
     use vx_core::VertexAttributes;
@@ -1631,6 +1681,7 @@ mod tests {
                 ChunkPlacement {
                     offset_m: Vec3::new(-16.0, -16.0, -60.0),
                     texture_phase_m: Vec3::ZERO,
+                    variation_phase_m: Vec3::ZERO,
                     voxel_size_m: 1.0,
                     transition_mask: 0,
                     visible: true,

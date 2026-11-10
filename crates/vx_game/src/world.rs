@@ -17,7 +17,9 @@ use vx_core::{
     AtmosphereParams, Budgets, CHUNK_SIZE, CancelToken, JobSystem, LightingParams, PlanetParams,
     Priority, Stage, StageStats, WorldConfig, WorldPos,
 };
-use vx_render::{ChunkPlacement, MATERIAL_TILE_M, MeshHandle, MeshUpload, Renderer};
+use vx_render::{
+    ChunkPlacement, MATERIAL_TILE_M, MeshHandle, MeshUpload, Renderer, VARIATION_PERIOD_M,
+};
 use vx_voxel::{
     Brush, BrushShape, Chunk, ChunkKey, ChunkStore, DISTANCE_UNITS_PER_VOXEL, Face, LodParams,
     LodStats, LodTree, PackedMesh, Voxel, transition_slab,
@@ -387,9 +389,15 @@ impl World {
     fn placement(&self, key: ChunkKey, node: &Node) -> ChunkPlacement {
         let origin = key.origin_m(self.config.voxel_size_m);
         let phase = origin.map(|v| v.rem_euclid(MATERIAL_TILE_M));
+        let variation = origin.map(|v| v.rem_euclid(VARIATION_PERIOD_M));
         ChunkPlacement {
             offset_m: chunk_offset_m(key, self.origin, self.config.voxel_size_m),
             texture_phase_m: Vec3::new(phase.x as f32, phase.y as f32, phase.z as f32),
+            variation_phase_m: Vec3::new(
+                variation.x as f32,
+                variation.y as f32,
+                variation.z as f32,
+            ),
             voxel_size_m: key.voxel_size_m(self.config.voxel_size_m) as f32,
             transition_mask: node.mask,
             visible: node.visible,

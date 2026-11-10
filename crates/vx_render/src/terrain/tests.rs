@@ -72,6 +72,7 @@ fn placement(offset_m: Vec3) -> ChunkPlacement {
     ChunkPlacement {
         offset_m,
         texture_phase_m: Vec3::ZERO,
+        variation_phase_m: Vec3::ZERO,
         voxel_size_m: 1.0,
         transition_mask: 0,
         visible: true,
@@ -201,6 +202,7 @@ fn chunk_entry_packs_counts_mask_and_visibility() {
         placement: ChunkPlacement {
             offset_m: Vec3::new(1.0, 2.0, 3.0),
             texture_phase_m: Vec3::new(0.5, 1.5, 2.5),
+            variation_phase_m: Vec3::ZERO,
             voxel_size_m: 8.0,
             transition_mask: 0b10_0101,
             visible: true,
@@ -690,6 +692,7 @@ fn cull_and_compact_mixed_levels_masks_and_hidden_chunks() {
                 ChunkPlacement {
                     offset_m: min + camera,
                     texture_phase_m: Vec3::ZERO,
+                    variation_phase_m: Vec3::ZERO,
                     voxel_size_m,
                     transition_mask: mask,
                     visible,

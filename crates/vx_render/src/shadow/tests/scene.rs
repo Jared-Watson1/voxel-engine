@@ -315,6 +315,7 @@ impl Terrain {
                     ChunkPlacement {
                         offset_m: DVec3::new(leaf.x0, leaf.y0, leaf.z0).as_vec3(),
                         texture_phase_m: Vec3::ZERO,
+                        variation_phase_m: Vec3::ZERO,
                         voxel_size_m: voxel(leaf.level) as f32,
                         transition_mask: 0,
                         visible: true,

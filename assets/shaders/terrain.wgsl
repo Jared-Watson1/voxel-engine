@@ -59,6 +59,12 @@ struct ChunkEntry {
 // `MaterialTextures::roughness` (`vx_worldgen::material_roughness`).
 struct Materials {
     roughness: array<vec4<f32>, 4>,
+    // LightingParams::albedo_variation: strength of the macro variation of the ground albedo
+    // (D49); 0 skips it.
+    variation: f32,
+    // LightingParams::detail_normal_strength: weight of the bump the cavity adds to the normal
+    // (D49); 0 skips it.
+    detail_normal: f32,
 };
 
 // RGB: albedo. A: openness, 1 on open surface and lower in the small scale hollows the
@@ -73,6 +79,18 @@ const CHUNK_MASK_SHIFT: u32 = 8u;
 // 15 are free (D34); a vertex carrying one blends it as id 12, the layer the texture lookup clamps
 // it to anyway.
 const MAX_WEIGHTED_ID: u32 = 12u;
+// Bit `id` set for the ground materials the macro variation tints (D49): soil 2, grass 3, sand 4,
+// gravel 7, dry grass 9 and tundra 10.
+const GROUND_MASK: u32 = 1692u;
+// Metres of one cell of the two value noise octaves of the variation and the cells per period of
+// the world: vx_render::VARIATION_PERIOD_M (30,000 m) is 100 and 1,000 cells, so the pattern
+// repeats seamlessly across a rebase of the render origin.
+const VARIATION_COARSE_M: f32 = 300.0;
+const VARIATION_FINE_M: f32 = 30.0;
+const VARIATION_COARSE_CELLS: i32 = 100;
+const VARIATION_FINE_CELLS: i32 = 1000;
+// vx_render::VARIATION_PERIOD_M over 2^21: the unit of the packed chunk phase.
+const VARIATION_PHASE_UNIT_M: f32 = 30000.0 / 2097152.0;
 
 // BEGIN vertex decoding and secondary position
 // Everything between the BEGIN and END markers is also compiled on its own by the parity test in
@@ -184,6 +202,9 @@ struct VertexOut {
     @location(3) weights1: vec4<f32>,
     @location(4) weights2: vec4<f32>,
     @location(5) weight12: f32,
+    // Position modulo the variation period: the chunk's packed phase plus the chunk local
+    // position, so the pattern is the same whatever the render origin (D49).
+    @location(6) world_phase_m: vec3<f32>,
 };
 
 @vertex
@@ -208,6 +229,14 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
     out.clip = frame.view_proj * vec4<f32>(relative_m, 1.0);
     out.normal = normal;
     out.triplanar_m = local_m + chunk.texture_phase_m;
+    // Three 21 bit fractions of the variation period: x in pad0, y in pad1, z split across the
+    // high bits of both (vx_render::pack_variation_phase).
+    let phase_units = vec3<f32>(
+        f32(chunk.pad0 & 0x1fffffu),
+        f32(chunk.pad1 & 0x1fffffu),
+        f32((chunk.pad0 >> 21u) | ((chunk.pad1 >> 21u) << 11u)),
+    );
+    out.world_phase_m = local_m + phase_units * VARIATION_PHASE_UNIT_M;
     var w = array<f32, 13>();
     for (var i = 0u; i < 4u; i++) {
         let id = min((v.z >> (4u * i)) & 0xfu, MAX_WEIGHTED_ID);
@@ -238,6 +267,40 @@ fn triplanar(layer: u32, p: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>, blend: vec3
         c += textureSampleGrad(material_albedo, material_sampler, p.xy, l, dx.xy, dy.xy) * blend.z;
     }
     return c;
+}
+
+// Integer hash of a lattice cell to -1 to 1.
+fn cell_hash(c: vec3<i32>) -> f32 {
+    var h = bitcast<u32>(c.x) * 0x8da6b343u ^ bitcast<u32>(c.y) * 0xd8163841u
+        ^ bitcast<u32>(c.z) * 0xcb1ab31fu;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) / 8388608.0 - 1.0;
+}
+
+fn wrap_cell(i: i32, cells: i32) -> i32 {
+    return ((i % cells) + cells) % cells;
+}
+
+// Smooth value noise in -1 to 1 with `cells` lattice cells per period on every axis, so a position
+// shifted by a whole period gives the same value. `x` is in cells.
+fn value_noise(x: vec3<f32>, cells: i32) -> f32 {
+    let base = floor(x);
+    let f = x - base;
+    let u = f * f * (3.0 - 2.0 * f);
+    let i = vec3<i32>(base);
+    let x0 = wrap_cell(i.x, cells);
+    let x1 = wrap_cell(i.x + 1, cells);
+    let y0 = wrap_cell(i.y, cells);
+    let y1 = wrap_cell(i.y + 1, cells);
+    let z0 = wrap_cell(i.z, cells);
+    let z1 = wrap_cell(i.z + 1, cells);
+    let a = mix(cell_hash(vec3<i32>(x0, y0, z0)), cell_hash(vec3<i32>(x1, y0, z0)), u.x);
+    let b = mix(cell_hash(vec3<i32>(x0, y1, z0)), cell_hash(vec3<i32>(x1, y1, z0)), u.x);
+    let c = mix(cell_hash(vec3<i32>(x0, y0, z1)), cell_hash(vec3<i32>(x1, y0, z1)), u.x);
+    let d = mix(cell_hash(vec3<i32>(x0, y1, z1)), cell_hash(vec3<i32>(x1, y1, z1)), u.x);
+    return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
 }
 
 fn roughness_of(id: u32) -> f32 {
@@ -273,6 +336,7 @@ fn fs_main(in: VertexOut) -> GBuffer {
         + in.weight12;
     var albedo = vec4<f32>(0.0);
     var roughness = 0.0;
+    var ground = 0.0;
     if total > 0.0 {
         for (var i = 0u; i <= MAX_WEIGHTED_ID; i++) {
             let weight = weights[i / 4u][i % 4u];
@@ -280,6 +344,7 @@ fn fs_main(in: VertexOut) -> GBuffer {
                 let share = weight / total;
                 albedo += triplanar(i, p, dx, dy, blend) * share;
                 roughness += roughness_of(i) * share;
+                ground += f32((GROUND_MASK >> i) & 1u) * share;
             }
         }
     } else {
@@ -288,8 +353,38 @@ fn fs_main(in: VertexOut) -> GBuffer {
         roughness = roughness_of(0u);
     }
 
+    var rgb = albedo.rgb;
+    if materials.variation > 0.0 && ground > 0.0 {
+        // Two octaves of value noise on the ground, each faded out once a pixel spans a quarter
+        // of its cell or more, so distant ground does not shimmer (D49).
+        let footprint_m = max(length(dx), length(dy)) * frame.camera_offset_m.w;
+        let fade_coarse = 1.0 - smoothstep(0.25 * VARIATION_COARSE_M, VARIATION_COARSE_M, footprint_m);
+        let fade_fine = 1.0 - smoothstep(0.25 * VARIATION_FINE_M, VARIATION_FINE_M, footprint_m);
+        let s = value_noise(in.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS) * fade_coarse;
+        let m = value_noise(in.world_phase_m / VARIATION_FINE_M, VARIATION_FINE_CELLS) * fade_fine;
+        let v = 1.0 + materials.variation * (0.7 * s + 0.3 * m);
+        let tint = vec3<f32>(1.0 + 0.5 * materials.variation * s, 1.0, 1.0 - 0.5 * materials.variation * s);
+        rgb = rgb * mix(vec3<f32>(1.0), v * tint, ground);
+    }
+    var normal = n;
+    if materials.detail_normal > 0.0 {
+        // Derivative bump from the cavity: the openness gradient on the screen, moved onto the
+        // surface along the screen derivatives of the position (D49).
+        let h = albedo.a;
+        let dhdx = dpdx(h);
+        let dhdy = dpdy(h);
+        let px = dpdx(in.triplanar_m);
+        let py = dpdy(in.triplanar_m);
+        let lx = length(px);
+        let ly = length(py);
+        if lx > 1.0e-6 && ly > 1.0e-6 {
+            let bump = dhdx * (px / lx) + dhdy * (py / ly);
+            normal = normalize(n - materials.detail_normal * bump);
+        }
+    }
+
     var out: GBuffer;
-    out.albedo = vec4<f32>(albedo.rgb, roughness);
-    out.normal = vec4<f32>(n, 1.0 - albedo.a);
+    out.albedo = vec4<f32>(rgb, roughness);
+    out.normal = vec4<f32>(normal, 1.0 - albedo.a);
     return out;
 }
