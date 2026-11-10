@@ -9,6 +9,7 @@ use vx_core::PlanetParams;
 
 #[cfg(test)]
 use super::FaceGrids;
+use super::climate::ClimateGrid;
 use super::drainage::{self, Surface, quantile_level};
 use super::erosion::{self, ErosionSettings};
 use super::graph::{NONE, SphereGraph};
@@ -126,6 +127,30 @@ fn build(
         let sea_level = quantile_level(&raised, params.atlas.ocean_fraction);
         drop(raised);
         let mut h: Vec<f64> = fields.crust_m.iter().map(|c| c - sea_level).collect();
+        let climate_grid = ClimateGrid::new(cells);
+        let mut rain = |h: &[f64]| -> Vec<f64> {
+            // The land is scaled to `relief_m` as `finalise` does, so the orography is in
+            // the metres the final surface has.
+            let top = h.iter().copied().fold(0.0f64, f64::max);
+            let scale = if top > 0.0 { relief / top } else { 1.0 };
+            let metres: Vec<f32> = h
+                .iter()
+                .map(|&x| {
+                    if x > 0.0 {
+                        (x * scale) as f32
+                    } else {
+                        x as f32
+                    }
+                })
+                .collect();
+            let grid = graph.to_face_grids(&metres, 0.0, threads);
+            let p = climate_grid.precipitation_without_sources(&grid, params);
+            graph
+                .from_face_grids(&p)
+                .into_iter()
+                .map(f64::from)
+                .collect()
+        };
         erosion::erode(
             &graph,
             &mut h,
@@ -134,9 +159,11 @@ fn build(
                 steps: params.atlas.erosion_steps,
                 strength: params.atlas.erosion_strength,
                 relief_m: relief,
+                precipitation_share: params.atlas.precipitation_erosion,
             },
             threads,
             progress,
+            Some(&mut rain),
         );
         h
     };
@@ -530,8 +557,17 @@ mod tests {
             steps: p.atlas.erosion_steps,
             strength: p.atlas.erosion_strength,
             relief_m: p.atlas.relief_m,
+            precipitation_share: p.atlas.precipitation_erosion,
         };
-        erosion::erode(&graph, &mut h, &f, &settings, 3, &AtlasProgress::default());
+        erosion::erode(
+            &graph,
+            &mut h,
+            &f,
+            &settings,
+            3,
+            &AtlasProgress::default(),
+            None,
+        );
         let s = drainage::finalise(&graph, h, &p, 3, 3);
         let net = &s.network;
         let land: Vec<usize> = (0..graph.len()).filter(|&v| !s.sea[v]).collect();
@@ -580,6 +616,57 @@ mod tests {
                 assert_eq!(last.level_m, 0.0);
             }
         }
+    }
+
+    /// The erosion at 64 cells: the surface after the solve for a precipitation share and a rain
+    /// source.
+    fn eroded(share: f64, rain: Option<erosion::RainFn<'_>>) -> Vec<f64> {
+        let mut p = params(64);
+        p.atlas.precipitation_erosion = share;
+        let graph = SphereGraph::new(64, p.radius_m(), 3, 3);
+        let plates = plates::assign_plates(&graph, 3, &p, 3);
+        let f = plates::crust_and_uplift(&graph, &plates, 3, &p, 3);
+        let sea_level = quantile_level(&f.crust_m, p.atlas.ocean_fraction);
+        let mut h: Vec<f64> = f.crust_m.iter().map(|c| c - sea_level).collect();
+        let settings = ErosionSettings {
+            steps: 48,
+            strength: p.atlas.erosion_strength,
+            relief_m: p.atlas.relief_m,
+            precipitation_share: share,
+        };
+        erosion::erode(
+            &graph,
+            &mut h,
+            &f,
+            &settings,
+            3,
+            &AtlasProgress::default(),
+            rain,
+        );
+        h
+    }
+
+    #[test]
+    fn a_zero_precipitation_share_is_the_uniform_rain_solve_bit_for_bit() {
+        let plain = eroded(0.0, None);
+        let mut never = |_: &[f64]| -> Vec<f64> { panic!("asked for rain at a share of 0") };
+        let with_source = eroded(0.0, Some(&mut never));
+        assert!(plain == with_source);
+        // A share over 0 with a rain source moves the surface; without a source it does not.
+        let mut asked = 0;
+        let mut rain = |h: &[f64]| -> Vec<f64> {
+            asked += 1;
+            // Wet where high: the ranges incise faster than the plains.
+            h.iter().map(|&x| 0.2 + x.max(0.0) / 1000.0).collect()
+        };
+        let wet = eroded(0.6, Some(&mut rain));
+        assert_eq!(
+            asked, 3,
+            "refreshed at a quarter, a half and three quarters"
+        );
+        assert!(wet != plain);
+        assert!(wet.iter().all(|x| x.is_finite()));
+        assert!(eroded(0.6, None) == plain);
     }
 
     #[test]

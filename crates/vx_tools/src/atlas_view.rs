@@ -32,6 +32,7 @@ struct Options {
     radius_km: Option<f64>,
     seed: u64,
     cells: Option<u32>,
+    precipitation_erosion: Option<f64>,
     threads: usize,
     out: PathBuf,
     channel: String,
@@ -49,6 +50,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     if let Some(c) = options.cells {
         planet.atlas.cells_per_face = c;
+    }
+    if let Some(s) = options.precipitation_erosion {
+        planet.atlas.precipitation_erosion = s;
     }
     planet.validate().map_err(|e| e.to_string())?;
 
@@ -288,6 +292,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         radius_km: None,
         seed: 1,
         cells: None,
+        precipitation_erosion: None,
         threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(7)),
         out: PathBuf::from("atlas-out"),
         channel: "all".to_string(),
@@ -313,6 +318,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         let bad = |e: String| format!("bad value for {flag}: {e}");
         match flag.as_str() {
             "--radius-km" => o.radius_km = Some(value.parse().map_err(|e| bad(format!("{e}")))?),
+            "--precipitation-erosion" => {
+                o.precipitation_erosion = Some(value.parse().map_err(|e| bad(format!("{e}")))?)
+            }
             "--seed" => o.seed = value.parse().map_err(|e| bad(format!("{e}")))?,
             "--cells" => o.cells = Some(value.parse().map_err(|e| bad(format!("{e}")))?),
             "--threads" => {
