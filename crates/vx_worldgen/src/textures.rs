@@ -103,10 +103,13 @@ struct Recipe {
     cavity: f64,
 }
 
-/// Albedo recipes after the Lay of the Land art direction (design document, Art direction): lush
-/// saturated grass, pale cream grey limestone, warm brown soil, light sand and bright snow, and
-/// the biome palette of D34 (yellow green savanna grass, warm red desert rock, grey green tundra
-/// moss, white blue ice, dark basalt, brown mud, grey scree).
+/// Albedo recipes after the art direction (design document, Art direction, amended by D63): the
+/// pale cream grey limestone, light sand and bright snow of Lay of the Land and the biome palette
+/// of D34 (warm red desert rock, white blue ice, dark basalt, brown mud, grey scree), with the
+/// ground covers in natural colours: a meadow green grass, straw dry grass, grey green tundra and
+/// a plain brown soil, each near the middle of the moisture palette the terrain pass moves it
+/// along (D58), so its multipliers stay near 1. `MEAN_*` in `terrain.wgsl` is the linear form
+/// of each cover's base plus half its tint.
 fn recipe(material: Material) -> Recipe {
     match material {
         // Bright white blue with faint blue cracks.
@@ -139,19 +142,19 @@ fn recipe(material: Material) -> Recipe {
             veins: 14.0,
             cavity: 0.35,
         },
-        // Savanna and steppe: a saturated yellow green, greener in broad patches.
+        // Savanna and steppe: straw, greener in broad patches.
         Material::DRY_GRASS => Recipe {
-            base: [166.0, 156.0, 66.0],
+            base: [172.0, 152.0, 92.0],
             variation: [14.0, 14.0, 8.0],
-            tint: [-12.0, 14.0, -4.0],
+            tint: [-14.0, 10.0, -6.0],
             speckle: 5.0,
             mosaic: 12.0,
             veins: 0.0,
             cavity: 0.4,
         },
-        // Grey green moss with paler lichen patches.
+        // Grey green moss and heath with paler lichen patches.
         Material::TUNDRA => Recipe {
-            base: [116.0, 132.0, 98.0],
+            base: [118.0, 124.0, 96.0],
             variation: [14.0, 14.0, 12.0],
             tint: [18.0, 12.0, 4.0],
             speckle: 5.0,
@@ -179,19 +182,21 @@ fn recipe(material: Material) -> Recipe {
             veins: 0.0,
             cavity: 0.2,
         },
+        // A plain brown earth; the terrain pass shades it from pale dry to dark wet (D58).
         Material::SOIL => Recipe {
-            base: [128.0, 88.0, 56.0],
-            variation: [16.0, 12.0, 8.0],
-            tint: [16.0, 10.0, 4.0],
+            base: [124.0, 104.0, 82.0],
+            variation: [14.0, 12.0, 9.0],
+            tint: [12.0, 8.0, 4.0],
             speckle: 5.0,
             mosaic: 10.0,
             veins: 0.0,
             cavity: 0.35,
         },
+        // A meadow green; the terrain pass moves it along the moisture palette (D58, D63).
         Material::GRASS => Recipe {
-            base: [80.0, 146.0, 44.0],
+            base: [92.0, 124.0, 54.0],
             variation: [10.0, 16.0, 6.0],
-            tint: [34.0, 18.0, -8.0],
+            tint: [24.0, 14.0, -6.0],
             speckle: 4.0,
             mosaic: 12.0,
             veins: 0.0,
@@ -449,8 +454,10 @@ mod tests {
         }
     }
 
+    /// Grass is green and rock pale (D63 retired the saturated Lay of the Land green; the
+    /// terrain pass sets the hue by moisture).
     #[test]
-    fn grass_is_saturated_and_rock_is_pale() {
+    fn grass_is_green_and_rock_is_pale() {
         let set = material_textures(1, 64);
         let mean = |id: Material| {
             let layer = &set.layers[usize::from(id.0)];
@@ -464,7 +471,7 @@ mod tests {
         };
         let grass = mean(Material::GRASS);
         assert!(
-            grass[1] > 1.5 * grass[0] && grass[1] > 2.5 * grass[2],
+            grass[1] > 1.15 * grass[0] && grass[1] > 2.0 * grass[2],
             "{grass:?}"
         );
         let rock = mean(Material::ROCK);

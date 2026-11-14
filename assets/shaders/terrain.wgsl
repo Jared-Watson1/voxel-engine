@@ -97,51 +97,90 @@ const VARIATION_PHASE_UNIT_M: f32 = 30000.0 / 2097152.0;
 const GROUND_MOISTURE_SHIFT: u32 = 24u;
 const GROUND_WARMTH_SHIFT: u32 = 30u;
 
-// Ground tint (D58): multipliers of the linear albedo of a ground material that move its mean
-// colour to the dry, middle, wet and marsh stops (sRGB targets over the recipe bases in
-// vx_worldgen::textures: grass 80 146 44, dry grass 166 156 66, tundra 116 132 98). The stops sit
-// at moisture 0.15, 0.5, 0.85 and 1.0.
-const GRASS_DRY: vec3<f32> = vec3<f32>(3.372, 0.884, 1.794);
-const GRASS_MID: vec3<f32> = vec3<f32>(1.216, 0.941, 1.0);
-const GRASS_WET: vec3<f32> = vec3<f32>(0.368, 0.63, 0.7);
-const GRASS_MARSH: vec3<f32> = vec3<f32>(0.22, 0.372, 0.635);
-const DRY_DRY: vec3<f32> = vec3<f32>(1.448, 1.241, 1.964);
-const DRY_MID: vec3<f32> = vec3<f32>(0.8, 0.917, 0.941);
-const DRY_WET: vec3<f32> = vec3<f32>(0.281, 0.764, 0.585);
-const DRY_MARSH: vec3<f32> = vec3<f32>(0.078, 0.416, 0.356);
-const TUNDRA_DRY: vec3<f32> = vec3<f32>(1.321, 0.904, 1.0);
-const TUNDRA_MID: vec3<f32> = vec3<f32>(0.893, 0.936, 0.837);
-const TUNDRA_WET: vec3<f32> = vec3<f32>(0.414, 0.65, 0.473);
-const TUNDRA_MARSH: vec3<f32> = vec3<f32>(0.226, 0.443, 0.324);
-// Warmth multipliers at class 0 (cold, boreal) and 1 (hot, tropical); the middle is neutral.
-const WARMTH_COLD: vec3<f32> = vec3<f32>(0.92, 0.98, 1.1);
-const WARMTH_HOT: vec3<f32> = vec3<f32>(1.08, 1.02, 0.88);
+// Ground tint (D58, D63): one palette of linear target colours for the grass, dry grass and
+// tundra layers, by ground moisture (stops at 0.1, 0.3, 0.5 and 0.8) and warmth class (rows at
+// 0 cold, 1 temperate, 2 warm and 3 hot), so the three covers agree in colour wherever the biome
+// blend (D45) mixes them and only their textures differ. A layer's albedo is multiplied by the
+// palette colour over the layer's mean (`MEAN_*`, the linear form of the recipe base plus half
+// its tint in vx_worldgen::textures). The sRGB targets: golden and tan dry grass, olive, meadow
+// green and deep green near water, cooler and duller in the cold row, more golden in the warm
+// and hot rows.
+const MEAN_GRASS: vec3<f32> = vec3<f32>(0.1384, 0.2270, 0.0331); // 104 131 51
+const MEAN_DRY_GRASS: vec3<f32> = vec3<f32>(0.3763, 0.3372, 0.0999); // 165 157 89
+const MEAN_TUNDRA: vec3<f32> = vec3<f32>(0.2122, 0.2195, 0.1221); // 127 129 98
+const MEAN_SOIL: vec3<f32> = vec3<f32>(0.2232, 0.1500, 0.0887); // 130 108 84
+const COLD_0: vec3<f32> = vec3<f32>(0.2961, 0.2462, 0.1384); // 148 136 104
+const COLD_1: vec3<f32> = vec3<f32>(0.1878, 0.1812, 0.0887); // 120 118 84
+const COLD_2: vec3<f32> = vec3<f32>(0.1070, 0.1384, 0.0578); // 92 104 68
+const COLD_3: vec3<f32> = vec3<f32>(0.0513, 0.0887, 0.0343); // 64 84 52
+const TEMPERATE_0: vec3<f32> = vec3<f32>(0.4342, 0.3419, 0.1559); // 176 158 110
+const TEMPERATE_1: vec3<f32> = vec3<f32>(0.3050, 0.2623, 0.0931); // 150 140 86
+const TEMPERATE_2: vec3<f32> = vec3<f32>(0.1500, 0.1946, 0.0482); // 108 122 62
+const TEMPERATE_3: vec3<f32> = vec3<f32>(0.0545, 0.1274, 0.0252); // 66 100 44
+const WARM_0: vec3<f32> = vec3<f32>(0.5149, 0.3613, 0.1384); // 190 162 104
+const WARM_1: vec3<f32> = vec3<f32>(0.3712, 0.2789, 0.0844); // 164 144 82
+const WARM_2: vec3<f32> = vec3<f32>(0.1746, 0.2016, 0.0452); // 116 124 60
+const WARM_3: vec3<f32> = vec3<f32>(0.0612, 0.1384, 0.0232); // 70 104 42
+const HOT_0: vec3<f32> = vec3<f32>(0.5395, 0.3419, 0.1221); // 194 158 98
+const HOT_1: vec3<f32> = vec3<f32>(0.4020, 0.2874, 0.0802); // 170 146 80
+const HOT_2: vec3<f32> = vec3<f32>(0.1620, 0.2159, 0.0369); // 112 128 54
+const HOT_3: vec3<f32> = vec3<f32>(0.0423, 0.1384, 0.0194); // 58 104 38
+// Sedge of a marsh (146 132 80), towards which the grass turns as the mud share rises from
+// `MARSH_TONE_FROM` to `MARSH_TONE_FULL` (the blend's marsh, D58).
+const MARSH_SEDGE: vec3<f32> = vec3<f32>(0.2874, 0.2307, 0.0802);
+const MARSH_TONE_FROM: f32 = 0.08;
+const MARSH_TONE_FULL: f32 = 0.4;
+// Soil: a pale dry earth (150 128 100) to a dark wet one (84 68 52), greyer in the cold and
+// redder in the heat.
+const SOIL_DRY: vec3<f32> = vec3<f32>(0.3050, 0.2159, 0.1274);
+const SOIL_WET: vec3<f32> = vec3<f32>(0.0887, 0.0578, 0.0343);
+const SOIL_COLD: vec3<f32> = vec3<f32>(0.94, 0.97, 1.04);
+const SOIL_HOT: vec3<f32> = vec3<f32>(1.1, 0.95, 0.86);
+// Wet look (D58): ground moisture from which a vertex reads as wet ground (the river banks the
+// blend saturates within `TerrainParams::wet_bank_height_m` of the water, marsh, the shore under
+// water), the albedo factor and the GGX roughness it reaches at moisture 1.
+const WET_FROM: f32 = 0.93;
+const WET_ALBEDO: f32 = 0.8;
+const WET_ROUGHNESS: f32 = 0.5;
 
-fn tint_stops(dry: vec3<f32>, mid: vec3<f32>, wet: vec3<f32>, marsh: vec3<f32>, m: f32) -> vec3<f32> {
-    var t = mix(dry, mid, smoothstep(0.15, 0.5, m));
-    t = mix(t, wet, smoothstep(0.5, 0.85, m));
-    return mix(t, marsh, smoothstep(0.85, 1.0, m));
+fn moisture_stops(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>, m: f32) -> vec3<f32> {
+    var t = mix(a, b, smoothstep(0.1, 0.3, m));
+    t = mix(t, c, smoothstep(0.3, 0.5, m));
+    return mix(t, d, smoothstep(0.5, 0.8, m));
 }
 
-// The albedo multiplier of material `id` at ground moisture `m` and warmth `w` (0 to 1). Only
-// the ground materials change: soil 2 darkens when wet, grass 3, dry grass 9 and tundra 10 follow
-// the stops. Moisture 0 and warmth 0.5 are not neutral: a vertex without a tint reads as dry
-// ground, which the blend never leaves (it sets every land vertex).
-fn ground_tint(id: u32, m: f32, w: f32) -> vec3<f32> {
-    var t = vec3<f32>(1.0);
-    if id == 3u {
-        t = tint_stops(GRASS_DRY, GRASS_MID, GRASS_WET, GRASS_MARSH, m);
-    } else if id == 9u {
-        t = tint_stops(DRY_DRY, DRY_MID, DRY_WET, DRY_MARSH, m);
-    } else if id == 10u {
-        t = tint_stops(TUNDRA_DRY, TUNDRA_MID, TUNDRA_WET, TUNDRA_MARSH, m);
-    } else if id == 2u {
-        return vec3<f32>(1.0 - 0.35 * m);
+// The palette colour (linear) at ground moisture `m` and warmth `w` (the class over 3, 0 to 1,
+// interpolated across the triangle), turned towards the sedge by the marsh share `marsh`.
+// Moisture 0 is not neutral: a vertex without a tint reads as parched ground, which the blend
+// never leaves (it sets every land vertex).
+fn ground_palette(m: f32, w: f32, marsh: f32) -> vec3<f32> {
+    let x = clamp(w, 0.0, 1.0) * 3.0;
+    var c: vec3<f32>;
+    if x < 1.0 {
+        c = mix(moisture_stops(COLD_0, COLD_1, COLD_2, COLD_3, m), moisture_stops(TEMPERATE_0, TEMPERATE_1, TEMPERATE_2, TEMPERATE_3, m), x);
+    } else if x < 2.0 {
+        c = mix(moisture_stops(TEMPERATE_0, TEMPERATE_1, TEMPERATE_2, TEMPERATE_3, m), moisture_stops(WARM_0, WARM_1, WARM_2, WARM_3, m), x - 1.0);
     } else {
-        return t;
+        c = mix(moisture_stops(WARM_0, WARM_1, WARM_2, WARM_3, m), moisture_stops(HOT_0, HOT_1, HOT_2, HOT_3, m), x - 2.0);
     }
-    let warm = select(mix(WARMTH_COLD, vec3<f32>(1.0), w * 2.0), mix(vec3<f32>(1.0), WARMTH_HOT, w * 2.0 - 1.0), w > 0.5);
-    return t * warm;
+    return mix(c, MARSH_SEDGE, smoothstep(MARSH_TONE_FROM, MARSH_TONE_FULL, marsh));
+}
+
+// The albedo multiplier of material `id` given the pixel's palette colour, moisture `m` and
+// warmth `w`. Only the ground materials change: grass 3, dry grass 9 and tundra 10 take the
+// palette, soil 2 its own dry to wet ramp.
+fn ground_tint(id: u32, palette: vec3<f32>, m: f32, w: f32) -> vec3<f32> {
+    if id == 3u {
+        return palette / MEAN_GRASS;
+    } else if id == 9u {
+        return palette / MEAN_DRY_GRASS;
+    } else if id == 10u {
+        return palette / MEAN_TUNDRA;
+    } else if id == 2u {
+        let warmth = select(mix(SOIL_COLD, vec3<f32>(1.0), w * 2.0), mix(vec3<f32>(1.0), SOIL_HOT, w * 2.0 - 1.0), w > 0.5);
+        return mix(SOIL_DRY, SOIL_WET, smoothstep(0.1, 0.9, m)) * warmth / MEAN_SOIL;
+    }
+    return vec3<f32>(1.0);
 }
 
 // BEGIN vertex decoding and secondary position
@@ -478,12 +517,16 @@ fn fs_main(in: VertexOut) -> GBuffer {
     var albedo = vec4<f32>(0.0);
     var roughness = 0.0;
     var ground = 0.0;
+    let moisture = in.weight12_tint.y;
+    let warmth = in.weight12_tint.z;
     if total > 0.0 {
+        // Once per pixel: the palette is shared by the three grass layers. Id 12 is mud.
+        let palette = ground_palette(moisture, warmth, in.weight12_tint.x / total);
         for (var i = 0u; i <= MAX_WEIGHTED_ID; i++) {
             let weight = weights[i / 4u][i % 4u];
             if weight > 0.0 {
                 let share = weight / total;
-                let tint = ground_tint(i, in.weight12_tint.y, in.weight12_tint.z);
+                let tint = ground_tint(i, palette, moisture, warmth);
                 albedo += triplanar(i, p, dx, dy, blend) * vec4<f32>(tint, 1.0) * share;
                 roughness += roughness_of(i) * share;
                 ground += f32((GROUND_MASK >> i) & 1u) * share;
@@ -495,7 +538,10 @@ fn fs_main(in: VertexOut) -> GBuffer {
         roughness = roughness_of(0u);
     }
 
-    var rgb = albedo.rgb;
+    // Wet ground is darker and smoother (D58).
+    let wet = smoothstep(WET_FROM, 1.0, moisture);
+    var rgb = albedo.rgb * mix(1.0, WET_ALBEDO, wet);
+    roughness = mix(roughness, min(roughness, WET_ROUGHNESS), wet);
     if materials.variation > 0.0 && ground > 0.0 {
         // Two octaves of value noise on the ground, each faded out once a pixel spans a quarter
         // of its cell or more, so distant ground does not shimmer (D49).
