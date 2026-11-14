@@ -1060,6 +1060,21 @@ pub fn river_tiles(
     seed: u64,
     cells_per_tile: u32,
 ) -> Vec<RiverTile> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    river_tiles_on(atlas, params, seed, cells_per_tile, threads)
+}
+
+/// [`river_tiles`] on up to `threads` scoped threads: the rivers' sections and then the tiles are
+/// built in parallel, each a function of its river or its pieces alone, and collected in order, so
+/// the result does not depend on `threads` (rule 2). One thread took 34 s for the seed 1 planet
+/// under load (the corridor curve of D52), the wait before the planet appears.
+pub(crate) fn river_tiles_on(
+    atlas: &PlanetAtlas,
+    params: &PlanetParams,
+    seed: u64,
+    cells_per_tile: u32,
+    threads: usize,
+) -> Vec<RiverTile> {
     profiling::scope!("river_tiles");
     let radius_m = params.radius_m();
     let shape = RiverShape::new(seed, params);
@@ -1076,12 +1091,16 @@ pub fn river_tiles(
             + index(x)
     };
 
-    let mut pieces: Vec<Piece> = Vec::new();
-    for (river_index, river) in atlas.rivers().iter().enumerate() {
-        let mut sections = river_sections(&river.points, &shape);
+    let rivers: Vec<usize> = (0..atlas.rivers().len()).collect();
+    let sections = par_map(&rivers, threads, |&river_index| {
+        let mut sections = river_sections(&atlas.rivers()[river_index].points, &shape);
         for s in &mut sections {
             s.water_mix = atlas.river_water_mix(river_index, s.point as usize);
         }
+        sections
+    });
+    let mut pieces: Vec<Piece> = Vec::new();
+    for (river_index, sections) in sections.iter().enumerate() {
         for (seq, pair) in sections.windows(2).enumerate() {
             pieces.push(Piece {
                 tile: tile_of(pair[0].dir),
@@ -1095,22 +1114,64 @@ pub fn river_tiles(
     // Stable: pieces of a tile keep their river and downstream order.
     pieces.sort_by_key(|p| p.tile);
 
-    let mut tiles = Vec::new();
+    let mut ranges = Vec::new();
     let mut start = 0;
     while start < pieces.len() {
         let tile = pieces[start].tile;
         let end = start + pieces[start..].partition_point(|p| p.tile == tile);
-        tiles.push(build_tile(
-            &pieces[start..end],
-            tile,
+        ranges.push(start..end);
+        start = end;
+    }
+    par_map(&ranges, threads, |range| {
+        let tile_pieces = &pieces[range.clone()];
+        build_tile(
+            tile_pieces,
+            tile_pieces[0].tile,
             tiles_per_edge,
             per_tile,
             cells,
             radius_m,
-        ));
-        start = end;
+        )
+    })
+}
+
+/// `f` over `items` on up to `threads` scoped threads that take items in small batches from a
+/// shared counter (the cost per item varies by orders of magnitude), with the results in item
+/// order.
+fn par_map<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    const BATCH: usize = 16;
+    let threads = threads.clamp(1, items.len().div_ceil(BATCH).max(1));
+    if threads == 1 {
+        return items.iter().map(f).collect();
     }
-    tiles
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (f, next) = (&f, &next);
+    let mut batches: Vec<(usize, Vec<U>)> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut done = Vec::new();
+                    loop {
+                        let first = next.fetch_add(BATCH, std::sync::atomic::Ordering::Relaxed);
+                        if first >= items.len() {
+                            return done;
+                        }
+                        let last = (first + BATCH).min(items.len());
+                        done.push((first, items[first..last].iter().map(f).collect()));
+                    }
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    batches.sort_unstable_by_key(|(first, _)| *first);
+    batches
+        .into_iter()
+        .flat_map(|(_, results)| results)
+        .collect()
 }
 
 /// Coarsest level (base voxel 1 m) at which a channel `width_m` wide is still carved: the
@@ -1305,4 +1366,21 @@ fn centre_direction(face: u8, cells: u32, u: f64, v: f64) -> DVec3 {
         + corner(0, 1) * ((1.0 - fu) * fv)
         + corner(1, 1) * (fu * fv);
     d.normalize()
+}
+
+#[cfg(test)]
+mod par_map_tests {
+    use super::par_map;
+
+    #[test]
+    fn par_map_keeps_the_order_for_any_thread_count() {
+        let items: Vec<u64> = (0..1000).collect();
+        let f = |&x: &u64| x.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17);
+        let one = par_map(&items, 1, f);
+        assert_eq!(one, items.iter().map(f).collect::<Vec<_>>());
+        for threads in [2, 7, 64] {
+            assert_eq!(par_map(&items, threads, f), one);
+        }
+        assert!(par_map(&[] as &[u64], 7, f).is_empty());
+    }
 }

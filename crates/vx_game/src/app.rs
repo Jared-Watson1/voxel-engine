@@ -35,6 +35,7 @@ use crate::hud::{self, HudData, HudWaypoint};
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
+use crate::river_walk::RiverWalk;
 use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
 use crate::shadows::{ShadowBench, Shadows};
 use crate::sky::{Sky, clock_text, star_records};
@@ -76,6 +77,10 @@ const START_LATITUDE_DEG: f64 = 25.0;
 const START_TIME_OF_DAY: f64 = 0.3;
 /// Start pitch below the horizon when `--pitch` is not given.
 const START_PITCH_DEG: f64 = -1.7;
+/// `--river-walk`: frames between samples of the river function for the heading.
+const RIVER_WALK_STEER_FRAMES: u64 = 6;
+/// `--river-walk`: pitch of the view along the bank, degrees.
+const RIVER_WALK_PITCH_DEG: f64 = -12.0;
 /// `--walk-test`: sprint on alternate spans of this length, a jump pulse every few seconds.
 const WALK_TEST_SPRINT_SPAN_S: f64 = 5.0;
 const WALK_TEST_JUMP_EVERY_S: f64 = 3.0;
@@ -103,6 +108,10 @@ impl App {
     }
 }
 
+/// The river corridors in the renderer's vertex (D52) and the looks of the water bodies (D57),
+/// built together on the startup thread: the palette indices of the vertices come from the looks.
+type RiverWater = (RiverSet, WaterLooks);
+
 /// Everything loaded off the main thread at startup (D9).
 struct Startup {
     config: WorldConfig,
@@ -117,13 +126,16 @@ struct Startup {
     /// Everything else derived from the atlas is built on the startup thread too, so the world
     /// swap does no heavy work on the main thread (rule 3): the sampler (its constructor walks
     /// every river), the GPU water map, the spawn direction (a ring search when the start is at
-    /// sea), the river corridors in the renderer's vertex (D52) and the looks of the water
-    /// bodies (D57).
+    /// sea).
     sampler: Arc<PlanetSampler>,
     water_map: vx_render::WaterLevelMap,
     spawn_dir: DVec3,
-    rivers: RiverSet,
-    water_looks: WaterLooks,
+    /// The river corridors in the renderer's vertex (D52) with the looks of the water bodies
+    /// (D57), built on the startup thread after this result is sent, so the planet appears
+    /// without waiting for them (34 s on one thread for the seed 1 planet).
+    rivers: Receiver<RiverWater>,
+    /// `--river-walk`: the river beside the spawn, whose bank `spawn_dir` stands on.
+    river_walk: Option<RiverWalk>,
     load_ms: f64,
 }
 
@@ -221,6 +233,9 @@ struct Running {
     jobs: JobSystem,
     startup_tx: Sender<Result<Startup, String>>,
     startup_rx: Receiver<Result<Startup, String>>,
+    /// The river corridors and water looks of the current world while the startup thread still
+    /// builds them.
+    pending_rivers: Option<Receiver<RiverWater>>,
     /// Progress of the atlas build on the startup thread, for the HUD.
     atlas_progress: Arc<AtlasProgress>,
     atlas_report: Option<AtlasReport>,
@@ -233,6 +248,10 @@ struct Running {
     start_altitude_km: Option<f64>,
     start_pitch_deg: Option<f64>,
     start_heading_deg: Option<f64>,
+    /// `--river-walk`: the river the walk follows, from the startup thread.
+    river_walk: Option<RiverWalk>,
+    /// `--river-walk`: the last steering heading, refreshed every few frames.
+    river_walk_heading: Option<DVec3>,
     world_error: Option<String>,
     shader_error: Option<String>,
     brush: BrushSettings,
@@ -496,6 +515,7 @@ impl Running {
             jobs,
             startup_tx,
             startup_rx,
+            pending_rivers: None,
             atlas_progress,
             atlas_report: None,
             atlas_stats: None,
@@ -535,6 +555,8 @@ impl Running {
             shadow_bench: ShadowBench::default(),
             start_pitch_deg: args.pitch_deg,
             start_heading_deg: args.heading_deg,
+            river_walk: None,
+            river_walk_heading: None,
             player: Player::new(
                 if args.walk || args.walk_test {
                     PlayerMode::Walk
@@ -1076,12 +1098,31 @@ impl Running {
             return;
         }
         let t = since.elapsed().as_secs_f64();
+        self.steer_river_walk();
         self.input = MoveInput {
             forward: true,
             boost: (t / WALK_TEST_SPRINT_SPAN_S).floor().rem_euclid(2.0) == 1.0,
             up: t.rem_euclid(WALK_TEST_JUMP_EVERY_S) < WALK_TEST_JUMP_HOLD_S,
             ..Default::default()
         };
+    }
+
+    /// `--river-walk`: turns the view along the river, downstream along the bank, a little down
+    /// so the water stays in the frame. The river function is sampled every few frames.
+    fn steer_river_walk(&mut self) {
+        let (Some(walk), Some(world)) = (&mut self.river_walk, &self.world) else {
+            return;
+        };
+        let feet = self.player.feet.m.normalize_or_zero();
+        if self.river_walk_heading.is_none()
+            || self.frame_index.is_multiple_of(RIVER_WALK_STEER_FRAMES)
+        {
+            self.river_walk_heading = walk.steer(world.sampler(), feet);
+        }
+        if let Some(heading) = self.river_walk_heading {
+            let pitch = RIVER_WALK_PITCH_DEG.to_radians();
+            self.camera.face(heading * pitch.cos() + feet * pitch.sin());
+        }
     }
 
     fn record_walk(&mut self, args: &Args) {
@@ -1275,6 +1316,20 @@ impl Running {
     }
 
     fn poll_startup(&mut self, args: &Args) {
+        if let Some(rx) = &self.pending_rivers {
+            match rx.try_recv() {
+                Ok((rivers, looks)) => {
+                    self.rivers = rivers;
+                    looks.install(&mut self.renderer);
+                    self.pending_rivers = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    tracing::error!("the river corridors were not built");
+                    self.pending_rivers = None;
+                }
+            }
+        }
         while let Ok(result) = self.startup_rx.try_recv() {
             match result {
                 Ok(startup) => {
@@ -1366,7 +1421,7 @@ impl Running {
             water_map,
             spawn_dir,
             rivers,
-            water_looks,
+            river_walk,
             ..
         } = startup;
         let planet = system.planet.params;
@@ -1409,12 +1464,13 @@ impl Running {
         self.renderer.set_lighting_params(&config.lighting);
         self.renderer.set_surface_params(&config.lighting);
         self.renderer.set_water_level_map(&water_map);
-        water_looks.install(&mut self.renderer);
         let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);
         if !self.camera_placed {
             self.place_camera(&mut world, spawn_dir);
         }
-        self.rivers = rivers;
+        self.rivers = RiverSet::default();
+        self.pending_rivers = Some(rivers);
+        self.river_walk = river_walk;
         self.world = Some(world);
         self.world_since = Some(Instant::now());
         self.world_error = None;
@@ -1576,8 +1632,9 @@ impl Running {
                 Some(1)
             }
             Automation::WaitingForWorld => {
-                let settled =
-                    self.world.as_ref().is_some_and(World::is_settled) && self.rivers.is_complete();
+                let settled = self.world.as_ref().is_some_and(World::is_settled)
+                    && self.pending_rivers.is_none()
+                    && self.rivers.is_complete();
                 let timed_out = match self.world_since {
                     Some(since) => since.elapsed().as_secs_f64() > SETTLE_TIMEOUT_S,
                     None => self.started.elapsed().as_secs_f64() > STARTUP_TIMEOUT_S,
@@ -1708,7 +1765,8 @@ impl Running {
              gpu_shadow_ms_mean={:.3} gpu_ao_ms_mean={:.3} gpu_post_ms_mean={:.3} \
              gpu_lighting_ms_mean={:.3} gpu_ambient_ms_mean={:.3} full_res_lighting={} \
              gpu_sky_and_post_ms_mean={:.3} gpu_sky_and_post_ms_max={:.3} no_shadows={} no_ao={} \
-             no_bloom={} no_water={} auto_exposure={}",
+             no_bloom={} no_water={} auto_exposure={} river_walk={} river_walk_points={} \
+             river_walk_across_error_m={:.1} river_walk_outside_pct={:.1}",
             config.map_or(f64::NAN, |c| c.voxel_size_m),
             planet.map_or(f64::NAN, |p| p.radius_km),
             config.map_or(0, |c| c.lod_levels),
@@ -1810,9 +1868,49 @@ impl Running {
             args.no_bloom,
             args.no_water,
             args.auto_exposure,
+            args.river_walk,
+            self.river_walk.as_ref().map_or(0, |w| w.points_passed),
+            self.river_walk
+                .as_ref()
+                .map_or(0.0, RiverWalk::across_error_mean_m),
+            self.river_walk.as_ref().map_or(0.0, |w| {
+                100.0 * f64::from(w.outside_samples)
+                    / f64::from((w.samples + w.outside_samples).max(1))
+            }),
         );
         println!("{line}");
         println!("{}", self.shadow_bench.report());
+    }
+}
+
+/// Wall time of the startup thread's stages, for the log (the startup is the wait before the
+/// planet appears).
+struct StageTimes {
+    last: Instant,
+    stages: Vec<(&'static str, f64)>,
+}
+
+impl StageTimes {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            stages: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.stages
+            .push((name, (now - self.last).as_secs_f64() * 1.0e3));
+        self.last = now;
+    }
+
+    fn report(&self) -> String {
+        self.stages
+            .iter()
+            .map(|(name, ms)| format!("{name} {ms:.0} ms"))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -1833,6 +1931,7 @@ fn spawn_startup(
         .name("vx-startup".into())
         .spawn(move || {
             let start = Instant::now();
+            let mut stages = StageTimes::new();
             let result = (|| {
                 let read = |path: &std::path::Path| {
                     std::fs::read_to_string(path)
@@ -1840,6 +1939,7 @@ fn spawn_startup(
                 };
                 let config = parse_config(&read(&world_path)?, &args)?;
                 let system = parse_system(&read(&system_path)?, &args)?;
+                stages.mark("config");
                 let generated = material_textures(config.seed, MATERIAL_TEXTURE_SIZE);
                 let textures = MaterialTextures {
                     size: generated.size,
@@ -1847,8 +1947,10 @@ fn spawn_startup(
                     roughness: material_roughness().to_vec(),
                 }
                 .prepare()?;
+                stages.mark("textures");
                 let stars =
                     PreparedStarCatalogue::new(&star_records(config.seed, &config.lighting));
+                stages.mark("stars");
                 progress.set(AtlasStage::Plates, 0);
                 let cache_dir = if args.no_atlas_cache {
                     None
@@ -1865,6 +1967,7 @@ fn spawn_startup(
                     &progress,
                 );
                 progress.set(AtlasStage::Done, 100);
+                stages.mark("atlas");
                 let atlas = Arc::new(atlas);
                 let params = system.planet.params;
                 let atlas_stats = atlas.stats();
@@ -1874,24 +1977,33 @@ fn spawn_startup(
                     config.voxel_size_m,
                     Arc::clone(&atlas),
                 ));
+                stages.mark("sampler");
                 let water_map = vx_render::WaterLevelMap::new(
                     atlas.cells_per_face(),
                     atlas.water_level_layers(),
                     &atlas.water_depth_layers(),
                 );
-                let spawn_dir = spawn_direction(&args, &sampler);
-                let river_tiles = river_tiles(&atlas, &params, config.seed, RIVER_TILE_CELLS);
-                let water_looks = WaterLooks::new(&atlas, &river_tiles);
-                let (worst, mean) = water_looks.quantisation_error();
-                let [s, g, t, a] = water_looks.lake_weights();
-                tracing::info!(
-                    "water looks: {} river palette entries, mix error {mean:.1} / 255 mean and \
-                     {worst} / 255 at worst; the lake look is {s:.2} sediment, {g:.2} glacial, \
-                     {t:.2} tannin, {a:.2} algae",
-                    water_looks.palette().len()
-                );
-                let rivers = RiverSet::new(river_tiles, &water_looks);
-                Ok(Startup {
+                stages.mark("water map");
+                let mut spawn_dir = spawn_direction(&args, &sampler);
+                let mut river_walk = None;
+                if args.river_walk {
+                    match RiverWalk::start(&atlas, spawn_dir, sampler.radius_m()) {
+                        Some((walk, bank)) => {
+                            tracing::info!(
+                                "river walk: start {:.1} km from the requested place",
+                                (bank - spawn_dir).length() * sampler.radius_m() / 1000.0
+                            );
+                            spawn_dir = bank;
+                            river_walk = Some(walk);
+                        }
+                        None => return Err("river walk: no river to walk beside".to_string()),
+                    }
+                }
+                stages.mark("spawn");
+                tracing::info!("startup stages: {}", stages.report());
+                let (tiles_tx, tiles_rx) = channel();
+                let rivers = (Arc::clone(&atlas), params, config.seed, tiles_tx);
+                let startup = Startup {
                     config,
                     system,
                     textures,
@@ -1902,13 +2014,43 @@ fn spawn_startup(
                     sampler,
                     water_map,
                     spawn_dir,
-                    rivers,
-                    water_looks,
+                    rivers: tiles_rx,
+                    river_walk,
                     load_ms: start.elapsed().as_secs_f64() * 1.0e3,
-                })
+                };
+                Ok((startup, rivers))
             })();
             // A closed receiver means the app is shutting down.
-            let _ = tx.send(result);
+            match result {
+                Ok((startup, (atlas, params, seed, tiles_tx))) => {
+                    if tx.send(Ok(startup)).is_err() {
+                        return;
+                    }
+                    let begin = Instant::now();
+                    let tiles = river_tiles(&atlas, &params, seed, RIVER_TILE_CELLS);
+                    let built_ms = begin.elapsed().as_secs_f64() * 1.0e3;
+                    let looks = WaterLooks::new(&atlas, &tiles);
+                    let (worst, mean) = looks.quantisation_error();
+                    let [s, g, t, a] = looks.lake_weights();
+                    tracing::info!(
+                        "water looks: {} river palette entries, mix error {mean:.1} / 255 mean \
+                         and {worst} / 255 at worst; the lake look is {s:.2} sediment, {g:.2} \
+                         glacial, {t:.2} tannin, {a:.2} algae",
+                        looks.palette().len()
+                    );
+                    let set = RiverSet::new(tiles, &looks);
+                    tracing::info!(
+                        "river corridors: {} tiles in {built_ms:.0} ms, looks and the renderer's \
+                         vertices {:.0} ms more",
+                        set.tile_count(),
+                        begin.elapsed().as_secs_f64() * 1.0e3 - built_ms
+                    );
+                    let _ = tiles_tx.send((set, looks));
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                }
+            }
         });
     if let Err(e) = spawned {
         tracing::error!("could not spawn the startup thread: {e}");

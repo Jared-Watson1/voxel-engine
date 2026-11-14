@@ -112,6 +112,7 @@ cargo run --release -p vx_game -- --descent --radius-km 50 --voxel-size 0.5 --lo
 cargo run --release -p vx_game -- --flight-km 2                 fly a 2 km square loop over the surface, print a BENCH line, exit
 cargo run --release -p vx_game -- --bench-seconds 30 --edit-test  measure standing still with scripted dig and place brushes
 cargo run --release -p vx_game -- --walk-test                   walk, sprint and jump along the view for 20 s, walk_m and walk_grounded_pct in the BENCH line
+cargo run --release -p vx_game -- --river-walk --latitude -2.7956 --longitude 36.0534   the walk test along the bank of the nearest river, downstream, for 30 s (river_walk_* in the BENCH line)
 cargo run --release -p vx_game -- --walk --pitch -20 --no-overlay --screenshot out.png   a screenshot standing on the ground with the HUD (also --no-hud)
 cargo run --release -p vx_game -- --time-of-day 0.27 --altitude 8   start at a local solar time, optionally high above the terrain (also --latitude, --longitude)
 cargo run --release -p vx_game -- --no-vsync --warp 60 --exposure 1  uncapped, time warp, exposure (also --seed, --workers, --lod-radius)
