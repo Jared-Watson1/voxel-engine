@@ -112,6 +112,22 @@
                 night_radiance: (8.0e-7, 1.33e-6, 3.0e-6),
                 sky_ambient_scale: 1.0,
             ),
+            // The first vegetation layer (D59, D63): the model voxel in metres (grass and flowers
+            // at half of it); per layer (trees, boulders, shrubs, ground plants) the scatter cell
+            // in metres and the coarsest octree level that scatters it; a density multiplier;
+            // the growing season mean at the tree line and its excess over the annual mean at
+            // the poles in degrees Celsius; the slope limit as a share of rock_slope; seeded
+            // variants per species. See FloraParams for each supported range.
+            flora: (
+                voxel_m: 0.25,
+                spacing_m: (7.0, 16.0, 3.5, 1.25),
+                max_levels: (2, 1, 0, 0),
+                cover: 1.0,
+                tree_line_c: 6.7,
+                season_amplitude_c: 10.0,
+                slope_share: 0.8,
+                variants: 3,
+            ),
         ),
         orbit: (
             semi_major_axis_km: 149597870.7,

@@ -3002,6 +3002,9 @@ fn river_level(
     out
 }
 
+#[path = "planet_flora.rs"]
+pub(crate) mod flora_surface;
+
 #[cfg(test)]
 #[path = "planet_tests.rs"]
 mod tests;

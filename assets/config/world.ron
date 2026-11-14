@@ -50,5 +50,12 @@
         detail_normal_strength: 0.5,
         // Shade the sky ambient and the aerial perspective at half resolution (M4.6).
         half_res_ambient: true,
+        // Vegetation (D59): the tree draw distance in metres (boulders to a half, shrubs to 0.15
+        // and ground plants to 0.04 of it; 0 none), supported 0 to 5000; the distance of the
+        // first coarser model level (half for grass and flowers), doubling per level, supported
+        // 5 to 500; the shadow cascades the plants cast into, nearest first, 0 to 4.
+        vegetation_range_m: 1000.0,
+        vegetation_lod_m: 30.0,
+        vegetation_shadow_cascades: 2,
     ),
 )
