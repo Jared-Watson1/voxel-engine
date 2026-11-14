@@ -2139,13 +2139,16 @@ mod tests {
     #[test]
     fn vertices_carry_the_tint_and_the_cover_never_forms_under_water_beaches_or_snow() {
         let (s, off) = (cover(), cover_off());
+        let rock = s.params().terrain.rock_slope;
         let (mut checked, mut protected, mut tinted, mut covered) = (0, 0, 0, 0);
-        for dir in (0..6000u64).map(|k| direction(90_000 + k)) {
-            let (m, _, _) = s.surface_material_at(0, dir);
+        // Chunks of the sealed materials on some slope, so the cover also fires beside them.
+        for dir in (0..60_000u64).map(|k| direction(90_000 + k)) {
+            let (m, _, slope) = s.surface_material_at(0, dir);
             if !matches!(
                 m,
                 Material::SNOW | Material::SAND | Material::ICE | Material::MUD
-            ) {
+            ) || slope < 0.3 * rock
+            {
                 continue;
             }
             let key = surface_key(s, dir, 0);
@@ -2177,13 +2180,13 @@ mod tests {
                 }
             }
             checked += 1;
-            if checked >= 12 {
+            if (checked >= 12 && covered > 0) || checked >= 80 {
                 break;
             }
         }
         println!("{checked} chunks: {protected} protected, {covered} covered, {tinted} tinted");
         assert!(
-            checked >= 4 && protected > 100 && tinted > 0,
+            checked >= 4 && protected > 100 && tinted > 0 && covered > 0,
             "{checked} {protected} {tinted} {covered}"
         );
     }
@@ -2654,7 +2657,7 @@ mod tests {
         let reference = exposed(cover());
         let none = exposed(cover_off());
         type Setter = fn(&mut TerrainParams, f64);
-        let ends: [(&str, Setter, std::ops::RangeInclusive<f64>); 4] = [
+        let ends: [(&str, Setter, std::ops::RangeInclusive<f64>); 3] = [
             (
                 "exposure_slope_from",
                 |t, v| t.exposure_slope_from = v,
@@ -2669,11 +2672,6 @@ mod tests {
                 "exposure_convexity_full",
                 |t, v| t.exposure_convexity_full = v,
                 TerrainParams::EXPOSURE_CONVEXITY_RANGE,
-            ),
-            (
-                "wet_bank_height_m",
-                |t, v| t.wet_bank_height_m = v,
-                TerrainParams::WET_BANK_HEIGHT_RANGE_M,
             ),
         ];
         for (name, set, range) in ends {
@@ -2705,6 +2703,34 @@ mod tests {
                     }
                 }
             }
+        }
+        // The bank height at both ends, beside the test river: no saturated ground above the
+        // water at 0, a wide saturated bank at 20 m; the seams hold.
+        for v in [
+            *TerrainParams::WET_BANK_HEIGHT_RANGE_M.start(),
+            *TerrainParams::WET_BANK_HEIGHT_RANGE_M.end(),
+        ] {
+            let mut p = base;
+            p.terrain.wet_bank_height_m = v;
+            p.validate()
+                .unwrap_or_else(|e| panic!("wet_bank_height_m {v}: {e}"));
+            let s = PlanetSampler::new(SEED, &p, BASE_VOXEL_M, Arc::new(river_atlas(&p)));
+            let points = across_the_river(&s, 0.5);
+            let saturated = points
+                .iter()
+                .filter(|&&q| {
+                    let sample = s.river_at(q);
+                    sample.is_some_and(|r| q.length() - s.radius_m() > r.surface_m + 0.05)
+                        && s.ground_moisture(q, None, sample.as_ref()) >= 0.999
+                })
+                .count();
+            println!("wet_bank_height_m = {v}: {saturated} saturated points above the water");
+            if v == 0.0 {
+                assert_eq!(saturated, 0);
+            } else {
+                assert!(saturated > 5, "{saturated}");
+            }
+            shared_words_agree(&s, vec![("river", points[points.len() / 2].normalize())]);
         }
     }
 

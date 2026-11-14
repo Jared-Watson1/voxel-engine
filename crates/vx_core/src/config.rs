@@ -405,12 +405,14 @@ pub struct TerrainParams {
     /// default 6 km wavelength), the largest tried that keeps the cold chunk medians within 15 %
     /// of the M3 close. Range [`TerrainParams::WARP_RANGE_M`].
     pub warp_m: f64,
-    /// Wavelength of the patch noise that breaks the biome surface into soil and rock patches on
-    /// moderate slopes (D49). Design default 60.0.
+    /// Wavelength of the edge noise of the soil and rock exposure (D49, D58): the lattice of its
+    /// streaks along the fall line and the largest octave of its fractal. Design default 60.0.
     /// Range [`TerrainParams::PATCH_WAVELENGTH_RANGE_M`].
     pub patch_wavelength_m: f64,
-    /// Share of the moderate slopes that show soil or rock patches instead of the biome surface
-    /// (D49). Design default 0.35. Range [`TerrainParams::UNIT_RANGE`].
+    /// How readily soil and rock show through the biome surface (D49, D58): they show where the
+    /// exposure potential of slope, convexity and dryness (0 to 1) exceeds `1 - patch_share`,
+    /// rock a little higher; 0 disables the exposure. Design default 0.35.
+    /// Range [`TerrainParams::UNIT_RANGE`].
     pub patch_share: f64,
     /// Height above the nearest drainage (HAND) at which the riparian wetness of the ground
     /// moisture has fallen to a half (D58): valley floors and shores stay green within about this
