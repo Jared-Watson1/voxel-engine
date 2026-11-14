@@ -663,6 +663,7 @@ mod tests {
                     class: 0,
                     depth_m: 0.0,
                     carve_level: 0,
+                    water_mix: vx_worldgen::WaterMix::default(),
                 };
                 2 * (quads + 1)
             ],
