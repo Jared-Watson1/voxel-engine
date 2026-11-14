@@ -76,6 +76,10 @@
                 // floor meets the natural ground, and the widest that band grows in metres.
                 valley_side_slope: 0.35,
                 valley_reach_max_m: 600.0,
+                // Bed and bank materials (D53, D57): the narrowest river in metres that braids,
+                // the bend asymmetry from which a meander has a sand point bar and a cut bank.
+                braid_min_width_m: 20.0,
+                point_bar_bend: 0.3,
             ),
             // The planet atlas (D31): plates, erosion, rivers, climate and biomes on a cube
             // sphere grid, cached under ~/.cache/voxel-engine/atlas.

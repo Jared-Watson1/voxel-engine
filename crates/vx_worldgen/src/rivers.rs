@@ -130,6 +130,7 @@ impl RiverShape {
                 cascade_slope: t.cascade_slope,
                 riffle_slope: t.riffle_slope,
                 braid_coefficient: t.braid_slope_coefficient,
+                braid_min_width_m: t.braid_min_width_m,
             },
             cascade_step_widths: t.cascade_step_widths,
             min_depth_m: t.river_min_depth_m,
@@ -399,7 +400,8 @@ impl Centreline {
 
     /// The class of the reach at profile `p`.
     pub(crate) fn class_of(&self, p: &ReachProfile) -> ReachClass {
-        self.rule.class(p.slope, p.discharge_m3_s)
+        self.rule
+            .class(p.slope, p.discharge_m3_s, p.nominal_width_m)
     }
 
     /// Point, tangent and second derivative of the centre curve at piece coordinate `x`.

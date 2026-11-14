@@ -194,20 +194,24 @@ pub(crate) struct ClassRule {
     pub(crate) cascade_slope: f64,
     pub(crate) riffle_slope: f64,
     pub(crate) braid_coefficient: f64,
+    pub(crate) braid_min_width_m: f64,
 }
 
 impl ClassRule {
-    /// The class of a reach of valley slope `slope` (drop per metre) and discharge `q_m3_s`:
-    /// a cascade from the cascade slope; riffle and pool from the riffle slope; below it braided when `slope > c Q^-0.44`, tested as
-    /// `slope^25 Q^11 > c^25` (0.44 = 11 / 25) so no power with a fractional exponent is needed;
-    /// meandering otherwise. Braiding is tested under the riffle slope so a steep cobble reach is
-    /// a riffle and pool sequence rather than braided.
-    pub(crate) fn class(&self, slope: f64, q_m3_s: f64) -> ReachClass {
+    /// The class of a reach of valley slope `slope` (drop per metre), discharge `q_m3_s` and
+    /// atlas width `width_m`: a cascade from the cascade slope; riffle and pool from the riffle
+    /// slope; below it braided when `slope > c Q^-0.44`, tested as `slope^25 Q^11 > c^25` (0.44 =
+    /// 11 / 25) so no power with a fractional exponent is needed, on a river at least
+    /// `braid_min_width_m` wide (the gravel bed the rule holds for); meandering otherwise.
+    /// Braiding is tested under the riffle slope so a steep cobble reach is a riffle and pool
+    /// sequence rather than braided.
+    pub(crate) fn class(&self, slope: f64, q_m3_s: f64, width_m: f64) -> ReachClass {
         if slope >= self.cascade_slope {
             ReachClass::Cascade
         } else if slope >= self.riffle_slope {
             ReachClass::RifflePool
         } else if q_m3_s > 0.0
+            && width_m >= self.braid_min_width_m
             && pow_int(slope, 25) * pow_int(q_m3_s, 11) > pow_int(self.braid_coefficient, 25)
         {
             ReachClass::Braided
@@ -341,13 +345,16 @@ mod tests {
             cascade_slope: 0.04,
             riffle_slope: 0.02,
             braid_coefficient: 0.0125,
+            braid_min_width_m: 20.0,
         };
-        assert_eq!(rule.class(0.1, 1.0), ReachClass::Cascade);
-        assert_eq!(rule.class(0.0005, 0.5), ReachClass::Meandering);
-        assert_eq!(rule.class(0.025, 0.01), ReachClass::RifflePool);
-        assert_eq!(rule.class(0.01, 100.0), ReachClass::Braided);
+        assert_eq!(rule.class(0.1, 1.0, 4.0), ReachClass::Cascade);
+        assert_eq!(rule.class(0.0005, 0.5, 3.0), ReachClass::Meandering);
+        assert_eq!(rule.class(0.025, 0.01, 1.0), ReachClass::RifflePool);
+        assert_eq!(rule.class(0.01, 100.0, 40.0), ReachClass::Braided);
         // 0.0125 * 4^-0.44 = 0.00679
-        assert_eq!(rule.class(0.0069, 4.0), ReachClass::Braided);
-        assert_eq!(rule.class(0.0066, 4.0), ReachClass::Meandering);
+        assert_eq!(rule.class(0.0069, 4.0, 20.0), ReachClass::Braided);
+        assert_eq!(rule.class(0.0066, 4.0, 20.0), ReachClass::Meandering);
+        // Over the braiding slope but narrower than the gravel plain needs: a meander.
+        assert_eq!(rule.class(0.01, 100.0, 19.0), ReachClass::Meandering);
     }
 }
