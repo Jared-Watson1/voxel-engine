@@ -7,7 +7,7 @@ use vx_voxel::{Face, mesh_chunk_lod, transition_slab};
 
 use super::*;
 use crate::atlas::{River, RiverPoint, node_direction};
-use crate::rivers::{RiverShape, centreline, river_tiles};
+use crate::rivers::{RiverShape, centreline, river_tiles, river_tiles_on};
 use crate::seed::splitmix64;
 
 const SEED: u64 = 1;
@@ -1282,6 +1282,41 @@ fn above_triangle(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> bool {
         cross((a.0 - c.0, a.1 - c.1), (-c.0, -c.1)),
     ];
     s.iter().all(|&v| v >= -1e-6) || s.iter().all(|&v| v <= 1e-6)
+}
+
+/// Wall time of the river corridor build on the real seed 1 atlas with one thread and with every
+/// core, back to back (the startup's wait before the planet appears). Run with `--ignored
+/// --nocapture` in release.
+#[test]
+#[ignore]
+fn real_atlas_river_tile_build_time() {
+    let params = PlanetParams::default();
+    let (atlas, _) = PlanetAtlas::load_or_build(
+        PlanetAtlas::default_cache_dir().as_deref(),
+        SEED,
+        &params,
+        4,
+        &crate::atlas::AtlasProgress::default(),
+    );
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    for threads in [cores, 1, cores] {
+        let start = Instant::now();
+        let tiles = river_tiles_on(&atlas, &params, SEED, 8, threads);
+        println!(
+            "river tiles on {threads} threads: {} tiles in {:.0} ms",
+            tiles.len(),
+            start.elapsed().as_secs_f64() * 1.0e3
+        );
+    }
+}
+
+#[test]
+fn the_river_tiles_are_the_same_for_any_thread_count() {
+    let river = river_sampler();
+    let one = river_tiles_on(river.atlas(), river.params(), SEED, 4, 1);
+    let seven = river_tiles_on(river.atlas(), river.params(), SEED, 4, 7);
+    assert!(!one.is_empty());
+    assert_eq!(one, seven);
 }
 
 /// Every ground point the carve cuts more than a voxel below the river's level lies under a strip
