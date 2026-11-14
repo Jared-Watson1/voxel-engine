@@ -13,6 +13,7 @@ mod nav;
 mod overlay;
 mod player;
 mod profiler;
+mod river_walk;
 mod rivers;
 mod shadows;
 mod sky;
