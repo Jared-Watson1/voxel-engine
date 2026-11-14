@@ -121,7 +121,9 @@ struct Startup {
     sampler: Arc<PlanetSampler>,
     water_map: vx_render::WaterLevelMap,
     spawn_dir: DVec3,
-    river_tiles: Vec<RiverTile>,
+    /// The river corridors (D52), built on the startup thread after this result is sent, so the
+    /// planet appears without waiting for them (34 s on one thread for the seed 1 planet).
+    river_tiles: Receiver<Vec<RiverTile>>,
     /// `--river-walk`: the river beside the spawn, whose bank `spawn_dir` stands on.
     river_walk: Option<RiverWalk>,
     load_ms: f64,
@@ -221,6 +223,8 @@ struct Running {
     jobs: JobSystem,
     startup_tx: Sender<Result<Startup, String>>,
     startup_rx: Receiver<Result<Startup, String>>,
+    /// The river corridors of the current world while the startup thread still builds them.
+    pending_river_tiles: Option<Receiver<Vec<RiverTile>>>,
     /// Progress of the atlas build on the startup thread, for the HUD.
     atlas_progress: Arc<AtlasProgress>,
     atlas_report: Option<AtlasReport>,
@@ -498,6 +502,7 @@ impl Running {
             jobs,
             startup_tx,
             startup_rx,
+            pending_river_tiles: None,
             atlas_progress,
             atlas_report: None,
             atlas_stats: None,
@@ -1288,6 +1293,19 @@ impl Running {
     }
 
     fn poll_startup(&mut self, args: &Args) {
+        if let Some(rx) = &self.pending_river_tiles {
+            match rx.try_recv() {
+                Ok(tiles) => {
+                    self.rivers = RiverSet::new(tiles);
+                    self.pending_river_tiles = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    tracing::error!("the river corridors were not built");
+                    self.pending_river_tiles = None;
+                }
+            }
+        }
         while let Ok(result) = self.startup_rx.try_recv() {
             match result {
                 Ok(startup) => {
@@ -1426,7 +1444,8 @@ impl Running {
         if !self.camera_placed {
             self.place_camera(&mut world, spawn_dir);
         }
-        self.rivers = RiverSet::new(river_tiles);
+        self.rivers = RiverSet::new(Vec::new());
+        self.pending_river_tiles = Some(river_tiles);
         self.river_walk = river_walk;
         self.world = Some(world);
         self.world_error = None;
@@ -1588,8 +1607,9 @@ impl Running {
                 Some(1)
             }
             Automation::WaitingForWorld => {
-                let settled =
-                    self.world.as_ref().is_some_and(World::is_settled) && self.rivers.is_complete();
+                let settled = self.world.as_ref().is_some_and(World::is_settled)
+                    && self.pending_river_tiles.is_none()
+                    && self.rivers.is_complete();
                 let timed_out = self.started.elapsed().as_secs_f64() > SETTLE_TIMEOUT_S;
                 if settled || timed_out {
                     if timed_out {
@@ -1835,6 +1855,37 @@ impl Running {
     }
 }
 
+/// Wall time of the startup thread's stages, for the log (the startup is the wait before the
+/// planet appears).
+struct StageTimes {
+    last: Instant,
+    stages: Vec<(&'static str, f64)>,
+}
+
+impl StageTimes {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            stages: Vec::new(),
+        }
+    }
+
+    fn mark(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.stages
+            .push((name, (now - self.last).as_secs_f64() * 1.0e3));
+        self.last = now;
+    }
+
+    fn report(&self) -> String {
+        self.stages
+            .iter()
+            .map(|(name, ms)| format!("{name} {ms:.0} ms"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 /// Loads the world and system configs, generates the material textures and the star catalogue
 /// and loads or builds the atlas on a thread, so the main thread never reads a file or runs
 /// generation (D9).
@@ -1852,6 +1903,7 @@ fn spawn_startup(
         .name("vx-startup".into())
         .spawn(move || {
             let start = Instant::now();
+            let mut stages = StageTimes::new();
             let result = (|| {
                 let read = |path: &std::path::Path| {
                     std::fs::read_to_string(path)
@@ -1859,6 +1911,7 @@ fn spawn_startup(
                 };
                 let config = parse_config(&read(&world_path)?, &args)?;
                 let system = parse_system(&read(&system_path)?, &args)?;
+                stages.mark("config");
                 let generated = material_textures(config.seed, MATERIAL_TEXTURE_SIZE);
                 let textures = MaterialTextures {
                     size: generated.size,
@@ -1866,8 +1919,10 @@ fn spawn_startup(
                     roughness: material_roughness().to_vec(),
                 }
                 .prepare()?;
+                stages.mark("textures");
                 let stars =
                     PreparedStarCatalogue::new(&star_records(config.seed, &config.lighting));
+                stages.mark("stars");
                 progress.set(AtlasStage::Plates, 0);
                 let cache_dir = if args.no_atlas_cache {
                     None
@@ -1884,6 +1939,7 @@ fn spawn_startup(
                     &progress,
                 );
                 progress.set(AtlasStage::Done, 100);
+                stages.mark("atlas");
                 let atlas = Arc::new(atlas);
                 let params = system.planet.params;
                 let atlas_stats = atlas.stats();
@@ -1893,11 +1949,13 @@ fn spawn_startup(
                     config.voxel_size_m,
                     Arc::clone(&atlas),
                 ));
+                stages.mark("sampler");
                 let water_map = vx_render::WaterLevelMap::new(
                     atlas.cells_per_face(),
                     atlas.water_level_layers(),
                     &atlas.water_depth_layers(),
                 );
+                stages.mark("water map");
                 let mut spawn_dir = spawn_direction(&args, &sampler);
                 let mut river_walk = None;
                 if args.river_walk {
@@ -1913,8 +1971,11 @@ fn spawn_startup(
                         None => return Err("river walk: no river to walk beside".to_string()),
                     }
                 }
-                let river_tiles = river_tiles(&atlas, &params, config.seed, RIVER_TILE_CELLS);
-                Ok(Startup {
+                stages.mark("spawn");
+                tracing::info!("startup stages: {}", stages.report());
+                let (tiles_tx, tiles_rx) = channel();
+                let rivers = (Arc::clone(&atlas), params, config.seed, tiles_tx);
+                let startup = Startup {
                     config,
                     system,
                     textures,
@@ -1925,13 +1986,31 @@ fn spawn_startup(
                     sampler,
                     water_map,
                     spawn_dir,
-                    river_tiles,
+                    river_tiles: tiles_rx,
                     river_walk,
                     load_ms: start.elapsed().as_secs_f64() * 1.0e3,
-                })
+                };
+                Ok((startup, rivers))
             })();
             // A closed receiver means the app is shutting down.
-            let _ = tx.send(result);
+            match result {
+                Ok((startup, (atlas, params, seed, tiles_tx))) => {
+                    if tx.send(Ok(startup)).is_err() {
+                        return;
+                    }
+                    let begin = Instant::now();
+                    let tiles = river_tiles(&atlas, &params, seed, RIVER_TILE_CELLS);
+                    tracing::info!(
+                        "river corridors: {} tiles in {:.0} ms",
+                        tiles.len(),
+                        begin.elapsed().as_secs_f64() * 1.0e3
+                    );
+                    let _ = tiles_tx.send(tiles);
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                }
+            }
         });
     if let Err(e) = spawned {
         tracing::error!("could not spawn the startup thread: {e}");
