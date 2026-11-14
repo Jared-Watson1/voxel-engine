@@ -44,15 +44,16 @@
 use glam::DVec3;
 use vx_core::CHUNK_SIZE;
 use vx_core::mesh::{
-    MAX_GROUND_MOISTURE, MAX_MATERIAL_WEIGHT, POSITION_UNITS_PER_VOXEL, decode_octahedral,
+    FLAG_TRANSITION_FULL_RES, MAX_GROUND_MOISTURE, MAX_MATERIAL_WEIGHT, POSITION_UNITS_PER_VOXEL,
+    decode_octahedral,
 };
 use vx_voxel::{Chunk, ChunkKey, Material, PackedMesh, SampleBlock, mesh_chunk_lod};
 
-use crate::ground::{CoverShares, GroundMemo, quantise_moisture, warmth_class};
+use crate::ground::{CoverShares, ExposureInput, GroundMemo, quantise_moisture, warmth_class};
 use crate::planet::{
-    ALPINE_MIN_LIFT_C, BOREAL_ABOVE, COOL_BELOW_C, ClimateMemo, GRASSLAND_ABOVE, SAVANNA_ABOVE,
-    TEMPERATE_ABOVE, TEMPERATE_BELOW_C, TROPICAL_ABOVE, TUNDRA_BAND_C, land_biome,
-    land_surface_material,
+    ALPINE_MIN_LIFT_C, BOREAL_ABOVE, COOL_BELOW_C, ClimateMemo, CrestGrid, GRASSLAND_ABOVE,
+    RiverGrid, SAVANNA_ABOVE, TEMPERATE_ABOVE, TEMPERATE_BELOW_C, TROPICAL_ABOVE, TUNDRA_BAND_C,
+    land_biome, land_surface_material,
 };
 use crate::seed::splitmix64;
 use crate::{Biome, PlanetSampler};
@@ -507,6 +508,10 @@ struct BlendStats {
     evaluated: usize,
     /// Vertices whose material word changed.
     changed: usize,
+    /// Vertices inside a river's valley, which took a river sample (D58).
+    river_samples: usize,
+    /// Vertices whose cover read the height grid's slope and convexity (D58, D63).
+    crest_reads: usize,
 }
 
 impl PlanetSampler {
@@ -532,7 +537,15 @@ impl PlanetSampler {
         let skip_borders = (rules.band_c <= 0.0 && rules.band_moisture <= 0.0)
             || (early_out && !self.keep_chunk_thresholds(key, &mut rules, &mut memo.climate));
         stats.early_out = skip_borders;
-        let patch_lift = self.patch_lift_at(key.level);
+        // A full resolution transition vertex is the face vertex of the finer chunk across that
+        // face (D22, D26), so it takes the finer level's exposure and river inputs: both chunks
+        // then pack it alike (rule 6). Index 0 is the chunk's own level, 1 the finer one.
+        let fine_level = key.level.saturating_sub(1);
+        let presence = [key.level, fine_level].map(|l| 1.0 - self.patch_lift_at(l));
+        let crest_levels = [key.level, fine_level].map(|l| self.crest_level(l));
+        let river_levels = [key.level, fine_level].map(PlanetSampler::river_grid_level);
+        let mut crest_grids: [Option<CrestGrid>; 2] = [None, None];
+        let mut river_grids: [Option<RiverGrid>; 2] = [None, None];
         let unit_m = self.base_voxel_size_m() / UNITS_PER_VOXEL as f64;
         let scale = 1i64 << key.level;
         let chunk_units = UNITS_PER_VOXEL * CHUNK_SIZE as i64;
@@ -583,13 +596,25 @@ impl PlanetSampler {
                     word = blended;
                 }
             }
+            let fine = usize::from(v.flags() & FLAG_TRANSITION_FULL_RES != 0);
+            // The river function interpolated from a coarser node grid: a few dozen river
+            // samples a chunk, most of them skipped by the valley box test, none at the coarse
+            // levels.
+            let river = river_levels[fine].and_then(|level| {
+                self.river_near(
+                    river_grids[fine].get_or_insert_with(|| self.river_grid(level)),
+                    p,
+                )
+            });
+            stats.river_samples += usize::from(river.is_some());
+            let normal = normal.as_dvec3();
             let ground = self.ground_site(
                 &point,
                 site.moisture,
                 p,
                 r,
-                Some(normal.as_dvec3()),
-                None,
+                Some(normal),
+                river.as_ref(),
                 &mut memo,
             );
             let mut moisture = ground.moisture;
@@ -603,7 +628,23 @@ impl PlanetSampler {
                 && !frozen_or_sandy
                 && temperature_c >= rules.snow_c + rules.band_c
             {
-                let shares = self.cover_shares(&ground, self.patch_at(p), patch_lift, normal_up);
+                let grids = &mut crest_grids;
+                let shares = self.cover_shares(
+                    &ground,
+                    normal_up,
+                    presence[fine],
+                    || {
+                        stats.crest_reads += 1;
+                        let grid =
+                            grids[fine].get_or_insert_with(|| self.crest_grid(crest_levels[fine]));
+                        let crest = self.crest_at(grid, p);
+                        ExposureInput {
+                            slope: crest.slope,
+                            convexity: crest.convexity,
+                        }
+                    },
+                    || self.edge_noise(p, normal),
+                );
                 if shares.total() > 0.0 {
                     word = apply_cover(word, &shares, dither(p));
                     moisture = Self::marsh_moisture(moisture, shares.mud);
@@ -672,14 +713,14 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, OnceLock};
 
-    use vx_core::mesh::FLAG_TRANSITION_FULL_RES;
     use vx_core::{AtlasParams, PackedVertex, PlanetParams, TerrainParams, WorldConfig, WorldPos};
     use vx_voxel::{Brush, BrushOp, BrushShape, Face, mesh_chunk, transition_slab};
 
     use super::*;
-    use crate::PlanetAtlas;
+    use crate::atlas::{FaceGrids, River, RiverPoint};
     use crate::ground::GroundSite;
     use crate::planet::FILL_CLIMATE_SIDE;
+    use crate::{PlanetAtlas, RiverSample};
 
     const SEED: u64 = 1;
     const BASE_VOXEL_M: f64 = 1.0;
@@ -704,26 +745,40 @@ mod tests {
             terrain: TerrainParams {
                 biome_band_c: band_c,
                 biome_band_moisture: band_moisture,
-                // The 64 cell test atlas has few slopes over the default moderate slope.
+                // The 64 cell test atlas has few slopes over the default moderate slope; the
+                // exposure's start slope and full convexity keep about their default shares of
+                // the rock slope.
                 rock_slope: 0.12,
+                exposure_slope_from: 0.04,
+                exposure_convexity_full: 0.016,
                 ..TerrainParams::default()
             },
             ..PlanetParams::default()
         }
     }
 
-    /// The default cover on slopes that are common on the test planet.
+    /// HAND of every node of [`dry_atlas`], metres: the riparian wetness there is under 0.003.
+    const DRY_HAND_M: f32 = 150.0;
+
+    /// The placeholder atlas with its HAND raised to [`DRY_HAND_M`] everywhere. The placeholder
+    /// has no hydrology, so its HAND is 0 and every point would be riparian wet (moisture at
+    /// least 0.85, where the cover has closed); here the moisture follows the climate.
+    fn dry_atlas(p: &PlanetParams) -> PlanetAtlas {
+        let mut atlas = PlanetAtlas::placeholder(SEED, p);
+        atlas.hydro.hand = FaceGrids::new(atlas.cells_per_face(), DRY_HAND_M);
+        atlas
+    }
+
+    fn cover_sampler(p: &PlanetParams) -> PlanetSampler {
+        PlanetSampler::new(SEED, p, BASE_VOXEL_M, Arc::new(dry_atlas(p)))
+    }
+
+    /// The default cover on slopes that are common on the test planet, over the dry atlas.
     fn cover() -> &'static PlanetSampler {
         static S: OnceLock<PlanetSampler> = OnceLock::new();
         S.get_or_init(|| {
             let t = TerrainParams::default();
-            let p = cover_params(t.biome_band_c, t.biome_band_moisture);
-            PlanetSampler::new(
-                SEED,
-                &p,
-                BASE_VOXEL_M,
-                Arc::new(PlanetAtlas::placeholder(SEED, &p)),
-            )
+            cover_sampler(&cover_params(t.biome_band_c, t.biome_band_moisture))
         })
     }
 
@@ -1081,21 +1136,46 @@ mod tests {
     /// of `dirs` (a name and a direction) hold identical words in every chunk that holds them;
     /// returns how many vertices the blend rewrote in the chunks checked.
     fn shared_words_agree(s: &PlanetSampler, dirs: Vec<(&str, DVec3)>) -> usize {
+        shared_words_agree_at(s, dirs, 1, None)
+    }
+
+    /// [`shared_words_agree`] around a chunk of `level` (at least 1); with `against`, the count is
+    /// of the vertices whose words differ from `against`'s meshes instead of the unblended ones.
+    fn shared_words_agree_at(
+        s: &PlanetSampler,
+        dirs: Vec<(&str, DVec3)>,
+        level: u8,
+        against: Option<&PlanetSampler>,
+    ) -> usize {
         let mut changed = 0;
+        let count = |m: &Meshed| {
+            against.map_or_else(
+                || m.changed(),
+                |other| {
+                    let o = Meshed::new(other, m.key, &[]);
+                    m.mesh
+                        .vertices
+                        .iter()
+                        .zip(&o.mesh.vertices)
+                        .filter(|(a, b)| a.words != b.words)
+                        .count()
+                },
+            )
+        };
         for (name, dir) in dirs {
-            let key = surface_key(s, dir, 1);
+            let key = surface_key(s, dir, level);
             let coarse = Meshed::new(s, key, &[]);
-            changed += coarse.changed();
+            changed += count(&coarse);
             let (mut same, mut transition) = (Vec::new(), Vec::new());
             for face in Face::ALL {
                 let neighbour = Meshed::new(s, key.neighbour(face), &[]);
-                changed += neighbour.changed();
+                changed += count(&neighbour);
                 same.extend(assert_same_level_face(&coarse, &neighbour, face));
                 let fine: Vec<Meshed> = finer_across(key, face)
                     .into_iter()
                     .map(|k| Meshed::new(s, k, &[]))
                     .collect();
-                changed += fine.iter().map(Meshed::changed).sum::<usize>();
+                changed += fine.iter().map(&count).sum::<usize>();
                 transition.extend(assert_transition_face(&coarse, &fine, face));
             }
             println!(
@@ -1831,45 +1911,162 @@ mod tests {
         1.0 / (1.0 + slope * slope).sqrt()
     }
 
-    #[test]
-    fn patches_show_on_dry_moderate_slopes_and_close_over_on_wet_ones() {
-        let s = cover();
-        let t = &s.params().terrain;
-        let slope = 0.75 * t.rock_slope;
-        let dry = s.cover_shares(&ground_site(0.05, 0.05, 50.0), 1.0, 0.0, cos_of(slope));
-        assert!(dry.rock + dry.soil > 0.9, "{dry:?}");
-        let wet = s.cover_shares(
-            &ground_site(t.patch_moisture_close, 0.9, 50.0),
-            1.0,
-            0.0,
+    /// The default terrain (rock slope 0.6, exposure from 0.2) with the cover on, for the rule's
+    /// unit tests.
+    fn default_cover() -> &'static PlanetSampler {
+        static S: OnceLock<PlanetSampler> = OnceLock::new();
+        S.get_or_init(|| {
+            let mut p = cover_params(1.0, 0.03);
+            p.terrain.rock_slope = TerrainParams::default().rock_slope;
+            p.terrain.exposure_slope_from = TerrainParams::default().exposure_slope_from;
+            cover_sampler(&p)
+        })
+    }
+
+    /// The cover shares at a dry site on a slope with a given convexity and noise.
+    fn shares_at(
+        s: &PlanetSampler,
+        moisture: f64,
+        slope: f64,
+        convexity: f64,
+        noise: f64,
+    ) -> CoverShares {
+        s.cover_shares(
+            &ground_site(moisture, moisture, 50.0),
             cos_of(slope),
-        );
-        assert_eq!(wet.rock + wet.soil, 0.0, "{wet:?}");
-        let flat = s.cover_shares(&ground_site(0.05, 0.05, 50.0), 1.0, 0.0, cos_of(0.02));
-        assert_eq!(flat.rock + flat.soil + flat.gravel, 0.0, "{flat:?}");
-        let faded = s.cover_shares(&ground_site(0.05, 0.05, 50.0), 1.0, 1.0, cos_of(slope));
-        assert_eq!(faded.rock + faded.soil, 0.0, "{faded:?}");
-        let no_noise = s.cover_shares(&ground_site(0.05, 0.05, 50.0), -1.0, 0.0, cos_of(slope));
-        assert_eq!(no_noise.rock + no_noise.soil, 0.0, "{no_noise:?}");
-        // The shares are continuous in the patch value: no step wider than the edge allows.
-        let mut last = s.cover_shares(&ground_site(0.05, 0.05, 50.0), -1.0, 0.0, cos_of(slope));
-        for k in 1..=2000 {
-            let v = -1.0 + 2.0 * f64::from(k) / 2000.0;
-            let now = s.cover_shares(&ground_site(0.05, 0.05, 50.0), v, 0.0, cos_of(slope));
-            assert!(
-                (now.total() - last.total()).abs() < 0.05,
-                "{v}: {last:?} {now:?}"
+            1.0,
+            || ExposureInput {
+                slope: 1.0,
+                convexity,
+            },
+            || noise,
+        )
+    }
+
+    /// The exposure (D58, D63): none on gentle slopes whatever the convexity and the noise, more
+    /// on crests than on planar slopes and none in hollows, more with the slope, closed under
+    /// grass as the moisture rises and gone where the level's presence is 0; continuous in every
+    /// input.
+    #[test]
+    fn the_exposure_follows_the_slope_the_crests_and_the_dryness() {
+        let s = default_cover();
+        let t = &s.params().terrain;
+        let full = t.exposure_convexity_full;
+        // Under the start slope the relief and the noise are not even read.
+        for slope in [0.0, 0.05, 0.1, 0.9 * t.exposure_slope_from] {
+            let shares = s.cover_shares(
+                &ground_site(0.0, 0.0, 50.0),
+                cos_of(slope),
+                1.0,
+                || panic!("the relief read at slope {slope}"),
+                || panic!("the noise read at slope {slope}"),
             );
-            last = now;
+            assert_eq!(shares.total(), 0.0, "{slope}: {shares:?}");
         }
+        let total = |m: f64, slope: f64, c: f64, n: f64| shares_at(s, m, slope, c, n).total();
+        // A steep dry crest is exposed, a steep dry hollow is not (no scree under 0.45).
+        assert!(total(0.05, 0.5, full, 0.0) > 0.9);
+        assert_eq!(total(0.05, 0.42, -full, 1.0), 0.0);
+        // Soil and rock on crests over planar slopes over hollows, at every slope and noise;
+        // the hollows of steep slopes hold scree instead.
+        let bare = |slope: f64, c: f64, n: f64| {
+            let shares = shares_at(s, 0.05, slope, c, n);
+            shares.rock + shares.soil
+        };
+        for slope in [0.3, 0.4, 0.5, 0.55] {
+            for n in [-1.0, -0.3, 0.3, 1.0] {
+                let (crest, planar, hollow) = (
+                    bare(slope, full, n),
+                    bare(slope, 0.0, n),
+                    bare(slope, -0.5 * full, n),
+                );
+                assert!(crest >= planar && planar >= hollow, "{slope} {n}");
+            }
+        }
+        assert!(shares_at(s, 0.05, 0.55, -full, 0.0).gravel > 0.5);
+        assert!(total(0.05, 0.55, 0.0, 0.5) > total(0.05, 0.35, 0.0, 0.5));
+        // Closed under grass at the closing moisture, less on wetter ground.
+        assert_eq!(total(t.patch_moisture_close, 0.5, full, 1.0), 0.0);
+        assert!(total(0.6, 0.5, 0.5 * full, 0.0) < total(0.1, 0.5, 0.5 * full, 0.0));
+        let gone = s.cover_shares(
+            &ground_site(0.05, 0.05, 50.0),
+            cos_of(0.5),
+            0.0,
+            || panic!("relief"),
+            || panic!("noise"),
+        );
+        assert_eq!(gone.total(), 0.0);
+        // Rock where the potential is highest, soil around it.
+        let crest = shares_at(s, 0.0, 0.58, full, 1.0);
+        assert!(crest.rock > 0.5 && crest.soil < crest.rock, "{crest:?}");
+        // Continuous: fine sweeps of the slope, the convexity and the noise.
+        let mut worst = 0.0f64;
+        for k in 0..=4000 {
+            let x = f64::from(k) / 4000.0;
+            let pairs = [
+                (
+                    shares_at(s, 0.1, 0.6 * x, 0.5 * full, 0.2),
+                    shares_at(s, 0.1, 0.6 * (x + 2.5e-4), 0.5 * full, 0.2),
+                ),
+                (
+                    shares_at(s, 0.1, 0.5, full * (2.0 * x - 1.0), 0.2),
+                    shares_at(s, 0.1, 0.5, full * (2.0 * x - 1.0 + 5e-4), 0.2),
+                ),
+                (
+                    shares_at(s, 0.1, 0.5, 0.0, 2.0 * x - 1.0),
+                    shares_at(s, 0.1, 0.5, 0.0, 2.0 * x - 1.0 + 5e-4),
+                ),
+            ];
+            for (a, b) in pairs {
+                worst = worst
+                    .max((a.total() - b.total()).abs())
+                    .max((a.rock - b.rock).abs());
+            }
+        }
+        assert!(worst < 0.02, "largest step {worst}");
+    }
+
+    /// Skipping the relief and the noise where they cannot move a share changes no result: at
+    /// random inputs, where the gate skips, every noise gives the same shares.
+    #[test]
+    fn the_exposure_gates_are_exact() {
+        let s = default_cover();
+        let unit = |h: u64| (splitmix64(h) >> 11) as f64 / (1u64 << 53) as f64;
+        let (mut skipped, mut read) = (0, 0);
+        for k in 0..20_000u64 {
+            let wither = unit(4 * k).sqrt();
+            let presence = unit(4 * k + 1).min(1.0);
+            let slope = 0.7 * unit(4 * k + 2);
+            let relief = ExposureInput {
+                slope: 0.8 * unit(4 * k + 3),
+                convexity: 0.3 * (unit(4 * k + 7) - 0.5),
+            };
+            let potential = s.exposure_potential(wither, presence, slope, &relief);
+            if s.noise_moves(potential) {
+                read += 1;
+                continue;
+            }
+            skipped += 1;
+            let base = s.exposure_shares(potential, 0.0);
+            for n in [-1.0, -0.5, 0.5, 1.0] {
+                assert_eq!(s.exposure_shares(potential, n), base, "{potential:?}");
+            }
+        }
+        assert!(skipped > 1000 && read > 300, "{skipped} {read}");
     }
 
     #[test]
     fn marsh_needs_low_hand_wet_climate_and_flat_ground() {
         let s = cover();
         let marsh = |hand, climate, slope| {
-            s.cover_shares(&ground_site(0.9, climate, hand), -1.0, 0.0, cos_of(slope))
-                .mud
+            s.cover_shares(
+                &ground_site(0.9, climate, hand),
+                cos_of(slope),
+                1.0,
+                || panic!("relief"),
+                || panic!("noise"),
+            )
+            .mud
         };
         assert!(marsh(0.5, 0.9, 0.0) > 0.5);
         assert_eq!(marsh(30.0, 0.9, 0.0), 0.0);
@@ -1878,15 +2075,16 @@ mod tests {
         let off = TerrainParams::default();
         let mut p = params(off.biome_band_c, off.biome_band_moisture);
         p.terrain.marsh_hand_m = 0.0;
-        let none = PlanetSampler::new(
-            SEED,
-            &p,
-            BASE_VOXEL_M,
-            Arc::new(PlanetAtlas::placeholder(SEED, &p)),
-        );
+        let none = cover_sampler(&p);
         assert_eq!(
-            none.cover_shares(&ground_site(0.9, 0.9, 0.5), -1.0, 0.0, 1.0)
-                .mud,
+            none.cover_shares(
+                &ground_site(0.9, 0.9, 0.5),
+                1.0,
+                1.0,
+                || panic!("relief"),
+                || panic!("noise")
+            )
+            .mud,
             0.0
         );
     }
@@ -1912,7 +2110,7 @@ mod tests {
         assert_eq!(none, grass);
     }
 
-    /// The test planet with the same slopes as [`cover`] and the cover off.
+    /// The test planet with the same slopes and dry atlas as [`cover`] and the cover off.
     fn cover_off() -> &'static PlanetSampler {
         static S: OnceLock<PlanetSampler> = OnceLock::new();
         S.get_or_init(|| {
@@ -1920,13 +2118,22 @@ mod tests {
             let mut p = cover_params(t.biome_band_c, t.biome_band_moisture);
             p.terrain.patch_share = 0.0;
             p.terrain.marsh_hand_m = 0.0;
-            PlanetSampler::new(
-                SEED,
-                &p,
-                BASE_VOXEL_M,
-                Arc::new(PlanetAtlas::placeholder(SEED, &p)),
-            )
+            cover_sampler(&p)
         })
+    }
+
+    /// Weights of the cover materials (soil, rock, gravel, mud) in a word.
+    fn cover_weight(word: u32) -> u32 {
+        unpack_slots(word)
+            .iter()
+            .filter(|&&(m, _)| {
+                matches!(
+                    Material(m),
+                    Material::SOIL | Material::ROCK | Material::GRAVEL | Material::MUD
+                )
+            })
+            .map(|&(_, w)| u32::from(w))
+            .sum()
     }
 
     #[test]
@@ -1959,7 +2166,9 @@ mod tests {
                         | Material::ICE
                         | Material::MUD
                         | Material::BASALT
-                );
+                ) || unpack_slots(b.words[2]).iter().any(|&(m, w)| {
+                    w > 0 && matches!(Material(m), Material::SNOW | Material::ICE | Material::SAND)
+                });
                 if sealed {
                     assert_eq!(a.words[2], b.words[2], "{dominant:?} covered");
                     protected += 1;
@@ -1972,6 +2181,7 @@ mod tests {
                 break;
             }
         }
+        println!("{checked} chunks: {protected} protected, {covered} covered, {tinted} tinted");
         assert!(
             checked >= 4 && protected > 100 && tinted > 0,
             "{checked} {protected} {tinted} {covered}"
@@ -2015,6 +2225,18 @@ mod tests {
         }
     }
 
+    /// A river sample at `valley_share` with its surface `below_m` under the point `p`.
+    fn bank_sample(s: &PlanetSampler, p: DVec3, below_m: f64, valley_share: f64) -> RiverSample {
+        RiverSample {
+            surface_m: p.length() - s.radius_m() - below_m,
+            depth_m: -below_m,
+            speed_m_s: 0.0,
+            across_m: 3.0,
+            class: crate::ReachClass::Meandering,
+            valley_share,
+        }
+    }
+
     #[test]
     fn ground_moisture_is_the_same_on_every_thread_and_river_samples_wet_the_bank() {
         let s = cover();
@@ -2040,14 +2262,39 @@ mod tests {
         assert!(threads.iter().all(|t| *t == base));
         let p = dirs[0] * s.radius_m();
         let dry = s.ground_moisture(p, None, None);
-        let bank = crate::RiverSample {
-            surface_m: p.length() - s.radius_m() - 0.5,
-            depth_m: 0.0,
-            speed_m_s: 0.0,
-            across_m: 3.0,
-            class: crate::ReachClass::Meandering,
-        };
-        assert!(s.ground_moisture(p, None, Some(&bank)) >= dry);
+        let t = &s.params().terrain;
+        // A bank at the water is saturated; the wetness falls with the height, fades over the
+        // outer valley and is gone at the reach and at the valley edge.
+        assert_eq!(
+            s.ground_moisture(p, None, Some(&bank_sample(s, p, 0.0, 0.1))),
+            1.0
+        );
+        assert!(s.ground_moisture(p, None, Some(&bank_sample(s, p, 0.05, 0.1))) > 0.98);
+        // Away from the channel the bank is not saturated, only wet.
+        let floodplain = s.ground_moisture(p, None, Some(&bank_sample(s, p, 0.05, 0.4)));
+        assert!(floodplain < 0.99 && floodplain > dry, "{floodplain}");
+        let mut last = 1.0;
+        for below in [1.0, 2.0, 4.0, 8.0, 16.0] {
+            let g = s.ground_moisture(p, None, Some(&bank_sample(s, p, below, 0.2)));
+            assert!(g <= last && g > dry, "{below} m: {g} against {dry}");
+            last = g;
+        }
+        let ceiling = s.river_wet_ceiling_m(0.0);
+        let at_reach = bank_sample(s, p, ceiling, 0.2);
+        assert_eq!(s.ground_moisture(p, None, Some(&at_reach)), dry);
+        let at_edge = bank_sample(s, p, 0.5, 1.0);
+        assert_eq!(s.ground_moisture(p, None, Some(&at_edge)), dry);
+        let mut last = s.ground_moisture(p, None, Some(&bank_sample(s, p, 2.0, 0.5)));
+        for k in 0..=100 {
+            let share = 0.5 + 0.5 * f64::from(k) / 100.0;
+            let g = s.ground_moisture(p, None, Some(&bank_sample(s, p, 2.0, share)));
+            assert!(
+                g <= last + 1e-12 && last - g < 0.05,
+                "{share}: {g} after {last}"
+            );
+            last = g;
+        }
+        assert!(t.wet_bank_height_m > 0.5);
     }
 
     #[test]
@@ -2058,26 +2305,598 @@ mod tests {
             .map(|d| ("land", d))
             .collect();
         dirs.push(("cube edge", cube_edge_land(s)));
-        shared_words_agree(s, dirs);
+        let covered = shared_words_agree_at(s, dirs, 1, Some(cover_off()));
+        println!("the cover changed {covered} vertices");
+        assert!(covered > 100, "{covered}");
+    }
+
+    /// Land directions of [`cover`] whose level 0 grid slope lies between `lo` and `hi`.
+    fn sloped_directions(
+        s: &PlanetSampler,
+        from: u64,
+        lo: f64,
+        hi: f64,
+        count: usize,
+    ) -> Vec<DVec3> {
+        (from..)
+            .map(direction)
+            .filter(|&d| {
+                s.atlas().elevation_m(d) > 150.0 && {
+                    let (_, _, slope) = s.surface_material_at(0, d);
+                    (lo..hi).contains(&slope)
+                }
+            })
+            .take(count)
+            .collect()
+    }
+
+    /// Land directions of [`cover`] whose level 0 chunk the cover changes.
+    fn covered_directions(from: u64, count: usize) -> Vec<DVec3> {
+        let (s, off) = (cover(), cover_off());
+        let rock = s.params().terrain.rock_slope;
+        sloped_directions(s, from, 0.4 * rock, rock, 200)
+            .into_iter()
+            .filter(|&d| {
+                let key = surface_key(s, d, 0);
+                Meshed::new(s, key, &[]).mesh != Meshed::new(off, key, &[]).mesh
+            })
+            .take(count)
+            .collect()
+    }
+
+    /// The seams of the exposure across level transitions (rule 6): around chunks of levels 4 and
+    /// 5, where the level's presence and the height grid the exposure reads differ between the
+    /// coarse chunk and the finer one across a transition face, the full resolution transition
+    /// vertices pack as the finer chunk's face vertices.
+    #[test]
+    fn shared_words_agree_with_the_cover_on_at_levels_4_and_5() {
+        let s = cover();
+        for level in [4u8, 5] {
+            let dirs: Vec<(&str, DVec3)> = covered_directions(70_000, 2)
+                .into_iter()
+                .map(|d| ("covered", d))
+                .collect();
+            let covered = shared_words_agree_at(s, dirs, level, Some(cover_off()));
+            println!("level {level}: the cover changed {covered} vertices");
+            assert!(covered > 50, "level {level}: {covered}");
+        }
+    }
+
+    /// On meshes over the dry test planet: no vertex under the exposure's start slope (by the
+    /// smaller of the normal's slope and the smoothed grid's) gains soil, rock or gravel, while
+    /// moderate and steep vertices do, and more of them on crests than in hollows.
+    #[test]
+    fn the_cover_exposes_steep_and_convex_ground_only() {
+        let (s, off) = (cover(), cover_off());
+        let t = &s.params().terrain;
+        let mut grid = s.crest_grid(s.crest_level(0));
+        let (mut gentle, mut gentle_exposed) = (0usize, 0usize);
+        let (mut crest, mut crest_exposed, mut hollow, mut hollow_exposed) = (0, 0, 0, 0);
+        for dir in sloped_directions(s, 3000, 0.2 * t.rock_slope, t.rock_slope, 16) {
+            let key = surface_key(s, dir, 0);
+            let (with, without) = (Meshed::new(s, key, &[]), Meshed::new(off, key, &[]));
+            for (a, b) in with.mesh.vertices.iter().zip(&without.mesh.vertices) {
+                if !COVER_BASE.has(Material((b.words[2] & 0xF) as u8)) {
+                    continue;
+                }
+                let p = from_bits(&world_bits(key, *a));
+                let n = a.unpack().normal.as_dvec3();
+                let up = n.dot(p.normalize());
+                let slope = (1.0 - up * up).max(0.0).sqrt() / up;
+                let c = s.crest_at(&mut grid, p);
+                let exposed = cover_weight(a.words[2]) > cover_weight(b.words[2]);
+                if slope.min(c.slope) < t.exposure_slope_from {
+                    gentle += 1;
+                    gentle_exposed += usize::from(exposed);
+                } else if c.convexity > 0.25 * t.exposure_convexity_full {
+                    crest += 1;
+                    crest_exposed += usize::from(exposed);
+                } else if c.convexity < -0.25 * t.exposure_convexity_full {
+                    hollow += 1;
+                    hollow_exposed += usize::from(exposed);
+                }
+            }
+        }
+        println!(
+            "gentle {gentle_exposed} of {gentle}, crests {crest_exposed} of {crest}, hollows {hollow_exposed} of {hollow}"
+        );
+        assert!(gentle > 1000 && crest > 100 && hollow > 100);
+        assert_eq!(gentle_exposed, 0);
+        assert!(crest_exposed > 0);
+        let share = |e: usize, n: usize| e as f64 / n as f64;
+        assert!(share(crest_exposed, crest) > share(hollow_exposed, hollow));
+    }
+
+    /// The edge noise is in range and a pure function of the position and the normal; on slopes
+    /// it is elongated along the fall line: it changes less over 4 m down the slope than over
+    /// 4 m across it.
+    #[test]
+    fn the_edge_noise_runs_along_the_fall_line() {
+        let s = cover();
+        let (mut along_sum, mut across_sum) = (0.0, 0.0);
+        for (k, dir) in land_directions(s, 5000, 400).into_iter().enumerate() {
+            let p = dir * (s.radius_m() + 200.0);
+            let up = dir;
+            let east = up.cross(DVec3::Y).normalize_or(DVec3::X);
+            let north = east.cross(up);
+            let angle = f64::from(k as u32) * 0.7;
+            let downhill = east * (angle as f32 as f64).fract() + north;
+            let downhill = downhill.normalize();
+            let normal = (up * 0.8 + downhill * 0.6).normalize();
+            let across = up.cross(downhill).normalize();
+            let n = s.edge_noise(p, normal);
+            assert!((-1.0..=1.0).contains(&n));
+            assert_eq!(n.to_bits(), s.edge_noise(p, normal).to_bits());
+            // Steps along the surface: down the fall line it also descends.
+            let fall = (downhill - up * 0.75).normalize();
+            along_sum += (s.edge_noise(p + fall * 4.0, normal) - n).abs();
+            across_sum += (s.edge_noise(p + across * 4.0, normal) - n).abs();
+        }
+        println!("mean change over 4 m: along {along_sum:.1}, across {across_sum:.1} (sums)");
+        assert!(along_sum < 0.6 * across_sum, "{along_sum} {across_sum}");
+    }
+
+    /// The dry atlas with one hand made river 8 m wide across land: sixteen points 3 km apart
+    /// east of a point at 150 to 600 m, the level 2 m under the lowest ground so far.
+    fn river_atlas(p: &PlanetParams) -> PlanetAtlas {
+        let mut atlas = dry_atlas(p);
+        let radius_m = p.radius_m();
+        for k in 0u64..1_000_000 {
+            let start = direction(600_000 + k);
+            if !(150.0..600.0).contains(&atlas.elevation_m(start)) {
+                continue;
+            }
+            let east = DVec3::Y.cross(start).normalize_or(DVec3::X);
+            let dirs: Vec<DVec3> = (0..16)
+                .map(|i| (start + east * (f64::from(i) * 3000.0 / radius_m)).normalize())
+                .collect();
+            if !dirs.iter().all(|&d| atlas.elevation_m(d) > 40.0) {
+                continue;
+            }
+            let mut level = f64::MAX;
+            let points = dirs
+                .iter()
+                .map(|&dir| {
+                    level = level.min(atlas.elevation_m(dir) - 2.0);
+                    RiverPoint {
+                        dir,
+                        level_m: level as f32,
+                        discharge_m3_s: 4.0,
+                        width_m: 8.0,
+                        depth_m: 0.8,
+                    }
+                })
+                .collect();
+            atlas.rivers = vec![River { points }];
+            return atlas;
+        }
+        panic!("no river course on land");
+    }
+
+    /// [`cover`] with the river of [`river_atlas`].
+    fn river() -> &'static PlanetSampler {
+        static S: OnceLock<PlanetSampler> = OnceLock::new();
+        S.get_or_init(|| {
+            let t = TerrainParams::default();
+            let p = cover_params(t.biome_band_c, t.biome_band_moisture);
+            PlanetSampler::new(SEED, &p, BASE_VOXEL_M, Arc::new(river_atlas(&p)))
+        })
+    }
+
+    /// Ground points on a line across the river at its eighth point, `step_m` apart from 120 m on
+    /// one side to 120 m on the other.
+    fn across_the_river(s: &PlanetSampler, step_m: f64) -> Vec<DVec3> {
+        let points = &s.atlas().rivers()[0].points;
+        let (a, b) = (points[7].dir, points[8].dir);
+        let along = (b - a).normalize();
+        let centre = (a + b).normalize();
+        let side = centre.cross(along).normalize();
+        let count = (240.0 / step_m) as i32;
+        (0..=count)
+            .map(|k| {
+                let dir =
+                    (centre * s.radius_m() + side * (-120.0 + f64::from(k) * step_m)).normalize();
+                dir * (s.radius_m() + s.grid_height_m(0, dir))
+            })
+            .collect()
+    }
+
+    /// The river hook (D58): the ground beside the river is wetter than the climate makes it,
+    /// saturated on the bank, while ground the river's valley does not reach keeps the moisture
+    /// it had without the hook; the moisture is continuous across the valley edge.
+    #[test]
+    fn the_river_hook_wets_banks_and_nothing_far_away() {
+        let s = river();
+        let points = across_the_river(s, 0.25);
+        let (mut wetter, mut saturated, mut far, mut worst) = (0, 0, 0, 0.0f64);
+        let mut last: Option<(f64, f64)> = None;
+        for &p in &points {
+            let sample = s.river_at(p);
+            let with = s.ground_moisture(p, None, sample.as_ref());
+            let without = s.ground_moisture(p, None, None);
+            match sample {
+                Some(_) => {
+                    assert!(with >= without);
+                    wetter += usize::from(with > without + 0.05);
+                    saturated += usize::from(with == 1.0);
+                }
+                None => {
+                    assert_eq!(with, without);
+                    far += 1;
+                }
+            }
+            // The moisture follows the height above the water (at most about 1 per metre, the
+            // bank's ramp) and the valley share; past that a step would be a seam in the hook.
+            // The carve cuts steep banks, so the ground itself can drop metres within 0.25 m.
+            let h = p.length() - s.radius_m();
+            if let Some((l, lh)) = last {
+                worst = worst.max((with - l).abs() - (h - lh).abs());
+            }
+            last = Some((with, h));
+        }
+        println!(
+            "{wetter} wetter, {saturated} saturated, {far} outside the valley; largest step past the height's {worst}"
+        );
+        assert!(
+            wetter > 40 && saturated > 4 && far > 100,
+            "{wetter} {saturated} {far}"
+        );
+        assert!(worst < 0.05, "a step of {worst} over 0.25 m");
+        // The meshes carry it: bank vertices hold a wetter tint than the hook would leave them.
+        let mid = points[points.len() / 2];
+        let key = ChunkKey::containing_at(WorldPos::body_fixed(mid), 0, &config());
+        let m = Meshed::new(s, key, &[]);
+        let mut raised = 0;
+        for v in &m.mesh.vertices {
+            let p = from_bits(&world_bits(key, *v));
+            if s.river_at(p).is_some() && v.ground_moisture() < MAX_GROUND_MOISTURE {
+                let n = v.unpack().normal.as_dvec3();
+                let without = quantise_moisture(s.ground_moisture(p, Some(n), None));
+                raised += usize::from(v.ground_moisture() > without);
+            }
+        }
+        assert!(raised > 20, "{raised}");
+    }
+
+    /// The valley box gate never hides a river sample, and the blend's interpolated samples
+    /// agree with `river_at` at the grid's nodes and stay between their surfaces elsewhere.
+    #[test]
+    fn the_river_gate_is_conservative_and_the_grid_follows_the_river() {
+        let s = river();
+        let points = &s.atlas().rivers()[0].points;
+        let (mut answered, mut gated) = (0, 0);
+        for k in 0..20_000u64 {
+            let i = (k % 15) as usize;
+            let t = (splitmix64(k) >> 11) as f64 / (1u64 << 53) as f64;
+            let along = points[i].dir.lerp(points[i + 1].dir, t).normalize();
+            let side = along.cross(points[i + 1].dir - points[i].dir).normalize();
+            let offset = ((splitmix64(k ^ 77) >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 8000.0;
+            let dir = (along * s.radius_m() + side * offset).normalize();
+            let may = s.river_may_answer(dir);
+            if s.river_at(dir).is_some() {
+                assert!(may, "the gate hid a sample at {dir}");
+                answered += 1;
+            } else {
+                gated += usize::from(!may);
+            }
+        }
+        println!("{answered} samples, {gated} points gated");
+        assert!(answered > 100 && gated > 1000);
+        let mut grid =
+            s.river_grid(PlanetSampler::river_grid_level(0).expect("level 0 takes river samples"));
+        let mut interpolated = 0;
+        for p in across_the_river(s, 0.5) {
+            let Some(sample) = s.river_near(&mut grid, p) else {
+                continue;
+            };
+            interpolated += 1;
+            assert!((0.0..=1.0).contains(&sample.valley_share));
+            let exact = s.river_at(p).map_or(f64::MAX, |e| e.surface_m);
+            assert!(
+                exact == f64::MAX || (sample.surface_m - exact).abs() < 0.5,
+                "{} against {exact}",
+                sample.surface_m
+            );
+        }
+        assert!(interpolated > 50, "{interpolated}");
+    }
+
+    /// Seams and determinism with the river hook: the words shared across the faces of the
+    /// river's chunk and across a level transition agree, and the mesh is the same on every
+    /// thread.
+    #[test]
+    fn the_river_hook_keeps_seams_and_determinism() {
+        let s = river();
+        let points = across_the_river(s, 30.0);
+        let mid = points[points.len() / 2].normalize();
+        let changed = shared_words_agree(s, vec![("river", mid)]);
+        assert!(changed > 0);
+        let key = surface_key(s, mid, 0);
+        let reference = Meshed::new(s, key, &[]).mesh;
+        let meshes: Vec<PackedMesh> = std::thread::scope(|scope| {
+            (0..3)
+                .map(|t| {
+                    scope.spawn(move || {
+                        if t == 0 {
+                            s.clear_height_cache();
+                        }
+                        Meshed::new(s, key, &[]).mesh
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|w| w.join().expect("a mesh thread panicked"))
+                .collect()
+        });
+        assert!(meshes.iter().all(|m| *m == reference));
+    }
+
+    /// The new exposure and bank parameters at both ends of their ranges (rule 11): the meshes
+    /// keep their seams and valid words, a start slope over the rock slope exposes less than the
+    /// default (scree remains) and a start slope of 0 more.
+    #[test]
+    fn exposure_parameters_hold_at_the_ends_of_their_ranges() {
+        let t = TerrainParams::default();
+        let base = cover_params(t.biome_band_c, t.biome_band_moisture);
+        let dirs = covered_directions(3000, 2);
+        let exposed = |s: &PlanetSampler| -> u32 {
+            dirs.iter()
+                .map(|&d| {
+                    let m = Meshed::new(s, surface_key(s, d, 0), &[]);
+                    m.mesh
+                        .vertices
+                        .iter()
+                        .map(|v| cover_weight(v.words[2]))
+                        .sum::<u32>()
+                })
+                .sum()
+        };
+        let reference = exposed(cover());
+        let none = exposed(cover_off());
+        type Setter = fn(&mut TerrainParams, f64);
+        let ends: [(&str, Setter, std::ops::RangeInclusive<f64>); 4] = [
+            (
+                "exposure_slope_from",
+                |t, v| t.exposure_slope_from = v,
+                TerrainParams::EXPOSURE_SLOPE_RANGE,
+            ),
+            (
+                "exposure_crest_m",
+                |t, v| t.exposure_crest_m = v,
+                TerrainParams::EXPOSURE_CREST_RANGE_M,
+            ),
+            (
+                "exposure_convexity_full",
+                |t, v| t.exposure_convexity_full = v,
+                TerrainParams::EXPOSURE_CONVEXITY_RANGE,
+            ),
+            (
+                "wet_bank_height_m",
+                |t, v| t.wet_bank_height_m = v,
+                TerrainParams::WET_BANK_HEIGHT_RANGE_M,
+            ),
+        ];
+        for (name, set, range) in ends {
+            for v in [*range.start(), *range.end()] {
+                let mut p = base;
+                set(&mut p.terrain, v);
+                p.validate().unwrap_or_else(|e| panic!("{name} {v}: {e}"));
+                let s = cover_sampler(&p);
+                let changed = shared_words_agree(&s, vec![("slope", dirs[0])]);
+                let e = exposed(&s);
+                println!(
+                    "{name} = {v}: {changed} blended, cover weight {e} (default {reference}, off {none})"
+                );
+                for d in &dirs {
+                    let m = Meshed::new(&s, surface_key(&s, *d, 0), &[]);
+                    for v in &m.mesh.vertices {
+                        let total: u32 = unpack_slots(v.words[2])
+                            .iter()
+                            .map(|s| u32::from(s.1))
+                            .sum();
+                        assert!(total <= 4 * 15 && v.ground_moisture() <= MAX_GROUND_MOISTURE);
+                    }
+                }
+                if name == "exposure_slope_from" {
+                    if v >= base.terrain.rock_slope {
+                        assert!(e < reference, "{name} {v}: {e} against {reference}");
+                    } else {
+                        assert!(e > reference, "{name} {v}: {e} against {reference}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
     fn the_cover_turns_dry_moderate_grass_to_soil_and_rock() {
-        let s = cover();
+        let (s, off) = (cover(), cover_off());
         let (mut soil, mut rock, mut vertices) = (0usize, 0usize, 0usize);
         for dir in land_directions(s, 3000, 30) {
-            let m = Meshed::new(s, surface_key(s, dir, 0), &[]);
-            for v in &m.mesh.vertices {
+            let key = surface_key(s, dir, 0);
+            let (with, without) = (Meshed::new(s, key, &[]), Meshed::new(off, key, &[]));
+            for (a, b) in with.mesh.vertices.iter().zip(&without.mesh.vertices) {
                 vertices += 1;
-                for (mat, w) in unpack_slots(v.words[2]) {
-                    soil += usize::from(Material(mat) == Material::SOIL && w > 0);
-                    rock += usize::from(Material(mat) == Material::ROCK && w > 0);
-                }
+                let weight = |w: u32, m: Material| -> u32 {
+                    unpack_slots(w)
+                        .iter()
+                        .filter(|s| s.0 == m.0)
+                        .map(|s| u32::from(s.1))
+                        .sum()
+                };
+                soil += usize::from(
+                    weight(a.words[2], Material::SOIL) > weight(b.words[2], Material::SOIL),
+                );
+                rock += usize::from(
+                    weight(a.words[2], Material::ROCK) > weight(b.words[2], Material::ROCK),
+                );
             }
         }
+        println!("{vertices} vertices: {soil} gained soil, {rock} gained rock");
         assert!(
             vertices > 10_000 && soil > 0 && rock > 0,
             "{vertices} {soil} {rock}"
+        );
+    }
+
+    /// The exposure and the river hook on the default 600 km planet: the convexity and slope
+    /// distributions of the height grid the exposure reads, the share of land points that show
+    /// soil or rock by slope, and the share of land points inside a river valley with the cost of
+    /// `river_at` there and elsewhere. Ignored: it loads the default planet's atlas from the
+    /// cache (built by the game or `vx_tools atlas`). Run with
+    /// `cargo test -p vx_worldgen --release --lib -- --ignored exposure_at_the_defaults --nocapture`.
+    #[test]
+    #[ignore]
+    fn exposure_at_the_defaults() {
+        let params = PlanetParams::default();
+        let seed = WorldConfig::default().seed;
+        let (atlas, report) = PlanetAtlas::load_or_build(
+            PlanetAtlas::default_cache_dir().as_deref(),
+            seed,
+            &params,
+            4,
+            &crate::AtlasProgress::default(),
+        );
+        println!("atlas cached {}, {:.0} ms", report.cached, report.total_ms);
+        let s = PlanetSampler::new(seed, &params, BASE_VOXEL_M, Arc::new(atlas));
+        let t = &s.params().terrain;
+        let mut grid = s.crest_grid(s.crest_level(0));
+        let mut memo = GroundMemo::new();
+        let (mut convexity, mut grid_slope) = (Vec::new(), Vec::new());
+        // Points and exposed points by slope bin (0.1 wide up to 0.6).
+        let (mut bins, mut exposed) = ([0usize; 7], [0usize; 7]);
+        let (mut land, mut in_valley) = (0usize, 0usize);
+        let (mut valley_ns, mut plain_ns) = (0.0f64, 0.0f64);
+        for k in 0..200_000u64 {
+            let dir = direction(9_000_000 + k);
+            let h = s.grid_height_m(0, dir);
+            if s.water_level_m(dir)
+                .is_some_and(|w| h < w + t.beach_height_m)
+                || h < 0.0
+            {
+                continue;
+            }
+            land += 1;
+            let p = dir * (s.radius_m() + h);
+            let start = std::time::Instant::now();
+            let river = s.river_at(p);
+            let ns = start.elapsed().as_nanos() as f64;
+            if river.is_some() {
+                in_valley += 1;
+                valley_ns += ns;
+            } else {
+                plain_ns += ns;
+            }
+            let (_, _, slope) = s.surface_material_at(0, dir);
+            let c = s.crest_at(&mut grid, p);
+            if slope > 0.15 {
+                convexity.push(c.convexity);
+            }
+            grid_slope.push(c.slope);
+            let ground = s.ground_site(
+                &s.atlas_point_at(p),
+                s.climate_at(p, &mut memo.climate).moisture(),
+                p,
+                p.length(),
+                None,
+                river.as_ref(),
+                &mut memo,
+            );
+            let shares = s.cover_shares(
+                &ground,
+                cos_of(slope),
+                1.0,
+                || ExposureInput {
+                    slope: c.slope,
+                    convexity: c.convexity,
+                },
+                || s.edge_noise(p, (dir + DVec3::Y * 1e-3).normalize()),
+            );
+            let bin = ((slope / 0.1) as usize).min(6);
+            bins[bin] += 1;
+            exposed[bin] += usize::from(shares.rock + shares.soil > 0.5);
+        }
+        for v in [&mut convexity, &mut grid_slope] {
+            v.sort_by(f64::total_cmp);
+        }
+        let q = |v: &Vec<f64>| {
+            [0.01, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99]
+                .map(|f| v[((v.len() - 1) as f64 * f) as usize])
+        };
+        println!("{land} land points");
+        println!(
+            "convexity quantiles 1 5 25 50 75 95 99 % on slopes over 0.15: {:.4?}",
+            q(&convexity)
+        );
+        println!("grid slope quantiles: {:.3?}", q(&grid_slope));
+        for b in 0..7 {
+            println!(
+                "slope {:.1} to {}: {} points, {:.1} % soil or rock",
+                0.1 * b as f64,
+                if b == 6 {
+                    "up".to_string()
+                } else {
+                    format!("{:.1}", 0.1 * (b + 1) as f64)
+                },
+                bins[b],
+                100.0 * exposed[b] as f64 / bins[b].max(1) as f64
+            );
+        }
+        println!(
+            "river valleys hold {:.2} % of land points; river_at {:.0} ns there, {:.0} ns elsewhere",
+            100.0 * in_valley as f64 / land as f64,
+            valley_ns / in_valley.max(1) as f64,
+            plain_ns / (land - in_valley).max(1) as f64
+        );
+    }
+
+    /// The blend's cost on level 0 chunks centred on rivers of the default planet, and the share
+    /// of their vertices inside a river valley. Ignored like [`exposure_at_the_defaults`].
+    #[test]
+    #[ignore]
+    fn river_hook_cost_at_the_defaults() {
+        let params = PlanetParams::default();
+        let seed = WorldConfig::default().seed;
+        let (atlas, _) = PlanetAtlas::load_or_build(
+            PlanetAtlas::default_cache_dir().as_deref(),
+            seed,
+            &params,
+            4,
+            &crate::AtlasProgress::default(),
+        );
+        let s = PlanetSampler::new(seed, &params, BASE_VOXEL_M, Arc::new(atlas));
+        let mut times = Vec::new();
+        let (mut vertices, mut samples, mut calls_ns) = (0usize, 0usize, 0.0f64);
+        for (k, river) in s.atlas().rivers().iter().enumerate().step_by(97).take(40) {
+            let point = river.points[river.points.len() / 2];
+            let dir = point.dir;
+            let p = dir * (s.radius_m() + s.grid_height_m(0, dir));
+            let key = ChunkKey::containing_at(WorldPos::body_fixed(p), 0, &config());
+            let m = Meshed::new(&s, key, &[]);
+            let mut mesh = m.unblended.clone();
+            let start = std::time::Instant::now();
+            let stats = s.blend(key, &mut mesh, true);
+            times.push(start.elapsed().as_secs_f64() * 1e3);
+            vertices += mesh.vertices.len();
+            samples += stats.river_samples;
+            let start = std::time::Instant::now();
+            for v in &mesh.vertices {
+                let q = from_bits(&world_bits(key, *v));
+                std::hint::black_box(s.river_at(q));
+            }
+            calls_ns += start.elapsed().as_nanos() as f64;
+            if k == 0 {
+                println!("first chunk {key:?}: {} vertices", mesh.vertices.len());
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{} river chunks: blend median {:.3} ms, p90 {:.3} ms, max {:.3} ms; {samples} of {vertices} vertices in a valley; river_at {:.0} ns per vertex",
+            times.len(),
+            times[times.len() / 2],
+            times[times.len() * 9 / 10],
+            times[times.len() - 1],
+            calls_ns / vertices as f64
         );
     }
 }

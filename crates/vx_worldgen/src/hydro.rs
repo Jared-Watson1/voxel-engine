@@ -57,6 +57,10 @@ pub struct RiverSample {
     pub across_m: f64,
     /// The character of the reach.
     pub class: ReachClass,
+    /// Distance from the channel's centre over the valley's half width: 0 on the thalweg, rising
+    /// towards 1 at the valley edge, past which there is no sample. Bank effects (the wet ground
+    /// of D58) fade out with it, so nothing steps where the valley ends.
+    pub valley_share: f64,
 }
 
 /// The setting of a lake (D56).

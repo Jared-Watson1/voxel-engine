@@ -414,20 +414,20 @@ impl HeightNoise {
         self.detail_lanes([p; LANES])[0]
     }
 
-    /// The surface patch noise at `p` (body fixed metres), within `+-1` (D49): the fast
-    /// OpenSimplex2 kernel at `p` over the patch wavelength with its own seed, times
-    /// [`PATCH_GAIN`] and clamped. A pure function
-    /// of `p`, so a fill and a single sample agree bit for bit.
+    /// The surface patch noise at `LANES` body fixed positions (metres) in one kernel call, each
+    /// within `+-1` (D49, D58): the fast OpenSimplex2 kernel at the position over the patch
+    /// wavelength with its own seed, times [`PATCH_GAIN`] and clamped. Each lane is a pure
+    /// function of its position, so the ground cover can spend the lanes on octaves and a warp.
     #[inline]
-    pub(crate) fn patch(&self, p: DVec3) -> f64 {
+    pub(crate) fn patch_lanes(&self, ps: [DVec3; LANES]) -> [f64; LANES] {
         let k = self.inv_patch_wavelength;
         let n = open_simplex_2_3d(
             self.patch_seed,
-            [p.x * k; LANES],
-            [p.y * k; LANES],
-            [p.z * k; LANES],
+            ps.map(|p| p.x * k),
+            ps.map(|p| p.y * k),
+            ps.map(|p| p.z * k),
         );
-        (PATCH_GAIN * f64::from(n[0])).clamp(-1.0, 1.0)
+        n.map(|v| (PATCH_GAIN * f64::from(v)).clamp(-1.0, 1.0))
     }
 
     /// [`HeightNoise::detail`] at `LANES` positions at once.
