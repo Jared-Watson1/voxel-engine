@@ -14,7 +14,7 @@ use vx_render::{
 use vx_universe::SystemConfig;
 use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
 use vx_worldgen::{
-    AtlasProgress, AtlasReport, AtlasStage, AtlasStats, PlanetAtlas, PlanetSampler, RiverTile,
+    AtlasProgress, AtlasReport, AtlasStage, AtlasStats, PlanetAtlas, PlanetSampler,
     material_roughness, material_textures, river_tiles,
 };
 use winit::application::ApplicationHandler;
@@ -39,6 +39,7 @@ use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
 use crate::shadows::{ShadowBench, Shadows};
 use crate::sky::{Sky, clock_text, star_records};
 use crate::stats::{FrameSamples, Summary};
+use crate::water_looks::WaterLooks;
 use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, World};
 
 const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
@@ -116,11 +117,13 @@ struct Startup {
     /// Everything else derived from the atlas is built on the startup thread too, so the world
     /// swap does no heavy work on the main thread (rule 3): the sampler (its constructor walks
     /// every river), the GPU water map, the spawn direction (a ring search when the start is at
-    /// sea) and the river strips (D33), ordered to stream nearest the spawn first.
+    /// sea), the river corridors in the renderer's vertex (D52) and the looks of the water
+    /// bodies (D57).
     sampler: Arc<PlanetSampler>,
     water_map: vx_render::WaterLevelMap,
     spawn_dir: DVec3,
-    river_tiles: Vec<RiverTile>,
+    rivers: RiverSet,
+    water_looks: WaterLooks,
     load_ms: f64,
 }
 
@@ -778,6 +781,15 @@ impl Running {
                         .world
                         .as_ref()
                         .map(|w| camera_m.length() - w.planet().radius_m()),
+                    carve_fade: self.world.as_ref().map(|w| {
+                        let c = w.config();
+                        vx_render::CarveFade {
+                            lod_radius_chunks: c.lod_radius_chunks as f32,
+                            coarsest_voxel_m: (c.voxel_size_m
+                                * f64::from(1u32 << c.lod_levels.saturating_sub(1).min(31)))
+                                as f32,
+                        }
+                    }),
                 },
                 shadow,
                 night,
@@ -1353,7 +1365,8 @@ impl Running {
             sampler,
             water_map,
             spawn_dir,
-            river_tiles,
+            rivers,
+            water_looks,
             ..
         } = startup;
         let planet = system.planet.params;
@@ -1396,11 +1409,12 @@ impl Running {
         self.renderer.set_lighting_params(&config.lighting);
         self.renderer.set_surface_params(&config.lighting);
         self.renderer.set_water_level_map(&water_map);
+        water_looks.install(&mut self.renderer);
         let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);
         if !self.camera_placed {
             self.place_camera(&mut world, spawn_dir);
         }
-        self.rivers = RiverSet::new(river_tiles);
+        self.rivers = rivers;
         self.world = Some(world);
         self.world_since = Some(Instant::now());
         self.world_error = None;
@@ -1867,6 +1881,16 @@ fn spawn_startup(
                 );
                 let spawn_dir = spawn_direction(&args, &sampler);
                 let river_tiles = river_tiles(&atlas, &params, config.seed, RIVER_TILE_CELLS);
+                let water_looks = WaterLooks::new(&atlas, &river_tiles);
+                let (worst, mean) = water_looks.quantisation_error();
+                let [s, g, t, a] = water_looks.lake_weights();
+                tracing::info!(
+                    "water looks: {} river palette entries, mix error {mean:.1} / 255 mean and \
+                     {worst} / 255 at worst; the lake look is {s:.2} sediment, {g:.2} glacial, \
+                     {t:.2} tannin, {a:.2} algae",
+                    water_looks.palette().len()
+                );
+                let rivers = RiverSet::new(river_tiles, &water_looks);
                 Ok(Startup {
                     config,
                     system,
@@ -1878,7 +1902,8 @@ fn spawn_startup(
                     sampler,
                     water_map,
                     spawn_dir,
-                    river_tiles,
+                    rivers,
+                    water_looks,
                     load_ms: start.elapsed().as_secs_f64() * 1.0e3,
                 })
             })();

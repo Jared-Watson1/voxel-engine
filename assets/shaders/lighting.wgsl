@@ -25,7 +25,8 @@
 //
 // Group 3 (frozen at the M4 interface commit): 0 shadow array, 1 its comparison sampler, 2 far
 // shadow map, 3 AO, 4 water uniform, 5 river depth, 6 water level map, 7 its sampler, 8 wave
-// pattern, 9 its sampler, 10 star buckets, 11 shadow uniform.
+// pattern, 9 its sampler, 10 star buckets, 11 shadow uniform; M4.6 adds 12 the river attribute
+// target and 14 the river look palette (water.wgsl).
 
 @group(2) @binding(0) var irradiance_lut: texture_2d<f32>;
 @group(2) @binding(1) var sky_view_lut: texture_2d<f32>;
@@ -509,11 +510,12 @@ fn ambient_terms(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, roughness: f32, cavit
     return out;
 }
 
-// How wet the terrain is at `h_ground` above the mean radius (D39): in a band up to `WET_BAND_M`
-// above the local water level `ground.x` (`water_at` at the terrain's direction, NO_LEVEL without
-// water there or where the terrain lies under a water surface). Submerged terrain keeps its dry
-// albedo, so the shallows stay turquoise over pale sand; the foam covers the water line.
-fn wetness(h_ground: f32, ground: vec2<f32>) -> f32 {
+// How wet the terrain is at `h_ground` above the mean radius (D39): in a band up to `band` metres
+// (`WET_BAND_M` by the sea and the lakes, `RIVER_WET_BAND_M` on a river bank) above the local
+// water level `ground.x` (`water_at` at the terrain's direction or the river's level, NO_LEVEL
+// without water there or where the terrain lies under a water surface). Submerged terrain keeps
+// its dry albedo, so the shallows stay turquoise over pale sand; the foam covers the water line.
+fn wetness(h_ground: f32, ground: vec2<f32>, band: f32) -> f32 {
     if ground.x <= NO_WATER_BELOW {
         return 0.0;
     }
@@ -522,7 +524,7 @@ fn wetness(h_ground: f32, ground: vec2<f32>) -> f32 {
         // Under the level: water drawn over it, or a dry hollow beyond the depth allowance.
         return 0.0;
     }
-    return 1.0 - smoothstep(0.5 * WET_BAND_M, WET_BAND_M, above);
+    return 1.0 - smoothstep(0.5 * band, band, above);
 }
 
 // Radiance of the sun disc along `dir` above the atmosphere, limb darkened, normalised so the
@@ -831,11 +833,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // The water (D33, D42): where the pixel lies under it, and whether the camera does. Every
     // term is skipped with the water off (`water.view.z`, `--no-water`), which measures its share.
-    var hit: WaterHit;
-    hit.t = FAR;
-    hit.level = 0.0;
-    hit.ground = vec2<f32>(NO_LEVEL, 0.0);
-    hit.river = false;
+    var hit = no_water();
     var under = false;
     var b = 0.0;
     var t_ground = FAR;
@@ -861,7 +859,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if wet {
         shade = shade_water(ray, hit, t_ground, h_ground);
     }
-
     // The half resolution lighting's air in front of the terrain (SPLIT_LIGHTING), where found.
     var split_air: AirPath;
     split_air.transmittance = vec3<f32>(1.0);
@@ -887,9 +884,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             m.albedo = albedo.rgb;
             m.roughness = albedo.a;
             m.cavity = packed.w;
-            m.glossy = !wet && !under;
+            // Under a river the bed is wet ground (continuous with the wet bank where the surface
+            // thins out at the shore) and keeps its gloss, which the water's transmission scales.
+            m.glossy = !under && (!wet || hit.river);
             if water.view.z > 0.5 {
-                let w = wetness(h_ground, hit.ground);
+                let w = select(wetness(h_ground, hit.ground, wet_band_of(hit)), 1.0, hit.river) * water_fade(hit);
                 m.albedo *= mix(1.0, WET_ALBEDO, w);
                 m.roughness = mix(m.roughness, WET_ROUGHNESS, w);
             }

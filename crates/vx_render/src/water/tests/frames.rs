@@ -8,7 +8,7 @@ use glam::{DVec3, Vec3};
 use vx_core::{Budgets, PackedVertex, VertexAttributes};
 
 use crate::atmosphere::tests::{frame_input, headless_device};
-use crate::river::tests::{read_depth, strip};
+use crate::river::tests::{placed, read_depth, strip};
 use crate::{
     ChunkPlacement, FrameInput, FramePasses, GpuTimings, MaterialTextures, MeshUpload,
     RiverPlacement, TerrainPoolConfig, WaterLevelMap, WaterView,
@@ -486,11 +486,7 @@ fn a_river_strip_draws_as_water() {
     let without = s.read_display();
 
     let (vertices, indices) = strip(8.0, 30.0, 6);
-    let placement = RiverPlacement {
-        offset_m: Vec3::new(0.0, -3.0, -4.0),
-        radius_m: 30.0,
-        visible: true,
-    };
+    let placement = placed(Vec3::new(0.0, -3.0, -4.0), 30.0, true);
     let handle = s
         .passes
         .river
@@ -530,6 +526,214 @@ fn a_river_strip_draws_as_water() {
         s.read_display() == without,
         "a hidden strip leaves no trace"
     );
+}
+
+/// The camera of [`shore_frame`] over a brown floor `depth_m` under a corridor 3 m below the
+/// camera, 8 m wide and 30 m long, running away from the camera and carrying `water`. Returns the
+/// mean colour of the 9 x 9 pixels at the centre (where the view meets the corridor about 7 m
+/// away) with and without the corridor, and the scene.
+fn river_scene(
+    depth_m: f32,
+    water: crate::river::tests::StripWater,
+    fade: Option<crate::CarveFade>,
+    palette: &[crate::PaletteLook],
+) -> Option<([f32; 3], [f32; 3], Scene)> {
+    let mut s = Scene::new(96, 64)?;
+    s.flat(Vec3::new(-32.0, -3.0 - depth_m, -42.0), 64.0, BROWN);
+    s.set_level_map(8, |_, _, _| f32::MIN);
+    if !palette.is_empty() {
+        s.passes.water.set_palette(&s.queue, palette);
+    }
+    let mut frame = enabled(&shore_frame(RADIUS_M, s.width, s.height));
+    frame.water.carve_fade = fade;
+    let mean = |s: &Scene, image: &[[u8; 3]]| {
+        let mut sum = [0.0f32; 3];
+        for y in s.height / 2 - 4..=s.height / 2 + 4 {
+            for x in s.width / 2 - 4..=s.width / 2 + 4 {
+                let p = s.pixel(image, x, y);
+                for c in 0..3 {
+                    sum[c] += f32::from(p[c]) / 81.0;
+                }
+            }
+        }
+        sum
+    };
+    s.render(&frame, 3);
+    let dry = mean(&s, &s.read_display());
+    let (vertices, indices) = crate::river::tests::strip_of(8.0, 30.0, 6, water);
+    s.passes
+        .river
+        .upload_mesh(
+            &s.device,
+            &s.queue,
+            &vertices,
+            &indices,
+            placed(Vec3::new(0.0, -3.0, -1.0), 30.0, true),
+        )
+        .expect("corridor");
+    s.render(&frame, 3);
+    let wet = mean(&s, &s.read_display());
+    Some((wet, dry, s))
+}
+
+fn luminance(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Still water a hand deep over the floor (a backwater): the floor shows through, browner than
+/// blue and no brighter than the dry floor, with no foam; at a few centimetres the surface has
+/// all but thinned out (the soft edge) and the floor shows as wet ground, its dry colour darkened
+/// by the wet band's share. Before D57 the shallow foam rule drew both as white.
+#[test]
+fn a_shallow_calm_corridor_shows_the_bed_and_no_foam() {
+    use crate::river::tests::{STILL, StripWater};
+    let calm = StripWater {
+        speed_m_s: 0.3,
+        ..STILL
+    };
+    let Some((wet, dry, _)) = river_scene(0.3, calm, None, &[]) else {
+        eprintln!("no GPU adapter available, skipping a_shallow_calm_corridor_shows_the_bed");
+        return;
+    };
+    eprintln!("calm 0.3 m: wet {wet:?} dry {dry:?}");
+    assert!(wet[0] > wet[2] + 5.0, "the brown bed shows: {wet:?}");
+    assert!(
+        luminance(wet) < luminance(dry) * 1.15 + 6.0,
+        "no white foam over the shallows: {wet:?} against {dry:?}"
+    );
+    let Some((edge, dry, _)) = river_scene(0.03, calm, None, &[]) else {
+        return;
+    };
+    eprintln!("calm 0.03 m: wet {edge:?} dry {dry:?}");
+    for c in 0..3 {
+        assert!(
+            edge[c] > 0.6 * dry[c] - 6.0 && edge[c] < dry[c] + 6.0,
+            "a film of water at the edge is nearly clear: {edge:?} against {dry:?}"
+        );
+    }
+    assert!(
+        edge[0] > edge[2] + 20.0,
+        "the edge keeps the floor's hue: {edge:?}"
+    );
+}
+
+/// Fast water in a cascade over a shallow bed churns white: brighter than the bed and than calm
+/// water at the same depth, and grey rather than brown.
+#[test]
+fn a_fast_cascade_corridor_shows_foam() {
+    use crate::river::tests::{STILL, StripWater};
+    let cascade = StripWater {
+        speed_m_s: 3.5,
+        class: 0,
+        ..STILL
+    };
+    let Some((foam, dry, _)) = river_scene(0.3, cascade, None, &[]) else {
+        eprintln!("no GPU adapter available, skipping a_fast_cascade_corridor_shows_foam");
+        return;
+    };
+    let calm = StripWater {
+        speed_m_s: 3.5,
+        ..STILL
+    };
+    let Some((fast_meander, _, _)) = river_scene(0.3, calm, None, &[]) else {
+        return;
+    };
+    eprintln!("cascade {foam:?}, fast meander {fast_meander:?}, dry {dry:?}");
+    assert!(
+        luminance(foam) > 1.5 * luminance(fast_meander) && luminance(foam) > 1.5 * luminance(dry),
+        "white water: {foam:?} against {fast_meander:?} and {dry:?}"
+    );
+    assert!(
+        foam[0] - foam[2] < 0.5 * (dry[0] - dry[2]),
+        "foam is not brown: {foam:?}"
+    );
+}
+
+/// The far fade (D52): a reach carved only at level 0 is gone where the octree may draw coarser
+/// ground (beyond twice the fade start), a reach carved to level 3 is still drawn there, and so
+/// is the level 0 reach when the octree never draws coarser voxels. The octree radius is scaled
+/// down so the fade distances fall inside the test scene (the centre is about 7 m away; level 0
+/// fades out between 1.6 and 3.2 m at 0.05 chunk extents, level 3 from 12.8 m).
+#[test]
+fn the_far_fade_removes_water_above_the_carve_level() {
+    use crate::river::tests::{STILL, StripWater};
+    let fade = |coarsest_voxel_m: f32| {
+        Some(crate::CarveFade {
+            lod_radius_chunks: 0.05,
+            coarsest_voxel_m,
+        })
+    };
+    let level = |carve_level: u8| StripWater {
+        carve_level,
+        ..STILL
+    };
+    let Some((gone, dry, s)) = river_scene(2.0, level(0), fade(8192.0), &[]) else {
+        eprintln!("no GPU adapter available, skipping the_far_fade_removes_water");
+        return;
+    };
+    assert_eq!(gone, dry, "the faded corridor leaves no trace");
+    let depth = read_depth(&s.device, &s.queue, &s.passes.targets.river_depth);
+    let centre = (s.height / 2 * s.width + s.width / 2) as usize;
+    assert_eq!(depth[centre], 0.0, "a faded fragment writes no river depth");
+
+    let Some((kept, dry, _)) = river_scene(2.0, level(3), fade(8192.0), &[]) else {
+        return;
+    };
+    assert!(blue_over_red_f(kept), "a level 3 reach is drawn: {kept:?}");
+    assert!(!blue_over_red_f(dry));
+    let Some((never, _, _)) = river_scene(2.0, level(0), fade(1.0), &[]) else {
+        return;
+    };
+    assert!(
+        blue_over_red_f(never),
+        "an octree no coarser than 1 m keeps the level 0 reach: {never:?}"
+    );
+    let Some((unfaded, _, _)) = river_scene(2.0, level(0), None, &[]) else {
+        return;
+    };
+    assert_eq!(
+        unfaded, kept,
+        "without a fade every corridor is drawn in full"
+    );
+}
+
+/// A corridor's palette entry is its look (D57): an entry of silt laden water draws the same
+/// corridor browner and more opaque than clear water, entry 0 is the clear river look.
+#[test]
+fn a_palette_entry_gives_a_reach_its_own_water() {
+    use crate::river::tests::{STILL, StripWater};
+    use crate::{BodyLook, PaletteLook};
+    let silt = PaletteLook {
+        weight: 1.0,
+        terms: BodyLook {
+            absorption_shallow_per_m: Vec3::new(1.7, 1.35, 1.15),
+            absorption_deep_per_m: Vec3::new(1.7, 1.35, 1.15),
+            scattering: Vec3::new(0.3, 0.22, 0.12),
+        },
+    };
+    let palette = [PaletteLook::default(), silt];
+    let Some((clear, _, _)) = river_scene(2.0, STILL, None, &palette) else {
+        eprintln!("no GPU adapter available, skipping a_palette_entry_gives_a_reach_its_own");
+        return;
+    };
+    let Some((muddy, _, _)) = river_scene(
+        2.0,
+        StripWater {
+            palette: 1,
+            ..STILL
+        },
+        None,
+        &palette,
+    ) else {
+        return;
+    };
+    eprintln!("clear {clear:?} silt {muddy:?}");
+    assert!(blue_over_red_f(clear), "clear river water: {clear:?}");
+    assert!(muddy[0] > muddy[2], "silt laden water is brown: {muddy:?}");
+}
+
+fn blue_over_red_f(c: [f32; 3]) -> bool {
+    c[2] > c[0] + 10.0
 }
 
 /// Broken water and river shaders keep the previous pipelines and the next frame still draws
@@ -736,11 +940,7 @@ fn gpu_pass_times_at_1080p() {
             &s.queue,
             &vertices,
             &indices,
-            RiverPlacement {
-                offset_m: river_at,
-                radius_m: 200.0,
-                visible: false,
-            },
+            placed(river_at, 200.0, false),
         )
         .expect("river");
     let view = |camera: Vec3, forward: Vec3| sea_frame(camera, sun, forward, w, h);
@@ -808,14 +1008,9 @@ fn gpu_pass_times_at_1080p() {
          face, default look, render passes exclusive; water off, water on, share:"
     );
     for (name, frame, rivers) in &scenes {
-        s.passes.river.set_placement(
-            river,
-            RiverPlacement {
-                offset_m: river_at,
-                radius_m: 200.0,
-                visible: *rivers,
-            },
-        );
+        s.passes
+            .river
+            .set_placement(river, placed(river_at, 200.0, *rivers));
         let dry_frame = FrameInput {
             water: WaterView {
                 enabled: false,
@@ -859,6 +1054,104 @@ fn gpu_pass_times_at_1080p() {
             ""
         }
     );
+}
+
+/// Times the lighting pass for variants of the lighting module's `water.wgsl` and
+/// `lighting.wgsl`, without a rebuild: `VX_SHADER_VARIANTS` lists directories (comma separated)
+/// each holding either file or both, `builtin` the compiled in sources. The variants take turns
+/// for three rounds, each round timing the shore at 2 m with the water off and on and a 40 m
+/// river in view. `cargo test -p vx_render lighting_variant_times -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn lighting_variant_times() {
+    let Ok(list) = std::env::var("VX_SHADER_VARIANTS") else {
+        eprintln!("set VX_SHADER_VARIANTS to time shader variants");
+        return;
+    };
+    let Some(mut s) = Scene::new(1920, 1080) else {
+        return;
+    };
+    if !s.passes.timer.supported() {
+        return;
+    }
+    let (w, h) = (s.width, s.height);
+    beach(&mut s);
+    s.set_level_map(64, |_, _, _| 0.0);
+    let sun = Vec3::new(0.4, 0.6, -0.7);
+    let (vertices, indices) = strip(40.0, 200.0, 40);
+    let river_at = Vec3::new(0.0, 0.5, -30.0);
+    let river = s
+        .passes
+        .river
+        .upload_mesh(
+            &s.device,
+            &s.queue,
+            &vertices,
+            &indices,
+            placed(river_at, 200.0, false),
+        )
+        .expect("river");
+    let shore = sea_frame(
+        Vec3::new(0.0, 3.7, 5.0),
+        sun,
+        Vec3::new(0.0, -0.08, -1.0),
+        w,
+        h,
+    );
+    let in_view = sea_frame(
+        Vec3::new(0.0, 6.0, 5.0),
+        sun,
+        Vec3::new(0.0, -0.3, -1.0),
+        w,
+        h,
+    );
+    let dry = FrameInput {
+        water: WaterView {
+            enabled: false,
+            ..shore.water
+        },
+        egui: None,
+        ..shore
+    };
+    let builtin = crate::lighting::LightingSources::builtin();
+    let variants: Vec<&str> = list.split(',').collect();
+    for round in 0..3 {
+        for variant in &variants {
+            let mut sources = builtin.clone();
+            if *variant != "builtin" {
+                for file in ["water.wgsl", "lighting.wgsl"] {
+                    let path = std::path::Path::new(variant).join(file);
+                    if let Ok(source) = std::fs::read_to_string(&path) {
+                        sources = sources.with(file, &source).expect("a lighting module file");
+                    }
+                }
+            }
+            let lighting = s
+                .passes
+                .lighting
+                .build(&s.device, &sources)
+                .expect("the variant builds");
+            let water = s.passes.water.build(&s.device, &sources).expect("pattern");
+            s.passes.lighting.commit(sources, lighting);
+            s.passes.water.commit(water);
+            s.passes
+                .river
+                .set_placement(river, placed(river_at, 200.0, false));
+            let off = measure(&mut s, &dry, 40).lighting;
+            let on = measure(&mut s, &shore, 40).lighting;
+            s.passes
+                .river
+                .set_placement(river, placed(river_at, 200.0, true));
+            let with_river = measure(&mut s, &in_view, 40);
+            eprintln!(
+                "round {round} {variant}: shore off {}, shore on {}, river view {} (river pass {})",
+                show(off),
+                show(on),
+                show(with_river.lighting),
+                show(with_river.river)
+            );
+        }
+    }
 }
 
 /// Writes preview images (binary PPM) of shore, sea and orbit views to `VX_PREVIEW_DIR`, for
@@ -905,11 +1198,7 @@ fn water_previews() {
             &s.queue,
             &vertices,
             &indices,
-            RiverPlacement {
-                offset_m: Vec3::new(30.0, 1.2, 130.0),
-                radius_m: 120.0,
-                visible: true,
-            },
+            placed(Vec3::new(30.0, 1.2, 130.0), 120.0, true),
         )
         .expect("river");
     let at = |camera: Vec3, sun: Vec3, forward: Vec3, time_s: f32| {

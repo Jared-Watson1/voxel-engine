@@ -54,14 +54,18 @@ impl Budgets {
     pub const RESIDENT_VOXEL_BYTES: usize = 1_500_000_000;
     /// Terrain vertex and index pools plus material textures in VRAM: 1.5 GB.
     pub const GPU_TERRAIN_BYTES: usize = 1_500_000_000;
-    /// Water system resources in VRAM (D33): the river vertex and index pools (48 MiB), the
-    /// river placement buffer, the river depth target, the water level map and the 3D wave
-    /// pattern texture. Nominal sizes from the formats at the design defaults and a 1920x1080
-    /// drawable: 50.3 MB of pools, 0.3 MB of placements for about 9,600 river tiles, 8.3 MB of
-    /// river depth, 12.6 MB of level map at 512 atlas cells per face (`AtlasParams::cells_per_face`,
-    /// 6 faces of (cells + 1)^2 nodes of 8 bytes, growing with the square of the cell count up
-    /// to 201.5 MB at the 2048 cell limit) and 1.0 MB of wave pattern, 72.6 MB in all. The river
-    /// depth target scales with the drawable; the other parts do not.
+    /// Water system resources in VRAM (D33, D52, D57): the river vertex and index pools (32
+    /// MiB), the river placement buffer, the river depth and attribute targets, the river look
+    /// palette, the water level map and the 3D wave pattern texture. Nominal sizes from the
+    /// formats at the design defaults and a 1920x1080 drawable: 33.6 MB of pools (the corridor's
+    /// 16 byte vertex; the resident set of the seed 1 planet peaks at 11.6 MB of them), 0.8 MB of
+    /// placements for 16,384 river tiles, 8.3 MB of river depth, 8.3 MB of river attributes
+    /// (`R32Uint`), 12 KB of palette, 12.6 MB of level map at 512 atlas cells per face
+    /// (`AtlasParams::cells_per_face`, 6 faces of (cells + 1)^2 nodes of 8 bytes, growing with
+    /// the square of the cell count up to 201.5 MB at the 2048 cell limit) and 1.0 MB of wave
+    /// pattern, 64.6 MB in all (72.6 MB with the 48 MiB pools of the strips before M4.6). The
+    /// two river targets scale with the drawable (77.5 MB in all at 2560x1440); the other parts
+    /// do not.
     pub const GPU_WATER_BYTES: usize = 80_000_000;
     /// Screen sized frame targets in VRAM for a 1920x1080 drawable: the G-buffer albedo
     /// (`Rgba8UnormSrgb`, 4 bytes per pixel) and normal (`Rgba16Float`, 8), the `Depth32Float`
@@ -72,14 +76,15 @@ impl Budgets {
     pub const GPU_FRAME_TARGET_BYTES: usize = 56_000_000;
     /// Every frame resource in VRAM besides the terrain pools and textures (D46), summed by the
     /// renderer's `GpuMemory`: the frame targets (49.8 MB at 1080p), the water system with its
-    /// river pools (72.6 MB, [`Budgets::GPU_WATER_BYTES`]), the shadow array (33.6 MB at 2048
-    /// texels and three cascades), the AO depth mips and targets (6.4 MB), the bloom chains and
-    /// the exposure buffers (6.9 MB), the star buckets (0.7 MB), the atmosphere LUTs (1.0 MB)
-    /// and the cull's chunk table, visible lists and counters (6.8 MB with a full table), 177.7
-    /// MB at 1080p and the defaults (D46 estimated 177.6 MB with the far shadow and elevation
-    /// maps of the D38 stretch, not built, and 3.8 MB of AO). A 2560x1440 drawable needs 233.2
-    /// MB, 55.5 MB more of screen sized targets, still inside. Terrain pools and textures stay
-    /// under [`Budgets::GPU_TERRAIN_BYTES`].
+    /// river pools and targets (64.6 MB, [`Budgets::GPU_WATER_BYTES`]), the shadow array (33.6
+    /// MB at 2048 texels and three cascades), the AO depth mips and targets (6.4 MB), the bloom
+    /// chains and the exposure buffers (6.9 MB), the star buckets (0.7 MB), the atmosphere LUTs
+    /// (1.0 MB), the cull's chunk table, visible lists and counters (6.8 MB with a full table)
+    /// and the half resolution lighting layers (12.4 MB, M4.6), 182.2 MB at 1080p and the
+    /// defaults (177.7 MB at the M4 close; D46 estimated 177.6 MB with the far shadow and
+    /// elevation maps of the D38 stretch, not built, and 3.8 MB of AO). A 2560x1440 drawable
+    /// needs 253.8 MB, still inside. Terrain pools and textures stay under
+    /// [`Budgets::GPU_TERRAIN_BYTES`].
     pub const GPU_FRAME_RESOURCES_BYTES: usize = 256_000_000;
     /// Mesh bytes copied to the GPU per frame; the upload stage stops for the frame once reached.
     pub const UPLOAD_BYTES_PER_FRAME: usize = 4_000_000;
