@@ -45,8 +45,12 @@ const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
 const NEAR_PLANE_M: f32 = 0.05;
 /// Seconds of rendering after the world settles before measurements or captures start.
 const WARMUP_S: f64 = 2.0;
-/// Longest wait for the initial streaming to settle before an automated run proceeds anyway.
+/// Longest wait for the initial streaming to settle, from the world's creation, before an
+/// automated run proceeds anyway.
 const SETTLE_TIMEOUT_S: f64 = 60.0;
+/// Longest wait for the startup thread (config, material textures, atlas, river tiles) to hand
+/// over the world; on a loaded machine the textures alone take tens of seconds.
+const STARTUP_TIMEOUT_S: f64 = 600.0;
 /// Longest wait for a screenshot's frame; an occluded window (a sleeping display) presents no
 /// frame, and the run must still print its BENCH line and exit.
 const CAPTURE_TIMEOUT_S: f64 = 15.0;
@@ -233,6 +237,8 @@ struct Running {
     budget_monitor: BudgetMonitor,
     last_frame: Instant,
     started: Instant,
+    /// When the current world was created, for the settle timeout of automated runs.
+    world_since: Option<Instant>,
     frame_index: u64,
     samples: FrameSamples,
     bench_samples: FrameSamples,
@@ -509,6 +515,7 @@ impl Running {
             budget_monitor: BudgetMonitor::new(),
             last_frame: Instant::now(),
             started: Instant::now(),
+            world_since: None,
             frame_index: 0,
             samples: FrameSamples::with_capacity(240),
             bench_samples: FrameSamples::with_capacity(100_000),
@@ -1395,6 +1402,7 @@ impl Running {
         }
         self.rivers = RiverSet::new(river_tiles);
         self.world = Some(world);
+        self.world_since = Some(Instant::now());
         self.world_error = None;
     }
 
@@ -1556,7 +1564,10 @@ impl Running {
             Automation::WaitingForWorld => {
                 let settled =
                     self.world.as_ref().is_some_and(World::is_settled) && self.rivers.is_complete();
-                let timed_out = self.started.elapsed().as_secs_f64() > SETTLE_TIMEOUT_S;
+                let timed_out = match self.world_since {
+                    Some(since) => since.elapsed().as_secs_f64() > SETTLE_TIMEOUT_S,
+                    None => self.started.elapsed().as_secs_f64() > STARTUP_TIMEOUT_S,
+                };
                 if settled || timed_out {
                     if timed_out {
                         tracing::warn!("initial streaming did not settle; measuring anyway");
