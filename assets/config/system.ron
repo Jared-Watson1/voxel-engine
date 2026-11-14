@@ -72,6 +72,15 @@
                 cascade_step_widths: 5.0,
                 // Smallest carved channel depth in metres (D52).
                 river_min_depth_m: 0.6,
+                // Erosion filter (D54): depth scale and spacing of the coarsest gullies (each
+                // octave halves both), octaves (0 depth off), V sharpness of the gully bottoms,
+                // the slope of full depth, the HAND under which valley floors stay calm.
+                erosion_amplitude_m: 80.0,
+                erosion_wavelength_m: 1600.0,
+                erosion_octaves: 4,
+                erosion_sharpness: 0.5,
+                erosion_slope: 0.2,
+                erosion_floor_hand_m: 30.0,
             ),
             // The planet atlas (D31): plates, erosion, rivers, climate and biomes on a cube
             // sphere grid, cached under ~/.cache/voxel-engine/atlas.
