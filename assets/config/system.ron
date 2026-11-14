@@ -49,6 +49,13 @@
                 // steep rock (0 off).
                 patch_wavelength_m: 60.0,
                 patch_share: 0.35,
+                // Ground moisture (D58): the HAND at which the riparian wetness halves, the share
+                // of dryness it removes at the water, the moisture at which patches close under
+                // grass, the HAND under which wet flat ground is marsh (0 off).
+                riparian_height_m: 8.0,
+                riparian_gain: 0.85,
+                patch_moisture_close: 0.85,
+                marsh_hand_m: 3.0,
                 strata_m: 12.0,
                 // River character (D50): meanders, width variation with inverse depth, the
                 // floodplain share of the valley half width.

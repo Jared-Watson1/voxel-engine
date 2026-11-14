@@ -99,13 +99,6 @@ const MODERATE_SLOPE_SHARE: f64 = 0.5;
 const DETAIL_FLAT_SHARE: f64 = 0.35;
 /// Floor of the strata multiplier of the detail on steep rock (D49).
 const STRATA_FLOOR: f64 = 0.6;
-/// Patch value above which a moderate slope shows soil; rock lies `PATCH_ROCK_STEP` higher (D49).
-const PATCH_ROCK_STEP: f64 = 0.25;
-/// Slopes from this share of `rock_slope` up to it show gravel where the patch value exceeds
-/// `GRAVEL_PATCH_ABOVE` (D49).
-const GRAVEL_SLOPE_SHARE: f64 = 0.85;
-const GRAVEL_PATCH_ABOVE: f64 = 0.3;
-
 /// Water deeper than this share of `AtlasParams::ocean_depth_m` has a basalt floor; shallower
 /// water, below the sandy shore, a mud floor (D34).
 const SHELF_DEPTH_SHARE: f64 = 0.05;
@@ -278,17 +271,17 @@ struct Located {
 
 /// A sample's cell of the atlas grid (mip 0) and its bilinear fractions.
 #[derive(Debug, Clone, Copy)]
-struct AtlasPoint {
-    face: CubeFace,
-    i: i32,
-    j: i32,
-    s: f64,
-    t: f64,
+pub(crate) struct AtlasPoint {
+    pub(crate) face: CubeFace,
+    pub(crate) i: i32,
+    pub(crate) j: i32,
+    pub(crate) s: f64,
+    pub(crate) t: f64,
 }
 
 impl AtlasPoint {
     #[inline(always)]
-    fn weights(&self) -> [f64; 4] {
+    pub(crate) fn weights(&self) -> [f64; 4] {
         let (s, t) = (self.s, self.t);
         [(1.0 - s) * (1.0 - t), s * (1.0 - t), (1.0 - s) * t, s * t]
     }
@@ -1678,9 +1671,9 @@ impl PlanetSampler {
     /// `beach_height_m` above standing water; otherwise the biome of the interpolated climate.
     fn surface_material(
         &self,
-        lv: &Level,
+        _lv: &Level,
         e: &Evaluated,
-        p: DVec3,
+        _p: DVec3,
         memo: &mut ClimateMemo,
     ) -> Material {
         let t = &self.params.terrain;
@@ -1722,31 +1715,8 @@ impl PlanetSampler {
             return Material::SAND;
         }
         let moderate = e.slope_sq > self.moderate_slope_sq;
-        if moderate && t.patch_share > 0.0 && lv.patch_lift < 1.0 {
-            // Soil and rock patches break up the biome colour on moderate slopes (D49). The
-            // patch noise is evaluated here only, once per sample, in `sample` and `fill_box`
-            // alike.
-            let slope = e.slope_sq.sqrt();
-            let span = self.rock_slope - self.moderate_slope;
-            let slope_share = if span > 0.0 {
-                ((slope - self.moderate_slope) / span).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            let patch = self.noise.patch(p);
-            let lift = lv.patch_lift;
-            let threshold = 1.0 - (1.0 - lift) * t.patch_share * (0.5 + 0.5 * slope_share);
-            let gravel_above = GRAVEL_PATCH_ABOVE + lift * (1.0 - GRAVEL_PATCH_ABOVE);
-            if patch > threshold + PATCH_ROCK_STEP {
-                return Material::ROCK;
-            }
-            if patch > threshold {
-                return Material::SOIL;
-            }
-            if slope >= GRAVEL_SLOPE_SHARE * self.rock_slope && patch > gravel_above {
-                return Material::GRAVEL;
-            }
-        }
+        // Soil, rock and gravel patches are blended weights of the vertex slots (D49 amended by
+        // D58, `ground.rs`), not voxel materials.
         land_surface_material(
             land_biome(temperature, lift_c, climate.moisture(), snow_c),
             moderate,
@@ -1755,7 +1725,7 @@ impl PlanetSampler {
 
     /// The climate of the mip 0 cell holding an atlas point, with the point's bilinear weights.
     #[inline(always)]
-    fn climate_of(&self, point: &AtlasPoint, memo: &mut ClimateMemo) -> Climate {
+    pub(crate) fn climate_of(&self, point: &AtlasPoint, memo: &mut ClimateMemo) -> Climate {
         Climate {
             cell: *memo.cell(self, point),
             weights: point.weights(),
@@ -1768,14 +1738,21 @@ impl PlanetSampler {
     /// cell and its bilinear weights of [`PlanetSampler::finish`]. The biome blend (D45) reads it
     /// at vertex positions.
     #[inline(always)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn climate_at(&self, p: DVec3, memo: &mut ClimateMemo) -> Climate {
+        self.climate_of(&self.atlas_point_at(p), memo)
+    }
+
+    /// The mip 0 atlas cell and bilinear fractions of body fixed `p` (see `climate_at`).
+    #[inline(always)]
+    pub(crate) fn atlas_point_at(&self, p: DVec3) -> AtlasPoint {
         let (face, major, pu, pv) = face_of(p);
         let inv_major = if major > 0.0 { 1.0 / major } else { 0.0 };
         let (x, y) = (pu * inv_major, pv * inv_major);
         let n0 = f64::from(self.atlas.cells_per_face());
         let (i, s) = atlas_cell(grid_from_gnomonic(x, map_inv_denominator(x)), n0);
         let (j, t) = atlas_cell(grid_from_gnomonic(y, map_inv_denominator(y)), n0);
-        self.climate_of(&AtlasPoint { face, i, j, s, t }, memo)
+        AtlasPoint { face, i, j, s, t }
     }
 
     /// Bounds of the climate [`PlanetSampler::climate_at`] gives anywhere in the axis aligned
@@ -1847,6 +1824,25 @@ impl PlanetSampler {
 
     /// Squared slope above which a gentle surface counts as moderate: gravel in alpine terrain
     /// and red rock in deserts (D34).
+    pub(crate) fn moderate_slope(&self) -> f64 {
+        self.moderate_slope
+    }
+
+    /// Slope over which a surface is rock (`rock_slope`).
+    pub(crate) fn rock_slope(&self) -> f64 {
+        self.rock_slope
+    }
+
+    /// The patch noise at body fixed `p` (D49).
+    pub(crate) fn patch_noise(&self, p: DVec3) -> f64 {
+        self.noise.patch(p)
+    }
+
+    /// The share of the patches faded out at `level` (1 skips them, D49).
+    pub(crate) fn patch_lift_at(&self, level: u8) -> f64 {
+        self.level(level).patch_lift
+    }
+
     pub(crate) fn moderate_slope_sq(&self) -> f64 {
         self.moderate_slope_sq
     }

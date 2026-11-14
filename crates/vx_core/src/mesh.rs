@@ -11,7 +11,11 @@
 //!   weight in bits `16 + 4i` to `16 + 4i + 3`. Ids are 0 to 15, weights 0 to 15; the shader
 //!   normalises the weights. Slot 0 is the dominant material.
 //! - word 3: chunk slot (index into the GPU chunk table, patched by the renderer at upload) in bits
-//!   0 to 15; flags in bits 16 to 31 ([`FLAG_TRANSITION_FULL_RES`] in bit 16, the rest zero).
+//!   0 to 15; flags in bits 16 to 23 ([`FLAG_TRANSITION_FULL_RES`] in bit 16, the rest zero); the
+//!   ground tint in bits 24 to 31: the ground moisture in bits 24 to 29 (0 to 63, D58) and the
+//!   warmth class in bits 30 and 31 (0 cold to 3 hot). Set at mesh time by the biome blend in
+//!   `vx_worldgen` from the vertex's world position, so a vertex shared by two chunks carries the
+//!   same bits; 0 on a vertex the blend has not seen.
 //!
 //! Positions are quantised in voxel units so the layout is independent of the voxel size; the
 //! vertex shader multiplies by the chunk's own voxel size from the chunk table (D23).
@@ -35,6 +39,14 @@ pub const MAX_MATERIAL_WEIGHT: u8 = 15;
 pub const MATERIAL_SLOTS: usize = 4;
 /// Word 3 flag: a transition cell vertex on the full resolution face, which never moves (D22).
 pub const FLAG_TRANSITION_FULL_RES: u16 = 1;
+/// Mask of the flag bits in the high half of word 3 (bits 16 to 23).
+pub const FLAGS_MASK: u32 = 0xFF;
+/// First bit of the ground tint in word 3 (D58).
+pub const GROUND_TINT_SHIFT: u32 = 24;
+/// Largest ground moisture the vertex can carry (6 bits).
+pub const MAX_GROUND_MOISTURE: u8 = 63;
+/// Largest warmth class the vertex can carry (2 bits).
+pub const MAX_GROUND_WARMTH: u8 = 3;
 /// Width of a transition cell as a fraction of the coarse cell (Lengyel's `w`, D22).
 pub const TRANSITION_WIDTH_CELLS: f32 = 0.5;
 /// Chunk extent in voxels as the float the displacement compares against.
@@ -119,14 +131,34 @@ impl PackedVertex {
         self
     }
 
-    /// Flag bits, such as [`FLAG_TRANSITION_FULL_RES`].
+    /// Flag bits, such as [`FLAG_TRANSITION_FULL_RES`] (8 bits).
     pub fn flags(self) -> u16 {
-        (self.words[3] >> 16) as u16
+        ((self.words[3] >> 16) & FLAGS_MASK) as u16
     }
 
-    /// Returns the vertex with its flags set and the chunk slot untouched.
+    /// Returns the vertex with its flags set (the low 8 bits of `flags`) and the chunk slot and
+    /// the ground tint untouched.
     pub fn with_flags(mut self, flags: u16) -> Self {
-        self.words[3] = (self.words[3] & 0xFFFF) | (u32::from(flags) << 16);
+        self.words[3] =
+            (self.words[3] & !(FLAGS_MASK << 16)) | ((u32::from(flags) & FLAGS_MASK) << 16);
+        self
+    }
+
+    /// Ground moisture of the tint, 0 to [`MAX_GROUND_MOISTURE`] (D58).
+    pub fn ground_moisture(self) -> u8 {
+        ((self.words[3] >> GROUND_TINT_SHIFT) & 0x3F) as u8
+    }
+
+    /// Warmth class of the tint, 0 to [`MAX_GROUND_WARMTH`] (D58).
+    pub fn ground_warmth(self) -> u8 {
+        (self.words[3] >> (GROUND_TINT_SHIFT + 6)) as u8
+    }
+
+    /// Returns the vertex with its ground tint set (inputs saturate) and the rest untouched.
+    pub fn with_ground_tint(mut self, moisture: u8, warmth: u8) -> Self {
+        let tint = u32::from(moisture.min(MAX_GROUND_MOISTURE))
+            | (u32::from(warmth.min(MAX_GROUND_WARMTH)) << 6);
+        self.words[3] = (self.words[3] & 0x00FF_FFFF) | (tint << GROUND_TINT_SHIFT);
         self
     }
 }
@@ -314,5 +346,39 @@ mod tests {
         let bytes: &[u8] = bytemuck::bytes_of(&v);
         assert_eq!(bytes.len(), 16);
         assert_eq!(bytes[0..4], 1u32.to_ne_bytes());
+    }
+
+    #[test]
+    fn the_ground_tint_round_trips_beside_the_slot_and_the_flags() {
+        let base = PackedVertex::default()
+            .with_chunk_slot(0xBEEF)
+            .with_flags(FLAG_TRANSITION_FULL_RES);
+        for moisture in [0, 1, 31, 62, MAX_GROUND_MOISTURE] {
+            for warmth in 0..=MAX_GROUND_WARMTH {
+                let v = base.with_ground_tint(moisture, warmth);
+                assert_eq!(v.ground_moisture(), moisture);
+                assert_eq!(v.ground_warmth(), warmth);
+                assert_eq!(v.chunk_slot(), 0xBEEF);
+                assert_eq!(v.flags(), FLAG_TRANSITION_FULL_RES);
+                assert_eq!(v.with_chunk_slot(7).ground_moisture(), moisture);
+                assert_eq!(v.with_flags(0).ground_warmth(), warmth);
+                assert_eq!(v.words[..3], base.words[..3]);
+            }
+        }
+        let v = base.with_ground_tint(200, 9);
+        assert_eq!(
+            (v.ground_moisture(), v.ground_warmth()),
+            (MAX_GROUND_MOISTURE, MAX_GROUND_WARMTH)
+        );
+        // The WGSL decode constants of assets/shaders/terrain.wgsl.
+        let wgsl = include_str!("../../../assets/shaders/terrain.wgsl");
+        assert!(wgsl.contains(&format!(
+            "const GROUND_MOISTURE_SHIFT: u32 = {GROUND_TINT_SHIFT}u;"
+        )));
+        assert!(wgsl.contains(&format!(
+            "const GROUND_WARMTH_SHIFT: u32 = {}u;",
+            GROUND_TINT_SHIFT + 6
+        )));
+        assert!(wgsl.contains("& 0x3fu) / 63.0"));
     }
 }
