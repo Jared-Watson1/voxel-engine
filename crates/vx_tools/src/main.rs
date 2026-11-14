@@ -11,7 +11,9 @@ use std::sync::Arc;
 use glam::DVec3;
 use vx_core::{Budgets, CHUNK_SIZE, PlanetParams, WorldConfig, WorldPos};
 use vx_voxel::{Chunk, ChunkKey, ChunkStore, Face, mesh_chunk_lod, transition_slab};
-use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler, mesh_surface_chunk, river_tiles};
+use vx_worldgen::{
+    AtlasProgress, Flora, PlanetAtlas, PlanetSampler, mesh_surface_chunk, river_tiles,
+};
 
 const USAGE: &str = "\
 vx_tools: Voxel Engine headless tools
@@ -30,7 +32,8 @@ Generates and meshes surface chunks of the default planet on one thread and prin
 each chunk; warm: the same chunk again), the median and p95 of generate (fill_chunk), the six
 transition slabs (transition_slab and fill_block, none at level 0 and none on faces saturated at
 the distance clamp), meshing with transition cells and the biome blend (mesh_surface_chunk)
-and their total, against the 4 ms budget. Also times the classification of all air and all rock
+and their total, against the 4 ms budget, then the vegetation scatter on the chunk (D59, not in
+the total). Also times the classification of all air and all rock
 chunks, classify per call around the surface at levels 0, 3, 6, 9 and 13 (the octree's shell
 test, a BENCH-CLASSIFY line each) and the compression of a surface chunk. --faces prints, per chunk with a cold cache, the
 chunk's own fill and then every face's slab fill (saturated or not), with the height grid nodes
@@ -196,6 +199,9 @@ struct Samples {
     slabs: Vec<f64>,
     mesh: Vec<f64>,
     total: Vec<f64>,
+    /// The vegetation scatter on the chunk's samples (D59), which the game's mesh job runs after
+    /// the mesh; not in `total`, so the totals compare with the earlier phases.
+    scatter: Vec<f64>,
     triangles: Vec<usize>,
     /// Height grid nodes computed for the chunk and its slabs (cache misses times tile nodes): a
     /// load independent measure of the cold cost. Empty when several threads share the counters.
@@ -208,6 +214,7 @@ impl Samples {
         self.slabs.append(&mut other.slabs);
         self.mesh.append(&mut other.mesh);
         self.total.append(&mut other.total);
+        self.scatter.append(&mut other.scatter);
         self.triangles.append(&mut other.triangles);
         self.nodes.append(&mut other.nodes);
     }
@@ -335,6 +342,7 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
         sampler.shell_m().0,
         sampler.shell_m().1
     );
+    let flora = Flora::new(config.seed, &planet.flora);
     for &level in &levels {
         let keys = if options.rivers {
             river_keys(&sampler, &config, level, options.chunks.max(1))
@@ -360,9 +368,25 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
             for key in &keys {
                 for _ in 0..runs {
                     sampler.clear_height_cache();
-                    measure(&sampler, &config, *key, &mut cold, true, options.blend);
+                    measure(
+                        &sampler,
+                        &config,
+                        &flora,
+                        *key,
+                        &mut cold,
+                        true,
+                        options.blend,
+                    );
                     if !options.cold_only {
-                        measure(&sampler, &config, *key, &mut warm, true, options.blend);
+                        measure(
+                            &sampler,
+                            &config,
+                            &flora,
+                            *key,
+                            &mut warm,
+                            true,
+                            options.blend,
+                        );
                     }
                 }
             }
@@ -376,16 +400,17 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
                             let keys: Vec<ChunkKey> =
                                 keys.iter().skip(t).step_by(threads).copied().collect();
                             let (sampler, config, barrier) = (&sampler, &config, &barrier);
+                            let flora = &flora;
                             let (cold_only, blend) = (options.cold_only, options.blend);
                             scope.spawn(move || {
                                 let mut cold = Samples::default();
                                 let mut warm = Samples::default();
                                 barrier.wait();
                                 for key in &keys {
-                                    measure(sampler, config, *key, &mut cold, false, blend);
+                                    measure(sampler, config, flora, *key, &mut cold, false, blend);
                                 }
                                 for key in keys.iter().filter(|_| !cold_only) {
-                                    measure(sampler, config, *key, &mut warm, false, blend);
+                                    measure(sampler, config, flora, *key, &mut warm, false, blend);
                                 }
                                 (cold, warm)
                             })
@@ -471,6 +496,7 @@ fn bench_chunk(options: &Options) -> Result<(), String> {
 fn measure(
     sampler: &PlanetSampler,
     config: &WorldConfig,
+    flora: &Flora,
     key: ChunkKey,
     out: &mut Samples,
     count_nodes: bool,
@@ -499,6 +525,8 @@ fn measure(
         mesh_chunk_lod(&chunk, &slabs)
     };
     let t3 = Instant::now();
+    flora.scatter(sampler, &chunk, config.voxel_size_m, &[]);
+    out.scatter.push(ms(t3.elapsed()));
     out.generate.push(ms(t1 - t0));
     out.slabs.push(ms(t2 - t1));
     out.mesh.push(ms(t3 - t2));
@@ -569,6 +597,7 @@ fn report(
     row("slabs", &mut s.slabs);
     row("mesh", &mut s.mesh);
     row("total", &mut s.total);
+    row("scatter", &mut s.scatter);
     let triangles = s.triangles.iter().sum::<usize>() as f64 / s.triangles.len() as f64;
     let nodes = if s.nodes.is_empty() {
         0.0
@@ -583,6 +612,7 @@ fn report(
          threads={threads} blend={blend} \
          generate_ms_p50={:.3} generate_ms_p95={:.3} slabs_ms_p50={:.3} slabs_ms_p95={:.3} \
          mesh_ms_p50={:.3} mesh_ms_p95={:.3} total_ms_p50={:.3} total_ms_p95={:.3} \
+         scatter_ms_p50={:.3} scatter_ms_p95={:.3} \
          triangles_mean={triangles:.0} nodes_mean={nodes:.0} budget_ms={}",
         planet.radius_km,
         config.voxel_size_m,
@@ -595,6 +625,8 @@ fn report(
         percentile(&mut s.mesh, 0.95),
         percentile(&mut s.total, 0.5),
         percentile(&mut s.total, 0.95),
+        percentile(&mut s.scatter, 0.5),
+        percentile(&mut s.scatter, 0.95),
         Budgets::CHUNK_GENERATE_MESH_MS
     );
 }

@@ -85,6 +85,9 @@ pub struct Args {
     /// Draw without the ocean, lakes and rivers: every water term of the lighting pass and the
     /// river depth pass are skipped, the A/B of the water share (D42).
     pub no_water: bool,
+    /// Draw without the vegetation (D59): its cull and its draws in the G-buffer and the
+    /// cascades are skipped (the scatter still runs), the A/B of `Budgets::VEGETATION_MS`.
+    pub no_vegetation: bool,
 }
 
 /// Fixed exposure of automated runs in stops: half a stop over the physical sun keeps the bright
@@ -151,6 +154,8 @@ OPTIONS:
     --no-bloom              draw without bloom (the first level still feeds the exposure)
     --no-water              draw without the ocean, lakes and rivers (the A/B that measures the
                             water's share of the lighting pass)
+    --no-vegetation         draw without the plants and rocks (the A/B that measures their
+                            share of the G-buffer and shadow passes)
     -h, --help              print this help
 
 CONTROLS: a left click captures the mouse (Esc releases it; Esc quits when it is free), or
@@ -216,6 +221,7 @@ impl Args {
             full_res_lighting: false,
             no_bloom: false,
             no_water: false,
+            no_vegetation: false,
         };
         while let Some(flag) = it.next() {
             let mut value = || it.next().with_context(|| format!("{flag} needs a value"));
@@ -268,6 +274,7 @@ impl Args {
                 "--full-res-lighting" => args.full_res_lighting = true,
                 "--no-bloom" => args.no_bloom = true,
                 "--no-water" => args.no_water = true,
+                "--no-vegetation" => args.no_vegetation = true,
                 other => bail!("unknown option {other}\n\n{USAGE}"),
             }
         }
@@ -346,10 +353,11 @@ mod tests {
     fn parses_the_m4_attribution_flags() {
         let none = parse("").unwrap().unwrap();
         assert!(!(none.no_shadows || none.no_ao || none.no_bloom || none.no_water));
-        let all = parse("--no-shadows --no-ao --no-bloom --no-water")
+        let all = parse("--no-shadows --no-ao --no-bloom --no-water --no-vegetation")
             .unwrap()
             .unwrap();
-        assert!(all.no_shadows && all.no_ao && all.no_bloom && all.no_water);
+        assert!(all.no_shadows && all.no_ao && all.no_bloom && all.no_water && all.no_vegetation);
+        assert!(!none.no_vegetation);
         assert!(!all.automated());
     }
 

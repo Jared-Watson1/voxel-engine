@@ -18,6 +18,7 @@ mod rivers;
 mod shadows;
 mod sky;
 mod stats;
+mod vegetation;
 mod world;
 
 use tracing_subscriber::EnvFilter;
