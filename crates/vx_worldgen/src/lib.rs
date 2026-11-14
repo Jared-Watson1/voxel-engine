@@ -11,6 +11,7 @@ pub mod atlas;
 mod blend;
 mod cache;
 mod cubemap;
+mod erosion_filter;
 mod ground;
 mod height;
 pub mod hydro;

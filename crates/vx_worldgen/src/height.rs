@@ -22,7 +22,7 @@ use glam::DVec3;
 use vx_core::TerrainParams;
 
 use crate::seed::{STREAM_DETAIL, STREAM_HEIGHT, STREAM_PATCH, STREAM_WARP, derive_seed};
-use crate::simplex::{LANES, open_simplex_2_3d, open_simplex_2s_3d};
+use crate::simplex::{LANES, open_simplex_2_3d, open_simplex_2s_3d, open_simplex_2s_3d_grad};
 
 /// Lacunarity and gain of the height fractal (as M1), set here so a change of the noise crate's
 /// defaults cannot change a world (D5).
@@ -98,6 +98,35 @@ const WARP_AXIS: DVec3 = DVec3::new(
 
 /// Most octaves [`TerrainParams::OCTAVES_RANGE`] allows.
 const MAX_OCTAVES: usize = 12;
+
+/// Most shape octaves that steer the erosion filter (D54): each costs the gradient kernel's
+/// extra (about 115 ns per lane group, 2.2 times the value kernel).
+pub(crate) const MAX_GUIDE_OCTAVES: usize = 3;
+
+/// Half width, in octave noise units, of the smoothed sign that differentiates the ridged
+/// transform's `|n|` for the filter's steering: the steering stays continuous across a ridged
+/// crest instead of flipping there (D54).
+const RIDGE_CREST_WIDTH: f64 = 0.1;
+
+/// The erosion filter's steering inputs from the shape noise's first octaves (D54), per lane.
+/// Both read only those octaves, so a level that keeps them sees the same values.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShapeGuide {
+    /// Gradient of the shaped value (-1 to 1 units) with respect to the unit direction: the
+    /// shapes of D48 differentiated over the guide octaves with the blend and the ridged weight
+    /// chain held, `|n|` through a smoothed sign; the warp's own stretch is left out.
+    pub(crate) gradient: [DVec3; LANES],
+    /// The shaped value of the guide octaves alone (normalised by their amplitude sum), -1 to 1:
+    /// high on the coarse noise's hills and ridges, low in its hollows.
+    pub(crate) coarse: [f64; LANES],
+}
+
+/// `sign(n)` smoothed over [`RIDGE_CREST_WIDTH`] (a cubic through 0 with zero slope at the ends).
+#[inline(always)]
+fn smooth_sign(n: f64) -> f64 {
+    let u = (n / RIDGE_CREST_WIDTH).clamp(-1.0, 1.0);
+    u * (1.5 - 0.5 * u * u)
+}
 
 /// Blend of the three shapes of one node (D48): `smooth + ridge + terrace` is 1, each within 0 to 1.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -318,7 +347,7 @@ impl HeightNoise {
     /// Height above the mean radius along the unit direction `dir`, from the first `octaves`
     /// octaves, shaped by the blend `weights`. Always within `base_height_m +- amplitude_m`. The
     /// same bits as the lane of [`HeightNoise::height_lanes`] holding `dir`.
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn height(&self, dir: DVec3, octaves: usize, weights: ShapeWeights) -> f64 {
         self.height_lanes([dir; LANES], octaves, [weights; LANES])[0]
     }
@@ -378,6 +407,20 @@ impl HeightNoise {
                 sum[l] += o.amplitude * n;
             }
         }
+        self.shape_lanes(&sum, &values, octaves, &weights)
+    }
+
+    /// The shaped heights from the octave sums and values (the tail of
+    /// [`HeightNoise::height_lanes`], shared with [`HeightNoise::height_and_guide_lanes`] so both
+    /// give the same bits).
+    #[inline(always)]
+    fn shape_lanes(
+        &self,
+        sum: &[f64; LANES],
+        values: &[[f64; LANES]; MAX_OCTAVES],
+        octaves: usize,
+        weights: &[ShapeWeights; LANES],
+    ) -> [f64; LANES] {
         std::array::from_fn(|l| {
             let w = weights[l];
             let smooth = smooth_shape(sum[l] * self.inv_amplitude_sum);
@@ -386,7 +429,7 @@ impl HeightNoise {
                 let ridged = ridged_shape(
                     self.octaves[..octaves]
                         .iter()
-                        .zip(&values)
+                        .zip(values)
                         .map(|(o, v)| (o.amplitude, v[l])),
                     self.inv_amplitude_sum,
                 );
@@ -397,6 +440,93 @@ impl HeightNoise {
             }
             self.base_height_m + self.amplitude_m * shaped.clamp(-1.0, 1.0)
         })
+    }
+
+    /// [`HeightNoise::height_lanes`] with the erosion filter's steering (D54): the first `guide`
+    /// octaves (at most [`MAX_GUIDE_OCTAVES`] and `octaves`) go through the gradient kernel,
+    /// whose value is bit identical to the value kernel's, so the heights equal
+    /// `height_lanes` bit for bit.
+    #[inline]
+    pub(crate) fn height_and_guide_lanes(
+        &self,
+        dirs: [DVec3; LANES],
+        octaves: usize,
+        weights: [ShapeWeights; LANES],
+        guide: usize,
+    ) -> ([f64; LANES], ShapeGuide) {
+        let octaves = octaves.min(self.octaves.len());
+        let guide = guide.min(octaves).min(MAX_GUIDE_OCTAVES);
+        let warped = if self.warp_fraction > 0.0 && octaves > 1 {
+            Some(self.warp(dirs, self.octaves[0].scale))
+        } else {
+            None
+        };
+        let mut sum = [0.0f64; LANES];
+        let mut values = [[0.0f64; LANES]; MAX_OCTAVES];
+        let mut gradients = [[DVec3::ZERO; LANES]; MAX_GUIDE_OCTAVES];
+        for (k, o) in self.octaves[..octaves].iter().enumerate() {
+            let ds = match (&warped, k) {
+                (Some(w), 1..) => w,
+                _ => &dirs,
+            };
+            let xs = ds.map(|d| d.x * o.scale);
+            let ys = ds.map(|d| d.y * o.scale);
+            let zs = ds.map(|d| d.z * o.scale);
+            let n = if k < guide {
+                let (n, g) = open_simplex_2s_3d_grad(o.seed, xs, ys, zs);
+                for (l, out) in gradients[k].iter_mut().enumerate() {
+                    *out = DVec3::new(f64::from(g[0][l]), f64::from(g[1][l]), f64::from(g[2][l]))
+                        * o.scale;
+                }
+                n
+            } else {
+                open_simplex_2s_3d(o.seed, xs, ys, zs)
+            };
+            for l in 0..LANES {
+                let n = f64::from(n[l]);
+                values[k][l] = n;
+                sum[l] += o.amplitude * n;
+            }
+        }
+        let heights = self.shape_lanes(&sum, &values, octaves, &weights);
+        let mut out = ShapeGuide {
+            gradient: [DVec3::ZERO; LANES],
+            coarse: [0.0; LANES],
+        };
+        if guide == 0 {
+            return (heights, out);
+        }
+        let inv = self.inv_amplitude_sum;
+        for l in 0..LANES {
+            let (mut part, mut part_a, mut d_part) = (0.0f64, 0.0f64, DVec3::ZERO);
+            let (mut weight, mut ridged, mut d_ridged) = (1.0f64, 0.0f64, DVec3::ZERO);
+            for (k, o) in self.octaves[..guide].iter().enumerate() {
+                let (n, dn) = (values[k][l], gradients[k][l]);
+                part += o.amplitude * n;
+                part_a += o.amplitude;
+                d_part += o.amplitude * dn;
+                let q = 1.0 - n.abs().min(1.0);
+                let r = q * q;
+                ridged += o.amplitude * weight * r;
+                d_ridged += (o.amplitude * weight * -2.0 * q * smooth_sign(n)) * dn;
+                weight = (r * weight * RIDGE_GAIN).clamp(0.0, 1.0);
+            }
+            let w = weights[l];
+            let flat = w.smooth + w.terrace;
+            let x = part * inv;
+            let smooth_slope = (1.0 - HILL_SHARPNESS) + 2.0 * HILL_SHARPNESS * x.abs();
+            out.gradient[l] =
+                (flat * smooth_slope * inv) * d_part + (w.ridge * 2.0 * inv) * d_ridged;
+            out.coarse[l] = (flat * smooth_shape(part / part_a)
+                + w.ridge * (2.0 * ridged / part_a - 1.0))
+                .clamp(-1.0, 1.0);
+        }
+        (heights, out)
+    }
+
+    /// Amplitude of the shape noise at roughness share 1 (`relief_noise_m`).
+    pub(crate) fn amplitude_m(&self) -> f64 {
+        self.amplitude_m
     }
 
     pub(crate) fn detail_amplitude_m(&self) -> f64 {

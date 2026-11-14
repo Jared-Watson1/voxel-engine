@@ -22,10 +22,37 @@ use crate::seed::splitmix64;
 pub(crate) const TILE: i32 = 4;
 pub(crate) const TILE_NODES: usize = (TILE * TILE) as usize;
 
-/// Node heights in metres, row major (`j` rows of `i`).
-pub(crate) type Tile = [f64; TILE_NODES];
+/// Node heights in metres and the erosion filter's ridge values (D54), row major (`j` rows of
+/// `i`). Dereferences to the heights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Tile {
+    pub(crate) heights: [f64; TILE_NODES],
+    /// -1 (gullies, valley floors) to 1 (spurs, crests), scaled by the roughness share; 0 where
+    /// the filter is off.
+    pub(crate) ridge: [f32; TILE_NODES],
+}
 
-/// Default capacity in tiles: 65,536 tiles of 128 bytes, 8 MiB.
+impl Tile {
+    pub(crate) const ZERO: Self = Self {
+        heights: [0.0; TILE_NODES],
+        ridge: [0.0; TILE_NODES],
+    };
+}
+
+impl std::ops::Deref for Tile {
+    type Target = [f64; TILE_NODES];
+    fn deref(&self) -> &Self::Target {
+        &self.heights
+    }
+}
+
+impl std::ops::DerefMut for Tile {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.heights
+    }
+}
+
+/// Default capacity in tiles: 65,536 tiles of 192 bytes, 12 MiB.
 pub(crate) const DEFAULT_CAPACITY_TILES: usize = 65_536;
 /// Shards of the default capacity hold 64 slots each, the scan length of a lookup.
 const SHARDS: usize = 1024;
@@ -171,7 +198,10 @@ mod tests {
     #[test]
     fn caches_evicts_and_recomputes_the_same_values() {
         let cache = TileCache::new(4);
-        let compute = |ti: i32| [f64::from(ti); TILE_NODES];
+        let compute = |ti: i32| Tile {
+            heights: [f64::from(ti); TILE_NODES],
+            ridge: [0.0; TILE_NODES],
+        };
         for round in 0..3 {
             for ti in -20..20 {
                 let tile = cache.get_or_compute(key(ti), || compute(ti));

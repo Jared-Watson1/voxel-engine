@@ -10,6 +10,8 @@ pub(crate) const STREAM_WARP: u64 = 0x48;
 pub(crate) const STREAM_MEANDER: u64 = 0x50;
 /// River width variation noise (D50).
 pub(crate) const STREAM_RIVER_WIDTH: u64 = 0x51;
+/// Pivot jitter of the erosion filter's cells (D54).
+pub(crate) const STREAM_EROSION: u64 = 0x54;
 
 /// splitmix64 finaliser (Steele, Lea and Flood, "Fast splittable pseudorandom number generators",
 /// 2014). Wrapping integer arithmetic only.

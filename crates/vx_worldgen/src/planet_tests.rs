@@ -822,15 +822,16 @@ fn shell_is_ordered_and_honest() {
     let (lo, hi) = (f64::from(lo), f64::from(hi));
     assert!(inner < r + lo && outer > r + hi, "{inner} {outer}");
     // Not absurdly loose at level 0: the atlas range, the node grid overshoot, detail over the
-    // floor, slack.
+    // floor, the erosion filter's reach with its overshoot (D54), slack.
     let (inner0, outer0) = s.shell_at_m(0);
     let detail = 2.0 * s.params().terrain.detail_amplitude_m;
+    let filter = s.filter.reach_m() * (1.0 + 2.0 * CATMULL_ROM_OVERSHOOT);
     assert!(
-        outer0 - r < hi + 0.3 * (hi - lo) + detail + 10.0,
+        outer0 - r < hi + 0.3 * (hi - lo) + detail + filter + 10.0,
         "{outer0}"
     );
     assert!(
-        r - inner0 < -lo + 0.3 * (hi - lo) + detail + 10.0,
+        r - inner0 < -lo + 0.3 * (hi - lo) + detail + filter + 10.0,
         "{inner0}"
     );
     // The full detail height and every level's grid height stay inside.
