@@ -8,7 +8,7 @@ use vx_voxel::{
 };
 
 use crate::atlas::{
-    AtlasChannel, Biome, PlanetAtlas, RiverCells, RiverPoint, RiverSegment, grid_u, locate,
+    AtlasChannel, Biome, PlanetAtlas, River, RiverCells, RiverPoint, RiverSegment, grid_u, locate,
     river_cells,
 };
 use crate::cache::{
@@ -90,6 +90,9 @@ const MAX_RIVER_LIST_CELLS: i64 = 64;
 /// River segments one node keeps for its carve; a node near more segments than this (a busy
 /// confluence) evaluates them twice instead.
 const NODE_SEGMENTS: usize = 8;
+
+/// Depth of cut in metres over which another segment's fill gives way at a node (D52).
+const FILL_YIELD_M: f64 = 1.0;
 
 /// Slopes over this share of `rock_slope` count as moderate: gravel in alpine terrain and red
 /// rock in deserts (D34).
@@ -195,6 +198,8 @@ pub struct PlanetSampler {
     lines: RwLock<BTreeMap<(u32, u32), Arc<Centreline>>>,
     /// Noise phase at each point of each river ([`river_phases`]).
     river_phases: Vec<Vec<f64>>,
+    /// Bound on every height a valley's band bridges: the shape noise and the atlas relief.
+    bridged_max_m: f64,
 }
 
 /// River constants of one level.
@@ -812,6 +817,13 @@ struct CarveSegment {
     /// Bounding box of those pieces' valley boxes (unit directions).
     lo: DVec3,
     hi: DVec3,
+    /// Lowest water level of the segment, its cascade sills included, in metres.
+    level_lo_m: f64,
+    /// Largest varied half width of its valley, its channel shift and its deepest fill, in
+    /// metres, for the reach of a node's carve.
+    valley_half_m: f64,
+    shift_m: f64,
+    cap_m: f64,
 }
 
 impl CarveSegment {
@@ -821,7 +833,12 @@ impl CarveSegment {
     /// node in it (a node within `rho` of the centre is nearer to the piece nearest the centre
     /// than to any piece farther from the centre by more than `2 rho`); `None` when no piece
     /// remains.
-    fn new(line: Arc<Centreline>, query_lo: DVec3, query_hi: DVec3) -> Option<Self> {
+    fn new(
+        line: Arc<Centreline>,
+        query_lo: DVec3,
+        query_hi: DVec3,
+        bounds: SegmentBounds,
+    ) -> Option<Self> {
         let centre = 0.5 * (query_lo + query_hi);
         let rho = 0.5 * (query_hi - query_lo).length();
         let mut candidate = [0u8; MAX_PIECES];
@@ -858,6 +875,10 @@ impl CarveSegment {
             count: kept_count,
             lo,
             hi,
+            level_lo_m: bounds.level_lo_m,
+            valley_half_m: bounds.valley_half_m,
+            shift_m: bounds.shift_m,
+            cap_m: bounds.cap_m,
         })
     }
 
@@ -868,11 +889,22 @@ impl CarveSegment {
 
     /// Squared chord distance (unit sphere) from `n` to the kept pieces of the centreline, the
     /// spline parameter of the nearest point and the side of the line `n` lies on
-    /// ([`Centreline::nearest`]).
+    /// ([`Centreline::nearest`]), or `None` when the nearest chord lies farther than the squared
+    /// chord distance `limit_sq`.
     #[inline(always)]
-    fn nearest(&self, n: DVec3) -> (f64, f64, f64) {
-        self.line.nearest(n, &self.kept[..self.count])
+    fn nearest_within(&self, n: DVec3, limit_sq: f64) -> Option<(f64, f64, f64)> {
+        self.line
+            .nearest_within(n, &self.kept[..self.count], limit_sq)
     }
+}
+
+/// Bounds of one segment's carve that a node reads before finding its distance to the curve.
+#[derive(Debug, Clone, Copy)]
+struct SegmentBounds {
+    level_lo_m: f64,
+    valley_half_m: f64,
+    shift_m: f64,
+    cap_m: f64,
 }
 
 impl PlanetSampler {
@@ -924,7 +956,14 @@ impl PlanetSampler {
             .iter()
             .map(|r| river_phases(&r.points, &river_shape))
             .collect();
-        let rivers = river_levels(&atlas, params, &river_shape, base_voxel_size_m);
+        let bridged_max_m = terrain.relief_noise_m + (atlas_hi_m - atlas_lo_m);
+        let rivers = river_levels(
+            &atlas,
+            params,
+            &river_shape,
+            base_voxel_size_m,
+            bridged_max_m,
+        );
         Self {
             seed,
             params: *params,
@@ -948,6 +987,7 @@ impl PlanetSampler {
             river_cells,
             lines: RwLock::default(),
             river_phases,
+            bridged_max_m,
         }
     }
 
@@ -1086,7 +1126,12 @@ impl PlanetSampler {
         } else {
             0.0
         };
-        height + detail + coarse.rivers.gap_m
+        // Where a level carves, a valley's band widens with the node's own noise (D52), which
+        // differs between the levels by the octaves the coarse one drops: across the band the
+        // faded height `n (1 - S(u))` with `u` falling as `|n|` grows moves by at most
+        // `1 - S(u) + u S'(u) = 1 + 3 u^2 - 4 u^3 <= 1.25` times the noise's change.
+        let banded = if coarse.rivers.carves { 1.25 } else { 1.0 };
+        height * banded + detail + coarse.rivers.gap_m
     }
 
     /// Inner and outer radius between which the surface lies at every level: outside the outer
@@ -1264,6 +1309,7 @@ impl PlanetSampler {
                     &self.river_shape,
                     spacing_m,
                     None,
+                    self.bridged_max_m,
                 )
             });
         Level {
@@ -2067,10 +2113,11 @@ impl PlanetSampler {
             let (a, b) = (points[from], points[from + 1]);
             let widest = f64::from(a.width_m.max(b.width_m));
             let shape = &self.river_shape;
-            if carve_strength(factor * widest * shape.width_gain_max(), lv.spacing_m) <= 0.0 {
+            let valley_half_m = 0.5 * factor * widest * shape.width_gain_max();
+            if carve_strength(2.0 * (valley_half_m + shape.band_reach_m()), lv.spacing_m) <= 0.0 {
                 continue;
             }
-            let reach_rad = shape.reach_m(widest) / self.radius_m;
+            let reach_rad = (shape.reach_m(widest) + shape.band_reach_m()) / self.radius_m;
             let offset_rad = shape.offset_max_m(widest) / self.radius_m;
             // The spline lies within `4/54 (|p0 - p1| + |p3 - p2|)` of its chord (the outer
             // Catmull-Rom weights never exceed 4/54 in magnitude), and normalising moves it by
@@ -2097,7 +2144,18 @@ impl PlanetSampler {
                     line
                 }
             };
-            out.extend(CarveSegment::new(line, lo, hi));
+            // The cascade sills move the level about the smooth curve by under a sill's drop, which
+            // is under the segment's fall; the bound takes the fall again below the lower end.
+            let (level_a, level_b) = (f64::from(a.level_m), f64::from(b.level_m));
+            let bounds = SegmentBounds {
+                level_lo_m: level_a.min(level_b) - (level_a - level_b).abs(),
+                valley_half_m,
+                shift_m: BANK_SHARE * 0.5 * widest * shape.width_gain_max(),
+                cap_m: shape
+                    .depth_bound_m(f64::from(a.depth_m.max(b.depth_m)))
+                    .max(FREEBOARD_M),
+            };
+            out.extend(CarveSegment::new(line, lo, hi, bounds));
         }
     }
 
@@ -2149,12 +2207,18 @@ impl PlanetSampler {
         }
     }
 
-    /// The node height with the carve of `segments` applied: the shape noise faded towards the
-    /// rivers, then for each segment whose valley holds the node `h + weight * change`, where
-    /// `change` lowers ground above the profile's target to it and raises ground under the fill
-    /// target towards it by at most the river's depth ([`Profile`]); the lowest result over the
-    /// segments wins, so a carve beats a fill where valleys meet. Segments whose valley misses
-    /// the node give no profile, so extra segments in the list do not change the result.
+    /// The node height with the carve of `segments` applied (D32, D52): the shape noise faded
+    /// towards the rivers, then for each segment whose valley or band holds the node `weight *
+    /// change`, where `change` lowers ground above the profile's target to it and raises ground
+    /// under the fill target towards it by at most the river's depth ([`Profile`]); the deepest
+    /// cut over the segments wins, and the largest fill applies only where nothing cuts, so a
+    /// carve beats a fill where valleys meet and a segment that leaves the node as it is (its
+    /// band reaches far beyond its valley) never undoes another's bank. Each weight
+    /// falls over a band beyond the floodplain that widens with the height it bridges (the noise
+    /// for the fade, the change for the carve, [`Profile::weight`]), so the valley floor meets
+    /// the natural ground at most at the side slope however narrow the river. Segments that
+    /// cannot reach the node give no profile, so extra segments in the list do not change the
+    /// result.
     fn carve_node(
         &self,
         lv: &Level,
@@ -2167,9 +2231,11 @@ impl PlanetSampler {
         let mut count = 0;
         let mut overflow = false;
         let mut fade = 0.0f64;
+        let shape = &self.river_shape;
+        let spacing = lv.spacing_m;
         for segment in segments {
-            if let Some(profile) = self.carve_profile(lv, segment, n) {
-                fade = fade.max(profile.weight);
+            if let Some(profile) = self.carve_profile(lv, segment, n, elevation_m, noise_m) {
+                fade = fade.max(profile.weight(shape, spacing, noise_m.abs()));
                 if count < NODE_SEGMENTS {
                     kept[count] = profile;
                     count += 1;
@@ -2182,7 +2248,7 @@ impl PlanetSampler {
         if count == 0 {
             return h;
         }
-        let shaped = |p: Profile| {
+        let weighted = |p: Profile| {
             let change = if h > p.target {
                 p.target - h
             } else if h < p.fill_target {
@@ -2190,67 +2256,94 @@ impl PlanetSampler {
             } else {
                 0.0
             };
-            h + p.weight * change
+            p.weight(shape, spacing, change.abs()) * change
         };
-        let mut out = kept[..count]
-            .iter()
-            .map(|&p| shaped(p))
-            .fold(f64::MAX, f64::min);
+        let (mut cut, mut fill) = (0.0f64, 0.0f64);
+        let mut add = |delta: f64| {
+            cut = cut.min(delta);
+            fill = fill.max(delta);
+        };
         if overflow {
-            out = segments
+            segments
                 .iter()
-                .filter_map(|s| self.carve_profile(lv, s, n))
-                .map(shaped)
-                .fold(out, f64::min);
+                .filter_map(|s| self.carve_profile(lv, s, n, elevation_m, noise_m))
+                .for_each(|p| add(weighted(p)));
+        } else {
+            kept[..count].iter().for_each(|&p| add(weighted(p)));
         }
-        out
+        // The deepest cut wins over every fill: the largest fill gives way over the first
+        // `FILL_YIELD_M` of cut, so the result stays continuous where a cut starts.
+        h + cut + fill * smoothstep(1.0 + cut / FILL_YIELD_M)
     }
 
-    /// The carve of one segment at unit direction `n` (D32, D50): the weight (the valley strength
-    /// times a smooth fall from 1 at the floodplain's edge to 0 at the valley edge), the target
-    /// height, a parabola through the floor (the level less the depth) and the level at the
-    /// waterline (half the river's width), then the floodplain (the level plus a 1 % rise) for
-    /// `floodplain_share` of the way to the valley's edge, rising beyond it to the edge, and the
-    /// fill target: the channel's parabola inside the waterline, the level outside it, so ground
-    /// under the river's level is built up to banks at the level (by at most the depth, the cap)
-    /// and the strip of D33 never hangs over a low bank. The channel is measured from a centre
-    /// that moves towards the outer bank of a bend by [`BANK_SHARE`] of the half width times the
-    /// bank asymmetry, and the depth scales from `1 + BANK_SHARE |bank|` on the outer side to
-    /// `1 - BANK_SHARE |bank|` on the inner side (the point bar), through 1 at the centre. `None`
-    /// outside the valley or where the level drops the valley.
+    /// The carve of one segment at unit direction `n` (D32, D50, D52): the target height, a
+    /// parabola through the floor (the level less the depth) and the level at the waterline
+    /// (half the river's width), then the floodplain (the level plus a 1 % rise) for
+    /// `floodplain_share` of the way to the valley's edge, level beyond it (the band rises from it
+    /// at the side slope at most), and
+    /// the fill target: the channel's parabola inside the waterline, the level plus at most the
+    /// freeboard outside it, so ground under the river's level is built up to banks (by at most
+    /// the depth, the cap). The channel is measured from a centre that moves towards the outer
+    /// bank of a bend by [`BANK_SHARE`] of the half width times the bank asymmetry, and the depth
+    /// scales from `1 + BANK_SHARE |bank|` on the outer side to `1 - BANK_SHARE |bank|` on the
+    /// inner side (the point bar), through 1 at the centre. The weights come later from the
+    /// heights they bridge ([`Profile::weight`]). `None` where no weight can reach the node: past
+    /// the widest band, or past the band the node's own heights need (its noise, its elevation
+    /// above the segment's lowest level, the deepest fill), which is found before the curve.
     #[inline(always)]
-    fn carve_profile(&self, lv: &Level, segment: &CarveSegment, n: DVec3) -> Option<Profile> {
+    fn carve_profile(
+        &self,
+        lv: &Level,
+        segment: &CarveSegment,
+        n: DVec3,
+        elevation_m: f64,
+        noise_m: f64,
+    ) -> Option<Profile> {
         if !segment.may_reach(n) {
             return None;
         }
-        let (d_sq, u, side) = segment.nearest(n);
+        let shape = &self.river_shape;
+        let noise = noise_m.abs();
+        let bridged = (elevation_m + noise - segment.level_lo_m)
+            .max(noise)
+            .max(segment.cap_m);
+        let reach_m =
+            segment.valley_half_m + shape.band_m(segment.valley_half_m, bridged) + segment.shift_m;
+        let limit = reach_m / self.radius_m + segment.line.max_bulge;
+        let (d_sq, u, side) = segment.nearest_within(n, limit * limit)?;
         let reach = segment.line.profile_at(u);
         let (level, width, depth) = (reach.level_m, reach.width_m, reach.depth_m);
-        let terrain = &self.params.terrain;
-        let factor = terrain.valley_width_factor;
-        let valley_strength = carve_strength(factor * width, lv.spacing_m);
         let a = (0.5 * width).max(1e-3);
-        let b = 0.5 * factor * width;
         let y = side * d_sq.sqrt() * self.radius_m;
         let z = (y - channel_centre_offset_m(a, reach.bank)) / a;
         let d = z.abs() * a;
-        if valley_strength <= 0.0 || d >= b.max(a) {
+        let (section, _) = shape.cross_section(&reach, y);
+        // The band is measured from the centreline over the nominal floodplain, continuous where
+        // the nearest point jumps between the lobes of a bend (the medial axis, which reaches
+        // far into a band hundreds of metres wide).
+        let (flat_n, band0) = shape.band_start_m(reach.nominal_width_m);
+        let beyond = y.abs() - flat_n;
+        let widest_band = shape.band_m(band0, f64::MAX);
+        if beyond >= widest_band
+            || carve_strength(2.0 * (flat_n + widest_band), lv.spacing_m) <= 0.0
+        {
             return None;
         }
-        let (section, _) = self.river_shape.cross_section(&reach, y);
-        let flat = section.flat;
         let channel = carve_strength(reach.nominal_width_m, lv.spacing_m);
-        let target = level + section.target(d, channel);
-        let fill_target = level + section.fill(d, channel, FREEBOARD_M);
-        let v = if d <= flat {
-            1.0
-        } else {
-            1.0 - smoothstep((d - flat) / (b - flat))
-        };
+        // Beyond the floodplain the target holds the floodplain's edge: the band of the cut
+        // makes the valley side (a side slope in the target as well would add to the band's).
+        // Over the valley beyond the floodplain the level gives way to the smooth level along
+        // the chord, so the ground farther out neither steps at the medial axis nor carries a
+        // cascade's sills.
+        let edge = d.min(section.flat);
+        let chord_level = segment.line.chord_level_m(n);
+        let base = level + (chord_level - level) * smoothstep(beyond / band0.max(1e-9));
         Some(Profile {
-            weight: valley_strength * v,
-            target,
-            fill_target,
+            beyond_m: beyond,
+            band0_m: band0,
+            flat_m: flat_n,
+            target: base + section.target(edge, channel),
+            fill_target: base + section.fill(edge, channel, FREEBOARD_M),
             cap: depth * (1.0 + BANK_SHARE * reach.bank.abs()),
         })
     }
@@ -2763,13 +2856,38 @@ struct Thresholds {
 }
 
 /// One segment's carve at a node: ground above `target` is lowered to it, ground under
-/// `fill_target` (never above `target`) raised towards it by at most `cap`, both by `weight`.
+/// `fill_target` (never above `target`) raised towards it by at most `cap`, both by the weight
+/// [`Profile::weight`] of the height changed.
 #[derive(Debug, Clone, Copy, Default)]
 struct Profile {
-    weight: f64,
+    /// Distance in metres from the channel's centre beyond the floodplain's edge, negative on
+    /// the floodplain and in the channel.
+    beyond_m: f64,
+    /// The valley beyond the floodplain in metres: the band of a weight that bridges nothing.
+    band0_m: f64,
+    /// Half width in metres of the floodplain (the channel included).
+    flat_m: f64,
     target: f64,
     fill_target: f64,
     cap: f64,
+}
+
+impl Profile {
+    /// Weight in 0 to 1 of a change of `bridged_m` metres at the node (D52): the strength the
+    /// level keeps of a valley as wide as the floodplain and its band ([`carve_strength`]), 1 on
+    /// the floodplain and a smoothstep fall over the band ([`RiverShape::band_m`]) beyond it, so
+    /// the change rises at most `valley_side_slope` per metre across the band. Continuous in the
+    /// node's place and in the height.
+    #[inline(always)]
+    fn weight(&self, shape: &RiverShape, spacing_m: f64, bridged_m: f64) -> f64 {
+        let band = shape.band_m(self.band0_m, bridged_m);
+        let strength = carve_strength(2.0 * (self.flat_m + band), spacing_m);
+        if self.beyond_m <= 0.0 {
+            strength
+        } else {
+            strength * (1.0 - smoothstep(self.beyond_m / band.max(1e-9)))
+        }
+    }
 }
 
 /// The last atlas stencils a tile read, per channel: neighbouring nodes mostly share a cell.
@@ -2895,102 +3013,131 @@ pub(crate) fn land_surface_material(biome: Biome, moderate: bool) -> Material {
     }
 }
 
-/// The atlas's river cell lists rebuilt for the valleys of D50: a segment's valley reaches the
-/// width variation, the meander offset and the channel shift beyond the atlas widths' valley
-/// ([`RiverShape::reach_m`] and `offset_max_m` over half the valley width, at the widest point),
-/// so the same cell reach rule runs with the valley factor scaled by that ratio.
+/// The atlas's river cell lists rebuilt for the valleys of D50 and their bands (D52): a
+/// segment's valley reaches the width variation, the meander offset and the channel shift beyond
+/// the atlas widths' valley ([`RiverShape::reach_m`] and `offset_max_m` over half the valley
+/// width, at the widest point), and its band up to `valley_reach_max_m` beyond that, so the same
+/// cell reach rule runs on widths grown to that reach.
 fn widened_river_cells(
     atlas: &PlanetAtlas,
     params: &PlanetParams,
     shape: &RiverShape,
 ) -> RiverCells {
     let factor = params.terrain.valley_width_factor;
-    let growth = (shape.reach_m(1.0) + shape.offset_max_m(1.0)) / (0.5 * factor);
-    let mut cells = river_cells(
-        atlas.rivers(),
-        factor * growth.max(1.0),
-        params.radius_m(),
-        atlas.cells_per_face(),
-    );
+    let growth = ((shape.reach_m(1.0) + shape.offset_max_m(1.0)) / (0.5 * factor)).max(1.0);
+    let band = 2.0 * shape.band_reach_m() / factor;
+    let grown: Vec<River> = atlas
+        .rivers()
+        .iter()
+        .map(|r| River {
+            points: r
+                .points
+                .iter()
+                .map(|p| RiverPoint {
+                    // Rounded up through f32 by the relative margin.
+                    width_m: ((f64::from(p.width_m) * growth + band) * (1.0 + 1e-6)) as f32,
+                    ..*p
+                })
+                .collect(),
+        })
+        .collect();
+    let mut cells = river_cells(&grown, factor, params.radius_m(), atlas.cells_per_face());
     // The per cell depth and floor bounds are the atlas's; only the lists are used here.
     cells.depth_m = Vec::new();
     cells.floor_m = Vec::new();
     cells
 }
 
-/// River constants of every level up to [`RIVER_LEVELS`].
+/// River constants of every level up to [`RIVER_LEVELS`]. `bridged_max_m` bounds every height a
+/// valley's band bridges (the shape noise and the atlas relief).
 fn river_levels(
     atlas: &PlanetAtlas,
     params: &PlanetParams,
     shape: &RiverShape,
     base_voxel_size_m: f64,
+    bridged_max_m: f64,
 ) -> Vec<RiverLevel> {
     (0..RIVER_LEVELS)
         .map(|level| {
             let voxel = base_voxel_size_m * f64::from(1u32 << level);
             let finer = (level > 0).then_some(SPACING_MAX_OVER_MEAN * 0.5 * voxel);
-            river_level(atlas, params, shape, SPACING_MAX_OVER_MEAN * voxel, finer)
+            river_level(
+                atlas,
+                params,
+                shape,
+                SPACING_MAX_OVER_MEAN * voxel,
+                finer,
+                bridged_max_m,
+            )
         })
         .collect()
 }
 
 /// River constants of a level of node spacing `spacing_m`, the gap estimate against the finer
 /// level of `finer_spacing_m`. The carve of a level differs from the finer one's by the strength
-/// shares they keep differently times the change the profile makes. The change is the ground's
-/// rise above the river plus the depth: the ground rises at most 1/2 per metre from the atlas
-/// river (the assumption of D32) over the farthest the valley reaches from it (its widest
-/// half width, the meander offset and the channel shift, [`RiverShape::reach_m`] and
-/// `offset_max_m`), and the bed lies at most `depth_gain_max` times the atlas depth below the
-/// level. The channel's share keeps the depth term, the valley's share the rise. The strengths
-/// are piecewise linear in the width, so their differences peak at a kink or an end of the
-/// width range the variation spans.
+/// shares they keep differently times the change the profile makes. A weight's strength reads
+/// the width of the floodplain and the band of the change it bridges ([`Profile::weight`]), and
+/// a band under `valley_reach_max_m` bridges at most `valley_side_slope / 1.5` of its width: so
+/// where the two levels keep different shares (a width under four coarse spacings) the change is
+/// at most `valley_side_slope / 1.5` of four spacings, and only a band capped at
+/// `valley_reach_max_m` under four spacings bridges more (up to `bridged_max_m`). The channel's
+/// share keeps the depth term: the bed lies at most `depth_gain_max` times the atlas depth below
+/// the level. The strengths are piecewise linear in the width, so their differences peak at a
+/// kink or an end of the width range the variation spans.
 fn river_level(
     atlas: &PlanetAtlas,
     params: &PlanetParams,
     shape: &RiverShape,
     spacing_m: f64,
     finer_spacing_m: Option<f64>,
+    bridged_max_m: f64,
 ) -> RiverLevel {
     let factor = params.terrain.valley_width_factor;
     let width_gain = shape.width_gain_max();
+    let band_max = shape.band_reach_m();
     let mut out = RiverLevel {
         carves: false,
         floor_m: f64::MAX,
         depth_m: 0.0,
         gap_m: 0.0,
     };
+    // A band that is not a whole valley at the coarse level bridges at most this.
+    let uncapped = shape.side_slope / 1.5 * 2.0 * spacing_m;
     for river in atlas.rivers() {
         let mut carves = false;
         let mut floor = f64::MAX;
         let mut deepest = 0.0f64;
         for p in &river.points {
             let (width, depth) = (f64::from(p.width_m), f64::from(p.depth_m));
-            carves |= carve_strength(factor * width * width_gain, spacing_m) > 0.0;
+            let valley_half = 0.5 * factor * width * width_gain;
+            carves |= carve_strength(2.0 * (valley_half + band_max), spacing_m) > 0.0;
             let bound = shape.depth_bound_m(depth);
             floor = floor.min(f64::from(p.level_m) - bound);
             deepest = deepest.max(bound);
             if let Some(fine) = finer_spacing_m {
                 let (narrow, wide) = (width * (1.0 - shape.width_variation), width * width_gain);
-                let kinks = [2.0, 4.0].into_iter().flat_map(|k| {
-                    [
-                        k * spacing_m,
-                        k * fine,
-                        k * spacing_m / factor,
-                        k * fine / factor,
-                    ]
-                });
-                let (mut dv, mut dc) = (0.0f64, 0.0f64);
+                let kinks = [2.0, 4.0]
+                    .into_iter()
+                    .flat_map(|k| [k * spacing_m, k * fine]);
+                let mut dc = 0.0f64;
                 for w in [narrow, wide]
                     .into_iter()
                     .chain(kinks.filter(|w| (narrow..=wide).contains(w)))
                 {
-                    dv = dv.max(
-                        carve_strength(factor * w, fine) - carve_strength(factor * w, spacing_m),
-                    );
                     dc = dc.max(carve_strength(w, fine) - carve_strength(w, spacing_m));
                 }
-                let rise = 0.5 * (shape.reach_m(width) + shape.offset_max_m(width));
-                out.gap_m = out.gap_m.max(dv * rise + dc.max(dv) * bound);
+                let differs = |w: f64| carve_strength(w, fine) - carve_strength(w, spacing_m);
+                // The narrowest valley the variation gives: a band from it under four spacings
+                // is kept differently; the capped band is as wide as the floodplain plus the cap.
+                let narrow_valley = factor * narrow;
+                let banded = if narrow_valley < 4.0 * spacing_m {
+                    uncapped
+                } else {
+                    0.0
+                };
+                let capped = differs(2.0 * (0.5 * narrow + band_max)).max(0.0) * bridged_max_m;
+                let term = banded.max(capped).max(dc * bound);
+                out.gap_m = out.gap_m.max(term);
             }
         }
         if carves {

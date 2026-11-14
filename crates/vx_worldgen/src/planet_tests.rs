@@ -526,8 +526,11 @@ fn golden_river_checksum_at_the_defaults() {
     );
 }
 
-/// Re-pinned on the merge of M4.6 workstreams R (second pass) and M (D52, D53, D58).
-const GOLDEN_RIVER_CHECKSUM: u64 = 0xe477_8cf6_84da_ccde;
+/// Re-pinned on the merge of M4.6 workstreams R (second pass) and M (D52, D53, D58), and again by
+/// R3 for the valley band (D52: the noise fade and the carve fall over a band that widens with the
+/// height bridged, the cut target level beyond the floodplain, the chord level in the band, cuts
+/// winning over fills without a zero change profile undoing a bank).
+const GOLDEN_RIVER_CHECKSUM: u64 = 0xd6a1_f9f0_a9aa_3f7e;
 
 /// Bytes of a few chunks at the design defaults, fixed so a change of the generator, the noise
 /// crate or the platform shows up as a failure. Update only with a deliberate change of the world.
@@ -900,6 +903,8 @@ fn check_level_rule(s: &PlanetSampler) {
         .iter()
         .map(|p| factor * f64::from(p.width_m) * (1.0 + variation))
         .fold(0.0f64, f64::max);
+    // The band beyond a valley's edge reaches `valley_reach_max_m` farther (D52).
+    let band = 2.0 * s.params().terrain.valley_reach_max_m;
     let centre = river_centre_points(s);
     let mut previous_mip = 0;
     let mut candidates = 0;
@@ -907,7 +912,11 @@ fn check_level_rule(s: &PlanetSampler) {
         let (spacing, carves, mip) = s.level_carve(level);
         assert!(mip >= previous_mip, "mips coarsen with the level");
         previous_mip = mip;
-        assert_eq!(carves, widest_valley > 2.0 * spacing, "level {level}");
+        assert_eq!(
+            carves,
+            widest_valley + band > 2.0 * spacing,
+            "level {level}"
+        );
         let cells = s.level_octaves(level).2;
         for &(dir, level_m, _, depth_m) in centre.iter().step_by(3) {
             let (face, x, y) = locate(dir);
@@ -1768,13 +1777,22 @@ fn inside_bend_crease(s: &PlanetSampler) -> (f64, f64, usize) {
             let _ = height;
             let lv = s.level(0);
             let pad = DVec3::splat(400.0 / r);
-            let Some(segment) = CarveSegment::new(Arc::new(*line), up - pad, up + pad) else {
+            // Bounds that never stop the search short of the curve.
+            let reach_all = SegmentBounds {
+                level_lo_m: -1.0e6,
+                valley_half_m: 1.0e5,
+                shift_m: 0.0,
+                cap_m: 0.0,
+            };
+            let Some(segment) = CarveSegment::new(Arc::new(*line), up - pad, up + pad, reach_all)
+            else {
                 continue;
             };
             let target: Vec<Option<f64>> = (-16..=16)
                 .map(|i| {
                     let dir = (up + left * (y / r) + tangent * (f64::from(i) / r)).normalize();
-                    s.carve_profile(&lv, &segment, dir).map(|p| p.target)
+                    s.carve_profile(&lv, &segment, dir, 0.0, 0.0)
+                        .map(|p| p.target)
                 })
                 .collect();
             if target.iter().any(Option::is_none) {
@@ -1935,6 +1953,163 @@ fn small_rivers_carve_a_continuous_channel_and_fade_by_level() {
             }
         }
     }
+}
+
+/// Level 0 nodes along grid rows across the hand made river (every `step` centreline point,
+/// `half_nodes` either side) where the carved ground is a wall: steeper than `wall` along the row
+/// where the uncarved ground (the atlas elevation plus the shape noise) is under 1. Returns the
+/// walls, the nodes looked at and the steepest carved slope among them.
+fn carved_walls(s: &PlanetSampler, step: usize, half_nodes: i32, wall: f64) -> (usize, usize, f64) {
+    let lv = s.level(0);
+    let r = s.radius_m();
+    let (mut walls, mut nodes, mut worst) = (0, 0, 0.0f64);
+    for &(dir, ..) in river_centre_points(s).iter().step_by(step) {
+        let at = s.locate(&lv, dir * r);
+        let row: Vec<(f64, f64)> = (-half_nodes - 1..=half_nodes + 1)
+            .map(|k| s.node_and_uncarved(0, at.face, at.i + k, at.j))
+            .collect();
+        let node_dir = |k: i32| {
+            node_direction_from(
+                at.face,
+                gnomonic_from_grid(node_grid_coordinate(at.i + k, lv.cells)),
+                gnomonic_from_grid(node_grid_coordinate(at.j, lv.cells)),
+            )
+        };
+        for k in 1..row.len() - 1 {
+            let offset = k as i32 - half_nodes - 1;
+            let run = (node_dir(offset + 1) - node_dir(offset - 1)).length() * r;
+            let carved = (row[k + 1].0 - row[k - 1].0).abs() / run;
+            let plain = (row[k + 1].1 - row[k - 1].1).abs() / run;
+            nodes += 1;
+            worst = worst.max(carved);
+            walls += usize::from(carved > wall && plain < 1.0);
+        }
+    }
+    (walls, nodes, worst)
+}
+
+/// The wall of M4.6 phase 1 (43.245 N 103.04 W on the seed 1 planet: a 4 m stream whose valley
+/// floor stood 115 m over the noise beside it, bridged in about 11 m at slopes of 12 to 18):
+/// the shape noise faded towards a river and the cut to its valley over a band of the valley's
+/// own width, eight river widths, whatever the height bridged. Reproduced on the hand made river
+/// at 4.5 m with the shape noise at full amplitude on every ground (plains roughness 1): before
+/// the band of D52 (fc9881a) 5,738 of 173,160 nodes across the valley were steeper than 2 where
+/// the uncarved ground was under 1, the steepest 25.3. The band keeps every change at the side
+/// slope (the steepest 0.73 at the defaults), so none remain at the defaults and at both ends of
+/// `valley_side_slope`; a band capped at the narrow end of `valley_reach_max_m` gives way, as
+/// documented.
+#[test]
+fn a_narrow_valley_meets_the_ground_at_a_bounded_slope() {
+    let (step, half) = if cfg!(debug_assertions) {
+        (24, 60)
+    } else {
+        (4, 240)
+    };
+    let base = TerrainParams {
+        plains_roughness: 1.0,
+        ..TerrainParams::default()
+    };
+    let mut counts = Vec::new();
+    for (name, terrain) in [
+        ("defaults", base),
+        (
+            "side slope min",
+            TerrainParams {
+                valley_side_slope: *TerrainParams::VALLEY_SIDE_SLOPE_RANGE.start(),
+                ..base
+            },
+        ),
+        (
+            "side slope max",
+            TerrainParams {
+                valley_side_slope: *TerrainParams::VALLEY_SIDE_SLOPE_RANGE.end(),
+                ..base
+            },
+        ),
+        (
+            "reach max min",
+            TerrainParams {
+                valley_reach_max_m: *TerrainParams::VALLEY_REACH_RANGE_M.start(),
+                ..base
+            },
+        ),
+        (
+            "reach max max",
+            TerrainParams {
+                valley_reach_max_m: *TerrainParams::VALLEY_REACH_RANGE_M.end(),
+                ..base
+            },
+        ),
+    ] {
+        let params = PlanetParams {
+            terrain,
+            ..test_params()
+        };
+        let atlas = river_atlas_sized(&params, (4.5, 4.5), (0.33, 0.33));
+        let s = PlanetSampler::new(SEED, &params, BASE_VOXEL_M, atlas);
+        // A wall is twice the steepest change the band allows on top of the valley side.
+        let wall = (4.0 * terrain.valley_side_slope).max(2.0);
+        let (walls, nodes, worst) = carved_walls(&s, step, half, wall);
+        println!("{name}: {walls} of {nodes} nodes steeper than {wall} (steepest {worst:.2})");
+        counts.push((name, walls));
+        if name != "reach max min" {
+            assert_eq!(walls, 0, "{name}: walls beside the river, steepest {worst}");
+        }
+    }
+    assert!(
+        counts[3].1 > 0,
+        "a band capped at 10 m should give way to walls: {counts:?}"
+    );
+}
+
+/// The wall at the valley viewpoint of M4.6 (43.245 N 103.04 W, the game's `--latitude 43.245
+/// --longitude -103.04`) on the cached seed 1 atlas: no level 0 node within 600 m is steeper than
+/// 2 where the uncarved ground is under 1 (before the band of D52, 12 to 18 on both sides of the
+/// stream). `cargo test -p vx_worldgen --release -- --ignored real_atlas_valley_has_no_wall`.
+#[test]
+#[ignore = "needs the cached real atlas (a 5 s build otherwise)"]
+fn real_atlas_valley_has_no_wall() {
+    let params = PlanetParams::default();
+    let (atlas, _) = PlanetAtlas::load_or_build(
+        PlanetAtlas::default_cache_dir().as_deref(),
+        SEED,
+        &params,
+        4,
+        &crate::atlas::AtlasProgress::default(),
+    );
+    let s = PlanetSampler::new(SEED, &params, BASE_VOXEL_M, Arc::new(atlas));
+    // The unit direction of 43.245 N 103.04 W (+Y north, +X the prime meridian, east -Z).
+    let view = DVec3::new(
+        -0.164_356_734_385_316,
+        0.685_119_425_359_454,
+        0.709_646_557_701_315,
+    );
+    let lv = s.level(0);
+    let at = s.locate(&lv, view * s.radius_m());
+    let (mut walls, mut nodes, mut worst) = (0, 0, 0.0f64);
+    for row in (-600..=600).step_by(8) {
+        let line: Vec<(f64, f64)> = (-601..=601)
+            .map(|k| s.node_and_uncarved(0, at.face, at.i + k, at.j + row))
+            .collect();
+        let node_dir = |k: i32| {
+            node_direction_from(
+                at.face,
+                gnomonic_from_grid(node_grid_coordinate(at.i + k, lv.cells)),
+                gnomonic_from_grid(node_grid_coordinate(at.j + row, lv.cells)),
+            )
+        };
+        for k in 1..line.len() - 1 {
+            let offset = k as i32 - 601;
+            let run = (node_dir(offset + 1) - node_dir(offset - 1)).length() * s.radius_m();
+            let carved = (line[k + 1].0 - line[k - 1].0).abs() / run;
+            let plain = (line[k + 1].1 - line[k - 1].1).abs() / run;
+            nodes += 1;
+            worst = worst.max(carved);
+            walls += usize::from(carved > 2.0 && plain < 1.0);
+        }
+    }
+    println!("valley viewpoint: {walls} of {nodes} nodes steeper than 2, steepest {worst:.2}");
+    assert_eq!(walls, 0, "a wall beside the stream, steepest {worst}");
 }
 
 /// The corridor covers every carved point below the level of rivers 3 to 150 m wide.

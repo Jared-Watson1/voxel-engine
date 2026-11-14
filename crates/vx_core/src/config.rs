@@ -470,6 +470,18 @@ pub struct TerrainParams {
     /// represented at all. Design default 0.6 (scaled with the square root of the radius). Range
     /// [`TerrainParams::RIVER_MIN_DEPTH_RANGE_M`].
     pub river_min_depth_m: f64,
+    /// Rise over run of a river valley's sides beyond the floodplain, and the steepest slope of
+    /// the band in which the valley floor meets the natural ground (D52): the band widens with
+    /// the height it bridges (the shape noise faded towards the river, the ground cut down to the
+    /// valley), so a stream a few metres wide beside a hill or a hollow a hundred metres deep
+    /// gets a valley side or an embankment at this slope instead of a wall. Design default 0.35
+    /// (about 19 degrees). Range [`TerrainParams::VALLEY_SIDE_SLOPE_RANGE`].
+    pub valley_side_slope: f64,
+    /// Widest the band of `valley_side_slope` grows beyond the floodplain, in metres; a height
+    /// difference over `valley_side_slope` times this (about two thirds of it) is bridged more
+    /// steeply. Bounds how far from a river the carve reaches and so its cost. Design default
+    /// 600.0 (scaled with the radius). Range [`TerrainParams::VALLEY_REACH_RANGE_M`].
+    pub valley_reach_max_m: f64,
 }
 
 impl Default for WorldConfig {
@@ -876,6 +888,8 @@ impl Default for TerrainParams {
             braid_slope_coefficient: 0.0125,
             cascade_step_widths: 5.0,
             river_min_depth_m: 0.6,
+            valley_side_slope: 0.35,
+            valley_reach_max_m: 600.0,
         }
     }
 }
@@ -941,6 +955,10 @@ impl TerrainParams {
     pub const RIVER_MIN_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=5.0;
     /// Supported range of `cascade_step_widths`.
     pub const CASCADE_STEP_RANGE_WIDTHS: RangeInclusive<f64> = 1.0..=30.0;
+    /// Supported range of `valley_side_slope`.
+    pub const VALLEY_SIDE_SLOPE_RANGE: RangeInclusive<f64> = 0.05..=2.0;
+    /// Supported range of `valley_reach_max_m`.
+    pub const VALLEY_REACH_RANGE_M: RangeInclusive<f64> = 10.0..=5000.0;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1120,6 +1138,16 @@ impl TerrainParams {
             "terrain.river_min_depth_m",
             self.river_min_depth_m,
             &Self::RIVER_MIN_DEPTH_RANGE_M,
+        )?;
+        check(
+            "terrain.valley_side_slope",
+            self.valley_side_slope,
+            &Self::VALLEY_SIDE_SLOPE_RANGE,
+        )?;
+        check(
+            "terrain.valley_reach_max_m",
+            self.valley_reach_max_m,
+            &Self::VALLEY_REACH_RANGE_M,
         )
     }
 }
@@ -1190,6 +1218,10 @@ impl PlanetParams {
         t.meander_min_wavelength_m = clamp(
             t.meander_min_wavelength_m * ratio,
             &TerrainParams::MEANDER_MIN_WAVELENGTH_RANGE_M,
+        );
+        t.valley_reach_max_m = clamp(
+            t.valley_reach_max_m * ratio,
+            &TerrainParams::VALLEY_REACH_RANGE_M,
         );
         // Heights above the drainage follow the relief and the river depth (D58).
         t.riparian_height_m = clamp(
@@ -1966,6 +1998,8 @@ mod tests {
             ("river_depth_coeff", TerrainParams::RIVER_DEPTH_COEFF_RANGE),
             ("river_depth_cap_m", TerrainParams::RIVER_DEPTH_RANGE_M),
             ("river_min_depth_m", TerrainParams::RIVER_MIN_DEPTH_RANGE_M),
+            ("valley_side_slope", TerrainParams::VALLEY_SIDE_SLOPE_RANGE),
+            ("valley_reach_max_m", TerrainParams::VALLEY_REACH_RANGE_M),
             (
                 "cascade_step_widths",
                 TerrainParams::CASCADE_STEP_RANGE_WIDTHS,

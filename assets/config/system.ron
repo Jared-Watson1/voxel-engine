@@ -72,6 +72,10 @@
                 cascade_step_widths: 5.0,
                 // Smallest carved channel depth in metres (D52).
                 river_min_depth_m: 0.6,
+                // Valley sides (D52): their slope, also the steepest slope at which the valley
+                // floor meets the natural ground, and the widest that band grows in metres.
+                valley_side_slope: 0.35,
+                valley_reach_max_m: 600.0,
             ),
             // The planet atlas (D31): plates, erosion, rivers, climate and biomes on a cube
             // sphere grid, cached under ~/.cache/voxel-engine/atlas.
