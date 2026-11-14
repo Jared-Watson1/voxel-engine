@@ -20,9 +20,10 @@ use crate::cubemap::{
     node_grid_coordinate,
 };
 use crate::height::{HeightNoise, ShapeWeights};
+use crate::hydro::RiverSample;
 use crate::rivers::{
     BANK_SHARE, Centreline, FREEBOARD_M, MAX_PIECES, RiverShape, centreline_at_phase,
-    channel_centre_offset_m, controls, river_phases,
+    channel_centre_offset_m, controls, river_phases, speed_at,
 };
 use crate::simplex::LANES;
 
@@ -974,6 +975,54 @@ impl PlanetSampler {
         &self.river_cells.segments[offsets[cell] as usize..offsets[cell + 1] as usize]
     }
 
+    /// The river function of D52 at the unit direction `dir`: the water surface, the depth of the
+    /// carved bed under it (negative on a bank, where the ground stands above the water), the
+    /// depth averaged speed, the sideways distance from the river's centreline (positive to the
+    /// left looking downstream) and the reach class, or `None` outside every river's valley.
+    ///
+    /// It follows the carve's own path at level 0: the atlas cell's segments, the nearest point
+    /// on each C2 centreline curve, the nearest segment's profile and cross section, so
+    /// `surface_m - depth_m` is the carve target of a 1 m grid (before the ground is cut to it).
+    /// The cost is one cell lookup plus, per listed segment, a scan of up to 96 chords and about
+    /// four curve evaluations; centrelines come from the shared cache.
+    pub fn river_at(&self, dir: DVec3) -> Option<RiverSample> {
+        let (face, x, y) = locate(dir);
+        let cells = self.atlas.cells_per_face();
+        let index =
+            |g: f64| (grid_u(g, cells).floor() as i64).clamp(0, i64::from(cells) - 1) as i32;
+        let n = dir.normalize();
+        let mut best: Option<(f64, f64, f64, Centreline)> = None;
+        for &s in self.rivers_near(face, index(x), index(y)) {
+            let points = &self.atlas.rivers()[s.river as usize].points;
+            let from = s.from as usize;
+            let line = self.shared_centreline(s, points, from);
+            let mut kept = [0u8; MAX_PIECES];
+            for (k, slot) in kept.iter_mut().enumerate().take(line.pieces) {
+                *slot = k as u8;
+            }
+            let (d_sq, u, side) = line.nearest(n, &kept[..line.pieces]);
+            if best.as_ref().is_none_or(|b| d_sq < b.0) {
+                best = Some((d_sq, u, side, *line));
+            }
+        }
+        let (d_sq, u, side, line) = best?;
+        let reach = line.profile_at(u);
+        let across_m = side * d_sq.sqrt() * self.radius_m;
+        let (section, d) = self.river_shape.cross_section(&reach, across_m);
+        if d >= section.b {
+            return None;
+        }
+        let channel = carve_strength(reach.nominal_width_m, self.level(0).spacing_m);
+        let a = section.a;
+        Some(RiverSample {
+            surface_m: reach.level_m,
+            depth_m: -section.target(d, channel),
+            speed_m_s: speed_at(&reach, d / a),
+            across_m,
+            class: line.class_of(&reach),
+        })
+    }
+
     /// The seed the world is generated from.
     pub fn seed(&self) -> u64 {
         self.seed
@@ -1412,10 +1461,9 @@ impl PlanetSampler {
     fn segment_reach_m(&self, s: &RiverSegment) -> (f64, f64) {
         let points = &self.atlas.rivers()[s.river as usize].points;
         let (a, b) = (points[s.from as usize], points[s.from as usize + 1]);
-        let gain = self.river_shape.depth_gain_max();
-        let floor = (f64::from(a.level_m) - gain * f64::from(a.depth_m))
-            .min(f64::from(b.level_m) - gain * f64::from(b.depth_m));
-        (floor, gain * f64::from(a.depth_m.max(b.depth_m)))
+        let bound = |p: &RiverPoint| self.river_shape.depth_bound_m(f64::from(p.depth_m));
+        let floor = (f64::from(a.level_m) - bound(&a)).min(f64::from(b.level_m) - bound(&b));
+        (floor, bound(&a).max(bound(&b)))
     }
 
     /// The class of a box of samples and the interpolated height bounds it was decided from.
@@ -2195,7 +2243,7 @@ impl PlanetSampler {
         }
         let (section, _) = self.river_shape.cross_section(&reach, y);
         let flat = section.flat;
-        let channel = carve_strength(width, lv.spacing_m);
+        let channel = carve_strength(reach.nominal_width_m, lv.spacing_m);
         let target = level + section.target(d, channel);
         let fill_target = level + section.fill(d, channel, FREEBOARD_M);
         let v = if d <= flat {
@@ -2908,7 +2956,7 @@ fn river_level(
     finer_spacing_m: Option<f64>,
 ) -> RiverLevel {
     let factor = params.terrain.valley_width_factor;
-    let (width_gain, depth_gain) = (shape.width_gain_max(), shape.depth_gain_max());
+    let width_gain = shape.width_gain_max();
     let mut out = RiverLevel {
         carves: false,
         floor_m: f64::MAX,
@@ -2922,8 +2970,9 @@ fn river_level(
         for p in &river.points {
             let (width, depth) = (f64::from(p.width_m), f64::from(p.depth_m));
             carves |= carve_strength(factor * width * width_gain, spacing_m) > 0.0;
-            floor = floor.min(f64::from(p.level_m) - depth * depth_gain);
-            deepest = deepest.max(depth * depth_gain);
+            let bound = shape.depth_bound_m(depth);
+            floor = floor.min(f64::from(p.level_m) - bound);
+            deepest = deepest.max(bound);
             if let Some(fine) = finer_spacing_m {
                 let (narrow, wide) = (width * (1.0 - shape.width_variation), width * width_gain);
                 let kinks = [2.0, 4.0].into_iter().flat_map(|k| {
@@ -2945,7 +2994,7 @@ fn river_level(
                     dc = dc.max(carve_strength(w, fine) - carve_strength(w, spacing_m));
                 }
                 let rise = 0.5 * (shape.reach_m(width) + shape.offset_max_m(width));
-                out.gap_m = out.gap_m.max(dv * rise + dc.max(dv) * depth * depth_gain);
+                out.gap_m = out.gap_m.max(dv * rise + dc.max(dv) * bound);
             }
         }
         if carves {

@@ -106,6 +106,7 @@ pub(crate) struct RiverShape {
     floodplain_share: f64,
     pub(crate) rule: ClassRule,
     cascade_step_widths: f64,
+    pub(crate) min_depth_m: f64,
 }
 
 impl RiverShape {
@@ -127,6 +128,7 @@ impl RiverShape {
                 braid_coefficient: t.braid_slope_coefficient,
             },
             cascade_step_widths: t.cascade_step_widths,
+            min_depth_m: t.river_min_depth_m,
         }
     }
 
@@ -183,6 +185,12 @@ impl RiverShape {
         valley.min(MEANDER_CAP_WIDTHS * widest_m * ratio * ratio)
     }
 
+    /// Largest carved depth in metres of a reach of atlas depth `atlas_depth_m`: the variation,
+    /// bank and cascade gains on the atlas depth, or the minimum depth with the bank's deepening.
+    pub(crate) fn depth_bound_m(&self, atlas_depth_m: f64) -> f64 {
+        (atlas_depth_m * self.depth_gain_max()).max(self.min_depth_m * (1.0 + BANK_SHARE))
+    }
+
     /// Largest distance in metres from the (already offset) centreline to the valley edge.
     pub(crate) fn reach_m(&self, widest_m: f64) -> f64 {
         0.5 * widest_m * self.width_gain_max() * (self.valley_width_factor + BANK_SHARE)
@@ -194,6 +202,10 @@ impl RiverShape {
 pub(crate) struct ReachProfile {
     pub(crate) level_m: f64,
     pub(crate) width_m: f64,
+    /// Width of the atlas before the variation and the cascade narrowing: the width the carve
+    /// strength and the carve level read, so a small stream whose varied width dips under two
+    /// node spacings does not break into beads.
+    pub(crate) nominal_width_m: f64,
     pub(crate) depth_m: f64,
     /// Signed asymmetry in -1 to 1: positive when the river bends left, so the outer bank is on
     /// the right.
@@ -225,6 +237,7 @@ pub(crate) struct Centreline {
     /// Spline parameter, width, depth and bank at the vertices (ghosts included, index `k + 1`).
     step: [f64; MAX_PIECES + 3],
     width_m: [f64; MAX_PIECES + 3],
+    nominal_m: [f64; MAX_PIECES + 3],
     depth_m: [f64; MAX_PIECES + 3],
     bank: [f64; MAX_PIECES + 3],
     curvature: [f64; MAX_PIECES + 3],
@@ -326,6 +339,7 @@ impl Centreline {
         ReachProfile {
             level_m,
             width_m,
+            nominal_width_m: self.smooth(&self.nominal_m, x).max(1e-3),
             depth_m: self.smooth(&self.depth_m, x).max(1e-3),
             bank: self.smooth(&self.bank, x).clamp(-1.0, 1.0),
             curvature_per_m: self.smooth(&self.curvature, x),
@@ -742,6 +756,7 @@ pub(crate) fn centreline_at_phase(
     dirs[..=pieces].copy_from_slice(&ext[1..=pieces + 1]);
     let mut width_v = [0.0f64; MAX_PIECES + 3];
     let mut depth_v = [0.0f64; MAX_PIECES + 3];
+    let mut nominal_v = [0.0f64; MAX_PIECES + 3];
     let mut bank = [0.0f64; MAX_PIECES + 3];
     let mut curvature_v = [0.0f64; MAX_PIECES + 3];
     for i in 0..n {
@@ -753,8 +768,10 @@ pub(crate) fn centreline_at_phase(
             u => f64::from(x) + f64::from(y - x) * u,
         };
         let cascade = shape.rule.cascade_weight(level.at(u).1);
-        width_v[i] = lerp(a.width_m, b.width_m) * gain * (1.0 - CASCADE_NARROWING * cascade);
-        depth_v[i] = lerp(a.depth_m, b.depth_m) / gain * (1.0 + CASCADE_DEEPENING * cascade);
+        nominal_v[i] = lerp(a.width_m, b.width_m);
+        width_v[i] = nominal_v[i] * gain * (1.0 - CASCADE_NARROWING * cascade);
+        depth_v[i] = (lerp(a.depth_m, b.depth_m) / gain * (1.0 + CASCADE_DEEPENING * cascade))
+            .max(shape.min_depth_m);
     }
     for i in 1..n - 1 {
         let (t0, t1) = (ext[i] - ext[i - 1], ext[i + 1] - ext[i]);
@@ -767,6 +784,25 @@ pub(crate) fn centreline_at_phase(
         bank[i] = (curvature * width_v[i] * BANK_GAIN).clamp(-1.0, 1.0);
         curvature_v[i] = curvature;
     }
+    // The bank and curvature at the two ends of the segment come from samples a fixed distance
+    // either side of the end, so the neighbouring segments (whose pieces differ in length) agree
+    // at the joint.
+    for (vertex, centre_u) in [(1usize, 0.0f64), (pieces + 1, 1.0)] {
+        let guard_m = (4.0 * nominal_v[vertex]).clamp(20.0, 200.0);
+        let du = guard_m / arc_m.max(1.0);
+        let probe_us = [centre_u - du, centre_u, centre_u + du];
+        let mut probe = [DVec3::ZERO; 3];
+        curve_samples(&input, &probe_us, &mut probe, None);
+        let (t0, t1) = (probe[1] - probe[0], probe[2] - probe[1]);
+        let length_m = 0.5 * (t0.length() + t1.length()) * radius_m;
+        let curvature = if length_m > 0.0 {
+            turn_between(probe[1], t0, t1) / length_m
+        } else {
+            0.0
+        };
+        bank[vertex] = (curvature * width_v[vertex] * BANK_GAIN).clamp(-1.0, 1.0);
+        curvature_v[vertex] = curvature;
+    }
     bank[0] = bank[1];
     bank[n - 1] = bank[n - 2];
     curvature_v[0] = curvature_v[1];
@@ -775,6 +811,7 @@ pub(crate) fn centreline_at_phase(
     for i in n..MAX_PIECES + 3 {
         ext[i] = ext[n - 1];
         width_v[i] = width_v[n - 1];
+        nominal_v[i] = nominal_v[n - 1];
         depth_v[i] = depth_v[n - 1];
         bank[i] = bank[n - 1];
         curvature_v[i] = curvature_v[n - 1];
@@ -861,7 +898,10 @@ pub(crate) fn centreline_at_phase(
             peak[i] /= seen[i];
         }
     }
-    for i in 1..n - 1 {
+    for i in 2..n - 2 {
+        if i == pieces + 1 {
+            continue;
+        }
         let sign = if curvature_v[i] < 0.0 { -1.0 } else { 1.0 };
         curvature_v[i] = sign * curvature_v[i].abs().max(peak[i]);
     }
@@ -878,6 +918,7 @@ pub(crate) fn centreline_at_phase(
         acc,
         step: final_us,
         width_m: width_v,
+        nominal_m: nominal_v,
         depth_m: depth_v,
         bank,
         curvature: curvature_v,
@@ -1063,19 +1104,27 @@ pub fn river_tiles(
     tiles
 }
 
-/// Coarsest level (base voxel 1 m) whose valley strength is positive for a valley `valley_m`
-/// wide, the carve rule of the sampler (`carve_strength`: a feature is kept from two node
-/// spacings).
-fn carve_level_of(valley_m: f64) -> u8 {
+/// Coarsest level (base voxel 1 m) at which a channel `width_m` wide is still carved: the
+/// carve keeps a feature from two node spacings (`carve_strength`, spacing
+/// `SPACING_MAX_OVER_MEAN * 2^level` m), fully from four. A channel narrower than two spacings of
+/// level 0 (2.17 m) is not carved at all and reads level 0.
+fn carve_level_of(width_m: f64) -> u8 {
     let mut level = 0u8;
-    while level < 31 && valley_m > 2.0 * SPACING_MAX_OVER_MEAN * f64::from(1u32 << (level + 1)) {
+    while level < 31 && width_m > 2.0 * SPACING_MAX_OVER_MEAN * f64::from(1u32 << (level + 1)) {
         level += 1;
     }
-    if valley_m > 2.0 * SPACING_MAX_OVER_MEAN {
-        level
-    } else {
-        0
+    level
+}
+
+/// Depth averaged speed in metres per second at `x_across` half widths from the channel's centre
+/// (0 outside the water): the discharge over the cross section, faster over the thalweg, bounded.
+pub(crate) fn speed_at(reach: &ReachProfile, x_across: f64) -> f64 {
+    if x_across >= 1.0 {
+        return 0.0;
     }
+    let mean_depth_m = (2.0 / 3.0 * reach.depth_m).max(0.05);
+    let mean = (reach.discharge_m3_s / (reach.width_m * mean_depth_m)).clamp(0.05, SPEED_MAX_M_S);
+    (mean * 1.25 * (1.0 - 0.4 * x_across * x_across)).min(SPEED_MAX_M_S)
 }
 
 /// The section of a reach at piece coordinate `x` of `line`.
@@ -1093,9 +1142,6 @@ fn section_at(line: &Centreline, x: f64, shape: &RiverShape) -> Section {
     let left = dir.cross(tangent);
     let kappa = reach.curvature_per_m;
     let a_eff = a.max(1e-3);
-    let mean_depth_m = (2.0 / 3.0 * reach.depth_m).max(0.05);
-    let speed_mean =
-        (reach.discharge_m3_s / (reach.width_m * mean_depth_m)).clamp(0.05, SPEED_MAX_M_S);
     let vertices = ACROSS.map(|f| {
         let mut y_m = centre_m + f * half_m;
         // The inner edge of a bend stays inside the radius of curvature.
@@ -1106,11 +1152,7 @@ fn section_at(line: &Centreline, x: f64, shape: &RiverShape) -> Section {
         let bed = section.target(d, 1.0);
         let depth_m = (-bed).max(0.0);
         let x_across = ((y_m - centre_m) / a_eff).abs();
-        let speed = if x_across < 1.0 {
-            (speed_mean * 1.25 * (1.0 - 0.4 * x_across * x_across)).min(SPEED_MAX_M_S)
-        } else {
-            0.0
-        };
+        let speed = speed_at(&reach, x_across);
         let p = (dir + left * (y_m / radius_m)).normalize() * (radius_m + reach.level_m);
         SectionVertex {
             position_m: p,
@@ -1122,7 +1164,7 @@ fn section_at(line: &Centreline, x: f64, shape: &RiverShape) -> Section {
         dir,
         tangent,
         class: class as u8,
-        carve_level: carve_level_of(shape.valley_width_factor * reach.width_m),
+        carve_level: carve_level_of(reach.nominal_width_m),
         vertices,
     }
 }

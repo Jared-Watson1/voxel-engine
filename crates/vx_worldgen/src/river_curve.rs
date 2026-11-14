@@ -198,18 +198,19 @@ pub(crate) struct ClassRule {
 
 impl ClassRule {
     /// The class of a reach of valley slope `slope` (drop per metre) and discharge `q_m3_s`:
-    /// a cascade from the cascade slope; braided when `slope > c Q^-0.44`, tested as
+    /// a cascade from the cascade slope; riffle and pool from the riffle slope; below it braided when `slope > c Q^-0.44`, tested as
     /// `slope^25 Q^11 > c^25` (0.44 = 11 / 25) so no power with a fractional exponent is needed;
-    /// riffle and pool from the riffle slope; meandering below.
+    /// meandering otherwise. Braiding is tested under the riffle slope so a steep cobble reach is
+    /// a riffle and pool sequence rather than braided.
     pub(crate) fn class(&self, slope: f64, q_m3_s: f64) -> ReachClass {
         if slope >= self.cascade_slope {
             ReachClass::Cascade
+        } else if slope >= self.riffle_slope {
+            ReachClass::RifflePool
         } else if q_m3_s > 0.0
             && pow_int(slope, 25) * pow_int(q_m3_s, 11) > pow_int(self.braid_coefficient, 25)
         {
             ReachClass::Braided
-        } else if slope >= self.riffle_slope {
-            ReachClass::RifflePool
         } else {
             ReachClass::Meandering
         }
