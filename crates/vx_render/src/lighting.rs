@@ -12,9 +12,11 @@
 //! and aerial perspective LUTs, the G-buffer, depth, the sky SH buffer); 3 the lights in the
 //! order frozen at the interface commit: 0 shadow array, 1 its comparison sampler, 2 far shadow
 //! map, 3 AO, 4 water uniform, 5 river depth, 6 water level map, 7 its sampler, 8 wave pattern,
-//! 9 its sampler, 10 star buckets, 11 shadow uniform. Seventeen sampled textures reach the
-//! fragment stage with the half resolution target at group 2 binding 7 (M4.6), over the default
-//! limit of 16 ([`crate::SAMPLED_TEXTURES_PER_STAGE`] is requested).
+//! 9 its sampler, 10 star buckets, 11 shadow uniform; M4.6 adds 12 the river attribute target
+//! and 14 the river look palette (13 is the wave pattern pipeline's storage view of the same
+//! module). Eighteen sampled textures reach the fragment stage with the half resolution target
+//! at group 2 binding 7 and the river attributes (M4.6), over the default limit of 16
+//! ([`crate::SAMPLED_TEXTURES_PER_STAGE`] is requested).
 //!
 //! The G-buffer carries the material model of D39: albedo rgb with the GGX roughness in alpha,
 //! the unit normal with the cavity (the share of the ambient light the surface's small scale
@@ -160,8 +162,8 @@ pub(crate) fn gbuffer_entry(binding: u32, depth: bool) -> wgpu::BindGroupLayoutE
     )
 }
 
-/// The water's entries of the lighting's group 3 (bindings 4 to 9, D42).
-fn water_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+/// The water's entries of the lighting's group 3 (bindings 4 to 9, D42; 12 and 14, D52, D57).
+fn water_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
     use wgpu::ShaderStages as S;
     use wgpu::TextureViewDimension as D;
     let unfilterable = wgpu::TextureSampleType::Float { filterable: false };
@@ -185,6 +187,12 @@ fn water_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
             S::FRAGMENT,
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         ),
+        entry(
+            12,
+            S::FRAGMENT,
+            texture(wgpu::TextureSampleType::Uint, D::D2),
+        ),
+        entry(14, S::FRAGMENT, uniform(crate::water::PALETTE_BYTES)),
     ]
 }
 
@@ -303,7 +311,7 @@ impl LightingPass {
             ],
         });
         let filterable = wgpu::TextureSampleType::Float { filterable: true };
-        let [w4, w5, w6, w7, w8, w9] = water_entries();
+        let [w4, w5, w6, w7, w8, w9, w12, w14] = water_entries();
         let lights_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("lighting lights"),
             entries: &[
@@ -327,6 +335,8 @@ impl LightingPass {
                 w9,
                 entry(10, S::FRAGMENT, read_only_storage()),
                 entry(11, S::FRAGMENT, uniform(size_of::<ShadowUniform>())),
+                w12,
+                w14,
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -517,6 +527,8 @@ impl LightingPass {
                     sampler(9, water.wave_sampler),
                     buffer(10, resources.stars.buffer()),
                     buffer(11, resources.shadow.uniform()),
+                    view(12, &targets.river_attributes),
+                    buffer(14, water.palette),
                 ],
             });
             self.lights = Some((key, group));

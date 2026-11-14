@@ -32,8 +32,43 @@ fn uniform_layout_matches_the_wgsl() {
             std::mem::offset_of!(WaterUniform, river_absorption_shallow),
             std::mem::offset_of!(WaterUniform, river_absorption_deep),
             std::mem::offset_of!(WaterUniform, river_scattering),
+            std::mem::offset_of!(WaterUniform, lake_absorption_shallow),
+            std::mem::offset_of!(WaterUniform, lake_absorption_deep),
+            std::mem::offset_of!(WaterUniform, lake_scattering),
+            std::mem::offset_of!(WaterUniform, camera_east),
+            std::mem::offset_of!(WaterUniform, camera_north),
         ]
         .map(|o| o as u32)
+    );
+    let (size, offsets) = wgsl_struct_layout(&water_source(), "PaletteEntry");
+    assert_eq!(size as usize, size_of::<PaletteEntry>());
+    assert_eq!(
+        offsets,
+        [
+            std::mem::offset_of!(PaletteEntry, absorption_shallow),
+            std::mem::offset_of!(PaletteEntry, absorption_deep),
+            std::mem::offset_of!(PaletteEntry, scattering),
+        ]
+        .map(|o| o as u32)
+    );
+    for (name, value) in [
+        ("WATER_TIME_PERIOD_S", WATER_TIME_PERIOD_S as f32),
+        ("RIVER_SPEED_RANGE_M_S", crate::RIVER_SPEED_RANGE_M_S),
+    ] {
+        let line = format!("const {name}: f32 = {value:?};");
+        assert!(WATER_WGSL.contains(&line), "{line} mirrored in water.wgsl");
+    }
+    let range = format!(
+        "const SPEED_RANGE_M_S: f32 = {:?};",
+        crate::RIVER_SPEED_RANGE_M_S
+    );
+    assert!(
+        crate::river::RIVER_WGSL.contains(&range),
+        "{range} mirrored in river.wgsl"
+    );
+    assert!(
+        WATER_WGSL.contains(&format!("array<PaletteEntry, {WATER_PALETTE_SIZE}>")),
+        "the palette size mirrored in water.wgsl"
     );
     let size = format!("const WAVE_PATTERN_SIZE: u32 = {WAVE_PATTERN_SIZE}u;");
     assert!(
@@ -55,7 +90,7 @@ fn uniform_layout_matches_the_wgsl() {
 /// the look reaches the shader through the uniform's river terms.
 #[test]
 fn river_water_is_clearer_than_the_sea() {
-    let (sea, river) = (WaterLook::default(), RiverLook::default());
+    let (sea, river) = (WaterLook::default(), BodyLook::river());
     assert!(
         river
             .absorption_deep_per_m

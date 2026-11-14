@@ -14,7 +14,7 @@ use vx_render::{
 use vx_universe::SystemConfig;
 use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
 use vx_worldgen::{
-    AtlasProgress, AtlasReport, AtlasStage, AtlasStats, PlanetAtlas, PlanetSampler, RiverTile,
+    AtlasProgress, AtlasReport, AtlasStage, AtlasStats, PlanetAtlas, PlanetSampler,
     material_roughness, material_textures, river_tiles,
 };
 use winit::application::ApplicationHandler;
@@ -40,14 +40,19 @@ use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
 use crate::shadows::{ShadowBench, Shadows};
 use crate::sky::{Sky, clock_text, star_records};
 use crate::stats::{FrameSamples, Summary};
+use crate::water_looks::WaterLooks;
 use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, World};
 
 const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
 const NEAR_PLANE_M: f32 = 0.05;
 /// Seconds of rendering after the world settles before measurements or captures start.
 const WARMUP_S: f64 = 2.0;
-/// Longest wait for the initial streaming to settle before an automated run proceeds anyway.
+/// Longest wait for the initial streaming to settle, from the world's creation, before an
+/// automated run proceeds anyway.
 const SETTLE_TIMEOUT_S: f64 = 60.0;
+/// Longest wait for the startup thread (config, material textures, atlas, river tiles) to hand
+/// over the world; on a loaded machine the textures alone take tens of seconds.
+const STARTUP_TIMEOUT_S: f64 = 600.0;
 /// Longest wait for a screenshot's frame; an occluded window (a sleeping display) presents no
 /// frame, and the run must still print its BENCH line and exit.
 const CAPTURE_TIMEOUT_S: f64 = 15.0;
@@ -103,6 +108,10 @@ impl App {
     }
 }
 
+/// The river corridors in the renderer's vertex (D52) and the looks of the water bodies (D57),
+/// built together on the startup thread: the palette indices of the vertices come from the looks.
+type RiverWater = (RiverSet, WaterLooks);
+
 /// Everything loaded off the main thread at startup (D9).
 struct Startup {
     config: WorldConfig,
@@ -117,13 +126,14 @@ struct Startup {
     /// Everything else derived from the atlas is built on the startup thread too, so the world
     /// swap does no heavy work on the main thread (rule 3): the sampler (its constructor walks
     /// every river), the GPU water map, the spawn direction (a ring search when the start is at
-    /// sea) and the river strips (D33), ordered to stream nearest the spawn first.
+    /// sea).
     sampler: Arc<PlanetSampler>,
     water_map: vx_render::WaterLevelMap,
     spawn_dir: DVec3,
-    /// The river corridors (D52), built on the startup thread after this result is sent, so the
-    /// planet appears without waiting for them (34 s on one thread for the seed 1 planet).
-    river_tiles: Receiver<Vec<RiverTile>>,
+    /// The river corridors in the renderer's vertex (D52) with the looks of the water bodies
+    /// (D57), built on the startup thread after this result is sent, so the planet appears
+    /// without waiting for them (34 s on one thread for the seed 1 planet).
+    rivers: Receiver<RiverWater>,
     /// `--river-walk`: the river beside the spawn, whose bank `spawn_dir` stands on.
     river_walk: Option<RiverWalk>,
     load_ms: f64,
@@ -223,8 +233,9 @@ struct Running {
     jobs: JobSystem,
     startup_tx: Sender<Result<Startup, String>>,
     startup_rx: Receiver<Result<Startup, String>>,
-    /// The river corridors of the current world while the startup thread still builds them.
-    pending_river_tiles: Option<Receiver<Vec<RiverTile>>>,
+    /// The river corridors and water looks of the current world while the startup thread still
+    /// builds them.
+    pending_rivers: Option<Receiver<RiverWater>>,
     /// Progress of the atlas build on the startup thread, for the HUD.
     atlas_progress: Arc<AtlasProgress>,
     atlas_report: Option<AtlasReport>,
@@ -248,6 +259,9 @@ struct Running {
     budget_monitor: BudgetMonitor,
     last_frame: Instant,
     started: Instant,
+    /// When the current world was created or, later, its river corridors arrived, for the settle
+    /// timeout of automated runs.
+    world_since: Option<Instant>,
     frame_index: u64,
     samples: FrameSamples,
     bench_samples: FrameSamples,
@@ -502,7 +516,7 @@ impl Running {
             jobs,
             startup_tx,
             startup_rx,
-            pending_river_tiles: None,
+            pending_rivers: None,
             atlas_progress,
             atlas_report: None,
             atlas_stats: None,
@@ -525,6 +539,7 @@ impl Running {
             budget_monitor: BudgetMonitor::new(),
             last_frame: Instant::now(),
             started: Instant::now(),
+            world_since: None,
             frame_index: 0,
             samples: FrameSamples::with_capacity(240),
             bench_samples: FrameSamples::with_capacity(100_000),
@@ -789,6 +804,15 @@ impl Running {
                         .world
                         .as_ref()
                         .map(|w| camera_m.length() - w.planet().radius_m()),
+                    carve_fade: self.world.as_ref().map(|w| {
+                        let c = w.config();
+                        vx_render::CarveFade {
+                            lod_radius_chunks: c.lod_radius_chunks as f32,
+                            coarsest_voxel_m: (c.voxel_size_m
+                                * f64::from(1u32 << c.lod_levels.saturating_sub(1).min(31)))
+                                as f32,
+                        }
+                    }),
                 },
                 shadow,
                 night,
@@ -1293,16 +1317,18 @@ impl Running {
     }
 
     fn poll_startup(&mut self, args: &Args) {
-        if let Some(rx) = &self.pending_river_tiles {
+        if let Some(rx) = &self.pending_rivers {
             match rx.try_recv() {
-                Ok(tiles) => {
-                    self.rivers = RiverSet::new(tiles);
-                    self.pending_river_tiles = None;
+                Ok((rivers, looks)) => {
+                    self.rivers = rivers;
+                    looks.install(&mut self.renderer);
+                    self.pending_rivers = None;
+                    self.world_since = Some(Instant::now());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     tracing::error!("the river corridors were not built");
-                    self.pending_river_tiles = None;
+                    self.pending_rivers = None;
                 }
             }
         }
@@ -1396,7 +1422,7 @@ impl Running {
             sampler,
             water_map,
             spawn_dir,
-            river_tiles,
+            rivers,
             river_walk,
             ..
         } = startup;
@@ -1444,10 +1470,11 @@ impl Running {
         if !self.camera_placed {
             self.place_camera(&mut world, spawn_dir);
         }
-        self.rivers = RiverSet::new(Vec::new());
-        self.pending_river_tiles = Some(river_tiles);
+        self.rivers = RiverSet::default();
+        self.pending_rivers = Some(rivers);
         self.river_walk = river_walk;
         self.world = Some(world);
+        self.world_since = Some(Instant::now());
         self.world_error = None;
     }
 
@@ -1608,9 +1635,16 @@ impl Running {
             }
             Automation::WaitingForWorld => {
                 let settled = self.world.as_ref().is_some_and(World::is_settled)
-                    && self.pending_river_tiles.is_none()
+                    && self.pending_rivers.is_none()
                     && self.rivers.is_complete();
-                let timed_out = self.started.elapsed().as_secs_f64() > SETTLE_TIMEOUT_S;
+                // The corridors follow the world on the startup thread (over a minute under load),
+                // so the settle timeout counts once they are in.
+                let timed_out = match self.world_since {
+                    Some(since) if self.pending_rivers.is_none() => {
+                        since.elapsed().as_secs_f64() > SETTLE_TIMEOUT_S
+                    }
+                    _ => self.started.elapsed().as_secs_f64() > STARTUP_TIMEOUT_S,
+                };
                 if settled || timed_out {
                     if timed_out {
                         tracing::warn!("initial streaming did not settle; measuring anyway");
@@ -1986,7 +2020,7 @@ fn spawn_startup(
                     sampler,
                     water_map,
                     spawn_dir,
-                    river_tiles: tiles_rx,
+                    rivers: tiles_rx,
                     river_walk,
                     load_ms: start.elapsed().as_secs_f64() * 1.0e3,
                 };
@@ -2000,12 +2034,24 @@ fn spawn_startup(
                     }
                     let begin = Instant::now();
                     let tiles = river_tiles(&atlas, &params, seed, RIVER_TILE_CELLS);
+                    let built_ms = begin.elapsed().as_secs_f64() * 1.0e3;
+                    let looks = WaterLooks::new(&atlas, &tiles);
+                    let (worst, mean) = looks.quantisation_error();
+                    let [s, g, t, a] = looks.lake_weights();
                     tracing::info!(
-                        "river corridors: {} tiles in {:.0} ms",
-                        tiles.len(),
-                        begin.elapsed().as_secs_f64() * 1.0e3
+                        "water looks: {} river palette entries, mix error {mean:.1} / 255 mean \
+                         and {worst} / 255 at worst; the lake look is {s:.2} sediment, {g:.2} \
+                         glacial, {t:.2} tannin, {a:.2} algae",
+                        looks.palette().len()
                     );
-                    let _ = tiles_tx.send(tiles);
+                    let set = RiverSet::new(tiles, &looks);
+                    tracing::info!(
+                        "river corridors: {} tiles in {built_ms:.0} ms, looks and the renderer's \
+                         vertices {:.0} ms more",
+                        set.tile_count(),
+                        begin.elapsed().as_secs_f64() * 1.0e3 - built_ms
+                    );
+                    let _ = tiles_tx.send((set, looks));
                 }
                 Err(e) => {
                     let _ = tx.send(Err(e));

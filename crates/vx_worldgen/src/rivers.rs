@@ -18,7 +18,7 @@ use vx_core::PlanetParams;
 
 use crate::atlas::{PlanetAtlas, RiverPoint, grid_u, locate, node_direction};
 use crate::cubemap::SPACING_MAX_OVER_MEAN;
-use crate::hydro::ReachClass;
+use crate::hydro::{ReachClass, WaterMix};
 use crate::river_curve::{
     ClassRule, CrossSection, LevelCurve, catmull_rom, monotone_cubic, quintic_point, smoothstep,
 };
@@ -955,6 +955,9 @@ pub struct RiverVertex {
     /// voxel of 1 m (add `log2(base voxel size in metres)` for another base): from a coarser
     /// level the valley is gone from the ground and the water must fade or sink.
     pub carve_level: u8,
+    /// What the water carries at the section's upstream river point
+    /// ([`PlanetAtlas::river_water_mix`]), for the look of the water body (D57).
+    pub water_mix: WaterMix,
 }
 
 /// The corridors of one region of the planet, with every vertex within `radius_m` of `origin_m`.
@@ -1009,6 +1012,9 @@ struct Section {
     class: u8,
     carve_level: u8,
     vertices: [SectionVertex; 3],
+    /// Index of the river point that starts the section's segment, and that point's water mix.
+    point: u32,
+    water_mix: WaterMix,
 }
 
 /// A corridor piece between two consecutive sections of a river, and the tile it falls into.
@@ -1085,8 +1091,13 @@ pub(crate) fn river_tiles_on(
             + index(x)
     };
 
-    let sections = par_map(atlas.rivers(), threads, |river| {
-        river_sections(&river.points, &shape)
+    let rivers: Vec<usize> = (0..atlas.rivers().len()).collect();
+    let sections = par_map(&rivers, threads, |&river_index| {
+        let mut sections = river_sections(&atlas.rivers()[river_index].points, &shape);
+        for s in &mut sections {
+            s.water_mix = atlas.river_water_mix(river_index, s.point as usize);
+        }
+        sections
     });
     let mut pieces: Vec<Piece> = Vec::new();
     for (river_index, sections) in sections.iter().enumerate() {
@@ -1225,6 +1236,8 @@ fn section_at(line: &Centreline, x: f64, shape: &RiverShape) -> Section {
         class: class as u8,
         carve_level: carve_level_of(reach.nominal_width_m),
         vertices,
+        point: 0,
+        water_mix: WaterMix::default(),
     }
 }
 
@@ -1244,6 +1257,7 @@ fn river_sections(points: &[RiverPoint], shape: &RiverShape) -> Vec<Section> {
         if from == 0 {
             out.push(section_at(&line, 0.0, shape));
         }
+        let first = out.len();
         for k in 0..line.pieces {
             let (start, end) = (line.curve(k as f64).0, line.curve(k as f64 + 1.0).0);
             let length_m = (end - start).length() * radius_m;
@@ -1263,6 +1277,9 @@ fn river_sections(points: &[RiverPoint], shape: &RiverShape) -> Vec<Section> {
             for j in 1..=n {
                 out.push(section_at(&line, k as f64 + j as f64 / n as f64, shape));
             }
+        }
+        for s in &mut out[first..] {
+            s.point = from as u32;
         }
     }
     out
@@ -1306,6 +1323,7 @@ fn build_tile(
                 class: s.class,
                 depth_m: v.depth_m as f32,
                 carve_level: s.carve_level,
+                water_mix: s.water_mix,
             });
         }
         base

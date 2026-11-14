@@ -4,17 +4,24 @@
 // `shadow_sample.wgsl`, `ao_sample.wgsl`, `night.wgsl`, this file and `lighting.wgsl` in that
 // order (`crates/vx_render/src/lighting.rs`); it uses their structs, group 0 and group 2 bindings
 // and lighting helpers, and `fs_main` in lighting.wgsl calls `find_water`, `shade_water` and
-// `under_water`. Owns group 3 bindings 4 to 9 of the lighting pass, and binding 13 (the wave
-// pattern's storage view) of the pattern pipeline. `Water` matches `WaterUniform` in
-// `crates/vx_render/src/water.rs` (engineering rule 9).
+// `under_water`. Owns group 3 bindings 4 to 9, 12 and 14 of the lighting pass, and binding 13
+// (the wave pattern's storage view) of the pattern pipeline. `Water` matches `WaterUniform` and
+// `PaletteEntry` matches its namesake in `crates/vx_render/src/water.rs` (engineering rule 9).
 //
 // Per pixel: a water surface where the ray meets the sea level sphere before the terrain at a
 // direction the map holds water, or where the terrain hit lies under the level of its own
-// direction; a river strip nearer than that surface replaces it. The surface shows the terrain
-// radiance behind it through the water (the bottom fading per channel, the water's own colour
-// building up), the sky and the sun glint by Fresnel on a wave normal that flattens with
-// distance, and foam where the water is shallow; the lighting applies the atmosphere in front of
-// the surface once, so the bottom is attenuated before the aerial perspective (D42).
+// direction; a river corridor nearer than that surface replaces it (D52). The surface shows the
+// terrain radiance behind it through the water (the bottom fading per channel, the water's own
+// colour building up, with the absorption and scattering of its own body, D57), the sky and the
+// sun glint by Fresnel on a wave normal that flattens with distance, and foam; the lighting
+// applies the atmosphere in front of the surface once, so the bottom is attenuated before the
+// aerial perspective (D42). The sea and the lakes foam where they are shallow, along the shore.
+// A river's ripples run with its velocity (two phases of the advected pattern crossfaded, after
+// Vlachos 2010), it foams only where it runs fast in a churning reach (cascades, riffles, falls),
+// and its surface thins out over the first decimetres of depth and over the far fade, so the
+// bed and the bank show through. No refraction offset of the bed: shading the terrain at another
+// pixel puts the lighting over a register cliff, 0.1 to 0.2 ms on every pixel at 1080p even with
+// no water on screen (M4.6 W, measured by hot reloading variants).
 //
 // Precision (D4, rule 1): every position is camera relative or relative to the planet centre
 // through `frame.camera`. The camera's altitude comes from the CPU in f64 (`water.camera.w`);
@@ -50,7 +57,7 @@ struct Water {
     // (decided on the CPU in f64). w: unused.
     air: vec4<f32>,
     // xyz: camera position modulo the wave period along each body fixed axis. w: 1 when river
-    // strips were drawn into the river depth target this frame.
+    // corridors were drawn into the river targets this frame.
     wave_origin: vec4<f32>,
     // rgb: shallow absorption per metre of water path, how fast the bottom fades. w: unused.
     absorption_shallow: vec4<f32>,
@@ -71,11 +78,28 @@ struct Water {
     // Per wave layer, xyz: drift of the pattern in periods per time period (whole numbers, so
     // the pattern wraps with the time). w: unused.
     wave_drift: array<vec4<f32>, 2>,
-    // rgb: the same three terms for river water (a river strip is the surface): shallow
-    // absorption, deep absorption and the albedo of deep water. w: unused.
+    // rgb: the same three terms for clear river water, which a palette entry moves towards what
+    // the water carries: shallow absorption, deep absorption and the albedo of deep water.
+    // w: unused.
     river_absorption_shallow: vec4<f32>,
     river_absorption_deep: vec4<f32>,
     river_scattering: vec4<f32>,
+    // rgb: the same three terms for every lake. w: unused.
+    lake_absorption_shallow: vec4<f32>,
+    lake_absorption_deep: vec4<f32>,
+    lake_scattering: vec4<f32>,
+    // xyz: unit east and north of the camera's tangent frame, the axes of the velocity in the
+    // river attribute target. w: unused.
+    camera_east: vec4<f32>,
+    camera_north: vec4<f32>,
+};
+
+// One entry of the river look palette: a reach's look is the clear river look times `1 - w` of
+// `absorption_shallow` plus the rgb terms (what the water carries, already weighted).
+struct PaletteEntry {
+    absorption_shallow: vec4<f32>,
+    absorption_deep: vec4<f32>,
+    scattering: vec4<f32>,
 };
 
 @group(3) @binding(4) var<uniform> water: Water;
@@ -84,7 +108,13 @@ struct Water {
 @group(3) @binding(7) var level_sampler: sampler;
 @group(3) @binding(8) var wave_pattern: texture_3d<f32>;
 @group(3) @binding(9) var wave_sampler: sampler;
+// `RIVER_ATTRIBUTE_FORMAT` in river.rs: the velocity along `camera_east` and `camera_north` as
+// two companded snorm8 over RIVER_SPEED_RANGE_M_S (bits 0 to 15), the palette index (16 to 23),
+// the white water weight (24 to 27) and the fade (28 to 31: the far fade times the fade towards
+// the corridor's outer edge), unorm4 each.
+@group(3) @binding(12) var river_attr_tex: texture_2d<u32>;
 @group(3) @binding(13) var wave_pattern_out: texture_storage_3d<rgba8snorm, write>;
+@group(3) @binding(14) var<uniform> water_palette: array<PaletteEntry, 256>;
 
 // Levels under this are the map's no water sentinel (`PlanetAtlas::NO_WATER`, f32::MIN).
 const NO_WATER_BELOW: f32 = -1.0e30;
@@ -106,6 +136,34 @@ const REFLECTION_MEAN_ABOVE: f32 = 0.2;
 const WAVE_PATTERN_SIZE: u32 = 64u;
 const PATTERN_SINES: u32 = 16u;
 const PATTERN_SCALE: f32 = 3.0;
+// `WATER_TIME_PERIOD_S` and `RIVER_SPEED_RANGE_M_S` in the renderer.
+const WATER_TIME_PERIOD_S: f32 = 1024.0;
+const RIVER_SPEED_RANGE_M_S: f32 = 8.0;
+
+// River surfaces (D57). Ripples are the larger layer of the sea's wave pattern this many times
+// finer (a whole number, so the pattern keeps its period over the wave period), about 2 m. One
+// layer: a second one put the lighting over a register cliff (see the header).
+const RIVER_RIPPLE_SCALE: f32 = 4.0;
+// Cycle of the flow advection: each of the two phases restarts once per cycle, half a cycle
+// apart, so a ripple never moves more than speed times this before it fades out. Divides
+// WATER_TIME_PERIOD_S, so the cycle wraps with the time without a jump.
+const RIVER_FLOW_PERIOD_S: f32 = 2.0;
+// The ripples' slope as a share of the sea's larger layer: still water, per metre per second of
+// flow (capped at 4 m/s), and on fast white water.
+const RIVER_SLOPE_STILL: f32 = 0.5;
+const RIVER_SLOPE_PER_M_S: f32 = 0.35;
+const RIVER_SLOPE_WHITEWATER: f32 = 1.6;
+// Speeds over which a churning reach turns from smooth to white water, metres per second.
+const RIVER_FOAM_SPEED_FROM: f32 = 0.6;
+const RIVER_FOAM_SPEED_TO: f32 = 2.5;
+// Depth over which the river surface thins out at the shore and over backwaters, metres.
+const RIVER_EDGE_M: f32 = 0.25;
+// A corridor that runs under the terrain no farther than this behind the terrain hit marks the
+// terrain as a river bank, wet in a band of RIVER_WET_BAND_M over the river's level: narrower
+// than the shore's, so the floodplain (filled to a freeboard of 0.25 m over the water) stays dry
+// and the corridor's outer edge never shows as the edge of a wet stripe.
+const RIVER_BANK_REACH_M: f32 = 30.0;
+const RIVER_WET_BAND_M: f32 = 0.2;
 
 // The cube sphere mapping of D21 (`crates/vx_worldgen/src/cubemap.rs`): the face of the largest
 // absolute component (ties to x, then y), the gnomonic coordinates of the face's axes ((y, z) on
@@ -347,10 +405,19 @@ fn glint(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, n_l: f32) -> f32 {
 fn under_water(lit: vec3<f32>, ray: vec3<f32>, b: f32, t_ground: f32, camera_level: f32) -> vec3<f32> {
     let up = normalize(frame.camera.xyz);
     let light = surface_light(bottom_radius() + camera_level, up);
+    // The sea's look at level 0, the lakes' above it.
+    var absorption_shallow = water.absorption_shallow.rgb;
+    var absorption_deep = water.absorption_deep.rgb;
+    var scattering = water.scattering.rgb;
+    if camera_level != 0.0 {
+        absorption_shallow = water.lake_absorption_shallow.rgb;
+        absorption_deep = water.lake_absorption_deep.rgb;
+        scattering = water.lake_scattering.rgb;
+    }
     // The water's own light at the camera's depth: the light over the surface, dimmed on the way
     // down.
     let below = max(camera_level - water.camera.w, 0.0);
-    let body = lambert(water.scattering.rgb, up, up, light) * exp(-water.absorption_shallow.rgb * below);
+    let body = lambert(scattering, up, up, light) * exp(-absorption_shallow * below);
     let t_exit = sphere_root(camera_level, b, false);
     var behind = lit;
     var path = t_ground;
@@ -359,8 +426,8 @@ fn under_water(lit: vec3<f32>, ray: vec3<f32>, b: f32, t_ground: f32, camera_lev
         let window = smoothstep(SNELL_WINDOW_COS - 0.04, SNELL_WINDOW_COS + 0.04, dot(ray, up));
         behind = mix(body, lit * UNDERSIDE_TRANSMISSION, window);
     }
-    let bottom = exp(-water.absorption_shallow.rgb * path);
-    let own = vec3<f32>(1.0) - exp(-water.absorption_deep.rgb * path);
+    let bottom = exp(-absorption_shallow * path);
+    let own = vec3<f32>(1.0) - exp(-absorption_deep * path);
     return behind * bottom + body * own;
 }
 
@@ -373,14 +440,42 @@ struct WaterHit {
     // under the highest level plus the caller's band), else NO_LEVEL; the lighting's wet band
     // reads it.
     ground: vec2<f32>,
-    // True where a river strip is the surface (its own absorption and colour).
+    // True where a river corridor is the surface (its own look, ripples and foam).
     river: bool,
+    // The river attribute word at the pixel (`river_attr_tex`) where a river is the surface or
+    // the terrain is a river bank, 0 elsewhere; decoded where it is used, which keeps the
+    // lighting's registers few.
+    attributes: u32,
 };
+
+// Share of the river water, or of a river bank's wet band, the far fade keeps; 1 without a river.
+fn water_fade(hit: WaterHit) -> f32 {
+    return select(1.0, f32(hit.attributes >> 28u) / 15.0, hit.attributes != 0u);
+}
+
+// Height of the wet band over `hit.ground.x`: RIVER_WET_BAND_M on a river bank, WET_BAND_M by
+// the sea and the lakes.
+fn wet_band_of(hit: WaterHit) -> f32 {
+    return select(WET_BAND_M, RIVER_WET_BAND_M, hit.attributes != 0u);
+}
+
+// No water along the ray.
+fn no_water() -> WaterHit {
+    var hit: WaterHit;
+    hit.t = FAR;
+    hit.level = 0.0;
+    hit.ground = vec2<f32>(NO_LEVEL, 0.0);
+    hit.river = false;
+    hit.attributes = 0u;
+    return hit;
+}
 
 // The water surface along the unit view `ray` through pixel `coord`: first where the ray meets
 // the sea level sphere before the terrain at a wet direction (the sea, its horizon over terrain
 // beyond it, the planet where no terrain is drawn), then the level at the terrain hit's own
-// direction (lakes above the sea), then a river strip nearer than either. `depth` is the
+// direction (lakes above the sea), then a river corridor nearer than either, with what the river
+// pass wrote for it. A corridor just behind the terrain makes the terrain a river bank: its level
+// goes into `ground` (when no lake or sea level is there) for the wet band. `depth` is the
 // terrain's reverse-Z depth (0 for none), `depth_scale` turns a depth into a distance, `b` =
 // dot(camera, ray), and the terrain hit lies `t_ground` along the ray (FAR for none) at
 // `h_ground` above the mean radius. The level at the terrain's direction is looked up for terrain
@@ -397,11 +492,7 @@ fn find_water(
 ) -> WaterHit {
     let camera = frame.camera.xyz;
     let h_cam = water.camera.w;
-    var hit: WaterHit;
-    hit.t = FAR;
-    hit.level = 0.0;
-    hit.ground = vec2<f32>(NO_LEVEL, 0.0);
-    hit.river = false;
+    var hit = no_water();
     if water.params.y > 0.5 {
         if h_cam > 0.0 {
             let t_sea = sphere_root(0.0, b, true);
@@ -437,18 +528,107 @@ fn find_water(
     }
     if water.wave_origin.w > 0.5 {
         let river_depth = textureLoad(river_depth_tex, coord, 0);
-        if river_depth > depth {
+        if river_depth > 0.0 {
             let t = depth_scale / river_depth;
             let h = altitude_along(t, b);
-            // Strips seen from below their own level are not drawn.
-            if t < hit.t && h < h_cam {
-                hit.t = t;
-                hit.level = h;
-                hit.river = true;
+            if river_depth > depth {
+                // Corridors seen from below their own level are not drawn.
+                if t < hit.t && h < h_cam {
+                    hit.t = t;
+                    hit.level = h;
+                    hit.river = true;
+                    hit.attributes = textureLoad(river_attr_tex, coord, 0).x;
+                }
+            } else if hit.t >= FAR && hit.ground.x <= NO_WATER_BELOW && t - t_ground < RIVER_BANK_REACH_M {
+                hit.ground = vec2<f32>(h, 0.0);
+                hit.attributes = textureLoad(river_attr_tex, coord, 0).x;
             }
         }
     }
     return hit;
+}
+
+// The absorption and scattering of the body of water `hit` lies on (D57): a river's palette entry
+// over the clear river look, the lakes' look, or the sea's (level 0).
+struct BodyTerms {
+    absorption_shallow: vec3<f32>,
+    absorption_deep: vec3<f32>,
+    scattering: vec3<f32>,
+};
+
+fn body_of(hit: WaterHit) -> BodyTerms {
+    var body: BodyTerms;
+    if hit.river {
+        let entry = water_palette[(hit.attributes >> 16u) & 255u];
+        let keep = 1.0 - entry.absorption_shallow.w;
+        body.absorption_shallow = water.river_absorption_shallow.rgb * keep + entry.absorption_shallow.rgb;
+        body.absorption_deep = water.river_absorption_deep.rgb * keep + entry.absorption_deep.rgb;
+        body.scattering = water.river_scattering.rgb * keep + entry.scattering.rgb;
+    } else if hit.level != 0.0 {
+        body.absorption_shallow = water.lake_absorption_shallow.rgb;
+        body.absorption_deep = water.lake_absorption_deep.rgb;
+        body.scattering = water.lake_scattering.rgb;
+    } else {
+        body.absorption_shallow = water.absorption_shallow.rgb;
+        body.absorption_deep = water.absorption_deep.rgb;
+        body.scattering = water.scattering.rgb;
+    }
+    return body;
+}
+
+// The ripples of a river at `q` (relative to the wave origin) moving with the surface `velocity`
+// (tangential, metres per second), as `waves_at` returns them: the larger layer of the wave
+// pattern RIVER_RIPPLE_SCALE times finer, without the sea's drift, advected along the flow in two
+// phases half a cycle apart and crossfaded so neither is seen when it restarts (Vlachos 2010);
+// the blend is renormalised so the slope's spread holds through the crossfade. Steeper with the
+// speed and on white water.
+fn river_waves(q: vec3<f32>, velocity: vec3<f32>, whitewater: f32, distance: f32, cos_incidence: f32) -> vec4<f32> {
+    let far_field = water.waves.z;
+    let flat = 1.0 - smoothstep(0.3 * far_field, far_field, distance);
+    if flat <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let footprint = distance * water.view.x / max(cos_incidence, 0.05);
+    let speed = length(velocity);
+    let gain = RIVER_SLOPE_STILL + RIVER_SLOPE_PER_M_S * min(speed, 4.0)
+        + RIVER_SLOPE_WHITEWATER * whitewater * smoothstep(RIVER_FOAM_SPEED_FROM, RIVER_FOAM_SPEED_TO, speed);
+    let phase = fract(water.params.x * (WATER_TIME_PERIOD_S / RIVER_FLOW_PERIOD_S));
+    let other = fract(phase + 0.5);
+    let w = 1.0 - abs(2.0 * phase - 1.0);
+    let norm = inverseSqrt(w * w + (1.0 - w) * (1.0 - w));
+    let qa = q - velocity * (phase * RIVER_FLOW_PERIOD_S);
+    let qb = q - velocity * (other * RIVER_FLOW_PERIOD_S);
+    let ripples = river_layer(water.wave_layers[0], qa, qb, w * norm, (1.0 - w) * norm, footprint, flat);
+    let calm = mix(GRAZING_CALM, 1.0, smoothstep(0.03, 0.4, cos_incidence));
+    return vec4<f32>(ripples.xyz * (gain * calm), ripples.w);
+}
+
+// One layer of a river's ripples as `wave_layer` returns it: the pattern RIVER_RIPPLE_SCALE times
+// finer at the two advected positions `qa` and `qb`, blended by `wa` and `wb`.
+fn river_layer(layer: vec4<f32>, qa: vec3<f32>, qb: vec3<f32>, wa: f32, wb: f32, footprint: f32, flat: f32) -> vec4<f32> {
+    let fade = flat * (1.0 - smoothstep(0.12, 0.3, footprint * layer.z * RIVER_RIPPLE_SCALE));
+    if fade <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let k = layer.x * RIVER_RIPPLE_SCALE;
+    let a = textureSampleLevel(wave_pattern, wave_sampler, fract(qa * k), 0.0);
+    let b = textureSampleLevel(wave_pattern, wave_sampler, fract(qb * k), 0.0);
+    let s = (a * wa + b * wb) * PATTERN_SCALE;
+    return vec4<f32>(s.xyz * (layer.y * fade), s.w * fade);
+}
+
+// Foam on a river: only where a churning reach (`whitewater`, by its class) runs fast, denser
+// where the bed is close under the surface, broken into patches by the advected crest height
+// (`crest`, about -1 to 1). Calm water, backwaters and still shallows stay clear.
+fn river_foam(speed: f32, whitewater: f32, depth_m: f32, crest: f32) -> f32 {
+    let agitation = whitewater * smoothstep(RIVER_FOAM_SPEED_FROM, RIVER_FOAM_SPEED_TO, speed);
+    if agitation <= 0.0 {
+        return 0.0;
+    }
+    let shallow = 1.0 - smoothstep(0.15, 1.2, depth_m);
+    let coverage = agitation * (0.35 + 0.65 * shallow);
+    let height = 0.5 + 0.5 * clamp(crest, -1.0, 1.0);
+    return smoothstep(1.0 - coverage, 1.3 - coverage, height) * min(4.0 * coverage, 1.0);
 }
 
 struct WaterShade {
@@ -467,6 +647,28 @@ fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> W
     let p = frame.camera.xyz + hit.t * ray;
     let up = normalize(p);
     let sun = frame.sun_direction.xyz;
+
+    // The wave normal first, before the light terms are live. A river's velocity is stored along
+    // the camera's tangent axes; here it is laid back onto the tangent plane at the surface.
+    let q = water.wave_origin.xyz + hit.t * ray;
+    let cos_incidence = abs(dot(ray, up));
+    var speed = 0.0;
+    var whitewater = 0.0;
+    var wave: vec4<f32>;
+    if hit.river {
+        let s = unpack4x8snorm(hit.attributes).xy;
+        let v = s * (length(s) * RIVER_SPEED_RANGE_M_S);
+        var velocity = water.camera_east.xyz * v.x + water.camera_north.xyz * v.y;
+        velocity -= up * dot(velocity, up);
+        speed = length(velocity);
+        whitewater = f32((hit.attributes >> 24u) & 15u) / 15.0;
+        wave = river_waves(q, velocity, whitewater, hit.t, cos_incidence);
+    } else {
+        wave = waves_at(q, hit.t, cos_incidence);
+    }
+    let slope = wave.xyz - up * dot(wave.xyz, up);
+    let n = normalize(up - slope);
+
     var light = surface_light(bottom_radius() + max(hit.level, ground_offset()), up);
     // The shadow light's visibility, which both lights take, as on the terrain.
     let visibility = sun_visibility(hit.t * ray, up, hit.t);
@@ -479,9 +681,6 @@ fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> W
         path = max(t_ground - hit.t, 0.0);
         depth_m = max(hit.level - h_ground, 0.0);
     }
-
-    let wave = waves_at(water.wave_origin.xyz + hit.t * ray, hit.t, abs(dot(ray, up)));
-    let n = normalize(up - (wave.xyz - up * dot(wave.xyz, up)));
     let v = -ray;
     let fresnel = schlick(dot(n, v));
     var reflected = reflect(ray, n);
@@ -500,31 +699,36 @@ fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> W
     }
 
     // The bottom fades with the shallow absorption while the water's own colour builds up with
-    // the deep absorption, lit like a horizontal surface.
-    var absorption_shallow = water.absorption_shallow.rgb;
-    var absorption_deep = water.absorption_deep.rgb;
-    var scattering = water.scattering.rgb;
-    if hit.river {
-        absorption_shallow = water.river_absorption_shallow.rgb;
-        absorption_deep = water.river_absorption_deep.rgb;
-        scattering = water.river_scattering.rgb;
-    }
-    let bottom = exp(-absorption_shallow * path);
-    let own = vec3<f32>(1.0) - exp(-absorption_deep * path);
-    surface += (1.0 - fresnel) * lambert(scattering, up, up, light) * own;
+    // the deep absorption, lit like a horizontal surface; both are the body's own (D57).
+    let body = body_of(hit);
+    let bottom = exp(-body.absorption_shallow * path);
+    let own = vec3<f32>(1.0) - exp(-body.absorption_deep * path);
+    surface += (1.0 - fresnel) * lambert(body.scattering, up, up, light) * own;
 
-    // Foam where the water is shallow: a solid line along the shore whose soft outer edge
-    // wanders a little with the waves, gone by the foam depth.
+    // Foam. The sea and the lakes: a solid line along the shore where the water is shallow, its
+    // soft outer edge wandering a little with the waves, gone by the foam depth. Rivers: white
+    // water where a churning reach runs fast, never a band along a calm bank.
     let foam_depth = water.foam.w;
     var foam = 0.0;
-    if foam_depth > 0.0 && depth_m < 1.5 * foam_depth {
+    if hit.river {
+        foam = river_foam(speed, whitewater, depth_m, wave.w);
+    } else if foam_depth > 0.0 && depth_m < 1.5 * foam_depth {
         foam = 1.0 - smoothstep(0.4, 0.85, depth_m / foam_depth + 0.12 * wave.w);
+    }
+    if foam > 0.0 {
         surface = mix(surface, lambert(water.foam.rgb, n, up, light), foam);
     }
 
     var out: WaterShade;
     out.surface = surface;
     out.through = bottom * ((1.0 - fresnel) * (1.0 - foam));
+    if hit.river {
+        // A river thins out over its first decimetres of depth, so the bank and a backwater's
+        // ground show through with a soft edge, and with the far fade.
+        let keep = water_fade(hit) * smoothstep(0.0, RIVER_EDGE_M, depth_m);
+        out.surface *= keep;
+        out.through = mix(vec3<f32>(1.0), out.through, keep);
+    }
     return out;
 }
 

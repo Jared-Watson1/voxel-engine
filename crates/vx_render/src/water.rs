@@ -1,11 +1,12 @@
 //! The water (D33, D42): the ocean and lakes as an analytic surface per pixel from the planet's
-//! water level map, river strips from the river depth target, and the view from under the water,
+//! water level map, river corridors from the river targets, and the view from under the water,
 //! shaded inside the lighting pass over the terrain radiance before the aerial perspective, which
 //! is applied once at the water surface.
 //!
 //! `water.wgsl` is part of the lighting module ([`crate::lighting`]) and owns the lighting's group
-//! 3 bindings 4 to 9: the [`WaterUniform`], the river depth target, the level map and its sampler,
-//! the wave pattern and its sampler. This module owns those resources and the compute pipeline
+//! 3 bindings 4 to 9, 12 and 14: the [`WaterUniform`], the river depth target, the level map and
+//! its sampler, the wave pattern and its sampler, the river attribute target and the look palette.
+//! This module owns those resources and the compute pipeline
 //! that writes the wave pattern (binding 13 of its own layout), built from the same six files so a
 //! hot reload of any of them rebuilds it with the lighting ([`WaterPass::build`],
 //! [`WaterPass::commit`]). [`WaterView::enabled`] false (`--no-water`) skips every water term in
@@ -23,6 +24,12 @@
 //! recovered from the frame inputs (the planet centre relative to the camera and the camera
 //! relative to the render origin) and held until it jumps by a rebase, so the waves stay fixed
 //! to the ground while the camera moves and wrap with the time without a seam.
+//!
+//! Each water body has its own look (D57): the sea's from [`WaterLook`], one look for every lake
+//! ([`WaterPass::set_lake_look`]), and per river reach an entry of the look palette
+//! ([`PaletteLook`], [`WATER_PALETTE_SIZE`] entries) that the corridor vertices index. A river
+//! moves its kind's clear look ([`BodyLook::river`]) towards what it carries by the entry's
+//! weight, so clear water keeps the look tuned for it.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -33,6 +40,7 @@ use vx_core::Budgets;
 
 use crate::atmosphere::AtmospherePass;
 use crate::lighting::{LightingPass, LightingSources};
+use crate::river::CarveFade;
 use crate::{FrameInput, texel_bytes};
 
 pub(crate) const WATER_WGSL: &str = include_str!("../../../assets/shaders/water.wgsl");
@@ -128,6 +136,9 @@ pub struct WaterView {
     /// takes it from the f32 planet centre of the frame, which is off by centimetres far from the
     /// origin and moves the foam line on a gentle beach by metres.
     pub camera_altitude_m: Option<f64>,
+    /// The far fade of the river water by the terrain octree's levels (D52); `None` draws every
+    /// corridor in full.
+    pub carve_fade: Option<CarveFade>,
 }
 
 impl Default for WaterView {
@@ -136,6 +147,7 @@ impl Default for WaterView {
             enabled: false,
             time_s: 0.0,
             camera_altitude_m: None,
+            carve_fade: None,
         }
     }
 }
@@ -192,34 +204,115 @@ impl Default for WaterLook {
     }
 }
 
-/// The colour and extinction of river water (phase 0 of M4.6): rivers are narrow and shallow
-/// against the sea, so the sea's extinction turned any river into an opaque saturated blue sheet
-/// that hid its bed. River water is clearer, so beds show through the shallows, and its colour is
-/// less saturated and leans towards green. Waves, foam, glint and Fresnel are the
-/// [`WaterLook`]'s. The shader uses these where a river strip is the water surface and the
-/// [`WaterLook`] terms for the sea and the lakes.
+/// The colour and extinction of one body of water (D57): the three terms of [`WaterLook`] that
+/// differ between bodies. Waves, foam, glint and Fresnel stay the [`WaterLook`]'s.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RiverLook {
+pub struct BodyLook {
     /// As [`WaterLook::absorption_shallow_per_m`]: how fast the bed fades per metre of path.
     pub absorption_shallow_per_m: Vec3,
     /// As [`WaterLook::absorption_deep_per_m`]: how fast the water's own colour takes over.
     pub absorption_deep_per_m: Vec3,
-    /// As [`WaterLook::scattering`]: the linear albedo of deep river water.
+    /// As [`WaterLook::scattering`]: the linear albedo of deep water.
     pub scattering: Vec3,
 }
 
-impl Default for RiverLook {
+impl BodyLook {
+    /// Clear river water (phase 0 of M4.6): rivers are narrow and shallow against the sea, so the
+    /// sea's extinction turned any river into an opaque saturated blue sheet that hid its bed.
     /// Half the sea's extinction in green and blue and less in red than a lake, a bed visible
     /// through a few metres (the bed keeps 74 % of its blue at 5 m against 70 %, but the own
     /// colour reaches 30 % at 5 m against 53 %), and a river green blue rather than ocean blue.
-    fn default() -> Self {
+    pub fn river() -> Self {
         Self {
             absorption_shallow_per_m: Vec3::new(0.35, 0.06, 0.04),
             absorption_deep_per_m: Vec3::new(0.35, 0.07, 0.07),
             scattering: Vec3::new(0.02, 0.09, 0.16),
         }
     }
+
+    /// The body terms of a [`WaterLook`]: the sea's, and the lakes' until a lake look is set.
+    pub fn of(look: &WaterLook) -> Self {
+        Self {
+            absorption_shallow_per_m: look.absorption_shallow_per_m,
+            absorption_deep_per_m: look.absorption_deep_per_m,
+            scattering: look.scattering,
+        }
+    }
 }
+
+/// Entries of the river look palette the corridor vertices index (8 bits).
+pub const WATER_PALETTE_SIZE: usize = 256;
+
+/// One entry of the river look palette (D57): a reach's look is the clear river look
+/// ([`BodyLook::river`]) times `1 - weight` plus `terms`, where `weight` is the share of the look
+/// what the water carries takes (0 for clear water) and `terms` are the looks of those carried
+/// matters already multiplied by their shares. The default entry is clear water.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaletteLook {
+    /// Share of the look taken by what the water carries, 0 to 1.
+    pub weight: f32,
+    /// The weighted looks of what the water carries.
+    pub terms: BodyLook,
+}
+
+impl Default for PaletteLook {
+    fn default() -> Self {
+        Self {
+            weight: 0.0,
+            terms: BodyLook {
+                absorption_shallow_per_m: Vec3::ZERO,
+                absorption_deep_per_m: Vec3::ZERO,
+                scattering: Vec3::ZERO,
+            },
+        }
+    }
+}
+
+impl PaletteLook {
+    /// The look of a reach of this entry, as the shader forms it.
+    pub fn resolve(&self) -> BodyLook {
+        let clear = BodyLook::river();
+        let keep = 1.0 - self.weight.clamp(0.0, 1.0);
+        BodyLook {
+            absorption_shallow_per_m: clear.absorption_shallow_per_m * keep
+                + self.terms.absorption_shallow_per_m,
+            absorption_deep_per_m: clear.absorption_deep_per_m * keep
+                + self.terms.absorption_deep_per_m,
+            scattering: clear.scattering * keep + self.terms.scattering,
+        }
+    }
+}
+
+/// One palette entry as the shader reads it: `struct PaletteEntry` in water.wgsl.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
+pub(crate) struct PaletteEntry {
+    /// rgb: weighted shallow absorption. w: the weight.
+    pub absorption_shallow: [f32; 4],
+    /// rgb: weighted deep absorption. w: unused.
+    pub absorption_deep: [f32; 4],
+    /// rgb: weighted scattering. w: unused.
+    pub scattering: [f32; 4],
+}
+
+const _: () = assert!(size_of::<PaletteEntry>() == 48);
+
+impl From<&PaletteLook> for PaletteEntry {
+    fn from(look: &PaletteLook) -> Self {
+        let t = &look.terms;
+        Self {
+            absorption_shallow: t
+                .absorption_shallow_per_m
+                .extend(look.weight.clamp(0.0, 1.0))
+                .to_array(),
+            absorption_deep: t.absorption_deep_per_m.extend(0.0).to_array(),
+            scattering: t.scattering.extend(0.0).to_array(),
+        }
+    }
+}
+
+/// Bytes of the palette uniform buffer.
+pub(crate) const PALETTE_BYTES: usize = WATER_PALETTE_SIZE * size_of::<PaletteEntry>();
 
 /// Matches `struct Water` in `assets/shaders/water.wgsl` (engineering rule 9).
 #[repr(C)]
@@ -246,7 +339,7 @@ pub(crate) struct WaterUniform {
     /// without water or beyond the depth allowance. w: unused.
     pub air: [f32; 4],
     /// xyz: camera position modulo [`WAVE_PERIOD_M`] along each body fixed axis. w: 1 when river
-    /// strips were drawn into the river depth target this frame.
+    /// corridors were drawn into the river targets this frame.
     pub wave_origin: [f32; 4],
     /// rgb: [`WaterLook::absorption_shallow_per_m`]. w: unused.
     pub absorption_shallow: [f32; 4],
@@ -263,15 +356,28 @@ pub(crate) struct WaterUniform {
     pub wave_layers: [[f32; 4]; 2],
     /// Per layer, xyz: drift in pattern periods per time period (whole numbers). w: unused.
     pub wave_drift: [[f32; 4]; 2],
-    /// rgb: [`RiverLook::absorption_shallow_per_m`]. w: unused.
+    /// rgb: [`BodyLook::river`]'s shallow absorption, the clear look of river water. w: unused.
     pub river_absorption_shallow: [f32; 4],
-    /// rgb: [`RiverLook::absorption_deep_per_m`]. w: unused.
+    /// rgb: its deep absorption. w: unused.
     pub river_absorption_deep: [f32; 4],
-    /// rgb: [`RiverLook::scattering`]. w: unused.
+    /// rgb: its scattering. w: unused.
     pub river_scattering: [f32; 4],
+    /// rgb: the lakes' shallow absorption ([`WaterPass::set_lake_look`]). w: unused.
+    pub lake_absorption_shallow: [f32; 4],
+    /// rgb: the lakes' deep absorption. w: unused.
+    pub lake_absorption_deep: [f32; 4],
+    /// rgb: the lakes' scattering. w: unused.
+    pub lake_scattering: [f32; 4],
+    /// xyz: unit east of the camera's tangent frame, the axis of the first velocity component of
+    /// the river attribute target (`camera_tangent_axes` in river.rs). w: unused.
+    pub camera_east: [f32; 4],
+    /// xyz: unit north of the camera's tangent frame. w: unused.
+    pub camera_north: [f32; 4],
 }
 
-const _: () = assert!(size_of::<WaterUniform>() == 320);
+const _: () = assert!(size_of::<WaterUniform>() == 400);
+const _: () = assert!(std::mem::offset_of!(WaterUniform, lake_absorption_shallow) == 320);
+const _: () = assert!(std::mem::offset_of!(WaterUniform, camera_north) == 384);
 const _: () = assert!(std::mem::offset_of!(WaterUniform, river_absorption_shallow) == 272);
 const _: () = assert!(std::mem::offset_of!(WaterUniform, camera) == 16);
 const _: () = assert!(std::mem::offset_of!(WaterUniform, view) == 32);
@@ -375,21 +481,25 @@ impl ViewTerms {
 }
 
 /// The water resources the lighting pass binds in its group 3 (D42): the uniform at 4, the
-/// level map and its sampler at 6 and 7, the wave pattern and its sampler at 8 and 9.
+/// level map and its sampler at 6 and 7, the wave pattern and its sampler at 8 and 9, the look
+/// palette at 14. The river targets (5 and 12) are frame targets.
 pub(crate) struct WaterBindings<'a> {
     pub uniform: &'a wgpu::Buffer,
     pub level_map: &'a wgpu::TextureView,
     pub level_sampler: &'a wgpu::Sampler,
     pub wave_pattern: &'a wgpu::TextureView,
     pub wave_sampler: &'a wgpu::Sampler,
+    pub palette: &'a wgpu::Buffer,
 }
 
 /// The water's resources and the wave pattern pipeline; the shading runs in the lighting pass.
 pub(crate) struct WaterPass {
     look: WaterLook,
-    river_look: RiverLook,
+    lake_look: BodyLook,
     layers: WaveLayers,
     uniform: wgpu::Buffer,
+    /// [`WATER_PALETTE_SIZE`] entries, created once so the lighting's group 3 never goes stale.
+    palette: wgpu::Buffer,
     pattern_pipeline_layout: wgpu::PipelineLayout,
     pattern_pipeline: wgpu::ComputePipeline,
     pattern_view: wgpu::TextureView,
@@ -487,12 +597,21 @@ impl WaterPass {
             label: Some("water level map"),
             ..Default::default()
         });
+        let palette = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("water palette"),
+            size: PALETTE_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let clear = [PaletteEntry::default(); WATER_PALETTE_SIZE];
+        queue.write_buffer(&palette, 0, bytemuck::cast_slice(&clear));
         let look = WaterLook::default();
         Self {
             layers: wave_layers(&look),
             look,
-            river_look: RiverLook::default(),
+            lake_look: BodyLook::of(&look),
             uniform,
+            palette,
             pattern_pipeline_layout,
             pattern_pipeline,
             pattern_view,
@@ -517,6 +636,7 @@ impl WaterPass {
             level_sampler: &self.level_sampler,
             wave_pattern: &self.pattern_view,
             wave_sampler: &self.wave_sampler,
+            palette: &self.palette,
         }
     }
 
@@ -569,12 +689,31 @@ impl WaterPass {
         self.layers = wave_layers(look);
     }
 
-    pub(crate) fn set_river_look(&mut self, look: &RiverLook) {
-        self.river_look = *look;
+    /// Replaces the look every lake draws with (D57; one look for all lakes).
+    pub(crate) fn set_lake_look(&mut self, look: &BodyLook) {
+        self.lake_look = *look;
+    }
+
+    /// Writes palette entries from index 0; entries past [`WATER_PALETTE_SIZE`] are dropped with
+    /// a warning, entries not given keep their values.
+    pub(crate) fn set_palette(&mut self, queue: &wgpu::Queue, looks: &[PaletteLook]) {
+        if looks.len() > WATER_PALETTE_SIZE {
+            tracing::warn!(
+                "water palette of {} entries, {} kept",
+                looks.len(),
+                WATER_PALETTE_SIZE
+            );
+        }
+        let entries: Vec<PaletteEntry> = looks
+            .iter()
+            .take(WATER_PALETTE_SIZE)
+            .map(PaletteEntry::from)
+            .collect();
+        queue.write_buffer(&self.palette, 0, bytemuck::cast_slice(&entries));
     }
 
     /// Writes the frame's uniform, every frame: with [`WaterView::enabled`] false it tells the
-    /// lighting to skip the water. `rivers` says whether the river depth pass draws strips this
+    /// lighting to skip the water. `rivers` says whether the river pass draws corridors this
     /// frame. Runs after the atmosphere's `prepare_frame`, whose radii it reads.
     pub(crate) fn prepare_frame(
         &mut self,
@@ -626,7 +765,9 @@ impl WaterPass {
         let time = (f64::from(frame.water.time_s) / WATER_TIME_PERIOD_S).rem_euclid(1.0);
         let view = ViewTerms::new(frame, bottom_m, top_m);
         let look = &self.look;
-        let river = &self.river_look;
+        let river = BodyLook::river();
+        let lake = &self.lake_look;
+        let (east, north) = crate::river::camera_tangent_axes(frame);
         let rgb = |v: Vec3, w: f32| v.extend(w).to_array();
         let flag = |b: bool| if b { 1.0 } else { 0.0 };
         WaterUniform {
@@ -670,6 +811,11 @@ impl WaterPass {
             river_absorption_shallow: rgb(river.absorption_shallow_per_m, 0.0),
             river_absorption_deep: rgb(river.absorption_deep_per_m, 0.0),
             river_scattering: rgb(river.scattering, 0.0),
+            lake_absorption_shallow: rgb(lake.absorption_shallow_per_m, 0.0),
+            lake_absorption_deep: rgb(lake.absorption_deep_per_m, 0.0),
+            lake_scattering: rgb(lake.scattering, 0.0),
+            camera_east: rgb(east, 0.0),
+            camera_north: rgb(north, 0.0),
         }
     }
 

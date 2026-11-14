@@ -1,28 +1,33 @@
-//! River surface strips in the game (D33): the tiles built from the atlas on the startup thread
-//! stay in memory and a resident set of them lives on the GPU. Each frame the tiles within
+//! River water corridors in the game (D33, D52): the tiles built from the atlas on the startup
+//! thread stay in memory, already in the renderer's 16 byte vertex with each vertex's look palette
+//! entry (D57, [`WaterLooks`]), and a resident set of them lives on the GPU. Each frame the tiles
+//! within
 //! [`RIVER_RESIDENT_DISTANCE_M`] of the camera stream in nearest first within a share of the
 //! frame's upload budget, the tiles beyond [`RIVER_EVICT_DISTANCE_M`] are freed, and the resident
 //! ones are placed relative to the render origin like chunks (D23) and culled on the CPU by
 //! distance, against the planet's horizon and against the view frustum ([`RiverCull`]); the
-//! renderer draws the visible ones into the river depth target. The river pools therefore bound
-//! the strips near the camera, not the strips of the planet.
+//! renderer draws the visible ones into the river targets. The river pools therefore bound the
+//! corridors near the camera, not the corridors of the planet.
 
-use glam::{DVec3, Mat4};
+use glam::{DVec3, Mat4, Vec3};
 use vx_core::Budgets;
 use vx_render::{
     PoolError, Renderer, RiverMeshHandle, RiverPlacement, RiverVertex, frustum_planes,
 };
 use vx_worldgen::RiverTile;
 
+use crate::water_looks::WaterLooks;
+
 /// Atlas cells per river tile edge: about 15 km at the defaults, 9,600 tiles of up to a 14 km
-/// radius over the planet (measured by workstream B), so the distance cull draws only the strips
+/// radius over the planet (measured by workstream B), so the distance cull draws only the water
 /// near the camera and the per frame test stays under a tenth of a millisecond.
 pub const RIVER_TILE_CELLS: u32 = 8;
 
-/// River strips draw within this distance of the camera; farther out the carved valleys and the
-/// biome tint show the river systems. The terrain carves a 60 m river (a 480 m valley) only at
+/// River corridors draw within this distance of the camera; farther out the carved valleys and
+/// the biome tint show the river systems. The terrain carves a 60 m river (a 480 m valley) only at
 /// levels whose node spacing resolves the valley, up to level 7, drawn to about 33 km at the
-/// defaults; beyond, a strip would lie under the uncarved ground (M3 review).
+/// defaults; beyond, a corridor would lie under the uncarved ground (M3 review; the far fade of
+/// D52 removes it earlier where the reach is narrower).
 pub const RIVER_DRAW_DISTANCE_M: f64 = 32_000.0;
 
 /// A tile becomes resident on the GPU once its bounding sphere comes within this distance of the
@@ -43,7 +48,7 @@ const _: () = assert!(RIVER_RESIDENT_DISTANCE_M < RIVER_EVICT_DISTANCE_M);
 /// without water while the camera stands still.
 const REFUSED_RETRY_UPDATES: u64 = 600;
 
-/// River strip bytes uploaded per frame while tiles stream in: a quarter of the frame's upload
+/// River corridor bytes uploaded per frame while tiles stream in: a quarter of the frame's upload
 /// budget, so chunk uploads keep the rest (rule 4).
 pub const RIVER_UPLOAD_BYTES_PER_FRAME: usize = Budgets::UPLOAD_BYTES_PER_FRAME / 4;
 
@@ -117,7 +122,7 @@ fn beyond_horizon(camera_m: DVec3, occluder_radius_m: f64, origin_m: DVec3, radi
 
 /// Where the resident river meshes live: the renderer in the game, a model of its pools in tests.
 pub trait RiverPool {
-    /// Copies a strip mesh into the pools; fails without side effects when a pool is full.
+    /// Copies a corridor mesh into the pools; fails without side effects when a pool is full.
     fn upload(
         &mut self,
         vertices: &[RiverVertex],
@@ -149,8 +154,50 @@ impl RiverPool for Renderer {
     }
 }
 
+/// A river tile as the GPU takes it.
+struct GpuTile {
+    /// The tile centre's direction times the planet radius, body fixed metres.
+    origin_m: DVec3,
+    /// Bound on the distance from `origin_m` to every vertex.
+    radius_m: f64,
+    /// The tangent axes the vertex velocities refer to (`RiverTile::axes`).
+    east: Vec3,
+    north: Vec3,
+    vertices: Vec<RiverVertex>,
+    indices: Vec<u32>,
+}
+
+impl GpuTile {
+    fn new(tile: RiverTile, looks: &WaterLooks) -> Self {
+        let (east, north) = tile.axes();
+        Self {
+            origin_m: tile.origin_m,
+            radius_m: tile.radius_m,
+            east: east.as_vec3(),
+            north: north.as_vec3(),
+            // Sections hold (left, centre, right): the first and last are the corridor's edge.
+            vertices: tile
+                .vertices
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    RiverVertex::new(
+                        v.position_m,
+                        v.velocity_m_s,
+                        v.class,
+                        v.carve_level,
+                        i % 3 != 1,
+                        looks.palette_index(v.water_mix),
+                    )
+                })
+                .collect(),
+            indices: tile.indices,
+        }
+    }
+}
+
 struct Tile {
-    mesh: RiverTile,
+    mesh: GpuTile,
     /// The mesh on the GPU while the tile is resident.
     handle: Option<RiverMeshHandle>,
     visible: bool,
@@ -184,15 +231,16 @@ pub struct RiverSet {
 }
 
 impl RiverSet {
-    /// A set over `tiles` (static meshes, once per planet), none resident. Tiles without
-    /// triangles are dropped.
-    pub fn new(tiles: Vec<RiverTile>) -> Self {
+    /// A set over `tiles` (static meshes, once per planet), none resident, each vertex taking its
+    /// palette entry from `looks`. Tiles without triangles are dropped. Converts every vertex of
+    /// the planet: build it off the main thread.
+    pub fn new(tiles: Vec<RiverTile>, looks: &WaterLooks) -> Self {
         Self {
             tiles: tiles
                 .into_iter()
                 .filter(|t| !t.vertices.is_empty() && !t.indices.is_empty())
-                .map(|mesh| Tile {
-                    mesh,
+                .map(|tile| Tile {
+                    mesh: GpuTile::new(tile, looks),
                     handle: None,
                     visible: false,
                     refused_at: None,
@@ -265,29 +313,9 @@ impl RiverSet {
                 break;
             }
             bytes += size;
-            let vertices: Vec<RiverVertex> = tile
-                .mesh
-                .vertices
-                .iter()
-                .map(|v| RiverVertex {
-                    position_m: v.position_m,
-                    // The render vertex keeps a unit direction until the water pass reads the
-                    // velocity, the class and the depth (workstream W).
-                    flow: {
-                        let [x, y] = v.velocity_m_s;
-                        let len = x.hypot(y);
-                        if len > 1e-6 {
-                            [x / len, y / len]
-                        } else {
-                            [1.0, 0.0]
-                        }
-                    },
-                    pad: [0.0; 3],
-                })
-                .collect();
             let visible = cull.keeps(tile.mesh.origin_m, tile.mesh.radius_m);
             match pool.upload(
-                &vertices,
+                &tile.mesh.vertices,
                 &tile.mesh.indices,
                 placement(&tile.mesh, origin, visible),
             ) {
@@ -296,7 +324,7 @@ impl RiverSet {
                     tile.visible = visible;
                     tile.refused_at = None;
                     self.resident += 1;
-                    self.resident_vertices += vertices.len();
+                    self.resident_vertices += tile.mesh.vertices.len();
                     self.uploads += 1;
                 }
                 Err(e) => {
@@ -314,7 +342,7 @@ impl RiverSet {
         }
     }
 
-    /// Tiles of the planet that hold strips.
+    /// Tiles of the planet that hold corridors.
     pub fn tile_count(&self) -> usize {
         self.tiles.len()
     }
@@ -329,7 +357,7 @@ impl RiverSet {
         self.tiles.iter().filter(|t| t.visible).count()
     }
 
-    /// Strip vertices resident on the GPU.
+    /// Corridor vertices resident on the GPU.
     pub fn vertex_count(&self) -> usize {
         self.resident_vertices
     }
@@ -355,11 +383,13 @@ impl RiverSet {
     }
 }
 
-fn placement(mesh: &RiverTile, origin: DVec3, visible: bool) -> RiverPlacement {
+fn placement(mesh: &GpuTile, origin: DVec3, visible: bool) -> RiverPlacement {
     RiverPlacement {
         offset_m: (mesh.origin_m - origin).as_vec3(),
         radius_m: mesh.radius_m as f32,
         visible,
+        east: mesh.east,
+        north: mesh.north,
     }
 }
 
@@ -651,7 +681,7 @@ mod tests {
 
     const PLANET_M: f64 = 600_000.0;
 
-    /// A tile of `quads` strip pieces at `dir` on the 600 km sphere.
+    /// A tile of `quads` corridor pieces at `dir` on the 600 km sphere.
     fn tile(dir: DVec3, radius_m: f64, quads: usize) -> RiverTile {
         RiverTile {
             origin_m: dir.normalize() * PLANET_M,
@@ -663,6 +693,7 @@ mod tests {
                     class: 0,
                     depth_m: 0.0,
                     carve_level: 0,
+                    water_mix: vx_worldgen::WaterMix::default(),
                 };
                 2 * (quads + 1)
             ],
@@ -713,17 +744,18 @@ mod tests {
 
     #[test]
     fn the_resident_set_follows_the_camera_and_frees_what_it_leaves() {
-        // Tiles every 0.01 rad (6 km) around the equator, 2,000 vertices each: 40 MB of
-        // vertices in all against a 32 MB pool, so the whole ring cannot be resident.
+        // Tiles every 0.01 rad (6 km) around the equator, 4,000 vertices each: 40 MB of
+        // vertices in all against a 16 MiB pool, so the whole ring cannot be resident, and 112 KB
+        // per tile, so the upload share brings in nine tiles a frame.
         let tiles: Vec<RiverTile> = (0..628)
             .map(|i| {
                 let a = f64::from(i) * 0.01;
-                tile(DVec3::new(a.cos(), a.sin(), 0.0), 4_000.0, 999)
+                tile(DVec3::new(a.cos(), a.sin(), 0.0), 4_000.0, 1_999)
             })
             .collect();
         let total: usize = tiles.iter().map(|t| t.vertices.len()).sum();
         assert!(total * size_of::<RiverVertex>() > vx_render::RIVER_VERTEX_POOL_BYTES);
-        let mut set = RiverSet::new(tiles);
+        let mut set = RiverSet::new(tiles, &WaterLooks::clear());
         let mut pool = ModelPool::real();
         assert_eq!((set.tile_count(), set.resident_count()), (628, 0));
 
@@ -775,9 +807,30 @@ mod tests {
         assert_eq!(set.tile_count(), 0);
     }
 
+    /// The renderer's vertex keeps the corridor's data, marks the outer two vertices of each
+    /// three vertex section as the edge, and takes its palette entry from the looks.
+    #[test]
+    fn gpu_tiles_mark_the_corridor_edges() {
+        let mut mesh = tile(DVec3::X, 1_000.0, 3);
+        for (i, v) in mesh.vertices.iter_mut().enumerate() {
+            v.class = 1;
+            v.carve_level = 4;
+            v.velocity_m_s = if i % 3 == 1 { [0.0, 2.0] } else { [0.0; 2] };
+        }
+        let count = mesh.vertices.len();
+        let gpu = GpuTile::new(mesh, &WaterLooks::clear());
+        assert_eq!(gpu.vertices.len(), count);
+        for (i, v) in gpu.vertices.iter().enumerate() {
+            assert_eq!(v.edge(), i % 3 != 1, "vertex {i}");
+            assert_eq!((v.class(), v.carve_level(), v.palette()), (1, 4, 0));
+        }
+        let centre = gpu.vertices[1].velocity_m_s();
+        assert!((centre[1] - 2.0).abs() < 0.1, "{centre:?}");
+    }
+
     #[test]
     fn a_tile_hovering_at_the_resident_distance_is_not_churned() {
-        let mut set = RiverSet::new(vec![tile(DVec3::X, 4_000.0, 99)]);
+        let mut set = RiverSet::new(vec![tile(DVec3::X, 4_000.0, 99)], &WaterLooks::clear());
         let mut pool = ModelPool::real();
         // The camera swings across the resident distance and back, inside the evict distance.
         let near = (RIVER_RESIDENT_DISTANCE_M + 4_000.0 - 500.0) / PLANET_M;
@@ -799,7 +852,7 @@ mod tests {
             .iter()
             .map(|&a: &f64| tile(DVec3::new(a.cos(), a.sin(), 0.0), 1_000.0, quads))
             .collect();
-        let mut set = RiverSet::new(tiles);
+        let mut set = RiverSet::new(tiles, &WaterLooks::clear());
         assert!(set.tiles[0].upload_bytes() > RIVER_UPLOAD_BYTES_PER_FRAME);
         let mut pool = ModelPool::real();
         let (cull, camera) = equator_cull(0.0, 100.0);
@@ -829,7 +882,7 @@ mod tests {
             99,
         );
         let bytes = near.vertices.len() * size_of::<RiverVertex>();
-        let mut set = RiverSet::new(vec![near, other]);
+        let mut set = RiverSet::new(vec![near, other], &WaterLooks::clear());
         let mut pool = ModelPool::new(bytes + 32, 1 << 20);
         let (cull, camera) = equator_cull(0.01, 0.0);
         for _ in 0..10 {
@@ -878,7 +931,22 @@ mod tests {
         densest.sort_unstable_by_key(|t| std::cmp::Reverse(t.0));
         densest.truncate(32);
 
-        let mut set = RiverSet::new(tiles);
+        let begin = std::time::Instant::now();
+        let looks = WaterLooks::new(&atlas, &tiles);
+        let looks_ms = begin.elapsed().as_secs_f64() * 1.0e3;
+        let (worst, mean) = looks.quantisation_error();
+        println!(
+            "RIVER-PALETTE entries={} worst_weight_error={worst}/255 mean_weight_error={mean:.2}/255 \
+             lake_weights={:?}",
+            looks.palette().len(),
+            looks.lake_weights()
+        );
+        let begin = std::time::Instant::now();
+        let mut set = RiverSet::new(tiles, &looks);
+        println!(
+            "RIVER-HANDOVER looks_ms={looks_ms:.0} convert_ms={:.0}",
+            begin.elapsed().as_secs_f64() * 1.0e3
+        );
         let mut pool = ModelPool::real();
         let mut peak_resident = 0;
         let mut frames = 0_u64;

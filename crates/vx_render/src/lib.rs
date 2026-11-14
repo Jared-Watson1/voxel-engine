@@ -8,10 +8,11 @@
 //! ([`Renderer::upload_mesh`]) with a persistent chunk table of placements relative to the render
 //! origin; a compute pass culls every resident chunk and compacts the visible indices, including
 //! the transition ranges of masked faces, and one indexed indirect draw renders them into a
-//! G-buffer. Water (D33, D42): river strips in their own pools drawn depth only
-//! ([`Renderer::upload_river_mesh`]), and the ocean and lakes found analytically from the water
-//! level map ([`Renderer::set_water_level_map`]) and shaded inside the lighting pass over the
-//! terrain.
+//! G-buffer. Water (D33, D42, D52, D57): river corridors in their own pools drawn into a river
+//! depth and a river attribute target ([`Renderer::upload_river_mesh`]), and the ocean and lakes
+//! found analytically from the water level map ([`Renderer::set_water_level_map`]), all shaded
+//! inside the lighting pass over the terrain with a look per body
+//! ([`Renderer::set_water_palette`], [`Renderer::set_lake_look`]).
 //!
 //! Lighting and the sky (D25, D37 to D44): the atmosphere LUTs from [`AtmosphereParams`] (the
 //! second light's sky view and aerial perspective pair in the twilight band, D43, D44) and the
@@ -37,8 +38,9 @@ mod ao;
 mod atmosphere;
 mod capture;
 mod cull;
-/// Sampled textures the lighting pass reaches in its fragment stage: 17 since the half
-/// resolution ambient target (M4.6), over the WebGPU default of 16. Metal, Vulkan and DX12
+/// Sampled textures the lighting pass reaches in its fragment stage: 18 since the half
+/// resolution ambient target and the river attribute target (M4.6), over the WebGPU default of
+/// 16. Metal, Vulkan and DX12
 /// adapters on desktop offer far more.
 pub(crate) const SAMPLED_TEXTURES_PER_STAGE: u32 = 24;
 
@@ -64,8 +66,8 @@ pub use capture::CapturedImage;
 pub use cull::frustum_planes;
 pub use post::{ExposureControl, ExposureReadout};
 pub use river::{
-    RIVER_INDEX_POOL_BYTES, RIVER_VERTEX_POOL_BYTES, RiverMeshHandle, RiverPlacement, RiverStats,
-    RiverVertex,
+    CarveFade, RIVER_ATTRIBUTE_FORMAT, RIVER_INDEX_POOL_BYTES, RIVER_SPEED_RANGE_M_S,
+    RIVER_VERTEX_POOL_BYTES, RiverMeshHandle, RiverPlacement, RiverStats, RiverVertex,
 };
 pub use shadow::{
     CascadeRender, ElevationMap, RenderPart, SHADOW_FORMAT, ShadowCascade, ShadowLayer,
@@ -73,7 +75,10 @@ pub use shadow::{
 };
 pub use stars::{NightView, PreparedStarCatalogue, StarRecord};
 pub use terrain::FrameUniform;
-pub use water::{RiverLook, WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook, WaterView};
+pub use water::{
+    BodyLook, PaletteLook, WATER_PALETTE_SIZE, WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook,
+    WaterView,
+};
 
 /// Sizes of the pooled terrain buffers. The sum, plus material textures, stays under
 /// [`Budgets::GPU_TERRAIN_BYTES`].
@@ -351,8 +356,8 @@ impl GpuTimings {
     /// compaction, one span from a marker pass to the start of the terrain pass (D46). The
     /// cascades' culls are inside their own first [`GpuTimings::SHADOW_PASSES`] span (D37).
     pub const CULL_PASSES: [&'static str; 1] = ["cull"];
-    /// Names of the passes that count against [`Budgets::RIVER_DEPTH_MS`]: the river strips drawn
-    /// depth only (D33). The water itself is shaded inside the lighting pass since D42, so its
+    /// Names of the passes that count against [`Budgets::RIVER_DEPTH_MS`]: the river corridors
+    /// drawn into the river depth and attribute targets (D33, D52). The water itself is shaded inside the lighting pass since D42, so its
     /// share of [`Budgets::WATER_MS`] has no pass of its own and is measured by the `--no-water`
     /// A/B.
     pub const RIVER_DEPTH_PASSES: [&'static str; 1] = ["river depth"];
@@ -470,6 +475,10 @@ pub struct WaterMemory {
     pub river_placement_bytes: usize,
     /// River depth target, screen sized.
     pub river_depth_bytes: usize,
+    /// River attribute target ([`RIVER_ATTRIBUTE_FORMAT`]), screen sized.
+    pub river_attribute_bytes: usize,
+    /// The river look palette ([`WATER_PALETTE_SIZE`] entries).
+    pub palette_bytes: usize,
     /// Water level map texture: six faces of `(cells + 1)^2` nodes of 8 bytes.
     pub level_map_bytes: usize,
     /// The 3D wave pattern texture.
@@ -482,6 +491,8 @@ impl WaterMemory {
         self.river_pool_bytes
             + self.river_placement_bytes
             + self.river_depth_bytes
+            + self.river_attribute_bytes
+            + self.palette_bytes
             + self.level_map_bytes
             + self.wave_pattern_bytes
     }
@@ -499,7 +510,8 @@ pub struct GpuMemory {
     /// [`Budgets::GPU_TERRAIN_BYTES`].
     pub terrain_bytes: usize,
     /// The water system, against [`Budgets::GPU_WATER_BYTES`]: the river pools and placements,
-    /// the river depth target, the water level map and the wave pattern.
+    /// the river depth and attribute targets, the look palette, the water level map and the wave
+    /// pattern.
     pub water: WaterMemory,
     /// G-buffer, depth and the HDR target at the surface size, against
     /// [`Budgets::GPU_FRAME_TARGET_BYTES`]: 49.8 MB at 1920x1080.
@@ -1074,13 +1086,21 @@ impl Renderer {
         self.passes.water.set_look(look);
     }
 
-    /// Replaces the colour and extinction of river water; [`RiverLook::default`] until called.
-    pub fn set_river_look(&mut self, look: &RiverLook) {
-        self.passes.water.set_river_look(look);
+    /// Replaces the look of every lake (D57: one look for all lakes, the level map carries no lake
+    /// id); the sea's [`WaterLook`] terms until called.
+    pub fn set_lake_look(&mut self, look: &BodyLook) {
+        self.passes.water.set_lake_look(look);
     }
 
-    /// Copies a river strip mesh into the river pools with its placement and returns its handle;
-    /// fails without side effects when a pool is full.
+    /// Writes the river look palette from entry 0 (D57): a corridor vertex's palette index picks
+    /// the entry ([`RiverVertex::palette`]). At most [`WATER_PALETTE_SIZE`] entries; every entry
+    /// is clear water until written.
+    pub fn set_water_palette(&mut self, looks: &[PaletteLook]) {
+        self.passes.water.set_palette(&self.queue, looks);
+    }
+
+    /// Copies a river corridor mesh into the river pools with its placement and returns its
+    /// handle; fails without side effects when a pool is full.
     pub fn upload_river_mesh(
         &mut self,
         vertices: &[RiverVertex],
@@ -1328,6 +1348,8 @@ impl FramePasses {
                 river_pool_bytes,
                 river_placement_bytes,
                 river_depth_bytes: self.targets.river_depth_bytes(),
+                river_attribute_bytes: self.targets.river_attribute_bytes(),
+                palette_bytes: water::PALETTE_BYTES,
                 level_map_bytes: self.water.level_map_bytes(),
                 wave_pattern_bytes: water::wave_pattern_bytes(),
             },
@@ -1404,7 +1426,7 @@ impl FramePasses {
         // The exposure pass writes buffer `parity`; the lighting reads the other (D41).
         let parity = (self.frame % 2) as usize;
         self.frame += 1;
-        // River strips matter only to the water; without it the river depth pass does not run.
+        // River corridors matter only to the water; without it the river pass does not run.
         let rivers = frame.water.enabled && self.river.has_visible();
         self.terrain.prepare_frame(device, queue, frame);
         self.river.prepare_frame(device, queue, frame);
@@ -1464,8 +1486,8 @@ impl FramePasses {
             self.terrain.draw(&mut pass);
         }
         self.terrain.encode_readback(encoder);
-        // The water reads the river depth target only on frames this pass wrote it (a flag in
-        // its uniform), so nothing stale shows on frames without strips.
+        // The water reads the river targets only on frames this pass wrote them (a flag in its
+        // uniform), so nothing stale shows on frames without corridors.
         self.river
             .encode_depth(encoder, &self.targets, &mut self.timer, rivers);
         self.ao
@@ -1510,13 +1532,15 @@ impl FramePasses {
 }
 
 /// The screen sized textures every frame renders through: the G-buffer, depth, the river depth
-/// and the HDR target. Recreated on resize.
+/// and attribute targets and the HDR target. Recreated on resize.
 pub(crate) struct FrameTargets {
     pub(crate) albedo: wgpu::TextureView,
     pub(crate) normal: wgpu::TextureView,
     pub(crate) depth: wgpu::TextureView,
-    /// Depth of the river strips (reverse-Z), read by the water in the lighting pass (D33).
+    /// Depth of the river corridors (reverse-Z), read by the water in the lighting pass (D33).
     pub(crate) river_depth: wgpu::TextureView,
+    /// What the river pass knows per pixel of a corridor ([`RIVER_ATTRIBUTE_FORMAT`], D52, D57).
+    pub(crate) river_attributes: wgpu::TextureView,
     pub(crate) hdr: wgpu::TextureView,
     /// Unique per instance, so passes caching bind groups of these views rebuild them on resize.
     pub(crate) generation: u64,
@@ -1553,7 +1577,7 @@ fn target_bytes((width, height): (u32, u32), format: wgpu::TextureFormat) -> usi
 
 /// Nominal bytes of the G-buffer, depth and the HDR target at `size` (24 bytes per pixel), the
 /// group of
-/// [`Budgets::GPU_FRAME_TARGET_BYTES`]. The river depth target is counted with the water.
+/// [`Budgets::GPU_FRAME_TARGET_BYTES`]. The river targets are counted with the water.
 fn frame_target_bytes(size: (u32, u32)) -> usize {
     [
         GBUFFER_ALBEDO_FORMAT,
@@ -1575,6 +1599,11 @@ impl FrameTargets {
     /// Nominal bytes of the river depth target, counted in [`Budgets::GPU_WATER_BYTES`].
     fn river_depth_bytes(&self) -> usize {
         target_bytes(self.size, DEPTH_FORMAT)
+    }
+
+    /// Nominal bytes of the river attribute target, counted in [`Budgets::GPU_WATER_BYTES`].
+    fn river_attribute_bytes(&self) -> usize {
+        target_bytes(self.size, RIVER_ATTRIBUTE_FORMAT)
     }
 
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
@@ -1603,6 +1632,11 @@ impl FrameTargets {
             normal: view("gbuffer normal", GBUFFER_NORMAL_FORMAT, none),
             depth: view("depth", DEPTH_FORMAT, none),
             river_depth: view("river depth", DEPTH_FORMAT, wgpu::TextureUsages::COPY_SRC),
+            river_attributes: view(
+                "river attributes",
+                RIVER_ATTRIBUTE_FORMAT,
+                wgpu::TextureUsages::COPY_SRC,
+            ),
             // Copyable for readbacks of the lit frame in tests and debugging.
             hdr: view("hdr", HDR_FORMAT, wgpu::TextureUsages::COPY_SRC),
             generation: atmosphere::next_targets_generation(),
@@ -1944,8 +1978,10 @@ mod tests {
             terrain_bytes: TerrainPoolConfig::default().gpu_bytes(),
             water: WaterMemory {
                 river_pool_bytes: river::RIVER_VERTEX_POOL_BYTES + river::RIVER_INDEX_POOL_BYTES,
-                river_placement_bytes: 16_384 * 16,
+                river_placement_bytes: 16_384 * 48,
                 river_depth_bytes: target_bytes(size, DEPTH_FORMAT),
+                river_attribute_bytes: target_bytes(size, RIVER_ATTRIBUTE_FORMAT),
+                palette_bytes: water::PALETTE_BYTES,
                 level_map_bytes: water::level_map_bytes(512),
                 wave_pattern_bytes: water::wave_pattern_bytes(),
             },
@@ -1969,11 +2005,13 @@ mod tests {
         assert!(memory.frame_target_bytes <= Budgets::GPU_FRAME_TARGET_BYTES);
 
         let water = memory.water;
-        assert_eq!(water.river_pool_bytes, 50_331_648);
+        assert_eq!(water.river_pool_bytes, 33_554_432);
         assert_eq!(water.river_depth_bytes, 8_294_400);
+        assert_eq!(water.river_attribute_bytes, 8_294_400);
+        assert_eq!(water.palette_bytes, 12_288);
         assert_eq!(water.level_map_bytes, 12_632_112);
         assert_eq!(water.wave_pattern_bytes, 1_048_576);
-        assert_eq!(water.total(), 72_568_880);
+        assert_eq!(water.total(), 64_622_640);
         assert!(water.total() <= Budgets::GPU_WATER_BYTES);
         assert_eq!(water::level_map_bytes(0), 6 * 8, "the placeholder map");
 
@@ -2074,16 +2112,14 @@ mod tests {
             before.water.river_pool_bytes, 0,
             "no pools before an upload"
         );
-        assert_eq!(before.water.river_placement_bytes, 256 * 16);
+        assert_eq!(before.water.river_placement_bytes, 256 * 48);
         assert_eq!(before.water.river_depth_bytes, 8_294_400);
+        assert_eq!(before.water.river_attribute_bytes, 1920 * 1080 * 4);
+        assert_eq!(before.water.palette_bytes, 256 * 48);
         assert_eq!(before.water.level_map_bytes, 48);
         assert_eq!(before.water.wave_pattern_bytes, 1_048_576);
 
-        let vertex = RiverVertex {
-            position_m: [0.0; 3],
-            flow: [1.0, 0.0],
-            pad: [0.0; 3],
-        };
+        let vertex = RiverVertex::new([0.0; 3], [1.0, 0.0], 2, 0, false, 0);
         passes
             .river
             .upload_mesh(
@@ -2095,6 +2131,8 @@ mod tests {
                     offset_m: Vec3::ZERO,
                     radius_m: 1.0,
                     visible: false,
+                    east: Vec3::X,
+                    north: Vec3::NEG_Z,
                 },
             )
             .expect("river upload");
@@ -2113,7 +2151,7 @@ mod tests {
         assert_eq!(after.water.level_map_bytes, 12_632_112);
         assert_eq!(
             after.water.total(),
-            50_331_648 + 256 * 16 + 8_294_400 + 12_632_112 + 1_048_576
+            (32 << 20) + 256 * 48 + 8_294_400 + 8_294_400 + 256 * 48 + 12_632_112 + 1_048_576
         );
         assert!(after.water.total() <= Budgets::GPU_WATER_BYTES);
 
