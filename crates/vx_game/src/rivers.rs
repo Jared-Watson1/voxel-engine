@@ -931,7 +931,9 @@ mod tests {
         densest.sort_unstable_by_key(|t| std::cmp::Reverse(t.0));
         densest.truncate(32);
 
+        let begin = std::time::Instant::now();
         let looks = WaterLooks::new(&atlas, &tiles);
+        let looks_ms = begin.elapsed().as_secs_f64() * 1.0e3;
         let (worst, mean) = looks.quantisation_error();
         println!(
             "RIVER-PALETTE entries={} worst_weight_error={worst}/255 mean_weight_error={mean:.2}/255 \
@@ -939,7 +941,12 @@ mod tests {
             looks.palette().len(),
             looks.lake_weights()
         );
+        let begin = std::time::Instant::now();
         let mut set = RiverSet::new(tiles, &looks);
+        println!(
+            "RIVER-HANDOVER looks_ms={looks_ms:.0} convert_ms={:.0}",
+            begin.elapsed().as_secs_f64() * 1.0e3
+        );
         let mut pool = ModelPool::real();
         let mut peak_resident = 0;
         let mut frames = 0_u64;

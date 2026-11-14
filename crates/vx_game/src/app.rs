@@ -259,7 +259,8 @@ struct Running {
     budget_monitor: BudgetMonitor,
     last_frame: Instant,
     started: Instant,
-    /// When the current world was created, for the settle timeout of automated runs.
+    /// When the current world was created or, later, its river corridors arrived, for the settle
+    /// timeout of automated runs.
     world_since: Option<Instant>,
     frame_index: u64,
     samples: FrameSamples,
@@ -1322,6 +1323,7 @@ impl Running {
                     self.rivers = rivers;
                     looks.install(&mut self.renderer);
                     self.pending_rivers = None;
+                    self.world_since = Some(Instant::now());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1635,9 +1637,13 @@ impl Running {
                 let settled = self.world.as_ref().is_some_and(World::is_settled)
                     && self.pending_rivers.is_none()
                     && self.rivers.is_complete();
+                // The corridors follow the world on the startup thread (over a minute under load),
+                // so the settle timeout counts once they are in.
                 let timed_out = match self.world_since {
-                    Some(since) => since.elapsed().as_secs_f64() > SETTLE_TIMEOUT_S,
-                    None => self.started.elapsed().as_secs_f64() > STARTUP_TIMEOUT_S,
+                    Some(since) if self.pending_rivers.is_none() => {
+                        since.elapsed().as_secs_f64() > SETTLE_TIMEOUT_S
+                    }
+                    _ => self.started.elapsed().as_secs_f64() > STARTUP_TIMEOUT_S,
                 };
                 if settled || timed_out {
                     if timed_out {
