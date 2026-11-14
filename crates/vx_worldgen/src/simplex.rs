@@ -446,6 +446,405 @@ pub(crate) fn open_simplex_2s_3d(
     std::array::from_fn(|l| value[l] * NORMALISATION)
 }
 
+/// Value and gradient sums for four lanes, in the rotated lattice coordinates of the kernels.
+/// `grad[c][l]` is the derivative along rotated axis `c`.
+#[allow(dead_code)] // consumed by the erosion filter of D54
+struct Accum {
+    value: F,
+    grad: [F; 3],
+}
+
+#[allow(dead_code)]
+impl Accum {
+    fn new() -> Self {
+        Accum {
+            value: [0.0; LANES],
+            grad: [[0.0; LANES]; 3],
+        }
+    }
+
+    /// Adds `a^4 (g . d)` and its gradient `a^4 g - 8 a^3 (g . d) d` for the lattice point at
+    /// offset `d` with falloff `a = r2 - |d|^2`, on lane `l` when `active` holds and nothing
+    /// otherwise. `first` replaces the lane's value instead of adding, as the value kernel's first
+    /// contribution does (the two differ only in the sign of an exact zero).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        l: usize,
+        active: bool,
+        first: bool,
+        a: f32,
+        seed: i32,
+        xp: i32,
+        yp: i32,
+        zp: i32,
+        d: [f32; 3],
+    ) {
+        let g = grad(seed, xp, yp, zp, d[0], d[1], d[2]);
+        let a2 = a * a;
+        let a4 = a2 * a2;
+        let term = a4 * g;
+        if first {
+            self.value[l] = term;
+        } else {
+            self.value[l] += if active { term } else { 0.0 };
+        }
+        let hash = (seed ^ xp ^ yp ^ zp).wrapping_mul(HASH_MULTIPLIER);
+        let hash = hash ^ (hash >> 15);
+        let hash = (hash & (63 << 2)) as usize;
+        let gv = [
+            GRADIENTS_3D[hash],
+            GRADIENTS_3D[hash | 1],
+            GRADIENTS_3D[hash | 2],
+        ];
+        let k = 8.0 * (a2 * a) * g;
+        for c in 0..3 {
+            let step = a4 * gv[c] - k * d[c];
+            self.grad[c][l] += if active { step } else { 0.0 };
+        }
+    }
+
+    /// Scales by `norm` and maps the gradient from the rotated lattice axes back to the caller's
+    /// axes: the transpose of `rotate`, `(2/3) (g0 + g1 + g2) - g_c`.
+    fn finish(self, norm: f32) -> (F, [F; 3]) {
+        let value = std::array::from_fn(|l| self.value[l] * norm);
+        let mut out = [[0.0; LANES]; 3];
+        for l in 0..LANES {
+            let g = [
+                self.grad[0][l] * norm,
+                self.grad[1][l] * norm,
+                self.grad[2][l] * norm,
+            ];
+            let s = (g[0] + g[1] + g[2]) * (2. / 3.);
+            for (out_axis, g_axis) in out.iter_mut().zip(g) {
+                out_axis[l] = s - g_axis;
+            }
+        }
+        (value, out)
+    }
+}
+
+/// `open_simplex_2_3d` with the analytic gradient with respect to the input coordinates, per lane
+/// `(value, [d/dx, d/dy, d/dz])`. The value is bit identical to the value kernel (test
+/// `gradient_kernels_return_the_value_kernels_bits`). Frequency is the caller's: for noise of
+/// `p * f` the gradient with respect to `p` is `f` times this gradient (D54, D29).
+#[inline]
+#[allow(dead_code)] // consumed by the erosion filter of D54
+pub(crate) fn open_simplex_2_3d_grad(
+    seed: i32,
+    xs: [f64; LANES],
+    ys: [f64; LANES],
+    zs: [f64; LANES],
+) -> (F, [F; 3]) {
+    let mut acc = Accum::new();
+    for l in 0..LANES {
+        let (x, y, z) = rotate(xs[l], ys[l], zs[l]);
+        let ri = fast_round(x);
+        let rj = fast_round(y);
+        let rk = fast_round(z);
+        let mut x0 = (x - f64::from(ri)) as f32;
+        let mut y0 = (y - f64::from(rj)) as f32;
+        let mut z0 = (z - f64::from(rk)) as f32;
+        let mut xs_sign = (-1. - x0) as i32 | 1;
+        let mut ys_sign = (-1. - y0) as i32 | 1;
+        let mut zs_sign = (-1. - z0) as i32 | 1;
+        let mut ax0 = xs_sign as f32 * -x0;
+        let mut ay0 = ys_sign as f32 * -y0;
+        let mut az0 = zs_sign as f32 * -z0;
+        let mut i = ri.wrapping_mul(PRIME_X);
+        let mut j = rj.wrapping_mul(PRIME_Y);
+        let mut k = rk.wrapping_mul(PRIME_Z);
+        let mut a = (0.6 - x0 * x0) - (y0 * y0 + z0 * z0);
+        let mut pass_seed = seed;
+        for pass in 0..2 {
+            acc.add(l, a > 0., false, a, pass_seed, i, j, k, [x0, y0, z0]);
+            let along_x = ax0 >= ay0 && ax0 >= az0;
+            let along_y = !along_x && ay0 > ax0 && ay0 >= az0;
+            let along_z = !along_x && !along_y;
+            let bx = a + ax0 + ax0;
+            let by = a + ay0 + ay0;
+            let bz = a + az0 + az0;
+            let (bx1, by1, bz1) = (bx - 1., by - 1., bz - 1.);
+            acc.add(
+                l,
+                along_x && bx > 1.,
+                false,
+                bx1,
+                pass_seed,
+                i.wrapping_sub(xs_sign.wrapping_mul(PRIME_X)),
+                j,
+                k,
+                [x0 + xs_sign as f32, y0, z0],
+            );
+            acc.add(
+                l,
+                along_y && by > 1.,
+                false,
+                by1,
+                pass_seed,
+                i,
+                j.wrapping_sub(ys_sign.wrapping_mul(PRIME_Y)),
+                k,
+                [x0, y0 + ys_sign as f32, z0],
+            );
+            acc.add(
+                l,
+                along_z && bz > 1.,
+                false,
+                bz1,
+                pass_seed,
+                i,
+                j,
+                k.wrapping_sub(zs_sign.wrapping_mul(PRIME_Z)),
+                [x0, y0, z0 + zs_sign as f32],
+            );
+            if pass == 1 {
+                break;
+            }
+            ax0 = 0.5 - ax0;
+            ay0 = 0.5 - ay0;
+            az0 = 0.5 - az0;
+            x0 = xs_sign as f32 * ax0;
+            y0 = ys_sign as f32 * ay0;
+            z0 = zs_sign as f32 * az0;
+            a = a + (0.75 - ax0) - (ay0 + az0);
+            i = i.wrapping_add((xs_sign >> 1) & PRIME_X);
+            j = j.wrapping_add((ys_sign >> 1) & PRIME_Y);
+            k = k.wrapping_add((zs_sign >> 1) & PRIME_Z);
+            xs_sign = -xs_sign;
+            ys_sign = -ys_sign;
+            zs_sign = -zs_sign;
+            pass_seed = !pass_seed;
+        }
+    }
+    acc.finish(FAST_NORMALISATION)
+}
+
+/// `open_simplex_2s_3d` with the analytic gradient with respect to the input coordinates, per lane
+/// `(value, [d/dx, d/dy, d/dz])`. The value is bit identical to the value kernel. Frequency is the
+/// caller's, as for `open_simplex_2_3d_grad`.
+#[inline]
+#[allow(dead_code)] // consumed by the erosion filter of D54
+pub(crate) fn open_simplex_2s_3d_grad(
+    seed: i32,
+    xs: [f64; LANES],
+    ys: [f64; LANES],
+    zs: [f64; LANES],
+) -> (F, [F; 3]) {
+    let seed2 = seed + SECOND_LATTICE_SEED_OFFSET;
+    let mut acc = Accum::new();
+    for l in 0..LANES {
+        let (x, y, z) = rotate(xs[l], ys[l], zs[l]);
+        let fi = fast_floor(x);
+        let fj = fast_floor(y);
+        let fk = fast_floor(z);
+        let xi = (x - f64::from(fi)) as f32;
+        let yi = (y - f64::from(fj)) as f32;
+        let zi = (z - f64::from(fk)) as f32;
+        let i = fi.wrapping_mul(PRIME_X);
+        let j = fj.wrapping_mul(PRIME_Y);
+        let k = fk.wrapping_mul(PRIME_Z);
+        let xm = (-0.5 - xi) as i32;
+        let ym = (-0.5 - yi) as i32;
+        let zm = (-0.5 - zi) as i32;
+        let x0 = xi + xm as f32;
+        let y0 = yi + ym as f32;
+        let z0 = zi + zm as f32;
+        let a0 = 0.75 - x0 * x0 - y0 * y0 - z0 * z0;
+        let x1 = xi - 0.5;
+        let y1 = yi - 0.5;
+        let z1 = zi - 0.5;
+        let a1 = 0.75 - x1 * x1 - y1 * y1 - z1 * z1;
+
+        let ix = i.wrapping_add(xm & PRIME_X);
+        let jy = j.wrapping_add(ym & PRIME_Y);
+        let kz = k.wrapping_add(zm & PRIME_Z);
+        acc.add(l, true, true, a0, seed, ix, jy, kz, [x0, y0, z0]);
+        let i1 = i.wrapping_add(PRIME_X);
+        let j1 = j.wrapping_add(PRIME_Y);
+        let k1 = k.wrapping_add(PRIME_Z);
+        acc.add(l, true, false, a1, seed2, i1, j1, k1, [x1, y1, z1]);
+
+        let xf0 = ((xm | 1) << 1) as f32 * x1;
+        let yf0 = ((ym | 1) << 1) as f32 * y1;
+        let zf0 = ((zm | 1) << 1) as f32 * z1;
+        let xf1 = (-2 - (xm << 2)) as f32 * x1 - 1.;
+        let yf1 = (-2 - (ym << 2)) as f32 * y1 - 1.;
+        let zf1 = (-2 - (zm << 2)) as f32 * z1 - 1.;
+        let xo = (xm | 1) as f32;
+        let yo = (ym | 1) as f32;
+        let zo = (zm | 1) as f32;
+        let x0o = x0 - xo;
+        let y0o = y0 - yo;
+        let z0o = z0 - zo;
+        let x1o = xo + x1;
+        let y1o = yo + y1;
+        let z1o = zo + z1;
+        let ixn = i.wrapping_add(!xm & PRIME_X);
+        let jyn = j.wrapping_add(!ym & PRIME_Y);
+        let kzn = k.wrapping_add(!zm & PRIME_Z);
+        let ix2 = i.wrapping_add(xm & PRIME_X_2);
+        let jy2 = j.wrapping_add(ym & PRIME_Y_2);
+        let kz2 = k.wrapping_add(zm & PRIME_Z_2);
+
+        let a2 = xf0 + a0;
+        let m2 = a2 > 0.;
+        let a3 = yf0 + zf0 + a0;
+        let a4 = xf1 + a1;
+        acc.add(
+            l,
+            m2 && a2 > 0.,
+            false,
+            a2,
+            seed,
+            ixn,
+            jy,
+            kz,
+            [x0o, y0, z0],
+        );
+        acc.add(
+            l,
+            !m2 && a3 > 0.,
+            false,
+            a3,
+            seed,
+            ix,
+            jyn,
+            kzn,
+            [x0, y0o, z0o],
+        );
+        acc.add(
+            l,
+            !m2 && a4 > 0.,
+            false,
+            a4,
+            seed2,
+            ix2,
+            j1,
+            k1,
+            [x1o, y1, z1],
+        );
+        let skip5 = !m2 && a4 > 0.;
+
+        let a6 = yf0 + a0;
+        let m6 = a6 > 0.;
+        let a7 = xf0 + zf0 + a0;
+        let a8 = yf1 + a1;
+        acc.add(
+            l,
+            m6 && a6 > 0.,
+            false,
+            a6,
+            seed,
+            ix,
+            jyn,
+            kz,
+            [x0, y0o, z0],
+        );
+        acc.add(
+            l,
+            !m6 && a7 > 0.,
+            false,
+            a7,
+            seed,
+            ixn,
+            jy,
+            kzn,
+            [x0o, y0, z0o],
+        );
+        acc.add(
+            l,
+            !m6 && a8 > 0.,
+            false,
+            a8,
+            seed2,
+            i1,
+            jy2,
+            k1,
+            [x1, y1o, z1],
+        );
+        let skip9 = !m6 && a8 > 0.;
+
+        let aa = zf0 + a0;
+        let ma = aa > 0.;
+        let ab = xf0 + yf0 + a0;
+        let ac = zf1 + a1;
+        acc.add(
+            l,
+            ma && aa > 0.,
+            false,
+            aa,
+            seed,
+            ix,
+            jy,
+            kzn,
+            [x0, y0, z0o],
+        );
+        acc.add(
+            l,
+            !ma && ab > 0.,
+            false,
+            ab,
+            seed,
+            ixn,
+            jyn,
+            kz,
+            [x0o, y0o, z0],
+        );
+        acc.add(
+            l,
+            !ma && ac > 0.,
+            false,
+            ac,
+            seed2,
+            i1,
+            j1,
+            kz2,
+            [x1, y1, z1o],
+        );
+        let skipd = !ma && ac > 0.;
+
+        let a5 = yf1 + zf1 + a1;
+        acc.add(
+            l,
+            !skip5 && a5 > 0.,
+            false,
+            a5,
+            seed2,
+            i1,
+            jy2,
+            kz2,
+            [x1, y1o, z1o],
+        );
+        let a9 = xf1 + zf1 + a1;
+        acc.add(
+            l,
+            !skip9 && a9 > 0.,
+            false,
+            a9,
+            seed2,
+            ix2,
+            j1,
+            kz2,
+            [x1o, y1, z1o],
+        );
+        let ad = xf1 + yf1 + a1;
+        acc.add(
+            l,
+            !skipd && ad > 0.,
+            false,
+            ad,
+            seed2,
+            ix2,
+            jy2,
+            k1,
+            [x1o, y1o, z1],
+        );
+    }
+    acc.finish(NORMALISATION)
+}
+
 #[cfg(test)]
 mod tests {
     use fastnoise_lite::{FastNoiseLite, FractalType, NoiseType};
@@ -527,6 +926,227 @@ mod tests {
             for l in 0..LANES {
                 let alone = lanes(seed, [xs[l]; LANES], [ys[l]; LANES], [zs[l]; LANES]);
                 assert_eq!(alone, [together[l]; LANES]);
+            }
+        }
+    }
+
+    type GradLanes = fn(i32, [f64; LANES], [f64; LANES], [f64; LANES]) -> (F, [F; 3]);
+
+    const KERNEL_PAIRS: [(&str, Lanes, GradLanes); 2] = [
+        ("2S", open_simplex_2s_3d, open_simplex_2s_3d_grad),
+        ("2", open_simplex_2_3d, open_simplex_2_3d_grad),
+    ];
+
+    type Points = ([f64; LANES], [f64; LANES], [f64; LANES]);
+
+    fn random_group(seed: i32, group: u64, extent: f64) -> Points {
+        let base = splitmix64(group ^ (seed as u64) << 40);
+        (
+            std::array::from_fn(|l| coordinate(splitmix64(base + l as u64), extent)),
+            std::array::from_fn(|l| coordinate(splitmix64(base + 10 + l as u64), extent)),
+            std::array::from_fn(|l| coordinate(splitmix64(base + 20 + l as u64), extent)),
+        )
+    }
+
+    const SEEDS: [i32; 5] = [i32::MIN, -1, 0, 1, (1 << 30) - 1 + 11];
+
+    #[test]
+    fn gradient_kernels_return_the_value_kernels_bits() {
+        for (name, value, with_grad) in KERNEL_PAIRS {
+            for seed in SEEDS {
+                for (case, extent) in [2.0, 50.0, 1.0e4, 1.0e7].into_iter().enumerate() {
+                    for group in 0..20_000u64 {
+                        let (xs, ys, zs) =
+                            random_group(seed, group + ((case as u64) << 32), extent);
+                        let expected = value(seed, xs, ys, zs);
+                        let (got, _) = with_grad(seed, xs, ys, zs);
+                        for l in 0..LANES {
+                            assert_eq!(
+                                expected[l].to_bits(),
+                                got[l].to_bits(),
+                                "{name} seed {seed} lane {l}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Agreement counts of the analytic gradient with finite differences of the value kernel.
+    #[derive(Default)]
+    struct Agreement {
+        checked: u64,
+        central: u64,
+        one_sided: u64,
+        unmatched: u64,
+        worst_central: f64,
+    }
+
+    impl Agreement {
+        fn report(&self, label: &str) {
+            println!(
+                "{label}: {} derivatives, {} central, {} one sided only, {} unmatched, worst central error {:e}",
+                self.checked, self.central, self.one_sided, self.unmatched, self.worst_central
+            );
+        }
+    }
+
+    /// Central differences of the value kernel with a step of 1e-3. The value is f32 (error about
+    /// 1e-7 relative, so about 5e-5 in the quotient) and the third derivative of the kernel stays
+    /// below about 300, so the truncation error `h^2 f_xxx / 6` is under 5e-5 as well; the
+    /// tolerance is 2e-3 absolute plus 1e-3 relative. The kernels (the crate's included) have
+    /// seams where the derivative jumps slightly, where a stencil that straddles a seam
+    /// disagrees; there the gradient must match a forward or a backward difference with a step
+    /// of 2e-4 (noise about 5e-4, truncation `h f_xx / 2` under 5e-3 with `f_xx` below about 50;
+    /// tolerance 1e-2 plus 1e-2 relative), which sees one side of the seam. Every derivative must
+    /// pass one of the three when `strict`; the kernel is also discontinuous in value where the
+    /// neighbour axis of the fast variant ties, so the lattice boundary test only counts
+    /// the derivatives that match none of the three.
+    fn check_gradient(
+        value: Lanes,
+        with_grad: GradLanes,
+        seed: i32,
+        (xs, ys, zs): Points,
+        strict: bool,
+        tally: &mut Agreement,
+    ) {
+        let (_, g) = with_grad(seed, xs, ys, zs);
+        let at = |axis: usize, offset: f64| {
+            let mut p = [xs, ys, zs];
+            for v in &mut p[axis] {
+                *v += offset;
+            }
+            value(seed, p[0], p[1], p[2])
+        };
+        let centre = value(seed, xs, ys, zs);
+        for (axis, g_axis) in g.iter().enumerate() {
+            let (plus, minus) = (at(axis, 1.0e-3), at(axis, -1.0e-3));
+            let (fwd, bwd) = (at(axis, 2.0e-4), at(axis, -2.0e-4));
+            for l in 0..LANES {
+                let analytic = f64::from(g_axis[l]);
+                let numeric = (f64::from(plus[l]) - f64::from(minus[l])) / 2.0e-3;
+                let forward = (f64::from(fwd[l]) - f64::from(centre[l])) / 2.0e-4;
+                let backward = (f64::from(centre[l]) - f64::from(bwd[l])) / 2.0e-4;
+                let central_ok = (numeric - analytic).abs() <= 2.0e-3 + 1.0e-3 * analytic.abs();
+                let one_sided_ok = [forward, backward]
+                    .iter()
+                    .any(|d| (d - analytic).abs() <= 1.0e-2 + 1.0e-2 * analytic.abs());
+                assert!(
+                    !strict || central_ok || one_sided_ok,
+                    "axis {axis} lane {l} seed {seed}: analytic {analytic}, central {numeric}, forward {forward}, backward {backward}"
+                );
+                tally.checked += 1;
+                if !central_ok && !one_sided_ok {
+                    tally.unmatched += 1;
+                } else if central_ok {
+                    tally.central += 1;
+                    tally.worst_central = tally.worst_central.max((numeric - analytic).abs());
+                } else {
+                    tally.one_sided += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gradients_match_central_differences() {
+        for (name, value, with_grad) in KERNEL_PAIRS {
+            let mut tally = Agreement::default();
+            for seed in SEEDS {
+                for (case, extent) in [3.0, 50.0, 1.0e4].into_iter().enumerate() {
+                    for group in 0..4_000u64 {
+                        let points = random_group(seed, group + ((case as u64) << 32), extent);
+                        check_gradient(value, with_grad, seed, points, true, &mut tally);
+                    }
+                }
+            }
+            tally.report(&format!("{name} random points"));
+            assert!(tally.central * 100 >= tally.checked * 99);
+        }
+    }
+
+    #[test]
+    fn gradients_match_near_lattice_boundaries() {
+        // Rotated coordinates snapped to within 1e-2 of an integer or half integer plane, then
+        // rotated back (the rotation is its own inverse).
+        for (name, value, with_grad) in KERNEL_PAIRS {
+            let mut tally = Agreement::default();
+            for seed in SEEDS {
+                for group in 0..4_000u64 {
+                    let (mut xs, mut ys, mut zs) = random_group(seed, group, 6.0);
+                    for l in 0..LANES {
+                        let (x, y, z) = rotate(xs[l], ys[l], zs[l]);
+                        let snap = |v: f64, k: u64| {
+                            let nudge =
+                                coordinate(splitmix64(group * 7 + k + l as u64 * 3), 1.0e-2);
+                            (v * 2.0).round() / 2.0 + nudge
+                        };
+                        let (px, py, pz) = rotate(snap(x, 1), snap(y, 2), snap(z, 3));
+                        xs[l] = px;
+                        ys[l] = py;
+                        zs[l] = pz;
+                    }
+                    check_gradient(value, with_grad, seed, (xs, ys, zs), false, &mut tally);
+                }
+            }
+            tally.report(&format!("{name} near lattice boundaries"));
+            assert!(tally.unmatched * 100 <= tally.checked * 2);
+        }
+    }
+
+    #[test]
+    fn gradient_kernels_are_deterministic_across_calls_and_threads() {
+        for (_, _, with_grad) in KERNEL_PAIRS {
+            let (xs, ys, zs) = random_group(3, 11, 500.0);
+            let bits = move || -> Vec<u32> {
+                let (v, g) = with_grad(3, xs, ys, zs);
+                v.iter()
+                    .chain(g.iter().flatten())
+                    .map(|x| x.to_bits())
+                    .collect()
+            };
+            let reference = bits();
+            let handles: Vec<_> = (0..4)
+                .map(|_| std::thread::spawn(move || (0..1000).map(|_| bits()).collect::<Vec<_>>()))
+                .collect();
+            for handle in handles {
+                for run in handle.join().expect("thread") {
+                    assert_eq!(run, reference);
+                }
+            }
+        }
+    }
+
+    /// Timing of the value and gradient kernels over a fixed point set:
+    /// `cargo test --release -p vx_worldgen kernel_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn kernel_timing() {
+        let groups: Vec<_> = (0..4096u64).map(|g| random_group(1, g, 5.0e3)).collect();
+        for (name, value, with_grad) in KERNEL_PAIRS {
+            for run in 0..5 {
+                let rounds = 200;
+                let calls = (rounds * groups.len()) as f64;
+                let mut sink = 0.0f32;
+                let t = std::time::Instant::now();
+                for _ in 0..rounds {
+                    for (xs, ys, zs) in &groups {
+                        sink += value(1, *xs, *ys, *zs)[0];
+                    }
+                }
+                let value_ns = t.elapsed().as_nanos() as f64 / calls;
+                let t = std::time::Instant::now();
+                for _ in 0..rounds {
+                    for (xs, ys, zs) in &groups {
+                        let (v, g) = with_grad(1, *xs, *ys, *zs);
+                        sink += v[0] + g[0][0];
+                    }
+                }
+                let grad_ns = t.elapsed().as_nanos() as f64 / calls;
+                println!(
+                    "{name} run {run}: value {value_ns:.1} ns, gradient {grad_ns:.1} ns per four lane call ({sink})"
+                );
             }
         }
     }
