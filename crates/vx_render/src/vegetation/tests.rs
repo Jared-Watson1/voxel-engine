@@ -1,0 +1,308 @@
+use glam::Vec3;
+use vx_core::flora::{MODEL_ORIGIN_XZ, MODEL_ORIGIN_Y};
+use vx_core::{Budgets, InstanceFields, ModelVertex, PackedInstance};
+
+use super::*;
+use crate::atmosphere::tests::{frame_input, headless_device};
+use crate::{FramePasses, TerrainPoolConfig};
+
+/// A box of `w` by `h` by `w` model voxels on the base centre, wound as the flora mesher winds
+/// its faces (counter clockwise seen from outside), in one colour.
+fn box_lod(w: u32, h: u32, rgb: [u8; 3]) -> VegetationLod {
+    let lo = [
+        MODEL_ORIGIN_XZ - w / 2,
+        MODEL_ORIGIN_Y,
+        MODEL_ORIGIN_XZ - w / 2,
+    ];
+    let hi = [lo[0] + w, lo[1] + h, lo[2] + w];
+    let mut lod = VegetationLod::default();
+    for axis in 0..3usize {
+        let (b, c) = ((axis + 1) % 3, (axis + 2) % 3);
+        for positive in [true, false] {
+            let face = (2 * axis + usize::from(!positive)) as u8;
+            let corner = |db: bool, dc: bool| {
+                let mut p = [0u32; 3];
+                p[axis] = if positive { hi[axis] } else { lo[axis] };
+                p[b] = if db { hi[b] } else { lo[b] };
+                p[c] = if dc { hi[c] } else { lo[c] };
+                ModelVertex::new(p, face, rgb, 1)
+            };
+            let quad = if positive {
+                [
+                    corner(false, false),
+                    corner(true, false),
+                    corner(true, true),
+                    corner(false, true),
+                ]
+            } else {
+                [
+                    corner(false, false),
+                    corner(false, true),
+                    corner(true, true),
+                    corner(true, false),
+                ]
+            };
+            let first = lod.vertices.len() as u32;
+            lod.vertices.extend_from_slice(&quad);
+            lod.indices.extend_from_slice(&[
+                first,
+                first + 1,
+                first + 2,
+                first,
+                first + 2,
+                first + 3,
+            ]);
+        }
+    }
+    lod
+}
+
+fn read_rgba8(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
+    let (w, h) = (texture.width(), texture.height());
+    let bytes_per_row =
+        (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("albedo readback"),
+        size: u64::from(bytes_per_row * h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bytes_per_row),
+                rows_per_image: Some(h),
+            },
+        },
+        texture.size(),
+    );
+    queue.submit([encoder.finish()]);
+    buffer.map_async(wgpu::MapMode::Read, .., |r| r.expect("map"));
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("poll");
+    let data = buffer.get_mapped_range(..).expect("mapped");
+    data.chunks_exact(bytes_per_row as usize)
+        .flat_map(|row| row[..(w * 4) as usize].to_vec())
+        .collect()
+}
+
+/// Pixels of the G-buffer albedo the red box wrote.
+fn red_pixels(passes: &mut FramePasses, device: &wgpu::Device, queue: &wgpu::Queue) -> usize {
+    let (width, height) = (320, 180);
+    let display = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("display"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = display.create_view(&Default::default());
+    let frame = frame_input(
+        10_000.0,
+        30.0,
+        Vec3::new(0.3, 0.8, 0.5),
+        Vec3::new(0.0, 0.0, -1.0),
+        width,
+        height,
+    );
+    for _ in 0..2 {
+        passes.timer.begin_frame(device);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        passes.encode(device, queue, &mut encoder, &frame, &view);
+        passes.timer.end_frame(&mut encoder);
+        queue.submit([encoder.finish()]);
+        passes.vegetation.after_submit();
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+    }
+    let albedo = read_rgba8(device, queue, passes.targets.albedo.texture());
+    albedo
+        .chunks_exact(4)
+        .filter(|p| p[0] > 150 && p[1] < 60 && p[2] < 60)
+        .count()
+}
+
+#[test]
+fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
+    let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+        eprintln!("no GPU adapter available, skipping the vegetation G-buffer test");
+        return;
+    };
+    let pools = TerrainPoolConfig {
+        vertex_bytes: 1 << 16,
+        index_bytes: 1 << 16,
+    };
+    let mut passes = FramePasses::new(
+        &device,
+        &queue,
+        (320, 180),
+        pools,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    // A 2 m wide, 4 m tall red box (half metre voxels) and a coarser level of it.
+    let model = VegetationModel {
+        lods: vec![box_lod(4, 8, [230, 20, 20]), box_lod(4, 8, [230, 20, 20])],
+        voxel_m: 0.5,
+        height_m: 4.0,
+        radius_m: 1.0,
+        layer: 0,
+        lod_scale: 1.0,
+    };
+    let prepared = PreparedVegetationModels::new(&[model]).expect("models");
+    passes.vegetation.set_models(&device, &queue, &prepared);
+    let instance = PackedInstance::new(InstanceFields {
+        position: [0, 0, 0],
+        model: 0,
+        yaw: 0,
+        scale: 64,
+        ..Default::default()
+    });
+    let placement = InstancePlacement {
+        offset_m: Vec3::new(0.0, -8.0, -40.0),
+        unit_m: 1.0 / 2048.0,
+        visible: true,
+    };
+    let handle = passes
+        .vegetation
+        .upload(&queue, &[instance], placement)
+        .expect("upload");
+    let drawn = red_pixels(&mut passes, &device, &queue);
+    assert!(drawn > 20, "the instance wrote {drawn} albedo pixels");
+
+    passes.vegetation.set_placement(
+        handle,
+        InstancePlacement {
+            visible: false,
+            ..placement
+        },
+    );
+    assert_eq!(
+        red_pixels(&mut passes, &device, &queue),
+        0,
+        "a hidden batch drew"
+    );
+
+    passes.vegetation.set_placement(handle, placement);
+    passes.vegetation.set_enabled(false);
+    assert_eq!(
+        red_pixels(&mut passes, &device, &queue),
+        0,
+        "disabled vegetation drew"
+    );
+    passes.vegetation.set_enabled(true);
+    // Beyond the tree range the instance is culled.
+    passes.vegetation.set_params(&VegetationParams {
+        range_m: [30.0, 15.0, 4.5, 1.2],
+        ..VegetationParams::default()
+    });
+    assert_eq!(
+        red_pixels(&mut passes, &device, &queue),
+        0,
+        "an instance beyond the range drew"
+    );
+    passes.vegetation.set_params(&VegetationParams::default());
+    passes.vegetation.free(handle);
+    assert_eq!(
+        red_pixels(&mut passes, &device, &queue),
+        0,
+        "a freed batch drew"
+    );
+
+    let memory = passes.gpu_memory();
+    assert!(memory.vegetation_bytes > 0);
+    assert!(
+        memory.vegetation_bytes <= Budgets::GPU_VEGETATION_BYTES,
+        "{} bytes over the vegetation budget",
+        memory.vegetation_bytes
+    );
+}
+
+#[test]
+fn the_pool_refuses_a_batch_it_cannot_hold_without_side_effects() {
+    let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+        return;
+    };
+    let mut pass = VegetationPass::new(&device, true);
+    let placement = InstancePlacement {
+        offset_m: Vec3::ZERO,
+        unit_m: 1.0 / 2048.0,
+        visible: true,
+    };
+    assert!(matches!(
+        pass.upload(&queue, &[], placement),
+        Err(PoolError::EmptyMesh)
+    ));
+    let too_many = vec![PackedInstance::default(); INSTANCE_POOL_INSTANCES + 1];
+    assert!(matches!(
+        pass.upload(&queue, &too_many, placement),
+        Err(PoolError::InstancePoolFull { .. })
+    ));
+    assert_eq!(pass.stats().instances, 0);
+    let h = pass
+        .upload(&queue, &[PackedInstance::default(); 3], placement)
+        .expect("upload");
+    assert_eq!((pass.stats().batches, pass.stats().instances), (1, 3));
+    pass.free(h);
+    assert_eq!((pass.stats().batches, pass.stats().instances), (0, 0));
+}
+
+#[test]
+fn the_models_pack_their_levels_as_draws() {
+    let a = VegetationModel {
+        lods: vec![box_lod(2, 2, [1, 2, 3]); 3],
+        voxel_m: 0.25,
+        height_m: 0.5,
+        radius_m: 0.25,
+        layer: 3,
+        lod_scale: 0.5,
+    };
+    let p = PreparedVegetationModels::new(&[a.clone(), a]).expect("models");
+    assert_eq!(p.draws.len(), 6);
+    assert_eq!(p.models[1].first_draw, 3);
+    assert_eq!(p.draws[4].base_vertex, 4 * 24);
+    assert_eq!(p.draws[4].first_index, 4 * 36);
+    assert!(p.draw_layers.iter().all(|&l| l == GROUND_LAYER));
+    assert!(
+        PreparedVegetationModels::new(&[VegetationModel {
+            lods: Vec::new(),
+            voxel_m: 1.0,
+            height_m: 1.0,
+            radius_m: 1.0,
+            layer: 0,
+            lod_scale: 1.0,
+        }])
+        .is_err()
+    );
+}
+
+#[test]
+fn the_built_in_shaders_build_every_pipeline() {
+    let Some((device, _queue)) = headless_device(wgpu::Features::DEPTH_CLIP_CONTROL) else {
+        return;
+    };
+    let shadow = crate::shadow::ShadowPass::new(&device);
+    let pass = VegetationPass::new(&device, shadow.unclipped());
+    build_cull(&device, &pass.cull_layout, VEGETATION_CULL_WGSL).expect("the cull pipelines");
+    build_draw(
+        &device,
+        &pass.draw_layout,
+        &pass.draw_view_layout,
+        shadow.pass_layout(),
+        VEGETATION_WGSL,
+        shadow.unclipped(),
+    )
+    .expect("the draw pipelines");
+}

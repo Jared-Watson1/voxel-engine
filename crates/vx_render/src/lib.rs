@@ -51,6 +51,7 @@ mod shadow;
 mod stars;
 mod terrain;
 mod timing;
+mod vegetation;
 mod water;
 
 use std::borrow::Cow;
@@ -73,6 +74,10 @@ pub use shadow::{
 };
 pub use stars::{NightView, PreparedStarCatalogue, StarRecord};
 pub use terrain::FrameUniform;
+pub use vegetation::{
+    INSTANCE_POOL_INSTANCES, InstanceHandle, InstancePlacement, PreparedVegetationModels,
+    VegetationLod, VegetationModel, VegetationParams, VegetationStats,
+};
 pub use water::{RiverLook, WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook, WaterView};
 
 /// Sizes of the pooled terrain buffers. The sum, plus material textures, stays under
@@ -140,6 +145,16 @@ pub enum PoolError {
     #[error("an empty mesh cannot be uploaded")]
     /// The mesh has no vertices or no indices, or its indices are not whole triangles of its vertices.
     EmptyMesh,
+    #[error(
+        "vegetation instance pool full: {needed} instances needed, largest free range {largest_free}"
+    )]
+    /// No free range of the vegetation instance pool holds the batch (D59).
+    InstancePoolFull {
+        /// Instances the batch needs.
+        needed: usize,
+        /// Instances of the largest free range.
+        largest_free: usize,
+    },
 }
 
 /// Material albedo layers for the texture array: RGBA8 sRGB, `size` by `size`, layer index equal
@@ -365,6 +380,10 @@ impl GpuTimings {
     pub const AO_PASSES: [&'static str; 4] = ["ao depth", "ao", "ao denoise", "ao final"];
     /// Names of the passes that count against [`Budgets::POST_MS`] (D41).
     pub const POST_PASSES: [&'static str; 3] = ["bloom", "exposure", "tonemap"];
+    /// Names of the vegetation's own passes (D59): the instance cull. Its draws run inside the
+    /// terrain and the cascade passes, so their share of [`Budgets::VEGETATION_MS`] is measured
+    /// by the `--no-vegetation` A/B.
+    pub const VEGETATION_PASSES: [&'static str; 1] = ["vegetation cull"];
 
     fn sum_of(&self, names: &[&str]) -> f64 {
         self.passes
@@ -398,6 +417,11 @@ impl GpuTimings {
     /// GPU time of bloom, exposure and the tonemap, the post budget.
     pub fn post_ms(&self) -> f64 {
         self.sum_of(&Self::POST_PASSES)
+    }
+
+    /// GPU time of the vegetation's instance cull, part of the vegetation budget.
+    pub fn vegetation_cull_ms(&self) -> f64 {
+        self.sum_of(&Self::VEGETATION_PASSES)
     }
 
     /// GPU time of sky and post, the roadmap's M4 exit against [`Budgets::SKY_AND_POST_MS`]:
@@ -530,6 +554,10 @@ pub struct GpuMemory {
     /// lists (2.6 MB) and the counter readbacks. The compacted index buffer is in
     /// [`GpuMemory::terrain_bytes`].
     pub cull_bytes: usize,
+    /// The vegetation (D59): the model pools and tables, the instance pool and its batch table,
+    /// the visible lists, counters and draw arguments, against [`Budgets::GPU_VEGETATION_BYTES`];
+    /// not a frame resource.
+    pub vegetation_bytes: usize,
 }
 
 impl GpuMemory {
@@ -578,7 +606,7 @@ pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// pipelines for `atmosphere.wgsl`); `terrain.wgsl` rebuilds the terrain's and the shadow
 /// cascades', which copy its vertex section; every other file rebuilds the pipelines of its own
 /// pass.
-pub const SHADER_FILES: [&str; 14] = [
+pub const SHADER_FILES: [&str; 16] = [
     "terrain.wgsl",
     "terrain_cull.wgsl",
     "atmosphere.wgsl",
@@ -593,6 +621,8 @@ pub const SHADER_FILES: [&str; 14] = [
     "ao.wgsl",
     "bloom.wgsl",
     "exposure.wgsl",
+    "vegetation.wgsl",
+    "vegetation_cull.wgsl",
 ];
 /// Depth clear value for reverse-Z: 0.0 is infinitely far.
 pub const DEPTH_CLEAR: f32 = 0.0;
@@ -1051,6 +1081,11 @@ impl Renderer {
                 memory.frame_resources_bytes(),
                 Budgets::GPU_FRAME_RESOURCES_BYTES,
             ),
+            (
+                "vegetation",
+                memory.vegetation_bytes,
+                Budgets::GPU_VEGETATION_BYTES,
+            ),
         ] {
             if bytes > budget {
                 tracing::warn!(
@@ -1067,6 +1102,56 @@ impl Renderer {
             .water
             .set_level_map(&self.device, &self.queue, map);
         self.warn_if_over_budget("the water level map upload");
+    }
+
+    /// Uploads the vegetation models (D59, D63), packed off the main thread by
+    /// [`PreparedVegetationModels::new`]; replaces any earlier set. Until called, no vegetation
+    /// draws.
+    pub fn set_vegetation_models(&mut self, models: &PreparedVegetationModels) {
+        self.passes
+            .vegetation
+            .set_models(&self.device, &self.queue, models);
+        self.warn_if_over_budget("the vegetation models upload");
+    }
+
+    /// Copies one chunk's instances into the vegetation pool with their placement and returns
+    /// the batch's handle; the batch slot is written into every instance (D59). Fails without
+    /// side effects when the pool or the batch table is full, or the batch is empty.
+    pub fn upload_instances(
+        &mut self,
+        instances: &[vx_core::PackedInstance],
+        placement: InstancePlacement,
+    ) -> Result<InstanceHandle, PoolError> {
+        self.passes
+            .vegetation
+            .upload(&self.queue, instances, placement)
+    }
+
+    /// Replaces a batch's placement (its offset after a rebase, its visibility).
+    pub fn set_instance_placement(&mut self, handle: InstanceHandle, placement: InstancePlacement) {
+        self.passes.vegetation.set_placement(handle, placement);
+    }
+
+    /// Releases a batch's pool range and slot; it is not drawn from the next frame on.
+    pub fn free_instances(&mut self, handle: InstanceHandle) {
+        self.passes.vegetation.free(handle);
+    }
+
+    /// Sets the vegetation's draw distances, levels of detail and shadows;
+    /// [`VegetationParams::default`] until called.
+    pub fn set_vegetation_params(&mut self, params: &VegetationParams) {
+        self.passes.vegetation.set_params(params);
+    }
+
+    /// Switches the vegetation's cull and draws (`--no-vegetation` for the A/B); on by default.
+    pub fn set_vegetation_enabled(&mut self, enabled: bool) {
+        self.passes.vegetation.set_enabled(enabled);
+    }
+
+    /// Vegetation pool occupancy and the instances the main view drew, read back a few frames
+    /// late.
+    pub fn vegetation_stats(&self) -> VegetationStats {
+        self.passes.vegetation.stats()
     }
 
     /// Replaces the water's colours, foam and waves (D33); [`WaterLook::default`] until called.
@@ -1255,6 +1340,7 @@ impl Renderer {
                 .submit(extra_buffers.into_iter().chain([encoder.finish()]));
             self.capture.after_submit();
             self.passes.terrain.after_submit();
+            self.passes.vegetation.after_submit();
             self.passes.timer.after_submit();
             self.queue.present(surface_texture);
         }
@@ -1277,6 +1363,7 @@ pub(crate) struct FramePasses {
     water: water::WaterPass,
     stars: stars::StarBuffer,
     post: post::PostPass,
+    vegetation: vegetation::VegetationPass,
     timer: timing::GpuTimer,
     /// Frames encoded; its parity picks the exposure buffers (D41, [`post::Exposure`]).
     frame: u64,
@@ -1297,17 +1384,20 @@ impl FramePasses {
         atmosphere.set_exposure_buffers(device, post.exposure_buffers());
         let lighting = lighting::LightingPass::new(device, &atmosphere);
         let water = water::WaterPass::new(device, queue, &atmosphere, &lighting);
+        let shadow = shadow::ShadowPass::new(device);
+        let vegetation = vegetation::VegetationPass::new(device, shadow.unclipped());
         Self {
             targets: FrameTargets::new(device, width, height),
             terrain: terrain::TerrainPass::new(device, queue, pools),
             river: river::RiverPass::new(device, queue),
-            shadow: shadow::ShadowPass::new(device),
+            shadow,
             ao: ao::AoPass::new(device, queue),
             atmosphere,
             lighting,
             water,
             stars: stars::StarBuffer::new(device),
             post,
+            vegetation,
             timer: timing::GpuTimer::new(device, queue),
             frame: 0,
         }
@@ -1339,6 +1429,7 @@ impl FramePasses {
             star_bytes: self.stars.bytes(),
             lut_bytes: atmosphere::lut_bytes(),
             cull_bytes: self.terrain.cull_bytes(),
+            vegetation_bytes: self.vegetation.bytes(),
         }
     }
 
@@ -1361,6 +1452,10 @@ impl FramePasses {
                 Ok(())
             }
             "terrain_cull.wgsl" => self.terrain.reload_cull(device, source),
+            "vegetation.wgsl" => self
+                .vegetation
+                .reload(device, source, self.shadow.pass_layout()),
+            "vegetation_cull.wgsl" => self.vegetation.reload_cull(device, source),
             "river.wgsl" => self.river.reload(device, source),
             "tonemap.wgsl" => self.post.reload(device, source),
             "bloom.wgsl" => self.post.reload_bloom(device, source),
@@ -1413,13 +1508,31 @@ impl FramePasses {
             .prepare_frame(queue, frame, height, rivers, &self.atmosphere);
         self.shadow
             .prepare_frame(device, queue, frame, &self.terrain);
+        let shadow_draws = self
+            .shadow
+            .vegetation_draws(self.vegetation.shadow_cascades());
+        self.vegetation.prepare_frame(
+            device,
+            queue,
+            frame,
+            self.terrain.frame_uniform(),
+            self.shadow.pass_layout(),
+            &shadow_draws,
+        );
         self.ao.prepare_frame(queue, frame, (width, height));
         self.post.prepare_frame(queue, frame);
 
+        // The vegetation's lists feed the cascades' and the G-buffer's draws (D59).
+        self.vegetation.encode_cull(encoder, &mut self.timer);
         // The cascades cull into the same compacted buffer as the main view, so they render
         // serially before it (D37).
-        self.shadow
-            .encode_cascades(device, encoder, &self.terrain, &mut self.timer);
+        self.shadow.encode_cascades(
+            device,
+            encoder,
+            &self.terrain,
+            &self.vegetation,
+            &mut self.timer,
+        );
 
         // The cull pass opens its own untimed compute passes; it is timed from a marker pass to
         // the start of the terrain pass, which depends on its indirect arguments.
@@ -1462,8 +1575,10 @@ impl FramePasses {
                 multiview_mask: None,
             });
             self.terrain.draw(&mut pass);
+            self.vegetation.draw_main(&mut pass);
         }
         self.terrain.encode_readback(encoder);
+        self.vegetation.encode_readback(encoder);
         // The water reads the river depth target only on frames this pass wrote it (a flag in
         // its uniform), so nothing stale shows on frames without strips.
         self.river
@@ -1599,7 +1714,12 @@ impl FrameTargets {
         };
         let none = wgpu::TextureUsages::empty();
         Self {
-            albedo: view("gbuffer albedo", GBUFFER_ALBEDO_FORMAT, none),
+            // Copyable for readbacks of the G-buffer in tests.
+            albedo: view(
+                "gbuffer albedo",
+                GBUFFER_ALBEDO_FORMAT,
+                wgpu::TextureUsages::COPY_SRC,
+            ),
             normal: view("gbuffer normal", GBUFFER_NORMAL_FORMAT, none),
             depth: view("depth", DEPTH_FORMAT, none),
             river_depth: view("river depth", DEPTH_FORMAT, wgpu::TextureUsages::COPY_SRC),
@@ -1957,6 +2077,7 @@ mod tests {
             star_bytes: stars.bytes(),
             lut_bytes: atmosphere::lut_bytes(),
             cull_bytes: cull::CullPass::bytes() + terrain::table_bytes(cull::MAX_SLOTS),
+            vegetation_bytes: 0,
         }
     }
 
