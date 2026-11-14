@@ -35,6 +35,7 @@ use crate::hud::{self, HudData, HudWaypoint};
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
+use crate::river_walk::RiverWalk;
 use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
 use crate::shadows::{ShadowBench, Shadows};
 use crate::sky::{Sky, clock_text, star_records};
@@ -71,6 +72,10 @@ const START_LATITUDE_DEG: f64 = 25.0;
 const START_TIME_OF_DAY: f64 = 0.3;
 /// Start pitch below the horizon when `--pitch` is not given.
 const START_PITCH_DEG: f64 = -1.7;
+/// `--river-walk`: frames between samples of the river function for the heading.
+const RIVER_WALK_STEER_FRAMES: u64 = 6;
+/// `--river-walk`: pitch of the view along the bank, degrees.
+const RIVER_WALK_PITCH_DEG: f64 = -12.0;
 /// `--walk-test`: sprint on alternate spans of this length, a jump pulse every few seconds.
 const WALK_TEST_SPRINT_SPAN_S: f64 = 5.0;
 const WALK_TEST_JUMP_EVERY_S: f64 = 3.0;
@@ -117,6 +122,8 @@ struct Startup {
     water_map: vx_render::WaterLevelMap,
     spawn_dir: DVec3,
     river_tiles: Vec<RiverTile>,
+    /// `--river-walk`: the river beside the spawn, whose bank `spawn_dir` stands on.
+    river_walk: Option<RiverWalk>,
     load_ms: f64,
 }
 
@@ -226,6 +233,10 @@ struct Running {
     start_altitude_km: Option<f64>,
     start_pitch_deg: Option<f64>,
     start_heading_deg: Option<f64>,
+    /// `--river-walk`: the river the walk follows, from the startup thread.
+    river_walk: Option<RiverWalk>,
+    /// `--river-walk`: the last steering heading, refreshed every few frames.
+    river_walk_heading: Option<DVec3>,
     world_error: Option<String>,
     shader_error: Option<String>,
     brush: BrushSettings,
@@ -525,6 +536,8 @@ impl Running {
             shadow_bench: ShadowBench::default(),
             start_pitch_deg: args.pitch_deg,
             start_heading_deg: args.heading_deg,
+            river_walk: None,
+            river_walk_heading: None,
             player: Player::new(
                 if args.walk || args.walk_test {
                     PlayerMode::Walk
@@ -1057,12 +1070,31 @@ impl Running {
             return;
         }
         let t = since.elapsed().as_secs_f64();
+        self.steer_river_walk();
         self.input = MoveInput {
             forward: true,
             boost: (t / WALK_TEST_SPRINT_SPAN_S).floor().rem_euclid(2.0) == 1.0,
             up: t.rem_euclid(WALK_TEST_JUMP_EVERY_S) < WALK_TEST_JUMP_HOLD_S,
             ..Default::default()
         };
+    }
+
+    /// `--river-walk`: turns the view along the river, downstream along the bank, a little down
+    /// so the water stays in the frame. The river function is sampled every few frames.
+    fn steer_river_walk(&mut self) {
+        let (Some(walk), Some(world)) = (&mut self.river_walk, &self.world) else {
+            return;
+        };
+        let feet = self.player.feet.m.normalize_or_zero();
+        if self.river_walk_heading.is_none()
+            || self.frame_index.is_multiple_of(RIVER_WALK_STEER_FRAMES)
+        {
+            self.river_walk_heading = walk.steer(world.sampler(), feet);
+        }
+        if let Some(heading) = self.river_walk_heading {
+            let pitch = RIVER_WALK_PITCH_DEG.to_radians();
+            self.camera.face(heading * pitch.cos() + feet * pitch.sin());
+        }
     }
 
     fn record_walk(&mut self, args: &Args) {
@@ -1347,6 +1379,7 @@ impl Running {
             water_map,
             spawn_dir,
             river_tiles,
+            river_walk,
             ..
         } = startup;
         let planet = system.planet.params;
@@ -1394,6 +1427,7 @@ impl Running {
             self.place_camera(&mut world, spawn_dir);
         }
         self.rivers = RiverSet::new(river_tiles);
+        self.river_walk = river_walk;
         self.world = Some(world);
         self.world_error = None;
     }
@@ -1683,7 +1717,8 @@ impl Running {
              gpu_shadow_ms_mean={:.3} gpu_ao_ms_mean={:.3} gpu_post_ms_mean={:.3} \
              gpu_lighting_ms_mean={:.3} gpu_ambient_ms_mean={:.3} full_res_lighting={} \
              gpu_sky_and_post_ms_mean={:.3} gpu_sky_and_post_ms_max={:.3} no_shadows={} no_ao={} \
-             no_bloom={} no_water={} auto_exposure={}",
+             no_bloom={} no_water={} auto_exposure={} river_walk={} river_walk_points={} \
+             river_walk_across_error_m={:.1} river_walk_outside_pct={:.1}",
             config.map_or(f64::NAN, |c| c.voxel_size_m),
             planet.map_or(f64::NAN, |p| p.radius_km),
             config.map_or(0, |c| c.lod_levels),
@@ -1785,6 +1820,15 @@ impl Running {
             args.no_bloom,
             args.no_water,
             args.auto_exposure,
+            args.river_walk,
+            self.river_walk.as_ref().map_or(0, |w| w.points_passed),
+            self.river_walk
+                .as_ref()
+                .map_or(0.0, RiverWalk::across_error_mean_m),
+            self.river_walk.as_ref().map_or(0.0, |w| {
+                100.0 * f64::from(w.outside_samples)
+                    / f64::from((w.samples + w.outside_samples).max(1))
+            }),
         );
         println!("{line}");
         println!("{}", self.shadow_bench.report());
@@ -1854,7 +1898,21 @@ fn spawn_startup(
                     atlas.water_level_layers(),
                     &atlas.water_depth_layers(),
                 );
-                let spawn_dir = spawn_direction(&args, &sampler);
+                let mut spawn_dir = spawn_direction(&args, &sampler);
+                let mut river_walk = None;
+                if args.river_walk {
+                    match RiverWalk::start(&atlas, spawn_dir, sampler.radius_m()) {
+                        Some((walk, bank)) => {
+                            tracing::info!(
+                                "river walk: start {:.1} km from the requested place",
+                                (bank - spawn_dir).length() * sampler.radius_m() / 1000.0
+                            );
+                            spawn_dir = bank;
+                            river_walk = Some(walk);
+                        }
+                        None => return Err("river walk: no river to walk beside".to_string()),
+                    }
+                }
                 let river_tiles = river_tiles(&atlas, &params, config.seed, RIVER_TILE_CELLS);
                 Ok(Startup {
                     config,
@@ -1868,6 +1926,7 @@ fn spawn_startup(
                     water_map,
                     spawn_dir,
                     river_tiles,
+                    river_walk,
                     load_ms: start.elapsed().as_secs_f64() * 1.0e3,
                 })
             })();

@@ -51,6 +51,9 @@ pub struct Args {
     pub walk: bool,
     /// Walk, sprint and jump along the view during the measurement (M2.5 exit check).
     pub walk_test: bool,
+    /// The walk test along the bank of the nearest river, downstream (M4.6); implies
+    /// `walk_test`.
+    pub river_walk: bool,
     /// Apply a scripted dig or place every few frames during the measurement.
     pub edit_test: bool,
     /// Brush radius in voxels at startup.
@@ -90,6 +93,8 @@ pub const DEFAULT_EXPOSURE_EV: f32 = 0.5;
 
 /// Length of a `--walk-test` measurement when `--bench-seconds` is not given.
 const WALK_TEST_SECONDS: f64 = 20.0;
+/// Length of a `--river-walk` measurement when `--bench-seconds` is not given.
+const RIVER_WALK_SECONDS: f64 = 30.0;
 
 pub const USAGE: &str = "\
 vx_game: Voxel Engine M4
@@ -128,6 +133,8 @@ OPTIONS:
     --walk                  start standing in walk mode even in an automated run
     --walk-test             walk, sprint and jump along the view during the measurement
                             (20 s unless --bench-seconds says otherwise), report in the BENCH line
+    --river-walk            the walk test along the bank of the river nearest the start,
+                            downstream (30 s unless --bench-seconds says otherwise)
     --edit-test             apply scripted brushes during the measurement
     --brush-radius <voxels> brush radius at startup (default 3)
     --no-overlay            hide the debug overlay (shown by default in automated runs, F3 otherwise)
@@ -196,6 +203,7 @@ impl Args {
             heading_deg: None,
             walk: false,
             walk_test: false,
+            river_walk: false,
             edit_test: false,
             brush_radius_voxels: None,
             no_overlay: false,
@@ -232,6 +240,10 @@ impl Args {
                 "--heading" => args.heading_deg = Some(value()?.parse()?),
                 "--walk" => args.walk = true,
                 "--walk-test" => args.walk_test = true,
+                "--river-walk" => {
+                    args.river_walk = true;
+                    args.walk_test = true;
+                }
                 "--seed" => args.seed = Some(value()?.parse()?),
                 "--workers" => args.workers = Some(value()?.parse()?),
                 "--no-vsync" => args.vsync = false,
@@ -267,6 +279,9 @@ impl Args {
         }
         if args.warp.is_some_and(|w| !(w >= 0.0 && w.is_finite())) {
             bail!("warp must be zero or positive");
+        }
+        if args.river_walk && args.bench_seconds.is_none() {
+            args.bench_seconds = Some(RIVER_WALK_SECONDS);
         }
         if args.walk_test && args.bench_seconds.is_none() {
             args.bench_seconds = Some(WALK_TEST_SECONDS);
@@ -348,5 +363,8 @@ mod tests {
         assert!(!parse("").unwrap().unwrap().automated());
         let walk = parse("--walk-test").unwrap().unwrap();
         assert!(walk.automated() && walk.bench_seconds == Some(WALK_TEST_SECONDS));
+        let river = parse("--river-walk").unwrap().unwrap();
+        assert!(river.automated() && river.walk_test && river.river_walk);
+        assert_eq!(river.bench_seconds, Some(RIVER_WALK_SECONDS));
     }
 }
