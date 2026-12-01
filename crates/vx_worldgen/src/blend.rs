@@ -2715,8 +2715,9 @@ mod tests {
             p.validate()
                 .unwrap_or_else(|e| panic!("wet_bank_height_m {v}: {e}"));
             let s = PlanetSampler::new(SEED, &p, BASE_VOXEL_M, Arc::new(river_atlas(&p)));
-            let points = across_the_river(&s, 0.5);
-            // Wetter than the river wetness alone can make the ground: the bank's saturation.
+            let points = across_the_river(&s, 0.25);
+            // Wetter than the river wetness alone can make the ground: the bank's saturation
+            // (over a metre and a half of ground at 20 m).
             let saturated = points
                 .iter()
                 .filter(|&&q| {
