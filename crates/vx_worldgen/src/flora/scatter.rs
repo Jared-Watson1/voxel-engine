@@ -174,6 +174,16 @@ impl Rules {
         1.0 - smoothstep(0.55 * self.plant_slope, self.plant_slope, slope)
     }
 
+    /// The conifer share of the trees at a site, and the acacia share of the rest: conifers in
+    /// the cold and towards the tree line, acacias in the hot and dry.
+    pub(crate) fn tree_shares(&self, site: &Site) -> (f64, f64) {
+        let near_line = 1.0 - smoothstep(0.0, 4.0, site.growing_c - self.params.tree_line_c);
+        let conifer = (1.0 - smoothstep(7.0, 15.0, site.temperature_c)).max(near_line);
+        let acacia = smoothstep(18.0, 24.0, site.temperature_c)
+            * (1.0 - smoothstep(0.45, 0.65, site.moisture));
+        (conifer, acacia)
+    }
+
     /// 0 above the tree line, 1 a degree below it, from the growing season mean.
     fn tree_line(&self, site: &Site) -> f64 {
         smoothstep(
@@ -760,11 +770,7 @@ impl Scatter<'_> {
                 if site.ground == Ground::Sand {
                     (Species::Cactus, 0, 0.8 + 0.4 * nth(c.hash, 5))
                 } else {
-                    let near_line =
-                        1.0 - smoothstep(0.0, 4.0, site.growing_c - rules.params.tree_line_c);
-                    let conifer = (1.0 - smoothstep(7.0, 15.0, site.temperature_c)).max(near_line);
-                    let acacia = smoothstep(18.0, 24.0, site.temperature_c)
-                        * (1.0 - smoothstep(0.45, 0.65, site.moisture));
+                    let (conifer, acacia) = rules.tree_shares(&site);
                     let pick = nth(c.hash, 3);
                     let species = if pick < conifer {
                         Species::Conifer

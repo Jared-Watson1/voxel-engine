@@ -15,6 +15,7 @@ mod mesh;
 mod scatter;
 mod species;
 
+use glam::DVec3;
 use vx_core::{FloraParams, PackedInstance, PackedVertex};
 use vx_voxel::{Brush, Chunk, ChunkKey};
 
@@ -47,6 +48,27 @@ pub struct FloraModel {
     /// Meshes from full detail down, each at twice the voxel of the one before; at least one,
     /// and fewer than [`Species::lods`] where a coarser level would be empty.
     pub lods: Vec<ModelMesh>,
+}
+
+/// What grows at one place ([`Flora::describe`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloraSite {
+    /// The tree cover the scatter accepts against, 0 to 1 (1 a closed forest).
+    pub tree_cover: f64,
+    /// The tree species most of the trees there would be.
+    pub tree: Species,
+    /// The ground: grass, dry grass, tundra, sand, gravel, rock, snow, beach or water.
+    pub ground: &'static str,
+    /// Annual mean temperature at the surface, degrees Celsius.
+    pub temperature_c: f64,
+    /// The growing season mean estimated from it and the latitude.
+    pub growing_c: f64,
+    /// The ground moisture (D58), 0 to 1.
+    pub moisture: f64,
+    /// Rise over run of the level 0 surface.
+    pub slope: f64,
+    /// Height of the surface above the sea level, metres.
+    pub altitude_m: f64,
 }
 
 /// The vegetation of a world: its parameters and every model.
@@ -151,6 +173,52 @@ impl Flora {
             edits,
         }
         .run(stats)
+    }
+
+    /// What grows along the unit direction `dir` on the level 0 surface (for tools that pick
+    /// viewpoints, and for tests): the tree cover the scatter accepts against, the dominant tree
+    /// species, the ground and the climate.
+    pub fn describe(&self, sampler: &PlanetSampler, dir: DVec3) -> FloraSite {
+        let rules = scatter::Rules::new(sampler, &self.params);
+        let mut memo = crate::planet::flora_surface::FloraSurfaceMemo::new();
+        let surface = sampler.flora_surface_lanes(&[dir; crate::simplex::LANES], &mut memo)[0];
+        let site = rules.site(
+            sampler,
+            surface.p,
+            surface.slope,
+            Some(surface.normal),
+            &mut GroundMemo::new(),
+        );
+        let (conifer, acacia) = rules.tree_shares(&site);
+        let tree = if site.ground == scatter::Ground::Sand {
+            Species::Cactus
+        } else if conifer >= 0.5 {
+            Species::Conifer
+        } else if acacia >= 0.5 {
+            Species::Acacia
+        } else {
+            Species::Broadleaf
+        };
+        FloraSite {
+            tree_cover: rules.canopy(&site),
+            tree,
+            ground: match site.ground {
+                scatter::Ground::Grass(0) => "grass",
+                scatter::Ground::Grass(1) => "dry grass",
+                scatter::Ground::Grass(_) => "tundra",
+                scatter::Ground::Sand => "sand",
+                scatter::Ground::Gravel => "gravel",
+                scatter::Ground::Rock => "rock",
+                scatter::Ground::Snow => "snow",
+                scatter::Ground::Beach => "beach",
+                scatter::Ground::Water => "water",
+            },
+            temperature_c: site.temperature_c,
+            growing_c: site.growing_c,
+            moisture: site.moisture,
+            slope: site.slope,
+            altitude_m: site.altitude_m,
+        }
     }
 
     /// Writes the far canopy cover (D59, 0 to 15 in word 3 of each vertex) of the mesh of chunk

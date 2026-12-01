@@ -9,15 +9,17 @@ use std::sync::Arc;
 
 use glam::DVec3;
 use vx_core::PlanetParams;
-use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler};
+use vx_worldgen::{AtlasProgress, Flora, FloraSite, PlanetAtlas, PlanetSampler, Species};
 
 const USAGE: &str = "\
 USAGE: vx_tools scenic [--radius-km <km>] [--seed <n>] [--cells <n>] [--count <n>] [--shore]
-                       [--latitude <deg> --longitude <deg>] [--placeholder]
+                       [--flora] [--latitude <deg> --longitude <deg>] [--placeholder]
 
 Prints the best river valley viewpoints (a wide river with the highest ground within 15 km) as
 game flags: the camera stands on the valley side facing the river. --shore lists coast
-viewpoints facing the sea. With a start position, the distance to the nearest river point.";
+viewpoints facing the sea. --flora lists places by their vegetation (D59): broadleaf and
+conifer forest, the conifers at the tree line, grassland and dry land. With a start position,
+the distance to the nearest river point.";
 
 /// Ring over which the relief around a river point is measured.
 const RING_M: f64 = 15_000.0;
@@ -35,6 +37,7 @@ struct Options {
     count: usize,
     start: Option<(f64, f64)>,
     shore: bool,
+    flora: bool,
     placeholder: bool,
 }
 
@@ -46,6 +49,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         count: 8,
         start: None,
         shore: false,
+        flora: false,
         placeholder: false,
     };
     let (mut lat, mut lon) = (None, None);
@@ -53,6 +57,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         match flag.as_str() {
             "--placeholder" => {
                 options.placeholder = true;
+                continue;
+            }
+            "--flora" => {
+                options.flora = true;
                 continue;
             }
             "--shore" => {
@@ -119,7 +127,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         );
     }
 
-    if options.shore {
+    if options.flora {
+        let sampler = PlanetSampler::new(options.seed, &planet, 1.0, Arc::new(atlas));
+        let flora = Flora::new(options.seed, &planet.flora);
+        flora_sites(&sampler, &flora, radius_m, options.count);
+    } else if options.shore {
         let sampler = PlanetSampler::new(options.seed, &planet, 1.0, Arc::new(atlas));
         shores(&sampler, radius_m, options.count);
     } else {
@@ -263,6 +275,76 @@ fn shores(sampler: &PlanetSampler, radius_m: f64, count: usize) {
         shown += 1;
         if shown >= count {
             break;
+        }
+    }
+}
+
+/// Places by vegetation (D59) over a Fibonacci sphere of directions, on gentle ground, each
+/// kind's best first and at least [`SPACING_M`] apart, printed as game flags.
+fn flora_sites(sampler: &PlanetSampler, flora: &Flora, radius_m: f64, count: usize) {
+    type Want = fn(&FloraSite) -> Option<f64>;
+    let kinds: [(&str, Want); 5] = [
+        ("broadleaf forest", |s| {
+            (s.tree == Species::Broadleaf && s.ground == "grass").then_some(s.tree_cover)
+        }),
+        ("conifer forest", |s| {
+            (s.tree == Species::Conifer && s.ground == "grass").then_some(s.tree_cover)
+        }),
+        ("conifers at the tree line", |s| {
+            (s.tree == Species::Conifer && (0.2..0.7).contains(&s.tree_cover))
+                .then_some(1.0 - (s.tree_cover - 0.45).abs())
+        }),
+        ("grassland", |s| {
+            (s.tree_cover < 0.08 && matches!(s.ground, "grass" | "dry grass"))
+                .then_some(1.0 - (s.moisture - 0.45).abs())
+        }),
+        ("dry land", |s| {
+            (matches!(s.tree, Species::Acacia | Species::Cactus) && s.tree_cover < 0.6)
+                .then_some(s.temperature_c / 40.0)
+        }),
+    ];
+    let samples = 60_000;
+    let golden_angle = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
+    let sites: Vec<(DVec3, FloraSite)> = (0..samples)
+        .map(|i| {
+            let y = 1.0 - 2.0 * (i as f64 + 0.5) / samples as f64;
+            let ring = (1.0 - y * y).sqrt();
+            let a = golden_angle * i as f64;
+            let d = DVec3::new(ring * a.cos(), y, ring * a.sin());
+            (d, flora.describe(sampler, d))
+        })
+        .filter(|(_, s)| s.slope < 0.25 && s.altitude_m > 5.0)
+        .collect();
+    for (name, want) in kinds {
+        let mut scored: Vec<(f64, DVec3, FloraSite)> = sites
+            .iter()
+            .filter_map(|(d, s)| want(s).map(|score| (score, *d, *s)))
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut kept: Vec<DVec3> = Vec::new();
+        println!("{name}:");
+        for (_, d, s) in scored {
+            if kept.len() >= count {
+                break;
+            }
+            if kept
+                .iter()
+                .any(|k| (*k - d).length() * radius_m < SPACING_M)
+            {
+                continue;
+            }
+            kept.push(d);
+            let (lat, lon) = lat_lon(d);
+            println!(
+                "  --latitude {lat:.3} --longitude {lon:.3}   {:?} cover {:.2}, {}, {:.1} C (growing {:.1}), moisture {:.2}, {:.0} m",
+                s.tree,
+                s.tree_cover,
+                s.ground,
+                s.temperature_c,
+                s.growing_c,
+                s.moisture,
+                s.altitude_m
+            );
         }
     }
 }
