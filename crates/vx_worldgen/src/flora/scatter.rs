@@ -26,6 +26,7 @@ use crate::cubemap::{
     gnomonic_from_grid, gnomonic_on, grid_from_gnomonic, map_inv_denominator, node_direction_from,
 };
 use crate::ground::{GroundMemo, warmth_class};
+use crate::hydro::RiverSample;
 use crate::planet::flora_surface::{FloraSurface, FloraSurfaceMemo};
 use crate::planet::land_biome;
 use crate::seed::{STREAM_SCATTER, derive_seed64, splitmix64};
@@ -172,6 +173,32 @@ impl Rules {
     /// Share of the slope limit of plants left at `slope`: 1 on gentle ground, 0 at the limit.
     fn slope_factor(&self, slope: f64) -> f64 {
         1.0 - smoothstep(0.55 * self.plant_slope, self.plant_slope, slope)
+    }
+
+    /// The ground moisture at `site` with the river hook of `river` (D58), as the blend gives the
+    /// ground beside a river.
+    pub(crate) fn river_moisture(
+        &self,
+        sampler: &PlanetSampler,
+        site: &Site,
+        normal: Option<DVec3>,
+        river: &RiverSample,
+        memo: &mut GroundMemo,
+    ) -> f64 {
+        let point = sampler.atlas_point_at(site.p);
+        let climate = sampler.climate_of(&point, &mut memo.climate);
+        let r = site.p.length();
+        sampler
+            .ground_site(
+                &point,
+                climate.moisture(),
+                site.p,
+                r,
+                normal,
+                Some(river),
+                memo,
+            )
+            .moisture
     }
 
     /// The conifer share of the trees at a site, and the acacia share of the rest: conifers in
@@ -720,7 +747,7 @@ impl Scatter<'_> {
             return None;
         }
         let normal = (layer != Layer::Ground).then_some(s.normal);
-        let site = rules.site(self.sampler, s.p, s.slope, normal, memo);
+        let mut site = rules.site(self.sampler, s.p, s.slope, normal, memo);
         let roll = nth(c.hash, 2);
         let density = match layer {
             Layer::Tree => rules.tree_density(&site),
@@ -758,9 +785,16 @@ impl Scatter<'_> {
         };
         if pass.rivers
             && let Some(river) = self.sampler.river_at(c.dir)
-            && site.altitude_m - river.surface_m < clearance
         {
-            return None;
+            if site.altitude_m - river.surface_m < clearance {
+                return None;
+            }
+            // Beds and bars in the river's own materials stay bare (D57), and a plant on the bank
+            // takes the river hook's moisture as the ground under it does (D58).
+            if self.sampler.river_bed_at(0, s.p) {
+                return None;
+            }
+            site.moisture = rules.river_moisture(self.sampler, &site, normal, &river, memo);
         }
         let flora = self.flora;
         let variants = flora.params().variants as usize;

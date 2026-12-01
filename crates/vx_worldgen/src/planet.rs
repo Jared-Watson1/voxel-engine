@@ -1111,7 +1111,8 @@ impl PlanetSampler {
             .iter()
             .map(|r| river_phases(&r.points, &river_shape))
             .collect();
-        let bridged_max_m = terrain.relief_noise_m + (atlas_hi_m - atlas_lo_m);
+        // The noise a band bridges carries the erosion filter's offset (D54).
+        let bridged_max_m = terrain.relief_noise_m + filter.reach_m() + (atlas_hi_m - atlas_lo_m);
         let rivers = river_levels(
             &atlas,
             params,
@@ -1151,6 +1152,20 @@ impl PlanetSampler {
     /// The river shape parameters and seeds the carve and the corridors share (D50).
     pub(crate) fn river_shape(&self) -> &RiverShape {
         &self.river_shape
+    }
+
+    /// True where the surface of `level` at body fixed `p` takes a river's bed or bar material
+    /// (D57: rock, gravel, sand or mud from the river code of the level's node nearest to `p`),
+    /// false on a cut bank or a straight bank, which keep the land cover, and away from rivers.
+    pub(crate) fn river_bed_at(&self, level: u8, p: DVec3) -> bool {
+        let lv = self.level(level);
+        if !lv.rivers.carves {
+            return false;
+        }
+        let at = self.locate(&lv, p);
+        let mut carve = CarveMemo::default();
+        let nodes = self.stencil_from_cache(&lv, at.face, at.i, at.j, &mut carve);
+        nodes.river_near(at.s, at.t).material(false).is_some()
     }
 
     /// The meander phase at the start of segment `from` of river `river` (D50).

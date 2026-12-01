@@ -426,6 +426,15 @@ const COVER_BASE: MaterialSet = MaterialSet::of(&[
     Material::RED_ROCK,
 ]);
 
+/// Materials a river's bed and bars take (D57); a vertex holding one where its level's river code
+/// gives a bed keeps them: no border rewrite, cover or marsh.
+const RIVER_BED: MaterialSet = MaterialSet::of(&[
+    Material::ROCK,
+    Material::GRAVEL,
+    Material::SAND,
+    Material::MUD,
+]);
+
 /// Materials whose presence in any slot keeps the cover off a vertex: snow, ice and sand (the
 /// snow line, frozen water and beaches).
 const COVER_EXCLUDED: MaterialSet =
@@ -544,12 +553,17 @@ impl PlanetSampler {
         let presence = [key.level, fine_level].map(|l| 1.0 - self.patch_lift_at(l));
         let crest_levels = [key.level, fine_level].map(|l| self.crest_level(l));
         let river_levels = [key.level, fine_level].map(PlanetSampler::river_grid_level);
+        let levels = [key.level, fine_level];
         let mut crest_grids: [Option<CrestGrid>; 2] = [None, None];
         let mut river_grids: [Option<RiverGrid>; 2] = [None, None];
         let unit_m = self.base_voxel_size_m() / UNITS_PER_VOXEL as f64;
         let scale = 1i64 << key.level;
         let chunk_units = UNITS_PER_VOXEL * CHUNK_SIZE as i64;
         let origin = [key.x, key.y, key.z].map(|c| i64::from(c) * chunk_units);
+        // Only a chunk a river's valley may reach asks for river bed codes.
+        let extent_m = (chunk_units * scale) as f64 * unit_m;
+        let corner = DVec3::new(f64::from(key.x), f64::from(key.y), f64::from(key.z)) * extent_m;
+        let near_rivers = self.flora_rivers_near(corner, corner + DVec3::splat(extent_m));
         for v in &mut mesh.vertices {
             let [w0, w1, w2, _] = v.words;
             let local = [w0 & 0xFFFF, w0 >> 16, w1 & 0xFFFF];
@@ -586,8 +600,17 @@ impl PlanetSampler {
                 let c_sq = normal_up * normal_up;
                 normal_up <= 0.0 || 1.0 - c_sq > rules.moderate_slope_sq * c_sq
             };
+            let fine = usize::from(v.flags() & FLAG_TRANSITION_FULL_RES != 0);
+            let on_bed = near_rivers
+                && unpack_slots(w2)
+                    .iter()
+                    .any(|&(m, w)| w > 0 && RIVER_BED.has(Material(m)))
+                && self.river_bed_at(levels[fine], p);
             let mut word = w2;
-            if !skip_borders && CANDIDATES.has(Material((w2 & 0xF) as u8)) && (w2 >> 16) & 0xF != 0
+            if !skip_borders
+                && !on_bed
+                && CANDIDATES.has(Material((w2 & 0xF) as u8))
+                && (w2 >> 16) & 0xF != 0
             {
                 stats.evaluated += 1;
                 if let Some(blended) = rules.blend_word(w2, &site, normal_moderate, || dither(p))
@@ -596,7 +619,6 @@ impl PlanetSampler {
                     word = blended;
                 }
             }
-            let fine = usize::from(v.flags() & FLAG_TRANSITION_FULL_RES != 0);
             // The river function interpolated from a coarser node grid: a few dozen river
             // samples a chunk, most of them skipped by the valley box test, none at the coarse
             // levels.
@@ -623,6 +645,7 @@ impl PlanetSampler {
                 .iter()
                 .any(|&(m, w)| w > 0 && COVER_EXCLUDED.has(Material(m)));
             if COVER_BASE.has(dominant)
+                && !on_bed
                 && (word >> 16) & 0xF != 0
                 && !site.beach
                 && !frozen_or_sandy
@@ -2484,6 +2507,54 @@ mod tests {
             let p = cover_params(t.biome_band_c, t.biome_band_moisture);
             PlanetSampler::new(SEED, &p, BASE_VOXEL_M, Arc::new(river_atlas(&p)))
         })
+    }
+
+    /// River beds and bars keep their materials (D57): along the test river no vertex whose
+    /// level's river code gives a bed, and which holds a bed material, has its material word
+    /// changed by the border blend, the cover or the marsh, and no plant stands on a bed (D59).
+    #[test]
+    fn river_beds_keep_their_materials_and_grow_nothing() {
+        let s = river();
+        let flora = crate::Flora::new(SEED, &vx_core::FloraParams::default());
+        let mut keys: Vec<ChunkKey> = s.atlas().rivers()[0]
+            .points
+            .iter()
+            .map(|p| surface_key(s, p.dir, 0))
+            .collect();
+        keys.sort_unstable_by_key(|k| (k.x, k.y, k.z));
+        keys.dedup();
+        let (mut bed, mut plants, mut beside) = (0usize, 0usize, 0usize);
+        for &key in &keys {
+            let m = Meshed::new(s, key, &[]);
+            for (v, u) in m.mesh.vertices.iter().zip(&m.unblended.vertices) {
+                let p = from_bits(&world_bits(key, *v));
+                let bed_material = unpack_slots(u.words[2])
+                    .iter()
+                    .any(|&(id, w)| w > 0 && RIVER_BED.has(Material(id)));
+                if bed_material && s.river_bed_at(0, p) {
+                    bed += 1;
+                    assert_eq!(v.words[2], u.words[2], "a bed vertex changed at {p}");
+                }
+            }
+            let mut chunk = Chunk::new(key, BASE_VOXEL_M);
+            s.fill_chunk(&mut chunk);
+            let mut stats = crate::ScatterStats::default();
+            for placed in flora.placed(s, &chunk, BASE_VOXEL_M, &[], &mut stats) {
+                plants += 1;
+                assert!(
+                    !s.river_bed_at(0, placed.p),
+                    "a plant on a bed at {}",
+                    placed.p
+                );
+                beside += usize::from(s.river_at(placed.p.normalize()).is_some());
+            }
+        }
+        println!(
+            "{} chunks along the river: {bed} bed vertices kept, {plants} plants, {beside} of \
+             them in the valley",
+            keys.len()
+        );
+        assert!(bed > 50, "{bed} bed vertices");
     }
 
     /// Ground points on a line across the river at its eighth point, `step_m` apart from 120 m on

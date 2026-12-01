@@ -156,7 +156,7 @@ impl Flora {
         (scatter::pack(chunk.key(), base_voxel_m, &placed), stats)
     }
 
-    fn placed(
+    pub(crate) fn placed(
         &self,
         sampler: &PlanetSampler,
         chunk: &Chunk,

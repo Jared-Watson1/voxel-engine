@@ -85,14 +85,10 @@ impl PlanetSampler {
             }
             cells[l] = (face, atlas_cell(gx, n0).0, atlas_cell(gy, n0).0);
         }
-        let (noise, _) = self.shaped_lanes(
-            *dirs,
-            self.noise.octave_count(),
-            self.filter.octave_count(),
-            scale,
-            weights,
-            &hydro,
-        );
+        // The octaves level 0 keeps (all of them at the defaults; at the ends of the wavelength
+        // and octave ranges level 0 drops the ones under two node spacings).
+        let (noise, _) =
+            self.shaped_lanes(*dirs, lv.octaves, lv.filter_octaves, scale, weights, &hydro);
         let mut out = [0.0; LANES];
         for l in 0..LANES {
             out[l] = elevation[l] + noise[l];
