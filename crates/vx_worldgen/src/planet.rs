@@ -2125,6 +2125,11 @@ impl PlanetSampler {
         self.level(level).patch_lift
     }
 
+    /// Rise over run above which the surface layer counts a slope as moderate (D34).
+    pub(crate) fn moderate_slope(&self) -> f64 {
+        self.moderate_slope
+    }
+
     pub(crate) fn moderate_slope_sq(&self) -> f64 {
         self.moderate_slope_sq
     }
@@ -3893,6 +3898,9 @@ fn river_level(
     }
     out
 }
+
+#[path = "planet_flora.rs"]
+pub(crate) mod flora_surface;
 
 #[cfg(test)]
 #[path = "planet_tests.rs"]

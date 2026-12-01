@@ -154,6 +154,23 @@ pub struct LightingParams {
     /// at full resolution (D39, D40 and D44 as amended, M4.6). Design default true; false is the
     /// per pixel reference (`--full-res-lighting`).
     pub half_res_ambient: bool,
+    /// Distance from the camera within which trees are drawn (D59); boulders are drawn to half
+    /// of it, shrubs to 0.15 and ground plants to 0.04 of it, each further limited to the
+    /// distance within which the octree keeps the levels that scatter its layer
+    /// ([`FloraParams::max_levels`]). Beyond, forest ground takes the canopy tint of the terrain
+    /// pass. 0 draws no vegetation. Design default 1,000. Range
+    /// [`LightingParams::VEGETATION_RANGE_M`].
+    pub vegetation_range_m: f64,
+    /// Distance from the camera at which a tree, shrub or boulder model switches from full
+    /// detail to its first coarser level (twice the voxel), half of it for grass and flowers
+    /// (whose voxel is half); each further level starts at twice the distance of the one
+    /// before, so a model voxel spans about the same pixels at every level. Design default 30.
+    /// Range [`LightingParams::VEGETATION_LOD_RANGE_M`].
+    pub vegetation_lod_m: f64,
+    /// Shadow cascades, nearest first, into which the vegetation casts (D37, D59); the far
+    /// cascade's parts by slot are not followed, so a value over 2 has no effect with the
+    /// default three cascades. Design default 2. Range [`LightingParams::SHADOW_CASCADES_RANGE`].
+    pub vegetation_shadow_cascades: u32,
 }
 
 /// Physical inputs of an atmosphere (D44), from which [`AtmosphereParams::from_physical`]
@@ -202,6 +219,8 @@ pub struct PlanetParams {
     pub atlas: AtlasParams,
     /// Scattering atmosphere shape and coefficients (D25).
     pub atmosphere: AtmosphereParams,
+    /// The first vegetation layer: procedural fine voxel models and their scatter (D59, D63).
+    pub flora: FloraParams,
 }
 
 /// Parameters of the planet atlas (D31), the once per planet pipeline that shapes continents,
@@ -583,6 +602,9 @@ impl Default for LightingParams {
             albedo_variation: 0.12,
             detail_normal_strength: 0.5,
             half_res_ambient: true,
+            vegetation_range_m: 1000.0,
+            vegetation_lod_m: 30.0,
+            vegetation_shadow_cascades: 2,
         }
     }
 }
@@ -620,6 +642,10 @@ impl LightingParams {
     pub const ALBEDO_VARIATION_RANGE: RangeInclusive<f64> = 0.0..=0.5;
     /// Supported range of `detail_normal_strength`.
     pub const DETAIL_NORMAL_RANGE: RangeInclusive<f64> = 0.0..=2.0;
+    /// Supported range of `vegetation_range_m`.
+    pub const VEGETATION_RANGE_M: RangeInclusive<f64> = 0.0..=5000.0;
+    /// Supported range of `vegetation_lod_m`.
+    pub const VEGETATION_LOD_RANGE_M: RangeInclusive<f64> = 5.0..=500.0;
 
     /// Checks every field against its supported range and the orderings the fields document.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -731,6 +757,21 @@ impl LightingParams {
             "lighting.detail_normal_strength",
             self.detail_normal_strength,
             &Self::DETAIL_NORMAL_RANGE,
+        )?;
+        check(
+            "lighting.vegetation_range_m",
+            self.vegetation_range_m,
+            &Self::VEGETATION_RANGE_M,
+        )?;
+        check(
+            "lighting.vegetation_lod_m",
+            self.vegetation_lod_m,
+            &Self::VEGETATION_LOD_RANGE_M,
+        )?;
+        check(
+            "lighting.vegetation_shadow_cascades",
+            f64::from(self.vegetation_shadow_cascades),
+            &u32_range(&Self::SHADOW_CASCADES_RANGE),
         )
     }
 }
@@ -758,6 +799,7 @@ impl Default for PlanetParams {
             terrain: TerrainParams::default(),
             atlas: AtlasParams::default(),
             atmosphere: AtmosphereParams::default(),
+            flora: FloraParams::default(),
         }
     }
 }
@@ -1418,7 +1460,7 @@ impl PlanetParams {
         out
     }
 
-    /// Checks the planet fields and then the terrain, atlas and atmosphere parameters.
+    /// Checks the planet fields and then the terrain, atlas, flora and atmosphere parameters.
     pub fn validate(&self) -> Result<(), ConfigError> {
         check("planet.radius_km", self.radius_km, &Self::RADIUS_RANGE_KM)?;
         check(
@@ -1438,6 +1480,7 @@ impl PlanetParams {
         )?;
         self.terrain.validate()?;
         self.atlas.validate()?;
+        self.flora.validate()?;
         self.atmosphere.validate()
     }
 }
@@ -1777,6 +1820,119 @@ impl WorldConfig {
     }
 }
 
+/// Parameters of the first vegetation layer (D59, D63): the procedural fine voxel models of the
+/// plants and boulders and their scatter per chunk. Lengths in metres, temperatures in degrees
+/// Celsius. The scatter has four layers, which claim space in this order: trees, boulders,
+/// shrubs and ground plants (grass tufts and flowers). The draw distances are in
+/// [`LightingParams`], so they change without rebuilding the world. Each field carries its design
+/// default and supported range; [`FloraParams::validate`] checks them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FloraParams {
+    /// Edge of one voxel of the tree, shrub and boulder models (D63); grass tufts and flowers
+    /// use half of it. Design default 0.25. Range [`FloraParams::VOXEL_RANGE_M`].
+    pub voxel_m: f64,
+    /// Cell of the jittered scatter grid of each layer (trees, boulders, shrubs, ground plants):
+    /// at most one candidate per cell. Design default 7, 16, 3.5 and 1.25. Each in its entry of
+    /// [`FloraParams::SPACING_RANGES_M`].
+    pub spacing_m: [f64; 4],
+    /// Coarsest octree level whose chunks scatter each layer; coarser chunks carry none of it,
+    /// so the layer ends where the octree draws coarser levels (about `lod_radius_chunks` times
+    /// the extent of the next level: 1,024 m for level 2 at the defaults). Layers of level 0
+    /// alone stand on the chunk's samples, the others on the level 0 surface evaluated directly
+    /// (a few times dearer per candidate). Design default 2, 1, 0 and 0. Each in
+    /// [`FloraParams::LEVEL_RANGE`].
+    pub max_levels: [u32; 4],
+    /// Multiplier of every layer's density; 0 leaves the world bare. Design default 1.0. Range
+    /// [`FloraParams::COVER_RANGE`].
+    pub cover: f64,
+    /// Growing season mean temperature at the tree line (Korner and Paulsen 2004: 6.4 +- 0.7).
+    /// Design default 6.7. Range [`FloraParams::TREE_LINE_RANGE_C`].
+    pub tree_line_c: f64,
+    /// Excess of the growing season mean over the annual mean temperature at the poles, scaled by
+    /// the sine of the latitude (the atlas stores one annual mean, D61). Design default 10.
+    /// Range [`FloraParams::SEASON_RANGE_C`].
+    pub season_amplitude_c: f64,
+    /// Plants grow on slopes up to this share of `TerrainParams::rock_slope`; boulders up to the
+    /// rock slope. Design default 0.8. Range [`FloraParams::SLOPE_SHARE_RANGE`].
+    pub slope_share: f64,
+    /// Seeded variants generated per species. Design default 3. Range
+    /// [`FloraParams::VARIANTS_RANGE`].
+    pub variants: u32,
+}
+
+impl Default for FloraParams {
+    fn default() -> Self {
+        Self {
+            voxel_m: 0.25,
+            spacing_m: [7.0, 16.0, 3.5, 1.25],
+            max_levels: [2, 1, 0, 0],
+            cover: 1.0,
+            tree_line_c: 6.7,
+            season_amplitude_c: 10.0,
+            slope_share: 0.8,
+            variants: 3,
+        }
+    }
+}
+
+impl FloraParams {
+    /// Supported range of `voxel_m`.
+    pub const VOXEL_RANGE_M: RangeInclusive<f64> = 0.1..=0.5;
+    /// Supported range of each entry of `spacing_m`, by layer.
+    pub const SPACING_RANGES_M: [RangeInclusive<f64>; 4] =
+        [2.0..=50.0, 2.0..=100.0, 1.0..=20.0, 0.5..=5.0];
+    /// Supported range of each entry of `max_levels`.
+    pub const LEVEL_RANGE: RangeInclusive<u32> = 0..=5;
+    /// Supported range of `cover`.
+    pub const COVER_RANGE: RangeInclusive<f64> = 0.0..=2.0;
+    /// Supported range of `tree_line_c`.
+    pub const TREE_LINE_RANGE_C: RangeInclusive<f64> = 0.0..=15.0;
+    /// Supported range of `season_amplitude_c`.
+    pub const SEASON_RANGE_C: RangeInclusive<f64> = 0.0..=30.0;
+    /// Supported range of `slope_share`.
+    pub const SLOPE_SHARE_RANGE: RangeInclusive<f64> = 0.1..=1.0;
+    /// Supported range of `variants`.
+    pub const VARIANTS_RANGE: RangeInclusive<u32> = 1..=8;
+
+    /// Checks every field against its supported range.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let u32_range = |r: &RangeInclusive<u32>| f64::from(*r.start())..=f64::from(*r.end());
+        check("flora.voxel_m", self.voxel_m, &Self::VOXEL_RANGE_M)?;
+        for (spacing, range) in self.spacing_m.iter().zip(&Self::SPACING_RANGES_M) {
+            check("flora.spacing_m", *spacing, range)?;
+        }
+        for level in self.max_levels {
+            check(
+                "flora.max_levels",
+                f64::from(level),
+                &u32_range(&Self::LEVEL_RANGE),
+            )?;
+        }
+        check("flora.cover", self.cover, &Self::COVER_RANGE)?;
+        check(
+            "flora.tree_line_c",
+            self.tree_line_c,
+            &Self::TREE_LINE_RANGE_C,
+        )?;
+        check(
+            "flora.season_amplitude_c",
+            self.season_amplitude_c,
+            &Self::SEASON_RANGE_C,
+        )?;
+        check(
+            "flora.slope_share",
+            self.slope_share,
+            &Self::SLOPE_SHARE_RANGE,
+        )?;
+        check(
+            "flora.variants",
+            f64::from(self.variants),
+            &u32_range(&Self::VARIANTS_RANGE),
+        )
+    }
+}
+
 fn check(field: &'static str, value: f64, range: &RangeInclusive<f64>) -> Result<(), ConfigError> {
     if value.is_finite() && range.contains(&value) {
         Ok(())
@@ -1875,6 +2031,56 @@ mod tests {
             WorldConfig::from_ron_str(text).unwrap(),
             WorldConfig::default()
         );
+    }
+
+    #[test]
+    fn vegetation_ranges_are_accepted_at_both_ends_and_rejected_beyond() {
+        let world =
+            |lighting: &str| WorldConfig::from_ron_str(&format!("(lighting: ({lighting}))"));
+        for (field, range) in [
+            ("vegetation_range_m", LightingParams::VEGETATION_RANGE_M),
+            ("vegetation_lod_m", LightingParams::VEGETATION_LOD_RANGE_M),
+        ] {
+            for v in [*range.start(), *range.end()] {
+                world(&format!("{field}: {v:?}")).unwrap_or_else(|e| panic!("{field}: {e}"));
+            }
+            let beyond = *range.end() * 2.0 + 1.0;
+            assert!(world(&format!("{field}: {beyond:?}")).is_err(), "{field}");
+        }
+        for v in [0, 4] {
+            world(&format!("vegetation_shadow_cascades: {v}")).unwrap();
+        }
+        assert!(world("vegetation_shadow_cascades: 5").is_err());
+        let flora = |text: &str| planet(&format!("(flora: ({text}))"));
+        for (field, range) in [
+            ("voxel_m", FloraParams::VOXEL_RANGE_M),
+            ("cover", FloraParams::COVER_RANGE),
+            ("tree_line_c", FloraParams::TREE_LINE_RANGE_C),
+            ("season_amplitude_c", FloraParams::SEASON_RANGE_C),
+            ("slope_share", FloraParams::SLOPE_SHARE_RANGE),
+        ] {
+            for v in [*range.start(), *range.end()] {
+                flora(&format!("{field}: {v:?}")).unwrap_or_else(|e| panic!("{field}: {e}"));
+            }
+            assert!(flora(&format!("{field}: {:?}", *range.end() + 1.0)).is_err());
+        }
+        for end in [0usize, 1] {
+            let spacing = FloraParams::SPACING_RANGES_M
+                .clone()
+                .map(|r| if end == 0 { *r.start() } else { *r.end() });
+            let text = format!(
+                "spacing_m: ({:?}, {:?}, {:?}, {:?})",
+                spacing[0], spacing[1], spacing[2], spacing[3]
+            );
+            flora(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+        }
+        assert!(flora("spacing_m: (7.0, 16.0, 3.5, 0.1)").is_err());
+        flora("max_levels: (0, 0, 0, 0)").unwrap();
+        flora("max_levels: (5, 5, 5, 5)").unwrap();
+        assert!(flora("max_levels: (6, 2, 1, 0)").is_err());
+        flora("variants: 1").unwrap();
+        flora("variants: 8").unwrap();
+        assert!(flora("variants: 0").is_err());
     }
 
     #[test]

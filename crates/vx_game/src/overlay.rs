@@ -39,6 +39,8 @@ pub struct OverlayData {
     pub atlas: Option<String>,
     /// River tiles resident and drawn, the water pass time.
     pub rivers: Option<String>,
+    /// Vegetation instances resident and drawn, the scatter's cost (D59).
+    pub vegetation: Option<String>,
     pub shader_error: Option<String>,
     pub world_error: Option<String>,
     pub last_capture: Option<String>,
@@ -355,7 +357,7 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                         });
                     }
                 });
-            for line in [&d.atlas, &d.rivers].into_iter().flatten() {
+            for line in [&d.atlas, &d.rivers, &d.vegetation].into_iter().flatten() {
                 ui.monospace(line);
             }
             for error in [&d.shader_error, &d.world_error].into_iter().flatten() {

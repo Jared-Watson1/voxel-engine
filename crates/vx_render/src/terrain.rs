@@ -579,6 +579,11 @@ impl TerrainPass {
         &self.frame_layout
     }
 
+    /// The frame uniform buffer, which the vegetation's passes share (D59). Never replaced.
+    pub(crate) fn frame_uniform(&self) -> &wgpu::Buffer {
+        &self.uniform
+    }
+
     /// Group 0 of this frame; replaced when the chunk table grows, so borrowed per frame.
     pub(crate) fn frame_bind_group(&self) -> &wgpu::BindGroup {
         &self.frame_bind_group

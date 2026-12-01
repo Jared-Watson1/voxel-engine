@@ -427,6 +427,8 @@ struct PlannedPass {
     layer: u32,
     /// Keep the layer's content: a part of a back layer after the first.
     load: bool,
+    /// The cull planes of the pass's casters, light space with the caster reach (D37).
+    planes: [[f32; 4]; 6],
 }
 
 /// The shadow array with its views; a 1 x 1 stub until [`ShadowPass::configure`] and for a shape
@@ -732,11 +734,11 @@ impl ShadowPass {
                     RenderPart::All => (0, 0),
                     RenderPart::Slots { of, index } => (of, index),
                 };
+                let planes = light_planes(view_proj, reach_depth);
                 terrain.cull().write_view(
                     queue,
                     1 + k as u32,
-                    &CullView::new(light_planes(view_proj, reach_depth), false)
-                        .with_slots(of, index),
+                    &CullView::new(planes, false).with_slots(of, index),
                 );
                 queue.write_buffer(
                     &self.pass_views,
@@ -749,6 +751,7 @@ impl ShadowPass {
                     cascade,
                     layer,
                     load: render.part.loads(),
+                    planes,
                 });
                 if let Some(front) = swap {
                     self.far_front = front;
@@ -762,15 +765,46 @@ impl ShadowPass {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
     }
 
+    /// The cascade renders of this frame the vegetation casts into (D59): those of the first
+    /// `cascades` cascades that start their layer (a far cascade's later parts keep it), with
+    /// their pass index and light planes.
+    pub(crate) fn vegetation_draws(&self, cascades: u32) -> Vec<crate::vegetation::ShadowDraw> {
+        if self.gate.is_some() {
+            return Vec::new();
+        }
+        self.passes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.cascade < cascades as usize && !p.load)
+            .map(|(k, p)| crate::vegetation::ShadowDraw {
+                pass: k,
+                planes: p.planes,
+            })
+            .collect()
+    }
+
+    /// Layout of the light view of a cascade pass, bound at a dynamic offset (group 2 of the
+    /// vegetation's shadow pipeline).
+    pub(crate) fn pass_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.pass_layout
+    }
+
+    /// Whether casters keep unclipped depth (`Features::DEPTH_CLIP_CONTROL`) or pancake.
+    pub(crate) fn unclipped(&self) -> bool {
+        self.unclipped
+    }
+
     /// The cascade passes, serially before the main view's cull (D37): per planned layer a cull
     /// of the terrain into the compacted buffer through its own `CullView` and a depth only
-    /// draw, timed together as `"shadow 0"` to `"shadow 3"`. The main view's cull resets the
-    /// counters it reads, so it sees none of these.
+    /// draw, timed together as `"shadow 0"` to `"shadow 3"`; the vegetation draws after the
+    /// terrain in the passes it casts into (D59). The main view's cull resets the counters it
+    /// reads, so it sees none of these.
     pub(crate) fn encode_cascades(
         &mut self,
         _device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         terrain: &TerrainPass,
+        vegetation: &crate::vegetation::VegetationPass,
         timer: &mut GpuTimer,
     ) {
         profiling::scope!("shadow cascades");
@@ -808,6 +842,12 @@ impl ShadowPass {
                 writes,
             ));
             self.draw(&mut pass, &pipelines.cascade, terrain, k, views[k]);
+            vegetation.draw_shadow(
+                &mut pass,
+                k,
+                &self.pass_bind_group,
+                (k as u64 * PASS_VIEW_STRIDE) as u32,
+            );
         }
     }
 

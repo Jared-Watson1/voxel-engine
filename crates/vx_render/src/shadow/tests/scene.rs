@@ -747,9 +747,13 @@ pub(crate) fn shadow_frame(
         .prepare_frame(device, queue, frame, &passes.terrain);
     let mut encoder = device.create_command_encoder(&Default::default());
     passes.timer.begin_frame(device);
-    passes
-        .shadow
-        .encode_cascades(device, &mut encoder, &passes.terrain, &mut passes.timer);
+    passes.shadow.encode_cascades(
+        device,
+        &mut encoder,
+        &passes.terrain,
+        &passes.vegetation,
+        &mut passes.timer,
+    );
     let readback = kernel.encode(device, &mut encoder, &passes.shadow, receivers, camera);
     passes.timer.end_frame(&mut encoder);
     queue.submit([encoder.finish()]);

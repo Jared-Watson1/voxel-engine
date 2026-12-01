@@ -14,17 +14,18 @@ use std::time::Instant;
 
 use glam::{DVec3, IVec3, Vec3};
 use vx_core::{
-    AtmosphereParams, Budgets, CHUNK_SIZE, CancelToken, JobSystem, LightingParams, PlanetParams,
-    Priority, Stage, StageStats, WorldConfig, WorldPos,
+    AtmosphereParams, Budgets, CHUNK_SIZE, CancelToken, JobSystem, LightingParams, PackedInstance,
+    PlanetParams, Priority, Stage, StageStats, WorldConfig, WorldPos,
 };
 use vx_render::{
-    ChunkPlacement, MATERIAL_TILE_M, MeshHandle, MeshUpload, Renderer, VARIATION_PERIOD_M,
+    ChunkPlacement, InstanceHandle, InstancePlacement, MATERIAL_TILE_M, MeshHandle, MeshUpload,
+    Renderer, VARIATION_PERIOD_M,
 };
 use vx_voxel::{
     Brush, BrushShape, Chunk, ChunkKey, ChunkStore, DISTANCE_UNITS_PER_VOXEL, Face, LodParams,
     LodStats, LodTree, PackedMesh, Voxel, transition_slab,
 };
-use vx_worldgen::{ChunkClass, PlanetSampler, mesh_surface_chunk};
+use vx_worldgen::{ChunkClass, Flora, PlanetSampler, mesh_surface_chunk};
 
 use crate::edits::{EditBatches, EditLog};
 
@@ -67,7 +68,10 @@ enum Message {
         generation: u64,
         priority: Priority,
         mesh: PackedMesh,
+        /// The chunk's plants and rocks (D59), scattered on the same job.
+        instances: Vec<PackedInstance>,
         mesh_ms: f64,
+        scatter_ms: f64,
     },
 }
 
@@ -79,11 +83,15 @@ struct Upload {
     retries: u32,
     /// Empty when the regenerated chunk has no surface: the upload frees the old mesh.
     mesh: PackedMesh,
+    /// Uploaded and freed with the mesh, so an edit's plants change in the same frame (D59).
+    instances: Vec<PackedInstance>,
 }
 
 impl Upload {
     fn bytes(&self) -> usize {
-        self.mesh.vertex_bytes() + self.mesh.index_bytes()
+        self.mesh.vertex_bytes()
+            + self.mesh.index_bytes()
+            + self.instances.len() * size_of::<PackedInstance>()
     }
 }
 
@@ -117,6 +125,8 @@ struct Node {
     /// as all air or all rock from its bounds.
     store: Option<ChunkStore>,
     mesh: Option<MeshHandle>,
+    /// The chunk's batch of plants and rocks (D59), placed like the mesh.
+    instances: Option<InstanceHandle>,
     /// A job for the current generation is in flight.
     pending: bool,
     /// The octree has been told this key is ready; later remeshes swap the mesh in place.
@@ -144,6 +154,13 @@ pub struct WorldStats {
     pub upload_failures: u64,
     pub last_generate_ms: f64,
     pub last_mesh_ms: f64,
+    /// The vegetation scatter's share of the last mesh job and its largest (D59).
+    pub last_scatter_ms: f64,
+    pub scatter_ms_max: f64,
+    /// Batches of plants uploaded and failed uploads (a full instance pool; the chunk keeps its
+    /// mesh, its plants are missing until it is regenerated).
+    pub instance_uploads: u64,
+    pub instance_upload_failures: u64,
     /// Main thread time of the whole update this frame and its peak.
     pub update_ms: f64,
     pub update_ms_max: f64,
@@ -164,6 +181,8 @@ pub struct World {
     config: WorldConfig,
     planet: PlanetParams,
     sampler: Arc<PlanetSampler>,
+    /// The vegetation models and scatter rules (D59); `None` scatters nothing.
+    flora: Option<Arc<Flora>>,
     jobs: JobSystem,
     lod: LodTree,
     nodes: HashMap<ChunkKey, Node>,
@@ -222,6 +241,7 @@ impl World {
             config,
             planet,
             sampler,
+            flora: None,
             jobs,
             lod,
             nodes: HashMap::new(),
@@ -271,6 +291,12 @@ impl World {
 
     pub fn planet(&self) -> &PlanetParams {
         &self.planet
+    }
+
+    /// Sets the vegetation the mesh jobs scatter from now on (D59), built off the main thread;
+    /// chunks meshed before keep their plants until they are regenerated.
+    pub fn set_flora(&mut self, flora: Arc<Flora>) {
+        self.flora = Some(flora);
     }
 
     pub fn sampler(&self) -> &PlanetSampler {
@@ -359,10 +385,13 @@ impl World {
     }
 
     fn write_placement(&self, key: ChunkKey, renderer: &mut Renderer) {
-        if let Some(node) = self.nodes.get(&key)
-            && let Some(handle) = node.mesh
-        {
-            renderer.set_placement(handle, self.placement(key, node));
+        if let Some(node) = self.nodes.get(&key) {
+            if let Some(handle) = node.mesh {
+                renderer.set_placement(handle, self.placement(key, node));
+            }
+            if let Some(handle) = node.instances {
+                renderer.set_instance_placement(handle, self.instance_placement(key, node));
+            }
         }
     }
 
@@ -377,6 +406,9 @@ impl World {
         for (&key, node) in &self.nodes {
             if let Some(handle) = node.mesh {
                 renderer.set_placement(handle, self.placement(key, node));
+            }
+            if let Some(handle) = node.instances {
+                renderer.set_instance_placement(handle, self.instance_placement(key, node));
             }
         }
         self.stats.rebases += 1;
@@ -404,6 +436,17 @@ impl World {
         }
     }
 
+    /// Where a chunk's plants draw: its origin relative to the render origin, as the mesh's
+    /// (D23), and the metres per unit of the instances' chunk local positions.
+    fn instance_placement(&self, key: ChunkKey, node: &Node) -> InstancePlacement {
+        InstancePlacement {
+            offset_m: chunk_offset_m(key, self.origin, self.config.voxel_size_m),
+            unit_m: (key.voxel_size_m(self.config.voxel_size_m)
+                / vx_core::flora::INSTANCE_UNITS_PER_VOXEL) as f32,
+            visible: node.visible,
+        }
+    }
+
     fn take_generation(&mut self) -> u64 {
         let g = self.next_generation;
         self.next_generation += 1;
@@ -423,6 +466,7 @@ impl World {
             token: CancelToken::new(),
             store: None,
             mesh: None,
+            instances: None,
             pending: false,
             reported: false,
             visible: false,
@@ -450,6 +494,7 @@ impl World {
     ) {
         let edits = self.edits.for_key(key);
         let sampler = self.sampler.clone();
+        let flora = self.flora.clone();
         let base_voxel_size_m = self.config.voxel_size_m;
         let tx = self.tx.clone();
         let jobs = self.jobs.clone();
@@ -486,6 +531,7 @@ impl World {
                         priority,
                         chunk,
                         sampler,
+                        flora,
                         edits,
                         tx,
                     };
@@ -521,7 +567,7 @@ impl World {
                     if !has_surface {
                         // No mesh job follows: an empty upload frees the old mesh and reports the
                         // key, in step with the rest of an edit's batch.
-                        self.queue_upload(key, generation, priority, empty_mesh(key));
+                        self.queue_upload(key, generation, priority, empty_mesh(key), Vec::new());
                     }
                 }
                 Message::Meshed {
@@ -529,7 +575,9 @@ impl World {
                     generation,
                     priority,
                     mesh,
+                    instances,
                     mesh_ms,
+                    scatter_ms,
                 } => {
                     let Some(node) = self.nodes.get(&key) else {
                         continue;
@@ -539,7 +587,9 @@ impl World {
                     }
                     self.stats.meshed_total += 1;
                     self.stats.last_mesh_ms = mesh_ms;
-                    self.queue_upload(key, generation, priority, mesh);
+                    self.stats.last_scatter_ms = scatter_ms;
+                    self.stats.scatter_ms_max = self.stats.scatter_ms_max.max(scatter_ms);
+                    self.queue_upload(key, generation, priority, mesh, instances);
                 }
             }
         }
@@ -552,6 +602,7 @@ impl World {
         generation: u64,
         priority: Priority,
         mesh: PackedMesh,
+        instances: Vec<PackedInstance>,
     ) {
         self.upload_seq += 1;
         let upload = Upload {
@@ -561,6 +612,7 @@ impl World {
             generation,
             retries: 0,
             mesh,
+            instances,
         };
         if let Some(upload) = self.batches.arrive(key, upload) {
             self.uploads.push(Reverse(upload));
@@ -651,6 +703,41 @@ impl World {
         if let Some(old) = old {
             renderer.free_mesh(old);
         }
+        // The plants replace the old batch with the mesh; a full pool leaves the chunk without
+        // them, counted and logged rather than retried (the mesh is what keeps the world whole).
+        let instances = if upload.instances.is_empty() {
+            None
+        } else {
+            let placement = InstancePlacement {
+                offset_m: chunk_offset_m(key, self.origin, self.config.voxel_size_m),
+                unit_m: (key.voxel_size_m(self.config.voxel_size_m)
+                    / vx_core::flora::INSTANCE_UNITS_PER_VOXEL) as f32,
+                visible: node.visible,
+            };
+            match renderer.upload_instances(&upload.instances, placement) {
+                Ok(handle) => {
+                    self.stats.instance_uploads += 1;
+                    Some(handle)
+                }
+                Err(e) => {
+                    self.stats.instance_upload_failures += 1;
+                    let due = self
+                        .last_pool_full_log
+                        .is_none_or(|t| t.elapsed().as_secs_f64() > POOL_FULL_LOG_INTERVAL_S);
+                    if due {
+                        tracing::error!("instance upload failed for {key:?}: {e}");
+                        self.last_pool_full_log = Some(Instant::now());
+                    }
+                    None
+                }
+            }
+        };
+        let Some(node) = self.nodes.get_mut(&key) else {
+            return size;
+        };
+        if let Some(old) = std::mem::replace(&mut node.instances, instances) {
+            renderer.free_instances(old);
+        }
         set_pending(&mut self.counts, node, false);
         if !node.reported {
             node.reported = true;
@@ -665,6 +752,9 @@ impl World {
             set_pending(&mut self.counts, &mut node, false);
             if let Some(handle) = set_mesh(&mut self.counts, &mut node, None) {
                 renderer.free_mesh(handle);
+            }
+            if let Some(handle) = node.instances.take() {
+                renderer.free_instances(handle);
             }
             self.stats.voxel_bytes -= node.bytes;
             self.batches.forget(key);
@@ -928,6 +1018,7 @@ struct MeshJob {
     priority: Priority,
     chunk: Chunk,
     sampler: Arc<PlanetSampler>,
+    flora: Option<Arc<Flora>>,
     edits: Arc<[Brush]>,
     tx: Sender<Message>,
 }
@@ -959,12 +1050,28 @@ impl MeshJob {
             if token.is_cancelled() {
                 return;
             }
+            // The plants of the chunk's box, from its own samples with the edits applied (D59).
+            let scatter_start = Instant::now();
+            let instances = match &self.flora {
+                Some(flora) => {
+                    flora
+                        .scatter(&self.sampler, &self.chunk, base_voxel_size_m, &self.edits)
+                        .0
+                }
+                None => Vec::new(),
+            };
+            let scatter_ms = scatter_start.elapsed().as_secs_f64() * 1.0e3;
+            if token.is_cancelled() {
+                return;
+            }
             let _ = self.tx.send(Message::Meshed {
                 key: self.key,
                 generation: self.generation,
                 priority,
                 mesh,
+                instances,
                 mesh_ms: start.elapsed().as_secs_f64() * 1.0e3,
+                scatter_ms,
             });
         });
     }

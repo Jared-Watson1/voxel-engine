@@ -1,0 +1,902 @@
+//! The scatter per chunk (D59): a hashed jittered grid per layer on the cube sphere, one
+//! candidate per cell from `hash(cell, seed, layer)`, accepted against a density from the
+//! climate, the ground moisture (D58), the slope, the altitude and a tree line, never where the
+//! ground is water, beach sand, snow, ice or rock, nor in a river channel or inside an edit; the
+//! larger layers first, so trees claim space before boulders, shrubs and ground plants. After
+//! Hammes 2001 and Guerrilla's GPU placement in Horizon Zero Dawn (GDC 2017), on the CPU.
+//!
+//! Every accepted candidate's place is the level 0 surface along its direction, evaluated
+//! directly (`planet::flora_surface`), so a plant is the same whichever chunk and level scatter
+//! it; a chunk emits the candidates whose place lies in its box, so the chunks of one level
+//! share them out exactly and the drawn leaves of the octree, which tile space, draw each plant
+//! once. Only layers that level 0 chunks alone scatter read the level 0 node grid instead, whose
+//! tiles the chunk's own fill has cached.
+
+use glam::DVec3;
+use vx_core::flora::{INSTANCE_SCALE_UNITS, INSTANCE_UNITS_PER_VOXEL, MAX_INSTANCE_MOISTURE};
+use vx_core::{FloraParams, InstanceFields, PackedInstance};
+use vx_voxel::{Brush, Chunk, ChunkKey, SAMPLES_PER_AXIS, Voxel};
+
+use super::Flora;
+use super::grid::{nth, smoothstep, value_noise};
+use super::species::{Layer, Species};
+use crate::PlanetSampler;
+use crate::atlas::Biome;
+use crate::cubemap::{
+    gnomonic_from_grid, gnomonic_on, grid_from_gnomonic, map_inv_denominator, node_direction_from,
+};
+use crate::ground::{GroundMemo, warmth_class};
+use crate::planet::flora_surface::{FloraSurface, FloraSurfaceMemo};
+use crate::planet::land_biome;
+use crate::seed::{STREAM_SCATTER, derive_seed64, splitmix64};
+use crate::simplex::LANES;
+
+/// Share of a cell its candidate may move from the cell centre on each axis: the grid's
+/// regularity breaks up while two candidates stay at least a tenth of a cell apart.
+const JITTER: f64 = 0.9;
+/// Largest radius in metres within which an accepted plant or rock keeps the smaller layers
+/// away; the margin of cells around a chunk whose larger layers are evaluated for exclusion.
+const MAX_EXCLUSION_M: f64 = 3.0;
+/// Height in metres above a river's water below which nothing grows in its channel or on the
+/// lowest bank.
+const RIVER_CLEARANCE_M: f64 = 0.6;
+
+/// A placed plant or rock before packing: its place on the level 0 surface and its look.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Placed {
+    pub(crate) p: DVec3,
+    pub(crate) layer: Layer,
+    pub(crate) model: u8,
+    pub(crate) yaw: u8,
+    pub(crate) scale: u8,
+    pub(crate) moisture: u8,
+    pub(crate) warmth: u8,
+    pub(crate) jitter: u8,
+    /// Radius within which the smaller layers do not grow, metres.
+    exclusion_m: f64,
+}
+
+/// What the ground is at a site, after the sampler's surface rules (D34) at level 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ground {
+    Water,
+    Rock,
+    Snow,
+    Beach,
+    Sand,
+    Gravel,
+    /// Grass, dry grass or tundra (the grass tuft kinds 0, 1 and 2).
+    Grass(u8),
+}
+
+/// The inputs of the densities at one place.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Site {
+    pub(crate) p: DVec3,
+    pub(crate) slope: f64,
+    pub(crate) altitude_m: f64,
+    pub(crate) temperature_c: f64,
+    /// The growing season mean estimated from the annual mean and the latitude.
+    pub(crate) growing_c: f64,
+    /// The ground moisture (D58).
+    pub(crate) moisture: f64,
+    pub(crate) ground: Ground,
+}
+
+/// The constants of the densities.
+pub(crate) struct Rules {
+    radius_m: f64,
+    lapse_c_per_m: f64,
+    snow_c: f64,
+    beach_m: f64,
+    rock_slope: f64,
+    moderate_slope: f64,
+    plant_slope: f64,
+    params: FloraParams,
+}
+
+impl Rules {
+    pub(crate) fn new(sampler: &PlanetSampler, params: &FloraParams) -> Self {
+        let planet = sampler.params();
+        Self {
+            radius_m: sampler.radius_m(),
+            lapse_c_per_m: planet.atlas.lapse_rate_c_per_km * 1.0e-3,
+            snow_c: planet.atlas.snow_temperature_c,
+            beach_m: planet.terrain.beach_height_m,
+            rock_slope: planet.terrain.rock_slope,
+            moderate_slope: sampler.moderate_slope(),
+            plant_slope: params.slope_share * planet.terrain.rock_slope,
+            params: *params,
+        }
+    }
+
+    /// The site at surface point `p` with slope `slope` and unit normal `normal`.
+    pub(crate) fn site(
+        &self,
+        sampler: &PlanetSampler,
+        p: DVec3,
+        slope: f64,
+        normal: Option<DVec3>,
+        memo: &mut GroundMemo,
+    ) -> Site {
+        let r = p.length();
+        let up = p / r;
+        let altitude_m = r - self.radius_m;
+        let point = sampler.atlas_point_at(p);
+        let climate = sampler.climate_of(&point, &mut memo.climate);
+        let lift = self.lapse_c_per_m * altitude_m.max(0.0);
+        let temperature_c = climate.sea_level_c() - lift;
+        let climate_moisture = climate.moisture();
+        let moisture = sampler
+            .ground_site(&point, climate_moisture, p, r, normal, None, memo)
+            .moisture;
+        let ground = if let Some(level) = climate.water_m()
+            && altitude_m < level
+        {
+            Ground::Water
+        } else if slope > self.rock_slope {
+            Ground::Rock
+        } else if temperature_c < self.snow_c {
+            Ground::Snow
+        } else if climate
+            .water_m()
+            .is_some_and(|level| altitude_m < level + self.beach_m)
+        {
+            Ground::Beach
+        } else {
+            // The sampler's surface layer (D34): alpine ground is gravel on moderate slopes and
+            // rock on gentler ones; desert is red rock on moderate slopes, sand below.
+            let moderate = slope > self.moderate_slope;
+            match land_biome(temperature_c, lift, climate_moisture, self.snow_c) {
+                Biome::Ice => Ground::Snow,
+                Biome::Tundra => Ground::Grass(2),
+                Biome::Alpine if moderate => Ground::Gravel,
+                Biome::Alpine => Ground::Rock,
+                Biome::Desert if moderate => Ground::Gravel,
+                Biome::Desert => Ground::Sand,
+                Biome::Savanna | Biome::Grassland => Ground::Grass(1),
+                _ => Ground::Grass(0),
+            }
+        };
+        Site {
+            p,
+            slope,
+            altitude_m,
+            temperature_c,
+            growing_c: temperature_c + self.params.season_amplitude_c * up.y.abs(),
+            moisture,
+            ground,
+        }
+    }
+
+    /// Share of the slope limit of plants left at `slope`: 1 on gentle ground, 0 at the limit.
+    fn slope_factor(&self, slope: f64) -> f64 {
+        1.0 - smoothstep(0.55 * self.plant_slope, self.plant_slope, slope)
+    }
+
+    /// The conifer share of the trees at a site, and the acacia share of the rest: conifers in
+    /// the cold and towards the tree line, acacias in the hot and dry.
+    pub(crate) fn tree_shares(&self, site: &Site) -> (f64, f64) {
+        let near_line = 1.0 - smoothstep(0.0, 4.0, site.growing_c - self.params.tree_line_c);
+        let conifer = (1.0 - smoothstep(7.0, 15.0, site.temperature_c)).max(near_line);
+        let acacia = smoothstep(18.0, 24.0, site.temperature_c)
+            * (1.0 - smoothstep(0.45, 0.65, site.moisture));
+        (conifer, acacia)
+    }
+
+    /// 0 above the tree line, 1 a degree below it, from the growing season mean.
+    fn tree_line(&self, site: &Site) -> f64 {
+        smoothstep(
+            self.params.tree_line_c - 1.5,
+            self.params.tree_line_c + 1.0,
+            site.growing_c,
+        )
+    }
+
+    /// Closed forest from the ground moisture against a threshold that rises with the warmth,
+    /// as the biome table's forest splits do (boreal 0.3, temperate 0.45, tropical 0.6), but
+    /// continuous, so forest edges follow the climate without steps.
+    fn forest(site: &Site) -> f64 {
+        let t = site.temperature_c;
+        let threshold = 0.3 + 0.15 * smoothstep(7.0, 13.0, t) + 0.15 * smoothstep(17.0, 23.0, t);
+        smoothstep(threshold - 0.1, threshold + 0.1, site.moisture)
+    }
+
+    /// Acceptance probability of a tree, and of a cactus where the ground is desert sand.
+    pub(crate) fn tree_density(&self, site: &Site) -> f64 {
+        let cover = self.params.cover;
+        match site.ground {
+            Ground::Grass(_) => {
+                let forest = Self::forest(site) * self.tree_line(site);
+                let warm = smoothstep(17.0, 22.0, site.temperature_c);
+                let savanna = 0.12 * warm * smoothstep(0.12, 0.3, site.moisture) * (1.0 - forest);
+                cover * (0.92 * forest + savanna) * self.slope_factor(site.slope)
+            }
+            Ground::Sand => {
+                let hot = smoothstep(16.0, 22.0, site.temperature_c);
+                cover * 0.05 * hot * self.slope_factor(site.slope)
+            }
+            _ => 0.0,
+        }
+    }
+
+    fn boulder_density(&self, site: &Site) -> f64 {
+        let grounds = matches!(
+            site.ground,
+            Ground::Grass(_) | Ground::Gravel | Ground::Sand
+        );
+        if !grounds {
+            return 0.0;
+        }
+        let rocky = smoothstep(0.25 * self.rock_slope, 0.85 * self.rock_slope, site.slope);
+        let cold = 1.0 - smoothstep(self.snow_c + 2.0, self.snow_c + 10.0, site.temperature_c);
+        let barren = match site.ground {
+            Ground::Gravel | Ground::Grass(2) => 0.3 * cold + 0.15,
+            Ground::Sand => 0.1,
+            _ => 0.0,
+        };
+        self.params.cover * (0.03 + 0.4 * rocky + barren)
+    }
+
+    fn shrub_density(&self, site: &Site) -> f64 {
+        let base = match site.ground {
+            Ground::Grass(_) => 1.0,
+            Ground::Sand => 0.3,
+            Ground::Gravel => 0.4,
+            _ => return 0.0,
+        };
+        let line = smoothstep(
+            self.params.tree_line_c - 4.5,
+            self.params.tree_line_c - 1.5,
+            site.growing_c,
+        );
+        self.params.cover
+            * base
+            * line
+            * (0.1 + 0.32 * smoothstep(0.2, 0.65, site.moisture))
+            * self.slope_factor(site.slope)
+    }
+
+    fn ground_density(&self, site: &Site) -> f64 {
+        let Ground::Grass(kind) = site.ground else {
+            return 0.0;
+        };
+        let base = [0.85, 0.7, 0.45][usize::from(kind)];
+        let shade = 1.0 - 0.45 * Self::forest(site) * self.tree_line(site);
+        self.params.cover * base * shade * self.slope_factor(site.slope)
+    }
+
+    /// The far canopy cover at a site (D59): the tree density over its largest value, so a
+    /// closed forest is 1, for the terrain pass beyond the trees' draw distance.
+    pub(crate) fn canopy(&self, site: &Site) -> f64 {
+        if !matches!(site.ground, Ground::Grass(_)) {
+            return 0.0;
+        }
+        let cover = self.params.cover.max(1e-9);
+        (self.tree_density(site) / (0.92 * cover)).clamp(0.0, 1.0)
+    }
+}
+
+/// Cells per face edge of a layer's grid.
+fn cells(radius_m: f64, spacing_m: f64) -> i64 {
+    ((std::f64::consts::FRAC_PI_2 * radius_m / spacing_m).ceil() as i64).max(2)
+}
+
+/// Inclusive cell index ranges of every face the box `lo` to `hi` projects onto, with `n` cells
+/// per face edge.
+fn cell_ranges(lo: DVec3, hi: DVec3, n: i64) -> Vec<(u8, i64, i64, i64, i64)> {
+    let corners: [DVec3; 8] = std::array::from_fn(|k| {
+        DVec3::new(
+            if k & 1 == 0 { lo.x } else { hi.x },
+            if k & 2 == 0 { lo.y } else { hi.y },
+            if k & 4 == 0 { lo.z } else { hi.z },
+        )
+    });
+    let mut out = Vec::new();
+    'faces: for face in 0..6u8 {
+        let (mut x_lo, mut x_hi, mut y_lo, mut y_hi) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        for c in &corners {
+            let Some((x, y)) = gnomonic_on(face, *c) else {
+                continue 'faces;
+            };
+            x_lo = x_lo.min(x);
+            x_hi = x_hi.max(x);
+            y_lo = y_lo.min(y);
+            y_hi = y_hi.max(y);
+        }
+        if x_hi < -1.0 || x_lo > 1.0 || y_hi < -1.0 || y_lo > 1.0 {
+            continue;
+        }
+        let index = |g: f64| {
+            let g = g.clamp(-1.0, 1.0);
+            let a = grid_from_gnomonic(g, map_inv_denominator(g));
+            (((a + 1.0) * 0.5 * n as f64).floor() as i64).clamp(0, n - 1)
+        };
+        out.push((face, index(x_lo), index(x_hi), index(y_lo), index(y_hi)));
+    }
+    out
+}
+
+/// The candidate of cell `(i, j)` of `face`: its unit direction and its hash stream.
+fn candidate(layer_seed: u64, n: i64, face: u8, i: i64, j: i64) -> (DVec3, u64) {
+    let h = splitmix64(layer_seed ^ ((face as u64) << 58) ^ ((i as u64) << 29) ^ j as u64);
+    let u = 0.5 + JITTER * (nth(h, 0) - 0.5);
+    let v = 0.5 + JITTER * (nth(h, 1) - 0.5);
+    let gx = -1.0 + 2.0 * (i as f64 + u) / n as f64;
+    let gy = -1.0 + 2.0 * (j as f64 + v) / n as f64;
+    (
+        node_direction_from(face, gnomonic_from_grid(gx), gnomonic_from_grid(gy)),
+        h,
+    )
+}
+
+/// The chunk's own samples as a field along radial rays: the cheap prefilter of every candidate
+/// and the place of the layers that level 0 chunks alone scatter.
+struct Field<'a> {
+    samples: &'a [Voxel],
+    origin: DVec3,
+    voxel_m: f64,
+}
+
+impl Field<'_> {
+    /// Signed distance in metres at chunk local voxel coordinates `q`, trilinear between the
+    /// stored samples (local -1 to 33), clamped to the block, with its gradient in the cell.
+    fn sample(&self, q: DVec3) -> (f64, DVec3) {
+        let last = (SAMPLES_PER_AXIS - 1) as f64;
+        let s = (q + DVec3::ONE).clamp(DVec3::ZERO, DVec3::splat(last - 1.0e-9));
+        let b = s.floor();
+        let f = s - b;
+        let (x, y, z) = (b.x as usize, b.y as usize, b.z as usize);
+        let v = |dx: usize, dy: usize, dz: usize| {
+            f64::from(self.samples[Chunk::linear(x + dx, y + dy, z + dz)].distance_voxels())
+        };
+        let c = [
+            v(0, 0, 0),
+            v(1, 0, 0),
+            v(0, 1, 0),
+            v(1, 1, 0),
+            v(0, 0, 1),
+            v(1, 0, 1),
+            v(0, 1, 1),
+            v(1, 1, 1),
+        ];
+        let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+        let x00 = lerp(c[0], c[1], f.x);
+        let x10 = lerp(c[2], c[3], f.x);
+        let x01 = lerp(c[4], c[5], f.x);
+        let x11 = lerp(c[6], c[7], f.x);
+        let value = lerp(lerp(x00, x10, f.y), lerp(x01, x11, f.y), f.z);
+        let gx = lerp(
+            lerp(c[1] - c[0], c[3] - c[2], f.y),
+            lerp(c[5] - c[4], c[7] - c[6], f.y),
+            f.z,
+        );
+        let gy = lerp(x10 - x00, x11 - x01, f.z);
+        let gz = lerp(x01, x11, f.y) - lerp(x00, x10, f.y);
+        (value * self.voxel_m, DVec3::new(gx, gy, gz))
+    }
+
+    fn at(&self, q: DVec3) -> f64 {
+        self.sample(q).0
+    }
+
+    /// The distance at `t` metres from the planet centre along the unit ray `d`.
+    fn along(&self, d: DVec3, t: f64) -> f64 {
+        self.at((d * t - self.origin) / self.voxel_m)
+    }
+
+    /// The range of `t` over which the ray `t d` lies in the stored block, if it meets it.
+    fn ray(&self, d: DVec3) -> Option<(f64, f64)> {
+        let lo = self.origin - DVec3::splat(self.voxel_m);
+        let hi = self.origin + DVec3::splat(33.0 * self.voxel_m);
+        let (mut t0, mut t1) = (0.0f64, f64::MAX);
+        for a in 0..3 {
+            if d[a].abs() < 1.0e-12 {
+                if lo[a] > 0.0 || hi[a] < 0.0 {
+                    return None;
+                }
+                continue;
+            }
+            let (u, v) = (lo[a] / d[a], hi[a] / d[a]);
+            t0 = t0.max(u.min(v));
+            t1 = t1.min(u.max(v));
+        }
+        (t0 < t1).then_some((t0, t1))
+    }
+
+    /// A zero of the field along the ray within `t0` to `t1` (the one there is on ground
+    /// without overhangs), searched from `guess` (the previous candidate's, a metre away on
+    /// smooth ground) and bracketed on a global grid of steps, so the result does not depend on
+    /// the guess and two chunks whose blocks share the crossing find the same step; refined
+    /// linearly within the step, with the field's gradient as the unit normal.
+    fn crossing(
+        &self,
+        d: DVec3,
+        (t0, t1): (f64, f64),
+        (f0, f1): (f64, f64),
+        guess: Option<f64>,
+    ) -> Option<(DVec3, DVec3)> {
+        if f0 > 0.0 || f1 < 0.0 {
+            return None;
+        }
+        let step = 0.5 * self.voxel_m;
+        let guess = guess
+            .filter(|g| (t0..t1).contains(g))
+            .unwrap_or(if f1 - f0 > 1.0e-9 {
+                t0 + (t1 - t0) * (-f0 / (f1 - f0))
+            } else {
+                0.5 * (t0 + t1)
+            });
+        let (k_lo, k_hi) = ((t0 / step).ceil() as i64, (t1 / step).floor() as i64 - 1);
+        if k_lo > k_hi {
+            return None;
+        }
+        let mut k = ((guess / step).floor() as i64).clamp(k_lo, k_hi);
+        let mut bracket = None;
+        let mut fa = self.along(d, k as f64 * step);
+        for _ in 0..64 {
+            let fb = self.along(d, (k + 1) as f64 * step);
+            if fa <= 0.0 && fb > 0.0 {
+                bracket = Some((k as f64 * step, (k + 1) as f64 * step));
+                break;
+            }
+            // The field never exceeds the distance to the surface, so a jump by its value in
+            // whole steps never passes the crossing.
+            let next = if fb <= 0.0 {
+                k + 1 + (-fb / step).floor().max(0.0) as i64
+            } else {
+                k - 1 - ((fa.max(0.0) / step).floor() as i64 - 1).max(0)
+            };
+            if next < k_lo || next > k_hi {
+                break;
+            }
+            k = next;
+            fa = self.along(d, k as f64 * step);
+        }
+        let (a, b) = bracket?;
+        // Linear between the bracket's ends: a pure function of the global step and the samples.
+        let (fa, fb) = (self.along(d, a), self.along(d, b));
+        let t = a + (b - a) * (-fa / (fb - fa));
+        let g = self.sample((d * t - self.origin) / self.voxel_m).1;
+        Some((d * t, g.normalize_or(d)))
+    }
+}
+
+/// A candidate waiting for its surface.
+#[derive(Clone, Copy)]
+struct Pending {
+    dir: DVec3,
+    hash: u64,
+}
+
+/// The memos of one scatter.
+struct Memos {
+    ground: GroundMemo,
+    surface: FloraSurfaceMemo,
+}
+
+/// One layer's pass over a chunk.
+struct LayerPass {
+    layer: Layer,
+    /// A river's valley may reach the chunk, so candidates ask the river function.
+    rivers: bool,
+    /// The chunk's box widened by the exclusion margin when a smaller layer follows.
+    wide: (DVec3, DVec3),
+}
+
+/// Inputs of one chunk's scatter.
+pub(crate) struct Scatter<'a> {
+    pub(crate) sampler: &'a PlanetSampler,
+    pub(crate) flora: &'a Flora,
+    /// The chunk with its samples at its level, edits applied.
+    pub(crate) chunk: &'a Chunk,
+    pub(crate) base_voxel_m: f64,
+    pub(crate) edits: &'a [Brush],
+}
+
+/// Counters of one scatter, for the benchmark.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScatterStats {
+    /// Cells visited over every layer.
+    pub candidates: usize,
+    /// Candidates whose surface was evaluated.
+    pub evaluated: usize,
+    /// Instances emitted.
+    pub placed: usize,
+}
+
+impl Scatter<'_> {
+    /// Every instance whose place lies in the chunk's box, by layer, then face and cell order.
+    pub(crate) fn run(&self, stats: &mut ScatterStats) -> Vec<Placed> {
+        let key = self.chunk.key();
+        let params = self.flora.params();
+        let level = u32::from(key.level);
+        let active: [bool; 4] = std::array::from_fn(|l| level <= params.max_levels[l]);
+        let mut out = Vec::new();
+        if !active.iter().any(|&a| a) || params.cover <= 0.0 {
+            return out;
+        }
+        let sampler = self.sampler;
+        let rules = Rules::new(sampler, params);
+        let lo = key.origin_m(self.base_voxel_m);
+        let hi = lo + DVec3::splat(key.extent_m(self.base_voxel_m));
+        let (r_lo, r_hi) = radial_range(lo, hi);
+        // Below standing water everywhere, or colder than snow everywhere: nothing grows.
+        if let Some(level_m) = sampler.water_level_m((lo + hi) * 0.5)
+            && r_hi < rules.radius_m + level_m - 1.0
+        {
+            return out;
+        }
+        let mut memos = Memos {
+            ground: GroundMemo::new(),
+            surface: FloraSurfaceMemo::new(),
+        };
+        if let Some(bounds) = sampler.climate_bounds(lo, hi, &mut memos.ground.climate) {
+            let warmest =
+                bounds.sea_level_c.1 - rules.lapse_c_per_m * (r_lo - rules.radius_m).max(0.0);
+            if warmest < rules.snow_c {
+                return out;
+            }
+        }
+        let field = Field {
+            samples: self.chunk.samples(),
+            origin: lo,
+            voxel_m: key.voxel_size_m(self.base_voxel_m),
+        };
+        // How far the level 0 surface may lie from the chunk level's surface its samples hold:
+        // the summed level gaps (D32's estimate) and the detail steps' residual. A candidate
+        // whose surface along its ray stands farther than this outside the block is another
+        // chunk's; the samples understate radial distances (the slope factor), so the test
+        // never drops one of this chunk's.
+        let gap: f64 = (1..=key.level).map(|l| sampler.level_gap_m(l)).sum();
+        let reach = 2.0 * gap + 0.5;
+        let margin_m = MAX_EXCLUSION_M + 0.5;
+        let rivers =
+            sampler.flora_rivers_near(lo - DVec3::splat(margin_m), hi + DVec3::splat(margin_m));
+        let mut excluders: Vec<Placed> = Vec::new();
+        for layer in Layer::ALL {
+            if !active[layer as usize] {
+                continue;
+            }
+            let later = Layer::ALL[layer as usize + 1..]
+                .iter()
+                .any(|l| active[*l as usize]);
+            let margin = if later { MAX_EXCLUSION_M + 0.5 } else { 0.0 };
+            let pass = LayerPass {
+                layer,
+                rivers,
+                wide: (lo - DVec3::splat(margin), hi + DVec3::splat(margin)),
+            };
+            // Layers that level 0 chunks alone scatter stand on the samples themselves: the
+            // drawn surface with its edits.
+            let single = params.max_levels[layer as usize] == 0;
+            let n = cells(rules.radius_m, params.spacing_m[layer as usize]);
+            let layer_seed = derive_seed64(sampler.seed(), STREAM_SCATTER + layer as u64);
+            let near_lo = pass.wide.0 - DVec3::splat(reach);
+            let near_hi = pass.wide.1 + DVec3::splat(reach);
+            let mut batch: Vec<Pending> = Vec::with_capacity(LANES);
+            let mut placed: Vec<Placed> = Vec::new();
+            let mut last_radius: Option<f64> = None;
+            for (face, i_lo, i_hi, j_lo, j_hi) in cell_ranges(pass.wide.0, pass.wide.1, n) {
+                for j in j_lo..=j_hi {
+                    for i in i_lo..=i_hi {
+                        stats.candidates += 1;
+                        let (dir, hash) = candidate(layer_seed, n, face, i, j);
+                        if nth(hash, 2) >= params.cover * max_density(layer) {
+                            continue;
+                        }
+                        match field.ray(dir) {
+                            Some((t0, t1)) => {
+                                let (f0, f1) = (field.along(dir, t0), field.along(dir, t1));
+                                if f0 > reach || f1 < -reach {
+                                    continue;
+                                }
+                                if single {
+                                    stats.evaluated += 1;
+                                    let Some((p, normal)) =
+                                        field.crossing(dir, (t0, t1), (f0, f1), last_radius)
+                                    else {
+                                        continue;
+                                    };
+                                    last_radius = Some(p.length());
+                                    let surface = FloraSurface {
+                                        p,
+                                        slope: slope_of(normal, p),
+                                        normal,
+                                    };
+                                    let c = Pending { dir, hash };
+                                    if let Some(p) = self.accept(
+                                        &rules,
+                                        &pass,
+                                        &c,
+                                        &surface,
+                                        &excluders,
+                                        &mut memos.ground,
+                                    ) {
+                                        placed.push(p);
+                                    }
+                                    continue;
+                                }
+                            }
+                            None => {
+                                // The ray misses the block: a candidate of the margin, which only
+                                // keeps the smaller layers away.
+                                if single || margin == 0.0 {
+                                    continue;
+                                }
+                                let near = dir
+                                    * sampler.flora_level_radius_m(
+                                        key.level,
+                                        dir,
+                                        &mut memos.surface,
+                                    );
+                                if !inside(near, near_lo, near_hi) {
+                                    continue;
+                                }
+                            }
+                        }
+                        batch.push(Pending { dir, hash });
+                        if batch.len() == LANES {
+                            self.flush(
+                                &rules,
+                                &pass,
+                                &mut batch,
+                                &excluders,
+                                &mut memos,
+                                &mut placed,
+                                stats,
+                            );
+                        }
+                    }
+                }
+            }
+            self.flush(
+                &rules,
+                &pass,
+                &mut batch,
+                &excluders,
+                &mut memos,
+                &mut placed,
+                stats,
+            );
+            for p in placed {
+                if inside(p.p, lo, hi) {
+                    out.push(p);
+                }
+                if later {
+                    excluders.push(p);
+                }
+            }
+            excluders.sort_by(|a, b| a.p.x.total_cmp(&b.p.x));
+        }
+        stats.placed += out.len();
+        out
+    }
+
+    /// Evaluates the level 0 surface of a batch of candidates directly and keeps those that
+    /// grow.
+    #[allow(clippy::too_many_arguments)]
+    fn flush(
+        &self,
+        rules: &Rules,
+        pass: &LayerPass,
+        batch: &mut Vec<Pending>,
+        excluders: &[Placed],
+        memos: &mut Memos,
+        placed: &mut Vec<Placed>,
+        stats: &mut ScatterStats,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let mut dirs = [batch[0].dir; LANES];
+        for (l, c) in batch.iter().enumerate() {
+            dirs[l] = c.dir;
+        }
+        let surfaces = self.sampler.flora_surface_lanes(&dirs, &mut memos.surface);
+        stats.evaluated += batch.len();
+        for (c, s) in batch.iter().zip(surfaces.iter()) {
+            if let Some(p) = self.accept(rules, pass, c, s, excluders, &mut memos.ground) {
+                placed.push(p);
+            }
+        }
+        batch.clear();
+    }
+
+    /// The candidate `c` with its surface `s` if it grows there: the density, the river, the
+    /// edits and the larger layers' exclusion (`excluders` sorted by x), within the pass's
+    /// widened box.
+    fn accept(
+        &self,
+        rules: &Rules,
+        pass: &LayerPass,
+        c: &Pending,
+        s: &FloraSurface,
+        excluders: &[Placed],
+        memo: &mut GroundMemo,
+    ) -> Option<Placed> {
+        let layer = pass.layer;
+        if !inside(s.p, pass.wide.0, pass.wide.1) {
+            return None;
+        }
+        let normal = (layer != Layer::Ground).then_some(s.normal);
+        let site = rules.site(self.sampler, s.p, s.slope, normal, memo);
+        let roll = nth(c.hash, 2);
+        let density = match layer {
+            Layer::Tree => rules.tree_density(&site),
+            Layer::Boulder => rules.boulder_density(&site),
+            Layer::Shrub => rules.shrub_density(&site),
+            Layer::Ground => rules.ground_density(&site),
+        };
+        if roll >= density {
+            return None;
+        }
+        let own_m = match layer {
+            Layer::Tree => 0.4,
+            Layer::Boulder => 0.8,
+            Layer::Shrub => 0.4,
+            Layer::Ground => 0.12,
+        };
+        let from = excluders.partition_point(|e| e.p.x < s.p.x - MAX_EXCLUSION_M - own_m);
+        if excluders[from..]
+            .iter()
+            .take_while(|e| e.p.x <= s.p.x + MAX_EXCLUSION_M + own_m)
+            .any(|e| {
+                let reach = e.exclusion_m + own_m;
+                (e.p - s.p).length_squared() < reach * reach
+            })
+        {
+            return None;
+        }
+        if self.edits.iter().any(|b| b.signed_distance_m(s.p) < 1.0) {
+            return None;
+        }
+        let clearance = if layer == Layer::Tree {
+            2.0 * RIVER_CLEARANCE_M
+        } else {
+            RIVER_CLEARANCE_M
+        };
+        if pass.rivers
+            && let Some(river) = self.sampler.river_at(c.dir)
+            && site.altitude_m - river.surface_m < clearance
+        {
+            return None;
+        }
+        let flora = self.flora;
+        let variants = flora.params().variants as usize;
+        let variant = ((nth(c.hash, 4) * variants as f64) as usize).min(variants - 1);
+        let (species, kind, scale) = match layer {
+            Layer::Tree => {
+                if site.ground == Ground::Sand {
+                    (Species::Cactus, 0, 0.8 + 0.4 * nth(c.hash, 5))
+                } else {
+                    let (conifer, acacia) = rules.tree_shares(&site);
+                    let pick = nth(c.hash, 3);
+                    let species = if pick < conifer {
+                        Species::Conifer
+                    } else if pick < conifer + (1.0 - conifer) * acacia {
+                        Species::Acacia
+                    } else {
+                        Species::Broadleaf
+                    };
+                    // Trees shrink towards the tree line (krummholz).
+                    let line = rules.tree_line(&site);
+                    (
+                        species,
+                        0,
+                        (0.85 + 0.3 * nth(c.hash, 5)) * (0.45 + 0.55 * line),
+                    )
+                }
+            }
+            Layer::Boulder => (Species::Boulder, 0, 0.6 + 0.9 * nth(c.hash, 5)),
+            Layer::Shrub => (Species::Shrub, 0, 0.75 + 0.5 * nth(c.hash, 5)),
+            Layer::Ground => {
+                let kind = match site.ground {
+                    Ground::Grass(k) => usize::from(k),
+                    _ => 0,
+                };
+                // Flowers in clumps of one colour, in mild meadows.
+                let clump = value_noise(flora.clump_seed(), site.p / 11.0);
+                let meadow = smoothstep(4.0, 9.0, site.temperature_c)
+                    * (1.0 - smoothstep(24.0, 28.0, site.temperature_c))
+                    * smoothstep(0.3, 0.45, site.moisture)
+                    * (1.0 - smoothstep(0.85, 0.95, site.moisture))
+                    * f64::from(u8::from(kind != 2));
+                if nth(c.hash, 6) < 0.35 * meadow * smoothstep(0.25, 0.6, clump) {
+                    let colour = splitmix64(flora.clump_seed() ^ cell_of(site.p, 9.0));
+                    (
+                        Species::Flower,
+                        (colour % 4) as usize,
+                        0.8 + 0.4 * nth(c.hash, 5),
+                    )
+                } else {
+                    (Species::Grass, kind, 0.75 + 0.5 * nth(c.hash, 5))
+                }
+            }
+        };
+        let model = flora.model_index(species, kind, variant);
+        let scale_q = (scale * INSTANCE_SCALE_UNITS).round().clamp(1.0, 255.0) as u8;
+        let radius =
+            flora.models()[usize::from(model)].radius_m * f64::from(scale_q) / INSTANCE_SCALE_UNITS;
+        let exclusion_m = match layer {
+            Layer::Tree => 0.6 * f64::from(scale_q) / INSTANCE_SCALE_UNITS,
+            Layer::Boulder => (0.7 * radius).min(MAX_EXCLUSION_M),
+            Layer::Shrub => (0.5 * radius).min(MAX_EXCLUSION_M),
+            Layer::Ground => 0.0,
+        };
+        Some(Placed {
+            p: s.p,
+            layer,
+            model,
+            yaw: (nth(c.hash, 7) * 256.0) as u8,
+            scale: scale_q,
+            moisture: (site.moisture * f64::from(MAX_INSTANCE_MOISTURE)).round() as u8,
+            warmth: warmth_class(site.temperature_c),
+            jitter: (nth(c.hash, 8) * 4.0) as u8,
+            exclusion_m,
+        })
+    }
+}
+
+/// The largest density of a layer at cover 1, for the early out on the candidate's roll.
+fn max_density(layer: Layer) -> f64 {
+    match layer {
+        Layer::Tree => 1.0,
+        Layer::Boulder => 0.9,
+        Layer::Shrub => 0.45,
+        Layer::Ground => 0.85,
+    }
+}
+
+/// A hash key of the cell of `size_m` holding `p`.
+fn cell_of(p: DVec3, size_m: f64) -> u64 {
+    let c = (p / size_m).floor();
+    (c.x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (c.y as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ (c.z as i64 as u64).wrapping_mul(0x1656_67B1_9E37_79F9)
+}
+
+/// True when `p` lies in the half open box `lo` to `hi`.
+#[inline]
+fn inside(p: DVec3, lo: DVec3, hi: DVec3) -> bool {
+    p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x < hi.x && p.y < hi.y && p.z < hi.z
+}
+
+/// Rise over run of a surface with unit `normal` at body fixed `p`.
+fn slope_of(normal: DVec3, p: DVec3) -> f64 {
+    let cos = normal.dot(p.normalize());
+    if cos > 1.0e-6 {
+        (1.0 - cos * cos).max(0.0).sqrt() / cos
+    } else {
+        f64::MAX
+    }
+}
+
+/// Smallest and largest distance from the centre over the box.
+fn radial_range(lo: DVec3, hi: DVec3) -> (f64, f64) {
+    let near = DVec3::ZERO.clamp(lo, hi).length();
+    let far = lo.abs().max(hi.abs()).length();
+    (near, far)
+}
+
+/// Packs placed instances into the chunk local format of `key`.
+pub(crate) fn pack(key: ChunkKey, base_voxel_m: f64, placed: &[Placed]) -> Vec<PackedInstance> {
+    let origin = key.origin_m(base_voxel_m);
+    let unit = key.voxel_size_m(base_voxel_m) / INSTANCE_UNITS_PER_VOXEL;
+    placed
+        .iter()
+        .map(|p| {
+            let local = (p.p - origin) / unit;
+            let q = |v: f64| v.floor().clamp(0.0, 65535.0) as u16;
+            PackedInstance::new(InstanceFields {
+                position: [q(local.x), q(local.y), q(local.z)],
+                model: p.model,
+                yaw: p.yaw,
+                scale: p.scale,
+                moisture: p.moisture,
+                warmth: p.warmth,
+                jitter: p.jitter,
+            })
+        })
+        .collect()
+}

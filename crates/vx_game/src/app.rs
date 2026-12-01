@@ -136,6 +136,9 @@ struct Startup {
     rivers: Receiver<RiverWater>,
     /// `--river-walk`: the river beside the spawn, whose bank `spawn_dir` stands on.
     river_walk: Option<RiverWalk>,
+    /// The vegetation's models and scatter rules (D59), and the models packed for the GPU.
+    flora: Arc<vx_worldgen::Flora>,
+    vegetation_models: vx_render::PreparedVegetationModels,
     load_ms: f64,
 }
 
@@ -178,6 +181,7 @@ struct BenchPeaks {
     gpu_terrain_ms_sum: f64,
     gpu_sky_ms_sum: f64,
     gpu_river_depth_ms_sum: f64,
+    gpu_vegetation_cull_ms_sum: f64,
     gpu_cull_ms_sum: f64,
     gpu_shadow_ms_sum: f64,
     gpu_ao_ms_sum: f64,
@@ -442,6 +446,7 @@ impl Running {
             },
         )?;
         renderer.set_ao_enabled(!args.no_ao);
+        renderer.set_vegetation_enabled(!args.no_vegetation);
         if args.full_res_lighting {
             renderer.force_full_res_lighting();
         }
@@ -890,6 +895,7 @@ impl Running {
                     let river_depth = t.river_depth_ms();
                     let sky_and_post = t.sky_and_post_ms();
                     p.gpu_river_depth_ms_sum += river_depth;
+                    p.gpu_vegetation_cull_ms_sum += t.vegetation_cull_ms();
                     p.gpu_cull_ms_sum += t.cull_ms();
                     p.gpu_shadow_ms_sum += t.shadow_ms();
                     p.gpu_ao_ms_sum += t.ao_ms();
@@ -1353,6 +1359,8 @@ impl Running {
                     );
                     self.renderer.set_material_textures(&startup.textures);
                     self.renderer.set_star_catalogue(&startup.stars);
+                    self.renderer
+                        .set_vegetation_models(&startup.vegetation_models);
                     let stats = &startup.atlas_stats;
                     self.atlas_stats = Some(format!(
                         "atlas {} cells, {} in {:.0} ms: land {:.0} %, {} continents, {} rivers, {} lakes, {:.0} to {:.0} m",
@@ -1424,6 +1432,7 @@ impl Running {
             spawn_dir,
             rivers,
             river_walk,
+            flora,
             ..
         } = startup;
         let planet = system.planet.params;
@@ -1438,6 +1447,12 @@ impl Running {
             }
             self.sky = Some(sky);
         }
+        self.renderer
+            .set_vegetation_params(&crate::vegetation::params(
+                &config,
+                &config.lighting,
+                &planet.flora,
+            ));
         if let Some(mut old) = self.world.take() {
             if old.config_matches(&config) && old.planet_matches(&planet) {
                 // Lighting and atmosphere edits change only how the world is drawn.
@@ -1467,6 +1482,7 @@ impl Running {
         self.renderer.set_surface_params(&config.lighting);
         self.renderer.set_water_level_map(&water_map);
         let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);
+        world.set_flora(flora);
         if !self.camera_placed {
             self.place_camera(&mut world, spawn_dir);
         }
@@ -1582,6 +1598,22 @@ impl Running {
             cull: self.renderer.cull_stats(),
             budgets: self.budget_uses(self.samples.mean_cpu_ms()),
             atlas: self.atlas_stats.clone(),
+            vegetation: Some({
+                let v = self.renderer.vegetation_stats();
+                let w = self.world.as_ref().map(|w| w.stats());
+                format!(
+                    "vegetation: {} of {} k instances in {} batches, {} drawn ({:.2} M triangles, {} frames old), scatter {:.2} ms (max {:.2}), {} uploads refused",
+                    v.instances / 1000,
+                    v.instance_capacity / 1000,
+                    v.batches,
+                    v.drawn_instances,
+                    v.drawn_triangles as f64 / 1.0e6,
+                    v.frames_old,
+                    w.map_or(0.0, |s| s.last_scatter_ms),
+                    w.map_or(0.0, |s| s.scatter_ms_max),
+                    w.map_or(0, |s| s.instance_upload_failures),
+                )
+            }),
             rivers: Some(format!(
                 "rivers: {} of {} tiles resident, {} drawn, {} vertices{}",
                 self.rivers.resident_count(),
@@ -1886,6 +1918,24 @@ impl Running {
         );
         println!("{line}");
         println!("{}", self.shadow_bench.report());
+        let vegetation = self.renderer.vegetation_stats();
+        println!(
+            "BENCH-VEGETATION no_vegetation={} drawn_instances={} drawn_triangles={} \
+             resident_instances={} batches={} draws_per_view={} gpu_vegetation_mb={:.1} \
+             gpu_vegetation_cull_ms_mean={:.3} scatter_ms_last={:.3} scatter_ms_max={:.3} \
+             instance_upload_failures={}",
+            args.no_vegetation,
+            vegetation.drawn_instances,
+            vegetation.drawn_triangles,
+            vegetation.instances,
+            vegetation.batches,
+            vegetation.draws,
+            memory.vegetation_bytes as f64 / 1.0e6,
+            gpu_mean(self.peaks.gpu_vegetation_cull_ms_sum),
+            stats.as_ref().map_or(0.0, |s| s.last_scatter_ms),
+            stats.as_ref().map_or(0.0, |s| s.scatter_ms_max),
+            stats.as_ref().map_or(0, |s| s.instance_upload_failures),
+        );
     }
 }
 
@@ -2006,6 +2056,9 @@ fn spawn_startup(
                     }
                 }
                 stages.mark("spawn");
+                let flora = Arc::new(vx_worldgen::Flora::new(config.seed, &params.flora));
+                let vegetation_models = crate::vegetation::prepare_models(&flora)?;
+                stages.mark("flora");
                 tracing::info!("startup stages: {}", stages.report());
                 let (tiles_tx, tiles_rx) = channel();
                 let rivers = (Arc::clone(&atlas), params, config.seed, tiles_tx);
@@ -2022,6 +2075,8 @@ fn spawn_startup(
                     spawn_dir,
                     rivers: tiles_rx,
                     river_walk,
+                    flora,
+                    vegetation_models,
                     load_ms: start.elapsed().as_secs_f64() * 1.0e3,
                 };
                 Ok((startup, rivers))

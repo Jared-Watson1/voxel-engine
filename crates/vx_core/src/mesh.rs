@@ -11,9 +11,11 @@
 //!   weight in bits `16 + 4i` to `16 + 4i + 3`. Ids are 0 to 15, weights 0 to 15; the shader
 //!   normalises the weights. Slot 0 is the dominant material.
 //! - word 3: chunk slot (index into the GPU chunk table, patched by the renderer at upload) in bits
-//!   0 to 15; flags in bits 16 to 23 ([`FLAG_TRANSITION_FULL_RES`] in bit 16, the rest zero); the
-//!   ground tint in bits 24 to 31: the ground moisture in bits 24 to 29 (0 to 63, D58) and the
-//!   warmth class in bits 30 and 31 (0 cold to 3 hot). Set at mesh time by the biome blend in
+//!   0 to 15; flags in bits 16 to 19 ([`FLAG_TRANSITION_FULL_RES`] in bit 16, the rest zero); the
+//!   far canopy cover in bits 20 to 23 (0 to [`MAX_CANOPY`], D59, set by the vegetation's pass
+//!   over a finished mesh in `vx_worldgen::flora`); the ground tint in bits 24 to 31: the ground
+//!   moisture in bits 24 to 29 (0 to 63, D58) and the warmth class in bits 30 and 31 (0 cold to
+//!   3 hot). The tint is set at mesh time by the biome blend in
 //!   `vx_worldgen` from the vertex's world position, so a vertex shared by two chunks carries the
 //!   same bits; 0 on a vertex the blend has not seen.
 //!
@@ -39,8 +41,12 @@ pub const MAX_MATERIAL_WEIGHT: u8 = 15;
 pub const MATERIAL_SLOTS: usize = 4;
 /// Word 3 flag: a transition cell vertex on the full resolution face, which never moves (D22).
 pub const FLAG_TRANSITION_FULL_RES: u16 = 1;
-/// Mask of the flag bits in the high half of word 3 (bits 16 to 23).
-pub const FLAGS_MASK: u32 = 0xFF;
+/// Mask of the flag bits in the high half of word 3 (bits 16 to 19).
+pub const FLAGS_MASK: u32 = 0xF;
+/// First bit of the far canopy cover in word 3 (D59), above the flags.
+pub const CANOPY_SHIFT: u32 = 20;
+/// Largest canopy cover the vertex can carry (4 bits).
+pub const MAX_CANOPY: u8 = 15;
 /// First bit of the ground tint in word 3 (D58).
 pub const GROUND_TINT_SHIFT: u32 = 24;
 /// Largest ground moisture the vertex can carry (6 bits).
@@ -131,16 +137,28 @@ impl PackedVertex {
         self
     }
 
-    /// Flag bits, such as [`FLAG_TRANSITION_FULL_RES`] (8 bits).
+    /// Flag bits, such as [`FLAG_TRANSITION_FULL_RES`] (4 bits).
     pub fn flags(self) -> u16 {
         ((self.words[3] >> 16) & FLAGS_MASK) as u16
     }
 
-    /// Returns the vertex with its flags set (the low 8 bits of `flags`) and the chunk slot and
-    /// the ground tint untouched.
+    /// Returns the vertex with its flags set (the low 4 bits of `flags`) and the chunk slot, the
+    /// canopy cover and the ground tint untouched.
     pub fn with_flags(mut self, flags: u16) -> Self {
         self.words[3] =
             (self.words[3] & !(FLAGS_MASK << 16)) | ((u32::from(flags) & FLAGS_MASK) << 16);
+        self
+    }
+
+    /// Far canopy cover, 0 to [`MAX_CANOPY`] (D59).
+    pub fn canopy(self) -> u8 {
+        ((self.words[3] >> CANOPY_SHIFT) & 0xF) as u8
+    }
+
+    /// Returns the vertex with its canopy cover set (saturating) and the rest untouched.
+    pub fn with_canopy(mut self, canopy: u8) -> Self {
+        self.words[3] = (self.words[3] & !(0xF << CANOPY_SHIFT))
+            | (u32::from(canopy.min(MAX_CANOPY)) << CANOPY_SHIFT);
         self
     }
 
@@ -346,6 +364,25 @@ mod tests {
         let bytes: &[u8] = bytemuck::bytes_of(&v);
         assert_eq!(bytes.len(), 16);
         assert_eq!(bytes[0..4], 1u32.to_ne_bytes());
+    }
+
+    #[test]
+    fn the_canopy_round_trips_beside_the_slot_the_flags_and_the_tint() {
+        let base = PackedVertex::default()
+            .with_chunk_slot(0xBEEF)
+            .with_flags(FLAG_TRANSITION_FULL_RES)
+            .with_ground_tint(41, 2);
+        for canopy in 0..=MAX_CANOPY {
+            let v = base.with_canopy(canopy);
+            assert_eq!(v.canopy(), canopy);
+            assert_eq!(v.chunk_slot(), 0xBEEF);
+            assert_eq!(v.flags(), FLAG_TRANSITION_FULL_RES);
+            assert_eq!(v.with_flags(0).canopy(), canopy);
+            assert_eq!(v.with_flags(0xFFFF).canopy(), canopy);
+            assert_eq!((v.ground_moisture(), v.ground_warmth()), (41, 2));
+            assert_eq!(v.with_canopy(0), base);
+        }
+        assert_eq!(base.with_canopy(99).canopy(), MAX_CANOPY);
     }
 
     #[test]

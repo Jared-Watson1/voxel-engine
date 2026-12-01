@@ -1,0 +1,286 @@
+// Instance culling of the vegetation (D59): every resident instance is tested against each view
+// of the frame (the main view and the near shadow cascades), given the level of detail its
+// distance from the camera picks, and appended to that view's list of its model level, so one
+// indexed indirect draw per model level and view draws them all. Four dispatches in one compute
+// pass: `reset` clears the counters, `count` counts each draw's instances, `prefix` gives each
+// draw its region and writes its indirect arguments, `write` fills the regions. `count` and
+// `write` run the same test, so their decisions agree. Units are metres; positions are relative
+// to the camera, built from the batch's offset from the render origin (D4, D23).
+//
+// `Frame` repeats the definition in `terrain.wgsl`; `Params`, `View`, `Batch`, `Model`, `Draw`
+// and `Args` match `CullParams`, `ViewEntry`, `BatchEntry`, `ModelEntry`, `DrawEntry` and
+// `wgpu::util::DrawIndexedIndirectArgs` in `crates/vx_render/src/vegetation.rs`; `Instance`
+// matches `vx_core::flora::PackedInstance` (engineering rule 9).
+
+struct Frame {
+    view_proj: mat4x4<f32>,
+    planes: array<vec4<f32>, 6>,
+    camera_offset_m: vec4<f32>,
+    // xyz: planet centre relative to the camera.
+    planet: vec4<f32>,
+    slot_count: u32,
+    zero: u32,
+    pad0: u32,
+    pad1: u32,
+};
+
+struct Params {
+    // Draw distance of each layer (trees, boulders, shrubs, ground plants).
+    range_m: vec4<f32>,
+    // x: distance of the first coarser level for a voxel share of 1. y: share of the tree range
+    // from which trees thin out. z: share of the trees kept at the range. w: share of each
+    // layer's range over which its instances shrink away at the end.
+    lod: vec4<f32>,
+    view_count: u32,
+    draw_count: u32,
+    batch_count: u32,
+    // Index of the first write cursor in `counters`.
+    counter_stride: u32,
+};
+
+struct View {
+    // Inside positive; the sixth plane always passes for the main view (far plane at infinity).
+    planes: array<vec4<f32>, 6>,
+    // x: first instance of the view's region in the visible list. y: instances the region holds.
+    // z: 1 to leave out the ground plants (shadow views). w: 0.
+    region: vec4<u32>,
+};
+
+struct Batch {
+    // Origin of the owning chunk relative to the render origin.
+    offset_m: vec3<f32>,
+    // Metres per unit of the instances' chunk local positions.
+    unit_m: f32,
+    // Bounding sphere of the batch's instances, centre relative to the chunk origin.
+    centre_m: vec3<f32>,
+    radius_m: f32,
+    first: u32,
+    count: u32,
+    // Bit 0: visible.
+    flags: u32,
+    pad: u32,
+};
+
+struct Instance {
+    w0: u32,
+    w1: u32,
+    w2: u32,
+};
+
+struct Model {
+    // Bounding sphere radius about the point half way up, metres at scale 1.
+    radius_m: f32,
+    height_m: f32,
+    // The level of detail distances' factor (half for the half voxel ground plants).
+    lod_scale: f32,
+    layer: u32,
+    first_draw: u32,
+    lods: u32,
+    pad0: u32,
+    pad1: u32,
+};
+
+struct Draw {
+    first_index: u32,
+    index_count: u32,
+    base_vertex: i32,
+    model: u32,
+};
+
+struct Args {
+    index_count: u32,
+    instance_count: u32,
+    first_index: u32,
+    base_vertex: i32,
+    first_instance: u32,
+};
+
+// A visible instance: its position relative to the camera, and the model (bits 0 to 7), yaw
+// (8 to 15), tint (16 to 23) and scale in 1/64 (24 to 31).
+struct Visible {
+    position_m: vec3<f32>,
+    packed: u32,
+};
+
+// vegetation.rs MAX_VIEWS: the main view and one per shadow cascade.
+const MAX_VIEWS: u32 = 5u;
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(0) @binding(1) var<uniform> params: Params;
+@group(0) @binding(2) var<uniform> views: array<View, MAX_VIEWS>;
+@group(0) @binding(3) var<storage, read> batches: array<Batch>;
+@group(0) @binding(4) var<storage, read> instances: array<Instance>;
+@group(0) @binding(5) var<storage, read> models: array<Model>;
+@group(0) @binding(6) var<storage, read> draws: array<Draw>;
+// Per view and draw: the instance count, then from `counter_stride` on the write cursor.
+@group(0) @binding(7) var<storage, read_write> counters: array<atomic<u32>>;
+@group(0) @binding(8) var<storage, read_write> bases: array<u32>;
+@group(0) @binding(9) var<storage, read_write> args: array<Args>;
+@group(0) @binding(10) var<storage, read_write> visible: array<Visible>;
+
+const WORKGROUP: u32 = 64u;
+const INSTANCE_UNIT_SCALE: f32 = 64.0;
+const GROUND_LAYER: u32 = 3u;
+const TREE_LAYER: u32 = 0u;
+
+fn sphere_visible(view: u32, centre: vec3<f32>, radius: f32) -> bool {
+    for (var i = 0u; i < 6u; i++) {
+        let p = views[view].planes[i];
+        if dot(p.xyz, centre) + p.w < -radius {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn hash(x: u32) -> u32 {
+    var h = x * 0x9e3779b1u;
+    h = (h ^ (h >> 16u)) * 0x85ebca6bu;
+    h = (h ^ (h >> 13u)) * 0xc2b2ae35u;
+    return h ^ (h >> 16u);
+}
+
+struct Decision {
+    keep: bool,
+    draw: u32,
+    record: Visible,
+};
+
+// The test `count` and `write` share: the instance's place, range, thinning, level and frustum.
+fn decide(view: u32, batch: Batch, index: u32) -> Decision {
+    var out: Decision;
+    out.keep = false;
+    let inst = instances[index];
+    let local = vec3<f32>(f32(inst.w0 & 0xffffu), f32(inst.w0 >> 16u), f32(inst.w1 & 0xffffu));
+    let position = batch.offset_m + local * batch.unit_m - frame.camera_offset_m.xyz;
+    let model_index = inst.w2 & 0xffu;
+    let model = models[model_index];
+    if views[view].region.z != 0u && model.layer == GROUND_LAYER {
+        return out;
+    }
+    let range = params.range_m[min(model.layer, 3u)];
+    let d = length(position);
+    if d >= range {
+        return out;
+    }
+    var scale = f32((inst.w2 >> 16u) & 0xffu) / INSTANCE_UNIT_SCALE;
+    if model.layer == TREE_LAYER {
+        // Far trees thin out, the kept ones grow to keep the cover (the canopy tint fills in).
+        let keep = mix(1.0, params.lod.z, smoothstep(params.lod.y, 1.0, d / range));
+        let roll = f32(hash(inst.w0 ^ hash(inst.w1 ^ (inst.w2 << 1u))) >> 8u) / 16777216.0;
+        if roll >= keep {
+            return out;
+        }
+        scale = scale * inverseSqrt(keep);
+    }
+    scale = scale * (1.0 - smoothstep(1.0 - params.lod.w, 1.0, d / range));
+    if scale <= 0.0 {
+        return out;
+    }
+    let up = normalize(position - frame.planet.xyz);
+    let centre = position + up * (0.5 * model.height_m * scale);
+    if !sphere_visible(view, centre, model.radius_m * scale) {
+        return out;
+    }
+    let first = params.lod.x * model.lod_scale;
+    var lod = 0u;
+    if d > first {
+        lod = min(u32(floor(log2(d / first))) + 1u, model.lods - 1u);
+    }
+    out.keep = true;
+    out.draw = model.first_draw + lod;
+    let scale_units = u32(clamp(round(scale * INSTANCE_UNIT_SCALE), 1.0, 255.0));
+    out.record.position_m = position;
+    out.record.packed = model_index | (inst.w2 & 0xff00u) | ((inst.w2 >> 8u) & 0xff0000u)
+        | (scale_units << 24u);
+    return out;
+}
+
+@compute @workgroup_size(64)
+fn reset(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if i < params.view_count * params.draw_count {
+        atomicStore(&counters[i], 0u);
+        atomicStore(&counters[params.counter_stride + i], 0u);
+    }
+}
+
+fn batch_in_view(view: u32, batch: Batch) -> bool {
+    if (batch.flags & 1u) == 0u || batch.count == 0u {
+        return false;
+    }
+    let centre = batch.offset_m + batch.centre_m - frame.camera_offset_m.xyz;
+    let r = params.range_m;
+    if length(centre) - batch.radius_m > max(max(r.x, r.y), max(r.z, r.w)) {
+        return false;
+    }
+    return sphere_visible(view, centre, batch.radius_m);
+}
+
+// One workgroup per batch slot (x) and view (y).
+@compute @workgroup_size(64)
+fn count(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let view = group.y;
+    if group.x >= params.batch_count || view >= params.view_count {
+        return;
+    }
+    let batch = batches[group.x];
+    if !batch_in_view(view, batch) {
+        return;
+    }
+    for (var i = lane; i < batch.count; i += WORKGROUP) {
+        let d = decide(view, batch, batch.first + i);
+        if d.keep {
+            atomicAdd(&counters[view * params.draw_count + d.draw], 1u);
+        }
+    }
+}
+
+// One workgroup per view; the first lane gives each draw its region in draw order.
+@compute @workgroup_size(64)
+fn prefix(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let view = group.x;
+    if lane != 0u || view >= params.view_count {
+        return;
+    }
+    let start = views[view].region.x;
+    let size = views[view].region.y;
+    var used = 0u;
+    for (var k = 0u; k < params.draw_count; k++) {
+        let slot = view * params.draw_count + k;
+        let n = min(atomicLoad(&counters[slot]), size - used);
+        bases[slot] = start + used;
+        let draw = draws[k];
+        var a: Args;
+        a.index_count = draw.index_count;
+        a.instance_count = n;
+        a.first_index = draw.first_index;
+        a.base_vertex = draw.base_vertex;
+        a.first_instance = 0u;
+        args[slot] = a;
+        used += n;
+    }
+}
+
+// The same workgroups as `count`; each kept instance takes the next place of its draw's region.
+@compute @workgroup_size(64)
+fn write(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let view = group.y;
+    if group.x >= params.batch_count || view >= params.view_count {
+        return;
+    }
+    let batch = batches[group.x];
+    if !batch_in_view(view, batch) {
+        return;
+    }
+    for (var i = lane; i < batch.count; i += WORKGROUP) {
+        let d = decide(view, batch, batch.first + i);
+        if d.keep {
+            let slot = view * params.draw_count + d.draw;
+            let place = atomicAdd(&counters[params.counter_stride + slot], 1u);
+            if place < args[slot].instance_count {
+                visible[bases[slot] + place] = d.record;
+            }
+        }
+    }
+}

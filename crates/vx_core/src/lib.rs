@@ -7,6 +7,7 @@ pub mod budget;
 /// World, lighting, planet, atlas, terrain and atmosphere parameters (D11) with their supported
 /// ranges.
 pub mod config;
+pub mod flora;
 /// Explicit frames and f64 positions (D4).
 pub mod frame;
 pub mod job;
@@ -21,9 +22,10 @@ pub mod watch;
 
 pub use budget::{BudgetMonitor, BudgetUse, Budgets};
 pub use config::{
-    AtlasParams, AtmosphereParams, CHUNK_SIZE, ConfigError, LightingParams, PhysicalAtmosphere,
-    PlanetParams, TerrainParams, WorldConfig,
+    AtlasParams, AtmosphereParams, CHUNK_SIZE, ConfigError, FloraParams, LightingParams,
+    PhysicalAtmosphere, PlanetParams, TerrainParams, WorldConfig,
 };
+pub use flora::{InstanceFields, ModelVertex, PackedInstance};
 pub use frame::{Frame, WorldPos, camera_relative};
 pub use job::{CancelToken, JobSystem, Priority, Stage, StageStats};
 pub use mesh::{PackedVertex, VertexAttributes};

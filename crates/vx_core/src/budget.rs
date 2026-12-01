@@ -47,6 +47,16 @@ impl Budgets {
     /// GPU time of the river depth pass, the river strips drawn depth only for the water (D33,
     /// D46; estimated 0.05 ms).
     pub const RIVER_DEPTH_MS: f64 = 0.1;
+    /// GPU time of the vegetation at 1080p (D59): the instances draw after the terrain inside
+    /// the G-buffer pass and inside the near shadow cascades' depth passes (a pass of their own
+    /// would reload and store the G-buffer, about 2 ms on the M1), so their share is measured as
+    /// the difference of an A/B with `--no-vegetation`, plus the instance cull, which is timed as
+    /// its own compute pass. Proposed by the M4.6 work order for the G-buffer and shadow share.
+    pub const VEGETATION_MS: f64 = 1.0;
+    /// GPU bytes of the vegetation (D59): the model pool, the instance pool and its batch table,
+    /// the visible lists of the main view and the near cascades and the draw arguments.
+    /// Proposed by the M4.6 work order.
+    pub const GPU_VEGETATION_BYTES: usize = 48_000_000;
     /// Generate plus mesh of one 32^3 chunk on one worker.
     pub const CHUNK_GENERATE_MESH_MS: f64 = 4.0;
     /// Compressed voxel data resident in RAM, apron included: 1.5 GB (decimal, as in the design
