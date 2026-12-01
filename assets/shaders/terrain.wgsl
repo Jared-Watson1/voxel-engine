@@ -65,6 +65,10 @@ struct Materials {
     // LightingParams::detail_normal_strength: weight of the bump the cavity adds to the normal
     // (D49); 0 skips it.
     detail_normal: f32,
+    // Camera distances over which the far canopy tint fades in (D59): from where the trees thin
+    // out to the end of their range.
+    canopy_from_m: f32,
+    canopy_full_m: f32,
 };
 
 // RGB: albedo. A: openness, 1 on open surface and lower in the small scale hollows the
@@ -96,6 +100,24 @@ const VARIATION_PHASE_UNIT_M: f32 = 30000.0 / 2097152.0;
 // bits (30): the moisture in bits 24 to 29 and the warmth in bits 30 and 31 of word 3.
 const GROUND_MOISTURE_SHIFT: u32 = 24u;
 const GROUND_WARMTH_SHIFT: u32 = 30u;
+// vx_core::mesh::CANOPY_SHIFT: the far canopy cover in bits 20 to 23 of word 3 (D59).
+const CANOPY_SHIFT: u32 = 20u;
+
+// Far canopy (D59, D63): forest seen from beyond the trees' range, linear albedo. Closed conifer
+// stands read darkest and bluish, broadleaf a mid green, dry warm woodland olive. Tuning without
+// a measured source; the roughness of a leaf canopy and its openness (deep gaps between crowns).
+const CANOPY_COLD: vec3<f32> = vec3<f32>(0.016, 0.030, 0.020);
+const CANOPY_TEMPERATE: vec3<f32> = vec3<f32>(0.030, 0.058, 0.018);
+const CANOPY_DRY: vec3<f32> = vec3<f32>(0.052, 0.058, 0.024);
+const CANOPY_ROUGHNESS: f32 = 0.9;
+const CANOPY_OPENNESS: f32 = 0.55;
+
+// The canopy colour by the ground's moisture and warmth class (both 0 to 1).
+fn canopy_albedo(m: f32, w: f32) -> vec3<f32> {
+    let leaf = mix(CANOPY_COLD, CANOPY_TEMPERATE, smoothstep(0.0, 0.5, w));
+    let dry = (1.0 - smoothstep(0.35, 0.7, m)) * smoothstep(0.5, 1.0, w);
+    return mix(leaf, CANOPY_DRY, dry);
+}
 
 // Ground tint (D58, D63): one palette of linear target colours for the grass, dry grass and
 // tundra layers, by ground moisture (stops at 0.1, 0.3, 0.5 and 0.8) and warmth class (rows at
@@ -293,8 +315,9 @@ struct VertexOut {
     @location(3) weights1: vec4<f32>,
     @location(4) weights2: vec4<f32>,
     // x: the weight of id 12. y: the ground moisture 0 to 1 and z: the warmth class 0 to 1 of the
-    // vertex's ground tint (D58, word 3 bits 24 to 31).
-    @location(5) weight12_tint: vec3<f32>,
+    // vertex's ground tint (D58, word 3 bits 24 to 31). w: the far canopy cover 0 to 1 (D59, bits
+    // 20 to 23) faded in by the camera distance; the fourth component of the same interpolator.
+    @location(5) weight12_tint: vec4<f32>,
     // Position modulo the variation period: the chunk's packed phase plus the chunk local
     // position, so the pattern is the same whatever the render origin (D49).
     @location(6) world_phase_m: vec3<f32>,
@@ -355,10 +378,12 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
     out.weights0 = vec4<f32>(w[0], w[1], w[2], w[3]);
     out.weights1 = vec4<f32>(w[4], w[5], w[6], w[7]);
     out.weights2 = vec4<f32>(w[8], w[9], w[10], w[11]);
-    out.weight12_tint = vec3<f32>(
+    let canopy = f32((v.w >> CANOPY_SHIFT) & 0xfu) / 15.0;
+    out.weight12_tint = vec4<f32>(
         w[12],
         f32((v.w >> GROUND_MOISTURE_SHIFT) & 0x3fu) / 63.0,
         f32(v.w >> GROUND_WARMTH_SHIFT) / 3.0,
+        canopy * smoothstep(materials.canopy_from_m, materials.canopy_full_m, length(relative_m)),
     );
     return out;
 }
@@ -542,6 +567,16 @@ fn fs_main(in: VertexOut) -> GBuffer {
     let wet = smoothstep(WET_FROM, 1.0, moisture);
     var rgb = albedo.rgb * mix(1.0, WET_ALBEDO, wet);
     roughness = mix(roughness, min(roughness, WET_ROUGHNESS), wet);
+    // Beyond the trees' range the forest is a canopy over the ground (D59); the macro variation
+    // below varies it like the ground.
+    let canopy = in.weight12_tint.w;
+    var openness = albedo.a;
+    if canopy > 0.0 {
+        rgb = mix(rgb, canopy_albedo(moisture, warmth), canopy);
+        roughness = mix(roughness, CANOPY_ROUGHNESS, canopy);
+        openness = mix(openness, CANOPY_OPENNESS, canopy);
+        ground = max(ground, canopy);
+    }
     if materials.variation > 0.0 && ground > 0.0 {
         // Two octaves of value noise on the ground, each faded out once a pixel spans a quarter
         // of its cell or more, so distant ground does not shimmer (D49).
@@ -580,6 +615,6 @@ fn fs_main(in: VertexOut) -> GBuffer {
 
     var out: GBuffer;
     out.albedo = vec4<f32>(rgb, roughness);
-    out.normal = vec4<f32>(normal, 1.0 - albedo.a);
+    out.normal = vec4<f32>(normal, 1.0 - openness);
     return out;
 }

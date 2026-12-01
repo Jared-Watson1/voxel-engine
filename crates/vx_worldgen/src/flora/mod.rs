@@ -12,12 +12,12 @@
 
 mod grid;
 mod mesh;
-mod scatter;
+pub(crate) mod scatter;
 mod species;
 
 use glam::DVec3;
-use vx_core::{FloraParams, PackedInstance, PackedVertex};
-use vx_voxel::{Brush, Chunk, ChunkKey};
+use vx_core::{FloraParams, PackedInstance};
+use vx_voxel::{Brush, Chunk};
 
 pub use mesh::ModelMesh;
 pub use scatter::ScatterStats;
@@ -218,42 +218,6 @@ impl Flora {
             moisture: site.moisture,
             slope: site.slope,
             altitude_m: site.altitude_m,
-        }
-    }
-
-    /// Writes the far canopy cover (D59, 0 to 15 in word 3 of each vertex) of the mesh of chunk
-    /// `key`: the tree density at the vertex's world position over its largest value, with the
-    /// slope from the vertex normal. A pure function of the vertex's position and normal, so a
-    /// vertex shared by two chunks gets the same bits.
-    pub fn apply_canopy(
-        &self,
-        sampler: &PlanetSampler,
-        key: ChunkKey,
-        base_voxel_m: f64,
-        vertices: &mut [PackedVertex],
-    ) {
-        profiling::scope!("Flora::apply_canopy");
-        let rules = scatter::Rules::new(sampler, &self.params);
-        let origin = key.origin_m(base_voxel_m);
-        let voxel = key.voxel_size_m(base_voxel_m);
-        let mut memo = GroundMemo::new();
-        for v in vertices.iter_mut() {
-            let a = v.unpack();
-            let p = origin + a.position_voxels.as_dvec3() * voxel;
-            let r = p.length();
-            if r <= 0.0 {
-                continue;
-            }
-            let n = a.normal.as_dvec3();
-            let cos = n.dot(p / r);
-            let slope = if cos > 1.0e-6 {
-                (1.0 - cos * cos).max(0.0).sqrt() / cos
-            } else {
-                f64::MAX
-            };
-            let site = rules.site(sampler, p, slope, Some(n), &mut memo);
-            let canopy = (rules.canopy(&site) * f64::from(vx_core::mesh::MAX_CANOPY)).round();
-            *v = v.with_canopy(canopy as u8);
         }
     }
 }

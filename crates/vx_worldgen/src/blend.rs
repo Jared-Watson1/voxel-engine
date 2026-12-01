@@ -44,11 +44,12 @@
 use glam::DVec3;
 use vx_core::CHUNK_SIZE;
 use vx_core::mesh::{
-    FLAG_TRANSITION_FULL_RES, MAX_GROUND_MOISTURE, MAX_MATERIAL_WEIGHT, POSITION_UNITS_PER_VOXEL,
-    decode_octahedral,
+    FLAG_TRANSITION_FULL_RES, MAX_CANOPY, MAX_GROUND_MOISTURE, MAX_MATERIAL_WEIGHT,
+    POSITION_UNITS_PER_VOXEL, decode_octahedral,
 };
 use vx_voxel::{Chunk, ChunkKey, Material, PackedMesh, SampleBlock, mesh_chunk_lod};
 
+use crate::flora::scatter::{Rules as FloraRules, SiteInputs};
 use crate::ground::{CoverShares, ExposureInput, GroundMemo, quantise_moisture, warmth_class};
 use crate::planet::{
     ALPINE_MIN_LIFT_C, BOREAL_ABOVE, COOL_BELOW_C, ClimateMemo, CrestGrid, GRASSLAND_ABOVE,
@@ -540,6 +541,7 @@ impl PlanetSampler {
             return stats;
         }
         let mut rules = Rules::new(self);
+        let flora = FloraRules::new(self, &self.params().flora);
         let mut memo = GroundMemo::new();
         // The biome borders are skipped for a chunk whose climate keeps every vertex out of every
         // band; the ground tint and cover (D58) still run on every vertex.
@@ -677,7 +679,26 @@ impl PlanetSampler {
                 v.words[2] = word;
                 stats.changed += 1;
             }
-            *v = v.with_ground_tint(quantise_moisture(moisture), warmth_class(temperature_c));
+            // The far canopy (D59): the tree cover the scatter accepts against, for the terrain
+            // pass to draw beyond the trees' range.
+            let slope = if normal_up > 1.0e-6 {
+                (1.0 - normal_up * normal_up).max(0.0).sqrt() / normal_up
+            } else {
+                f64::MAX
+            };
+            let canopy = flora.canopy(&flora.site_from(SiteInputs {
+                p,
+                slope,
+                altitude_m,
+                temperature_c,
+                lift_c,
+                climate_moisture: site.moisture,
+                moisture,
+                water_m: water,
+            }));
+            *v = v
+                .with_ground_tint(quantise_moisture(moisture), warmth_class(temperature_c))
+                .with_canopy((canopy * f64::from(MAX_CANOPY)).round() as u8);
         }
         stats
     }
@@ -954,7 +975,8 @@ mod tests {
             if v.unpack().position_voxels[axis] != plane {
                 continue;
             }
-            let value = ((v.words[1] >> 16) | ((v.words[3] >> 24) << 16), v.words[2]);
+            // The normal, then the canopy and the ground tint (word 3 bits 20 to 31).
+            let value = ((v.words[1] >> 16) | ((v.words[3] >> 20) << 16), v.words[2]);
             if let Some(old) = out.insert(world_bits(m.key, *v), value) {
                 assert_eq!(old, value, "two vertices of {:?} at one position", m.key);
             }
@@ -1296,7 +1318,8 @@ mod tests {
                 for (after, before) in m.mesh.vertices.iter().zip(&m.unblended.vertices) {
                     assert_eq!(after.words[0], before.words[0]);
                     assert_eq!(after.words[1], before.words[1]);
-                    assert_eq!(after.words[3] & 0x00FF_FFFF, before.words[3]);
+                    // Only the canopy and the ground tint (word 3 bits 20 to 31) are new.
+                    assert_eq!(after.words[3] & 0x000F_FFFF, before.words[3]);
                     if after.words[2] == before.words[2] {
                         continue;
                     }
@@ -1357,7 +1380,9 @@ mod tests {
     /// so the checksums move to `0x4118_93fb_62d4_25b1` (was `0x8a5c_55d0_eded_f7b5`, the same
     /// border chunk) and `0xc97f_627c_2515_42c4` (was `0x2255_ef3a_f9f4_604e`; the plain chunk is
     /// now `ChunkKey { level: 0, x: 183, y: 14795, z: -11550 }`). The tests run with the cover off.
-    const BORDER_CHECKSUM: u64 = 0x4118_93fb_62d4_25b1;
+    /// Re-pinned 2026-12-01 (D59): the blend writes the far canopy into word 3 bits 20 to 23, so
+    /// the border chunk moves to `0x1467_f89c_0dae_9001`; the plain chunk has no trees.
+    const BORDER_CHECKSUM: u64 = 0x1467_f89c_0dae_9001;
     const PLAIN_CHECKSUM: u64 = 0xc97f_627c_2515_42c4;
 
     #[test]
@@ -1913,7 +1938,7 @@ mod tests {
         for dir in land_directions(&s, 2100, 3) {
             let m = Meshed::new(&s, surface_key(&s, dir, 0), &[]);
             let tint_free =
-                |v: &PackedVertex| [v.words[0], v.words[1], v.words[2], v.words[3] & 0x00FF_FFFF];
+                |v: &PackedVertex| [v.words[0], v.words[1], v.words[2], v.words[3] & 0x000F_FFFF];
             let a: Vec<_> = m.mesh.vertices.iter().map(tint_free).collect();
             let b: Vec<_> = m.unblended.vertices.iter().map(tint_free).collect();
             assert_eq!(a, b);

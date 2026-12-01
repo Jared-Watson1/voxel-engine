@@ -84,6 +84,21 @@ pub(crate) struct Site {
     pub(crate) ground: Ground,
 }
 
+/// What [`Rules::site_from`] needs: the surface point (body fixed metres) and its slope (rise
+/// over run), the height above the sea level, the temperature there and the lapse cooling in it,
+/// the climate moisture and the ground moisture (D58), the standing water's level if any.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SiteInputs {
+    pub(crate) p: DVec3,
+    pub(crate) slope: f64,
+    pub(crate) altitude_m: f64,
+    pub(crate) temperature_c: f64,
+    pub(crate) lift_c: f64,
+    pub(crate) climate_moisture: f64,
+    pub(crate) moisture: f64,
+    pub(crate) water_m: Option<f64>,
+}
+
 /// The constants of the densities.
 pub(crate) struct Rules {
     radius_m: f64,
@@ -121,7 +136,6 @@ impl Rules {
         memo: &mut GroundMemo,
     ) -> Site {
         let r = p.length();
-        let up = p / r;
         let altitude_m = r - self.radius_m;
         let point = sampler.atlas_point_at(p);
         let climate = sampler.climate_of(&point, &mut memo.climate);
@@ -131,7 +145,33 @@ impl Rules {
         let moisture = sampler
             .ground_site(&point, climate_moisture, p, r, normal, None, memo)
             .moisture;
-        let ground = if let Some(level) = climate.water_m()
+        self.site_from(SiteInputs {
+            p,
+            slope,
+            altitude_m,
+            temperature_c,
+            lift_c: lift,
+            climate_moisture,
+            moisture,
+            water_m: climate.water_m(),
+        })
+    }
+
+    /// The site from the values a caller already holds (the blend of the terrain mesh, D59's far
+    /// canopy): what [`Rules::site`] computes from the atlas and the climate.
+    pub(crate) fn site_from(&self, inputs: SiteInputs) -> Site {
+        let SiteInputs {
+            p,
+            slope,
+            altitude_m,
+            temperature_c,
+            lift_c: lift,
+            climate_moisture,
+            moisture,
+            water_m,
+        } = inputs;
+        let up = p / p.length();
+        let ground = if let Some(level) = water_m
             && altitude_m < level
         {
             Ground::Water
@@ -139,10 +179,7 @@ impl Rules {
             Ground::Rock
         } else if temperature_c < self.snow_c {
             Ground::Snow
-        } else if climate
-            .water_m()
-            .is_some_and(|level| altitude_m < level + self.beach_m)
-        {
+        } else if water_m.is_some_and(|level| altitude_m < level + self.beach_m) {
             Ground::Beach
         } else {
             // The sampler's surface layer (D34): alpine ground is gravel on moderate slopes and

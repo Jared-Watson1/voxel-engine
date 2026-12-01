@@ -2,9 +2,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use glam::DVec3;
-use vx_core::{
-    AtlasParams, FloraParams, PackedVertex, PlanetParams, VertexAttributes, WorldConfig, WorldPos,
-};
+use vx_core::{AtlasParams, FloraParams, PlanetParams, WorldConfig, WorldPos};
 use vx_voxel::{Brush, BrushOp, BrushShape, Chunk, ChunkKey, Material};
 
 use super::scatter::{Ground, Placed, Rules, Site};
@@ -430,26 +428,21 @@ fn the_canopy_follows_the_tree_density_and_is_shared_on_chunk_faces() {
     let p = d * (s.radius_m() + s.height_m(d));
     let site = rules.site(s, p, 0.0, Some(d), &mut memo);
     assert!(rules.canopy(&site) > 0.5);
-    // The same world position seen from two chunks of a level packs the same canopy.
-    let key = ChunkKey::containing_at(WorldPos::body_fixed(p), 2, &config());
-    let next = key.offset(1, 0, 0);
-    let voxel = key.voxel_size_m(BASE_VOXEL_M);
-    let local_a = glam::Vec3::new(32.0, 16.25, 7.5);
-    let world = key.origin_m(BASE_VOXEL_M) + local_a.as_dvec3() * voxel;
-    let local_b = ((world - next.origin_m(BASE_VOXEL_M)) / voxel).as_vec3();
-    let vertex = |local: glam::Vec3| {
-        PackedVertex::pack(&VertexAttributes {
-            position_voxels: local,
-            normal: d.as_vec3(),
-            materials: [(3, 15), (0, 0), (0, 0), (0, 0)],
-        })
-    };
-    let mut a = [vertex(local_a)];
-    let mut b = [vertex(local_b)];
-    flora().apply_canopy(s, key, BASE_VOXEL_M, &mut a);
-    flora().apply_canopy(s, next, BASE_VOXEL_M, &mut b);
-    assert_eq!(a[0].canopy(), b[0].canopy());
-    assert_eq!(a[0].with_canopy(0), vertex(local_a));
+    // The blend writes it into the mesh (the seam tests of the blend compare it across faces).
+    for level in [0u8, 3] {
+        let key = ChunkKey::containing_at(WorldPos::body_fixed(p), level, &config());
+        let mesh = crate::mesh_surface_chunk(
+            s,
+            &chunk(s, key, &[]),
+            &[None, None, None, None, None, None],
+        );
+        let covered = mesh.vertices.iter().filter(|v| v.canopy() > 7).count();
+        assert!(
+            covered * 2 > mesh.vertices.len(),
+            "level {level}: {covered} of {} vertices under a canopy",
+            mesh.vertices.len()
+        );
+    }
 }
 
 #[test]

@@ -83,6 +83,25 @@ impl Scene {
         height: impl Fn(f32, f32) -> f32,
         material: impl Fn(f32) -> u8,
     ) {
+        self.terrain_with_canopy(corner, size_m, cells, height, material, 0);
+    }
+
+    /// A flat square as [`Scene::flat`] whose vertices carry the far canopy cover `canopy`
+    /// (0 to 15, D59).
+    pub fn flat_canopy(&mut self, corner: Vec3, size_m: f32, material: u8, canopy: u8) {
+        self.terrain_with_canopy(corner, size_m, 1, |_, _| 0.0, |_| material, canopy);
+    }
+
+    /// [`Scene::terrain`] with the far canopy cover `canopy` on every vertex.
+    pub fn terrain_with_canopy(
+        &mut self,
+        corner: Vec3,
+        size_m: f32,
+        cells: u32,
+        height: impl Fn(f32, f32) -> f32,
+        material: impl Fn(f32) -> u8,
+        canopy: u8,
+    ) {
         // Packed positions hold up to 64 voxels per axis; heights are offset into that range.
         let voxel = size_m / 32.0;
         let step = size_m / cells as f32;
@@ -94,11 +113,14 @@ impl Scene {
                 let dx = height(x + 0.5 * step, z) - height(x - 0.5 * step, z);
                 let dz = height(x, z + 0.5 * step) - height(x, z - 0.5 * step);
                 let normal = Vec3::new(-dx, step, -dz).normalize();
-                vertices.push(PackedVertex::pack(&VertexAttributes {
-                    position_voxels: Vec3::new(x, y + 16.0 * voxel, z) / voxel,
-                    normal,
-                    materials: [(material(y), 15), (0, 0), (0, 0), (0, 0)],
-                }));
+                vertices.push(
+                    PackedVertex::pack(&VertexAttributes {
+                        position_voxels: Vec3::new(x, y + 16.0 * voxel, z) / voxel,
+                        normal,
+                        materials: [(material(y), 15), (0, 0), (0, 0), (0, 0)],
+                    })
+                    .with_canopy(canopy),
+                );
             }
         }
         let row = cells + 1;

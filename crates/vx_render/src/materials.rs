@@ -19,7 +19,10 @@ pub(crate) struct MaterialUniform {
     pub variation: f32,
     /// `LightingParams::detail_normal_strength` (D49).
     pub detail_normal: f32,
-    pub padding: [f32; 2],
+    /// Camera distance in metres from which the far canopy tint (D59) starts, and from which it
+    /// is full: where the trees thin out and where they end.
+    pub canopy_from_m: f32,
+    pub canopy_full_m: f32,
 }
 
 const _: () = assert!(size_of::<MaterialUniform>() == 80);
@@ -36,10 +39,14 @@ impl MaterialUniform {
             roughness: out,
             variation: 0.0,
             detail_normal: 0.0,
-            padding: [0.0; 2],
+            canopy_from_m: CANOPY_OFF_M,
+            canopy_full_m: 2.0 * CANOPY_OFF_M,
         }
     }
 }
+
+/// Canopy distances before the vegetation's ranges are set: beyond any view.
+const CANOPY_OFF_M: f32 = 1.0e9;
 
 /// Size of the built in debug layers.
 const DEBUG_SIZE: u32 = 16;
@@ -89,7 +96,8 @@ impl MaterialArray {
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        // The vertex stage fades the far canopy by distance (D59).
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
@@ -150,6 +158,8 @@ impl MaterialArray {
         self.data = MaterialUniform {
             variation: self.data.variation,
             detail_normal: self.data.detail_normal,
+            canopy_from_m: self.data.canopy_from_m,
+            canopy_full_m: self.data.canopy_full_m,
             ..MaterialUniform::new(&textures.roughness)
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
@@ -164,6 +174,14 @@ impl MaterialArray {
     pub(crate) fn set_surface_look(&mut self, queue: &wgpu::Queue, variation: f32, bump: f32) {
         self.data.variation = variation;
         self.data.detail_normal = bump;
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
+    }
+
+    /// Sets the camera distances over which the far canopy tint fades in (D59): from `from_m`,
+    /// full at `full_m` (clamped above `from_m`).
+    pub(crate) fn set_canopy_fade(&mut self, queue: &wgpu::Queue, from_m: f32, full_m: f32) {
+        self.data.canopy_from_m = from_m.max(0.0);
+        self.data.canopy_full_m = full_m.max(self.data.canopy_from_m + 1.0);
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
     }
 
@@ -552,6 +570,8 @@ mod tests {
                 std::mem::offset_of!(MaterialUniform, roughness) as u32,
                 std::mem::offset_of!(MaterialUniform, variation) as u32,
                 std::mem::offset_of!(MaterialUniform, detail_normal) as u32,
+                std::mem::offset_of!(MaterialUniform, canopy_from_m) as u32,
+                std::mem::offset_of!(MaterialUniform, canopy_full_m) as u32,
             ]
         );
         let uniform = MaterialUniform::new(&[0.8, 0.9, 0.85, 0.7, 0.55, 0.15]);
@@ -635,6 +655,65 @@ fn main() {{
         let data = readback.get_mapped_range(..).expect("mapped");
         let v: &[[f32; 4]] = bytemuck::cast_slice(&data);
         [v[0], v[1]]
+    }
+
+    /// Beyond the trees' range a vertex's canopy cover turns the ground into the far canopy
+    /// (D59): darker and greener, rough, with the canopy's openness; inside the range, or with no
+    /// cover, the ground keeps its own look.
+    #[test]
+    fn the_far_canopy_tints_the_ground_beyond_the_trees() {
+        let Some(mut s) = crate::water::tests::frames::Scene::new(64, 48) else {
+            eprintln!("no GPU adapter available, skipping the_far_canopy_tints_the_ground");
+            return;
+        };
+        let textures = MaterialTextures {
+            size: 4,
+            layers: vec![[255u8, 0, 255, 255], [150, 170, 110, 255]]
+                .into_iter()
+                .map(|texel| texel.iter().copied().cycle().take(4 * 4 * 4).collect())
+                .collect(),
+            roughness: vec![1.0, 0.6],
+        };
+        let prepared = prepare(&textures).expect("textures");
+        s.passes
+            .terrain
+            .set_material_textures(&s.device, &s.queue, &prepared);
+        let frame = crate::atmosphere::tests::frame_input(
+            600_000.0,
+            2.0,
+            glam::Vec3::new(0.0, 0.7, 0.7),
+            glam::Vec3::new(0.0, -0.5, -1.0),
+            s.width,
+            s.height,
+        );
+        s.flat_canopy(glam::Vec3::new(-64.0, -5.0, -42.0), 64.0, 1, 15);
+        s.flat_canopy(glam::Vec3::new(0.0, -5.0, -42.0), 64.0, 1, 0);
+        let cy = s.height / 2;
+        let read = |s: &crate::water::tests::frames::Scene| {
+            [s.width / 4, 3 * s.width / 4].map(|x| read_gbuffer(s, x, cy))
+        };
+        // Within the range (the fade starts beyond the view): both quads alike.
+        s.render(&frame, 1);
+        let [near_cover, near_bare] = read(&s);
+        assert!(
+            (near_cover[0][1] - near_bare[0][1]).abs() < 1.0e-3,
+            "{near_cover:?} {near_bare:?}"
+        );
+        // Beyond the range: the covered quad is the canopy.
+        s.passes.terrain.set_canopy_fade(&s.queue, 1.0, 2.0);
+        s.render(&frame, 1);
+        let [cover, bare] = read(&s);
+        assert!(
+            (bare[0][1] - near_bare[0][1]).abs() < 1.0e-3,
+            "no cover, no tint"
+        );
+        assert!(cover[0][1] < 0.5 * bare[0][1], "darker: {cover:?} {bare:?}");
+        assert!(
+            cover[0][1] > cover[0][0] && cover[0][1] > cover[0][2],
+            "green: {cover:?}"
+        );
+        assert!((cover[0][3] - 0.9).abs() < 1.5 / 255.0, "rough: {cover:?}");
+        assert!((cover[1][3] - 0.45).abs() < 1.0e-2, "open: {cover:?}");
     }
 
     /// The terrain pass writes the roughness of the drawn material into the albedo alpha and one

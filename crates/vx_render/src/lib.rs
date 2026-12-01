@@ -1150,9 +1150,16 @@ impl Renderer {
     }
 
     /// Sets the vegetation's draw distances, levels of detail and shadows;
-    /// [`VegetationParams::default`] until called.
+    /// [`VegetationParams::default`] until called. The terrain's far canopy tint (D59) fades in
+    /// from where the trees thin out to the end of their range.
     pub fn set_vegetation_params(&mut self, params: &VegetationParams) {
         self.passes.vegetation.set_params(params);
+        let range = params.range_m[0];
+        self.passes.terrain.set_canopy_fade(
+            &self.queue,
+            params.thin_from.clamp(0.0, 1.0) * range,
+            range,
+        );
     }
 
     /// Switches the vegetation's cull and draws (`--no-vegetation` for the A/B); on by default.
