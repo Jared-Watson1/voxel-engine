@@ -13,12 +13,15 @@
 //! Slope and discharge select the reach class (D53); the shape parameters blend continuously with
 //! the cascade weight of the slope, so no step appears where the class changes.
 
+use std::sync::Arc;
+
 use glam::DVec3;
 use vx_core::PlanetParams;
 
-use crate::atlas::{PlanetAtlas, RiverPoint, grid_u, locate, node_direction};
+use crate::atlas::{PlanetAtlas, RiverPoint, RiverSegment, grid_u, locate, node_direction};
 use crate::cubemap::SPACING_MAX_OVER_MEAN;
 use crate::hydro::{ReachClass, WaterMix};
+use crate::planet::PlanetSampler;
 use crate::river_curve::{
     ClassRule, CrossSection, LevelCurve, catmull_rom, monotone_cubic, quintic_point, smoothstep,
 };
@@ -1088,6 +1091,9 @@ struct Section {
     vertices: [SectionVertex; 3],
     /// Index of the river point that starts the section's segment, and that point's water mix.
     point: u32,
+    /// Index of the section among its segment's sections ([`segment_sections`]); with `point`
+    /// the section's key along its river.
+    order: u32,
     water_mix: WaterMix,
 }
 
@@ -1095,8 +1101,6 @@ struct Section {
 struct Piece {
     tile: u64,
     river: u32,
-    /// Index of the piece along its river, for joining consecutive pieces in a tile.
-    seq: u32,
     from: Section,
     to: Section,
 }
@@ -1152,18 +1156,7 @@ pub(crate) fn river_tiles_on(
     profiling::scope!("river_tiles");
     let radius_m = params.radius_m();
     let shape = RiverShape::new(seed, params);
-    let cells = atlas.cells_per_face();
-    let per_tile = cells_per_tile.clamp(1, cells);
-    let tiles_per_edge = cells.div_ceil(per_tile);
-    let tile_of = |dir: DVec3| -> u64 {
-        let (face, x, y) = locate(dir);
-        let index = |g: f64| {
-            let c = (grid_u(g, cells).floor() as i64).clamp(0, i64::from(cells) - 1);
-            (c as u64) / u64::from(per_tile)
-        };
-        (u64::from(face) * u64::from(tiles_per_edge) + index(y)) * u64::from(tiles_per_edge)
-            + index(x)
-    };
+    let grid = TileGrid::new(atlas.cells_per_face(), cells_per_tile);
 
     let rivers: Vec<usize> = (0..atlas.rivers().len()).collect();
     let sections = par_map(&rivers, threads, |&river_index| {
@@ -1175,11 +1168,10 @@ pub(crate) fn river_tiles_on(
     });
     let mut pieces: Vec<Piece> = Vec::new();
     for (river_index, sections) in sections.iter().enumerate() {
-        for (seq, pair) in sections.windows(2).enumerate() {
+        for pair in sections.windows(2) {
             pieces.push(Piece {
-                tile: tile_of(pair[0].dir),
+                tile: grid.tile_of(pair[0].dir),
                 river: river_index as u32,
-                seq: seq as u32,
                 from: pair[0],
                 to: pair[1],
             });
@@ -1198,14 +1190,7 @@ pub(crate) fn river_tiles_on(
     }
     par_map(&ranges, threads, |range| {
         let tile_pieces = &pieces[range.clone()];
-        build_tile(
-            tile_pieces,
-            tile_pieces[0].tile,
-            tiles_per_edge,
-            per_tile,
-            cells,
-            radius_m,
-        )
+        grid.build(tile_pieces, tile_pieces[0].tile, radius_m)
     })
 }
 
@@ -1311,6 +1296,7 @@ fn section_at(line: &Centreline, x: f64, shape: &RiverShape) -> Section {
         carve_level: carve_level_of(reach.nominal_width_m),
         vertices,
         point: 0,
+        order: 0,
         water_mix: WaterMix::default(),
     }
 }
@@ -1319,65 +1305,129 @@ fn section_at(line: &Centreline, x: f64, shape: &RiverShape) -> Section {
 /// departs from its chord or the sections would be farther apart than the surface can be
 /// trusted to follow `z_w` (a cascade's sills need a spacing of a fraction of a step).
 fn river_sections(points: &[RiverPoint], shape: &RiverShape) -> Vec<Section> {
-    let radius_m = shape.radius_m;
     let phases = river_phases(points, shape);
-    let mut out: Vec<Section> = Vec::new();
-    for (from, &phase) in phases
+    phases
         .iter()
         .enumerate()
         .take(points.len().saturating_sub(1))
-    {
-        let line = centreline_at_phase(points, from, phase, shape);
-        if from == 0 {
-            out.push(section_at(&line, 0.0, shape));
+        .flat_map(|(from, &phase)| segment_sections(points, from, phase, shape))
+        .collect()
+}
+
+/// The sections of the segment from `points[from]` (of meander phase `phase`) that
+/// [`river_sections`] lists: for the first segment its upstream end, then the downstream end of
+/// every subdivision of every centreline piece. A pure function of the river and `from`, so a
+/// tile can be built from the segments near it alone ([`RiverCorridors`]).
+fn segment_sections(
+    points: &[RiverPoint],
+    from: usize,
+    phase: f64,
+    shape: &RiverShape,
+) -> Vec<Section> {
+    let radius_m = shape.radius_m;
+    let mut out: Vec<Section> = Vec::new();
+    let line = centreline_at_phase(points, from, phase, shape);
+    if from == 0 {
+        out.push(section_at(&line, 0.0, shape));
+    }
+    for k in 0..line.pieces {
+        let (start, end) = (line.curve(k as f64).0, line.curve(k as f64 + 1.0).0);
+        let length_m = (end - start).length() * radius_m;
+        let sag_m = (line.curve(k as f64 + 0.5).0 - 0.5 * (start + end)).length() * radius_m;
+        let mid = line.profile_at_piece(k as f64 + 0.5);
+        let tolerance_m = CHORD_ERROR_M.max(CHORD_ERROR_WIDTH_SHARE * mid.width_m);
+        let by_curve = (sag_m / tolerance_m).sqrt().ceil() as usize;
+        let spacing_m = if mid.cascade > 0.2 {
+            (0.25 * shape.cascade_step_widths * mid.width_m)
+                .clamp(SECTION_SPACING_MIN_M, SECTION_SPACING_MAX_M)
+        } else {
+            (SECTION_SPACING_WIDTHS * mid.width_m)
+                .clamp(SECTION_SPACING_MIN_M, SECTION_SPACING_MAX_M)
+        };
+        let by_length = (length_m / spacing_m).ceil() as usize;
+        let n = by_curve.max(by_length).clamp(1, MAX_SUBDIVISIONS);
+        for j in 1..=n {
+            out.push(section_at(&line, k as f64 + j as f64 / n as f64, shape));
         }
-        let first = out.len();
-        for k in 0..line.pieces {
-            let (start, end) = (line.curve(k as f64).0, line.curve(k as f64 + 1.0).0);
-            let length_m = (end - start).length() * radius_m;
-            let sag_m = (line.curve(k as f64 + 0.5).0 - 0.5 * (start + end)).length() * radius_m;
-            let mid = line.profile_at_piece(k as f64 + 0.5);
-            let tolerance_m = CHORD_ERROR_M.max(CHORD_ERROR_WIDTH_SHARE * mid.width_m);
-            let by_curve = (sag_m / tolerance_m).sqrt().ceil() as usize;
-            let spacing_m = if mid.cascade > 0.2 {
-                (0.25 * shape.cascade_step_widths * mid.width_m)
-                    .clamp(SECTION_SPACING_MIN_M, SECTION_SPACING_MAX_M)
-            } else {
-                (SECTION_SPACING_WIDTHS * mid.width_m)
-                    .clamp(SECTION_SPACING_MIN_M, SECTION_SPACING_MAX_M)
-            };
-            let by_length = (length_m / spacing_m).ceil() as usize;
-            let n = by_curve.max(by_length).clamp(1, MAX_SUBDIVISIONS);
-            for j in 1..=n {
-                out.push(section_at(&line, k as f64 + j as f64 / n as f64, shape));
-            }
-        }
-        for s in &mut out[first..] {
-            s.point = from as u32;
-        }
+    }
+    for (order, s) in out.iter_mut().enumerate() {
+        s.point = from as u32;
+        s.order = order as u32;
     }
     out
 }
 
-fn build_tile(
-    pieces: &[Piece],
-    tile: u64,
-    tiles_per_edge: u32,
-    per_tile: u32,
+/// The tiles of [`river_tiles`]: `per_tile` atlas cells per face edge, numbered face, row and
+/// column.
+#[derive(Debug, Clone, Copy)]
+struct TileGrid {
     cells: u32,
-    radius_m: f64,
-) -> RiverTile {
-    let per_face = u64::from(tiles_per_edge) * u64::from(tiles_per_edge);
-    let face = (tile / per_face) as u8;
-    let tj = ((tile % per_face) / u64::from(tiles_per_edge)) as u32;
-    let ti = (tile % u64::from(tiles_per_edge)) as u32;
-    // The centre of the tile's cell range, in nodes of the atlas grid.
-    let centre_node = |t: u32| {
-        let lo = t * per_tile;
-        let hi = (lo + per_tile).min(cells);
-        f64::from(lo + hi) * 0.5
-    };
-    let up = centre_direction(face, cells, centre_node(ti), centre_node(tj));
+    per_tile: u32,
+    tiles_per_edge: u32,
+}
+
+impl TileGrid {
+    fn new(cells: u32, cells_per_tile: u32) -> Self {
+        let per_tile = cells_per_tile.clamp(1, cells);
+        Self {
+            cells,
+            per_tile,
+            tiles_per_edge: cells.div_ceil(per_tile),
+        }
+    }
+
+    fn id(&self, face: u8, ti: u32, tj: u32) -> u64 {
+        (u64::from(face) * u64::from(self.tiles_per_edge) + u64::from(tj))
+            * u64::from(self.tiles_per_edge)
+            + u64::from(ti)
+    }
+
+    /// The face and the tile's column and row.
+    fn place(&self, tile: u64) -> (u8, u32, u32) {
+        let edge = u64::from(self.tiles_per_edge);
+        let per_face = edge * edge;
+        (
+            (tile / per_face) as u8,
+            (tile % edge) as u32,
+            ((tile % per_face) / edge) as u32,
+        )
+    }
+
+    /// The tile holding the unit direction `dir`.
+    fn tile_of(&self, dir: DVec3) -> u64 {
+        let (face, x, y) = locate(dir);
+        let index = |g: f64| {
+            let c = (grid_u(g, self.cells).floor() as i64).clamp(0, i64::from(self.cells) - 1);
+            (c as u32) / self.per_tile
+        };
+        self.id(face, index(x), index(y))
+    }
+
+    /// The cells of tile column or row `t`: `lo..hi`.
+    fn cell_range(&self, t: u32) -> (u32, u32) {
+        let lo = t * self.per_tile;
+        (lo, (lo + self.per_tile).min(self.cells))
+    }
+
+    /// The unit direction of the centre of `tile`'s cell range.
+    fn centre(&self, tile: u64) -> DVec3 {
+        let (face, ti, tj) = self.place(tile);
+        let centre_node = |t: u32| {
+            let (lo, hi) = self.cell_range(t);
+            f64::from(lo + hi) * 0.5
+        };
+        centre_direction(face, self.cells, centre_node(ti), centre_node(tj))
+    }
+
+    /// The tile `tile` of `pieces` (all of them in it, in river and downstream order). A piece
+    /// whose upstream section is the previous piece's downstream section shares its vertices.
+    fn build(&self, pieces: &[Piece], tile: u64, radius_m: f64) -> RiverTile {
+        let up = self.centre(tile);
+        build_tile(pieces, up, radius_m)
+    }
+}
+
+fn build_tile(pieces: &[Piece], up: DVec3, radius_m: f64) -> RiverTile {
     let origin_m = up * radius_m;
     let (east, north) = tangent_axes(up);
 
@@ -1402,10 +1452,12 @@ fn build_tile(
         }
         base
     };
-    let mut last: Option<(u32, u32, u32)> = None;
+    // The river and key of the last piece's downstream section, and its first vertex.
+    let mut last: Option<(u32, (u32, u32), u32)> = None;
     for piece in pieces {
+        let key = (piece.from.point, piece.from.order);
         let start = match last {
-            Some((river, seq, base)) if river == piece.river && seq + 1 == piece.seq => base,
+            Some((river, to, base)) if river == piece.river && to == key => base,
             _ => push(&piece.from, &mut vertices),
         };
         let end = push(&piece.to, &mut vertices);
@@ -1414,7 +1466,7 @@ fn build_tile(
             let (a0, b0, a1, b1) = (start + side, start + side + 1, end + side, end + side + 1);
             indices.extend_from_slice(&[a0, b0, b1, a0, b1, a1]);
         }
-        last = Some((piece.river, piece.seq, end));
+        last = Some((piece.river, (piece.to.point, piece.to.order), end));
     }
     // f32 positions round by at most half an ulp of the largest coordinate per axis.
     let radius_m = radius_sq.sqrt() * (1.0 + 1e-6) + 1e-3;
@@ -1440,6 +1492,193 @@ fn centre_direction(face: u8, cells: u32, u: f64, v: f64) -> DVec3 {
         + corner(0, 1) * ((1.0 - fu) * fv)
         + corner(1, 1) * (fu * fv);
     d.normalize()
+}
+
+/// A tile of [`RiverCorridors`] before it is built.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CorridorTile {
+    /// The tile's place in [`river_tiles`]' order (face, row, column).
+    pub id: u64,
+    /// The origin the built tile will have, body fixed metres.
+    pub origin_m: DVec3,
+    /// Bound on the distance in metres from `origin_m` to every vertex the tile can hold: the
+    /// tile's cells and two more around them, from the lowest to the highest river level, plus a
+    /// section spacing and three of the widest channels. Looser than the built tile's radius.
+    pub bound_m: f64,
+    /// The candidate segments, a range of [`RiverCorridors`]' list.
+    segments: (u32, u32),
+}
+
+impl CorridorTile {
+    /// River segments that may put a piece in the tile.
+    pub fn segment_count(&self) -> usize {
+        (self.segments.1 - self.segments.0) as usize
+    }
+}
+
+/// The water corridors of the planet's rivers built one tile at a time (D52): the same tiles as
+/// [`river_tiles`] (bit for bit), each from the river segments the sampler's carve lists near
+/// its atlas cells, so a game builds the few tiles near the camera instead of every corridor of
+/// the planet before the rivers appear (34 s on one thread for the seed 1 planet).
+pub struct RiverCorridors {
+    sampler: Arc<PlanetSampler>,
+    grid: TileGrid,
+    tiles: Vec<CorridorTile>,
+    /// Every tile's candidate segments, sorted by river and point within a tile.
+    segments: Vec<RiverSegment>,
+}
+
+impl RiverCorridors {
+    /// The tiles of `cells_per_tile` atlas cells per face edge that may hold corridors, for the
+    /// rivers of `sampler`'s atlas, meanders and seed. Visits every atlas cell's segment list
+    /// once (tens of milliseconds at 600 km); builds nothing.
+    pub fn new(sampler: Arc<PlanetSampler>, cells_per_tile: u32) -> Self {
+        let atlas = Arc::clone(sampler.atlas());
+        let cells = atlas.cells_per_face();
+        let grid = TileGrid::new(cells, cells_per_tile);
+        let n = cells as i32;
+        // A segment is a candidate of every tile whose cells, widened by one cell as the carve
+        // gathers them, hold a cell listing it.
+        let near_tiles = |c: i32| {
+            let lo = ((c - 1).max(0) as u32) / grid.per_tile;
+            let hi = ((c + 1).min(n - 1) as u32) / grid.per_tile;
+            lo..=hi
+        };
+        let mut pairs: Vec<(u64, RiverSegment)> = Vec::new();
+        for face in 0..6u8 {
+            for j in 0..n {
+                for i in 0..n {
+                    let listed = sampler.rivers_near(face, i, j);
+                    if listed.is_empty() {
+                        continue;
+                    }
+                    for tj in near_tiles(j) {
+                        for ti in near_tiles(i) {
+                            let id = grid.id(face, ti, tj);
+                            pairs.extend(listed.iter().map(|&s| (id, s)));
+                        }
+                    }
+                }
+            }
+        }
+        pairs.sort_unstable_by_key(|(id, s)| (*id, s.river, s.from));
+        pairs.dedup();
+
+        let radius_m = sampler.radius_m();
+        let (low_m, high_m) = atlas.rivers().iter().flat_map(|r| r.points.iter()).fold(
+            (0.0f64, 0.0f64),
+            |(lo, hi), p| {
+                let level = f64::from(p.level_m);
+                (lo.min(level), hi.max(level))
+            },
+        );
+        let margin_m =
+            SECTION_SPACING_MAX_M + 3.0 * sampler.params().terrain.river_width_cap_m.max(0.0);
+        let mut tiles = Vec::new();
+        let mut segments = Vec::with_capacity(pairs.len());
+        let mut start = 0;
+        while start < pairs.len() {
+            let id = pairs[start].0;
+            let end = start + pairs[start..].partition_point(|(t, _)| *t == id);
+            let first = segments.len() as u32;
+            segments.extend(pairs[start..end].iter().map(|(_, s)| *s));
+            let up = grid.centre(id);
+            let origin_m = up * radius_m;
+            let (face, ti, tj) = grid.place(id);
+            let ((i_lo, i_hi), (j_lo, j_hi)) = (grid.cell_range(ti), grid.cell_range(tj));
+            let widen = |lo: u32, hi: u32| (lo.saturating_sub(2), (hi + 2).min(cells));
+            let ((i_lo, i_hi), (j_lo, j_hi)) = (widen(i_lo, i_hi), widen(j_lo, j_hi));
+            let mut bound_sq = 0.0f64;
+            for (i, j) in [(i_lo, j_lo), (i_hi, j_lo), (i_lo, j_hi), (i_hi, j_hi)] {
+                let d = node_direction(face, n, i as i32, j as i32);
+                for level in [low_m, high_m] {
+                    let p = d * (radius_m + level);
+                    bound_sq = bound_sq.max((p - origin_m).length_squared());
+                }
+            }
+            tiles.push(CorridorTile {
+                id,
+                origin_m,
+                bound_m: bound_sq.sqrt() + margin_m,
+                segments: (first, segments.len() as u32),
+            });
+            start = end;
+        }
+        Self {
+            sampler,
+            grid,
+            tiles,
+            segments,
+        }
+    }
+
+    /// The tiles that may hold corridors, in [`river_tiles`]' order. Some build to nothing.
+    pub fn tiles(&self) -> &[CorridorTile] {
+        &self.tiles
+    }
+
+    /// Builds tile `index` of [`RiverCorridors::tiles`]: the tile [`river_tiles`] returns for
+    /// the same id, or one without vertices where it has none. Milliseconds per tile: run it as
+    /// a job.
+    pub fn build(&self, index: usize) -> RiverTile {
+        profiling::scope!("river_corridor_tile");
+        let tile = &self.tiles[index];
+        let candidates = &self.segments[tile.segments.0 as usize..tile.segments.1 as usize];
+        let mut pieces: Vec<Piece> = Vec::new();
+        // The river, segment and last section of the previous candidate, the upstream end of the
+        // next segment's first piece.
+        let mut previous: Option<(u32, u32, Section)> = None;
+        for segment in candidates {
+            let sections = self.sections(segment.river, segment.from);
+            let start = if segment.from == 0 {
+                None
+            } else {
+                match previous {
+                    Some((river, from, last))
+                        if river == segment.river && from + 1 == segment.from =>
+                    {
+                        Some(last)
+                    }
+                    _ => self.last_section_before(segment.river, segment.from),
+                }
+            };
+            let chain: Vec<Section> = start.into_iter().chain(sections).collect();
+            for pair in chain.windows(2) {
+                if self.grid.tile_of(pair[0].dir) == tile.id {
+                    pieces.push(Piece {
+                        tile: tile.id,
+                        river: segment.river,
+                        from: pair[0],
+                        to: pair[1],
+                    });
+                }
+            }
+            previous = chain
+                .last()
+                .map(|&last| (segment.river, segment.from, last));
+        }
+        build_tile(&pieces, self.grid.centre(tile.id), self.sampler.radius_m())
+    }
+
+    /// The sections of segment `from` of river `river`, with their water mix.
+    fn sections(&self, river: u32, from: u32) -> Vec<Section> {
+        let atlas = self.sampler.atlas();
+        let points = &atlas.rivers()[river as usize].points;
+        let phase = self.sampler.river_phase(river, from);
+        let mut sections =
+            segment_sections(points, from as usize, phase, self.sampler.river_shape());
+        for s in &mut sections {
+            s.water_mix = atlas.river_water_mix(river as usize, s.point as usize);
+        }
+        sections
+    }
+
+    /// The last section of the nearest segment before `from` of river `river` that has one.
+    fn last_section_before(&self, river: u32, from: u32) -> Option<Section> {
+        (0..from)
+            .rev()
+            .find_map(|f| self.sections(river, f).last().copied())
+    }
 }
 
 #[cfg(test)]

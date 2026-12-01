@@ -31,7 +31,9 @@ use crate::edits::{EditBatches, EditLog};
 
 pub const STAGE_GENERATE: Stage = Stage(0);
 pub const STAGE_MESH: Stage = Stage(1);
-pub const STAGE_NAMES: [&str; 2] = ["generate", "mesh"];
+/// River corridor tiles built near the camera (D52), queued by `rivers::RiverSet`.
+pub const STAGE_RIVERS: Stage = Stage(2);
+pub const STAGE_NAMES: [&str; 3] = ["generate", "mesh", "rivers"];
 
 /// Seconds between repeated pool full log lines.
 const POOL_FULL_LOG_INTERVAL_S: f64 = 2.0;

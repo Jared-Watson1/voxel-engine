@@ -1148,14 +1148,18 @@ impl PlanetSampler {
         }
     }
 
-    /// The river shape parameters and seeds the carve and the strips share (D50).
-    #[cfg(test)]
+    /// The river shape parameters and seeds the carve and the corridors share (D50).
     pub(crate) fn river_shape(&self) -> &RiverShape {
         &self.river_shape
     }
 
+    /// The meander phase at the start of segment `from` of river `river` (D50).
+    pub(crate) fn river_phase(&self, river: u32, from: u32) -> f64 {
+        self.river_phases[river as usize][from as usize]
+    }
+
     /// Segments whose widened valley reaches cell `(i, j)` of `face` (cells of mip 0).
-    fn rivers_near(&self, face: u8, i: i32, j: i32) -> &[RiverSegment] {
+    pub(crate) fn rivers_near(&self, face: u8, i: i32, j: i32) -> &[RiverSegment] {
         let n = self.atlas.cells_per_face() as usize;
         let offsets = &self.river_cells.offsets;
         if i < 0 || j < 0 || i as usize >= n || j as usize >= n || offsets.len() < 2 {

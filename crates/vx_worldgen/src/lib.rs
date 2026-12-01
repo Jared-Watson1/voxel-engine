@@ -33,7 +33,7 @@ pub use flora::{Flora, FloraModel, FloraSite, Layer, ModelMesh, ScatterStats, Sp
 pub use ground::GroundMemo;
 pub use hydro::{LakeRecord, LakeType, ReachClass, RiverSample, WaterMix, WaterOptics};
 pub use planet::{ChunkClass, PlanetSampler};
-pub use rivers::{RiverTile, RiverVertex, river_tiles};
+pub use rivers::{CorridorTile, RiverCorridors, RiverTile, RiverVertex, river_tiles};
 pub use textures::{MaterialTextureSet, material_roughness, material_textures};
 
 #[cfg(test)]

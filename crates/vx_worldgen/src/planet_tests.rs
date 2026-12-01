@@ -7,7 +7,9 @@ use vx_voxel::{Face, mesh_chunk_lod, transition_slab};
 
 use super::*;
 use crate::atlas::{River, RiverPoint, node_direction};
-use crate::rivers::{RiverShape, centreline, river_tiles, river_tiles_on};
+use crate::rivers::{
+    RiverCorridors, RiverShape, RiverTile, centreline, river_tiles, river_tiles_on,
+};
 use crate::seed::splitmix64;
 
 const SEED: u64 = 1;
@@ -1328,6 +1330,97 @@ fn the_river_tiles_are_the_same_for_any_thread_count() {
     let seven = river_tiles_on(river.atlas(), river.params(), SEED, 4, 7);
     assert!(!one.is_empty());
     assert_eq!(one, seven);
+}
+
+/// The tiles [`RiverCorridors`] builds one at a time, in order and without the empty ones, and
+/// the tiles of the full build; every built tile within its bound.
+fn corridor_tiles_and_full_build(
+    sampler: Arc<PlanetSampler>,
+    cells_per_tile: u32,
+    threads: usize,
+) -> (Vec<RiverTile>, Vec<RiverTile>) {
+    let full = river_tiles_on(
+        sampler.atlas(),
+        sampler.params(),
+        sampler.seed(),
+        cells_per_tile,
+        threads,
+    );
+    let corridors = RiverCorridors::new(Arc::clone(&sampler), cells_per_tile);
+    let mut lazy = Vec::new();
+    for (index, tile) in corridors.tiles().iter().enumerate() {
+        let built = corridors.build(index);
+        assert_eq!(built.origin_m, tile.origin_m);
+        if built.vertices.is_empty() {
+            assert!(built.indices.is_empty());
+            continue;
+        }
+        assert!(
+            built.radius_m <= tile.bound_m,
+            "tile {}: radius {} over the bound {}",
+            tile.id,
+            built.radius_m,
+            tile.bound_m
+        );
+        lazy.push(built);
+    }
+    (lazy, full)
+}
+
+/// A tile built alone from the segments the carve lists near it equals the full build's tile,
+/// for tiles of one, four and eight atlas cells (the game's size) and for a narrow stream.
+#[test]
+fn corridor_tiles_built_one_at_a_time_equal_the_full_build() {
+    for cells_per_tile in [1u32, 4, 8] {
+        let (lazy, full) =
+            corridor_tiles_and_full_build(Arc::new(river_sampler()), cells_per_tile, 1);
+        assert!(!full.is_empty());
+        assert_eq!(lazy.len(), full.len(), "{cells_per_tile} cells per tile");
+        assert!(lazy == full, "{cells_per_tile} cells per tile");
+    }
+    let (lazy, full) = corridor_tiles_and_full_build(Arc::new(small_river_sampler(4.0, 0.4)), 8, 1);
+    assert!(!full.is_empty());
+    assert!(lazy == full);
+    let plain = Arc::new(sampler());
+    assert!(RiverCorridors::new(plain, 8).tiles().is_empty());
+}
+
+/// The same on the real seed 1 planet (every river, the cube edges): run with `--ignored
+/// --nocapture` in release; builds the corridors twice.
+#[test]
+#[ignore]
+fn real_atlas_corridor_tiles_equal_the_full_build() {
+    let params = PlanetParams::default();
+    let (atlas, _) = PlanetAtlas::load_or_build(
+        PlanetAtlas::default_cache_dir().as_deref(),
+        SEED,
+        &params,
+        4,
+        &crate::atlas::AtlasProgress::default(),
+    );
+    let sampler = Arc::new(PlanetSampler::new(
+        SEED,
+        &params,
+        BASE_VOXEL_M,
+        Arc::new(atlas),
+    ));
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let start = Instant::now();
+    let corridors = RiverCorridors::new(Arc::clone(&sampler), 8);
+    println!(
+        "{} candidate tiles in {:.0} ms",
+        corridors.tiles().len(),
+        start.elapsed().as_secs_f64() * 1.0e3
+    );
+    let (lazy, full) = corridor_tiles_and_full_build(sampler, 8, cores);
+    println!(
+        "{} tiles built alone, {} in the full build",
+        lazy.len(),
+        full.len()
+    );
+    assert_eq!(lazy.len(), full.len());
+    let differing = lazy.iter().zip(&full).filter(|(a, b)| a != b).count();
+    assert_eq!(differing, 0);
 }
 
 /// Every ground point the carve cuts more than a voxel below the river's level lies under a strip

@@ -14,8 +14,8 @@ use vx_render::{
 use vx_universe::SystemConfig;
 use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
 use vx_worldgen::{
-    AtlasProgress, AtlasReport, AtlasStage, AtlasStats, PlanetAtlas, PlanetSampler,
-    material_roughness, material_textures, river_tiles,
+    AtlasProgress, AtlasReport, AtlasStage, AtlasStats, PlanetAtlas, PlanetSampler, RiverCorridors,
+    material_roughness, material_textures,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -108,9 +108,9 @@ impl App {
     }
 }
 
-/// The river corridors in the renderer's vertex (D52) and the looks of the water bodies (D57),
-/// built together on the startup thread: the palette indices of the vertices come from the looks.
-type RiverWater = (RiverSet, WaterLooks);
+/// The planet's river corridors, built a tile at a time near the camera (D52), and the looks of
+/// the water bodies (D57), whose palette the corridor vertices index; made on the startup thread.
+type RiverWater = (Arc<RiverCorridors>, Arc<WaterLooks>);
 
 /// Everything loaded off the main thread at startup (D9).
 struct Startup {
@@ -1325,15 +1325,15 @@ impl Running {
     fn poll_startup(&mut self, args: &Args) {
         if let Some(rx) = &self.pending_rivers {
             match rx.try_recv() {
-                Ok((rivers, looks)) => {
-                    self.rivers = rivers;
+                Ok((corridors, looks)) => {
                     looks.install(&mut self.renderer);
+                    self.rivers = RiverSet::from_corridors(corridors, looks, self.jobs.clone());
                     self.pending_rivers = None;
                     self.world_since = Some(Instant::now());
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    tracing::error!("the river corridors were not built");
+                    tracing::error!("the river corridors were not indexed");
                     self.pending_rivers = None;
                 }
             }
@@ -1798,7 +1798,8 @@ impl Running {
              walk_m={:.1} walk_grounded_pct={:.1} walk_penetration_m_max={:.3} \
              atlas_cells={} atlas_ms={:.0} atlas_cached={} gpu_river_depth_ms_mean={:.3} \
              gpu_river_depth_ms_max={:.3} river_tiles={} river_tiles_drawn={} river_tiles_resident={} \
-             river_upload_failures={} river_uploads={} river_evictions={} gpu_water_mb={:.1} \
+             river_upload_failures={} river_uploads={} river_evictions={} river_builds={} \
+             gpu_water_mb={:.1} \
              gpu_frame_targets_mb={:.1} gpu_frame_resources_mb={:.1} gpu_cull_ms_mean={:.3} \
              gpu_shadow_ms_mean={:.3} gpu_ao_ms_mean={:.3} gpu_post_ms_mean={:.3} \
              gpu_lighting_ms_mean={:.3} gpu_ambient_ms_mean={:.3} full_res_lighting={} \
@@ -1889,6 +1890,7 @@ impl Running {
             self.rivers.upload_failures(),
             self.rivers.churn().0,
             self.rivers.churn().1,
+            self.rivers.build_count(),
             memory.water.total() as f64 / 1.0e6,
             memory.frame_target_bytes as f64 / 1.0e6,
             memory.frame_resources_bytes() as f64 / 1.0e6,
@@ -2061,7 +2063,7 @@ fn spawn_startup(
                 stages.mark("flora");
                 tracing::info!("startup stages: {}", stages.report());
                 let (tiles_tx, tiles_rx) = channel();
-                let rivers = (Arc::clone(&atlas), params, config.seed, tiles_tx);
+                let rivers = (Arc::clone(&sampler), tiles_tx);
                 let startup = Startup {
                     config,
                     system,
@@ -2083,14 +2085,14 @@ fn spawn_startup(
             })();
             // A closed receiver means the app is shutting down.
             match result {
-                Ok((startup, (atlas, params, seed, tiles_tx))) => {
+                Ok((startup, (sampler, tiles_tx))) => {
                     if tx.send(Ok(startup)).is_err() {
                         return;
                     }
                     let begin = Instant::now();
-                    let tiles = river_tiles(&atlas, &params, seed, RIVER_TILE_CELLS);
-                    let built_ms = begin.elapsed().as_secs_f64() * 1.0e3;
-                    let looks = WaterLooks::new(&atlas, &tiles);
+                    let corridors = RiverCorridors::new(Arc::clone(&sampler), RIVER_TILE_CELLS);
+                    let indexed_ms = begin.elapsed().as_secs_f64() * 1.0e3;
+                    let looks = WaterLooks::new(sampler.atlas());
                     let (worst, mean) = looks.quantisation_error();
                     let [s, g, t, a] = looks.lake_weights();
                     tracing::info!(
@@ -2099,14 +2101,13 @@ fn spawn_startup(
                          glacial, {t:.2} tannin, {a:.2} algae",
                         looks.palette().len()
                     );
-                    let set = RiverSet::new(tiles, &looks);
                     tracing::info!(
-                        "river corridors: {} tiles in {built_ms:.0} ms, looks and the renderer's \
-                         vertices {:.0} ms more",
-                        set.tile_count(),
-                        begin.elapsed().as_secs_f64() * 1.0e3 - built_ms
+                        "river corridors: {} candidate tiles indexed in {indexed_ms:.0} ms, looks \
+                         {:.0} ms more; tiles build near the camera",
+                        corridors.tiles().len(),
+                        begin.elapsed().as_secs_f64() * 1.0e3 - indexed_ms
                     );
-                    let _ = tiles_tx.send((set, looks));
+                    let _ = tiles_tx.send((Arc::new(corridors), Arc::new(looks)));
                 }
                 Err(e) => {
                     let _ = tx.send(Err(e));

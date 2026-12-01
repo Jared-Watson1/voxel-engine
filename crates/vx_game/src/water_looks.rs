@@ -12,15 +12,17 @@
 //! sea is one constant body: its tuned look moved by the difference of `sea_optics` from
 //! [`WaterOptics::SEA`] (none on the planets built so far).
 //!
-//! River mixes vary along each course, so the palette is cut from the planet's corridor mixes by
-//! median cut (deterministic: points sorted by their packed mix) into at most 255 entries, entry
-//! 0 kept for clear water; a mix maps to the entry of its own box. Lakes share one look (the
+//! River mixes vary along each course, so the palette is cut from the mixes of the rivers' atlas
+//! points (a corridor section takes the mix of its segment's first point, so these are every mix
+//! a corridor vertex can carry, each point counted once) by median cut (deterministic: points
+//! sorted by their packed mix) into at most 255 entries, entry 0 kept for clear water; a mix maps
+//! to the entry of its own box. Lakes share one look (the
 //! level map carries no lake id): the area weighted mean of the lakes' weights, recovered from
 //! `PlanetAtlas::lake_optics` by least squares over the preset differences.
 
 use glam::Vec3;
 use vx_render::{BodyLook, PaletteLook, WATER_PALETTE_SIZE, WaterLook};
-use vx_worldgen::{PlanetAtlas, RiverTile, WaterMix, WaterOptics};
+use vx_worldgen::{PlanetAtlas, WaterMix, WaterOptics};
 
 /// The four presets in the order of the weights of a [`WaterMix`].
 const PRESETS: [WaterOptics; 4] = [
@@ -253,16 +255,20 @@ impl WaterLooks {
         }
     }
 
-    /// The looks of the planet of `atlas`, with the palette cut from the mixes of the corridor
-    /// vertices of `tiles` (the river tiles of that atlas). Tens of milliseconds: build it off
-    /// the main thread.
-    pub fn new(atlas: &PlanetAtlas, tiles: &[RiverTile]) -> Self {
-        // Runs of equal mixes first (a section's vertices and the sections of one river point
-        // share theirs), then sorted and merged: millions of vertices, thousands of runs.
+    /// The looks of the planet of `atlas`, with the palette cut from the mixes of the first
+    /// points of its river segments. Milliseconds: build it off the main thread.
+    pub fn new(atlas: &PlanetAtlas) -> Self {
+        // Runs of equal mixes first (neighbouring points of a river mostly share theirs), then
+        // sorted and merged.
         let mut runs: Vec<(u32, u32)> = Vec::new();
-        for key in tiles
+        for key in atlas
+            .rivers()
             .iter()
-            .flat_map(|t| t.vertices.iter().map(|v| pack(v.water_mix)))
+            .enumerate()
+            .flat_map(|(river, r)| {
+                (0..r.points.len().saturating_sub(1)).map(move |point| (river, point))
+            })
+            .map(|(river, point)| pack(atlas.river_water_mix(river, point)))
         {
             match runs.last_mut() {
                 Some((k, count)) if *k == key => *count += 1,

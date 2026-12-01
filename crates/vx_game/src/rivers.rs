@@ -9,14 +9,18 @@
 //! renderer draws the visible ones into the river targets. The river pools therefore bound the
 //! corridors near the camera, not the corridors of the planet.
 
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
 use glam::{DVec3, Mat4, Vec3};
-use vx_core::Budgets;
+use vx_core::{Budgets, CancelToken, JobSystem, Priority};
 use vx_render::{
     PoolError, Renderer, RiverMeshHandle, RiverPlacement, RiverVertex, frustum_planes,
 };
-use vx_worldgen::RiverTile;
+use vx_worldgen::{RiverCorridors, RiverTile};
 
 use crate::water_looks::WaterLooks;
+use crate::world::STAGE_RIVERS;
 
 /// Atlas cells per river tile edge: about 15 km at the defaults, 9,600 tiles of up to a 14 km
 /// radius over the planet (measured by workstream B), so the distance cull draws only the water
@@ -196,8 +200,25 @@ impl GpuTile {
     }
 }
 
+/// Where a tile's mesh stands.
+enum Mesh {
+    /// Built and converted, in memory.
+    Ready(GpuTile),
+    /// Not built, or freed after the camera left.
+    Missing,
+    /// A build job is queued or running.
+    Pending(CancelToken),
+    /// Built to nothing: the tile's candidate segments put no piece in it.
+    Empty,
+}
+
 struct Tile {
-    mesh: GpuTile,
+    /// The tile centre's direction times the planet radius, body fixed metres.
+    origin_m: DVec3,
+    /// Bound on the distance from `origin_m` to every vertex: the corridors' bound until the
+    /// tile is built, then the built tile's radius.
+    radius_m: f64,
+    mesh: Mesh,
     /// The mesh on the GPU while the tile is resident.
     handle: Option<RiverMeshHandle>,
     visible: bool,
@@ -208,8 +229,45 @@ struct Tile {
 }
 
 impl Tile {
+    fn ready(&self) -> Option<&GpuTile> {
+        match &self.mesh {
+            Mesh::Ready(mesh) => Some(mesh),
+            _ => None,
+        }
+    }
+
     fn upload_bytes(&self) -> usize {
-        self.mesh.vertices.len() * size_of::<RiverVertex>() + self.mesh.indices.len() * 4
+        self.ready().map_or(0, |mesh| {
+            mesh.vertices.len() * size_of::<RiverVertex>() + mesh.indices.len() * 4
+        })
+    }
+}
+
+/// A tile built by a job: its index in the set and its mesh, `None` when it holds nothing.
+type Built = (u32, Option<GpuTile>);
+
+/// How a set built from the planet's corridors builds a tile.
+enum BuildMode {
+    /// A job on the game's job system (rule 3); the result arrives on a later update.
+    Jobs(JobSystem),
+    /// In the update itself (tests).
+    #[cfg(test)]
+    Inline,
+}
+
+/// The planet's corridors the set builds its tiles from (D52).
+struct Builder {
+    corridors: Arc<RiverCorridors>,
+    looks: Arc<WaterLooks>,
+    mode: BuildMode,
+    tx: Sender<Built>,
+    rx: Receiver<Built>,
+}
+
+impl Builder {
+    fn build(corridors: &RiverCorridors, looks: &WaterLooks, index: u32) -> Option<GpuTile> {
+        let tile = corridors.build(index as usize);
+        (!tile.vertices.is_empty() && !tile.indices.is_empty()).then(|| GpuTile::new(tile, looks))
     }
 }
 
@@ -217,30 +275,37 @@ impl Tile {
 #[derive(Default)]
 pub struct RiverSet {
     tiles: Vec<Tile>,
-    /// Scratch of a frame: the tiles to upload as (distance, index).
+    /// Builds the tiles on demand; `None` for a set over tiles given ahead.
+    builder: Option<Builder>,
+    /// Scratch of a frame: the tiles to upload, and the tiles to build, as (distance, index).
     wanted: Vec<(f64, u32)>,
+    to_build: Vec<(f64, u32)>,
     resident: usize,
     resident_vertices: usize,
     uploads: u64,
     evictions: u64,
+    builds: u64,
     /// Calls of [`RiverSet::update`].
     updates: u64,
     upload_failures: usize,
-    /// Tiles in range that the last update left for a later frame.
+    /// Tiles in range that the last update left for a later frame, to upload or to build.
     backlog: usize,
 }
 
 impl RiverSet {
-    /// A set over `tiles` (static meshes, once per planet), none resident, each vertex taking its
-    /// palette entry from `looks`. Tiles without triangles are dropped. Converts every vertex of
-    /// the planet: build it off the main thread.
+    /// A set over `tiles` built ahead (static meshes, once per planet), none resident, each
+    /// vertex taking its palette entry from `looks`. Tiles without triangles are dropped.
+    /// Converts every vertex: build it off the main thread.
+    #[cfg(test)]
     pub fn new(tiles: Vec<RiverTile>, looks: &WaterLooks) -> Self {
         Self {
             tiles: tiles
                 .into_iter()
                 .filter(|t| !t.vertices.is_empty() && !t.indices.is_empty())
                 .map(|tile| Tile {
-                    mesh: GpuTile::new(tile, looks),
+                    origin_m: tile.origin_m,
+                    radius_m: tile.radius_m,
+                    mesh: Mesh::Ready(GpuTile::new(tile, looks)),
                     handle: None,
                     visible: false,
                     refused_at: None,
@@ -250,16 +315,132 @@ impl RiverSet {
         }
     }
 
-    /// True once every tile within [`RIVER_RESIDENT_DISTANCE_M`] of the last update's camera is
-    /// resident (or was refused by the pools).
-    pub fn is_complete(&self) -> bool {
-        self.backlog == 0
+    /// A set over the tiles of `corridors`, none built: a tile is built by a job on `jobs` once
+    /// its bound comes within [`RIVER_RESIDENT_DISTANCE_M`] of the camera, nearest first, and
+    /// freed from memory with its GPU mesh beyond [`RIVER_EVICT_DISTANCE_M`] (D52). Each vertex
+    /// takes its palette entry from `looks`.
+    pub fn from_corridors(
+        corridors: Arc<RiverCorridors>,
+        looks: Arc<WaterLooks>,
+        jobs: JobSystem,
+    ) -> Self {
+        Self::with_builder(corridors, looks, BuildMode::Jobs(jobs))
     }
 
-    /// One frame of the resident set for the camera of `cull`: frees the resident tiles beyond
-    /// [`RIVER_EVICT_DISTANCE_M`], uploads the missing tiles within
-    /// [`RIVER_RESIDENT_DISTANCE_M`] nearest first within [`RIVER_UPLOAD_BYTES_PER_FRAME`] (at
-    /// least one per frame), selects the visible ones and rewrites the placements that changed;
+    /// A set over the tiles of `corridors` that builds each tile inside the update that wants
+    /// it, so a test sees the built tile uploaded in the same frame.
+    #[cfg(test)]
+    fn inline(corridors: Arc<RiverCorridors>, looks: Arc<WaterLooks>) -> Self {
+        Self::with_builder(corridors, looks, BuildMode::Inline)
+    }
+
+    fn with_builder(
+        corridors: Arc<RiverCorridors>,
+        looks: Arc<WaterLooks>,
+        mode: BuildMode,
+    ) -> Self {
+        let tiles = corridors
+            .tiles()
+            .iter()
+            .map(|t| Tile {
+                origin_m: t.origin_m,
+                radius_m: t.bound_m,
+                mesh: Mesh::Missing,
+                handle: None,
+                visible: false,
+                refused_at: None,
+            })
+            .collect();
+        let (tx, rx) = channel();
+        Self {
+            tiles,
+            builder: Some(Builder {
+                corridors,
+                looks,
+                mode,
+                tx,
+                rx,
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// True once the set has been updated and every tile within [`RIVER_RESIDENT_DISTANCE_M`] of
+    /// the last update's camera is built and resident (or built to nothing, or refused by the
+    /// pools).
+    pub fn is_complete(&self) -> bool {
+        self.updates > 0 && self.backlog == 0
+    }
+
+    /// Takes the meshes the build jobs finished; a tile the camera left meanwhile drops its own.
+    fn receive(&mut self) {
+        let Some(builder) = &self.builder else {
+            return;
+        };
+        while let Ok((index, mesh)) = builder.rx.try_recv() {
+            let tile = &mut self.tiles[index as usize];
+            if !matches!(tile.mesh, Mesh::Pending(_)) {
+                continue;
+            }
+            self.builds += 1;
+            tile.mesh = match mesh {
+                Some(mesh) => {
+                    tile.radius_m = mesh.radius_m;
+                    Mesh::Ready(mesh)
+                }
+                None => Mesh::Empty,
+            };
+        }
+    }
+
+    /// Queues the builds of the tiles in `to_build`, nearest first.
+    fn request_builds(&mut self) {
+        let Some(builder) = &self.builder else {
+            return;
+        };
+        self.to_build
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for &(distance_m, index) in &self.to_build {
+            let tile = &mut self.tiles[index as usize];
+            match &builder.mode {
+                BuildMode::Jobs(jobs) => {
+                    let token = CancelToken::new();
+                    tile.mesh = Mesh::Pending(token.clone());
+                    let (corridors, looks, tx) = (
+                        Arc::clone(&builder.corridors),
+                        Arc::clone(&builder.looks),
+                        builder.tx.clone(),
+                    );
+                    // The chunks' streaming priority in 32 m steps: the ground near the camera
+                    // first, a tile around the camera with the nearest chunks.
+                    let steps = (distance_m.max(0.0) / 32.0) as u64;
+                    let priority = Priority::streaming(steps.saturating_mul(steps));
+                    jobs.spawn(STAGE_RIVERS, priority, token, move |token| {
+                        if token.is_cancelled() {
+                            return;
+                        }
+                        let mesh = Builder::build(&corridors, &looks, index);
+                        let _ = tx.send((index, mesh));
+                    });
+                }
+                #[cfg(test)]
+                BuildMode::Inline => {
+                    let (token, mesh) = (
+                        CancelToken::new(),
+                        Builder::build(&builder.corridors, &builder.looks, index),
+                    );
+                    tile.mesh = Mesh::Pending(token);
+                    let _ = builder.tx.send((index, mesh));
+                }
+            }
+        }
+    }
+
+    /// One frame of the resident set for the camera of `cull`: takes the finished builds, frees
+    /// the resident tiles beyond [`RIVER_EVICT_DISTANCE_M`] (and their memory when the set builds
+    /// on demand), queues the builds of the missing tiles within [`RIVER_RESIDENT_DISTANCE_M`],
+    /// uploads the built ones nearest first within [`RIVER_UPLOAD_BYTES_PER_FRAME`] (at least
+    /// one per frame), selects the visible ones and rewrites the placements that changed;
     /// `rebased` rewrites every offset against the new render origin `origin`. A tile the pools
     /// cannot hold is counted and logged, not fatal.
     pub fn update(
@@ -271,34 +452,79 @@ impl RiverSet {
     ) {
         profiling::scope!("rivers");
         self.updates += 1;
+        self.receive();
         self.wanted.clear();
+        self.to_build.clear();
+        let lazy = self.builder.is_some();
+        let mut building = 0;
         for (index, tile) in self.tiles.iter_mut().enumerate() {
-            let distance_m = cull.distance_m(tile.mesh.origin_m, tile.mesh.radius_m);
+            let distance_m = cull.distance_m(tile.origin_m, tile.radius_m);
             let Some(handle) = tile.handle else {
-                let waits = tile.refused_at.is_some_and(|(evictions, update)| {
-                    evictions == self.evictions && self.updates - update < REFUSED_RETRY_UPDATES
-                });
-                if distance_m < RIVER_RESIDENT_DISTANCE_M && !waits {
-                    self.wanted.push((distance_m, index as u32));
+                let near = distance_m < RIVER_RESIDENT_DISTANCE_M;
+                match &tile.mesh {
+                    Mesh::Ready(_) if near => {
+                        let waits = tile.refused_at.is_some_and(|(evictions, update)| {
+                            evictions == self.evictions
+                                && self.updates - update < REFUSED_RETRY_UPDATES
+                        });
+                        if !waits {
+                            self.wanted.push((distance_m, index as u32));
+                        }
+                    }
+                    Mesh::Ready(_) if lazy && distance_m > RIVER_EVICT_DISTANCE_M => {
+                        tile.mesh = Mesh::Missing;
+                        tile.refused_at = None;
+                    }
+                    Mesh::Missing if near => self.to_build.push((distance_m, index as u32)),
+                    Mesh::Pending(token) if distance_m > RIVER_EVICT_DISTANCE_M => {
+                        token.cancel();
+                        tile.mesh = Mesh::Missing;
+                    }
+                    Mesh::Pending(_) if near => building += 1,
+                    _ => {}
                 }
                 continue;
             };
+            let vertices = tile.ready().map_or(0, |mesh| mesh.vertices.len());
             if distance_m > RIVER_EVICT_DISTANCE_M {
                 pool.free(handle);
                 tile.handle = None;
                 tile.visible = false;
                 self.resident -= 1;
-                self.resident_vertices -= tile.mesh.vertices.len();
+                self.resident_vertices -= vertices;
                 self.evictions += 1;
+                if lazy {
+                    tile.mesh = Mesh::Missing;
+                }
                 continue;
             }
-            let visible = cull.keeps(tile.mesh.origin_m, tile.mesh.radius_m);
-            if visible != tile.visible || rebased {
+            let visible = cull.keeps(tile.origin_m, tile.radius_m);
+            if (visible != tile.visible || rebased)
+                && let Some(placed) = tile.ready().map(|mesh| placement(mesh, origin, visible))
+            {
                 tile.visible = visible;
-                pool.place(handle, placement(&tile.mesh, origin, visible));
+                pool.place(handle, placed);
             }
         }
-        self.backlog = 0;
+        building += self.to_build.len();
+        self.request_builds();
+        if matches!(
+            self.builder.as_ref().map(|b| &b.mode),
+            Some(BuildMode::Jobs(_))
+        ) {
+            self.backlog = building;
+        } else {
+            // Inline builds are done: take them and upload this frame.
+            self.backlog = 0;
+            if !self.to_build.is_empty() {
+                self.receive();
+                for &(distance_m, index) in &self.to_build {
+                    if self.tiles[index as usize].ready().is_some() {
+                        self.wanted.push((distance_m, index));
+                    }
+                }
+            }
+        }
         if self.wanted.is_empty() {
             return;
         }
@@ -309,22 +535,25 @@ impl RiverSet {
             let tile = &mut self.tiles[index as usize];
             let size = tile.upload_bytes();
             if bytes > 0 && bytes + size > RIVER_UPLOAD_BYTES_PER_FRAME {
-                self.backlog = self.wanted.len() - taken;
+                self.backlog += self.wanted.len() - taken;
                 break;
             }
             bytes += size;
-            let visible = cull.keeps(tile.mesh.origin_m, tile.mesh.radius_m);
+            let visible = cull.keeps(tile.origin_m, tile.radius_m);
+            let Mesh::Ready(mesh) = &tile.mesh else {
+                continue;
+            };
             match pool.upload(
-                &tile.mesh.vertices,
-                &tile.mesh.indices,
-                placement(&tile.mesh, origin, visible),
+                &mesh.vertices,
+                &mesh.indices,
+                placement(mesh, origin, visible),
             ) {
                 Ok(handle) => {
+                    self.resident_vertices += mesh.vertices.len();
                     tile.handle = Some(handle);
                     tile.visible = visible;
                     tile.refused_at = None;
                     self.resident += 1;
-                    self.resident_vertices += tile.mesh.vertices.len();
                     self.uploads += 1;
                 }
                 Err(e) => {
@@ -342,9 +571,14 @@ impl RiverSet {
         }
     }
 
-    /// Tiles of the planet that hold corridors.
+    /// Tiles of the planet that may hold corridors (built or not).
     pub fn tile_count(&self) -> usize {
         self.tiles.len()
+    }
+
+    /// Tiles built since the set was created (rebuilds after a return count again).
+    pub fn build_count(&self) -> u64 {
+        self.builds
     }
 
     /// Tiles resident on the GPU.
@@ -372,11 +606,14 @@ impl RiverSet {
         (self.uploads, self.evictions)
     }
 
-    /// Frees every resident tile and forgets the planet's tiles.
+    /// Frees every resident tile, cancels the builds and forgets the planet's tiles.
     pub fn release(&mut self, pool: &mut impl RiverPool) {
         for tile in self.tiles.drain(..) {
             if let Some(handle) = tile.handle {
                 pool.free(handle);
+            }
+            if let Mesh::Pending(token) = tile.mesh {
+                token.cancel();
             }
         }
         *self = Self::default();
@@ -724,13 +961,17 @@ mod tests {
     fn assert_resident_set(set: &RiverSet, cull: &RiverCull, pool: &ModelPool) {
         let mut vertices = 0;
         for tile in &set.tiles {
-            let distance_m = cull.distance_m(tile.mesh.origin_m, tile.mesh.radius_m);
+            let distance_m = cull.distance_m(tile.origin_m, tile.radius_m);
             if tile.handle.is_some() {
                 assert!(distance_m <= RIVER_EVICT_DISTANCE_M, "a far tile stayed");
-                vertices += tile.mesh.vertices.len();
+                vertices += tile
+                    .ready()
+                    .expect("a resident tile is built")
+                    .vertices
+                    .len();
             } else {
                 assert!(!tile.visible, "a tile off the GPU is marked drawn");
-                if set.is_complete() && tile.refused_at.is_none() {
+                if set.is_complete() && tile.refused_at.is_none() && tile.ready().is_some() {
                     assert!(
                         distance_m >= RIVER_RESIDENT_DISTANCE_M,
                         "a near tile is missing"
@@ -907,32 +1148,122 @@ mod tests {
         assert!(set.tiles[1].handle.is_some());
     }
 
-    /// The live bug of 2026-11-09 (`vertex pool full`, 1,115 tiles without water): the strips
-    /// of the 600 km planet at seed 1 exceed the river vertex pool, so the whole set can never
-    /// be resident. Along three great circles at 1 km altitude and at stands over the densest
-    /// tiles the resident set never fills the pools.
+    /// The tiles of the real seed 1 planet build when the camera comes near and leave memory
+    /// with it: a stand over the tile with the most river segments settles with its
+    /// surroundings built and resident, a camera 200 km away holds no built tile, and the
+    /// return builds the same tiles again. Loads the cached atlas (builds it once otherwise).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "loads the 600 km atlas: release only")]
+    fn the_seed_1_corridors_build_near_the_camera_and_leave_with_it() {
+        use vx_core::PlanetParams;
+        use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler};
+
+        let params = PlanetParams::default();
+        let (atlas, _) = PlanetAtlas::load_or_build(
+            PlanetAtlas::default_cache_dir().as_deref(),
+            1,
+            &params,
+            4,
+            &AtlasProgress::default(),
+        );
+        let atlas = Arc::new(atlas);
+        let sampler = Arc::new(PlanetSampler::new(1, &params, 1.0, Arc::clone(&atlas)));
+        let corridors = Arc::new(RiverCorridors::new(sampler, RIVER_TILE_CELLS));
+        let densest = corridors
+            .tiles()
+            .iter()
+            .max_by_key(|t| t.segment_count())
+            .expect("the planet has rivers")
+            .origin_m
+            .normalize();
+        let mut set = RiverSet::inline(corridors, Arc::new(WaterLooks::new(&atlas)));
+        assert!(!set.is_complete(), "complete before the first update");
+        let mut pool = ModelPool::real();
+        let radius_m = params.radius_m();
+        let stand = |set: &mut RiverSet, pool: &mut ModelPool, up: DVec3| {
+            let forward = up.cross(DVec3::new(0.3, 0.5, 0.81)).normalize();
+            let camera = up * (radius_m + 1_000.0);
+            let cull = RiverCull::new(
+                camera,
+                view_proj(forward.as_vec3(), up.as_vec3()),
+                radius_m - 4_000.0,
+            );
+            for _ in 0..600 {
+                set.update(&cull, camera, false, pool);
+                if set.is_complete() {
+                    return cull;
+                }
+            }
+            panic!("a stand did not settle within ten seconds of frames");
+        };
+        let built = |set: &RiverSet| set.tiles.iter().filter(|t| t.ready().is_some()).count();
+
+        let cull = stand(&mut set, &mut pool, densest);
+        assert_resident_set(&set, &cull, &pool);
+        let (resident, near) = (set.resident_count(), built(&set));
+        assert!(
+            resident > 0 && near >= resident,
+            "{resident} resident, {near} built"
+        );
+        assert_eq!(set.upload_failures(), 0);
+        let first_builds = set.build_count();
+
+        let away = (densest + densest.any_orthogonal_vector() * (200_000.0 / radius_m)).normalize();
+        stand(&mut set, &mut pool, away);
+        stand(&mut set, &mut pool, (densest * 3.0 + away).normalize());
+        let far = stand(&mut set, &mut pool, away);
+        for tile in &set.tiles {
+            if tile.ready().is_some() {
+                assert!(far.distance_m(tile.origin_m, tile.radius_m) <= RIVER_EVICT_DISTANCE_M);
+            }
+        }
+
+        stand(&mut set, &mut pool, densest);
+        assert_eq!(set.resident_count(), resident);
+        assert!(set.build_count() >= first_builds + near as u64);
+        println!(
+            "RIVER-STAND tiles={} resident={resident} built={near} builds={} vertices={}",
+            set.tile_count(),
+            set.build_count(),
+            set.vertex_count()
+        );
+    }
+
+    /// The live bug of 2026-11-09 (`vertex pool full`, 1,115 tiles without water): the
+    /// corridors of the 600 km planet at seed 1 exceed the river vertex pool, so the whole set
+    /// can never be resident. Along three great circles at 1 km altitude and at stands over the
+    /// tiles with the most river segments, building each tile as it comes in range (D52), the
+    /// resident set never fills the pools.
     #[test]
     #[cfg_attr(debug_assertions, ignore = "builds the 600 km atlas: release only")]
     fn the_seed_1_planet_streams_along_a_flight_without_a_refused_upload() {
         use vx_core::PlanetParams;
-        use vx_worldgen::{AtlasProgress, PlanetAtlas, river_tiles};
+        use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler};
 
         let params = PlanetParams::default();
         assert_eq!(params.radius_km, 600.0);
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let atlas = PlanetAtlas::build(1, &params, threads, &AtlasProgress::default());
-        let tiles = river_tiles(&atlas, &params, 1, RIVER_TILE_CELLS);
+        let atlas = Arc::new(PlanetAtlas::build(
+            1,
+            &params,
+            threads,
+            &AtlasProgress::default(),
+        ));
+        let sampler = Arc::new(PlanetSampler::new(1, &params, 1.0, Arc::clone(&atlas)));
+        let begin = std::time::Instant::now();
+        let corridors = Arc::new(RiverCorridors::new(sampler, RIVER_TILE_CELLS));
+        let index_ms = begin.elapsed().as_secs_f64() * 1.0e3;
         let radius_m = params.radius_m();
-        let planet_vertices: usize = tiles.iter().map(|t| t.vertices.len()).sum();
-        let mut densest: Vec<(usize, DVec3)> = tiles
+        let mut densest: Vec<(usize, DVec3)> = corridors
+            .tiles()
             .iter()
-            .map(|t| (t.vertices.len(), t.origin_m.normalize()))
+            .map(|t| (t.segment_count(), t.origin_m.normalize()))
             .collect();
         densest.sort_unstable_by_key(|t| std::cmp::Reverse(t.0));
         densest.truncate(32);
 
         let begin = std::time::Instant::now();
-        let looks = WaterLooks::new(&atlas, &tiles);
+        let looks = WaterLooks::new(&atlas);
         let looks_ms = begin.elapsed().as_secs_f64() * 1.0e3;
         let (worst, mean) = looks.quantisation_error();
         println!(
@@ -941,12 +1272,8 @@ mod tests {
             looks.palette().len(),
             looks.lake_weights()
         );
-        let begin = std::time::Instant::now();
-        let mut set = RiverSet::new(tiles, &looks);
-        println!(
-            "RIVER-HANDOVER looks_ms={looks_ms:.0} convert_ms={:.0}",
-            begin.elapsed().as_secs_f64() * 1.0e3
-        );
+        println!("RIVER-HANDOVER index_ms={index_ms:.0} looks_ms={looks_ms:.0}");
+        let mut set = RiverSet::inline(corridors, Arc::new(looks));
         let mut pool = ModelPool::real();
         let mut peak_resident = 0;
         let mut frames = 0_u64;
@@ -998,11 +1325,11 @@ mod tests {
 
         let (uploads, evictions) = set.churn();
         println!(
-            "RIVER-RESIDENT planet_tiles={} planet_vertices={} frames={frames} uploads={uploads} \
+            "RIVER-RESIDENT candidate_tiles={} builds={} frames={frames} uploads={uploads} \
              evictions={evictions} peak_resident_tiles={peak_resident} peak_vertex_mb={:.2} of \
              {:.0} peak_index_mb={:.2} of {:.0}",
             set.tile_count(),
-            planet_vertices,
+            set.build_count(),
             pool.peak[0] as f64 / 1.0e6,
             vx_render::RIVER_VERTEX_POOL_BYTES as f64 / 1.0e6,
             pool.peak[1] as f64 / 1.0e6,
