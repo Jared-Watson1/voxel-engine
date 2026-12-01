@@ -330,8 +330,17 @@ pub(crate) struct CrestGrid {
 impl CrestGrid {
     /// The 4 x 4 nodes `i - 1` to `i + 2`, `j - 1` to `j + 2` of `face`, as
     /// `PlanetSampler::stencil_from_cache` gathers them.
-    fn stencil(&mut self, s: &PlanetSampler, face: CubeFace, i: i32, j: i32) -> [f64; 16] {
+    /// The 4 x 4 node heights around cell `(i, j)` and the erosion filter's ridge values of the
+    /// four nodes of the cell itself (D54), row major.
+    fn stencil(
+        &mut self,
+        s: &PlanetSampler,
+        face: CubeFace,
+        i: i32,
+        j: i32,
+    ) -> ([f64; 16], [f32; 4]) {
         let mut out = [0.0; 16];
+        let mut ridge = [0.0f32; 4];
         for jj in 0..4 {
             for ii in 0..4 {
                 let (ni, nj) = (i - 1 + ii, j - 1 + jj);
@@ -345,11 +354,14 @@ impl CrestGrid {
                         t
                     }
                 };
-                out[(jj * 4 + ii) as usize] =
-                    tile[(nj.rem_euclid(TILE) * TILE + ni.rem_euclid(TILE)) as usize];
+                let node = (nj.rem_euclid(TILE) * TILE + ni.rem_euclid(TILE)) as usize;
+                out[(jj * 4 + ii) as usize] = tile[node];
+                if (1..3).contains(&ii) && (1..3).contains(&jj) {
+                    ridge[((jj - 1) * 2 + ii - 1) as usize] = tile.ridge[node];
+                }
             }
         }
-        out
+        (out, ridge)
     }
 }
 
@@ -408,6 +420,10 @@ pub(crate) struct Crest {
     /// Mean fall from the grid nodes to their neighbours over the node spacing, in slope units:
     /// positive on crests and spurs, negative in hollows and gullies.
     pub(crate) convexity: f64,
+    /// The erosion filter's ridge value (D54), bilinear over the cell's nodes: -1 in gullies to 1
+    /// on spurs, scaled by the roughness share; 0 where the filter is off. Read before the carve,
+    /// so a carved valley floor keeps the value of the ground the carve replaced.
+    pub(crate) ridge: f64,
 }
 
 #[inline(always)]
@@ -2185,7 +2201,7 @@ impl PlanetSampler {
     /// (ghost nodes included), so a vertex shared by two chunks reads the same values.
     pub(crate) fn crest_at(&self, grid: &mut CrestGrid, p: DVec3) -> Crest {
         let at = self.locate(&grid.lv, p);
-        let nodes = grid.stencil(self, at.face, at.i, at.j);
+        let (nodes, ridge) = grid.stencil(self, at.face, at.i, at.j);
         let patch = Patch::new(nodes, at.s, at.t);
         let slope_sq = self
             .finish(&grid.lv, length_sq(p), &at, &patch, RiverCode::NONE)
@@ -2200,9 +2216,14 @@ impl PlanetSampler {
             + s * (1.0 - t) * fall(2, 1)
             + (1.0 - s) * t * fall(1, 2)
             + s * t * fall(2, 2);
+        let ridge = (1.0 - s) * (1.0 - t) * f64::from(ridge[0])
+            + s * (1.0 - t) * f64::from(ridge[1])
+            + (1.0 - s) * t * f64::from(ridge[2])
+            + s * t * f64::from(ridge[3]);
         Crest {
             slope: slope_sq.sqrt(),
             convexity: convexity_m / grid.lv.voxel_size_m,
+            ridge,
         }
     }
 

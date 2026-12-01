@@ -27,6 +27,8 @@ pub(crate) struct FloraSurface {
     pub(crate) slope: f64,
     /// Unit surface normal of the node function where the gradient is known, else the radial up.
     pub(crate) normal: DVec3,
+    /// The erosion filter's ridge value at the direction (D54): -1 in gullies to 1 on spurs.
+    pub(crate) ridge: f64,
 }
 
 /// Memos of one scatter: exact copies of atlas stencils, river segments and climate cells, so
@@ -64,7 +66,7 @@ impl PlanetSampler {
         &self,
         dirs: &[DVec3; LANES],
         memo: &mut FloraSurfaceMemo,
-    ) -> [f64; LANES] {
+    ) -> ([f64; LANES], [f32; LANES]) {
         let lv = self.level(0);
         let mut elevation = [0.0; LANES];
         let mut scale = [0.0; LANES];
@@ -87,14 +89,14 @@ impl PlanetSampler {
         }
         // The octaves level 0 keeps (all of them at the defaults; at the ends of the wavelength
         // and octave ranges level 0 drops the ones under two node spacings).
-        let (noise, _) =
+        let (noise, ridge) =
             self.shaped_lanes(*dirs, lv.octaves, lv.filter_octaves, scale, weights, &hydro);
         let mut out = [0.0; LANES];
         for l in 0..LANES {
             out[l] = elevation[l] + noise[l];
         }
         if !lv.rivers.carves {
-            return out;
+            return (out, ridge);
         }
         for l in 0..LANES {
             let (face, i, j) = cells[l];
@@ -114,7 +116,7 @@ impl PlanetSampler {
                 .carve_node(&lv, segments, dirs[l], elevation[l], noise[l])
                 .0;
         }
-        out
+        (out, ridge)
     }
 
     /// The level 0 surface along four unit directions, evaluated directly (see the module
@@ -135,13 +137,14 @@ impl PlanetSampler {
                 (dirs[l] + t * step).normalize()
             })
         };
-        let h0 = self.node_heights_lanes(dirs, memo);
-        let h1 = self.node_heights_lanes(&along(0), memo);
-        let h2 = self.node_heights_lanes(&along(1), memo);
+        let (h0, ridge) = self.node_heights_lanes(dirs, memo);
+        let (h1, _) = self.node_heights_lanes(&along(0), memo);
+        let (h2, _) = self.node_heights_lanes(&along(1), memo);
         let mut out = [FloraSurface {
             p: DVec3::ZERO,
             slope: 0.0,
             normal: DVec3::Y,
+            ridge: 0.0,
         }; LANES];
         let mut r = [0.0; LANES];
         let mut evaluated: [Option<Evaluated>; LANES] = [None; LANES];
@@ -156,6 +159,7 @@ impl PlanetSampler {
                 p: d * r[l],
                 slope: slope_sq.sqrt(),
                 normal,
+                ridge: f64::from(ridge[l]),
             };
             let mut e = Evaluated {
                 h_m: h0[l],

@@ -82,6 +82,8 @@ pub(crate) struct Site {
     /// The ground moisture (D58).
     pub(crate) moisture: f64,
     pub(crate) ground: Ground,
+    /// The erosion filter's ridge value (D54), -1 in gullies to 1 on spurs; 0 where unknown.
+    pub(crate) ridge: f64,
 }
 
 /// What [`Rules::site_from`] needs: the surface point (body fixed metres) and its slope (rise
@@ -98,6 +100,10 @@ pub(crate) struct SiteInputs {
     pub(crate) moisture: f64,
     pub(crate) water_m: Option<f64>,
 }
+
+/// Share by which the erosion filter's spurs thin the forest and its gullies thicken it (D59).
+/// Tuning without a source.
+const RIDGE_TREES: f64 = 0.35;
 
 /// The constants of the densities.
 pub(crate) struct Rules {
@@ -204,6 +210,7 @@ impl Rules {
             growing_c: temperature_c + self.params.season_amplitude_c * up.y.abs(),
             moisture,
             ground,
+            ridge: 0.0,
         }
     }
 
@@ -271,7 +278,9 @@ impl Rules {
         let cover = self.params.cover;
         match site.ground {
             Ground::Grass(_) => {
-                let forest = Self::forest(site) * self.tree_line(site);
+                // Gullies hold water and shelter, spurs dry out in the wind (D59, D54).
+                let shelter = 1.0 - RIDGE_TREES * site.ridge.clamp(-1.0, 1.0);
+                let forest = (Self::forest(site) * shelter).min(1.0) * self.tree_line(site);
                 let warm = smoothstep(17.0, 22.0, site.temperature_c);
                 let savanna = 0.12 * warm * smoothstep(0.12, 0.3, site.moisture) * (1.0 - forest);
                 cover * (0.92 * forest + savanna) * self.slope_factor(site.slope)
@@ -663,10 +672,13 @@ impl Scatter<'_> {
                                         continue;
                                     };
                                     last_radius = Some(p.length());
+                                    // The level 0 layers (shrubs, ground plants) read
+                                    // no ridge value: only the trees' density does.
                                     let surface = FloraSurface {
                                         p,
                                         slope: slope_of(normal, p),
                                         normal,
+                                        ridge: 0.0,
                                     };
                                     let c = Pending { dir, hash };
                                     if let Some(p) = self.accept(
@@ -785,6 +797,7 @@ impl Scatter<'_> {
         }
         let normal = (layer != Layer::Ground).then_some(s.normal);
         let mut site = rules.site(self.sampler, s.p, s.slope, normal, memo);
+        site.ridge = s.ridge;
         let roll = nth(c.hash, 2);
         let density = match layer {
             Layer::Tree => rules.tree_density(&site),

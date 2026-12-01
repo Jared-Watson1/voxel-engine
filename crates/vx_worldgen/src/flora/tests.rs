@@ -365,6 +365,7 @@ fn tree_density_rises_with_moisture_and_falls_above_the_tree_line() {
         growing_c: growing,
         moisture: m,
         ground: Ground::Grass(0),
+        ridge: 0.0,
     };
     let mut last = 0.0;
     for m in [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] {
@@ -383,6 +384,11 @@ fn tree_density_rises_with_moisture_and_falls_above_the_tree_line() {
     let mut snow = site(10.0, 0.9, 15.0);
     snow.ground = Ground::Snow;
     assert_eq!(rules.tree_density(&snow), 0.0);
+    // The erosion filter's spurs thin a half open wood, its gullies thicken it (D54).
+    let (mut spur, mut gully) = (site(10.0, 0.45, 15.0), site(10.0, 0.45, 15.0));
+    (spur.ridge, gully.ridge) = (1.0, -1.0);
+    let open = rules.tree_density(&site(10.0, 0.45, 15.0));
+    assert!(rules.tree_density(&spur) < open && open < rules.tree_density(&gully));
 }
 
 #[test]

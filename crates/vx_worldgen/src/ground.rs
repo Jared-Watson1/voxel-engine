@@ -360,6 +360,7 @@ impl PlanetSampler {
                 &ExposureInput {
                     slope,
                     convexity: t.exposure_convexity_full,
+                    ridge: 0.0,
                 },
             );
             let scree_reach = self.exposure_potential(
@@ -369,6 +370,7 @@ impl PlanetSampler {
                 &ExposureInput {
                     slope,
                     convexity: -t.exposure_convexity_full,
+                    ridge: 0.0,
                 },
             );
             if reach.0 + reach.2 > self.soil_threshold() - EXPOSURE_EDGE
@@ -420,7 +422,8 @@ impl PlanetSampler {
         let from = t.exposure_slope_from;
         let span = (rock_slope - from).max(0.0);
         let slope = slope.min(relief.slope);
-        let shape = (relief.convexity / t.exposure_convexity_full).clamp(-1.0, 1.0);
+        let shape = (relief.convexity / t.exposure_convexity_full + RIDGE_SHAPE * relief.ridge)
+            .clamp(-1.0, 1.0);
         let steep = ramp(from, from + 0.75 * span, slope);
         let crest = CREST_BOOST * shape.max(0.0) * ramp(from, from + 0.25 * span, slope);
         let scree = ramp(
@@ -522,9 +525,13 @@ impl PlanetSampler {
     }
 }
 
+/// Share of the erosion filter's ridge value (D54) the exposure adds to the convexity's shape:
+/// the filter's spurs (200 m to 1.6 km apart) bare from moderate slopes like crests, its gullies
+/// covered like hollows, below the scale the crest grid sees. Tuning without a source.
+const RIDGE_SHAPE: f64 = 0.5;
+
 /// What the exposure reads of the shape of the ground at a vertex (D58, D63), from the height
-/// grid of `exposure_crest_m` (`PlanetSampler::crest_at`). The erosion filter's ridge and crease
-/// value (D54) is meant to join the convexity here.
+/// grid of `exposure_crest_m` (`PlanetSampler::crest_at`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ExposureInput {
     /// Slope of the smoothed ground (rise over run); the exposure reads the smaller of this and
@@ -532,6 +539,8 @@ pub(crate) struct ExposureInput {
     pub(crate) slope: f64,
     /// Convexity in slope units: positive on crests and spurs, negative in hollows and gullies.
     pub(crate) convexity: f64,
+    /// The erosion filter's ridge value (D54): -1 in its gullies to 1 on its spurs.
+    pub(crate) ridge: f64,
 }
 
 /// A smoothstep that tolerates `edge1 <= edge0` (a step at `edge1`), for thresholds taken from

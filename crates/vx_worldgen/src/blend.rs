@@ -666,6 +666,7 @@ impl PlanetSampler {
                         ExposureInput {
                             slope: crest.slope,
                             convexity: crest.convexity,
+                            ridge: crest.ridge,
                         }
                     },
                     || self.edge_noise(p, normal),
@@ -1986,6 +1987,7 @@ mod tests {
             || ExposureInput {
                 slope: 1.0,
                 convexity,
+                ridge: 0.0,
             },
             || noise,
         )
@@ -2088,6 +2090,7 @@ mod tests {
             let relief = ExposureInput {
                 slope: 0.8 * unit(4 * k + 3),
                 convexity: 0.3 * (unit(4 * k + 7) - 0.5),
+                ridge: 2.0 * unit(4 * k + 5) - 1.0,
             };
             let potential = s.exposure_potential(wither, presence, slope, &relief);
             if s.noise_moves(potential) {
@@ -2101,6 +2104,31 @@ mod tests {
             }
         }
         assert!(skipped > 1000 && read > 300, "{skipped} {read}");
+    }
+
+    /// The erosion filter's ridge value moves the exposure like the convexity (D54, D58): on a
+    /// moderate slope without convexity a spur is barer than plain ground, a gully more covered,
+    /// and scree gathers in the gully.
+    #[test]
+    fn the_ridge_value_bares_spurs_and_covers_gullies() {
+        let s = default_cover();
+        let at = |ridge: f64| {
+            let relief = ExposureInput {
+                slope: 0.35,
+                convexity: 0.0,
+                ridge,
+            };
+            s.exposure_potential(1.0, 1.0, 0.35, &relief)
+        };
+        let (gully, plain, spur) = (at(-1.0), at(0.0), at(1.0));
+        assert!(
+            gully.0 < plain.0 && plain.0 < spur.0,
+            "{gully:?} {plain:?} {spur:?}"
+        );
+        assert!(
+            gully.1 >= plain.1 && plain.1 >= spur.1,
+            "{gully:?} {plain:?} {spur:?}"
+        );
     }
 
     #[test]
@@ -2935,6 +2963,7 @@ mod tests {
                 || ExposureInput {
                     slope: c.slope,
                     convexity: c.convexity,
+                    ridge: c.ridge,
                 },
                 || s.edge_noise(p, (dir + DVec3::Y * 1e-3).normalize()),
             );
