@@ -526,8 +526,13 @@ fn golden_river_checksum_at_the_defaults() {
     );
 }
 
-/// Re-pinned on the merge of M4.6 workstreams R (second pass) and M (D52, D53, D58).
-const GOLDEN_RIVER_CHECKSUM: u64 = 0xe477_8cf6_84da_ccde;
+/// Re-pinned on the merge of M4.6 workstreams R (second pass) and M (D52, D53, D58), and again by
+/// R3 for the valley band (D52: the noise fade and the carve fall over a band that widens with the
+/// height bridged, the cut target level beyond the floodplain, the chord level in the band, cuts
+/// winning over fills without a zero change profile undoing a bank), and again by R3 for the bed
+/// and bank materials by reach class (D57: the river code of the height tiles, rock, gravel, mud
+/// and sand point bars) and the braiding width floor (D53, `braid_min_width_m`).
+const GOLDEN_RIVER_CHECKSUM: u64 = 0x65ee_c44f_2d5e_9db3;
 
 /// Bytes of a few chunks at the design defaults, fixed so a change of the generator, the noise
 /// crate or the platform shows up as a failure. Update only with a deliberate change of the world.
@@ -900,6 +905,8 @@ fn check_level_rule(s: &PlanetSampler) {
         .iter()
         .map(|p| factor * f64::from(p.width_m) * (1.0 + variation))
         .fold(0.0f64, f64::max);
+    // The band beyond a valley's edge reaches `valley_reach_max_m` farther (D52).
+    let band = 2.0 * s.params().terrain.valley_reach_max_m;
     let centre = river_centre_points(s);
     let mut previous_mip = 0;
     let mut candidates = 0;
@@ -907,7 +914,11 @@ fn check_level_rule(s: &PlanetSampler) {
         let (spacing, carves, mip) = s.level_carve(level);
         assert!(mip >= previous_mip, "mips coarsen with the level");
         previous_mip = mip;
-        assert_eq!(carves, widest_valley > 2.0 * spacing, "level {level}");
+        assert_eq!(
+            carves,
+            widest_valley + band > 2.0 * spacing,
+            "level {level}"
+        );
         let cells = s.level_octaves(level).2;
         for &(dir, level_m, _, depth_m) in centre.iter().step_by(3) {
             let (face, x, y) = locate(dir);
@@ -1803,13 +1814,22 @@ fn inside_bend_crease(s: &PlanetSampler) -> (f64, f64, usize) {
             let _ = height;
             let lv = s.level(0);
             let pad = DVec3::splat(400.0 / r);
-            let Some(segment) = CarveSegment::new(Arc::new(*line), up - pad, up + pad) else {
+            // Bounds that never stop the search short of the curve.
+            let reach_all = SegmentBounds {
+                level_lo_m: -1.0e6,
+                valley_half_m: 1.0e5,
+                shift_m: 0.0,
+                cap_m: 0.0,
+            };
+            let Some(segment) = CarveSegment::new(Arc::new(*line), up - pad, up + pad, reach_all)
+            else {
                 continue;
             };
             let target: Vec<Option<f64>> = (-16..=16)
                 .map(|i| {
                     let dir = (up + left * (y / r) + tangent * (f64::from(i) / r)).normalize();
-                    s.carve_profile(&lv, &segment, dir).map(|p| p.target)
+                    s.carve_profile(&lv, &segment, dir, 0.0, 0.0)
+                        .map(|p| p.target)
                 })
                 .collect();
             if target.iter().any(Option::is_none) {
@@ -1972,6 +1992,461 @@ fn small_rivers_carve_a_continuous_channel_and_fade_by_level() {
     }
 }
 
+/// Level 0 nodes along grid rows across the hand made river (every `step` centreline point,
+/// `half_nodes` either side) where the carved ground is a wall: steeper than `wall` along the row
+/// where the uncarved ground (the atlas elevation plus the shape noise) is under 1. Returns the
+/// walls, the nodes looked at and the steepest carved slope among them.
+fn carved_walls(s: &PlanetSampler, step: usize, half_nodes: i32, wall: f64) -> (usize, usize, f64) {
+    let lv = s.level(0);
+    let r = s.radius_m();
+    let (mut walls, mut nodes, mut worst) = (0, 0, 0.0f64);
+    for &(dir, ..) in river_centre_points(s).iter().step_by(step) {
+        let at = s.locate(&lv, dir * r);
+        let row: Vec<(f64, f64)> = (-half_nodes - 1..=half_nodes + 1)
+            .map(|k| s.node_and_uncarved(0, at.face, at.i + k, at.j))
+            .collect();
+        let node_dir = |k: i32| {
+            node_direction_from(
+                at.face,
+                gnomonic_from_grid(node_grid_coordinate(at.i + k, lv.cells)),
+                gnomonic_from_grid(node_grid_coordinate(at.j, lv.cells)),
+            )
+        };
+        for k in 1..row.len() - 1 {
+            let offset = k as i32 - half_nodes - 1;
+            let run = (node_dir(offset + 1) - node_dir(offset - 1)).length() * r;
+            let carved = (row[k + 1].0 - row[k - 1].0).abs() / run;
+            let plain = (row[k + 1].1 - row[k - 1].1).abs() / run;
+            nodes += 1;
+            worst = worst.max(carved);
+            walls += usize::from(carved > wall && plain < 1.0);
+        }
+    }
+    (walls, nodes, worst)
+}
+
+/// The wall of M4.6 phase 1 (43.245 N 103.04 W on the seed 1 planet: a 4 m stream whose valley
+/// floor stood 115 m over the noise beside it, bridged in about 11 m at slopes of 12 to 18):
+/// the shape noise faded towards a river and the cut to its valley over a band of the valley's
+/// own width, eight river widths, whatever the height bridged. Reproduced on the hand made river
+/// at 4.5 m with the shape noise at full amplitude on every ground (plains roughness 1): before
+/// the band of D52 (fc9881a) 5,738 of 173,160 nodes across the valley were steeper than 2 where
+/// the uncarved ground was under 1, the steepest 25.3. The band keeps every change at the side
+/// slope (the steepest 0.73 at the defaults), so none remain at the defaults and at both ends of
+/// `valley_side_slope`; a band capped at the narrow end of `valley_reach_max_m` gives way, as
+/// documented.
+#[test]
+fn a_narrow_valley_meets_the_ground_at_a_bounded_slope() {
+    let (step, half) = if cfg!(debug_assertions) {
+        (24, 60)
+    } else {
+        (4, 240)
+    };
+    let base = TerrainParams {
+        plains_roughness: 1.0,
+        ..TerrainParams::default()
+    };
+    let mut counts = Vec::new();
+    for (name, terrain) in [
+        ("defaults", base),
+        (
+            "side slope min",
+            TerrainParams {
+                valley_side_slope: *TerrainParams::VALLEY_SIDE_SLOPE_RANGE.start(),
+                ..base
+            },
+        ),
+        (
+            "side slope max",
+            TerrainParams {
+                valley_side_slope: *TerrainParams::VALLEY_SIDE_SLOPE_RANGE.end(),
+                ..base
+            },
+        ),
+        (
+            "reach max min",
+            TerrainParams {
+                valley_reach_max_m: *TerrainParams::VALLEY_REACH_RANGE_M.start(),
+                ..base
+            },
+        ),
+        (
+            "reach max max",
+            TerrainParams {
+                valley_reach_max_m: *TerrainParams::VALLEY_REACH_RANGE_M.end(),
+                ..base
+            },
+        ),
+    ] {
+        let params = PlanetParams {
+            terrain,
+            ..test_params()
+        };
+        let atlas = river_atlas_sized(&params, (4.5, 4.5), (0.33, 0.33));
+        let s = PlanetSampler::new(SEED, &params, BASE_VOXEL_M, atlas);
+        // A wall is twice the steepest change the band allows on top of the valley side.
+        let wall = (4.0 * terrain.valley_side_slope).max(2.0);
+        let (walls, nodes, worst) = carved_walls(&s, step, half, wall);
+        println!("{name}: {walls} of {nodes} nodes steeper than {wall} (steepest {worst:.2})");
+        counts.push((name, walls));
+        if name != "reach max min" {
+            assert_eq!(walls, 0, "{name}: walls beside the river, steepest {worst}");
+        }
+    }
+    assert!(
+        counts[3].1 > 0,
+        "a band capped at 10 m should give way to walls: {counts:?}"
+    );
+}
+
+/// The wall at the valley viewpoint of M4.6 (43.245 N 103.04 W, the game's `--latitude 43.245
+/// --longitude -103.04`) on the cached seed 1 atlas: no level 0 node within 600 m is steeper than
+/// 2 where the uncarved ground is under 1 (before the band of D52, 12 to 18 on both sides of the
+/// stream). `cargo test -p vx_worldgen --release -- --ignored real_atlas_valley_has_no_wall`.
+#[test]
+#[ignore = "needs the cached real atlas (a 5 s build otherwise)"]
+fn real_atlas_valley_has_no_wall() {
+    let params = PlanetParams::default();
+    let (atlas, _) = PlanetAtlas::load_or_build(
+        PlanetAtlas::default_cache_dir().as_deref(),
+        SEED,
+        &params,
+        4,
+        &crate::atlas::AtlasProgress::default(),
+    );
+    let s = PlanetSampler::new(SEED, &params, BASE_VOXEL_M, Arc::new(atlas));
+    // The unit direction of 43.245 N 103.04 W (+Y north, +X the prime meridian, east -Z).
+    let view = DVec3::new(
+        -0.164_356_734_385_316,
+        0.685_119_425_359_454,
+        0.709_646_557_701_315,
+    );
+    let lv = s.level(0);
+    let at = s.locate(&lv, view * s.radius_m());
+    let (mut walls, mut nodes, mut worst) = (0, 0, 0.0f64);
+    for row in (-600..=600).step_by(8) {
+        let line: Vec<(f64, f64)> = (-601..=601)
+            .map(|k| s.node_and_uncarved(0, at.face, at.i + k, at.j + row))
+            .collect();
+        let node_dir = |k: i32| {
+            node_direction_from(
+                at.face,
+                gnomonic_from_grid(node_grid_coordinate(at.i + k, lv.cells)),
+                gnomonic_from_grid(node_grid_coordinate(at.j + row, lv.cells)),
+            )
+        };
+        for k in 1..line.len() - 1 {
+            let offset = k as i32 - 601;
+            let run = (node_dir(offset + 1) - node_dir(offset - 1)).length() * s.radius_m();
+            let carved = (line[k + 1].0 - line[k - 1].0).abs() / run;
+            let plain = (line[k + 1].1 - line[k - 1].1).abs() / run;
+            nodes += 1;
+            worst = worst.max(carved);
+            walls += usize::from(carved > 2.0 && plain < 1.0);
+        }
+    }
+    println!("valley viewpoint: {walls} of {nodes} nodes steeper than 2, steepest {worst:.2}");
+    assert_eq!(walls, 0, "a wall beside the stream, steepest {worst}");
+}
+
+/// The placeholder atlas with one river over the land course of [`river_course`], `width_m` wide
+/// all along, its level falling `slope` per metre from 2 m under the ground at its source, with
+/// the hydraulic geometry of the atlas (D53).
+fn class_atlas(params: &PlanetParams, width_m: f32, slope: f64) -> Arc<PlanetAtlas> {
+    let mut atlas = PlanetAtlas::placeholder(SEED, params);
+    let course = river_course(&atlas, params);
+    let start = atlas.elevation_m(course[0]) - 2.0;
+    let mut along = 0.0;
+    let points: Vec<RiverPoint> = course
+        .iter()
+        .enumerate()
+        .map(|(k, &dir)| {
+            if k > 0 {
+                along += (dir - course[k - 1]).length() * params.radius_m();
+            }
+            let q = (width_m * 0.25) * (width_m * 0.25);
+            RiverPoint {
+                dir,
+                level_m: (start - slope * along) as f32,
+                discharge_m3_s: q,
+                width_m,
+                depth_m: 0.3 * q.sqrt().sqrt().max(0.5),
+            }
+        })
+        .collect();
+    atlas.rivers = vec![River { points }];
+    list_river_cells(&mut atlas, params);
+    Arc::new(atlas)
+}
+
+/// The river code and surface material at the grid surface of `level` along `dir`.
+fn river_material_at(s: &PlanetSampler, level: u8, dir: DVec3) -> (RiverCode, Material) {
+    let lv = s.level(level);
+    let mut carve = CarveMemo::default();
+    let e = s.evaluate(&lv, dir * s.radius_m(), &mut |face, i, j| {
+        s.stencil_from_cache(&lv, face, i, j, &mut carve)
+    });
+    let (m, ..) = s.surface_material_at(level, dir);
+    (e.river, m)
+}
+
+/// The river code and surface material on `level` of every centreline piece's midpoint (the
+/// thalweg) of the sampler's one river.
+fn thalweg_materials(s: &PlanetSampler, level: u8) -> Vec<(RiverCode, Material)> {
+    river_centre_points(s)
+        .iter()
+        .map(|&(dir, ..)| river_material_at(s, level, dir))
+        .collect()
+}
+
+/// The river codes and the bed and bank materials are the same whatever the thread count and
+/// order (D57): the carve writes the codes into the shared height tiles.
+#[test]
+fn the_river_materials_are_the_same_for_any_thread_count() {
+    let reference = river_sampler();
+    let r = reference.radius_m();
+    let points: Vec<DVec3> = metre_points(&reference)
+        .into_iter()
+        .step_by(37)
+        .flat_map(|(d, _)| {
+            let side = d.cross(DVec3::Z).normalize();
+            [-12.0, -5.0, -2.0, 0.0, 2.0, 5.0, 12.0].map(|y| (d + side * (y / r)).normalize())
+        })
+        .collect();
+    let single: Vec<(u8, u8)> = points
+        .iter()
+        .map(|&d| {
+            let (code, m) = river_material_at(&reference, 0, d);
+            (code.0, m.0)
+        })
+        .collect();
+    let coded = single.iter().filter(|(c, _)| *c != 0).count();
+    assert!(
+        coded * 2 > single.len(),
+        "{coded} of {} points have a river",
+        single.len()
+    );
+    for threads in [2usize, 7] {
+        let s = river_sampler();
+        let mut out = vec![(0u8, 0u8); points.len()];
+        std::thread::scope(|scope| {
+            for (t, chunk) in out.chunks_mut(points.len().div_ceil(threads)).enumerate() {
+                let (s, points) = (&s, &points);
+                scope.spawn(move || {
+                    let base = t * points.len().div_ceil(threads);
+                    for (i, slot) in chunk.iter_mut().enumerate().rev() {
+                        let (code, m) = river_material_at(s, 0, points[base + i]);
+                        *slot = (code.0, m.0);
+                    }
+                });
+            }
+        });
+        assert_eq!(out, single, "{threads} threads");
+    }
+}
+
+/// The material rule of the river code for every class, zone, side and water (D57): beds by
+/// class, sand only on the inside of a bend, the land cover on cut banks and straight banks above
+/// the water, ice under a frozen river.
+#[test]
+fn river_codes_round_trip_and_name_the_bed_and_bank_materials() {
+    use crate::hydro::ReachClass;
+    let zones = [
+        RiverZone::Thalweg,
+        RiverZone::Margin,
+        RiverZone::Bank,
+        RiverZone::Floodplain,
+    ];
+    let sides = [BankSide::Straight, BankSide::Inner, BankSide::Outer];
+    for class in ReachClass::ALL {
+        for zone in zones {
+            for side in sides {
+                for under in [false, true] {
+                    let code = RiverCode::new(class, zone, side, under);
+                    assert_eq!(code.class(), Some(class));
+                    assert_eq!(
+                        (code.zone(), code.side(), code.under_water()),
+                        (zone, side, under)
+                    );
+                    let m = code.material(false);
+                    if m == Some(Material::SAND) {
+                        assert!(
+                            class == ReachClass::Meandering && side == BankSide::Inner,
+                            "sand off a point bar: {class:?} {zone:?} {side:?}"
+                        );
+                    }
+                    assert_eq!(code.material(true), under.then_some(Material::ICE));
+                }
+            }
+        }
+    }
+    assert_eq!(RiverCode::NONE.material(false), None);
+    let m = |class, zone, side, under| RiverCode::new(class, zone, side, under).material(false);
+    use BankSide::{Inner, Outer, Straight};
+    use ReachClass::{Braided, Cascade, Meandering, RifflePool, Waterfall};
+    use RiverZone::{Bank, Floodplain, Margin, Thalweg};
+    assert_eq!(m(Cascade, Thalweg, Straight, true), Some(Material::ROCK));
+    assert_eq!(m(Cascade, Margin, Straight, true), Some(Material::GRAVEL));
+    assert_eq!(m(Waterfall, Bank, Outer, false), Some(Material::ROCK));
+    assert_eq!(
+        m(RifflePool, Thalweg, Straight, true),
+        Some(Material::GRAVEL)
+    );
+    assert_eq!(m(Meandering, Thalweg, Outer, true), Some(Material::MUD));
+    assert_eq!(m(Meandering, Bank, Inner, false), Some(Material::SAND));
+    assert_eq!(m(Meandering, Margin, Inner, true), Some(Material::SAND));
+    // The cut bank keeps the land cover down to the water.
+    assert_eq!(m(Meandering, Bank, Outer, false), None);
+    assert_eq!(m(Meandering, Bank, Straight, false), None);
+    assert_eq!(
+        m(Braided, Floodplain, Straight, false),
+        Some(Material::GRAVEL)
+    );
+}
+
+/// The bed of each reach class shows its materials (D57): rock in a cascade's thalweg, gravel in
+/// a riffle's and a braided reach's, mud in a meander's, on hand made rivers of each class over
+/// the placeholder's land. On level 3 (8.7 m nodes) the 6 m channels are not resolved and keep
+/// the land cover, while the 40 m braided reach still shows its gravel.
+#[test]
+fn the_bed_of_each_class_shows_its_materials() {
+    use crate::hydro::ReachClass;
+    let params = test_params();
+    for (slope, width, class, bed) in [
+        (0.08, 6.0f32, ReachClass::Cascade, Material::ROCK),
+        (0.03, 6.0, ReachClass::RifflePool, Material::GRAVEL),
+        (0.002, 6.0, ReachClass::Meandering, Material::MUD),
+        (0.01, 40.0, ReachClass::Braided, Material::GRAVEL),
+    ] {
+        let s = PlanetSampler::new(
+            SEED,
+            &params,
+            BASE_VOXEL_M,
+            class_atlas(&params, width, slope),
+        );
+        for level in [0u8, 3] {
+            let samples = thalweg_materials(&s, level);
+            let of_class: Vec<_> = samples
+                .iter()
+                .filter(|(code, _)| {
+                    code.class() == Some(class) && code.zone() == RiverZone::Thalweg
+                })
+                .collect();
+            let shown = of_class.iter().filter(|(_, m)| *m == bed).count();
+            println!(
+                "{class:?} level {level}: {} of {} thalweg samples of the class, {shown} show {}",
+                of_class.len(),
+                samples.len(),
+                bed.name()
+            );
+            let resolved = 0.5 * f64::from(width) >= s.level(level).spacing_m;
+            if !resolved {
+                assert!(
+                    samples.iter().all(|(code, _)| *code == RiverCode::NONE),
+                    "{class:?}: a code on level {level}, where the channel is under two nodes"
+                );
+                continue;
+            }
+            assert!(
+                of_class.len() * 2 > samples.len(),
+                "{class:?} level {level}: the thalweg codes name another class"
+            );
+            // Steep rock (a sill's riser) and snow on a cold reach may take a few.
+            assert!(
+                shown * 10 >= of_class.len() * 9,
+                "{class:?} level {level}: {shown} of {} show {}",
+                of_class.len(),
+                bed.name()
+            );
+        }
+    }
+}
+
+/// Inside a meander's bends the bank is a sand point bar; outside, the cut bank keeps the land
+/// cover, the material of the rule without the river (D57). Measured a quarter of a half width
+/// beyond the waterline on either side of the
+/// hand made river's bends; at `point_bar_bend` 1 a bend never reaches the threshold short of its
+/// clamp, at 0 every bank is either a point bar or a cut bank.
+#[test]
+fn point_bars_are_sand_and_cut_banks_keep_the_land_cover() {
+    let mut results = Vec::new();
+    for bend in [0.3, 0.0, 1.0] {
+        let terrain = TerrainParams {
+            point_bar_bend: bend,
+            ..TerrainParams::default()
+        };
+        let s = river_sampler_with(terrain);
+        let r = s.radius_m();
+        let points = &s.atlas().rivers()[0].points;
+        let (mut inner, mut inner_sand, mut outer, mut outer_river) = (0, 0, 0, 0);
+        let (mut bends, mut shallower_inside) = (0usize, 0usize);
+        for from in 0..points.len() - 1 {
+            let line = centreline(points, from, s.river_shape());
+            for k in 1..line.pieces * 2 {
+                let x = k as f64 * 0.5;
+                let p = line.profile_at_piece(x);
+                if p.bank.abs() < 0.5 || line.class_of(&p) != crate::hydro::ReachClass::Meandering {
+                    continue;
+                }
+                let (point, d1, _) = line.curve(x);
+                let up = point.normalize();
+                let left = up.cross((d1 - up * d1.dot(up)).normalize());
+                let a = 0.5 * p.width_m;
+                let centre = crate::rivers::channel_centre_offset_m(a, p.bank);
+                // The bed at three quarters of the half width: the inner side of the
+                // asymmetric section (D50) is the shallower one, so the sides named by
+                // `river_code` are the real point bar and cut bank.
+                let bed = |side: f64| {
+                    let y = centre + side * 0.75 * a;
+                    s.grid_height_m(0, (up + left * (y / r)).normalize())
+                };
+                let inner_side = p.bank.signum();
+                bends += 1;
+                shallower_inside += usize::from(bed(inner_side) > bed(-inner_side));
+                for side in [1.0f64, -1.0] {
+                    let y = centre + side * 1.25 * a;
+                    let dir = (up + left * (y / r)).normalize();
+                    let lv = s.level(0);
+                    let mut carve = CarveMemo::default();
+                    let mut e = s.evaluate(&lv, dir * r, &mut |face, i, j| {
+                        s.stencil_from_cache(&lv, face, i, j, &mut carve)
+                    });
+                    let mut memo = ClimateMemo::new(2);
+                    let m = s.surface_material(&lv, &e, dir * r, &mut memo);
+                    e.river = RiverCode::NONE;
+                    let land = s.surface_material(&lv, &e, dir * r, &mut memo);
+                    if side * p.bank > 0.0 {
+                        inner += 1;
+                        inner_sand += usize::from(m == Material::SAND);
+                    } else {
+                        outer += 1;
+                        outer_river += usize::from(m != land);
+                    }
+                }
+            }
+        }
+        println!(
+            "point_bar_bend {bend}: {inner_sand} of {inner} inner banks sand, {outer_river} of \
+             {outer} outer banks off the land cover, the bed shallower inside at \
+             {shallower_inside} of {bends} bends"
+        );
+        results.push((bend, inner, inner_sand, outer_river));
+        assert_eq!(outer_river, 0, "a cut bank off the land cover");
+        assert!(
+            shallower_inside * 10 >= bends * 9,
+            "the point bar on the deeper side at {} of {bends} bends",
+            bends - shallower_inside
+        );
+    }
+    let (_, inner, sand, _) = results[0];
+    assert!(inner >= 20 && sand * 10 >= inner * 9, "{sand} of {inner}");
+    assert!(results[1].2 >= sand, "a lower threshold keeps every bar");
+    assert!(
+        results[2].2 < sand,
+        "the highest threshold keeps fewer bars"
+    );
+}
+
 /// The corridor covers every carved point below the level of rivers 3 to 150 m wide.
 #[test]
 fn the_corridor_covers_the_carve_of_small_rivers() {
@@ -2102,6 +2577,11 @@ fn reach_terrains() -> Vec<(String, TerrainParams)> {
             "river_min_depth_m",
             TerrainParams::RIVER_MIN_DEPTH_RANGE_M,
             |t, v| t.river_min_depth_m = v,
+        ),
+        (
+            "braid_min_width_m",
+            TerrainParams::BRAID_MIN_WIDTH_RANGE_M,
+            |t, v| t.braid_min_width_m = v,
         ),
     ] {
         for v in [*range.start(), *range.end()] {

@@ -48,11 +48,10 @@ pub(crate) fn channel_centre_offset_m(half_width_m: f64, bank: f64) -> f64 {
 
 /// Rise per metre across the floodplain beyond the waterline, so the plain drains.
 pub(crate) const FLOODPLAIN_SLOPE: f64 = 0.01;
-/// Rise over run of the valley sides beyond the floodplain (D50): the parabola of D32 continued
-/// past a flat floor read as a canyon wall from the air (the M4.5 valley screenshot), so the sides
-/// are a straight slope of about 19 degrees, under the slope of a half the river gap estimate
-/// assumes across the valley.
-pub(crate) const VALLEY_SIDE_SLOPE: f64 = 0.35;
+
+/// Largest slope of a smoothstep over its run: a height `h` faded by a smoothstep over a band of
+/// width `t` rises at most `1.5 h / t`.
+const SMOOTHSTEP_SLOPE: f64 = 1.5;
 
 /// Height in metres the bank stands above the water beside the channel at the most (the fill
 /// target of the cross section): water and ground never share a plane.
@@ -107,6 +106,11 @@ pub(crate) struct RiverShape {
     pub(crate) rule: ClassRule,
     cascade_step_widths: f64,
     pub(crate) min_depth_m: f64,
+    /// Valley side slope and the steepest slope of the band beyond the floodplain
+    /// (`TerrainParams::valley_side_slope`).
+    pub(crate) side_slope: f64,
+    /// Widest band in metres (`TerrainParams::valley_reach_max_m`).
+    band_max_m: f64,
 }
 
 impl RiverShape {
@@ -126,10 +130,41 @@ impl RiverShape {
                 cascade_slope: t.cascade_slope,
                 riffle_slope: t.riffle_slope,
                 braid_coefficient: t.braid_slope_coefficient,
+                braid_min_width_m: t.braid_min_width_m,
             },
             cascade_step_widths: t.cascade_step_widths,
             min_depth_m: t.river_min_depth_m,
+            side_slope: t.valley_side_slope,
+            band_max_m: t.valley_reach_max_m,
         }
+    }
+
+    /// Width in metres of the band beyond the floodplain over which a valley of base band
+    /// `band0_m` (its edge less its floodplain) bridges a height of `bridged_m` (D52): wide enough
+    /// that a smoothstep over it never rises faster than the side slope, at most the larger of
+    /// `band0_m` and `valley_reach_max_m`. Continuous and non decreasing in the height.
+    #[inline(always)]
+    pub(crate) fn band_m(&self, band0_m: f64, bridged_m: f64) -> f64 {
+        (band0_m + SMOOTHSTEP_SLOPE * bridged_m / self.side_slope).min(band0_m.max(self.band_max_m))
+    }
+
+    /// Farthest in metres beyond a valley's edge that its band can reach.
+    pub(crate) fn band_reach_m(&self) -> f64 {
+        self.band_max_m
+    }
+
+    /// Half width in metres of the floodplain the band starts from and the band of a valley
+    /// that bridges nothing (its edge less the floodplain), for a river of atlas width
+    /// `nominal_width_m` (D52): the floodplain rule of [`RiverShape::cross_section`] on the
+    /// nominal width without the variation and the bank shift, but never inside the widest
+    /// channel those give. Measured from the centreline, so it does not jump where the nearest
+    /// point on the curve jumps between the lobes of a bend (the varied width and the bank do).
+    pub(crate) fn band_start_m(&self, nominal_width_m: f64) -> (f64, f64) {
+        let a = 0.5 * nominal_width_m;
+        let b = (self.valley_width_factor * a).max(a);
+        let channel = a * self.width_gain_max() * (1.0 + BANK_SHARE);
+        let flat = (a + self.floodplain_share * (b - a)).max(channel);
+        (flat, (b - flat).max(0.0))
     }
 
     /// Meander wavelength in metres of a river `width_m` wide: `meander_wavelength_widths` widths,
@@ -160,7 +195,7 @@ impl RiverShape {
                 flat,
                 b,
                 floodplain_slope: FLOODPLAIN_SLOPE,
-                side_slope: VALLEY_SIDE_SLOPE,
+                side_slope: self.side_slope,
             },
             z.abs() * a,
         )
@@ -252,13 +287,16 @@ pub(crate) struct Centreline {
     rule: ClassRule,
     /// `1 / |b - a|^2` per piece, 0 for a degenerate piece.
     pub(crate) inv_len_sq: [f64; MAX_PIECES],
-    /// Box of each piece widened by the valley's reach there and the curve's departure from the
-    /// chord (unit directions): the nearest piece of any node in the valley is among the pieces
-    /// whose box holds the node.
+    /// Box of each piece widened by the valley's reach there, the widest band beyond it and the
+    /// curve's departure from the chord (unit directions): the nearest piece of any node the
+    /// carve reaches is among the pieces whose box holds the node.
     pub(crate) box_lo: [DVec3; MAX_PIECES],
     pub(crate) box_hi: [DVec3; MAX_PIECES],
     /// Largest distance of the curve from a chord (unit directions).
     pub(crate) max_bulge: f64,
+    /// The segment's two atlas points and the inverse squared length of the chord between them.
+    chord: [DVec3; 2],
+    inv_chord_sq: f64,
 }
 
 impl Centreline {
@@ -300,7 +338,7 @@ impl Centreline {
 
     /// Water level at spline parameter `u`: the monotone curve plus the sills of a cascade, a
     /// zero mean monotone staircase (the drop of a sill taken from the smooth fall) that fades out
-    /// towards the atlas points.
+    /// towards the atlas points; then its slope and the cascade weight.
     #[inline(always)]
     fn level_at(&self, u: f64, width_m: f64) -> (f64, f64, f64) {
         let (z, slope) = self.level.at(u);
@@ -349,9 +387,21 @@ impl Centreline {
         }
     }
 
+    /// The smooth water level (no sills) at the projection of `n` on the chord between the
+    /// segment's atlas points: a level that varies smoothly over the whole valley, where the
+    /// nearest point on the meandering curve jumps between the lobes of a bend (its medial axis)
+    /// and the level with it (D52).
+    #[inline(always)]
+    pub(crate) fn chord_level_m(&self, n: DVec3) -> f64 {
+        let [a, b] = self.chord;
+        let t = ((n - a).dot(b - a) * self.inv_chord_sq).clamp(0.0, 1.0);
+        self.level.at(t).0
+    }
+
     /// The class of the reach at profile `p`.
     pub(crate) fn class_of(&self, p: &ReachProfile) -> ReachClass {
-        self.rule.class(p.slope, p.discharge_m3_s)
+        self.rule
+            .class(p.slope, p.discharge_m3_s, p.nominal_width_m)
     }
 
     /// Point, tangent and second derivative of the centre curve at piece coordinate `x`.
@@ -390,6 +440,19 @@ impl Centreline {
     /// bends up to the radius of curvature.
     #[inline(always)]
     pub(crate) fn nearest(&self, n: DVec3, kept: &[u8]) -> (f64, f64, f64) {
+        self.nearest_within(n, kept, f64::MAX)
+            .unwrap_or((f64::MAX, 0.0, 1.0))
+    }
+
+    /// [`Centreline::nearest`], or `None` without the curve refinement when the nearest chord
+    /// piece lies farther than the squared chord distance `limit_sq`.
+    #[inline(always)]
+    pub(crate) fn nearest_within(
+        &self,
+        n: DVec3,
+        kept: &[u8],
+        limit_sq: f64,
+    ) -> Option<(f64, f64, f64)> {
         let mut best = (f64::MAX, 0.0);
         let mut best_k = usize::from(kept[0]);
         for &k in kept {
@@ -402,6 +465,9 @@ impl Centreline {
                 best = (d_sq, t);
                 best_k = k;
             }
+        }
+        if best.0 > limit_sq {
+            return None;
         }
         let pieces = self.pieces as f64;
         let x0 = best_k as f64 + best.1;
@@ -447,7 +513,7 @@ impl Centreline {
         } else {
             1.0
         };
-        (d_sq, x / pieces, side)
+        Some((d_sq, x / pieces, side))
     }
 }
 
@@ -845,6 +911,7 @@ pub(crate) fn centreline_at_phase(
     let mut box_hi = [DVec3::ZERO; MAX_PIECES];
     let mut max_bulge = 0.0f64;
     let rad_per_width = 0.5 * (shape.valley_width_factor + BANK_SHARE) / radius_m;
+    let band_rad = shape.band_reach_m() / radius_m;
     for k in 0..pieces {
         let (p0, p1) = (ext[k + 1], ext[k + 2]);
         let chord = p1 - p0;
@@ -865,7 +932,9 @@ pub(crate) fn centreline_at_phase(
         let len_sq = chord.length_squared();
         inv_len_sq[k] = if len_sq > 0.0 { 1.0 / len_sq } else { 0.0 };
         let pad = DVec3::splat(
-            rad_per_width * width_v[k + 1].max(width_v[k + 2]) * (1.0 + 1e-9) + bulge + 1e-12,
+            (rad_per_width * width_v[k + 1].max(width_v[k + 2]) + band_rad) * (1.0 + 1e-9)
+                + bulge
+                + 1e-12,
         );
         box_lo[k] = p0.min(p1) - pad;
         box_hi[k] = p0.max(p1) + pad;
@@ -933,6 +1002,11 @@ pub(crate) fn centreline_at_phase(
         box_lo,
         box_hi,
         max_bulge,
+        chord: [c[1], c[2]],
+        inv_chord_sq: {
+            let len_sq = (c[2] - c[1]).length_squared();
+            if len_sq > 0.0 { 1.0 / len_sq } else { 0.0 }
+        },
     }
 }
 
