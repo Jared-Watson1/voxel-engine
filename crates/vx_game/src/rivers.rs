@@ -1148,13 +1148,9 @@ mod tests {
         assert!(set.tiles[1].handle.is_some());
     }
 
-    /// The tiles of the real seed 1 planet build when the camera comes near and leave memory
-    /// with it: a stand over the tile with the most river segments settles with its
-    /// surroundings built and resident, a camera 200 km away holds no built tile, and the
-    /// return builds the same tiles again. Loads the cached atlas (builds it once otherwise).
-    #[test]
-    #[cfg_attr(debug_assertions, ignore = "loads the 600 km atlas: release only")]
-    fn the_seed_1_corridors_build_near_the_camera_and_leave_with_it() {
+    /// The corridors of the cached seed 1 atlas (built once otherwise), their looks, the
+    /// direction of the tile with the most river segments and the planet radius.
+    fn seed_1_corridors() -> (Arc<RiverCorridors>, Arc<WaterLooks>, DVec3, f64) {
         use vx_core::PlanetParams;
         use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler};
 
@@ -1176,29 +1172,65 @@ mod tests {
             .expect("the planet has rivers")
             .origin_m
             .normalize();
-        let mut set = RiverSet::inline(corridors, Arc::new(WaterLooks::new(&atlas)));
+        let looks = Arc::new(WaterLooks::new(&atlas));
+        (corridors, looks, densest, params.radius_m())
+    }
+
+    /// The cull of a camera 1 km over the unit direction `up` of a planet of `radius_m`.
+    fn cull_over(up: DVec3, radius_m: f64) -> (RiverCull, DVec3) {
+        let forward = up.cross(DVec3::new(0.3, 0.5, 0.81)).normalize();
+        let camera = up * (radius_m + 1_000.0);
+        let cull = RiverCull::new(
+            camera,
+            view_proj(forward.as_vec3(), up.as_vec3()),
+            radius_m - 4_000.0,
+        );
+        (cull, camera)
+    }
+
+    /// Updates `set` for the camera of [`cull_over`] until it is complete, `pause` between
+    /// updates (the jobs' time to build); the cull.
+    fn stand_over(
+        set: &mut RiverSet,
+        pool: &mut ModelPool,
+        up: DVec3,
+        radius_m: f64,
+        pause: std::time::Duration,
+    ) -> RiverCull {
+        let (cull, camera) = cull_over(up, radius_m);
+        for _ in 0..30_000 {
+            set.update(&cull, camera, false, pool);
+            if set.is_complete() {
+                return cull;
+            }
+            std::thread::sleep(pause);
+        }
+        panic!("a stand did not settle");
+    }
+
+    fn built(set: &RiverSet) -> usize {
+        set.tiles.iter().filter(|t| t.ready().is_some()).count()
+    }
+
+    /// The point 200 km from the unit direction `up` on a planet of `radius_m`.
+    fn away_from(up: DVec3, radius_m: f64) -> DVec3 {
+        (up + up.any_orthogonal_vector() * (200_000.0 / radius_m)).normalize()
+    }
+
+    /// The tiles of the real seed 1 planet build when the camera comes near and leave memory
+    /// with it: a stand over the tile with the most river segments settles with its
+    /// surroundings built and resident, a camera 200 km away holds no built tile, and the
+    /// return builds the same tiles again. Loads the cached atlas (builds it once otherwise).
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "loads the 600 km atlas: release only")]
+    fn the_seed_1_corridors_build_near_the_camera_and_leave_with_it() {
+        let (corridors, looks, densest, radius_m) = seed_1_corridors();
+        let mut set = RiverSet::inline(corridors, looks);
         assert!(!set.is_complete(), "complete before the first update");
         let mut pool = ModelPool::real();
-        let radius_m = params.radius_m();
-        let stand = |set: &mut RiverSet, pool: &mut ModelPool, up: DVec3| {
-            let forward = up.cross(DVec3::new(0.3, 0.5, 0.81)).normalize();
-            let camera = up * (radius_m + 1_000.0);
-            let cull = RiverCull::new(
-                camera,
-                view_proj(forward.as_vec3(), up.as_vec3()),
-                radius_m - 4_000.0,
-            );
-            for _ in 0..600 {
-                set.update(&cull, camera, false, pool);
-                if set.is_complete() {
-                    return cull;
-                }
-            }
-            panic!("a stand did not settle within ten seconds of frames");
-        };
-        let built = |set: &RiverSet| set.tiles.iter().filter(|t| t.ready().is_some()).count();
+        let now = std::time::Duration::ZERO;
 
-        let cull = stand(&mut set, &mut pool, densest);
+        let cull = stand_over(&mut set, &mut pool, densest, radius_m, now);
         assert_resident_set(&set, &cull, &pool);
         let (resident, near) = (set.resident_count(), built(&set));
         assert!(
@@ -1208,17 +1240,23 @@ mod tests {
         assert_eq!(set.upload_failures(), 0);
         let first_builds = set.build_count();
 
-        let away = (densest + densest.any_orthogonal_vector() * (200_000.0 / radius_m)).normalize();
-        stand(&mut set, &mut pool, away);
-        stand(&mut set, &mut pool, (densest * 3.0 + away).normalize());
-        let far = stand(&mut set, &mut pool, away);
+        let away = away_from(densest, radius_m);
+        stand_over(&mut set, &mut pool, away, radius_m, now);
+        stand_over(
+            &mut set,
+            &mut pool,
+            (densest * 3.0 + away).normalize(),
+            radius_m,
+            now,
+        );
+        let far = stand_over(&mut set, &mut pool, away, radius_m, now);
         for tile in &set.tiles {
             if tile.ready().is_some() {
                 assert!(far.distance_m(tile.origin_m, tile.radius_m) <= RIVER_EVICT_DISTANCE_M);
             }
         }
 
-        stand(&mut set, &mut pool, densest);
+        stand_over(&mut set, &mut pool, densest, radius_m, now);
         assert_eq!(set.resident_count(), resident);
         assert!(set.build_count() >= first_builds + near as u64);
         println!(
@@ -1226,6 +1264,64 @@ mod tests {
             set.tile_count(),
             set.build_count(),
             set.vertex_count()
+        );
+    }
+
+    /// The game's path: tiles built as jobs on a real job system settle to the same resident
+    /// set as the inline builds, and a camera that leaves while the first builds are queued
+    /// cancels them without holding the set back, then comes back to the same set.
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "loads the 600 km atlas: release only")]
+    fn the_seed_1_corridors_build_as_jobs_and_settle() {
+        let (corridors, looks, densest, radius_m) = seed_1_corridors();
+        let mut pool = ModelPool::real();
+        let mut inline = RiverSet::inline(Arc::clone(&corridors), Arc::clone(&looks));
+        stand_over(
+            &mut inline,
+            &mut pool,
+            densest,
+            radius_m,
+            std::time::Duration::ZERO,
+        );
+        let resident = inline.resident_count();
+        inline.release(&mut pool);
+
+        let jobs = JobSystem::new(2, &crate::world::STAGE_NAMES);
+        let mut set = RiverSet::from_corridors(corridors, looks, jobs.clone());
+        let mut pool = ModelPool::real();
+        let pause = std::time::Duration::from_millis(1);
+        let (cull, camera) = cull_over(densest, radius_m);
+        set.update(&cull, camera, false, &mut pool);
+        assert!(!set.is_complete(), "the builds are queued");
+        assert!(set.tiles.iter().any(|t| matches!(t.mesh, Mesh::Pending(_))));
+
+        let far = stand_over(
+            &mut set,
+            &mut pool,
+            away_from(densest, radius_m),
+            radius_m,
+            pause,
+        );
+        for tile in &set.tiles {
+            let distance_m = far.distance_m(tile.origin_m, tile.radius_m);
+            if distance_m > RIVER_EVICT_DISTANCE_M {
+                assert!(
+                    matches!(tile.mesh, Mesh::Missing | Mesh::Empty),
+                    "a far tile kept its build"
+                );
+            }
+        }
+        // Other rivers flow 200 km away: their tiles are resident, none of the start's.
+        assert_resident_set(&set, &far, &pool);
+
+        let near = stand_over(&mut set, &mut pool, densest, radius_m, pause);
+        assert_resident_set(&set, &near, &pool);
+        assert_eq!(set.resident_count(), resident);
+        assert_eq!(set.upload_failures(), 0);
+        println!(
+            "RIVER-JOBS resident={resident} builds={} queued={}",
+            set.build_count(),
+            jobs.queued_total()
         );
     }
 
