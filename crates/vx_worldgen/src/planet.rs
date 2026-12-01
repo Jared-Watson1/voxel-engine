@@ -19,7 +19,8 @@ use crate::cubemap::{
     gnomonic_on, grid_derivative, grid_from_gnomonic, map_inv_denominator, node_direction_from,
     node_grid_coordinate,
 };
-use crate::height::{HeightNoise, ShapeWeights};
+use crate::erosion_filter::{ErosionFilter, FadeInputs, FilterInput};
+use crate::height::{HeightNoise, MAX_GUIDE_OCTAVES, ShapeWeights};
 use crate::hydro::{ReachClass, RiverSample};
 use crate::rivers::{
     BANK_SHARE, Centreline, FREEBOARD_M, MAX_PIECES, RiverShape, centreline_at_phase,
@@ -60,6 +61,13 @@ const CATMULL_ROM_SLOPE_PER_DIFFERENCE: f64 = 1.5 * 1.25;
 /// edge its ghost nodes are themselves Catmull-Rom interpolants of the neighbouring face that
 /// overshoot by as much again (`2 * 9/32 + (9/32)^2 < 3/4`).
 const COARSE_MIP_OVERSHOOT: f64 = 0.75;
+
+/// The atlas pyramid's noise reach over the shape noise amplitude of a cell: the amplitude
+/// widened by the Catmull-Rom overshoot of values spanning twice the amplitude
+/// (`atlas::placeholder::noise_reach_m`), so every pyramid range is at least `2 *
+/// PYRAMID_NOISE_REACH * relief_noise_m * share` wide for the largest roughness share of its
+/// cells. The erosion filter's bounds rest on it (D54).
+const PYRAMID_NOISE_REACH: f64 = 1.0 + 2.0 * CATMULL_ROM_OVERSHOOT;
 
 /// A sample's stencil nodes lie within two node spacings of it along each grid axis, so within
 /// `2 sqrt 2` spacings in any direction.
@@ -158,8 +166,10 @@ pub enum ChunkClass {
 /// spacing lies within 0.72 and 1.083 times the mean). A node's height is the Catmull-Rom
 /// interpolant of the atlas elevation mip whose cells are the largest not above the node spacing,
 /// plus the shape noise with amplitude `relief_noise_m * mix(plains_roughness, 1, roughness)`
-/// (octaves shorter than two of the largest node spacings dropped), carved by every river whose
-/// valley reaches it (only where the valley is at least two node spacings wide). The height
+/// (octaves shorter than two of the largest node spacings dropped) and the erosion filter's
+/// gullies and spurs (D54, `crate::erosion_filter`, scaled by the same share, its octaves
+/// dropped by the same rule), carved by every river whose valley reaches it (only where the
+/// valley is at least two node spacings wide). The height
 /// between nodes is the Catmull-Rom interpolant of the 4 x 4 nodes around it, and the detail
 /// noise (scaled by the roughness too) is dropped once its wavelength is shorter than two voxel
 /// sizes. The signed distance is `(|p| - R - h) * slope_factor + detail(p)`, where the slope is
@@ -177,6 +187,11 @@ pub struct PlanetSampler {
     radius_m: f64,
     atlas: Arc<PlanetAtlas>,
     noise: HeightNoise,
+    /// The erosion filter on the node height (D54).
+    filter: ErosionFilter,
+    /// Shape octaves steering the filter: those at least as long as its coarsest octave, so
+    /// every level that keeps a filter octave keeps them (at most [`MAX_GUIDE_OCTAVES`]).
+    guide_octaves: usize,
     cache: TileCache,
     /// Lowest and highest surface of the atlas pyramid, metres relative to the sea level.
     atlas_lo_m: f64,
@@ -246,6 +261,8 @@ struct Level {
     /// Largest node spacing in metres: octaves and river valleys are kept where they span at
     /// least two of it.
     spacing_m: f64,
+    /// Erosion filter octaves kept at this level (wavelength at least two spacings, D54).
+    filter_octaves: usize,
     /// Elevation mip of the nodes and its cells per face edge.
     mip: u8,
     mip_cells: f64,
@@ -1055,7 +1072,8 @@ impl PlanetSampler {
     }
 
     /// A sampler whose height cache holds at most `capacity_tiles` tiles of 4 x 4 nodes
-    /// (144 bytes each); the default is 65,536 tiles (9 MiB). The capacity changes speed only.
+    /// (208 bytes each: the heights, the ridge values of D54 and the river codes of D57); the
+    /// default is 65,536 tiles (13 MiB). The capacity changes speed only.
     pub fn with_cache_capacity(
         seed: u64,
         params: &PlanetParams,
@@ -1072,6 +1090,14 @@ impl PlanetSampler {
         let terrain = &params.terrain;
         let radius_m = params.radius_m();
         let noise = HeightNoise::new(seed, terrain, radius_m);
+        let filter = ErosionFilter::new(seed, terrain, radius_m, atlas.cells_per_face());
+        let guide_octaves = if filter.is_active() {
+            noise
+                .octaves_at_least(filter.wavelength_m())
+                .min(MAX_GUIDE_OCTAVES)
+        } else {
+            0
+        };
         let (lo, hi) = atlas.global_bounds_m();
         let (atlas_lo_m, atlas_hi_m) = (f64::from(lo), f64::from(hi));
         let span = atlas_lo_m.abs() + atlas_hi_m.abs();
@@ -1100,6 +1126,8 @@ impl PlanetSampler {
             radius_m,
             atlas,
             noise,
+            filter,
+            guide_octaves,
             cache: TileCache::new(capacity_tiles),
             atlas_lo_m,
             atlas_hi_m,
@@ -1238,19 +1266,18 @@ impl PlanetSampler {
         };
         let (coarse, fine) = (self.level(level), self.level(fine));
         let spacing = SPACING_MAX_OVER_MEAN * coarse.voxel_size_m;
-        let height = self
-            .noise
-            .weighted_octave_height_m(spacing, |nodes_per_wavelength| {
-                if nodes_per_wavelength < 2.0 {
-                    1.0
-                } else if nodes_per_wavelength < 4.0 {
-                    0.5
-                } else if nodes_per_wavelength < 8.0 {
-                    0.1
-                } else {
-                    0.0
-                }
-            });
+        let weight = |nodes_per_wavelength: f64| {
+            if nodes_per_wavelength < 2.0 {
+                1.0
+            } else if nodes_per_wavelength < 4.0 {
+                0.5
+            } else if nodes_per_wavelength < 8.0 {
+                0.1
+            } else {
+                0.0
+            }
+        };
+        let height = self.noise.weighted_octave_height_m(spacing, weight);
         let detail = if fine.detail && !coarse.detail {
             fine.detail_amplitude_m
         } else {
@@ -1259,9 +1286,11 @@ impl PlanetSampler {
         // Where a level carves, a valley's band widens with the node's own noise (D52), which
         // differs between the levels by the octaves the coarse one drops: across the band the
         // faded height `n (1 - S(u))` with `u` falling as `|n|` grows moves by at most
-        // `1 - S(u) + u S'(u) = 1 + 3 u^2 - 4 u^3 <= 1.25` times the noise's change.
+        // `1 - S(u) + u S'(u) = 1 + 3 u^2 - 4 u^3 <= 1.25` times the noise's change. The erosion
+        // filter's offset (D54) is part of that noise, so it is banded too.
         let banded = if coarse.rivers.carves { 1.25 } else { 1.0 };
-        height * banded + detail + coarse.rivers.gap_m
+        let filter = self.filter.gap_m(spacing, coarse.filter_octaves, weight);
+        (height + filter) * banded + detail + coarse.rivers.gap_m
     }
 
     /// Inner and outer radius between which the surface lies at every level: outside the outer
@@ -1318,9 +1347,22 @@ impl PlanetSampler {
         let (face, x, y) = locate(unit);
         let gx = grid_from_gnomonic(x, map_inv_denominator(x));
         let gy = grid_from_gnomonic(y, map_inv_denominator(y));
-        let (elevation, scale, weights) =
-            self.atlas_base(&lv, face, gx, gy, &mut StencilMemo::new());
-        let noise = self.noise.height(unit, self.noise.octave_count(), weights) * scale;
+        let mut memo = StencilMemo::new();
+        let (elevation, scale, weights) = self.atlas_base(&lv, face, gx, gy, &mut memo);
+        let hydro = if self.filter.is_active() {
+            self.atlas_hydro(face, gx, gy, &mut memo)
+        } else {
+            NodeHydro::NONE
+        };
+        let (noise, _) = self.shaped_lanes(
+            [unit; LANES],
+            self.noise.octave_count(),
+            self.filter.octave_count(),
+            [scale; LANES],
+            [weights; LANES],
+            &[hydro; LANES],
+        );
+        let noise = noise[0];
         if !lv.rivers.carves {
             return elevation + noise;
         }
@@ -1401,6 +1443,44 @@ impl PlanetSampler {
             .clear();
     }
 
+    /// The ridge and crease value of the erosion filter (D54) along `dir` (any nonzero length)
+    /// as the node grid of `level` holds it: the Catmull-Rom interpolant of the 16 nodes around
+    /// the direction, clamped to -1 to 1. Positive on spurs and crests, negative in gullies and on
+    /// valley floors, scaled by the atlas roughness share (pronounced in mountains, faint on
+    /// plains), 0 where the level keeps no filter octave or the filter is off. A pure function of
+    /// (level, direction) like the height, so chunks of a level agree on a shared vertex. It
+    /// reads the height cache like the sample path's per sample stencils: 16 node lookups when
+    /// the level's chunk around the direction was just filled, up to four tile computations when
+    /// cold. Per vertex at mesh time it is affordable; per voxel sample it is not.
+    pub fn ridge_at(&self, level: u8, dir: DVec3) -> f64 {
+        let lv = self.level(level);
+        if lv.filter_octaves == 0 || length_sq(dir) == 0.0 {
+            return 0.0;
+        }
+        let at = self.locate(&lv, dir);
+        let mut carve = CarveMemo::default();
+        let mut nodes = [0.0f64; 16];
+        let mut last: Option<(TileKey, Arc<Tile>)> = None;
+        for jj in 0..4 {
+            for ii in 0..4 {
+                let (ni, nj) = (at.i - 1 + ii, at.j - 1 + jj);
+                let key = Self::tile_key(&lv, at.face, ni, nj);
+                let tile = match &last {
+                    Some((k, t)) if *k == key => Arc::clone(t),
+                    _ => {
+                        let t = self.tile(&lv, key, &mut carve);
+                        last = Some((key, Arc::clone(&t)));
+                        t
+                    }
+                };
+                nodes[(jj * 4 + ii) as usize] = f64::from(
+                    tile.ridge[(nj.rem_euclid(TILE) * TILE + ni.rem_euclid(TILE)) as usize],
+                );
+            }
+        }
+        Patch::new(nodes, at.s, at.t).h.clamp(-1.0, 1.0)
+    }
+
     /// Hit and miss counters of the shared height tile cache since the last clear.
     pub fn height_cache_stats(&self) -> HeightCacheStats {
         self.cache.stats()
@@ -1460,6 +1540,7 @@ impl PlanetSampler {
             },
             material_shift_m: voxel_size_m - self.base_voxel_size_m,
             spacing_m,
+            filter_octaves: self.filter.octaves_at_least(2.0 * spacing_m),
             mip,
             mip_cells,
             reach_rad,
@@ -1496,11 +1577,26 @@ impl PlanetSampler {
     /// unchanged at mip 0, widened by the coarse patch overshoot and the noise where the level
     /// reads a coarse mip.
     fn pyramid_node_bounds(&self, lv: &Level, lo: f64, hi: f64) -> (f64, f64) {
+        let filter = self.filter_reach_m(lo, hi);
         if lv.mip == 0 {
-            return (lo, hi);
+            return (lo - filter, hi + filter);
         }
-        let widen = COARSE_MIP_OVERSHOOT * (hi - lo) + self.params.terrain.relief_noise_m;
+        let widen = COARSE_MIP_OVERSHOOT * (hi - lo) + self.params.terrain.relief_noise_m + filter;
         (lo - widen, hi + widen)
+    }
+
+    /// The most the erosion filter moves a node whose cell lies in a pyramid range `lo` to `hi`
+    /// (D54): `2 A s`, `s` the roughness share. A pyramid range is at least `2 *
+    /// PYRAMID_NOISE_REACH * relief_noise_m * s` wide for every cell it covers, which bounds `s`
+    /// from the range alone; at most `2 A` (`s <= 1`), also for wider, non pyramid ranges.
+    fn filter_reach_m(&self, lo: f64, hi: f64) -> f64 {
+        let reach = self.filter.reach_m();
+        let relief = self.noise.amplitude_m();
+        if reach > 0.0 && relief > 0.0 {
+            reach.min((hi - lo).max(0.0) * reach / (2.0 * PYRAMID_NOISE_REACH * relief))
+        } else {
+            reach
+        }
     }
 
     /// Node bounds of a level that reads a coarse mip, from that mip's own nodes under the
@@ -1540,7 +1636,9 @@ impl PlanetSampler {
             }
         }
         let (lo, hi) = (f64::from(lo), f64::from(hi));
-        let reach = CATMULL_ROM_OVERSHOOT * (hi - lo) + self.params.terrain.relief_noise_m;
+        let reach = CATMULL_ROM_OVERSHOOT * (hi - lo)
+            + self.params.terrain.relief_noise_m
+            + self.filter.reach_m();
         Some((lo - reach, hi + reach))
     }
 
@@ -2065,7 +2163,9 @@ impl PlanetSampler {
         let at = self.locate(&grid.lv, p);
         let nodes = grid.stencil(self, at.face, at.i, at.j);
         let patch = Patch::new(nodes, at.s, at.t);
-        let slope_sq = self.finish(&grid.lv, length_sq(p), &at, &patch).slope_sq;
+        let slope_sq = self
+            .finish(&grid.lv, length_sq(p), &at, &patch, RiverCode::NONE)
+            .slope_sq;
         let node = |ii: usize, jj: usize| nodes[jj * 4 + ii];
         let fall = |ii: usize, jj: usize| {
             node(ii, jj)
@@ -2240,15 +2340,114 @@ impl PlanetSampler {
         )
     }
 
-    /// Computes a tile's nodes: the atlas elevation and roughness per node, the shape noise one
-    /// tile row (one lane group) at a time scaled by the roughness share, then the river carve. Nodes beyond the ghost ring are never read: they stay zero, and their lanes
+    /// The atlas hydrology one node of the erosion filter reads (D54): the flow direction (its
+    /// three components), the slope, the HAND and the log drainage area as Catmull-Rom
+    /// interpolants of their mip 0 stencils (C1, and the same at every level), the flow times
+    /// the slope the downhill vector.
+    #[inline(always)]
+    fn atlas_hydro(&self, face: CubeFace, gx: f64, gy: f64, memo: &mut StencilMemo) -> NodeHydro {
+        let n0 = f64::from(self.atlas.cells_per_face());
+        let (i, s) = atlas_cell(gx, n0);
+        let (j, t) = atlas_cell(gy, n0);
+        let (ws, _) = catmull_rom_weights(s);
+        let (wt, _) = catmull_rom_weights(t);
+        let (h, drainage) = memo.hydro(&self.atlas, face, i, j);
+        if drainage {
+            // Every HAND node of the stencil is 0, so the interpolant is exactly 0: the node lies
+            // on the drainage, where the filter has no mask and the fade target -1 whatever the
+            // flow (D54).
+            return NodeHydro::NONE;
+        }
+        let flow = DVec3::new(
+            interpolate_stencil(&h[0], &ws, &wt),
+            interpolate_stencil(&h[1], &ws, &wt),
+            interpolate_stencil(&h[2], &ws, &wt),
+        );
+        let slope = interpolate_stencil(&h[3], &ws, &wt).max(0.0);
+        NodeHydro {
+            downhill: flow * slope,
+            hand_m: interpolate_stencil(&h[4], &ws, &wt).max(0.0),
+            log_area: interpolate_stencil(&h[5], &ws, &wt),
+        }
+    }
+
+    /// The shape noise and the erosion filter of one lane group of nodes (D48, D54): per lane
+    /// the noise term in metres (the shaped value times the roughness share `scale`, plus the
+    /// filter's offset) and the ridge value (the filter's place times the share). The filter
+    /// steers by the atlas downhill vector and the gradient of the guide octaves, both projected
+    /// on the tangent plane. Lanes are independent. With no filter octave at the level, or no
+    /// lane above the drainage with a share, the noise is the shape noise of the value kernels
+    /// alone (a lane on the drainage has no mask and the fade target -1).
+    #[inline]
+    fn shaped_lanes(
+        &self,
+        dirs: [DVec3; LANES],
+        noise_octaves: usize,
+        filter_octaves: usize,
+        scale: [f64; LANES],
+        shapes: [ShapeWeights; LANES],
+        hydro: &[NodeHydro; LANES],
+    ) -> ([f64; LANES], [f32; LANES]) {
+        let engaged =
+            filter_octaves > 0 && (0..LANES).any(|l| hydro[l].hand_m > 0.0 && scale[l] > 0.0);
+        if !engaged {
+            let h = self.noise.height_lanes(dirs, noise_octaves, shapes);
+            let ridge = std::array::from_fn(|l| {
+                if filter_octaves > 0 {
+                    -(scale[l] as f32)
+                } else {
+                    0.0
+                }
+            });
+            return (std::array::from_fn(|l| h[l] * scale[l]), ridge);
+        }
+        let (h, guide) =
+            self.noise
+                .height_and_guide_lanes(dirs, noise_octaves, shapes, self.guide_octaves);
+        let relief = self.noise.amplitude_m() / self.radius_m;
+        let mut input = FilterInput {
+            dirs,
+            uphill: [[0.0; LANES]; 3],
+            amplitude_m: [0.0; LANES],
+            target: [0.0; LANES],
+            mask: [0.0; LANES],
+        };
+        for l in 0..LANES {
+            let up = dirs[l];
+            let tangent = |v: DVec3| v - up * v.dot(up);
+            let noise = tangent(guide.gradient[l] * (relief * scale[l]));
+            let atlas = tangent(hydro[l].downhill);
+            let g = noise - atlas;
+            let (mask, target) = self.filter.fade(FadeInputs {
+                hand_m: hydro[l].hand_m,
+                log_area: hydro[l].log_area,
+                noise: guide.coarse[l],
+                noise_slope: noise.length(),
+                atlas_slope: atlas.length(),
+                uphill: g.length(),
+            });
+            input.uphill[0][l] = g.x as f32;
+            input.uphill[1][l] = g.y as f32;
+            input.uphill[2][l] = g.z as f32;
+            input.amplitude_m[l] = (self.filter.amplitude_m() * scale[l]) as f32;
+            input.target[l] = target;
+            input.mask[l] = mask;
+        }
+        let out = self.filter.apply(&input, filter_octaves);
+        (
+            std::array::from_fn(|l| h[l] * scale[l] + out.offset_m[l]),
+            std::array::from_fn(|l| out.place[l] * scale[l] as f32),
+        )
+    }
+
+    /// Computes a tile's nodes: the atlas elevation and roughness per node, the shape noise and
+    /// the erosion filter one tile row (one lane group) at a time ([`PlanetSampler::shaped_lanes`],
+    /// D48, D54), then the river carve, which fades the filter with the shape noise inside a
+    /// valley. Nodes beyond the ghost ring are never read: they stay zero, and their lanes
     /// evaluate the face centre instead, which keeps the inverse map away from its pole at
     /// |a| = 5.
     fn compute_tile(&self, lv: &Level, key: TileKey, carve: &mut CarveMemo) -> Tile {
-        let mut tile = Tile {
-            heights: [0.0; TILE_NODES],
-            rivers: [RiverCode::NONE.0; TILE_NODES],
-        };
+        let mut tile = Tile::ZERO;
         let ghost = -1..=lv.cells + 1;
         let gnomonic = |k: i32| gnomonic_from_grid(node_grid_coordinate(k, lv.cells));
         let centre = node_direction_from(key.face, 0.0, 0.0);
@@ -2279,6 +2478,7 @@ impl PlanetSampler {
         let mut elevation = [0.0; TILE_NODES];
         let mut scale = [0.0; TILE_NODES];
         let mut shapes = [ShapeWeights::SMOOTH; TILE_NODES];
+        let mut hydro = [NodeHydro::NONE; TILE_NODES];
         let mut memo = StencilMemo::new();
         let interior = 0..=lv.cells;
         for k in (0..TILE_NODES).filter(|&k| valid[k]) {
@@ -2302,6 +2502,9 @@ impl PlanetSampler {
             };
             let (face, gx, gy) = places[k];
             (elevation[k], scale[k], shapes[k]) = self.atlas_base(lv, face, gx, gy, &mut memo);
+            if lv.filter_octaves > 0 {
+                hydro[k] = self.atlas_hydro(face, gx, gy, &mut memo);
+            }
         }
 
         let mut noise = [0.0; TILE_NODES];
@@ -2311,11 +2514,21 @@ impl PlanetSampler {
             }
             let lanes: [DVec3; LANES] = std::array::from_fn(|l| dirs[row + l]);
             let lane_shapes: [ShapeWeights; LANES] = std::array::from_fn(|l| shapes[row + l]);
-            let heights = self.noise.height_lanes(lanes, lv.octaves, lane_shapes);
+            let lane_scale: [f64; LANES] = std::array::from_fn(|l| scale[row + l]);
+            let lane_hydro: [NodeHydro; LANES] = std::array::from_fn(|l| hydro[row + l]);
+            let (heights, ridge) = self.shaped_lanes(
+                lanes,
+                lv.octaves,
+                lv.filter_octaves,
+                lane_scale,
+                lane_shapes,
+                &lane_hydro,
+            );
             for l in (0..LANES).filter(|&l| valid[row + l]) {
                 let k = row + l;
-                noise[k] = heights[l] * scale[k];
+                noise[k] = heights[l];
                 tile.heights[k] = elevation[k] + noise[k];
+                tile.ridge[k] = ridge[l];
             }
         }
         if lv.rivers.carves {
@@ -3362,6 +3575,28 @@ impl Profile {
     }
 }
 
+/// The atlas hydrology of one node that steers the erosion filter (D54).
+#[derive(Debug, Clone, Copy)]
+struct NodeHydro {
+    /// The atlas flow direction times the atlas slope (metres per metre, body axes, not yet on
+    /// the tangent plane): downhill along the drainage, shorter where the flow converges or
+    /// diverges, zero on the sea.
+    downhill: DVec3,
+    /// Height above the nearest drainage in metres, 0 on rivers, lakes and the sea.
+    hand_m: f64,
+    /// log10 of the drainage area in square metres.
+    log_area: f64,
+}
+
+impl NodeHydro {
+    /// No hydrology: on the drainage, no flow.
+    const NONE: Self = Self {
+        downhill: DVec3::ZERO,
+        hand_m: 0.0,
+        log_area: 0.0,
+    };
+}
+
 /// The last atlas stencils a tile read, per channel: neighbouring nodes mostly share a cell.
 struct StencilMemo {
     elevation_key: (u8, CubeFace, i32, i32),
@@ -3372,6 +3607,11 @@ struct StencilMemo {
     hardness: [f32; 16],
     moisture_key: (CubeFace, i32, i32),
     moisture: [f32; 16],
+    hydro_key: (CubeFace, i32, i32),
+    /// Flow x, y and z, slope, HAND and log drainage area (D54).
+    hydro: [[f32; 16]; 6],
+    /// Every HAND node of the stencil is 0 (the sea, a lake bed, a river vertex's surroundings).
+    drainage: bool,
 }
 
 impl StencilMemo {
@@ -3385,7 +3625,40 @@ impl StencilMemo {
             hardness: [0.0; 16],
             moisture_key: (u8::MAX, 0, 0),
             moisture: [0.0; 16],
+            hydro_key: (u8::MAX, 0, 0),
+            hydro: [[0.0; 16]; 6],
+            drainage: false,
         }
+    }
+
+    /// The hydrology stencils of cell `(i, j)` and whether the cell lies on the drainage (every
+    /// HAND node 0), in which case only the HAND stencil is read.
+    #[inline(always)]
+    fn hydro(
+        &mut self,
+        atlas: &PlanetAtlas,
+        face: CubeFace,
+        i: i32,
+        j: i32,
+    ) -> (&[[f32; 16]; 6], bool) {
+        if self.hydro_key != (face, i, j) {
+            const CHANNELS: [AtlasChannel; 4] = [
+                AtlasChannel::FlowX,
+                AtlasChannel::FlowY,
+                AtlasChannel::FlowZ,
+                AtlasChannel::Slope,
+            ];
+            self.hydro[4] = atlas.stencil(AtlasChannel::Hand, 0, face, i, j);
+            self.drainage = self.hydro[4].iter().all(|&h| h == 0.0);
+            if !self.drainage {
+                for (out, channel) in self.hydro.iter_mut().zip(CHANNELS) {
+                    *out = atlas.stencil(channel, 0, face, i, j);
+                }
+                self.hydro[5] = atlas.stencil(AtlasChannel::LogDrainageArea, 0, face, i, j);
+            }
+            self.hydro_key = (face, i, j);
+        }
+        (&self.hydro, self.drainage)
     }
 
     #[inline(always)]
@@ -3624,3 +3897,7 @@ fn river_level(
 #[cfg(test)]
 #[path = "planet_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "erosion_tests.rs"]
+mod erosion_tests;

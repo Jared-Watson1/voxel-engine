@@ -516,6 +516,36 @@ pub struct TerrainParams {
     /// inside of a meander is a sand point bar and the outside a cut bank that keeps the land
     /// cover down to the water (D57). Design default 0.3. Range [`TerrainParams::UNIT_RANGE`].
     pub point_bar_bend: f64,
+    /// Depth scale of the coarsest gullies of the erosion filter (D54) where the atlas roughness
+    /// is 1; plains get `plains_roughness` of it like the shape noise, and each finer octave
+    /// half. Near crests the gullies cut up to twice this under the shaped ground, near valley
+    /// floors the spurs stand as much above it; flat ground does not move. 0 disables the filter
+    /// and gives the terrain of D48 bit for bit. Scales with the relief (the square root of the
+    /// radius). Design default 80.0. Range [`TerrainParams::EROSION_AMPLITUDE_RANGE_M`].
+    pub erosion_amplitude_m: f64,
+    /// Spacing of the coarsest gullies of the erosion filter (D54); each further octave halves
+    /// it. Scales with the square root of the radius like `wavelength_m`, so the gullies keep
+    /// their steepness. Design default 1600.0 (under the 1.84 km atlas cell of the design
+    /// planet). Range [`TerrainParams::EROSION_WAVELENGTH_RANGE_M`].
+    pub erosion_wavelength_m: f64,
+    /// Octaves of the erosion filter (D54). Design default 4 (1,600 m down to 200 m): a 100 m
+    /// octave would put the level gap of levels 2 to 4 on the real atlas over the two voxel slab
+    /// skip of D26. Range [`TerrainParams::EROSION_OCTAVES_RANGE`].
+    pub erosion_octaves: u32,
+    /// Sharpness of the gully bottoms (D54): 0 gives rounded gullies (the cosine of the stripe
+    /// wave), 1 narrow V gullies with a bottom rounded over 0.6 radians of phase either side;
+    /// spurs stay rounded. Design default 0.5 (0.6 put the level gap estimate of the hand made
+    /// river atlas over the slab skip at level 6). Range [`TerrainParams::UNIT_RANGE`].
+    pub erosion_sharpness: f64,
+    /// Slope (rise over run) of the steering surface at which the gullies reach their full depth
+    /// (D54); gentler ground fades towards the fade target and under a fifth of it grows none, so
+    /// plains and broad crests stay calm. Design default 0.2 (11 degrees). Range
+    /// [`TerrainParams::EROSION_SLOPE_RANGE`].
+    pub erosion_slope: f64,
+    /// Height above the nearest drainage (the atlas HAND) under which the gullies fade out on
+    /// valley floors, shores and lake beds (D54). Scales with the relief. Design default 30.0.
+    /// Range [`TerrainParams::EROSION_FLOOR_RANGE_M`].
+    pub erosion_floor_hand_m: f64,
 }
 
 impl Default for WorldConfig {
@@ -930,6 +960,12 @@ impl Default for TerrainParams {
             valley_reach_max_m: 600.0,
             braid_min_width_m: 20.0,
             point_bar_bend: 0.3,
+            erosion_amplitude_m: 80.0,
+            erosion_wavelength_m: 1600.0,
+            erosion_octaves: 4,
+            erosion_sharpness: 0.5,
+            erosion_slope: 0.2,
+            erosion_floor_hand_m: 30.0,
         }
     }
 }
@@ -1009,6 +1045,18 @@ impl TerrainParams {
     pub const VALLEY_REACH_RANGE_M: RangeInclusive<f64> = 10.0..=5000.0;
     /// Supported range of `braid_min_width_m`.
     pub const BRAID_MIN_WIDTH_RANGE_M: RangeInclusive<f64> = 1.0..=2000.0;
+    /// Supported range of `erosion_amplitude_m`.
+    pub const EROSION_AMPLITUDE_RANGE_M: RangeInclusive<f64> = 0.0..=1000.0;
+    /// Supported range of `erosion_wavelength_m`.
+    pub const EROSION_WAVELENGTH_RANGE_M: RangeInclusive<f64> = 32.0..=50_000.0;
+    /// Supported range of `erosion_octaves`.
+    pub const EROSION_OCTAVES_RANGE: RangeInclusive<u32> = 1..=8;
+    /// Supported range of `erosion_slope`. Lower, the mask would reach towards the critical
+    /// points of the steering surface, where its direction turns fastest and the stripes
+    /// compress (0.05 put the level difference over the level gap estimate).
+    pub const EROSION_SLOPE_RANGE: RangeInclusive<f64> = 0.1..=5.0;
+    /// Supported range of `erosion_floor_hand_m`.
+    pub const EROSION_FLOOR_RANGE_M: RangeInclusive<f64> = 1.0..=1000.0;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1228,6 +1276,37 @@ impl TerrainParams {
             "terrain.point_bar_bend",
             self.point_bar_bend,
             &Self::UNIT_RANGE,
+        )?;
+        check(
+            "terrain.erosion_amplitude_m",
+            self.erosion_amplitude_m,
+            &Self::EROSION_AMPLITUDE_RANGE_M,
+        )?;
+        check(
+            "terrain.erosion_wavelength_m",
+            self.erosion_wavelength_m,
+            &Self::EROSION_WAVELENGTH_RANGE_M,
+        )?;
+        check(
+            "terrain.erosion_octaves",
+            f64::from(self.erosion_octaves),
+            &(f64::from(*Self::EROSION_OCTAVES_RANGE.start())
+                ..=f64::from(*Self::EROSION_OCTAVES_RANGE.end())),
+        )?;
+        check(
+            "terrain.erosion_sharpness",
+            self.erosion_sharpness,
+            &Self::UNIT_RANGE,
+        )?;
+        check(
+            "terrain.erosion_slope",
+            self.erosion_slope,
+            &Self::EROSION_SLOPE_RANGE,
+        )?;
+        check(
+            "terrain.erosion_floor_hand_m",
+            self.erosion_floor_hand_m,
+            &Self::EROSION_FLOOR_RANGE_M,
         )
     }
 }
@@ -1322,6 +1401,20 @@ impl PlanetParams {
         );
         t.relief_noise_m = clamp(t.relief_noise_m * height, &TerrainParams::AMPLITUDE_RANGE_M);
         t.wavelength_m = clamp(t.wavelength_m * height, &TerrainParams::WAVELENGTH_RANGE_M);
+        // The erosion filter follows the shape noise (D54): depth and spacing both with the
+        // square root, so the gully slopes stay as they are.
+        t.erosion_amplitude_m = clamp(
+            t.erosion_amplitude_m * height,
+            &TerrainParams::EROSION_AMPLITUDE_RANGE_M,
+        );
+        t.erosion_wavelength_m = clamp(
+            t.erosion_wavelength_m * height,
+            &TerrainParams::EROSION_WAVELENGTH_RANGE_M,
+        );
+        t.erosion_floor_hand_m = clamp(
+            t.erosion_floor_hand_m * height,
+            &TerrainParams::EROSION_FLOOR_RANGE_M,
+        );
         out
     }
 
@@ -1756,6 +1849,13 @@ mod tests {
         assert!((p.terrain.river_width_cap_m - 150.0 / 60.0).abs() < 1e-9);
         assert!((p.terrain.river_depth_cap_m - 25.0 * height).abs() < 1e-9);
         assert!((p.terrain.river_depth_coeff - 0.3 * 60.0f64.sqrt().sqrt()).abs() < 1e-9);
+        // The erosion filter's depth and spacing both follow the relief, so its gullies keep
+        // their slope (D54).
+        assert!((p.terrain.erosion_amplitude_m - 80.0 * height).abs() < 1e-9);
+        assert!((p.terrain.erosion_wavelength_m - 1600.0 * height).abs() < 1e-9);
+        assert!((p.terrain.erosion_floor_hand_m - 30.0 * height).abs() < 1e-9);
+        let slope = |t: &TerrainParams| t.erosion_amplitude_m / t.erosion_wavelength_m;
+        assert!((slope(&p.terrain) - slope(&TerrainParams::default())).abs() < 1e-12);
         let same = PlanetParams::default().with_radius_km(600.0);
         assert_eq!(same, PlanetParams::default());
         PlanetParams::default()
@@ -2109,6 +2209,17 @@ mod tests {
                 TerrainParams::EXPOSURE_CONVEXITY_RANGE,
             ),
             ("wet_bank_height_m", TerrainParams::WET_BANK_HEIGHT_RANGE_M),
+            (
+                "erosion_amplitude_m",
+                TerrainParams::EROSION_AMPLITUDE_RANGE_M,
+            ),
+            (
+                "erosion_wavelength_m",
+                TerrainParams::EROSION_WAVELENGTH_RANGE_M,
+            ),
+            ("erosion_sharpness", TerrainParams::UNIT_RANGE),
+            ("erosion_slope", TerrainParams::EROSION_SLOPE_RANGE),
+            ("erosion_floor_hand_m", TerrainParams::EROSION_FLOOR_RANGE_M),
             (
                 "valley_width_factor",
                 TerrainParams::VALLEY_WIDTH_FACTOR_RANGE,

@@ -625,7 +625,6 @@ pub(crate) fn open_simplex_2_3d_grad(
 /// `(value, [d/dx, d/dy, d/dz])`. The value is bit identical to the value kernel. Frequency is the
 /// caller's, as for `open_simplex_2_3d_grad`.
 #[inline]
-#[allow(dead_code)] // consumed by the erosion filter of D54
 pub(crate) fn open_simplex_2s_3d_grad(
     seed: i32,
     xs: [f64; LANES],
