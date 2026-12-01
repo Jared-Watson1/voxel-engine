@@ -287,6 +287,103 @@ impl AtlasPoint {
     }
 }
 
+/// Coarsest level [`PlanetSampler::crest_level`] picks for `exposure_crest_m`.
+const MAX_CREST_LEVEL: u8 = 15;
+/// Tile slots of a [`CrestGrid`], indexed by the low three bits of the tile coordinates.
+const CREST_SLOTS: usize = 64;
+
+/// The tiles of one level's height grid that a ground cover pass has read (D58, D63): exact
+/// copies of the shared cache's tiles, so results never depend on it, kept so a mesh's vertices
+/// read their few tiles without taking the cache's lock each time.
+pub(crate) struct CrestGrid {
+    lv: Level,
+    carve: CarveMemo,
+    slots: Vec<Option<(TileKey, Arc<Tile>)>>,
+}
+
+impl CrestGrid {
+    /// The 4 x 4 nodes `i - 1` to `i + 2`, `j - 1` to `j + 2` of `face`, as
+    /// `PlanetSampler::stencil_from_cache` gathers them.
+    fn stencil(&mut self, s: &PlanetSampler, face: CubeFace, i: i32, j: i32) -> [f64; 16] {
+        let mut out = [0.0; 16];
+        for jj in 0..4 {
+            for ii in 0..4 {
+                let (ni, nj) = (i - 1 + ii, j - 1 + jj);
+                let key = PlanetSampler::tile_key(&self.lv, face, ni, nj);
+                let slot = ((key.ti & 7) | ((key.tj & 7) << 3)) as usize;
+                let tile = match &self.slots[slot] {
+                    Some((k, t)) if *k == key => Arc::clone(t),
+                    _ => {
+                        let t = s.tile(&self.lv, key, &mut self.carve);
+                        self.slots[slot] = Some((key, Arc::clone(&t)));
+                        t
+                    }
+                };
+                out[(jj * 4 + ii) as usize] =
+                    tile[(nj.rem_euclid(TILE) * TILE + ni.rem_euclid(TILE)) as usize];
+            }
+        }
+        out
+    }
+}
+
+/// Levels between a vertex's level and the node grid of its river samples (D58): nodes eight
+/// vertex spacings apart, so a chunk asks the river function at about 25 nodes.
+const RIVER_GRID_LEVEL_STEP: u8 = 3;
+/// Coarsest vertex level that takes river samples (16 m vertices at 1 m voxels, chunks drawn
+/// within about 2 km of the camera).
+const RIVER_HOOK_MAX_LEVEL: u8 = 4;
+/// Node slots of a [`RiverGrid`], indexed by the low four bits of the node coordinates: more
+/// than the nodes a chunk's vertices reach, so a chunk computes each node once.
+const RIVER_GRID_SLOTS: usize = 256;
+
+/// River samples at the nodes of one level's grid, computed on demand (D58): `river_at` at each
+/// node (none where `river_may_answer` says it cannot answer), kept so a mesh's vertices share
+/// their nodes. Exact values, so results never depend on what is kept.
+pub(crate) struct RiverGrid {
+    lv: Level,
+    slots: Vec<Option<RiverNode>>,
+}
+
+/// A node of a [`RiverGrid`]: its face and coordinates, and the river sample there.
+type RiverNode = (CubeFace, i32, i32, Option<RiverSample>);
+
+impl RiverGrid {
+    /// The sample at node `(i, j)` of `face` (ghost nodes included).
+    fn node(&mut self, s: &PlanetSampler, face: CubeFace, i: i32, j: i32) -> Option<RiverSample> {
+        let slot = ((i & 15) | ((j & 15) << 4)) as usize;
+        if let Some((f, si, sj, sample)) = self.slots[slot]
+            && (f, si, sj) == (face, i, j)
+        {
+            return sample;
+        }
+        let cells = self.lv.cells;
+        let dir = node_direction_from(
+            face,
+            gnomonic_from_grid(node_grid_coordinate(i, cells)),
+            gnomonic_from_grid(node_grid_coordinate(j, cells)),
+        );
+        let sample = if s.river_may_answer(dir) {
+            s.river_at(dir)
+        } else {
+            None
+        };
+        self.slots[slot] = Some((face, i, j, sample));
+        sample
+    }
+}
+
+/// The smoothed shape of the ground around a point, from a height grid at least as coarse as
+/// the vertices that ask (D58, D63).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Crest {
+    /// Slope (rise over run) of the grid's surface.
+    pub(crate) slope: f64,
+    /// Mean fall from the grid nodes to their neighbours over the node spacing, in slope units:
+    /// positive on crests and spurs, negative in hollows and gullies.
+    pub(crate) convexity: f64,
+}
+
 #[inline(always)]
 fn dot4(w: &[f64; 4], v: &[f64; 4]) -> f64 {
     w[0] * v[0] + w[1] * v[1] + w[2] * v[2] + w[3] * v[3]
@@ -1013,6 +1110,7 @@ impl PlanetSampler {
             speed_m_s: speed_at(&reach, d / a),
             across_m,
             class: line.class_of(&reach),
+            valley_share: d / section.b,
         })
     }
 
@@ -1822,20 +1920,14 @@ impl PlanetSampler {
         self.lapse_c_per_m
     }
 
-    /// Squared slope above which a gentle surface counts as moderate: gravel in alpine terrain
-    /// and red rock in deserts (D34).
-    pub(crate) fn moderate_slope(&self) -> f64 {
-        self.moderate_slope
-    }
-
     /// Slope over which a surface is rock (`rock_slope`).
     pub(crate) fn rock_slope(&self) -> f64 {
         self.rock_slope
     }
 
-    /// The patch noise at body fixed `p` (D49).
-    pub(crate) fn patch_noise(&self, p: DVec3) -> f64 {
-        self.noise.patch(p)
+    /// The patch noise at four body fixed positions in one kernel call (D49, D58).
+    pub(crate) fn patch_noise_lanes(&self, ps: [DVec3; LANES]) -> [f64; LANES] {
+        self.noise.patch_lanes(ps)
     }
 
     /// The share of the patches faded out at `level` (1 skips them, D49).
@@ -1845,6 +1937,143 @@ impl PlanetSampler {
 
     pub(crate) fn moderate_slope_sq(&self) -> f64 {
         self.moderate_slope_sq
+    }
+
+    /// The level whose height grid the ground cover of a level `level` vertex reads its smoothed
+    /// slope and convexity from (D58, D63): the level whose voxels are nearest
+    /// `exposure_crest_m` in a ratio, or `level` itself where that is coarser, so the grid never
+    /// undersamples the vertices. A function of the two levels alone, so every chunk holding a
+    /// vertex at that level reads the same grid.
+    pub(crate) fn crest_level(&self, level: u8) -> u8 {
+        let target = self.params.terrain.exposure_crest_m;
+        let mut crest = 0u8;
+        let mut size = self.base_voxel_size_m;
+        while crest < MAX_CREST_LEVEL && size * std::f64::consts::SQRT_2 < target {
+            crest += 1;
+            size *= 2.0;
+        }
+        crest.max(level)
+    }
+
+    /// An empty [`CrestGrid`] of level `level`'s height grid.
+    pub(crate) fn crest_grid(&self, level: u8) -> CrestGrid {
+        CrestGrid {
+            lv: self.level(level),
+            carve: CarveMemo::default(),
+            slots: vec![None; CREST_SLOTS],
+        }
+    }
+
+    /// The smoothed shape of the ground at body fixed `p` on `grid`'s height grid (D58, D63):
+    /// the slope of the grid's Catmull-Rom surface and the convexity, the bilinear blend over
+    /// the four nodes around `p` of each node's mean fall to its four neighbours, over the node
+    /// spacing. A pure function of `p` and the grid's level: the nodes are the sample path's
+    /// (ghost nodes included), so a vertex shared by two chunks reads the same values.
+    pub(crate) fn crest_at(&self, grid: &mut CrestGrid, p: DVec3) -> Crest {
+        let at = self.locate(&grid.lv, p);
+        let nodes = grid.stencil(self, at.face, at.i, at.j);
+        let patch = Patch::new(nodes, at.s, at.t);
+        let slope_sq = self.finish(&grid.lv, length_sq(p), &at, &patch).slope_sq;
+        let node = |ii: usize, jj: usize| nodes[jj * 4 + ii];
+        let fall = |ii: usize, jj: usize| {
+            node(ii, jj)
+                - 0.25 * (node(ii - 1, jj) + node(ii + 1, jj) + node(ii, jj - 1) + node(ii, jj + 1))
+        };
+        let (s, t) = (at.s, at.t);
+        let convexity_m = (1.0 - s) * (1.0 - t) * fall(1, 1)
+            + s * (1.0 - t) * fall(2, 1)
+            + (1.0 - s) * t * fall(1, 2)
+            + s * t * fall(2, 2);
+        Crest {
+            slope: slope_sq.sqrt(),
+            convexity: convexity_m / grid.lv.voxel_size_m,
+        }
+    }
+
+    /// The level of the node grid the ground cover of a level `level` vertex reads its river
+    /// samples from (D58): `RIVER_GRID_LEVEL_STEP` levels coarser, so a chunk asks the river
+    /// function at a few dozen nodes; `None` over `RIVER_HOOK_MAX_LEVEL`, where a bank strip is
+    /// narrower than the vertex spacing and the grid's nodes would ask the river function about
+    /// more segments than the shared centreline cache holds (the carve's fills would rebuild
+    /// theirs).
+    pub(crate) fn river_grid_level(level: u8) -> Option<u8> {
+        (level <= RIVER_HOOK_MAX_LEVEL).then(|| level.saturating_add(RIVER_GRID_LEVEL_STEP))
+    }
+
+    /// An empty [`RiverGrid`] of level `level`'s node grid.
+    pub(crate) fn river_grid(&self, level: u8) -> RiverGrid {
+        RiverGrid {
+            lv: self.level(level),
+            slots: vec![None; RIVER_GRID_SLOTS],
+        }
+    }
+
+    /// The river function at body fixed `p` interpolated from `grid`'s nodes around it (D58):
+    /// the water surface, depth and speed from the nodes inside a valley, each weighted by its
+    /// bilinear weight over their sum, and the valley share with 1 for the nodes outside every
+    /// valley, so the share reaches 1 (and a bank effect fades out) wherever the nodes inside a
+    /// valley lose their weight; the other fields from the heaviest node inside a valley. `None`
+    /// where no node around `p` lies in a valley. A pure function of `p` and the grid's level.
+    pub(crate) fn river_near(&self, grid: &mut RiverGrid, p: DVec3) -> Option<RiverSample> {
+        let at = self.locate(&grid.lv, p);
+        let (s, t) = (at.s, at.t);
+        let weights = [(1.0 - s) * (1.0 - t), s * (1.0 - t), (1.0 - s) * t, s * t];
+        let corners = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        let (mut total, mut surface, mut depth, mut speed, mut share) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let mut heaviest: Option<(f64, RiverSample)> = None;
+        for (w, (di, dj)) in weights.into_iter().zip(corners) {
+            match grid.node(self, at.face, at.i + di, at.j + dj) {
+                Some(sample) => {
+                    total += w;
+                    surface += w * sample.surface_m;
+                    depth += w * sample.depth_m;
+                    speed += w * sample.speed_m_s;
+                    share += w * sample.valley_share;
+                    if heaviest.is_none_or(|(h, _)| w > h) {
+                        heaviest = Some((w, sample));
+                    }
+                }
+                None => share += w,
+            }
+        }
+        let (_, sample) = heaviest?;
+        if total <= 0.0 {
+            return None;
+        }
+        Some(RiverSample {
+            surface_m: surface / total,
+            depth_m: depth / total,
+            speed_m_s: speed / total,
+            valley_share: share,
+            ..sample
+        })
+    }
+
+    /// Whether `river_at(dir)` can give a sample: false when the unit direction `dir` lies
+    /// outside the valley box of every segment listed in its atlas cell (the box
+    /// `gather_segments` keeps a segment by: the chord between the segment's ends widened by the
+    /// valley reach, the meander offset and the spline's bulge), where every listed segment's
+    /// valley misses it and `river_at` gives `None`. A few multiplies per listed segment.
+    pub(crate) fn river_may_answer(&self, dir: DVec3) -> bool {
+        let (face, x, y) = locate(dir);
+        let cells = self.atlas.cells_per_face();
+        let index =
+            |g: f64| (grid_u(g, cells).floor() as i64).clamp(0, i64::from(cells) - 1) as i32;
+        let n = dir.normalize();
+        let shape = &self.river_shape;
+        self.rivers_near(face, index(x), index(y)).iter().any(|s| {
+            let points = &self.atlas.rivers()[s.river as usize].points;
+            let from = s.from as usize;
+            let widest = f64::from(points[from].width_m.max(points[from + 1].width_m));
+            let reach_rad = shape.reach_m(widest) / self.radius_m;
+            let offset_rad = shape.offset_max_m(widest) / self.radius_m;
+            let c = controls(points, from);
+            let bulge = 0.15 * ((c[0] - c[1]).length() + (c[3] - c[2]).length())
+                + 0.125 * length_sq(c[2] - c[1])
+                + 1e-12;
+            let pad = DVec3::splat(reach_rad + offset_rad + bulge);
+            boxes_meet(c[1].min(c[2]) - pad, c[1].max(c[2]) + pad, n, n)
+        })
     }
 
     /// Elevation (Catmull-Rom of the level's elevation mip) and the shape noise's amplitude share

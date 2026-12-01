@@ -56,6 +56,13 @@
                 riparian_gain: 0.85,
                 patch_moisture_close: 0.85,
                 marsh_hand_m: 3.0,
+                // Exposure of soil, rock and gravel (D58, D63): the slope it starts from, the
+                // height grid spacing of the smoothed slope and convexity, the convexity of a
+                // fully exposed crest; banks under this height above a river are saturated.
+                exposure_slope_from: 0.2,
+                exposure_crest_m: 16.0,
+                exposure_convexity_full: 0.03,
+                wet_bank_height_m: 1.0,
                 strata_m: 12.0,
                 // River character (D50): meanders, width variation with inverse depth, the
                 // floodplain share of the valley half width.

@@ -405,12 +405,14 @@ pub struct TerrainParams {
     /// default 6 km wavelength), the largest tried that keeps the cold chunk medians within 15 %
     /// of the M3 close. Range [`TerrainParams::WARP_RANGE_M`].
     pub warp_m: f64,
-    /// Wavelength of the patch noise that breaks the biome surface into soil and rock patches on
-    /// moderate slopes (D49). Design default 60.0.
+    /// Wavelength of the edge noise of the soil and rock exposure (D49, D58): the lattice of its
+    /// streaks along the fall line and the largest octave of its fractal. Design default 60.0.
     /// Range [`TerrainParams::PATCH_WAVELENGTH_RANGE_M`].
     pub patch_wavelength_m: f64,
-    /// Share of the moderate slopes that show soil or rock patches instead of the biome surface
-    /// (D49). Design default 0.35. Range [`TerrainParams::UNIT_RANGE`].
+    /// How readily soil and rock show through the biome surface (D49, D58): they show where the
+    /// exposure potential of slope, convexity and dryness (0 to 1) exceeds `1 - patch_share`,
+    /// rock a little higher; 0 disables the exposure. Design default 0.35.
+    /// Range [`TerrainParams::UNIT_RANGE`].
     pub patch_share: f64,
     /// Height above the nearest drainage (HAND) at which the riparian wetness of the ground
     /// moisture has fallen to a half (D58): valley floors and shores stay green within about this
@@ -428,6 +430,29 @@ pub struct TerrainParams {
     /// blends into the grass. 0 disables marsh. Design default 3.0.
     /// Range [`TerrainParams::MARSH_HEIGHT_RANGE_M`].
     pub marsh_hand_m: f64,
+    /// Slope (rise over run) under which no soil, rock or gravel shows through the biome cover
+    /// (D58, D63): gentle hills keep their grass whatever the noise; the exposure grows from here
+    /// to `rock_slope`. Design default 0.2 (about 11 degrees).
+    /// Range [`TerrainParams::EXPOSURE_SLOPE_RANGE`].
+    pub exposure_slope_from: f64,
+    /// Node spacing in metres of the height grid the ground cover reads its smoothed slope and
+    /// its convexity from (D58, D63): the grid of the level whose voxels are nearest this size,
+    /// or the vertex's own level where that is coarser, so crests and spurs are measured over
+    /// about twice this distance and the detail noise's bumps do not count. Design default 16.0.
+    /// Range [`TerrainParams::EXPOSURE_CREST_RANGE_M`].
+    pub exposure_crest_m: f64,
+    /// Convexity at which a crest or a spur is fully exposed and a hollow fully covered (D58,
+    /// D63), in slope units: the mean fall of the grid from a node to its four neighbours over
+    /// their distance (a ridge with flanks of slope `s` has `s / 2`). Design default 0.03, the
+    /// 94th percentile on slopes over 0.15 of the 600 km planet at the default 16 m grid.
+    /// Range [`TerrainParams::EXPOSURE_CONVEXITY_RANGE`].
+    pub exposure_convexity_full: f64,
+    /// Height above a river's water surface under which its banks are saturated (D58): the ground
+    /// moisture reaches 1 at the water and returns to the climate and riparian value at this
+    /// height (and within a few half widths of the channel), so a bank reads wet in any climate.
+    /// 0 disables. Design default 1.0.
+    /// Range [`TerrainParams::WET_BANK_HEIGHT_RANGE_M`].
+    pub wet_bank_height_m: f64,
     /// Vertical period of the rock strata that modulate the detail noise on steep rock (D49); 0
     /// disables the strata. Design default 12.0. Range [`TerrainParams::STRATA_RANGE_M`].
     pub strata_m: f64,
@@ -865,6 +890,10 @@ impl Default for TerrainParams {
             riparian_gain: 0.85,
             patch_moisture_close: 0.85,
             marsh_hand_m: 3.0,
+            exposure_slope_from: 0.2,
+            exposure_crest_m: 16.0,
+            exposure_convexity_full: 0.03,
+            wet_bank_height_m: 1.0,
             strata_m: 12.0,
             meander_share: 0.35,
             meander_wavelength_widths: 11.0,
@@ -923,6 +952,14 @@ impl TerrainParams {
     pub const PATCH_CLOSE_RANGE: RangeInclusive<f64> = 0.1..=1.0;
     /// Supported range of `marsh_hand_m`.
     pub const MARSH_HEIGHT_RANGE_M: RangeInclusive<f64> = 0.0..=50.0;
+    /// Supported range of `exposure_slope_from`.
+    pub const EXPOSURE_SLOPE_RANGE: RangeInclusive<f64> = 0.0..=2.0;
+    /// Supported range of `exposure_crest_m`.
+    pub const EXPOSURE_CREST_RANGE_M: RangeInclusive<f64> = 1.0..=1024.0;
+    /// Supported range of `exposure_convexity_full`.
+    pub const EXPOSURE_CONVEXITY_RANGE: RangeInclusive<f64> = 0.005..=1.0;
+    /// Supported range of `wet_bank_height_m`.
+    pub const WET_BANK_HEIGHT_RANGE_M: RangeInclusive<f64> = 0.0..=20.0;
     /// Supported range of `strata_m`.
     pub const STRATA_RANGE_M: RangeInclusive<f64> = 0.0..=500.0;
     /// Supported range of `meander_share`, `width_variation` and `floodplain_share`.
@@ -1062,6 +1099,26 @@ impl TerrainParams {
             self.marsh_hand_m,
             &Self::MARSH_HEIGHT_RANGE_M,
         )?;
+        check(
+            "terrain.exposure_slope_from",
+            self.exposure_slope_from,
+            &Self::EXPOSURE_SLOPE_RANGE,
+        )?;
+        check(
+            "terrain.exposure_crest_m",
+            self.exposure_crest_m,
+            &Self::EXPOSURE_CREST_RANGE_M,
+        )?;
+        check(
+            "terrain.exposure_convexity_full",
+            self.exposure_convexity_full,
+            &Self::EXPOSURE_CONVEXITY_RANGE,
+        )?;
+        check(
+            "terrain.wet_bank_height_m",
+            self.wet_bank_height_m,
+            &Self::WET_BANK_HEIGHT_RANGE_M,
+        )?;
         check("terrain.strata_m", self.strata_m, &Self::STRATA_RANGE_M)?;
         check(
             "terrain.meander_share",
@@ -1199,6 +1256,10 @@ impl PlanetParams {
         t.marsh_hand_m = clamp(
             t.marsh_hand_m * height,
             &TerrainParams::MARSH_HEIGHT_RANGE_M,
+        );
+        t.wet_bank_height_m = clamp(
+            t.wet_bank_height_m * height,
+            &TerrainParams::WET_BANK_HEIGHT_RANGE_M,
         );
         t.relief_noise_m = clamp(t.relief_noise_m * height, &TerrainParams::AMPLITUDE_RANGE_M);
         t.wavelength_m = clamp(t.wavelength_m * height, &TerrainParams::WAVELENGTH_RANGE_M);
@@ -1978,6 +2039,13 @@ mod tests {
             ("riparian_gain", TerrainParams::UNIT_RANGE),
             ("patch_moisture_close", TerrainParams::PATCH_CLOSE_RANGE),
             ("marsh_hand_m", TerrainParams::MARSH_HEIGHT_RANGE_M),
+            ("exposure_slope_from", TerrainParams::EXPOSURE_SLOPE_RANGE),
+            ("exposure_crest_m", TerrainParams::EXPOSURE_CREST_RANGE_M),
+            (
+                "exposure_convexity_full",
+                TerrainParams::EXPOSURE_CONVEXITY_RANGE,
+            ),
+            ("wet_bank_height_m", TerrainParams::WET_BANK_HEIGHT_RANGE_M),
             (
                 "valley_width_factor",
                 TerrainParams::VALLEY_WIDTH_FACTOR_RANGE,
