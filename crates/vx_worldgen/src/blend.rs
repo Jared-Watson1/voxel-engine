@@ -2705,7 +2705,7 @@ mod tests {
             }
         }
         // The bank height at both ends, beside the test river: no saturated ground above the
-        // water at 0, a wide saturated bank at 20 m; the seams hold.
+        // water at 0, a saturated bank at 20 m; the seams hold.
         for v in [
             *TerrainParams::WET_BANK_HEIGHT_RANGE_M.start(),
             *TerrainParams::WET_BANK_HEIGHT_RANGE_M.end(),
@@ -2716,12 +2716,15 @@ mod tests {
                 .unwrap_or_else(|e| panic!("wet_bank_height_m {v}: {e}"));
             let s = PlanetSampler::new(SEED, &p, BASE_VOXEL_M, Arc::new(river_atlas(&p)));
             let points = across_the_river(&s, 0.5);
+            // Wetter than the river wetness alone can make the ground: the bank's saturation.
             let saturated = points
                 .iter()
                 .filter(|&&q| {
                     let sample = s.river_at(q);
+                    let dry = s.ground_moisture(q, None, None);
+                    let riparian_most = dry + (1.0 - dry) * p.terrain.riparian_gain + 0.01;
                     sample.is_some_and(|r| q.length() - s.radius_m() > r.surface_m + 0.05)
-                        && s.ground_moisture(q, None, sample.as_ref()) >= 0.999
+                        && s.ground_moisture(q, None, sample.as_ref()) > riparian_most
                 })
                 .count();
             println!("wet_bank_height_m = {v}: {saturated} saturated points above the water");
