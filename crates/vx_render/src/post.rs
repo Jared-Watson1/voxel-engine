@@ -18,7 +18,8 @@
 //! is renderable only with an optional feature.
 //!
 //! Auto exposure (`exposure.wgsl`): a 256 bin histogram of log luminance over the half resolution
-//! bloom level and the mean of its 50 to 95 % window, after Opsenica, "Automatic Exposure Using a
+//! bloom level, binned by the first downsample as it stores the level (M4.7: a separate pass read
+//! the level back for 0.07 to 0.2 ms at 1080p), and the mean of its 50 to 95 % window, after Opsenica, "Automatic Exposure Using a
 //! Luminance Histogram" (2019, <https://bruop.github.io/exposure/>); below the mesopic threshold
 //! the target follows only `night_adaptation` of the drop; clamped to `exposure_range_ev`;
 //! adapting with the time constants of `adaptation_s` over the wall clock time between frames.
@@ -297,12 +298,19 @@ struct Layouts {
     down: wgpu::BindGroupLayout,
     up: wgpu::BindGroupLayout,
     down_pipeline: wgpu::PipelineLayout,
+    /// The first downsample's: the downsample's group and [`Layouts::meter`].
+    first_down_pipeline: wgpu::PipelineLayout,
+    /// The frame's exposure buffer and the previous frame's, which the first downsample bins the
+    /// histogram with.
+    meter: wgpu::BindGroupLayout,
     up_pipeline: wgpu::PipelineLayout,
     exposure: wgpu::BindGroupLayout,
     exposure_pipeline: wgpu::PipelineLayout,
 }
 
 struct BloomPipelines {
+    /// The first level's downsample, which also bins the exposure histogram.
+    first: wgpu::ComputePipeline,
     down: wgpu::ComputePipeline,
     up: wgpu::ComputePipeline,
 }
@@ -439,6 +447,14 @@ pub(crate) struct PostPass {
     exposure: [wgpu::Buffer; 2],
     /// The tonemap's group 1 per frame parity: this frame's buffer, then the previous frame's.
     exposure_pairs: [wgpu::BindGroup; 2],
+    /// The first downsample's group 1 per frame parity, the same pair with the first writable.
+    meter_groups: [wgpu::BindGroup; 2],
+    /// The parity whose exposure buffer the frame's first downsample binned the histogram into;
+    /// without it the exposure pass bins the stored level itself.
+    binned: Option<usize>,
+    /// Whether the first downsample bins the histogram; off only in the timing test's A/B of
+    /// the separate histogram pass.
+    bin_in_bloom: bool,
     /// Rebuilt when the HDR target's generation changes (a resize).
     chain: Option<BloomChain>,
     /// Per [`HdrSource`], rebuilt with the chain or a new HDR target.
@@ -556,6 +572,13 @@ fn layouts(device: &wgpu::Device) -> Layouts {
             texture_entry(4, false),
         ],
     );
+    let meter = layout(
+        "bloom exposure histogram",
+        &[
+            storage_buffer_entry(0, false),
+            storage_buffer_entry(1, true),
+        ],
+    );
     let exposure = layout(
         "exposure",
         &[
@@ -568,11 +591,13 @@ fn layouts(device: &wgpu::Device) -> Layouts {
     Layouts {
         tonemap_pipeline: pipeline("tonemap", &[&tonemap, &exposure_pair]),
         down_pipeline: pipeline("bloom downsample", &[&down]),
+        first_down_pipeline: pipeline("bloom first downsample", &[&down, &meter]),
         up_pipeline: pipeline("bloom upsample", &[&up]),
         exposure_pipeline: pipeline("exposure", &[&exposure]),
         tonemap,
         exposure_pair,
         down,
+        meter,
         up,
         exposure,
     }
@@ -612,16 +637,21 @@ fn bloom_pipelines(
     layouts: &Layouts,
     source: &str,
 ) -> Result<BloomPipelines, String> {
-    let [down, up] = compute_pipelines(
+    let [first, down, up] = compute_pipelines(
         device,
         "bloom.wgsl",
         source,
         [
+            (
+                "bloom first downsample",
+                &layouts.first_down_pipeline,
+                "downsample_first",
+            ),
             ("bloom downsample", &layouts.down_pipeline, "downsample"),
             ("bloom upsample", &layouts.up_pipeline, "upsample"),
         ],
     )?;
-    Ok(BloomPipelines { down, up })
+    Ok(BloomPipelines { first, down, up })
 }
 
 fn exposure_pipelines(
@@ -695,6 +725,22 @@ impl PostPass {
                 ],
             })
         });
+        let meter_groups = [0, 1].map(|parity| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bloom exposure histogram"),
+                layout: &layouts.meter,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: exposure[parity].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: exposure[1 - parity].as_entire_binding(),
+                    },
+                ],
+            })
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("bloom sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -714,6 +760,9 @@ impl PostPass {
             sampler,
             exposure,
             exposure_pairs,
+            meter_groups,
+            binned: None,
+            bin_in_bloom: true,
             chain: None,
             hdr_groups: [None, None],
             params: PostParams::from(&LightingParams::default()),
@@ -1082,13 +1131,15 @@ impl PostPass {
         });
     }
 
-    /// The bloom pyramid over the HDR target `source` names, timed as `"bloom"` (D41).
+    /// The bloom pyramid over the HDR target `source` names, timed as `"bloom"` (D41). Its
+    /// first level bins the exposure histogram into the buffer of the frame's `parity`.
     pub(crate) fn encode_bloom(
         &mut self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         targets: &FrameTargets,
         source: HdrSource,
+        parity: usize,
         timer: &mut GpuTimer,
     ) {
         self.encode_bloom_from(
@@ -1097,11 +1148,13 @@ impl PostPass {
             source.view(targets),
             targets.generation,
             source.slot(),
+            parity,
             timer,
         );
     }
 
     /// [`PostPass::encode_bloom`] over any HDR view; `generation` changes whenever the view does.
+    #[allow(clippy::too_many_arguments)]
     fn encode_bloom_from(
         &mut self,
         device: &wgpu::Device,
@@ -1109,13 +1162,23 @@ impl PostPass {
         hdr: &wgpu::TextureView,
         generation: u64,
         slot: usize,
+        parity: usize,
         timer: &mut GpuTimer,
     ) {
         profiling::scope!("bloom pass");
+        let parity = parity & 1;
         self.ensure_hdr_groups(device, hdr, generation, slot);
         let (Some(chain), Some(groups)) = (&self.chain, &self.hdr_groups[slot]) else {
             return;
         };
+        if self.bin_in_bloom {
+            encoder.clear_buffer(
+                &self.exposure[parity],
+                HISTOGRAM_OFFSET,
+                Some(size_of::<[u32; 256]>() as u64),
+            );
+            self.binned = Some(parity);
+        }
         let sizes = bloom_level_sizes(chain.size);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("bloom"),
@@ -1130,8 +1193,16 @@ impl PostPass {
         } else {
             1
         };
+        if self.bin_in_bloom {
+            pass.set_pipeline(&self.bloom.first);
+            pass.set_bind_group(1, &self.meter_groups[parity], &[]);
+        } else {
+            pass.set_pipeline(&self.bloom.down);
+        }
+        pass.set_bind_group(0, &groups.first_down, &[]);
+        dispatch(&mut pass, sizes[0]);
         pass.set_pipeline(&self.bloom.down);
-        for (i, size) in sizes.iter().enumerate().take(levels) {
+        for (i, size) in sizes.iter().enumerate().take(levels).skip(1) {
             let group = chain.down_groups[i].as_ref().unwrap_or(&groups.first_down);
             pass.set_bind_group(0, group, &[]);
             dispatch(&mut pass, *size);
@@ -1144,9 +1215,10 @@ impl PostPass {
         }
     }
 
-    /// The histogram of the half resolution bloom level and the adaptation into exposure buffer
-    /// `parity` (the frame's parity), timed as `"exposure"` (D41). Runs after
-    /// [`PostPass::encode_bloom`] in the same frame.
+    /// The adaptation into exposure buffer `parity` (the frame's parity) from the histogram of
+    /// the half resolution bloom level, timed as `"exposure"` (D41). Runs after
+    /// [`PostPass::encode_bloom`] in the same frame, whose first downsample binned the histogram;
+    /// without it (the metering tests) this pass bins the stored level first.
     pub(crate) fn encode_exposure(
         &mut self,
         device: &wgpu::Device,
@@ -1181,11 +1253,15 @@ impl PostPass {
             return;
         };
         self.readback.poll(device);
-        encoder.clear_buffer(
-            &self.exposure[parity],
-            HISTOGRAM_OFFSET,
-            Some(size_of::<[u32; 256]>() as u64),
-        );
+        // The first downsample binned this frame's histogram; without it the stored level is.
+        let binned = self.binned.take() == Some(parity);
+        if !binned {
+            encoder.clear_buffer(
+                &self.exposure[parity],
+                HISTOGRAM_OFFSET,
+                Some(size_of::<[u32; 256]>() as u64),
+            );
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("exposure"),
@@ -1193,8 +1269,10 @@ impl PostPass {
             });
             let (w, h) = bloom_level_sizes(chain.size)[0];
             pass.set_bind_group(0, &chain.exposure_groups[parity], &[]);
-            pass.set_pipeline(&self.metering.histogram);
-            pass.dispatch_workgroups(w.div_ceil(16 * HISTOGRAM_RUN), h.div_ceil(16), 1);
+            if !binned {
+                pass.set_pipeline(&self.metering.histogram);
+                pass.dispatch_workgroups(w.div_ceil(16 * HISTOGRAM_RUN), h.div_ceil(16), 1);
+            }
             pass.set_pipeline(&self.metering.adapt);
             pass.dispatch_workgroups(1, 1, 1);
         }
@@ -1212,7 +1290,7 @@ impl PostPass {
         target: &wgpu::TextureView,
         timer: &mut GpuTimer,
     ) {
-        self.encode_bloom(device, encoder, targets, HdrSource::Lit, timer);
+        self.encode_bloom(device, encoder, targets, HdrSource::Lit, 0, timer);
         self.encode_exposure(device, encoder, targets, 0, timer);
         self.encode_tonemap_from(device, encoder, targets, HdrSource::Lit, target, 0, timer);
     }
@@ -1473,6 +1551,10 @@ mod tests {
             let c = |name| wgsl_constant(EXPOSURE_WGSL, name);
             assert_eq!(c("BINS"), 256.0);
             assert_eq!(c("RUN"), f64::from(HISTOGRAM_RUN));
+            // The first downsample bins with the same mapping (`bloom.wgsl`).
+            for name in ["BINS", "LOG2_MIN", "LOG2_MAX"] {
+                assert_eq!(wgsl_constant(BLOOM_WGSL, name), c(name), "{name}");
+            }
             Self {
                 log2_min: c("LOG2_MIN"),
                 log2_max: c("LOG2_MAX"),
@@ -1917,6 +1999,7 @@ mod tests {
                     &self.hdr_view,
                     self.generation,
                     0,
+                    parity,
                     &mut self.timer,
                 );
             }
@@ -2053,6 +2136,57 @@ mod tests {
                 assert_eq!(written.ev, 0.0, "fixed mode keeps its own exposure");
                 assert_eq!(written.pre, 1.0);
             }
+        }
+    }
+
+    /// The histogram the first downsample bins (the frame's path) is the one the exposure pass
+    /// bins from the level it stored, bin for bit, at both parities, over a frame of many
+    /// luminances with a sun disc, sky and terrain, and a size whose level has partial
+    /// workgroups.
+    #[test]
+    fn the_first_downsample_bins_the_histogram_of_the_stored_level() {
+        let Some(mut rig) = rig(
+            (618, 346),
+            wgpu::TextureFormat::Rgba16Float,
+            "the_first_downsample_bins_the_histogram_of_the_stored_level",
+        ) else {
+            return;
+        };
+        let (w, h) = rig.size;
+        let texels: Vec<[f32; 4]> = (0..h)
+            .flat_map(|y| {
+                (0..w).map(move |x| {
+                    let ramp = (-16.0 + 14.0 * ((x * 7 + y * 13) % 97) as f32 / 96.0).exp2();
+                    let v = if (x as i32 - 400).pow(2) + (y as i32 - 80).pow(2) < 60 {
+                        [1.8e4; 3]
+                    } else if y < h / 2 {
+                        [0.05, 0.08, 0.15 + ramp]
+                    } else {
+                        [ramp, 2.0 * ramp, 0.5 * ramp]
+                    };
+                    [v[0], v[1], v[2], 1.0]
+                })
+            })
+            .collect();
+        rig.fill(&texels);
+        for (parity, pre) in [(0, 4.0_f32), (1, 0.03)] {
+            rig.set_previous(
+                parity,
+                Exposure {
+                    pre,
+                    ..Exposure::INITIAL
+                },
+            );
+            rig.run(FIXED, parity, 0.0, false);
+            let fused = rig.exposure(parity).histogram;
+            // The level as stored, binned again by the exposure pass alone.
+            rig.run(FIXED, parity, 0.0, true);
+            let alone = rig.exposure(parity).histogram;
+            assert_eq!(fused, alone, "parity {parity}");
+            let counted: u32 = fused.iter().sum();
+            let level = bloom_level_sizes(rig.size)[0];
+            assert_eq!(counted, level.0 * level.1);
+            assert!(fused[1..].iter().filter(|&&n| n > 0).count() > 20);
         }
     }
 
@@ -2882,13 +3016,21 @@ mod tests {
             })
             .collect();
         rig.fill(&texels);
+        // The frame's path (the histogram binned by the first downsample) on even frames, the
+        // separate histogram pass on odd ones, interleaved so both see the same clocks.
         let mut samples: Vec<(&'static str, Vec<f64>)> = Vec::new();
-        for frame in 0..40 {
+        let mut separate: Vec<f64> = Vec::new();
+        for frame in 0..80 {
             let control = ExposureControl::Auto { bias_ev: 0.0 };
+            rig.post.bin_in_bloom = frame % 4 < 2;
             let Some(timings) = rig.run(control, frame % 2, 1.0 / 60.0, false) else {
                 continue;
             };
-            if frame < 5 {
+            if frame < 8 {
+                continue;
+            }
+            if !rig.post.bin_in_bloom {
+                separate.push(timings.post_ms());
                 continue;
             }
             for (name, ms) in timings.passes {
@@ -2898,6 +3040,8 @@ mod tests {
                 }
             }
         }
+        rig.post.bin_in_bloom = true;
+        separate.sort_by(f64::total_cmp);
         let mut total = 0.0;
         let mut report = Vec::new();
         let timed: Vec<&str> = samples.iter().map(|(n, _)| *n).collect();
@@ -2912,8 +3056,13 @@ mod tests {
             report.push(format!("{name} {median:.3} (max {:.3})", v[v.len() - 1]));
         }
         eprintln!(
-            "post pass medians at {w}x{h}: {}; sum {total:.3} ms against the {} ms budget{}",
+            "post pass medians at {w}x{h}: {}; sum {total:.3} ms (with the separate histogram \
+             pass {:.3}) against the {} ms budget{}",
             report.join(", "),
+            separate
+                .get(separate.len() / 2)
+                .copied()
+                .unwrap_or(f64::NAN),
             vx_core::Budgets::POST_MS,
             if total > vx_core::Budgets::POST_MS {
                 " (OVER)"

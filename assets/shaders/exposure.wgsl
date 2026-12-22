@@ -107,7 +107,9 @@ var<workgroup> bins: array<atomic<u32>, 256>;
 const RUN: u32 = 8u;
 
 // One workgroup per 128 x 16 texels of the half resolution level into a shared histogram, merged
-// into the frame's buffer once per bin (the frame's bins were cleared before the pass).
+// into the frame's buffer once per bin (the frame's bins were cleared before the pass). A frame
+// bins in `downsample_first` of bloom.wgsl as it stores the level, with the same mapping; this
+// entry bins a level already stored (the metering tests), and the tests hold the two equal.
 @compute @workgroup_size(16, 16)
 fn histogram(
     @builtin(global_invocation_id) id: vec3<u32>,

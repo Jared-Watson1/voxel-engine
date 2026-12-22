@@ -1637,6 +1637,7 @@ impl FramePasses {
             encoder,
             &self.targets,
             post::HdrSource::Lit,
+            parity,
             &mut self.timer,
         );
         self.post
