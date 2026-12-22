@@ -1767,7 +1767,8 @@ impl PlanetSampler {
     fn segment_reach_m(&self, s: &RiverSegment) -> (f64, f64) {
         let points = &self.atlas.rivers()[s.river as usize].points;
         let (a, b) = (points[s.from as usize], points[s.from as usize + 1]);
-        let bound = |p: &RiverPoint| self.river_shape.depth_bound_m(f64::from(p.depth_m));
+        let falls = self.river_shape.may_fall(points, s.from as usize);
+        let bound = |p: &RiverPoint| self.river_shape.depth_bound_m(f64::from(p.depth_m), falls);
         let floor = (f64::from(a.level_m) - bound(&a)).min(f64::from(b.level_m) - bound(&b));
         (floor, bound(&a).max(bound(&b)))
     }
@@ -2693,7 +2694,10 @@ impl PlanetSampler {
                 valley_half_m,
                 shift_m: BANK_SHARE * 0.5 * widest * shape.width_gain_max(),
                 cap_m: shape
-                    .depth_bound_m(f64::from(a.depth_m.max(b.depth_m)))
+                    .depth_bound_m(
+                        f64::from(a.depth_m.max(b.depth_m)),
+                        shape.may_fall(points, from),
+                    )
                     .max(FREEBOARD_M),
             };
             out.extend(CarveSegment::new(line, lo, hi, bounds));
@@ -4010,11 +4014,15 @@ fn river_level(
         let mut carves = false;
         let mut floor = f64::MAX;
         let mut deepest = 0.0f64;
-        for p in &river.points {
+        for (k, p) in river.points.iter().enumerate() {
             let (width, depth) = (f64::from(p.width_m), f64::from(p.depth_m));
+            // A point carries the pools of the segments either side of it.
+            let last = river.points.len().saturating_sub(1);
+            let falls = (k > 0 && shape.may_fall(&river.points, k - 1))
+                || (k < last && shape.may_fall(&river.points, k));
             let valley_half = 0.5 * factor * width * width_gain;
             carves |= carve_strength(2.0 * (valley_half + band_max), spacing_m) > 0.0;
-            let bound = shape.depth_bound_m(depth);
+            let bound = shape.depth_bound_m(depth, falls);
             floor = floor.min(f64::from(p.level_m) - bound);
             deepest = deepest.max(bound);
             if let Some(fine) = finer_spacing_m {

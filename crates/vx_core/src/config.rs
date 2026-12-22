@@ -505,6 +505,12 @@ pub struct TerrainParams {
     /// cubic metres per second), above which a reach under the cascade slope is braided (D53).
     /// Design default 0.0125. Range [`TerrainParams::BRAID_COEFFICIENT_RANGE`].
     pub braid_slope_coefficient: f64,
+    /// Slope from which a cascade's sills merge into waterfalls (D52, D53): from `cascade_slope`
+    /// the sills give way smoothly to fewer, larger steps that take the drop of four sills each
+    /// over a near vertical riser, with a plunge pool scoured below; at this slope and above
+    /// every step is a fall. Design default 0.08. Range [`TerrainParams::WATERFALL_SLOPE_RANGE`];
+    /// must exceed `cascade_slope`.
+    pub waterfall_slope: f64,
     /// Spacing of the sills of a cascade in river widths (D53). Design default 5.0. Range
     /// [`TerrainParams::CASCADE_STEP_RANGE_WIDTHS`].
     pub cascade_step_widths: f64,
@@ -1003,6 +1009,7 @@ impl Default for TerrainParams {
             cascade_slope: 0.04,
             riffle_slope: 0.02,
             braid_slope_coefficient: 0.0125,
+            waterfall_slope: 0.08,
             cascade_step_widths: 5.0,
             river_min_depth_m: 0.6,
             valley_side_slope: 0.35,
@@ -1087,6 +1094,8 @@ impl TerrainParams {
     pub const BRAID_COEFFICIENT_RANGE: RangeInclusive<f64> = 0.001..=0.1;
     /// Supported range of `river_min_depth_m`.
     pub const RIVER_MIN_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=5.0;
+    /// Supported range of `waterfall_slope`.
+    pub const WATERFALL_SLOPE_RANGE: RangeInclusive<f64> = 0.02..=0.6;
     /// Supported range of `cascade_step_widths`.
     pub const CASCADE_STEP_RANGE_WIDTHS: RangeInclusive<f64> = 1.0..=30.0;
     /// Supported range of `valley_side_slope`.
@@ -1299,6 +1308,19 @@ impl TerrainParams {
             self.braid_slope_coefficient,
             &Self::BRAID_COEFFICIENT_RANGE,
         )?;
+        check(
+            "terrain.waterfall_slope",
+            self.waterfall_slope,
+            &Self::WATERFALL_SLOPE_RANGE,
+        )?;
+        if self.waterfall_slope <= self.cascade_slope {
+            return Err(ConfigError::OutOfRange {
+                field: "terrain.waterfall_slope (over cascade_slope)",
+                value: self.waterfall_slope,
+                min: self.cascade_slope,
+                max: *Self::WATERFALL_SLOPE_RANGE.end(),
+            });
+        }
         check(
             "terrain.cascade_step_widths",
             self.cascade_step_widths,
@@ -1988,6 +2010,23 @@ mod tests {
         let p: PlanetParams = ron::from_str(text)?;
         p.validate()?;
         Ok(p)
+    }
+
+    /// `waterfall_slope` parses at both ends of its range over a cascade slope under it, and
+    /// is refused at or under the cascade slope.
+    #[test]
+    fn waterfall_slope_range_and_order() {
+        let range = TerrainParams::WATERFALL_SLOPE_RANGE;
+        for v in [*range.start(), *range.end()] {
+            let cascade = 0.5 * v;
+            let riffle = (0.5 * cascade).min(0.1);
+            let p = planet(&format!(
+                "(terrain: (waterfall_slope: {v:?}, cascade_slope: {cascade:?}, riffle_slope: {riffle:?}))"
+            ))
+            .unwrap_or_else(|e| panic!("waterfall_slope = {v}: {e}"));
+            assert_eq!(p.terrain.waterfall_slope, v);
+        }
+        assert!(planet("(terrain: (waterfall_slope: 0.04, cascade_slope: 0.04))").is_err());
     }
 
     #[test]

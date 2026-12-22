@@ -176,6 +176,23 @@ impl LevelCurve {
             + d[3] * self.tangent_b;
         (z, (-dz / self.length_m).max(0.0))
     }
+
+    /// The steepest slope per metre [`LevelCurve::at`] gives over the segment: the derivative
+    /// of the cubic is a quadratic in `u`, so its extreme lies at an end or at the vertex.
+    pub(crate) fn max_slope(&self) -> f64 {
+        let (la, lb, ta, tb) = (self.level_a, self.level_b, self.tangent_a, self.tangent_b);
+        let a = 6.0 * (la - lb) + 3.0 * (ta + tb);
+        let b = -6.0 * (la - lb) - 4.0 * ta - 2.0 * tb;
+        let dz = |t: f64| (a * t + b) * t + ta;
+        let mut lowest = dz(0.0).min(dz(1.0));
+        if a > 0.0 {
+            let t = -b / (2.0 * a);
+            if (0.0..=1.0).contains(&t) {
+                lowest = lowest.min(dz(t));
+            }
+        }
+        (-lowest / self.length_m).max(0.0)
+    }
 }
 
 /// `x` to the integer power `n` by repeated multiplication (no `powi`, which the determinism
@@ -195,6 +212,8 @@ pub(crate) struct ClassRule {
     pub(crate) riffle_slope: f64,
     pub(crate) braid_coefficient: f64,
     pub(crate) braid_min_width_m: f64,
+    /// Slope at which every step of a cascade is a waterfall (D52); over `cascade_slope`.
+    pub(crate) waterfall_slope: f64,
 }
 
 impl ClassRule {
@@ -225,6 +244,12 @@ impl ClassRule {
     /// class changes along a river.
     pub(crate) fn cascade_weight(&self, slope: f64) -> f64 {
         smoothstep((slope - self.riffle_slope) / (self.cascade_slope - self.riffle_slope))
+    }
+
+    /// Share in 0 to 1 of the waterfall character at `slope`, rising smoothly from the cascade
+    /// slope (where the cascade weight is already 1) to the waterfall slope.
+    pub(crate) fn fall_weight(&self, slope: f64) -> f64 {
+        smoothstep((slope - self.cascade_slope) / (self.waterfall_slope - self.cascade_slope))
     }
 }
 
@@ -339,6 +364,28 @@ mod tests {
         assert!((c.at(0.0).0 - 100.0).abs() < 1e-9 && (c.at(1.0).0 - 60.0).abs() < 1e-9);
     }
 
+    /// `max_slope` is the largest slope `at` gives, for curves whose steepest point lies at
+    /// either end or inside the segment.
+    #[test]
+    fn the_steepest_slope_is_found_exactly() {
+        for levels in [
+            [Some(120.0), Some(100.0), Some(60.0), Some(59.0)],
+            [Some(101.0), Some(100.0), Some(60.0), Some(20.0)],
+            [None, Some(100.0), Some(99.0), None],
+            [Some(300.0), Some(100.0), Some(99.0), Some(98.0)],
+        ] {
+            let c = LevelCurve::new(levels, [900.0, 1800.0, 1500.0]);
+            let sampled = (0..=10_000)
+                .map(|k| c.at(f64::from(k) / 10_000.0).1)
+                .fold(0.0f64, f64::max);
+            let exact = c.max_slope();
+            assert!(
+                exact >= sampled - 1e-12 && exact < sampled + 1e-6,
+                "{levels:?}: {exact} against {sampled}"
+            );
+        }
+    }
+
     #[test]
     fn the_class_rule_orders_by_slope() {
         let rule = ClassRule {
@@ -346,6 +393,7 @@ mod tests {
             riffle_slope: 0.02,
             braid_coefficient: 0.0125,
             braid_min_width_m: 20.0,
+            waterfall_slope: 0.08,
         };
         assert_eq!(rule.class(0.1, 1.0, 4.0), ReachClass::Cascade);
         assert_eq!(rule.class(0.0005, 0.5, 3.0), ReachClass::Meandering);

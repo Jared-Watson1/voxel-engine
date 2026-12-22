@@ -628,9 +628,16 @@ fn classify_is_exact_and_every_surface_lies_in_the_shell() {
         .step_by(11)
         .map(|p| p.0)
         .collect();
+    let falls = falls_sampler(TerrainParams::default());
+    let falls_course: Vec<DVec3> = river_centre_points(&falls)
+        .iter()
+        .step_by(23)
+        .map(|p| p.0)
+        .collect();
     for (name, s, extra) in [
         ("placeholder", &plain, Vec::new()),
         ("river", &river, course),
+        ("falls", &falls, falls_course),
     ] {
         let (shell_lo, shell_hi) = s.shell_m();
         let mut counts = [0usize; 3];
@@ -2678,6 +2685,16 @@ fn reach_terrains() -> Vec<(String, TerrainParams)> {
             TerrainParams::BRAID_MIN_WIDTH_RANGE_M,
             |t, v| t.braid_min_width_m = v,
         ),
+        (
+            "waterfall_slope",
+            TerrainParams::WATERFALL_SLOPE_RANGE,
+            |t, v| {
+                // Under the default cascade slope the cascade and riffle slopes come down with it.
+                t.waterfall_slope = v;
+                t.cascade_slope = t.cascade_slope.min(0.5 * v);
+                t.riffle_slope = t.riffle_slope.min(0.5 * t.cascade_slope);
+            },
+        ),
     ] {
         for v in [*range.start(), *range.end()] {
             let mut t = d;
@@ -2688,6 +2705,212 @@ fn reach_terrains() -> Vec<(String, TerrainParams)> {
         }
     }
     out
+}
+
+/// Slope of the steep test river of [`falls_atlas`]: over the default waterfall slope, so every
+/// step is a fall.
+const FALLS_SLOPE: f64 = 0.1;
+
+/// The placeholder atlas with a steep hand made river: the first six points of
+/// [`river_course`] (3 km apart), 8 m wide and 1.2 m deep, its level starting 3 m under the
+/// ground at the source and falling [`FALLS_SLOPE`] per metre of chord, so it cuts a gorge into
+/// the plain.
+fn falls_atlas(params: &PlanetParams) -> Arc<PlanetAtlas> {
+    let mut atlas = PlanetAtlas::placeholder(SEED, params);
+    let course: Vec<DVec3> = river_course(&atlas, params).into_iter().take(6).collect();
+    let r = params.radius_m();
+    let mut level = atlas.elevation_m(course[0]) - 3.0;
+    let points: Vec<RiverPoint> = course
+        .iter()
+        .enumerate()
+        .map(|(k, &dir)| {
+            if k > 0 {
+                level -= FALLS_SLOPE * (dir - course[k - 1]).length() * r;
+            }
+            RiverPoint {
+                dir,
+                level_m: level as f32,
+                discharge_m3_s: 4.0,
+                width_m: 8.0,
+                depth_m: 1.2,
+            }
+        })
+        .collect();
+    atlas.rivers = vec![River { points }];
+    list_river_cells(&mut atlas, params);
+    Arc::new(atlas)
+}
+
+fn falls_sampler(terrain: TerrainParams) -> PlanetSampler {
+    let params = PlanetParams {
+        terrain,
+        ..test_params()
+    };
+    PlanetSampler::new(SEED, &params, BASE_VOXEL_M, falls_atlas(&params))
+}
+
+/// Shares of the segment (the argument of `profile_at`) at the riser top, the riser foot, the
+/// plunge pool's deepest point, the run before the riser and the run after the pool of each
+/// whole fall period of `line` inside the middle share of the segment (where the steps do not
+/// fade).
+fn fall_marks(line: &crate::rivers::Centreline) -> Vec<[f64; 5]> {
+    let count = line.fall_count;
+    let mut out = Vec::new();
+    for m in 0..count.floor() as i32 {
+        let at = |f: f64| line.share_at_spline_u((f64::from(m) + f) / count);
+        if (f64::from(m) + 0.4) / count < 0.3 || (f64::from(m) + 1.1) / count > 0.7 {
+            continue;
+        }
+        out.push([at(0.91), at(0.97), at(1.0), at(0.9), at(1.08)]);
+    }
+    out
+}
+
+/// A reach over the waterfall slope steps its water level in near vertical falls (D52): over a
+/// riser of 6 % of a fall's period the level drops by more than 70 % of the period's mean fall,
+/// the plunge pool under its foot is more than 1.5 times as deep as the runs either side, and
+/// the level never rises. A reach under the cascade slope has no fall and no pool. At the
+/// defaults and both ends of `waterfall_slope` (with the cascade slope under it).
+#[test]
+fn waterfalls_step_the_level_with_a_plunge_pool_below() {
+    let start = DVec3::new(0.3, 0.5, 0.8).normalize();
+    let terrains: Vec<(String, TerrainParams)> = reach_terrains()
+        .into_iter()
+        .filter(|(name, _)| name == "defaults" || name.starts_with("waterfall_slope"))
+        .collect();
+    assert_eq!(
+        terrains.len(),
+        3,
+        "{:?}",
+        terrains.iter().map(|t| &t.0).collect::<Vec<_>>()
+    );
+    for (name, terrain) in terrains {
+        let params = PlanetParams {
+            terrain,
+            ..PlanetParams::default()
+        };
+        let shape = RiverShape::new(SEED, &params);
+        for width in [3.0f32, 8.0, 30.0] {
+            let slope = (2.0 * terrain.waterfall_slope).min(0.5);
+            let points = sloped_river(start, 6, width, slope);
+            let mut last = f64::MAX;
+            let mut falls = 0;
+            let mut worst_share = f64::MAX;
+            let mut worst_pool = f64::MAX;
+            for from in 0..points.len() - 1 {
+                let line = centreline(&points, from, &shape);
+                let samples = line.pieces * 64;
+                for k in 0..=samples {
+                    let level = line.profile_at(k as f64 / samples as f64).level_m;
+                    let p = line.profile_at(k as f64 / samples as f64);
+                    assert!(
+                        level <= last + 1e-9,
+                        "{name} {width} m: the level rises by {} at segment {from} u {} fall {} slope {} count {} period {}",
+                        level - last,
+                        k as f64 / samples as f64,
+                        p.fall,
+                        p.slope,
+                        line.fall_count,
+                        line.fall_period_m
+                    );
+                    last = level;
+                }
+                for [top, foot, pool, above, below] in fall_marks(&line) {
+                    let (a, b) = (line.profile_at(top), line.profile_at(foot));
+                    let mean_fall = a.slope * line.fall_period_m;
+                    worst_share = worst_share.min((a.level_m - b.level_m) / mean_fall);
+                    let runs = line
+                        .profile_at(above)
+                        .depth_m
+                        .max(line.profile_at(below).depth_m);
+                    worst_pool = worst_pool.min(line.profile_at(pool).depth_m / runs);
+                    falls += 1;
+                }
+            }
+            println!(
+                "{name}, {width} m at slope {slope}: {falls} falls, the riser takes at least {worst_share:.2} of a period's fall, the pool at least {worst_pool:.2} times the depth"
+            );
+            assert!(falls >= 6, "{name} {width} m: {falls} falls");
+            assert!(worst_share > 0.7, "{name} {width} m: {worst_share}");
+            assert!(worst_pool > 1.5, "{name} {width} m: {worst_pool}");
+        }
+        // Under the cascade slope: no fall character, no pool.
+        let points = sloped_river(start, 4, 8.0, 0.9 * terrain.cascade_slope);
+        for from in 0..points.len() - 1 {
+            let line = centreline(&points, from, &shape);
+            for k in 0..=line.pieces * 8 {
+                let p = line.profile_at(k as f64 / (line.pieces * 8) as f64);
+                assert_eq!(p.fall, 0.0, "{name}: a fall under the cascade slope");
+            }
+        }
+    }
+}
+
+/// The carve follows a fall (D52): at level 0 the bed under the riser drops by more than half
+/// the water level's drop, the ground in the plunge pool lies deeper under the water than the
+/// ground of the run above it, and no ground along the centreline lies under the segment's floor
+/// bound (its lower level less the depth bound, which holds the pool).
+#[test]
+fn a_waterfall_is_carved_with_its_pool() {
+    let s = falls_sampler(TerrainParams::default());
+    let points = &s.atlas().rivers()[0].points;
+    let shape = s.river_shape();
+    let (mut falls, mut checked) = (0, 0);
+    for from in 1..points.len() - 1 {
+        let line = centreline(points, from, shape);
+        let at = |u: f64| line.curve(u * line.pieces as f64).0.normalize();
+        let (pa, pb) = (points[from], points[from + 1]);
+        let floor = f64::from(pa.level_m.min(pb.level_m))
+            - shape.depth_bound_m(
+                f64::from(pa.depth_m.max(pb.depth_m)),
+                shape.may_fall(points, from),
+            );
+        for k in 0..=line.pieces * 8 {
+            let u = k as f64 / (line.pieces * 8) as f64;
+            let ground = s.grid_height_m(0, at(u));
+            assert!(
+                ground >= floor - 0.05,
+                "ground {ground} under the floor {floor}"
+            );
+            checked += 1;
+        }
+        for [top, foot, pool, run, _] in fall_marks(&line) {
+            let (a, b) = (line.profile_at(top), line.profile_at(foot));
+            let ground_drop = s.grid_height_m(0, at(top)) - s.grid_height_m(0, at(foot));
+            assert!(
+                ground_drop > 0.5 * (a.level_m - b.level_m),
+                "the bed drops {ground_drop} m under a fall of {} m",
+                a.level_m - b.level_m
+            );
+            let under = |u: f64| line.profile_at(u).level_m - s.grid_height_m(0, at(u));
+            assert!(
+                under(pool) > under(run) + 0.5,
+                "pool {} m under the water against {} m above the fall; depths {} {} levels {} {}",
+                under(pool),
+                under(run),
+                line.profile_at(pool).depth_m,
+                line.profile_at(run).depth_m,
+                line.profile_at(pool).level_m,
+                line.profile_at(run).level_m,
+            );
+            falls += 1;
+        }
+    }
+    println!("{falls} carved falls, {checked} centreline points over the floor bound");
+    assert!(falls >= 10, "{falls}");
+}
+
+/// The corridor covers every carved point under the level of the steep river, falls included.
+#[test]
+fn the_corridor_covers_the_carve_of_a_waterfall_reach() {
+    let s = falls_sampler(TerrainParams::default());
+    let (carved, outside, worst_m) = carved_points_outside_the_strip(&s, 0.05);
+    println!("falls: {outside} of {carved} carved points outside the corridor, worst {worst_m} m");
+    assert!(carved > 100, "{carved}");
+    assert!(
+        outside <= carved / 200 && worst_m < 3.0,
+        "{outside} of {carved}, worst {worst_m} m"
+    );
 }
 
 /// Each class is produced on a constructed reach, and at the defaults and both ends of every new
