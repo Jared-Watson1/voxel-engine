@@ -13,12 +13,15 @@ use vx_worldgen::{AtlasProgress, Flora, FloraSite, PlanetAtlas, PlanetSampler, S
 
 const USAGE: &str = "\
 USAGE: vx_tools scenic [--radius-km <km>] [--seed <n>] [--cells <n>] [--count <n>] [--shore]
-                       [--flora] [--latitude <deg> --longitude <deg>] [--placeholder]
+                       [--flora] [--confluences] [--falls] [--latitude <deg> --longitude <deg>]
+                       [--placeholder]
 
 Prints the best river valley viewpoints (a wide river with the highest ground within 15 km) as
 game flags: the camera stands on the valley side facing the river. --shore lists coast
 viewpoints facing the sea. --flora lists places by their vegetation (D59): broadleaf and
-conifer forest, the conifers at the tree line, grassland and dry land. With a start position,
+conifer forest, the conifers at the tree line, grassland and dry land. --confluences lists
+places where a river joins another, --falls the steepest reaches (D52), both as a view from
+300 m up looking down at the place. With a start position,
 the distance to the nearest river point.";
 
 /// Ring over which the relief around a river point is measured.
@@ -38,6 +41,8 @@ struct Options {
     start: Option<(f64, f64)>,
     shore: bool,
     flora: bool,
+    confluences: bool,
+    falls: bool,
     placeholder: bool,
 }
 
@@ -50,6 +55,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         start: None,
         shore: false,
         flora: false,
+        confluences: false,
+        falls: false,
         placeholder: false,
     };
     let (mut lat, mut lon) = (None, None);
@@ -65,6 +72,14 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             }
             "--shore" => {
                 options.shore = true;
+                continue;
+            }
+            "--confluences" => {
+                options.confluences = true;
+                continue;
+            }
+            "--falls" => {
+                options.falls = true;
                 continue;
             }
             "-h" | "--help" => {
@@ -131,6 +146,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         let sampler = PlanetSampler::new(options.seed, &planet, 1.0, Arc::new(atlas));
         let flora = Flora::new(options.seed, &planet.flora);
         flora_sites(&sampler, &flora, radius_m, options.count);
+    } else if options.confluences {
+        confluences(&atlas, radius_m, options.count);
+    } else if options.falls {
+        falls(&atlas, radius_m, options.count);
     } else if options.shore {
         let sampler = PlanetSampler::new(options.seed, &planet, 1.0, Arc::new(atlas));
         shores(&sampler, radius_m, options.count);
@@ -346,6 +365,125 @@ fn flora_sites(sampler: &PlanetSampler, flora: &Flora, radius_m: f64, count: usi
                 s.altitude_m
             );
         }
+    }
+}
+
+/// Height in metres above the place from which the confluence and fall views look down.
+const OVERVIEW_ALTITUDE_M: f64 = 300.0;
+/// Pitch in degrees of those views: from `OVERVIEW_ALTITUDE_M` up, the place lies about
+/// `OVERVIEW_ALTITUDE_M / tan(25)` (640 m) ahead.
+const OVERVIEW_PITCH_DEG: f64 = -25.0;
+
+/// Prints the game flags of a view from [`OVERVIEW_ALTITUDE_M`] up at `place`, looking along
+/// `towards` (a direction near `place`), followed by `note`.
+fn print_overview(place: DVec3, towards: DVec3, radius_m: f64, note: &str) {
+    let back_m = OVERVIEW_ALTITUDE_M / (-OVERVIEW_PITCH_DEG).to_radians().tan();
+    let along = (towards - place * towards.dot(place)).normalize_or(DVec3::X);
+    let stand = (place - along * (back_m / radius_m)).normalize();
+    let (lat, lon) = lat_lon(stand);
+    println!(
+        "--latitude {lat:.4} --longitude {lon:.4} --heading {:.0} --altitude {:.1} --pitch {OVERVIEW_PITCH_DEG:.0}   {note}",
+        heading_deg(stand, place),
+        OVERVIEW_ALTITUDE_M / 1000.0
+    );
+}
+
+/// Places where a river ends on a point of another (a confluence, D52), the widest pairs first,
+/// seen from the tributary's side.
+fn confluences(atlas: &PlanetAtlas, radius_m: f64, count: usize) {
+    let rivers = atlas.rivers();
+    let mut candidates: Vec<(f64, DVec3, DVec3, f32, f32, f32)> = Vec::new();
+    for (index, river) in rivers.iter().enumerate() {
+        let [.., before, last] = river.points.as_slice() else {
+            continue;
+        };
+        if last.level_m <= 0.0 {
+            continue;
+        }
+        let main = rivers
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .find_map(|(_, r)| {
+                r.points
+                    .iter()
+                    .find(|p| (p.dir - last.dir).length() * radius_m < 1.0)
+            });
+        if let Some(main) = main {
+            let score = f64::from(before.width_m.min(main.width_m));
+            candidates.push((
+                score,
+                last.dir,
+                before.dir,
+                before.width_m,
+                main.width_m,
+                last.level_m,
+            ));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("confluences (from 300 m up, looking down the tributary at the join):");
+    let mut taken: Vec<DVec3> = Vec::new();
+    for (_, place, upstream, tributary, main, level) in candidates {
+        if taken.len() >= count {
+            break;
+        }
+        if taken
+            .iter()
+            .any(|t| (*t - place).length() * radius_m < SPACING_M)
+        {
+            continue;
+        }
+        taken.push(place);
+        let towards = (place + (place - upstream)).normalize();
+        print_overview(
+            place,
+            towards,
+            radius_m,
+            &format!("tributary {tributary:.0} m into {main:.0} m at {level:.0} m"),
+        );
+    }
+}
+
+/// The steepest river segments above the sea (the falls and cascades of D52, D53), seen from
+/// upstream.
+fn falls(atlas: &PlanetAtlas, radius_m: f64, count: usize) {
+    let mut candidates: Vec<(f64, DVec3, DVec3, f32, f32)> = Vec::new();
+    for river in atlas.rivers() {
+        for w in river.points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let length_m = (b.dir - a.dir).length() * radius_m;
+            if b.level_m <= 0.0 || length_m <= 0.0 {
+                continue;
+            }
+            let slope = f64::from(a.level_m - b.level_m) / length_m;
+            let mid = (a.dir + b.dir).normalize();
+            candidates.push((slope, mid, b.dir, a.width_m, a.level_m));
+        }
+    }
+    candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("steepest reaches (from 300 m up, looking downstream):");
+    let mut taken: Vec<DVec3> = Vec::new();
+    for (slope, place, downstream, width, level) in candidates {
+        if taken.len() >= count {
+            break;
+        }
+        if taken
+            .iter()
+            .any(|t| (*t - place).length() * radius_m < SPACING_M)
+        {
+            continue;
+        }
+        taken.push(place);
+        print_overview(
+            place,
+            downstream,
+            radius_m,
+            &format!(
+                "slope {:.1} %, {width:.0} m wide from {level:.0} m",
+                100.0 * slope
+            ),
+        );
     }
 }
 

@@ -223,6 +223,12 @@ fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
 
     let memory = passes.gpu_memory();
     assert!(memory.vegetation_bytes > 0);
+    // The bound the budget test holds to counts the buffers the pass made.
+    assert_eq!(
+        memory.vegetation_bytes,
+        fixed_bytes(INITIAL_BATCHES) + prepared.uploaded_bytes()
+    );
+    assert!(memory.vegetation_bytes <= vegetation_bytes_at_most(&prepared));
     assert!(
         memory.vegetation_bytes <= Budgets::GPU_VEGETATION_BYTES,
         "{} bytes over the vegetation budget",

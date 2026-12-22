@@ -189,6 +189,33 @@ impl PreparedVegetationModels {
             + self.models.len() * size_of::<ModelEntry>()
             + self.draws.len() * size_of::<DrawEntry>()
     }
+
+    /// Bytes of the models once uploaded: the pools and tables and each view's per draw
+    /// uniform entries.
+    fn uploaded_bytes(&self) -> usize {
+        self.bytes() + MAX_VIEWS * self.draws.len() * DRAW_STRIDE as usize
+    }
+}
+
+/// GPU bytes of the vegetation's pools, tables and lists without the models, with a batch
+/// table of `table_capacity` entries.
+fn fixed_bytes(table_capacity: usize) -> usize {
+    let views_total = MAX_VIEWS * MAX_DRAWS;
+    let visible_total = MAIN_REGION as usize + (MAX_VIEWS - 1) * SHADOW_REGION as usize;
+    INSTANCE_POOL_INSTANCES * size_of::<PackedInstance>()
+        + table_capacity * size_of::<BatchEntry>()
+        + MAX_VIEWS * size_of::<ViewEntry>()
+        + 3 * views_total * 4
+        + views_total * ARGS_BYTES as usize
+        + visible_total * 16
+        + MAX_DRAWS * ARGS_BYTES as usize
+}
+
+/// The most GPU bytes the vegetation holds with `models`: the instance pool, the batch table
+/// grown to every addressable batch, the views' lists and arguments and the uploaded models.
+/// Checked against `Budgets::GPU_VEGETATION_BYTES` for the largest model set.
+pub fn vegetation_bytes_at_most(models: &PreparedVegetationModels) -> usize {
+    fixed_bytes(MAX_BATCHES) + models.uploaded_bytes()
 }
 
 /// How far and how finely the vegetation draws (D59), from `LightingParams` and the octree's
@@ -695,7 +722,8 @@ impl VegetationPass {
                 }),
             }],
         });
-        let bytes = prepared.bytes() + entries.len();
+        let bytes = prepared.uploaded_bytes();
+        debug_assert_eq!(bytes, prepared.bytes() + entries.len());
         self.models = Some(Models {
             vertices,
             indices,

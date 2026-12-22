@@ -73,6 +73,32 @@ const STEP_SHARE: f64 = 0.6;
 /// (confluences, lake and sea joins) stays the atlas value.
 const STEP_FADE: f64 = 0.2;
 
+/// Cascade sills whose drop one waterfall takes (D52): a fall is a larger single step.
+const FALL_SILLS: f64 = 4.0;
+/// Fewest falls over a segment, so the level stays monotone where the steps fade in: there the
+/// level rises against the smooth curve by the fade's share of the flat run's rise (`FALL_SHARE`
+/// of the slope) plus the fade's growth (up to 1.5 / `STEP_FADE` per unit of the spline
+/// parameter) times the step's reach above the curve (under half of `FALL_SHARE` of a period's
+/// drop); with twelve periods to the segment the sum stays under 0.92 of the smooth fall.
+const MIN_FALLS: f64 = 12.0;
+/// Share of a fall's drop shaped as the step (the rest stays smooth between the falls).
+const FALL_SHARE: f64 = 0.85;
+/// Where in its period a fall's riser starts and its share of the period: a near vertical drop
+/// (about 6 m across for a 20 m fall at 150 m apart).
+const FALL_RISER_START: f64 = 0.92;
+const FALL_RISER: f64 = 0.04;
+/// Slope of the level between the falls as a share of the slope the step takes (so the level
+/// never stands still).
+const FALL_FLAT: f64 = 0.02;
+/// Mean of `riser - f` over a fall's period, taken off so the staircase has a zero mean.
+const FALL_MEAN: f64 =
+    0.5 * FALL_FLAT + (1.0 - FALL_FLAT) * (1.0 - FALL_RISER_START - 0.5 * FALL_RISER) - 0.5;
+/// The plunge pool: from this share of the period (inside the riser's foot) over this share,
+/// a bump of the depth up to `1 + PLUNGE_DEEPENING` times the channel's.
+const PLUNGE_START: f64 = 0.94;
+const PLUNGE_LENGTH: f64 = 0.12;
+pub(crate) const PLUNGE_DEEPENING: f64 = 1.0;
+
 /// Gain on the meander noise before the clamp to -1 to 1: the kernel's typical value is a third
 /// of its peak, which would leave the default meanders nearly straight (a sinuosity of 1.015
 /// against 1.06 with the gain, for a 60 m river over 1.84 km points).
@@ -114,6 +140,8 @@ pub(crate) struct RiverShape {
     pub(crate) side_slope: f64,
     /// Widest band in metres (`TerrainParams::valley_reach_max_m`).
     band_max_m: f64,
+    /// Width of the smooth minimum joining two rivers' carves (`TerrainParams::confluence_blend_m`).
+    pub(crate) confluence_blend_m: f64,
 }
 
 impl RiverShape {
@@ -134,11 +162,13 @@ impl RiverShape {
                 riffle_slope: t.riffle_slope,
                 braid_coefficient: t.braid_slope_coefficient,
                 braid_min_width_m: t.braid_min_width_m,
+                waterfall_slope: t.waterfall_slope,
             },
             cascade_step_widths: t.cascade_step_widths,
             min_depth_m: t.river_min_depth_m,
             side_slope: t.valley_side_slope,
             band_max_m: t.valley_reach_max_m,
+            confluence_blend_m: t.confluence_blend_m,
         }
     }
 
@@ -215,6 +245,36 @@ impl RiverShape {
         (1.0 + BANK_SHARE) * (1.0 + CASCADE_DEEPENING) / (1.0 - self.width_variation)
     }
 
+    /// Whether the segment from `points[from]` can hold a waterfall (D52): its level curve's
+    /// steepest slope reaches the cascade slope, where the fall weight starts (with a relative
+    /// margin for the rounding of the sampled slope).
+    pub(crate) fn may_fall(&self, points: &[RiverPoint], from: usize) -> bool {
+        // The curve's slope is at most 1.5 times the segment's own drop per metre plus its two
+        // end tangents, each a harmonic mean with the own drop and so at most twice it: a
+        // segment whose own drop is under a sixth of the cascade slope cannot reach it. Most
+        // segments end here, before the level curve's chord lengths are computed.
+        if let (Some(a), Some(b)) = (points.get(from), points.get(from + 1)) {
+            let drop_m = f64::from(a.level_m) - f64::from(b.level_m);
+            let chord_m2 = (b.dir - a.dir).length_squared() * self.radius_m * self.radius_m;
+            let limit = self.rule.cascade_slope * self.rule.cascade_slope * chord_m2;
+            if drop_m <= 0.0 || 36.0 * drop_m * drop_m < 0.999 * limit {
+                return false;
+            }
+        }
+        self.steepest_reaches_cascade(points, from)
+    }
+
+    /// [`RiverShape::may_fall`] from the level curve alone.
+    fn steepest_reaches_cascade(&self, points: &[RiverPoint], from: usize) -> bool {
+        let steepest = level_curve(points, from, self.radius_m).max_slope();
+        steepest * (1.0 + 1e-9) > self.rule.cascade_slope
+    }
+
+    #[cfg(test)]
+    pub(crate) fn may_fall_from_the_curve(&self, points: &[RiverPoint], from: usize) -> bool {
+        self.steepest_reaches_cascade(points, from)
+    }
+
     /// Largest lateral meander offset in metres for a river of width `widest_m`: the share of the
     /// valley half width, capped by [`MEANDER_CAP_WIDTHS`] at the wavelength.
     pub(crate) fn offset_max_m(&self, widest_m: f64) -> f64 {
@@ -224,9 +284,12 @@ impl RiverShape {
     }
 
     /// Largest carved depth in metres of a reach of atlas depth `atlas_depth_m`: the variation,
-    /// bank and cascade gains on the atlas depth, or the minimum depth with the bank's deepening.
-    pub(crate) fn depth_bound_m(&self, atlas_depth_m: f64) -> f64 {
-        (atlas_depth_m * self.depth_gain_max()).max(self.min_depth_m * (1.0 + BANK_SHARE))
+    /// bank and cascade gains on the atlas depth, or the minimum depth with the bank's deepening;
+    /// where the reach may hold a waterfall (`falls`, [`RiverShape::may_fall`]) times a plunge
+    /// pool's deepening.
+    pub(crate) fn depth_bound_m(&self, atlas_depth_m: f64, falls: bool) -> f64 {
+        let pool = if falls { 1.0 + PLUNGE_DEEPENING } else { 1.0 };
+        (atlas_depth_m * self.depth_gain_max()).max(self.min_depth_m * (1.0 + BANK_SHARE)) * pool
     }
 
     /// Largest distance in metres from the (already offset) centreline to the valley edge.
@@ -256,6 +319,9 @@ pub(crate) struct ReachProfile {
     pub(crate) discharge_m3_s: f64,
     /// Share in 0 to 1 of the cascade character.
     pub(crate) cascade: f64,
+    /// Share in 0 to 1 of the waterfall character (D52): how much of the cascade's steps are
+    /// falls with plunge pools.
+    pub(crate) fall: f64,
 }
 
 /// A segment's centreline: `pieces + 1` unit directions from the segment's first point to its
@@ -287,6 +353,10 @@ pub(crate) struct Centreline {
     /// Steps of a cascade per unit of the meander phase.
     steps_per_phase: f64,
     cascade_step_widths: f64,
+    /// Falls over the segment (per unit of the spline parameter) and the distance between them
+    /// in metres along the chord: at least [`MIN_FALLS`], else one per [`FALL_SILLS`] sills.
+    pub(crate) fall_count: f64,
+    pub(crate) fall_period_m: f64,
     rule: ClassRule,
     /// `1 / |b - a|^2` per piece, 0 for a degenerate piece.
     pub(crate) inv_len_sq: [f64; MAX_PIECES],
@@ -322,6 +392,22 @@ impl Centreline {
         (k, x - k as f64)
     }
 
+    /// The share `u` in 0 to 1 of the segment (the argument of [`Centreline::profile_at`]) at
+    /// which the spline parameter, which the steps of the level are laid out in, is `spline_u`.
+    #[cfg(test)]
+    pub(crate) fn share_at_spline_u(&self, spline_u: f64) -> f64 {
+        let (mut lo, mut hi) = (0.0, self.pieces as f64);
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            if self.spline_u(mid) < spline_u {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi) / self.pieces as f64
+    }
+
     /// Spline parameter at piece coordinate `x`: monotone and C1.
     #[inline(always)]
     fn spline_u(&self, x: f64) -> f64 {
@@ -341,25 +427,43 @@ impl Centreline {
 
     /// Water level at spline parameter `u`: the monotone curve plus the sills of a cascade, a
     /// zero mean monotone staircase (the drop of a sill taken from the smooth fall) that fades out
-    /// towards the atlas points; then its slope and the cascade weight.
+    /// towards the atlas points, and on steeper reaches the waterfalls (D52) that take over from
+    /// the sills with the fall weight: a staircase of fewer, larger steps, each a near vertical
+    /// riser taking `FALL_SHARE` of the smooth fall over its period. Then its slope, the cascade
+    /// and fall weights and the plunge pool's share in 0 to 1 below a fall's foot.
     #[inline(always)]
-    fn level_at(&self, u: f64, width_m: f64) -> (f64, f64, f64) {
+    fn level_at(&self, u: f64, width_m: f64) -> (f64, f64, f64, f64, f64) {
         let (z, slope) = self.level.at(u);
         let cascade = self.rule.cascade_weight(slope);
         if cascade <= 0.0 {
-            return (z, slope, cascade);
+            return (z, slope, cascade, 0.0, 0.0);
         }
-        let phase = self.phase0 + self.phase_span * u;
-        let s = phase * self.steps_per_phase;
-        let f = s - s.floor();
-        let riser = 0.1 * f + 0.9 * smoothstep((f - 0.5) / 0.45);
         let fade = smoothstep(u.min(1.0 - u) / STEP_FADE);
-        let drop_m = slope * self.cascade_step_widths * width_m;
-        (
-            z - STEP_SHARE * cascade * fade * drop_m * (riser - f),
-            slope,
-            cascade,
-        )
+        let fall = self.rule.fall_weight(slope);
+        let mut level = z;
+        let sills = cascade * (1.0 - fall);
+        if sills > 0.0 {
+            let phase = self.phase0 + self.phase_span * u;
+            let s = phase * self.steps_per_phase;
+            let f = s - s.floor();
+            let riser = 0.1 * f + 0.9 * smoothstep((f - 0.5) / 0.45);
+            let drop_m = slope * self.cascade_step_widths * width_m;
+            level -= STEP_SHARE * sills * fade * drop_m * (riser - f);
+        }
+        let mut pool = 0.0;
+        if fall > 0.0 {
+            let s = u * self.fall_count;
+            let f = s - s.floor();
+            let riser =
+                FALL_FLAT * f + (1.0 - FALL_FLAT) * smoothstep((f - FALL_RISER_START) / FALL_RISER);
+            let drop_m = slope * self.fall_period_m;
+            level -= FALL_SHARE * fall * fade * drop_m * (riser - f - FALL_MEAN);
+            let t = (f - PLUNGE_START).rem_euclid(1.0) / PLUNGE_LENGTH;
+            if t < 1.0 {
+                pool = fall * fade * 16.0 * t * t * (1.0 - t) * (1.0 - t);
+            }
+        }
+        (level, slope, cascade, fall, pool)
     }
 
     /// Level, varied width and depth, bank asymmetry and character at piece fraction `u` (0 at the
@@ -374,19 +478,20 @@ impl Centreline {
     pub(crate) fn profile_at_piece(&self, x: f64) -> ReachProfile {
         let u = self.spline_u(x);
         let width_m = self.smooth(&self.width_m, x).max(1e-3);
-        let (level_m, slope, cascade) = self.level_at(u, width_m);
+        let (level_m, slope, cascade, fall, pool) = self.level_at(u, width_m);
         let discharge =
             self.discharge_m3_s[0] + (self.discharge_m3_s[1] - self.discharge_m3_s[0]) * u;
         ReachProfile {
             level_m,
             width_m,
             nominal_width_m: self.smooth(&self.nominal_m, x).max(1e-3),
-            depth_m: self.smooth(&self.depth_m, x).max(1e-3),
+            depth_m: self.smooth(&self.depth_m, x).max(1e-3) * (1.0 + PLUNGE_DEEPENING * pool),
             bank: self.smooth(&self.bank, x).clamp(-1.0, 1.0),
             curvature_per_m: self.smooth(&self.curvature, x),
             slope,
             discharge_m3_s: discharge,
             cascade,
+            fall,
         }
     }
 
@@ -768,6 +873,9 @@ pub(crate) fn centreline_at_phase(
 
     // Fine pass: sample the curve and measure its cost between samples.
     let arc_m = (c[2] - c[1]).length() * radius_m;
+    let fall_count =
+        (phase_span * shape.wavelength_widths / shape.cascade_step_widths / FALL_SILLS)
+            .max(MIN_FALLS);
     let fine = ((FINE_PER_WAVELENGTH * arc_m / shape.wavelength_m(narrow_m)).ceil() as usize)
         .clamp(16, FINE_MAX);
     let mut us = [0.0f64; FINE_MAX + 3];
@@ -1000,6 +1108,8 @@ pub(crate) fn centreline_at_phase(
         phase_span,
         steps_per_phase: shape.wavelength_widths / shape.cascade_step_widths,
         cascade_step_widths: shape.cascade_step_widths,
+        fall_count,
+        fall_period_m: arc_m / fall_count,
         rule: shape.rule,
         inv_len_sq,
         box_lo,
@@ -1337,7 +1447,10 @@ fn segment_sections(
         let mid = line.profile_at_piece(k as f64 + 0.5);
         let tolerance_m = CHORD_ERROR_M.max(CHORD_ERROR_WIDTH_SHARE * mid.width_m);
         let by_curve = (sag_m / tolerance_m).sqrt().ceil() as usize;
-        let spacing_m = if mid.cascade > 0.2 {
+        let spacing_m = if mid.fall > 0.02 {
+            // A fall's riser gets at least three sections.
+            (FALL_RISER * line.fall_period_m / 3.0).clamp(1.0, SECTION_SPACING_MAX_M)
+        } else if mid.cascade > 0.2 {
             (0.25 * shape.cascade_step_widths * mid.width_m)
                 .clamp(SECTION_SPACING_MIN_M, SECTION_SPACING_MAX_M)
         } else {

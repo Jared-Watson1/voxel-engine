@@ -604,3 +604,112 @@ fn print_model_sizes_and_scatter_cost() {
         );
     }
 }
+
+/// The instances of `key` from `f`'s scatter looking `extra_margin_m` farther around the chunk
+/// than the game's.
+fn placed_looking_farther(
+    f: &Flora,
+    s: &PlanetSampler,
+    key: ChunkKey,
+    extra_margin_m: f64,
+) -> Vec<Placed> {
+    let c = chunk(s, key, &[]);
+    let mut stats = ScatterStats::default();
+    scatter::Scatter {
+        sampler: s,
+        flora: f,
+        chunk: &c,
+        base_voxel_m: BASE_VOXEL_M,
+        edits: &[],
+        extra_margin_m,
+    }
+    .run(&mut stats)
+}
+
+#[test]
+fn a_chunk_scatters_the_same_however_far_around_it_the_scatter_looks() {
+    let s = sampler();
+    let rules = Rules::new(s, flora().params());
+    let mut memo = crate::ground::GroundMemo::new();
+    let mut keys = keys_around(forest(), 0, 1);
+    // Barren ground, where boulders crowd the shrubs and ground plants.
+    let mut sites = 0;
+    for k in 0..200_000u64 {
+        let d = direction(k ^ 0x00B0_1DE5);
+        let p = d * (s.radius_m() + s.height_m(d));
+        let site = rules.site(s, p, 0.0, None, &mut memo);
+        if matches!(site.ground, Ground::Gravel | Ground::Grass(2)) {
+            keys.extend(keys_around(d, 0, 1));
+            sites += 1;
+            if sites == 3 {
+                break;
+            }
+        }
+    }
+    // The design default and the densest the parameters allow, where every layer's margin
+    // holds plants that exclude others across the chunk's faces.
+    let crowded = Flora::new(
+        SEED,
+        &FloraParams {
+            spacing_m: FloraParams::SPACING_RANGES_M.map(|r| *r.start()),
+            cover: *FloraParams::COVER_RANGE.end(),
+            ..FloraParams::default()
+        },
+    );
+    for f in [flora(), &crowded] {
+        let (mut compared, mut boulders, mut differing) = (0, 0, Vec::new());
+        for &key in &keys {
+            let near = placed_looking_farther(f, s, key, 0.0);
+            let far = placed_looking_farther(f, s, key, 12.0);
+            compared += near.len();
+            boulders += near.iter().filter(|p| p.layer == Layer::Boulder).count();
+            for p in &near {
+                assert!(p.exclusion_m <= scatter::max_exclusion_m(p.layer), "{p:?}");
+            }
+            if bits(&near) != bits(&far) {
+                differing.push((key, near.len(), far.len()));
+            }
+        }
+        eprintln!(
+            "{compared} instances, {boulders} boulders, {} differ",
+            differing.len()
+        );
+        assert!(
+            compared > 1000 && boulders > 10,
+            "{compared} instances, {boulders} boulders"
+        );
+        assert!(differing.is_empty(), "chunks differ: {differing:?}");
+    }
+}
+
+#[test]
+fn each_layer_looks_as_far_as_the_later_layers_reach() {
+    use scatter::{layer_margins_m, max_exclusion_m, own_m};
+    for mask in 0..16u32 {
+        let active: [bool; 4] = std::array::from_fn(|l| mask & (1 << l) != 0);
+        let margins = layer_margins_m(active);
+        for (k, &earlier) in Layer::ALL.iter().enumerate() {
+            let later: Vec<Layer> = Layer::ALL[k + 1..]
+                .iter()
+                .copied()
+                .filter(|l| active[*l as usize])
+                .collect();
+            if !active[k] || later.is_empty() {
+                assert_eq!(margins[k], 0.0, "{active:?}");
+                continue;
+            }
+            // A candidate of a later layer anywhere in its own widened box finds every plant
+            // of this layer that could exclude it inside this layer's box.
+            for l in later {
+                let reach = max_exclusion_m(earlier) + own_m(l);
+                assert!(
+                    margins[k] >= margins[l as usize] + reach,
+                    "{active:?} {k} {l:?}"
+                );
+            }
+        }
+    }
+    // The tree pass looks past the boulder pass by the boulder's reach to the trees.
+    let all = layer_margins_m([true; 4]);
+    assert!(all[0] > all[1] + 1.5 && all[1] > all[2] + 3.0, "{all:?}");
+}

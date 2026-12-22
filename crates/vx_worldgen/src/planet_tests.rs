@@ -628,9 +628,16 @@ fn classify_is_exact_and_every_surface_lies_in_the_shell() {
         .step_by(11)
         .map(|p| p.0)
         .collect();
+    let falls = falls_sampler(TerrainParams::default());
+    let falls_course: Vec<DVec3> = river_centre_points(&falls)
+        .iter()
+        .step_by(23)
+        .map(|p| p.0)
+        .collect();
     for (name, s, extra) in [
         ("placeholder", &plain, Vec::new()),
         ("river", &river, course),
+        ("falls", &falls, falls_course),
     ] {
         let (shell_lo, shell_hi) = s.shell_m();
         let mut counts = [0usize; 3];
@@ -1910,6 +1917,7 @@ fn inside_bend_crease(s: &PlanetSampler) -> (f64, f64, usize) {
             let pad = DVec3::splat(400.0 / r);
             // Bounds that never stop the search short of the curve.
             let reach_all = SegmentBounds {
+                river: 0,
                 level_lo_m: -1.0e6,
                 valley_half_m: 1.0e5,
                 shift_m: 0.0,
@@ -2677,6 +2685,16 @@ fn reach_terrains() -> Vec<(String, TerrainParams)> {
             TerrainParams::BRAID_MIN_WIDTH_RANGE_M,
             |t, v| t.braid_min_width_m = v,
         ),
+        (
+            "waterfall_slope",
+            TerrainParams::WATERFALL_SLOPE_RANGE,
+            |t, v| {
+                // Under the default cascade slope the cascade and riffle slopes come down with it.
+                t.waterfall_slope = v;
+                t.cascade_slope = t.cascade_slope.min(0.5 * v);
+                t.riffle_slope = t.riffle_slope.min(0.5 * t.cascade_slope);
+            },
+        ),
     ] {
         for v in [*range.start(), *range.end()] {
             let mut t = d;
@@ -2687,6 +2705,212 @@ fn reach_terrains() -> Vec<(String, TerrainParams)> {
         }
     }
     out
+}
+
+/// Slope of the steep test river of [`falls_atlas`]: over the default waterfall slope, so every
+/// step is a fall.
+const FALLS_SLOPE: f64 = 0.1;
+
+/// The placeholder atlas with a steep hand made river: the first six points of
+/// [`river_course`] (3 km apart), 8 m wide and 1.2 m deep, its level starting 3 m under the
+/// ground at the source and falling [`FALLS_SLOPE`] per metre of chord, so it cuts a gorge into
+/// the plain.
+fn falls_atlas(params: &PlanetParams) -> Arc<PlanetAtlas> {
+    let mut atlas = PlanetAtlas::placeholder(SEED, params);
+    let course: Vec<DVec3> = river_course(&atlas, params).into_iter().take(6).collect();
+    let r = params.radius_m();
+    let mut level = atlas.elevation_m(course[0]) - 3.0;
+    let points: Vec<RiverPoint> = course
+        .iter()
+        .enumerate()
+        .map(|(k, &dir)| {
+            if k > 0 {
+                level -= FALLS_SLOPE * (dir - course[k - 1]).length() * r;
+            }
+            RiverPoint {
+                dir,
+                level_m: level as f32,
+                discharge_m3_s: 4.0,
+                width_m: 8.0,
+                depth_m: 1.2,
+            }
+        })
+        .collect();
+    atlas.rivers = vec![River { points }];
+    list_river_cells(&mut atlas, params);
+    Arc::new(atlas)
+}
+
+fn falls_sampler(terrain: TerrainParams) -> PlanetSampler {
+    let params = PlanetParams {
+        terrain,
+        ..test_params()
+    };
+    PlanetSampler::new(SEED, &params, BASE_VOXEL_M, falls_atlas(&params))
+}
+
+/// Shares of the segment (the argument of `profile_at`) at the riser top, the riser foot, the
+/// plunge pool's deepest point, the run before the riser and the run after the pool of each
+/// whole fall period of `line` inside the middle share of the segment (where the steps do not
+/// fade).
+fn fall_marks(line: &crate::rivers::Centreline) -> Vec<[f64; 5]> {
+    let count = line.fall_count;
+    let mut out = Vec::new();
+    for m in 0..count.floor() as i32 {
+        let at = |f: f64| line.share_at_spline_u((f64::from(m) + f) / count);
+        if (f64::from(m) + 0.4) / count < 0.3 || (f64::from(m) + 1.1) / count > 0.7 {
+            continue;
+        }
+        out.push([at(0.91), at(0.97), at(1.0), at(0.9), at(1.08)]);
+    }
+    out
+}
+
+/// A reach over the waterfall slope steps its water level in near vertical falls (D52): over a
+/// riser of 6 % of a fall's period the level drops by more than 70 % of the period's mean fall,
+/// the plunge pool under its foot is more than 1.5 times as deep as the runs either side, and
+/// the level never rises. A reach under the cascade slope has no fall and no pool. At the
+/// defaults and both ends of `waterfall_slope` (with the cascade slope under it).
+#[test]
+fn waterfalls_step_the_level_with_a_plunge_pool_below() {
+    let start = DVec3::new(0.3, 0.5, 0.8).normalize();
+    let terrains: Vec<(String, TerrainParams)> = reach_terrains()
+        .into_iter()
+        .filter(|(name, _)| name == "defaults" || name.starts_with("waterfall_slope"))
+        .collect();
+    assert_eq!(
+        terrains.len(),
+        3,
+        "{:?}",
+        terrains.iter().map(|t| &t.0).collect::<Vec<_>>()
+    );
+    for (name, terrain) in terrains {
+        let params = PlanetParams {
+            terrain,
+            ..PlanetParams::default()
+        };
+        let shape = RiverShape::new(SEED, &params);
+        for width in [3.0f32, 8.0, 30.0] {
+            let slope = (2.0 * terrain.waterfall_slope).min(0.5);
+            let points = sloped_river(start, 6, width, slope);
+            let mut last = f64::MAX;
+            let mut falls = 0;
+            let mut worst_share = f64::MAX;
+            let mut worst_pool = f64::MAX;
+            for from in 0..points.len() - 1 {
+                let line = centreline(&points, from, &shape);
+                let samples = line.pieces * 64;
+                for k in 0..=samples {
+                    let level = line.profile_at(k as f64 / samples as f64).level_m;
+                    let p = line.profile_at(k as f64 / samples as f64);
+                    assert!(
+                        level <= last + 1e-9,
+                        "{name} {width} m: the level rises by {} at segment {from} u {} fall {} slope {} count {} period {}",
+                        level - last,
+                        k as f64 / samples as f64,
+                        p.fall,
+                        p.slope,
+                        line.fall_count,
+                        line.fall_period_m
+                    );
+                    last = level;
+                }
+                for [top, foot, pool, above, below] in fall_marks(&line) {
+                    let (a, b) = (line.profile_at(top), line.profile_at(foot));
+                    let mean_fall = a.slope * line.fall_period_m;
+                    worst_share = worst_share.min((a.level_m - b.level_m) / mean_fall);
+                    let runs = line
+                        .profile_at(above)
+                        .depth_m
+                        .max(line.profile_at(below).depth_m);
+                    worst_pool = worst_pool.min(line.profile_at(pool).depth_m / runs);
+                    falls += 1;
+                }
+            }
+            println!(
+                "{name}, {width} m at slope {slope}: {falls} falls, the riser takes at least {worst_share:.2} of a period's fall, the pool at least {worst_pool:.2} times the depth"
+            );
+            assert!(falls >= 6, "{name} {width} m: {falls} falls");
+            assert!(worst_share > 0.7, "{name} {width} m: {worst_share}");
+            assert!(worst_pool > 1.5, "{name} {width} m: {worst_pool}");
+        }
+        // Under the cascade slope: no fall character, no pool.
+        let points = sloped_river(start, 4, 8.0, 0.9 * terrain.cascade_slope);
+        for from in 0..points.len() - 1 {
+            let line = centreline(&points, from, &shape);
+            for k in 0..=line.pieces * 8 {
+                let p = line.profile_at(k as f64 / (line.pieces * 8) as f64);
+                assert_eq!(p.fall, 0.0, "{name}: a fall under the cascade slope");
+            }
+        }
+    }
+}
+
+/// The carve follows a fall (D52): at level 0 the bed under the riser drops by more than half
+/// the water level's drop, the ground in the plunge pool lies deeper under the water than the
+/// ground of the run above it, and no ground along the centreline lies under the segment's floor
+/// bound (its lower level less the depth bound, which holds the pool).
+#[test]
+fn a_waterfall_is_carved_with_its_pool() {
+    let s = falls_sampler(TerrainParams::default());
+    let points = &s.atlas().rivers()[0].points;
+    let shape = s.river_shape();
+    let (mut falls, mut checked) = (0, 0);
+    for from in 1..points.len() - 1 {
+        let line = centreline(points, from, shape);
+        let at = |u: f64| line.curve(u * line.pieces as f64).0.normalize();
+        let (pa, pb) = (points[from], points[from + 1]);
+        let floor = f64::from(pa.level_m.min(pb.level_m))
+            - shape.depth_bound_m(
+                f64::from(pa.depth_m.max(pb.depth_m)),
+                shape.may_fall(points, from),
+            );
+        for k in 0..=line.pieces * 8 {
+            let u = k as f64 / (line.pieces * 8) as f64;
+            let ground = s.grid_height_m(0, at(u));
+            assert!(
+                ground >= floor - 0.05,
+                "ground {ground} under the floor {floor}"
+            );
+            checked += 1;
+        }
+        for [top, foot, pool, run, _] in fall_marks(&line) {
+            let (a, b) = (line.profile_at(top), line.profile_at(foot));
+            let ground_drop = s.grid_height_m(0, at(top)) - s.grid_height_m(0, at(foot));
+            assert!(
+                ground_drop > 0.5 * (a.level_m - b.level_m),
+                "the bed drops {ground_drop} m under a fall of {} m",
+                a.level_m - b.level_m
+            );
+            let under = |u: f64| line.profile_at(u).level_m - s.grid_height_m(0, at(u));
+            assert!(
+                under(pool) > under(run) + 0.5,
+                "pool {} m under the water against {} m above the fall; depths {} {} levels {} {}",
+                under(pool),
+                under(run),
+                line.profile_at(pool).depth_m,
+                line.profile_at(run).depth_m,
+                line.profile_at(pool).level_m,
+                line.profile_at(run).level_m,
+            );
+            falls += 1;
+        }
+    }
+    println!("{falls} carved falls, {checked} centreline points over the floor bound");
+    assert!(falls >= 10, "{falls}");
+}
+
+/// The corridor covers every carved point under the level of the steep river, falls included.
+#[test]
+fn the_corridor_covers_the_carve_of_a_waterfall_reach() {
+    let s = falls_sampler(TerrainParams::default());
+    let (carved, outside, worst_m) = carved_points_outside_the_strip(&s, 0.05);
+    println!("falls: {outside} of {carved} carved points outside the corridor, worst {worst_m} m");
+    assert!(carved > 100, "{carved}");
+    assert!(
+        outside <= carved / 200 && worst_m < 3.0,
+        "{outside} of {carved}, worst {worst_m} m"
+    );
 }
 
 /// Each class is produced on a constructed reach, and at the defaults and both ends of every new
@@ -2777,6 +3001,216 @@ fn the_carve_is_the_same_for_any_thread_count() {
         .collect();
     for threads in [2usize, 7] {
         let s = river_sampler();
+        let mut out = vec![0u64; points.len()];
+        std::thread::scope(|scope| {
+            for (t, chunk) in out.chunks_mut(points.len().div_ceil(threads)).enumerate() {
+                let (s, points) = (&s, &points);
+                scope.spawn(move || {
+                    let base = t * points.len().div_ceil(threads);
+                    for (i, slot) in chunk.iter_mut().enumerate().rev() {
+                        *slot = s.grid_height_m(0, points[base + i]).to_bits();
+                    }
+                });
+            }
+        });
+        assert_eq!(out, single, "{threads} threads");
+    }
+}
+
+/// The placeholder atlas with the hand made river of [`river_atlas`] (index 0) lowered by
+/// [`CONFLUENCE_INCISION_M`] and a tributary (index 1) of seven points 1.5 km apart that comes
+/// in from the north of the main river at a right angle and ends on its ninth point, as an atlas
+/// river ends at a confluence. The tributary's level is its atlas elevation less the same
+/// incision made non increasing, never under the main river's level at the join, where it ends,
+/// so both valleys are cut well into the placeholder's plain and the spur between them stands
+/// above the water. Returns the atlas and the join's direction.
+const CONFLUENCE_INCISION_M: f64 = 15.0;
+
+fn confluence_atlas(params: &PlanetParams) -> (Arc<PlanetAtlas>, DVec3) {
+    let main = river_atlas(params);
+    let mut atlas = (*main).clone();
+    for p in &mut atlas.rivers[0].points {
+        p.level_m -= CONFLUENCE_INCISION_M as f32;
+    }
+    let join = atlas.rivers[0].points[8];
+    let r = params.radius_m();
+    let along = (atlas.rivers[0].points[9].dir - atlas.rivers[0].points[7].dir).normalize();
+    let north = join.dir.cross(along).normalize();
+    let count = 7;
+    let mut level = f64::MAX;
+    let floor = f64::from(join.level_m);
+    let points: Vec<RiverPoint> = (0..count)
+        .map(|k| {
+            let back = (count - 1 - k) as f64 * 1500.0 / r;
+            let dir = (join.dir + north * back).normalize();
+            level = level.min(atlas.elevation_m(dir) - CONFLUENCE_INCISION_M);
+            let level_m = if k == count - 1 {
+                floor
+            } else {
+                level.max(floor)
+            };
+            RiverPoint {
+                dir,
+                level_m: level_m as f32,
+                discharge_m3_s: 56.25,
+                width_m: 30.0,
+                depth_m: 4.0,
+            }
+        })
+        .collect();
+    atlas.rivers.push(River { points });
+    list_river_cells(&mut atlas, params);
+    (Arc::new(atlas), join.dir)
+}
+
+/// A sampler over [`confluence_atlas`] with the default terrain but `confluence_blend_m`.
+fn confluence_sampler(blend_m: f64) -> (PlanetSampler, DVec3) {
+    let mut params = test_params();
+    params.terrain.confluence_blend_m = blend_m;
+    let (atlas, join) = confluence_atlas(&params);
+    (PlanetSampler::new(SEED, &params, BASE_VOXEL_M, atlas), join)
+}
+
+/// Directions on a square grid of `half` steps either way of `step_m` metres around `centre`.
+fn grid_around(centre: DVec3, radius_m: f64, half: i32, step_m: f64) -> Vec<DVec3> {
+    let east = DVec3::Y.cross(centre).normalize();
+    let north = centre.cross(east);
+    let mut out = Vec::new();
+    for j in -half..=half {
+        for i in -half..=half {
+            let (x, y) = (f64::from(i) * step_m, f64::from(j) * step_m);
+            out.push((centre + (east * x + north * y) / radius_m).normalize());
+        }
+    }
+    out
+}
+
+/// Where a tributary meets its river the carves join by a smooth minimum (D52): against the
+/// hard minimum (`confluence_blend_m` 0) the ground only goes down, by at most a quarter of the
+/// width, only on dry ground (never under the water level of the river there plus the
+/// freeboard), and the spur between the valleys is rounded (its sharpest bend, the largest
+/// second difference over the nodes lowered by a tenth of the most, drops by 15 %). At the
+/// defaults and both range ends.
+#[test]
+fn confluences_join_by_a_smooth_minimum() {
+    let (hard, join) = confluence_sampler(0.0);
+    // Level 0 nodes on a square of 301 by 301 around the join.
+    let half = 150i32;
+    let n = (2 * half + 1) as usize;
+    let cells = hard.level_octaves(0).2;
+    let (face, x, y) = locate(join);
+    let g = |v: f64| {
+        ((grid_from_gnomonic(v, map_inv_denominator(v)) + 1.0) * 0.5 * f64::from(cells)).round()
+            as i32
+    };
+    let (i0, j0) = (g(x), g(y));
+    let nodes: Vec<(i32, i32)> = (-half..=half)
+        .flat_map(|j| (-half..=half).map(move |i| (i0 + i, j0 + j)))
+        .collect();
+    let node_dir = |i: i32, j: i32| {
+        let a = |k: i32| gnomonic_from_grid(f64::from(2 * k - cells) / f64::from(cells));
+        node_direction_from(face, a(i), a(j))
+    };
+    let hard_h: Vec<f64> = nodes
+        .iter()
+        .map(|&(i, j)| hard.node_height_m(0, face, i, j))
+        .collect();
+    let range = TerrainParams::CONFLUENCE_BLEND_RANGE_M;
+    let default = TerrainParams::default().confluence_blend_m;
+    for blend in [*range.start(), default, *range.end()] {
+        let (s, _) = confluence_sampler(blend);
+        let h: Vec<f64> = nodes
+            .iter()
+            .map(|&(i, j)| s.node_height_m(0, face, i, j))
+            .collect();
+        let (mut lowered, mut deepest) = (0usize, 0.0f64);
+        for (k, (&a, &b)) in hard_h.iter().zip(&h).enumerate() {
+            let down = a - b;
+            assert!(
+                down >= 0.0 && down <= 0.25 * blend + 1e-9,
+                "blend {blend}: lowered by {down} m"
+            );
+            if down > 0.0 {
+                lowered += 1;
+                deepest = deepest.max(down);
+                let (i, j) = nodes[k];
+                if let Some(w) = s.river_at(node_dir(i, j)) {
+                    assert!(
+                        b >= w.surface_m + crate::rivers::FREEBOARD_M - 1e-6,
+                        "blend {blend}: ground {b} lowered under the water at {}",
+                        w.surface_m
+                    );
+                }
+            }
+        }
+        // Largest second difference along the rows and columns over the nodes the join lowers by a tenth of the most or more (the spur).
+        let sharpest = |v: &[f64]| {
+            let mut worst = 0.0f64;
+            for j in 1..n - 1 {
+                for i in 1..n - 1 {
+                    let c = j * n + i;
+                    if hard_h[c] - h[c] <= 0.1 * deepest {
+                        continue;
+                    }
+                    let dx = v[c - 1] - 2.0 * v[c] + v[c + 1];
+                    let dy = v[c - n] - 2.0 * v[c] + v[c + n];
+                    worst = worst.max(dx.abs()).max(dy.abs());
+                }
+            }
+            worst
+        };
+        let (before, after) = (sharpest(&hard_h), sharpest(&h));
+        println!(
+            "blend {blend} m: {lowered} of {} nodes lowered, deepest {deepest:.2} m, sharpest bend over them {before:.3} m to {after:.3} m",
+            h.len()
+        );
+        if blend == 0.0 {
+            assert_eq!(lowered, 0);
+        } else {
+            assert!(lowered > 100, "blend {blend}: only {lowered} nodes lowered");
+            assert!(deepest > 1.0, "blend {blend}: deepest {deepest}");
+            assert!(
+                after < 0.85 * before,
+                "blend {blend}: the spur's crease stays: {before} to {after}"
+            );
+        }
+    }
+}
+
+/// Around the confluence the full height at level `L` against level `L - 1` stays under
+/// `level_gap_m(L)` plus a quarter voxel (the rule of
+/// `level_heights_differ_by_less_than_the_level_gap`): the join's smooth minimum moves with the
+/// cuts it joins, and the noise both share cancels in their difference.
+#[test]
+fn the_confluence_keeps_the_level_gap() {
+    let (s, join) = confluence_sampler(TerrainParams::default().confluence_blend_m);
+    let dirs = grid_around(join, s.radius_m(), 40, 15.0);
+    for level in 1..=6u8 {
+        let gap = s.level_gap_m(level);
+        let allowed = gap + 0.25 * s.base_voxel_size_m() * f64::from(1u32 << level);
+        let worst = dirs
+            .iter()
+            .map(|&d| (s.grid_height_m(level, d) - s.grid_height_m(level - 1, d)).abs())
+            .fold(0.0f64, f64::max);
+        println!("level {level}: worst {worst:.2} m, gap {gap:.2} m");
+        assert!(
+            worst < allowed,
+            "level {level}: {worst} m against {allowed} m"
+        );
+    }
+}
+
+/// The confluence's carve is the same for any thread count and order.
+#[test]
+fn the_confluence_carve_is_the_same_for_any_thread_count() {
+    let (reference, join) = confluence_sampler(TerrainParams::default().confluence_blend_m);
+    let points = grid_around(join, reference.radius_m(), 30, 20.0);
+    let single: Vec<u64> = points
+        .iter()
+        .map(|d| reference.grid_height_m(0, *d).to_bits())
+        .collect();
+    for threads in [2usize, 7] {
+        let (s, _) = confluence_sampler(TerrainParams::default().confluence_blend_m);
         let mut out = vec![0u64; points.len()];
         std::thread::scope(|scope| {
             for (t, chunk) in out.chunks_mut(points.len().div_ceil(threads)).enumerate() {
@@ -3488,4 +3922,33 @@ fn patch_wavelength_ends_keep_fills_equal_to_samples() {
         }
         assert!(checked > 0, "no moderate slope found");
     }
+}
+
+/// The early out of `may_fall` on a segment's own drop never hides a segment whose level curve
+/// reaches the cascade slope (D52).
+#[test]
+fn the_fall_early_out_agrees_with_the_level_curve() {
+    let shape = RiverShape::new(SEED, &PlanetParams::default());
+    let (mut early, mut falls) = (0, 0);
+    let mut h = 0x000F_A115_u64;
+    for river in 0..400 {
+        let start = DVec3::new(0.3, 0.5, 0.8 + 0.001 * f64::from(river)).normalize();
+        let mut points = straight_river(start, 12, 20.0);
+        let mut level = 800.0f32;
+        for p in &mut points {
+            h = splitmix64(h);
+            // Drops from flat to a cliff: up to 0.2 of the 1.84 km spacing, often tiny.
+            let share = (h >> 11) as f32 / (1u64 << 53) as f32;
+            level -= 370.0 * share * share * share * share;
+            p.level_m = level;
+        }
+        for from in 0..points.len() - 1 {
+            let exact = shape.may_fall_from_the_curve(&points, from);
+            let fast = shape.may_fall(&points, from);
+            assert_eq!(fast, exact, "river {river} segment {from}");
+            falls += usize::from(exact);
+            early += usize::from(!exact);
+        }
+    }
+    assert!(falls > 100 && early > 100, "{falls} falls, {early} without");
 }

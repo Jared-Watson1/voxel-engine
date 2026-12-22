@@ -525,6 +525,12 @@ pub struct TerrainParams {
     /// cubic metres per second), above which a reach under the cascade slope is braided (D53).
     /// Design default 0.0125. Range [`TerrainParams::BRAID_COEFFICIENT_RANGE`].
     pub braid_slope_coefficient: f64,
+    /// Slope from which a cascade's sills merge into waterfalls (D52, D53): from `cascade_slope`
+    /// the sills give way smoothly to fewer, larger steps that take the drop of four sills each
+    /// over a near vertical riser, with a plunge pool scoured below; at this slope and above
+    /// every step is a fall. Design default 0.08. Range [`TerrainParams::WATERFALL_SLOPE_RANGE`];
+    /// must exceed `cascade_slope`.
+    pub waterfall_slope: f64,
     /// Spacing of the sills of a cascade in river widths (D53). Design default 5.0. Range
     /// [`TerrainParams::CASCADE_STEP_RANGE_WIDTHS`].
     pub cascade_step_widths: f64,
@@ -551,6 +557,13 @@ pub struct TerrainParams {
     /// build into a braid plain, so narrower reaches over the braiding slope meander. Design
     /// default 20.0 (scaled with the radius). Range [`TerrainParams::BRAID_MIN_WIDTH_RANGE_M`].
     pub braid_min_width_m: f64,
+    /// Width in metres of the smooth minimum that joins the carves of two rivers where their
+    /// valleys meet (D52): the spur between a tributary and the river it joins is rounded by at
+    /// most a quarter of this instead of ending in a sharp crease, and never lowered under the
+    /// higher of the two water levels plus the freeboard, so no new water shows outside the
+    /// corridors. 0 gives the hard minimum. Design default 16.0 (scaled with the square root of
+    /// the radius). Range [`TerrainParams::CONFLUENCE_BLEND_RANGE_M`].
+    pub confluence_blend_m: f64,
     /// Bank asymmetry of a bend (0 straight, 1 a bend of four widths radius, D50) from which the
     /// inside of a meander is a sand point bar and the outside a cut bank that keeps the land
     /// cover down to the water (D57). Design default 0.3. Range [`TerrainParams::UNIT_RANGE`].
@@ -1019,11 +1032,13 @@ impl Default for TerrainParams {
             cascade_slope: 0.04,
             riffle_slope: 0.02,
             braid_slope_coefficient: 0.0125,
+            waterfall_slope: 0.08,
             cascade_step_widths: 5.0,
             river_min_depth_m: 0.6,
             valley_side_slope: 0.35,
             valley_reach_max_m: 600.0,
             braid_min_width_m: 20.0,
+            confluence_blend_m: 16.0,
             point_bar_bend: 0.3,
             erosion_amplitude_m: 80.0,
             erosion_wavelength_m: 1600.0,
@@ -1102,6 +1117,8 @@ impl TerrainParams {
     pub const BRAID_COEFFICIENT_RANGE: RangeInclusive<f64> = 0.001..=0.1;
     /// Supported range of `river_min_depth_m`.
     pub const RIVER_MIN_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=5.0;
+    /// Supported range of `waterfall_slope`.
+    pub const WATERFALL_SLOPE_RANGE: RangeInclusive<f64> = 0.02..=0.6;
     /// Supported range of `cascade_step_widths`.
     pub const CASCADE_STEP_RANGE_WIDTHS: RangeInclusive<f64> = 1.0..=30.0;
     /// Supported range of `valley_side_slope`.
@@ -1110,6 +1127,8 @@ impl TerrainParams {
     pub const VALLEY_REACH_RANGE_M: RangeInclusive<f64> = 10.0..=5000.0;
     /// Supported range of `braid_min_width_m`.
     pub const BRAID_MIN_WIDTH_RANGE_M: RangeInclusive<f64> = 1.0..=2000.0;
+    /// Supported range of `confluence_blend_m`.
+    pub const CONFLUENCE_BLEND_RANGE_M: RangeInclusive<f64> = 0.0..=100.0;
     /// Supported range of `erosion_amplitude_m`.
     pub const EROSION_AMPLITUDE_RANGE_M: RangeInclusive<f64> = 0.0..=1000.0;
     /// Supported range of `erosion_wavelength_m`.
@@ -1313,6 +1332,19 @@ impl TerrainParams {
             &Self::BRAID_COEFFICIENT_RANGE,
         )?;
         check(
+            "terrain.waterfall_slope",
+            self.waterfall_slope,
+            &Self::WATERFALL_SLOPE_RANGE,
+        )?;
+        if self.waterfall_slope <= self.cascade_slope {
+            return Err(ConfigError::OutOfRange {
+                field: "terrain.waterfall_slope (over cascade_slope)",
+                value: self.waterfall_slope,
+                min: self.cascade_slope,
+                max: *Self::WATERFALL_SLOPE_RANGE.end(),
+            });
+        }
+        check(
             "terrain.cascade_step_widths",
             self.cascade_step_widths,
             &Self::CASCADE_STEP_RANGE_WIDTHS,
@@ -1336,6 +1368,11 @@ impl TerrainParams {
             "terrain.braid_min_width_m",
             self.braid_min_width_m,
             &Self::BRAID_MIN_WIDTH_RANGE_M,
+        )?;
+        check(
+            "terrain.confluence_blend_m",
+            self.confluence_blend_m,
+            &Self::CONFLUENCE_BLEND_RANGE_M,
         )?;
         check(
             "terrain.point_bar_bend",
@@ -1450,6 +1487,10 @@ impl PlanetParams {
         t.braid_min_width_m = clamp(
             t.braid_min_width_m * ratio,
             &TerrainParams::BRAID_MIN_WIDTH_RANGE_M,
+        );
+        t.confluence_blend_m = clamp(
+            t.confluence_blend_m * height,
+            &TerrainParams::CONFLUENCE_BLEND_RANGE_M,
         );
         // Heights above the drainage follow the relief and the river depth (D58).
         t.riparian_height_m = clamp(
@@ -2027,6 +2068,23 @@ mod tests {
         Ok(p)
     }
 
+    /// `waterfall_slope` parses at both ends of its range over a cascade slope under it, and
+    /// is refused at or under the cascade slope.
+    #[test]
+    fn waterfall_slope_range_and_order() {
+        let range = TerrainParams::WATERFALL_SLOPE_RANGE;
+        for v in [*range.start(), *range.end()] {
+            let cascade = 0.5 * v;
+            let riffle = (0.5 * cascade).min(0.1);
+            let p = planet(&format!(
+                "(terrain: (waterfall_slope: {v:?}, cascade_slope: {cascade:?}, riffle_slope: {riffle:?}))"
+            ))
+            .unwrap_or_else(|e| panic!("waterfall_slope = {v}: {e}"));
+            assert_eq!(p.terrain.waterfall_slope, v);
+        }
+        assert!(planet("(terrain: (waterfall_slope: 0.04, cascade_slope: 0.04))").is_err());
+    }
+
     #[test]
     fn design_defaults() {
         let c = WorldConfig::default();
@@ -2451,6 +2509,10 @@ mod tests {
             ("valley_side_slope", TerrainParams::VALLEY_SIDE_SLOPE_RANGE),
             ("valley_reach_max_m", TerrainParams::VALLEY_REACH_RANGE_M),
             ("braid_min_width_m", TerrainParams::BRAID_MIN_WIDTH_RANGE_M),
+            (
+                "confluence_blend_m",
+                TerrainParams::CONFLUENCE_BLEND_RANGE_M,
+            ),
             ("point_bar_bend", TerrainParams::UNIT_RANGE),
             (
                 "cascade_step_widths",
