@@ -971,6 +971,7 @@ struct Footprint {
 /// One river segment's centreline prepared for the nodes of a tile.
 struct CarveSegment {
     line: Arc<Centreline>,
+    river: u32,
     /// The pieces that can be nearest to a node of the query box and whose valley box reaches
     /// it, in increasing order: the nearest piece of any node there that lies in the valley is
     /// among them, so the carve is the same as over every piece.
@@ -1033,6 +1034,7 @@ impl CarveSegment {
         }
         Some(Self {
             line,
+            river: bounds.river,
             kept,
             count: kept_count,
             lo,
@@ -1063,6 +1065,8 @@ impl CarveSegment {
 /// Bounds of one segment's carve that a node reads before finding its distance to the curve.
 #[derive(Debug, Clone, Copy)]
 struct SegmentBounds {
+    /// Index of the segment's river in the atlas, which the confluence join tells apart.
+    river: u32,
     level_lo_m: f64,
     valley_half_m: f64,
     shift_m: f64,
@@ -2684,6 +2688,7 @@ impl PlanetSampler {
             // is under the segment's fall; the bound takes the fall again below the lower end.
             let (level_a, level_b) = (f64::from(a.level_m), f64::from(b.level_m));
             let bounds = SegmentBounds {
+                river: s.river,
                 level_lo_m: level_a.min(level_b) - (level_a - level_b).abs(),
                 valley_half_m,
                 shift_m: BANK_SHARE * 0.5 * widest * shape.width_gain_max(),
@@ -2751,7 +2756,9 @@ impl PlanetSampler {
     /// under the fill target towards it by at most the river's depth ([`Profile`]); the deepest
     /// cut over the segments wins, and the largest fill applies only where nothing cuts, so a
     /// carve beats a fill where valleys meet and a segment that leaves the node as it is (its
-    /// band reaches far beyond its valley) never undoes another's bank. Each weight
+    /// band reaches far beyond its valley) never undoes another's bank. Where two rivers both
+    /// cut the dry ground (the spur between a tributary and the river it joins) their cuts join
+    /// by a smooth minimum ([`ConfluenceCuts`]) instead of meeting in a crease. Each weight
     /// falls over a band beyond the floodplain that widens with the height it bridges (the noise
     /// for the fade, the change for the carve, [`Profile::weight`]), so the valley floor meets
     /// the natural ground at most at the side slope however narrow the river. Segments that
@@ -2801,10 +2808,12 @@ impl PlanetSampler {
         };
         let (mut cut, mut fill) = (0.0f64, 0.0f64);
         let mut nearest: Option<Profile> = None;
+        let mut join = ConfluenceCuts::default();
         let mut add = |p: Profile| {
             let delta = weighted(p);
             cut = cut.min(delta);
             fill = fill.max(delta);
+            join.add(p.river, delta, p.level_m);
             // A tie keeps the first, and the segments come in a fixed order.
             if p.across_m.abs() < p.floodplain_m
                 && p.half_width_m >= spacing
@@ -2823,7 +2832,8 @@ impl PlanetSampler {
         }
         // The deepest cut wins over every fill: the largest fill gives way over the first
         // `FILL_YIELD_M` of cut, so the result stays continuous where a cut starts.
-        let height = h + cut + fill * smoothstep(1.0 + cut / FILL_YIELD_M);
+        let hard = h + cut + fill * smoothstep(1.0 + cut / FILL_YIELD_M);
+        let height = hard - join.extra_cut_m(shape.confluence_blend_m, hard);
         let code = nearest.map_or(RiverCode::NONE, |p| self.river_code(&p, height));
         (height, code)
     }
@@ -2931,6 +2941,7 @@ impl PlanetSampler {
             bank: reach.bank,
             level_m: level,
             class: segment.line.class_of(&reach),
+            river: segment.river,
         })
     }
 
@@ -3427,6 +3438,18 @@ impl PlanetSampler {
         (node, plain.heights[k])
     }
 
+    /// The height of node `(i, j)` of `face` at `level`, from the tile cache.
+    #[cfg(test)]
+    pub(crate) fn node_height_m(&self, level: u8, face: CubeFace, i: i32, j: i32) -> f64 {
+        let lv = self.level(level);
+        let tile = self.tile(
+            &lv,
+            Self::tile_key(&lv, face, i, j),
+            &mut CarveMemo::default(),
+        );
+        tile.heights[(j.rem_euclid(TILE) * TILE + i.rem_euclid(TILE)) as usize]
+    }
+
     /// The level's node spacing and whether it carves rivers.
     #[cfg(test)]
     pub(crate) fn level_carve(&self, level: u8) -> (f64, bool, u8) {
@@ -3557,6 +3580,93 @@ impl RiverCode {
     }
 }
 
+/// The deepest cut of each of the two rivers that cut a node deepest, for the smooth join of
+/// their carves where two valleys meet (D52). Each river's cut is the minimum over its own
+/// segments (the hard minimum, since consecutive segments of one river agree at their joint);
+/// the two are the smallest and second smallest of those minima, ties broken by the river index,
+/// so the result does not depend on the order the segments come in.
+#[derive(Debug, Clone, Copy)]
+struct ConfluenceCuts {
+    /// `(cut, river, level)` with `first.0 <= second.0`; a cut of 0 is no entry.
+    first: (f64, u32, f64),
+    second: (f64, u32, f64),
+}
+
+impl Default for ConfluenceCuts {
+    fn default() -> Self {
+        Self {
+            first: (0.0, u32::MAX, f64::MIN),
+            second: (0.0, u32::MAX, f64::MIN),
+        }
+    }
+}
+
+impl ConfluenceCuts {
+    /// Adds the change `delta_m` of a profile of river `river` whose water level is `level_m`;
+    /// only cuts (negative changes) count.
+    #[inline(always)]
+    fn add(&mut self, river: u32, delta_m: f64, level_m: f64) {
+        if delta_m >= 0.0 {
+            return;
+        }
+        let entry = (delta_m, river, level_m);
+        let before = |a: (f64, u32, f64), b: (f64, u32, f64)| {
+            a.0 < b.0 || (a.0 == b.0 && (a.1 < b.1 || (a.1 == b.1 && a.2 > b.2)))
+        };
+        if river == self.first.1 {
+            if before(entry, self.first) {
+                self.first = entry;
+            }
+        } else if river == self.second.1 {
+            if before(entry, self.second) {
+                self.second = entry;
+                if before(self.second, self.first) {
+                    std::mem::swap(&mut self.first, &mut self.second);
+                }
+            }
+        } else if self.first.1 == u32::MAX || before(entry, self.first) {
+            self.second = self.first;
+            self.first = entry;
+        } else if self.second.1 == u32::MAX || before(entry, self.second) {
+            self.second = entry;
+        }
+    }
+
+    /// How much deeper than the hard minimum the polynomial smooth minimum of width `blend_m`
+    /// cuts a node whose hard height is `hard_m` (Quilez, "smooth minimum"):
+    /// `k / 4 max(1 - |a - b| / k, 0)^2` for the two rivers' cuts `a` and `b`. The width `k` is a
+    /// C1 soft minimum of `blend_m`, the shallower of the two cuts (so the join fades out
+    /// continuously where either river's carve ends) and four times the height above the higher
+    /// of the two water levels plus the freeboard (so the join only rounds dry ground, the spur
+    /// between the valleys, and never opens water outside the corridors or deepens a channel).
+    /// At most `blend_m / 4`. Continuous except where a third river's cut overtakes the second's
+    /// at a different water level.
+    #[inline(always)]
+    fn extra_cut_m(&self, blend_m: f64, hard_m: f64) -> f64 {
+        if self.second.1 == u32::MAX {
+            return 0.0;
+        }
+        let room = hard_m - (self.first.2.max(self.second.2) + FREEBOARD_M);
+        if blend_m <= 0.0 || room <= 0.0 {
+            return 0.0;
+        }
+        // `b m(a / b)` with `m(x) = x - x^2 / 4` under 2 and 1 above is a C1 minimum of `a` and
+        // `b` never over either, so the width meets its limits without a kink where one takes
+        // over from another.
+        let soft_min = |a: f64, b: f64| {
+            let x = a / b;
+            if x < 2.0 { b * (x - 0.25 * x * x) } else { b }
+        };
+        let k = soft_min(-self.second.0, blend_m);
+        let k = soft_min(4.0 * room, k);
+        let gap = self.second.0 - self.first.0;
+        if gap >= k {
+            return 0.0;
+        }
+        0.25 * (k - gap) * (k - gap) / k
+    }
+}
+
 /// One segment's carve at a node: ground above `target` is lowered to it, ground under
 /// `fill_target` (never above `target`) raised towards it by at most `cap`, both by the weight
 /// [`Profile::weight`] of the height changed.
@@ -3581,6 +3691,8 @@ struct Profile {
     bank: f64,
     level_m: f64,
     class: ReachClass,
+    /// Index of the river in the atlas.
+    river: u32,
 }
 
 impl Default for Profile {
@@ -3598,6 +3710,7 @@ impl Default for Profile {
             bank: 0.0,
             level_m: 0.0,
             class: ReachClass::Meandering,
+            river: 0,
         }
     }
 }

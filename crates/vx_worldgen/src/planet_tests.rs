@@ -1910,6 +1910,7 @@ fn inside_bend_crease(s: &PlanetSampler) -> (f64, f64, usize) {
             let pad = DVec3::splat(400.0 / r);
             // Bounds that never stop the search short of the curve.
             let reach_all = SegmentBounds {
+                river: 0,
                 level_lo_m: -1.0e6,
                 valley_half_m: 1.0e5,
                 shift_m: 0.0,
@@ -2777,6 +2778,216 @@ fn the_carve_is_the_same_for_any_thread_count() {
         .collect();
     for threads in [2usize, 7] {
         let s = river_sampler();
+        let mut out = vec![0u64; points.len()];
+        std::thread::scope(|scope| {
+            for (t, chunk) in out.chunks_mut(points.len().div_ceil(threads)).enumerate() {
+                let (s, points) = (&s, &points);
+                scope.spawn(move || {
+                    let base = t * points.len().div_ceil(threads);
+                    for (i, slot) in chunk.iter_mut().enumerate().rev() {
+                        *slot = s.grid_height_m(0, points[base + i]).to_bits();
+                    }
+                });
+            }
+        });
+        assert_eq!(out, single, "{threads} threads");
+    }
+}
+
+/// The placeholder atlas with the hand made river of [`river_atlas`] (index 0) lowered by
+/// [`CONFLUENCE_INCISION_M`] and a tributary (index 1) of seven points 1.5 km apart that comes
+/// in from the north of the main river at a right angle and ends on its ninth point, as an atlas
+/// river ends at a confluence. The tributary's level is its atlas elevation less the same
+/// incision made non increasing, never under the main river's level at the join, where it ends,
+/// so both valleys are cut well into the placeholder's plain and the spur between them stands
+/// above the water. Returns the atlas and the join's direction.
+const CONFLUENCE_INCISION_M: f64 = 15.0;
+
+fn confluence_atlas(params: &PlanetParams) -> (Arc<PlanetAtlas>, DVec3) {
+    let main = river_atlas(params);
+    let mut atlas = (*main).clone();
+    for p in &mut atlas.rivers[0].points {
+        p.level_m -= CONFLUENCE_INCISION_M as f32;
+    }
+    let join = atlas.rivers[0].points[8];
+    let r = params.radius_m();
+    let along = (atlas.rivers[0].points[9].dir - atlas.rivers[0].points[7].dir).normalize();
+    let north = join.dir.cross(along).normalize();
+    let count = 7;
+    let mut level = f64::MAX;
+    let floor = f64::from(join.level_m);
+    let points: Vec<RiverPoint> = (0..count)
+        .map(|k| {
+            let back = (count - 1 - k) as f64 * 1500.0 / r;
+            let dir = (join.dir + north * back).normalize();
+            level = level.min(atlas.elevation_m(dir) - CONFLUENCE_INCISION_M);
+            let level_m = if k == count - 1 {
+                floor
+            } else {
+                level.max(floor)
+            };
+            RiverPoint {
+                dir,
+                level_m: level_m as f32,
+                discharge_m3_s: 56.25,
+                width_m: 30.0,
+                depth_m: 4.0,
+            }
+        })
+        .collect();
+    atlas.rivers.push(River { points });
+    list_river_cells(&mut atlas, params);
+    (Arc::new(atlas), join.dir)
+}
+
+/// A sampler over [`confluence_atlas`] with the default terrain but `confluence_blend_m`.
+fn confluence_sampler(blend_m: f64) -> (PlanetSampler, DVec3) {
+    let mut params = test_params();
+    params.terrain.confluence_blend_m = blend_m;
+    let (atlas, join) = confluence_atlas(&params);
+    (PlanetSampler::new(SEED, &params, BASE_VOXEL_M, atlas), join)
+}
+
+/// Directions on a square grid of `half` steps either way of `step_m` metres around `centre`.
+fn grid_around(centre: DVec3, radius_m: f64, half: i32, step_m: f64) -> Vec<DVec3> {
+    let east = DVec3::Y.cross(centre).normalize();
+    let north = centre.cross(east);
+    let mut out = Vec::new();
+    for j in -half..=half {
+        for i in -half..=half {
+            let (x, y) = (f64::from(i) * step_m, f64::from(j) * step_m);
+            out.push((centre + (east * x + north * y) / radius_m).normalize());
+        }
+    }
+    out
+}
+
+/// Where a tributary meets its river the carves join by a smooth minimum (D52): against the
+/// hard minimum (`confluence_blend_m` 0) the ground only goes down, by at most a quarter of the
+/// width, only on dry ground (never under the water level of the river there plus the
+/// freeboard), and the spur between the valleys is rounded (its sharpest bend, the largest
+/// second difference over the nodes lowered by a tenth of the most, drops by 15 %). At the
+/// defaults and both range ends.
+#[test]
+fn confluences_join_by_a_smooth_minimum() {
+    let (hard, join) = confluence_sampler(0.0);
+    // Level 0 nodes on a square of 301 by 301 around the join.
+    let half = 150i32;
+    let n = (2 * half + 1) as usize;
+    let cells = hard.level_octaves(0).2;
+    let (face, x, y) = locate(join);
+    let g = |v: f64| {
+        ((grid_from_gnomonic(v, map_inv_denominator(v)) + 1.0) * 0.5 * f64::from(cells)).round()
+            as i32
+    };
+    let (i0, j0) = (g(x), g(y));
+    let nodes: Vec<(i32, i32)> = (-half..=half)
+        .flat_map(|j| (-half..=half).map(move |i| (i0 + i, j0 + j)))
+        .collect();
+    let node_dir = |i: i32, j: i32| {
+        let a = |k: i32| gnomonic_from_grid(f64::from(2 * k - cells) / f64::from(cells));
+        node_direction_from(face, a(i), a(j))
+    };
+    let hard_h: Vec<f64> = nodes
+        .iter()
+        .map(|&(i, j)| hard.node_height_m(0, face, i, j))
+        .collect();
+    let range = TerrainParams::CONFLUENCE_BLEND_RANGE_M;
+    let default = TerrainParams::default().confluence_blend_m;
+    for blend in [*range.start(), default, *range.end()] {
+        let (s, _) = confluence_sampler(blend);
+        let h: Vec<f64> = nodes
+            .iter()
+            .map(|&(i, j)| s.node_height_m(0, face, i, j))
+            .collect();
+        let (mut lowered, mut deepest) = (0usize, 0.0f64);
+        for (k, (&a, &b)) in hard_h.iter().zip(&h).enumerate() {
+            let down = a - b;
+            assert!(
+                down >= 0.0 && down <= 0.25 * blend + 1e-9,
+                "blend {blend}: lowered by {down} m"
+            );
+            if down > 0.0 {
+                lowered += 1;
+                deepest = deepest.max(down);
+                let (i, j) = nodes[k];
+                if let Some(w) = s.river_at(node_dir(i, j)) {
+                    assert!(
+                        b >= w.surface_m + crate::rivers::FREEBOARD_M - 1e-6,
+                        "blend {blend}: ground {b} lowered under the water at {}",
+                        w.surface_m
+                    );
+                }
+            }
+        }
+        // Largest second difference along the rows and columns over the nodes the join lowers by a tenth of the most or more (the spur).
+        let sharpest = |v: &[f64]| {
+            let mut worst = 0.0f64;
+            for j in 1..n - 1 {
+                for i in 1..n - 1 {
+                    let c = j * n + i;
+                    if hard_h[c] - h[c] <= 0.1 * deepest {
+                        continue;
+                    }
+                    let dx = v[c - 1] - 2.0 * v[c] + v[c + 1];
+                    let dy = v[c - n] - 2.0 * v[c] + v[c + n];
+                    worst = worst.max(dx.abs()).max(dy.abs());
+                }
+            }
+            worst
+        };
+        let (before, after) = (sharpest(&hard_h), sharpest(&h));
+        println!(
+            "blend {blend} m: {lowered} of {} nodes lowered, deepest {deepest:.2} m, sharpest bend over them {before:.3} m to {after:.3} m",
+            h.len()
+        );
+        if blend == 0.0 {
+            assert_eq!(lowered, 0);
+        } else {
+            assert!(lowered > 100, "blend {blend}: only {lowered} nodes lowered");
+            assert!(deepest > 1.0, "blend {blend}: deepest {deepest}");
+            assert!(
+                after < 0.85 * before,
+                "blend {blend}: the spur's crease stays: {before} to {after}"
+            );
+        }
+    }
+}
+
+/// Around the confluence the full height at level `L` against level `L - 1` stays under
+/// `level_gap_m(L)` plus a quarter voxel (the rule of
+/// `level_heights_differ_by_less_than_the_level_gap`): the join's smooth minimum moves with the
+/// cuts it joins, and the noise both share cancels in their difference.
+#[test]
+fn the_confluence_keeps_the_level_gap() {
+    let (s, join) = confluence_sampler(TerrainParams::default().confluence_blend_m);
+    let dirs = grid_around(join, s.radius_m(), 40, 15.0);
+    for level in 1..=6u8 {
+        let gap = s.level_gap_m(level);
+        let allowed = gap + 0.25 * s.base_voxel_size_m() * f64::from(1u32 << level);
+        let worst = dirs
+            .iter()
+            .map(|&d| (s.grid_height_m(level, d) - s.grid_height_m(level - 1, d)).abs())
+            .fold(0.0f64, f64::max);
+        println!("level {level}: worst {worst:.2} m, gap {gap:.2} m");
+        assert!(
+            worst < allowed,
+            "level {level}: {worst} m against {allowed} m"
+        );
+    }
+}
+
+/// The confluence's carve is the same for any thread count and order.
+#[test]
+fn the_confluence_carve_is_the_same_for_any_thread_count() {
+    let (reference, join) = confluence_sampler(TerrainParams::default().confluence_blend_m);
+    let points = grid_around(join, reference.radius_m(), 30, 20.0);
+    let single: Vec<u64> = points
+        .iter()
+        .map(|d| reference.grid_height_m(0, *d).to_bits())
+        .collect();
+    for threads in [2usize, 7] {
+        let (s, _) = confluence_sampler(TerrainParams::default().confluence_blend_m);
         let mut out = vec![0u64; points.len()];
         std::thread::scope(|scope| {
             for (t, chunk) in out.chunks_mut(points.len().div_ceil(threads)).enumerate() {

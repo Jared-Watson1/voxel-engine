@@ -114,6 +114,8 @@ pub(crate) struct RiverShape {
     pub(crate) side_slope: f64,
     /// Widest band in metres (`TerrainParams::valley_reach_max_m`).
     band_max_m: f64,
+    /// Width of the smooth minimum joining two rivers' carves (`TerrainParams::confluence_blend_m`).
+    pub(crate) confluence_blend_m: f64,
 }
 
 impl RiverShape {
@@ -139,6 +141,7 @@ impl RiverShape {
             min_depth_m: t.river_min_depth_m,
             side_slope: t.valley_side_slope,
             band_max_m: t.valley_reach_max_m,
+            confluence_blend_m: t.confluence_blend_m,
         }
     }
 

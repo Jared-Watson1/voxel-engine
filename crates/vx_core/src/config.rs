@@ -531,6 +531,13 @@ pub struct TerrainParams {
     /// build into a braid plain, so narrower reaches over the braiding slope meander. Design
     /// default 20.0 (scaled with the radius). Range [`TerrainParams::BRAID_MIN_WIDTH_RANGE_M`].
     pub braid_min_width_m: f64,
+    /// Width in metres of the smooth minimum that joins the carves of two rivers where their
+    /// valleys meet (D52): the spur between a tributary and the river it joins is rounded by at
+    /// most a quarter of this instead of ending in a sharp crease, and never lowered under the
+    /// higher of the two water levels plus the freeboard, so no new water shows outside the
+    /// corridors. 0 gives the hard minimum. Design default 16.0 (scaled with the square root of
+    /// the radius). Range [`TerrainParams::CONFLUENCE_BLEND_RANGE_M`].
+    pub confluence_blend_m: f64,
     /// Bank asymmetry of a bend (0 straight, 1 a bend of four widths radius, D50) from which the
     /// inside of a meander is a sand point bar and the outside a cut bank that keeps the land
     /// cover down to the water (D57). Design default 0.3. Range [`TerrainParams::UNIT_RANGE`].
@@ -1001,6 +1008,7 @@ impl Default for TerrainParams {
             valley_side_slope: 0.35,
             valley_reach_max_m: 600.0,
             braid_min_width_m: 20.0,
+            confluence_blend_m: 16.0,
             point_bar_bend: 0.3,
             erosion_amplitude_m: 80.0,
             erosion_wavelength_m: 1600.0,
@@ -1087,6 +1095,8 @@ impl TerrainParams {
     pub const VALLEY_REACH_RANGE_M: RangeInclusive<f64> = 10.0..=5000.0;
     /// Supported range of `braid_min_width_m`.
     pub const BRAID_MIN_WIDTH_RANGE_M: RangeInclusive<f64> = 1.0..=2000.0;
+    /// Supported range of `confluence_blend_m`.
+    pub const CONFLUENCE_BLEND_RANGE_M: RangeInclusive<f64> = 0.0..=100.0;
     /// Supported range of `erosion_amplitude_m`.
     pub const EROSION_AMPLITUDE_RANGE_M: RangeInclusive<f64> = 0.0..=1000.0;
     /// Supported range of `erosion_wavelength_m`.
@@ -1315,6 +1325,11 @@ impl TerrainParams {
             &Self::BRAID_MIN_WIDTH_RANGE_M,
         )?;
         check(
+            "terrain.confluence_blend_m",
+            self.confluence_blend_m,
+            &Self::CONFLUENCE_BLEND_RANGE_M,
+        )?;
+        check(
             "terrain.point_bar_bend",
             self.point_bar_bend,
             &Self::UNIT_RANGE,
@@ -1427,6 +1442,10 @@ impl PlanetParams {
         t.braid_min_width_m = clamp(
             t.braid_min_width_m * ratio,
             &TerrainParams::BRAID_MIN_WIDTH_RANGE_M,
+        );
+        t.confluence_blend_m = clamp(
+            t.confluence_blend_m * height,
+            &TerrainParams::CONFLUENCE_BLEND_RANGE_M,
         );
         // Heights above the drainage follow the relief and the river depth (D58).
         t.riparian_height_m = clamp(
@@ -2395,6 +2414,10 @@ mod tests {
             ("valley_side_slope", TerrainParams::VALLEY_SIDE_SLOPE_RANGE),
             ("valley_reach_max_m", TerrainParams::VALLEY_REACH_RANGE_M),
             ("braid_min_width_m", TerrainParams::BRAID_MIN_WIDTH_RANGE_M),
+            (
+                "confluence_blend_m",
+                TerrainParams::CONFLUENCE_BLEND_RANGE_M,
+            ),
             ("point_bar_bend", TerrainParams::UNIT_RANGE),
             (
                 "cascade_step_widths",
