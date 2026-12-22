@@ -2494,6 +2494,24 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             phase_angle_rad: 0.0,
             light_blend: 0.5,
         });
+        // The night side from orbit under a full moon: the second light's froxels and its march
+        // in the band at the silhouette (D43, D44).
+        let mut moonlit_orbit = frame_input(
+            600_000.0,
+            1_500_000.0,
+            Vec3::new(0.3, -1.0, 0.2),
+            Vec3::NEG_Y,
+            w,
+            hh,
+        );
+        moonlit_orbit.moon = Some(MoonLight {
+            centre_m: moonlit_orbit.planet.centre_m + Vec3::new(0.3, 1.0, 0.2).normalize() * 3.8e8,
+            radius_m: 1.7e6,
+            albedo: 0.12,
+            illuminance: Vec3::splat(2.2e-5),
+            phase_angle_rad: 0.0,
+            light_blend: 1.0,
+        });
         let scenes = [
             (
                 "ground, half sky",
@@ -2516,6 +2534,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             (
                 "600 km planet from 1,500 km straight down",
                 ring_tests::straight_down(600_000.0, 1_500_000.0, w, hh),
+                Surface::PlainSphere,
+                false,
+            ),
+            (
+                "600 km planet from 1,500 km at night under the moon",
+                moonlit_orbit,
                 Surface::PlainSphere,
                 false,
             ),
