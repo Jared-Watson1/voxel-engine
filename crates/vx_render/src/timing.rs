@@ -36,7 +36,8 @@
 //!   twilight band, D43), `"sky sh"` and `"lighting"`: `Budgets::SKY_AND_LIGHTING_MS` plus
 //!   `Budgets::WATER_MS`, since the lighting pass shades the water (D42) and only an A/B with
 //!   `--no-water` separates the water's share.
-//! - `"bloom"`, `"exposure"`, `"tonemap"`: `Budgets::POST_MS`; with the LUTs, the sky SH and the
+//! - `"bloom"`, `"exposure"`, `"tonemap"` and `"upscale"` (below a render scale of 1, M4.7):
+//!   `Budgets::POST_MS`; with the LUTs, the sky SH and the
 //!   lighting, `Budgets::SKY_AND_POST_MS`.
 //! - `"egui"`, with no budget of its own.
 

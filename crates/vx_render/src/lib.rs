@@ -21,7 +21,9 @@
 //! the Lambert plus GGX material model and the directional sky ambient (D39), the water (D42),
 //! the stars, the moon disc and the moonlight ([`NightView`], [`PreparedStarCatalogue`], D43),
 //! writing a pre-exposed HDR target; bloom, the histogram auto exposure and the PBR Neutral
-//! tonemap into the swapchain ([`ExposureControl`], D41), with egui on top. The mountain shadows
+//! tonemap into the swapchain ([`ExposureControl`], D41), with egui on top. Below a render scale
+//! of 1 ([`Renderer::set_render_scale`], M4.7) every scene pass runs at the scene size, the
+//! tonemap writes a scene sized target and an upscale pass writes the swapchain before egui. The mountain shadows
 //! beyond the cascades (D38, [`Renderer::set_elevation_map`]) are a stretch, not built.
 //!
 //! Frame order, as `FramePasses::encode` records it: the shadow cascades (one compute pass culls
@@ -30,7 +32,8 @@
 //! cascades because its region spans the whole buffer they drew from (D37); the terrain
 //! G-buffer; river depth; the AO prefilter, main and denoise passes; the far shadow (encodes
 //! nothing until D38); the atmosphere LUTs; the sky SH; the water's wave pattern (only when
-//! stale); lighting with the water; bloom; exposure; tonemap; egui. Each pass is timed with
+//! stale); lighting with the water; bloom; exposure; tonemap; the upscale (below a render scale
+//! of 1); egui. Each pass is timed with
 //! timestamp queries at its boundaries when the adapter has them ([`GpuTimings`], with the
 //! budget groups of D46); [`GpuMemory`] counts every GPU resource by budgeted group.
 
@@ -53,6 +56,7 @@ mod shadow;
 mod stars;
 mod terrain;
 mod timing;
+mod upscale;
 mod vegetation;
 mod water;
 
@@ -60,7 +64,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use glam::{Mat4, Vec3};
-use vx_core::{AtmosphereParams, Budgets, LightingParams, PackedVertex};
+use vx_core::{
+    AdapterKind, AtmosphereParams, Budgets, DisplayParams, LightingParams, PackedVertex,
+};
 use winit::window::Window;
 
 pub use capture::CapturedImage;
@@ -385,6 +391,9 @@ impl GpuTimings {
     pub const AO_PASSES: [&'static str; 4] = ["ao depth", "ao", "ao denoise", "ao final"];
     /// Names of the passes that count against [`Budgets::POST_MS`] (D41).
     pub const POST_PASSES: [&'static str; 3] = ["bloom", "exposure", "tonemap"];
+    /// Names of the passes of the render scale (M4.7), counted in [`GpuTimings::post_ms`] with
+    /// [`GpuTimings::POST_PASSES`]: the upscale, which runs only below a scale of 1.
+    pub const UPSCALE_PASSES: [&'static str; 1] = ["upscale"];
     /// Names of the vegetation's own passes (D59): the instance cull. Its draws run inside the
     /// terrain and the cascade passes, so their share of [`Budgets::VEGETATION_MS`] is measured
     /// by the `--no-vegetation` A/B.
@@ -419,9 +428,9 @@ impl GpuTimings {
         self.sum_of(&Self::AO_PASSES)
     }
 
-    /// GPU time of bloom, exposure and the tonemap, the post budget.
+    /// GPU time of bloom, exposure, the tonemap and the upscale, the post budget.
     pub fn post_ms(&self) -> f64 {
-        self.sum_of(&Self::POST_PASSES)
+        self.sum_of(&Self::POST_PASSES) + self.sum_of(&Self::UPSCALE_PASSES)
     }
 
     /// GPU time of the vegetation's instance cull, part of the vegetation budget.
@@ -543,6 +552,9 @@ pub struct GpuMemory {
     /// The bloom chains and the two exposure buffers at the surface size (D41), part of
     /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 6.9 MB at 1920x1080.
     pub post_bytes: usize,
+    /// The scene sized sRGB target the tonemap writes below a render scale of 1 (M4.7), part of
+    /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 4.7 MB at 0.75 of 1920x1080, 0 at a scale of 1.
+    pub upscale_bytes: usize,
     /// The ambient occlusion targets at half the surface size (D40): the view depth mips, the
     /// intermediates and the target the lighting reads, part of
     /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 6.4 MB at 1920x1080.
@@ -579,6 +591,7 @@ impl GpuMemory {
         self.water.total()
             + self.frame_target_bytes
             + self.post_bytes
+            + self.upscale_bytes
             + self.ao_bytes
             + self.ambient_bytes
             + self.shadow_bytes
@@ -618,7 +631,7 @@ pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// pipelines for `atmosphere.wgsl`); `terrain.wgsl` rebuilds the terrain's and the shadow
 /// cascades', which copy its vertex section; every other file rebuilds the pipelines of its own
 /// pass.
-pub const SHADER_FILES: [&str; 16] = [
+pub const SHADER_FILES: [&str; 17] = [
     "terrain.wgsl",
     "terrain_cull.wgsl",
     "atmosphere.wgsl",
@@ -635,6 +648,7 @@ pub const SHADER_FILES: [&str; 16] = [
     "exposure.wgsl",
     "vegetation.wgsl",
     "vegetation_cull.wgsl",
+    "upscale.wgsl",
 ];
 /// Depth clear value for reverse-Z: 0.0 is infinitely far.
 pub const DEPTH_CLEAR: f32 = 0.0;
@@ -747,6 +761,10 @@ pub struct GpuInfo {
     pub present_mode: String,
     /// Format of the swapchain images.
     pub surface_format: String,
+    /// `wgpu::DeviceType` of the adapter, as text.
+    pub device_type: String,
+    /// The adapter's kind, the input of the automatic quality preset (M4.7).
+    pub adapter_kind: AdapterKind,
 }
 
 /// The wgpu device, the surface and every pass of the frame in the order of the module
@@ -765,6 +783,10 @@ pub struct Renderer {
     egui: egui_wgpu::Renderer,
     capture: capture::Capture,
     info: GpuInfo,
+    /// Scene size over window size (M4.7, [`DisplayParams::render_scale`]).
+    render_scale: f64,
+    /// [`DisplayParams::upscale_sharpness`].
+    upscale_sharpness: f32,
 }
 
 impl Renderer {
@@ -870,6 +892,13 @@ impl Renderer {
             backend: format!("{:?}", adapter_info.backend),
             present_mode: format!("{:?}", config.present_mode),
             surface_format: format!("{format:?} (scene {scene_format:?})"),
+            device_type: format!("{:?}", adapter_info.device_type),
+            adapter_kind: match adapter_info.device_type {
+                wgpu::DeviceType::IntegratedGpu => AdapterKind::Integrated,
+                wgpu::DeviceType::DiscreteGpu => AdapterKind::Discrete,
+                wgpu::DeviceType::Cpu => AdapterKind::Software,
+                wgpu::DeviceType::VirtualGpu | wgpu::DeviceType::Other => AdapterKind::Other,
+            },
         };
         tracing::info!(
             "GPU {} on {}, surface {} {}x{}, {}",
@@ -905,6 +934,8 @@ impl Renderer {
             egui,
             capture,
             info,
+            render_scale: 1.0,
+            upscale_sharpness: DisplayParams::default().upscale_sharpness as f32,
         };
         renderer.warn_if_over_budget("startup");
         Ok(renderer)
@@ -920,6 +951,49 @@ impl Renderer {
         (self.config.width, self.config.height)
     }
 
+    /// Width and height in pixels the scene passes render at: the surface size times the render
+    /// scale (M4.7).
+    pub fn scene_size(&self) -> (u32, u32) {
+        self.passes.targets.size
+    }
+
+    /// The render scale in use.
+    pub fn render_scale(&self) -> f64 {
+        self.render_scale
+    }
+
+    /// Renders the scene at `scale` times the surface size, clamped to
+    /// [`DisplayParams::RENDER_SCALE_RANGE`], and upscales it into the surface (M4.7). Recreates
+    /// the screen sized targets when the scene size changes, so a caller adjusting it every frame
+    /// pays an allocation every frame.
+    pub fn set_render_scale(&mut self, scale: f64) {
+        let range = DisplayParams::RENDER_SCALE_RANGE;
+        let scale = if scale.is_finite() {
+            scale.clamp(*range.start(), *range.end())
+        } else {
+            1.0
+        };
+        self.render_scale = scale;
+        self.resize_scene("a render scale change");
+    }
+
+    /// Strength of the upscale's sharpening, 0 to 1 ([`DisplayParams::upscale_sharpness`]).
+    pub fn set_upscale_sharpness(&mut self, sharpness: f64) {
+        self.upscale_sharpness = sharpness.clamp(0.0, 1.0) as f32;
+    }
+
+    fn resize_scene(&mut self, after: &str) {
+        let surface = self.surface_size();
+        let scene = DisplayParams::scene_size(self.render_scale, surface);
+        if scene == surface {
+            self.passes.upscale.release();
+        }
+        if scene != self.passes.targets.size {
+            self.passes.resize(&self.device, scene.0, scene.1);
+            self.warn_if_over_budget(after);
+        }
+    }
+
     /// Reconfigures the surface and recreates the screen sized targets. A zero size is ignored.
     pub fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
@@ -928,8 +1002,7 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        self.passes.resize(&self.device, width, height);
-        self.warn_if_over_budget("a resize");
+        self.resize_scene("a resize");
     }
 
     /// Copies a packed mesh into the pools, writes its chunk table entry and returns its chunk
@@ -1319,8 +1392,28 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
-        self.passes
-            .encode(&self.device, &self.queue, &mut encoder, frame, &scene_view);
+        let surface_size = self.surface_size();
+        let scene_size = self.passes.targets.size;
+        if scene_size == surface_size {
+            self.passes
+                .encode(&self.device, &self.queue, &mut encoder, frame, &scene_view);
+        } else {
+            let scaled = self
+                .passes
+                .upscale
+                .scene_view(&self.device, scene_size)
+                .clone();
+            self.passes
+                .encode(&self.device, &self.queue, &mut encoder, frame, &scaled);
+            self.passes.upscale.encode(
+                &self.queue,
+                &mut encoder,
+                &scene_view,
+                surface_size,
+                self.upscale_sharpness,
+                &mut self.passes.timer,
+            );
+        }
 
         let mut extra_buffers = Vec::new();
         if let Some(ui) = &frame.egui {
@@ -1391,6 +1484,8 @@ pub(crate) struct FramePasses {
     stars: stars::StarBuffer,
     post: post::PostPass,
     vegetation: vegetation::VegetationPass,
+    /// The render scale's upscale into the surface (M4.7); idle at a scale of 1.
+    upscale: upscale::UpscalePass,
     timer: timing::GpuTimer,
     /// Frames encoded; its parity picks the exposure buffers (D41, [`post::Exposure`]).
     frame: u64,
@@ -1425,6 +1520,7 @@ impl FramePasses {
             stars: stars::StarBuffer::new(device),
             post,
             vegetation,
+            upscale: upscale::UpscalePass::new(device, scene_format),
             timer: timing::GpuTimer::new(device, queue),
             frame: 0,
         }
@@ -1452,6 +1548,7 @@ impl FramePasses {
             },
             frame_target_bytes: self.targets.bytes(),
             post_bytes: post::post_bytes(self.targets.size),
+            upscale_bytes: self.upscale.bytes(),
             ao_bytes: ao::ao_bytes(self.targets.size),
             ambient_bytes: self.lighting.ambient_bytes(),
             shadow_bytes: self.shadow.bytes(),
@@ -1487,6 +1584,7 @@ impl FramePasses {
             "vegetation_cull.wgsl" => self.vegetation.reload_cull(device, source),
             "river.wgsl" => self.river.reload(device, source),
             "tonemap.wgsl" => self.post.reload(device, source),
+            "upscale.wgsl" => self.upscale.reload(device, source),
             "bloom.wgsl" => self.post.reload_bloom(device, source),
             "exposure.wgsl" => self.post.reload_exposure(device, source),
             "shadow.wgsl" => self.shadow.reload(device, source),
@@ -1693,7 +1791,7 @@ pub(crate) fn texel_bytes(format: wgpu::TextureFormat) -> usize {
 }
 
 /// Nominal bytes of a `width` by `height` target of `format` (one mip, one sample).
-fn target_bytes((width, height): (u32, u32), format: wgpu::TextureFormat) -> usize {
+pub(crate) fn target_bytes((width, height): (u32, u32), format: wgpu::TextureFormat) -> usize {
     width as usize * height as usize * texel_bytes(format)
 }
 
@@ -2063,6 +2161,7 @@ mod tests {
                 ("bloom", 0.4),
                 ("exposure", 0.05),
                 ("tonemap", 0.25),
+                ("upscale", 0.1),
                 ("egui", 0.1),
             ],
             frames_old: 0,
@@ -2073,9 +2172,9 @@ mod tests {
         assert!(close(t.river_depth_ms(), 0.05));
         assert!(close(t.ao_ms(), 0.6));
         assert!(close(t.sky_and_lighting_ms(), 1.25));
-        assert!(close(t.post_ms(), 0.7));
-        assert!(close(t.sky_and_post_ms(), 1.95));
-        assert!((t.total_ms() - 9.8).abs() < 1.0e-9);
+        assert!(close(t.post_ms(), 0.8));
+        assert!(close(t.sky_and_post_ms(), 2.05));
+        assert!((t.total_ms() - 9.9).abs() < 1.0e-9);
         // Every pass the renderer times belongs to at most one budget group.
         let groups = [
             &GpuTimings::CULL_PASSES[..],
@@ -2084,6 +2183,7 @@ mod tests {
             &GpuTimings::AO_PASSES[..],
             &GpuTimings::SKY_AND_LIGHTING_PASSES[..],
             &GpuTimings::POST_PASSES[..],
+            &GpuTimings::UPSCALE_PASSES[..],
         ];
         for (name, _) in &t.passes {
             let n = groups.iter().filter(|g| g.contains(name)).count();
@@ -2114,6 +2214,7 @@ mod tests {
             },
             frame_target_bytes: frame_target_bytes(size),
             post_bytes: post::post_bytes(size),
+            upscale_bytes: 0,
             ao_bytes: ao::ao_bytes(size),
             ambient_bytes: lighting::ambient_bytes(size),
             shadow_bytes: shadows.bytes(),

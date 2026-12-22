@@ -3,6 +3,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::quality::{DisplayParams, QualityPreset, WrittenFields};
+
 /// Voxels along each edge of a chunk. The one compile time scale constant (D11): a fixed size
 /// keeps meshing, compression and the GPU layout branch free.
 pub const CHUNK_SIZE: usize = 32;
@@ -82,6 +84,20 @@ pub struct WorldConfig {
     pub origin_rebase_m: f64,
     /// Shadows, ambient occlusion, exposure, bloom and the night sky (M4, D37 to D43).
     pub lighting: LightingParams,
+    /// The quality preset the detail fields not written in the file come from (M4.7,
+    /// [`QualityPreset`]). Written in RON as a bare name (`quality: Medium`). When the file and
+    /// the command line name none, the game chooses one from the adapter
+    /// ([`QualityPreset::for_adapter`]); a parsed configuration always holds the preset it was
+    /// resolved with. Design default `Some(High)`, the design defaults of every field; a file
+    /// without the field parses to `None` before the preset is resolved.
+    #[serde(
+        default,
+        with = "crate::quality::bare_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub quality: Option<QualityPreset>,
+    /// The render scale, dynamic resolution and the upscale (M4.7).
+    pub display: DisplayParams,
 }
 
 /// Lighting parameters of M4: the sun's shadow cascades (D37), ambient occlusion (D40), exposure
@@ -171,6 +187,10 @@ pub struct LightingParams {
     /// cascade's parts by slot are not followed, so a value over 2 has no effect with the
     /// default three cascades. Design default 2. Range [`LightingParams::SHADOW_CASCADES_RANGE`].
     pub vegetation_shadow_cascades: u32,
+    /// Whether ambient occlusion is drawn (D40); false skips its passes and the lighting reads a
+    /// visibility of 1, as `--no-ao` does. Design default true; `Low` turns it off
+    /// ([`QualityPreset`]).
+    pub ambient_occlusion: bool,
 }
 
 /// Physical inputs of an atmosphere (D44), from which [`AtmosphereParams::from_physical`]
@@ -577,6 +597,8 @@ impl Default for WorldConfig {
             lod_hysteresis_chunks: 1.0,
             origin_rebase_m: 4000.0,
             lighting: LightingParams::default(),
+            quality: Some(QualityPreset::High),
+            display: DisplayParams::default(),
         }
     }
 }
@@ -605,6 +627,7 @@ impl Default for LightingParams {
             vegetation_range_m: 1000.0,
             vegetation_lod_m: 30.0,
             vegetation_shadow_cascades: 2,
+            ambient_occlusion: true,
         }
     }
 }
@@ -1740,9 +1763,27 @@ impl WorldConfig {
     /// Supported range of `origin_rebase_m`.
     pub const ORIGIN_REBASE_RANGE_M: RangeInclusive<f64> = 1000.0..=16000.0;
 
-    /// Parses RON text and validates it.
+    /// Parses RON text, fills the detail fields it does not write from its `quality` preset
+    /// (`High` when it names none) and validates the result.
     pub fn from_ron_str(text: &str) -> Result<Self, ConfigError> {
-        let config: Self = ron::from_str(text)?;
+        Self::from_ron_str_with_quality(text, None, QualityPreset::High)
+    }
+
+    /// Parses RON text and fills the detail fields it does not write from a preset: `requested`
+    /// when given (`--quality`), else the file's `quality`, else `automatic` (M4.7). Fields the
+    /// file writes always win over the preset. The result holds the preset used in `quality`
+    /// and is validated.
+    pub fn from_ron_str_with_quality(
+        text: &str,
+        requested: Option<QualityPreset>,
+        automatic: QualityPreset,
+    ) -> Result<Self, ConfigError> {
+        let mut config: Self = ron::from_str(text)?;
+        let preset = requested.or(config.quality).unwrap_or(automatic);
+        preset
+            .settings()
+            .apply_unwritten(&mut config, &WrittenFields::of(text));
+        config.quality = Some(preset);
         config.validate()?;
         Ok(config)
     }
@@ -1790,6 +1831,21 @@ impl WorldConfig {
             "origin_rebase_m",
             self.origin_rebase_m,
             &(*Self::ORIGIN_REBASE_RANGE_M.start()..=self.max_origin_rebase_m()),
+        )?;
+        check(
+            "display.render_scale",
+            self.display.render_scale,
+            &DisplayParams::RENDER_SCALE_RANGE,
+        )?;
+        check(
+            "display.frame_time_target_ms",
+            self.display.frame_time_target_ms,
+            &DisplayParams::FRAME_TIME_TARGET_RANGE_MS,
+        )?;
+        check(
+            "display.upscale_sharpness",
+            self.display.upscale_sharpness,
+            &DisplayParams::SHARPNESS_RANGE,
         )?;
         self.lighting.validate()
     }

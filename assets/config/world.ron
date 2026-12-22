@@ -10,8 +10,15 @@
     // Levels of the planet octree (D20); level 13 chunks are 262 km at 1 m voxels, about 150 roots
     // around the 600 km planet (D30). 8 for the 10 km parameter run, 10 for 50 km. Supported 4 to 14.
     lod_levels: 14,
-    // A node splits within this many of its own chunk extents of the camera. Supported 2 to 16.
-    lod_radius_chunks: 4.0,
+    // Quality preset (M4.7): Low, Medium, High or Ultra. Without this line (and without
+    // --quality) the game chooses one from the GPU: Medium for an integrated GPU, High otherwise.
+    // The preset sets the fields marked "preset" below; writing such a field here overrides the
+    // preset for that field alone. High is the design default of every field. See QualityPreset
+    // in crates/vx_core/src/quality.rs for each preset's values.
+    // quality: High,
+    // Preset. A node splits within this many of its own chunk extents of the camera.
+    // Supported 2 to 16; High 4.0.
+    // lod_radius_chunks: 4.0,
     // Extra extents before a split node merges again. Supported 0 to 4.
     lod_hysteresis_chunks: 1.0,
     // The render origin rebases beyond this distance from the camera (D23). Supported 1000 to 16000.
@@ -19,9 +26,10 @@
     // Shadows, ambient occlusion, exposure, bloom and the star catalogue (M4). See LightingParams
     // for each supported range.
     lighting: (
-        // Sun shadow cascades (D37), 0 to 4, each a square map of a power of two from 512 to 4096.
-        shadow_cascades: 3,
-        shadow_map_size: 2048,
+        // Preset. Sun shadow cascades (D37), 0 to 4, each a square map of a power of two from
+        // 512 to 4096; High 3 and 2048.
+        // shadow_cascades: 3,
+        // shadow_map_size: 2048,
         // Far end of each split for a walker in metres, raised to factor times the height above
         // the ground when that is larger and capped at shadow_distance_max_m.
         shadow_splits_m: (20.0, 150.0, 1000.0),
@@ -32,12 +40,13 @@
         // The cascades fade out between these heights above the ground.
         shadow_fade_m: (3000.0, 6000.0),
         // Ambient occlusion (D40): search radius and the distance by which it has faded out.
+        // Whether it is drawn at all is the preset's ambient_occlusion (High true).
         ao_radius_m: 2.0,
         ao_fade_m: 150.0,
-        // Exposure and bloom (D41): bloom share without a threshold, the automatic exposure's
-        // range in stops, the share of a darkening followed at night, adaptation time constants
-        // in seconds (brightening, darkening).
-        bloom_intensity: 0.04,
+        // Exposure and bloom (D41): the automatic exposure's range in stops, the share of a
+        // darkening followed at night, adaptation time constants in seconds (brightening,
+        // darkening). Preset: the bloom share without a threshold (High 0.04, Low 0).
+        // bloom_intensity: 0.04,
         exposure_range_ev: (-3.0, 14.0),
         night_adaptation: 0.75,
         adaptation_s: (1.0, 3.0),
@@ -48,14 +57,28 @@
         // the luminance and the cavity derived detail normal's strength (0 off).
         albedo_variation: 0.12,
         detail_normal_strength: 0.5,
-        // Shade the sky ambient and the aerial perspective at half resolution (M4.6).
-        half_res_ambient: true,
-        // Vegetation (D59): the tree draw distance in metres (boulders to a half, shrubs to 0.15
-        // and ground plants to 0.04 of it; 0 none), supported 0 to 5000; the distance of the
-        // first coarser model level (half for grass and flowers), doubling per level, supported
-        // 5 to 500; the shadow cascades the plants cast into, nearest first, 0 to 4.
-        vegetation_range_m: 1000.0,
+        // Preset. Shade the sky ambient and the aerial perspective at half resolution (M4.6);
+        // High true, Ultra false.
+        // half_res_ambient: true,
+        // Vegetation (D59): the distance of the first coarser model level (half for grass and
+        // flowers), doubling per level, supported 5 to 500. Preset: the tree draw distance in
+        // metres (boulders to a half, shrubs to 0.15 and ground plants to 0.04 of it; 0 none),
+        // supported 0 to 5000, High 1000; the shadow cascades the plants cast into, nearest
+        // first, 0 to 4, High 2.
+        // vegetation_range_m: 1000.0,
         vegetation_lod_m: 30.0,
-        vegetation_shadow_cascades: 2,
+        // vegetation_shadow_cascades: 2,
+    ),
+    // How the scene reaches the window (M4.7).
+    display: (
+        // Preset. Scene width and height as a share of the window's, 0.5 to 1.0; below 1 an
+        // upscale pass writes the window and the UI stays at full resolution. High 1.0.
+        // render_scale: 1.0,
+        // Adjust the render scale within 0.5 to 1.0 to hold the GPU time per frame under
+        // frame_time_target_ms (4 to 50).
+        dynamic_resolution: false,
+        frame_time_target_ms: 16.0,
+        // Contrast adaptive sharpening of the upscale, 0 (bilinear) to 1.
+        upscale_sharpness: 0.3,
     ),
 )

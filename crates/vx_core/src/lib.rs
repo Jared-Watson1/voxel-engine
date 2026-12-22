@@ -14,6 +14,8 @@ pub mod job;
 pub mod mesh;
 /// The reverse-Z perspective projection with an infinite far plane (D4).
 pub mod projection;
+/// Quality presets, the render scale and dynamic resolution (M4.7).
+pub mod quality;
 pub mod shadow;
 /// Fixed step time accumulation (engineering rule 8).
 pub mod time;
@@ -30,5 +32,6 @@ pub use frame::{Frame, WorldPos, camera_relative};
 pub use job::{CancelToken, JobSystem, Priority, Stage, StageStats};
 pub use mesh::{PackedVertex, VertexAttributes};
 pub use projection::Projection;
+pub use quality::{AdapterKind, DisplayParams, QualityPreset, QualitySettings};
 pub use time::FixedStep;
 pub use watch::{FileEvent, FileWatcher};
