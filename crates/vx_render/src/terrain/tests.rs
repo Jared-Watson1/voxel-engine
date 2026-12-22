@@ -1284,10 +1284,10 @@ fn draw_writes_albedo_and_normal_to_the_gbuffer() {
             .collect()
     };
     // f16 bits: 0x3c00 is 1.0.
-    assert_eq!(
-        half(texel(&normal, 28, 8)),
-        [0, 0, 0x3c00, 0],
-        "unit +Z normal, w 0"
-    );
+    // w is 1 minus the openness, which filtering may leave a denormal above 0 (kept by some
+    // drivers, flushed by others): compare the normal exactly and w by its exponent.
+    let n = half(texel(&normal, 28, 8));
+    assert_eq!(n[3] & 0x7c00, 0, "w 0 up to a denormal: {n:?}");
+    assert_eq!(n[..3], [0, 0, 0x3c00], "unit +Z normal");
     assert_eq!(half(texel(&normal, 4, 8)), [0, 0, 0, 0]);
 }

@@ -855,8 +855,11 @@ fn measure(s: &mut Scene, frame: &FrameInput, frames: usize) -> Measurement {
         s.passes.timer.after_submit();
         let _ = s.device.poll(wgpu::PollType::Poll);
         s.passes.timer.poll(&s.device);
+        // Only timings of frames encoded in this measurement after the warm up: a readback still
+        // in flight from an earlier measurement (another water setting) would otherwise count.
         if i >= WARM_UP
             && let Some(t) = s.passes.timer.timings()
+            && (t.frames_old as usize) <= i - WARM_UP
             && seen.last() != Some(&t.passes)
         {
             seen.push(t.passes);
@@ -868,6 +871,7 @@ fn measure(s: &mut Scene, frame: &FrameInput, frames: usize) -> Measurement {
         .expect("poll");
     s.passes.timer.poll(&s.device);
     if let Some(t) = s.passes.timer.timings()
+        && (t.frames_old as usize) < frames
         && seen.last() != Some(&t.passes)
     {
         seen.push(t.passes);
