@@ -100,6 +100,28 @@ mod tests {
     }
 
     #[test]
+    fn the_vegetation_at_its_most_stays_in_its_budget() {
+        // The most variants per species and every addressable batch in the table.
+        let flora = FloraParams {
+            variants: *FloraParams::VARIANTS_RANGE.end(),
+            ..FloraParams::default()
+        };
+        let mut most = 0;
+        for seed in [1, 2, 3, 0xDEAD_BEEF] {
+            let prepared = prepare_models(&Flora::new(seed, &flora)).expect("models");
+            most = most.max(vx_render::vegetation_bytes_at_most(&prepared));
+        }
+        eprintln!(
+            "vegetation at most {most} bytes of {}",
+            vx_core::Budgets::GPU_VEGETATION_BYTES
+        );
+        assert!(
+            most <= vx_core::Budgets::GPU_VEGETATION_BYTES,
+            "{most} bytes over the vegetation budget"
+        );
+    }
+
+    #[test]
     fn the_flora_models_pack_for_the_renderer() {
         let flora = Flora::new(1, &FloraParams::default());
         let prepared = prepare_models(&flora).expect("models");

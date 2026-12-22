@@ -78,7 +78,7 @@ pub use stars::{NightView, PreparedStarCatalogue, StarRecord};
 pub use terrain::FrameUniform;
 pub use vegetation::{
     INSTANCE_POOL_INSTANCES, InstanceHandle, InstancePlacement, PreparedVegetationModels,
-    VegetationLod, VegetationModel, VegetationParams, VegetationStats,
+    VegetationLod, VegetationModel, VegetationParams, VegetationStats, vegetation_bytes_at_most,
 };
 pub use water::{
     BodyLook, PaletteLook, WATER_PALETTE_SIZE, WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook,
