@@ -1,0 +1,4 @@
+[toolchain]
+# Pinned so clippy lints agree on every machine (D1: stable, upgraded at milestone boundaries).
+channel = "1.96"
+components = ["clippy", "rustfmt"]

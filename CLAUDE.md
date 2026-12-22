@@ -22,7 +22,7 @@ M2.5 (the playable surface slice) is on main, built 2026-10-28 and its exit clos
 
 ## Stack (D1, accepted 2026-10-26)
 
-- Rust, stable toolchain (1.96 at the time of writing), edition 2024, cargo workspace. No nightly features.
+- Rust, stable toolchain pinned in `rust-toolchain.toml` (1.96; 1.100 adds clippy lints the code does not yet meet, so upgrade at a milestone boundary), edition 2024, cargo workspace. No nightly features.
 - wgpu for graphics and compute (30.0.1 as of 2026-10-26; breaking majors ship about quarterly, upgrade only at milestone boundaries), WGSL shaders. Metal on macOS, Vulkan or DX12 on Windows, Vulkan on Linux. The renderer uses only features available on all three: compute, storage buffers, single indirect draws with vertex pulling, binding arrays for textures, subgroups, timestamp queries. No dependency on mesh shaders, ray tracing, multi draw indirect with count buffers (Metal emulates multi draw as a CPU loop) or f64 in shaders (Metal has none).
 - winit 0.30.x for windowing and input (0.31 is beta; egui-wgpu 0.37 pins 0.30), egui 0.37 (egui-wgpu, egui-winit) for debug UI and tools, glam 0.34 for math (f64 types for world positions, f32 SIMD types for rendering), rayon or a custom work stealing pool for jobs, a frame profiler from the first commit (puffin through the `profiling` crate, chosen in M0 because tracy-client compiles C++; wgpu-profiler for GPU scopes later, Apple GPUs give no timestamps inside passes), tracing for logs, serde for data files.
 - Physics: leaning `rapier3d` (pure Rust, has a voxel collider); `oxijolt` (Jolt bindings, needs CMake on macOS) is the fallback. Decided for good before M5 (D7). Orbital mechanics are hand written in `vx_universe`, never in the physics library (D6).
