@@ -217,6 +217,9 @@ pub struct PlanetSampler {
     lines: RwLock<BTreeMap<(u32, u32), Arc<Centreline>>>,
     /// Noise phase at each point of each river ([`river_phases`]).
     river_phases: Vec<Vec<f64>>,
+    /// Whether each segment of each river may hold a waterfall ([`RiverShape::may_fall`]), for
+    /// the octree's shell test, which asks it of every segment listed near a key (D52).
+    river_falls: Vec<Vec<bool>>,
     /// Bound on every height a valley's band bridges: the shape noise and the atlas relief.
     bridged_max_m: f64,
 }
@@ -1131,6 +1134,15 @@ impl PlanetSampler {
             .iter()
             .map(|r| river_phases(&r.points, &river_shape))
             .collect();
+        let river_falls = atlas
+            .rivers()
+            .iter()
+            .map(|r| {
+                (0..r.points.len().saturating_sub(1))
+                    .map(|from| river_shape.may_fall(&r.points, from))
+                    .collect()
+            })
+            .collect();
         // The noise a band bridges carries the erosion filter's offset (D54).
         let bridged_max_m = terrain.relief_noise_m + filter.reach_m() + (atlas_hi_m - atlas_lo_m);
         let rivers = river_levels(
@@ -1165,6 +1177,7 @@ impl PlanetSampler {
             river_cells,
             lines: RwLock::default(),
             river_phases,
+            river_falls,
             bridged_max_m,
         }
     }
@@ -1767,7 +1780,7 @@ impl PlanetSampler {
     fn segment_reach_m(&self, s: &RiverSegment) -> (f64, f64) {
         let points = &self.atlas.rivers()[s.river as usize].points;
         let (a, b) = (points[s.from as usize], points[s.from as usize + 1]);
-        let falls = self.river_shape.may_fall(points, s.from as usize);
+        let falls = self.river_falls[s.river as usize][s.from as usize];
         let bound = |p: &RiverPoint| self.river_shape.depth_bound_m(f64::from(p.depth_m), falls);
         let floor = (f64::from(a.level_m) - bound(&a)).min(f64::from(b.level_m) - bound(&b));
         (floor, bound(&a).max(bound(&b)))
@@ -2696,7 +2709,7 @@ impl PlanetSampler {
                 cap_m: shape
                     .depth_bound_m(
                         f64::from(a.depth_m.max(b.depth_m)),
-                        shape.may_fall(points, from),
+                        self.river_falls[s.river as usize][from],
                     )
                     .max(FREEBOARD_M),
             };

@@ -3923,3 +3923,32 @@ fn patch_wavelength_ends_keep_fills_equal_to_samples() {
         assert!(checked > 0, "no moderate slope found");
     }
 }
+
+/// The early out of `may_fall` on a segment's own drop never hides a segment whose level curve
+/// reaches the cascade slope (D52).
+#[test]
+fn the_fall_early_out_agrees_with_the_level_curve() {
+    let shape = RiverShape::new(SEED, &PlanetParams::default());
+    let (mut early, mut falls) = (0, 0);
+    let mut h = 0x000F_A115_u64;
+    for river in 0..400 {
+        let start = DVec3::new(0.3, 0.5, 0.8 + 0.001 * f64::from(river)).normalize();
+        let mut points = straight_river(start, 12, 20.0);
+        let mut level = 800.0f32;
+        for p in &mut points {
+            h = splitmix64(h);
+            // Drops from flat to a cliff: up to 0.2 of the 1.84 km spacing, often tiny.
+            let share = (h >> 11) as f32 / (1u64 << 53) as f32;
+            level -= 370.0 * share * share * share * share;
+            p.level_m = level;
+        }
+        for from in 0..points.len() - 1 {
+            let exact = shape.may_fall_from_the_curve(&points, from);
+            let fast = shape.may_fall(&points, from);
+            assert_eq!(fast, exact, "river {river} segment {from}");
+            falls += usize::from(exact);
+            early += usize::from(!exact);
+        }
+    }
+    assert!(falls > 100 && early > 100, "{falls} falls, {early} without");
+}

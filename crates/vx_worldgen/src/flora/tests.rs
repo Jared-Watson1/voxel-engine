@@ -635,7 +635,7 @@ fn a_chunk_scatters_the_same_however_far_around_it_the_scatter_looks() {
     // Barren ground, where boulders crowd the shrubs and ground plants.
     let mut sites = 0;
     for k in 0..200_000u64 {
-        let d = direction(k ^ 0xB0_1DE5);
+        let d = direction(k ^ 0x00B0_1DE5);
         let p = d * (s.radius_m() + s.height_m(d));
         let site = rules.site(s, p, 0.0, None, &mut memo);
         if matches!(site.ground, Ground::Gravel | Ground::Grass(2)) {

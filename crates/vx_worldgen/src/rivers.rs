@@ -249,8 +249,30 @@ impl RiverShape {
     /// steepest slope reaches the cascade slope, where the fall weight starts (with a relative
     /// margin for the rounding of the sampled slope).
     pub(crate) fn may_fall(&self, points: &[RiverPoint], from: usize) -> bool {
+        // The curve's slope is at most 1.5 times the segment's own drop per metre plus its two
+        // end tangents, each a harmonic mean with the own drop and so at most twice it: a
+        // segment whose own drop is under a sixth of the cascade slope cannot reach it. Most
+        // segments end here, before the level curve's chord lengths are computed.
+        if let (Some(a), Some(b)) = (points.get(from), points.get(from + 1)) {
+            let drop_m = f64::from(a.level_m) - f64::from(b.level_m);
+            let chord_m2 = (b.dir - a.dir).length_squared() * self.radius_m * self.radius_m;
+            let limit = self.rule.cascade_slope * self.rule.cascade_slope * chord_m2;
+            if drop_m <= 0.0 || 36.0 * drop_m * drop_m < 0.999 * limit {
+                return false;
+            }
+        }
+        self.steepest_reaches_cascade(points, from)
+    }
+
+    /// [`RiverShape::may_fall`] from the level curve alone.
+    fn steepest_reaches_cascade(&self, points: &[RiverPoint], from: usize) -> bool {
         let steepest = level_curve(points, from, self.radius_m).max_slope();
         steepest * (1.0 + 1e-9) > self.rule.cascade_slope
+    }
+
+    #[cfg(test)]
+    pub(crate) fn may_fall_from_the_curve(&self, points: &[RiverPoint], from: usize) -> bool {
+        self.steepest_reaches_cascade(points, from)
     }
 
     /// Largest lateral meander offset in metres for a river of width `widest_m`: the share of the
