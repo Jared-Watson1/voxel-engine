@@ -35,6 +35,9 @@ pub struct OverlayData {
     pub adapter: String,
     pub present_mode: String,
     pub resolution: (u32, u32),
+    /// The quality preset, the render scale and the scene size, and dynamic resolution's state
+    /// (M4.7).
+    pub scene: String,
     /// The planet atlas: cells, how it was obtained and its cost, continents, rivers.
     pub atlas: Option<String>,
     /// River tiles resident and drawn, the water pass time.
@@ -114,6 +117,7 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                     "surface",
                     format!("{}x{} {}", d.resolution.0, d.resolution.1, d.present_mode),
                 );
+                row(ui, "scene", d.scene.clone());
                 if let Some(p) = &d.profiler {
                     row(ui, "profiler", p.clone());
                 }

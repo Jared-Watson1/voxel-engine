@@ -14,8 +14,9 @@ use std::time::Instant;
 
 use glam::{DVec3, IVec3, Vec3};
 use vx_core::{
-    AtmosphereParams, Budgets, CHUNK_SIZE, CancelToken, JobSystem, LightingParams, PackedInstance,
-    PlanetParams, Priority, Stage, StageStats, WorldConfig, WorldPos,
+    AtmosphereParams, Budgets, CHUNK_SIZE, CancelToken, DisplayParams, JobSystem, LightingParams,
+    PackedInstance, PlanetParams, Priority, QualityPreset, Stage, StageStats, WorldConfig,
+    WorldPos,
 };
 use vx_render::{
     ChunkPlacement, InstanceHandle, InstancePlacement, MATERIAL_TILE_M, MeshHandle, MeshUpload,
@@ -289,6 +290,14 @@ impl World {
     pub fn set_look(&mut self, lighting: LightingParams, atmosphere: AtmosphereParams) {
         self.config.lighting = lighting;
         self.planet.atmosphere = atmosphere;
+    }
+
+    /// Takes a new quality preset name and display block, which change only how the world is
+    /// drawn (M4.7); the preset's world fields (the LOD radius) are compared by
+    /// [`World::config_matches`] like any other.
+    pub fn set_display(&mut self, quality: Option<QualityPreset>, display: DisplayParams) {
+        self.config.quality = quality;
+        self.config.display = display;
     }
 
     pub fn planet(&self) -> &PlanetParams {
@@ -1080,11 +1089,13 @@ impl MeshJob {
 }
 
 /// Whether `requested` gives the same voxels, meshes and streaming as `current`: every field
-/// but the lighting block (shadows, AO, exposure, bloom and stars), which changes only how the
-/// world is drawn, so a lighting edit in `world.ron` never rebuilds the planet.
+/// but the lighting block (shadows, AO, exposure, bloom and stars), the quality preset's name
+/// and the display block (M4.7), which change only how the world is drawn, so a lighting edit in `world.ron` never rebuilds the planet.
 fn shapes_same_world(current: &WorldConfig, requested: &WorldConfig) -> bool {
     WorldConfig {
         lighting: current.lighting,
+        quality: current.quality,
+        display: current.display,
         ..*requested
     } == *current
 }

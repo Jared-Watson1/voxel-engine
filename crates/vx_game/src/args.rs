@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
+use vx_core::QualityPreset;
 
 /// Command line options. Every scale value still comes from the config files; the overrides
 /// below replace single fields for one run and are validated against the same ranges.
@@ -88,6 +89,15 @@ pub struct Args {
     /// Draw without the vegetation (D59): its cull and its draws in the G-buffer and the
     /// cascades are skipped (the scatter still runs), the A/B of `Budgets::VEGETATION_MS`.
     pub no_vegetation: bool,
+    /// `--quality`: the preset for this run, over the one in `world.ron` and the automatic
+    /// choice (M4.7).
+    pub quality: Option<QualityPreset>,
+    /// `--render-scale`: `display.render_scale` for this run (M4.7).
+    pub render_scale: Option<f64>,
+    /// `--dynamic-resolution`: turn on `display.dynamic_resolution` for this run, optionally with
+    /// `--frame-time-target`.
+    pub dynamic_resolution: bool,
+    pub frame_time_target_ms: Option<f64>,
 }
 
 /// Fixed exposure of automated runs in stops: half a stop over the physical sun keeps the bright
@@ -156,6 +166,13 @@ OPTIONS:
                             water's share of the lighting pass)
     --no-vegetation         draw without the plants and rocks (the A/B that measures their
                             share of the G-buffer and shadow passes)
+    --quality <preset>      low, medium, high or ultra (default: quality in world.ron, else
+                            medium on an integrated GPU and high otherwise); fields written in
+                            world.ron still override the preset
+    --render-scale <f>      render the scene at this share of the window, 0.5 to 1.0, and
+                            upscale it (default: the preset's)
+    --dynamic-resolution    adjust the render scale to hold the GPU frame time target
+    --frame-time-target <ms> the GPU time per frame dynamic resolution holds (default 16)
     -h, --help              print this help
 
 CONTROLS: a left click captures the mouse (Esc releases it; Esc quits when it is free), or
@@ -222,6 +239,10 @@ impl Args {
             no_bloom: false,
             no_water: false,
             no_vegetation: false,
+            quality: None,
+            render_scale: None,
+            dynamic_resolution: false,
+            frame_time_target_ms: None,
         };
         while let Some(flag) = it.next() {
             let mut value = || it.next().with_context(|| format!("{flag} needs a value"));
@@ -275,6 +296,15 @@ impl Args {
                 "--no-bloom" => args.no_bloom = true,
                 "--no-water" => args.no_water = true,
                 "--no-vegetation" => args.no_vegetation = true,
+                "--quality" => {
+                    let v = value()?;
+                    args.quality = Some(QualityPreset::from_name(&v).with_context(|| {
+                        format!("--quality expects low, medium, high or ultra, not {v}")
+                    })?);
+                }
+                "--render-scale" => args.render_scale = Some(value()?.parse()?),
+                "--dynamic-resolution" => args.dynamic_resolution = true,
+                "--frame-time-target" => args.frame_time_target_ms = Some(value()?.parse()?),
                 other => bail!("unknown option {other}\n\n{USAGE}"),
             }
         }
@@ -359,6 +389,26 @@ mod tests {
         assert!(all.no_shadows && all.no_ao && all.no_bloom && all.no_water && all.no_vegetation);
         assert!(!none.no_vegetation);
         assert!(!all.automated());
+    }
+
+    #[test]
+    fn parses_the_scaling_flags() {
+        let none = parse("").unwrap().unwrap();
+        assert!(none.quality.is_none() && none.render_scale.is_none());
+        assert!(!none.dynamic_resolution && none.frame_time_target_ms.is_none());
+        let a = parse(
+            "--quality Medium --render-scale 0.6 --dynamic-resolution --frame-time-target 8.3",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(a.quality, Some(QualityPreset::Medium));
+        assert_eq!(a.render_scale, Some(0.6));
+        assert!(a.dynamic_resolution);
+        assert_eq!(a.frame_time_target_ms, Some(8.3));
+        assert!(parse("--quality epic").is_err());
+        // The last --size wins (the bench script passes one before the run's own).
+        let size = parse("--size 1920x1080 --size 2880x1920").unwrap().unwrap();
+        assert_eq!((size.width, size.height), (2880, 1920));
     }
 
     #[test]

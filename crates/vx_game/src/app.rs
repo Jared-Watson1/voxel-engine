@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use glam::{DVec3, Vec3};
 use vx_core::{
-    BudgetMonitor, BudgetUse, Budgets, FileWatcher, JobSystem, Projection, WorldConfig, WorldPos,
+    BudgetMonitor, BudgetUse, Budgets, FileWatcher, JobSystem, Projection, QualityPreset,
+    WorldConfig, WorldPos,
 };
 use vx_render::{
     EguiFrame, FrameInput, FrameStatus, GpuTimings, MaterialTextures, PlanetView,
@@ -35,6 +36,7 @@ use crate::hud::{self, HudData, HudWaypoint};
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
+use crate::resolution::DynamicResolution;
 use crate::river_walk::RiverWalk;
 use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
 use crate::shadows::{ShadowBench, Shadows};
@@ -206,6 +208,11 @@ struct BenchPeaks {
     walk_frames: u32,
     walk_grounded_frames: u32,
     walk_penetration_m_max: f64,
+    /// The render scale summed over the measured frames, and how often dynamic resolution
+    /// changed it (M4.7).
+    render_scale_sum: f64,
+    render_scale_frames: u32,
+    render_scale_changes: u32,
 }
 
 /// At most this many GPU spikes are logged with their pass breakdown per run.
@@ -282,6 +289,11 @@ struct Running {
     /// The sun's shadow cascades between frames (D37).
     shadows: Shadows,
     shadow_bench: ShadowBench,
+    /// The preset chosen from the adapter, used when neither `world.ron` nor `--quality` names
+    /// one (M4.7).
+    automatic_quality: QualityPreset,
+    /// Dynamic resolution, when `display.dynamic_resolution` is on (M4.7).
+    dynamic_resolution: Option<DynamicResolution>,
 }
 
 impl ApplicationHandler for App {
@@ -447,6 +459,12 @@ impl Running {
         )?;
         renderer.set_ao_enabled(!args.no_ao);
         renderer.set_vegetation_enabled(!args.no_vegetation);
+        let automatic_quality = QualityPreset::for_adapter(renderer.info().adapter_kind);
+        tracing::info!(
+            "automatic quality preset {automatic_quality} for the {} adapter {}",
+            renderer.info().device_type,
+            renderer.info().adapter
+        );
         if args.full_res_lighting {
             renderer.force_full_res_lighting();
         }
@@ -487,6 +505,7 @@ impl Running {
         let atlas_progress = Arc::new(AtlasProgress::default());
         spawn_startup(
             args,
+            automatic_quality,
             &world_path,
             &system_path,
             startup_tx.clone(),
@@ -559,6 +578,8 @@ impl Running {
             last_gpu_timings: None,
             shadows: Shadows::new(!args.no_shadows),
             shadow_bench: ShadowBench::default(),
+            automatic_quality,
+            dynamic_resolution: None,
             start_pitch_deg: args.pitch_deg,
             start_heading_deg: args.heading_deg,
             river_walk: None,
@@ -909,6 +930,19 @@ impl Running {
                     p.gpu_sky_and_post_ms_max = p.gpu_sky_and_post_ms_max.max(sky_and_post);
                 }
             }
+        }
+        if status == FrameStatus::Presented
+            && let Some(dynamic) = &mut self.dynamic_resolution
+        {
+            let gpu_ms = self.renderer.gpu_timings().map(|t| t.total_ms());
+            if let Some(scale) = dynamic.update(gpu_ms, self.renderer.render_scale()) {
+                self.renderer.set_render_scale(scale);
+                self.peaks.render_scale_changes += 1;
+            }
+        }
+        if matches!(self.automation, Automation::Measuring { .. }) {
+            self.peaks.render_scale_sum += self.renderer.render_scale();
+            self.peaks.render_scale_frames += 1;
         }
         let uses = self.budget_uses(cpu_ms);
         let _ = self.budget_monitor.check(&uses);
@@ -1285,7 +1319,7 @@ impl Running {
                 // a config edit runs the startup thread again; it delivers through `poll_startup`
                 // and an unchanged world or planet is kept there.
                 let parsed = if event.path == self.world_path {
-                    parse_config(&contents, args).map(|_| ())
+                    parse_config(&contents, args, self.automatic_quality).map(|_| ())
                 } else {
                     parse_system(&contents, args).map(|_| ())
                 };
@@ -1294,6 +1328,7 @@ impl Running {
                         tracing::info!("config changed, reloading on the startup thread");
                         spawn_startup(
                             args,
+                            self.automatic_quality,
                             &self.world_path,
                             &self.system_path,
                             self.startup_tx.clone(),
@@ -1380,7 +1415,7 @@ impl Running {
                     ));
                     self.atlas_report = Some(startup.atlas_report.clone());
                     let (config, system) = (startup.config, startup.system);
-                    self.replace_world(startup);
+                    self.replace_world(startup, args);
                     // Automated runs hold the sun where --time-of-day put it, so screenshots and
                     // GPU measurements do not depend on how long streaming took.
                     let warp = args.warp.or(args.automated().then_some(0.0));
@@ -1423,7 +1458,39 @@ impl Running {
         }
     }
 
-    fn replace_world(&mut self, startup: Startup) {
+    /// Applies the resolved quality: the render scale (or dynamic resolution from it), the
+    /// upscale's sharpening and whether ambient occlusion runs (`--no-ao` wins), M4.7.
+    fn apply_display(&mut self, config: &WorldConfig, args: &Args) {
+        let display = config.display;
+        self.renderer.set_render_scale(display.render_scale);
+        self.renderer
+            .set_upscale_sharpness(display.upscale_sharpness);
+        self.renderer
+            .set_ao_enabled(!args.no_ao && config.lighting.ambient_occlusion);
+        self.dynamic_resolution = display
+            .dynamic_resolution
+            .then(|| DynamicResolution::new(display.frame_time_target_ms));
+        let (w, h) = self.renderer.scene_size();
+        let dynamic = if display.dynamic_resolution {
+            format!(", dynamic to {:.1} ms", display.frame_time_target_ms)
+        } else {
+            String::new()
+        };
+        tracing::info!(
+            "quality {}: render scale {:.2} ({w}x{h}){dynamic}, lod radius {}, shadows {} x {}, \
+             vegetation {} m, ao {}, bloom {}",
+            config.quality.unwrap_or(QualityPreset::High),
+            self.renderer.render_scale(),
+            config.lod_radius_chunks,
+            config.lighting.shadow_cascades,
+            config.lighting.shadow_map_size,
+            config.lighting.vegetation_range_m,
+            config.lighting.ambient_occlusion && !args.no_ao,
+            config.lighting.bloom_intensity,
+        );
+    }
+
+    fn replace_world(&mut self, startup: Startup, args: &Args) {
         let Startup {
             config,
             system,
@@ -1453,6 +1520,7 @@ impl Running {
                 &config.lighting,
                 &planet.flora,
             ));
+        self.apply_display(&config, args);
         if let Some(mut old) = self.world.take() {
             if old.config_matches(&config) && old.planet_matches(&planet) {
                 // Lighting and atmosphere edits change only how the world is drawn.
@@ -1466,6 +1534,7 @@ impl Running {
                         .set_atmosphere(&planet.atmosphere, planet.radius_m());
                 }
                 old.set_look(config.lighting, planet.atmosphere);
+                old.set_display(config.quality, config.display);
                 self.world = Some(old);
                 return;
             }
@@ -1631,6 +1700,24 @@ impl Running {
             adapter: format!("{} ({})", info.adapter, info.backend),
             present_mode: info.present_mode.clone(),
             resolution: (w, h),
+            scene: {
+                let (sw, sh) = self.renderer.scene_size();
+                let dynamic = self.dynamic_resolution.map_or_else(String::new, |d| {
+                    format!(
+                        ", dynamic to {:.1} ms (gpu {})",
+                        d.target_ms(),
+                        d.smoothed_ms()
+                            .map_or_else(|| "settling".into(), |ms| format!("{ms:.1} ms"))
+                    )
+                });
+                format!(
+                    "quality {}, render scale {:.2}, {sw}x{sh}{dynamic}",
+                    config
+                        .and_then(|c| c.quality)
+                        .map_or("loading", QualityPreset::name),
+                    self.renderer.render_scale()
+                )
+            },
             shader_error: self.shader_error.clone(),
             world_error: self.world_error.clone(),
             last_capture: self.last_capture.clone(),
@@ -1805,7 +1892,9 @@ impl Running {
              gpu_lighting_ms_mean={:.3} gpu_ambient_ms_mean={:.3} full_res_lighting={} \
              gpu_sky_and_post_ms_mean={:.3} gpu_sky_and_post_ms_max={:.3} no_shadows={} no_ao={} \
              no_bloom={} no_water={} auto_exposure={} river_walk={} river_walk_points={} \
-             river_walk_across_error_m={:.1} river_walk_outside_pct={:.1}",
+             river_walk_across_error_m={:.1} river_walk_outside_pct={:.1} quality={} \
+             render_scale={:.2} render_scale_mean={:.3} scene_resolution={}x{} \
+             dynamic_resolution={} render_scale_changes={} adapter_type={}",
             config.map_or(f64::NAN, |c| c.voxel_size_m),
             planet.map_or(f64::NAN, |p| p.radius_km),
             config.map_or(0, |c| c.lod_levels),
@@ -1917,6 +2006,16 @@ impl Running {
                 100.0 * f64::from(w.outside_samples)
                     / f64::from((w.samples + w.outside_samples).max(1))
             }),
+            config
+                .and_then(|c| c.quality)
+                .map_or("none", QualityPreset::name),
+            self.renderer.render_scale(),
+            self.peaks.render_scale_sum / f64::from(self.peaks.render_scale_frames.max(1)),
+            self.renderer.scene_size().0,
+            self.renderer.scene_size().1,
+            self.dynamic_resolution.is_some(),
+            self.peaks.render_scale_changes,
+            info.device_type,
         );
         println!("{line}");
         println!("{}", self.shadow_bench.report());
@@ -1977,6 +2076,7 @@ impl StageTimes {
 /// generation (D9).
 fn spawn_startup(
     args: &Args,
+    automatic_quality: QualityPreset,
     world_path: &std::path::Path,
     system_path: &std::path::Path,
     tx: Sender<Result<Startup, String>>,
@@ -1995,7 +2095,7 @@ fn spawn_startup(
                     std::fs::read_to_string(path)
                         .map_err(|e| format!("reading {}: {e}", path.display()))
                 };
-                let config = parse_config(&read(&world_path)?, &args)?;
+                let config = parse_config(&read(&world_path)?, &args, automatic_quality)?;
                 let system = parse_system(&read(&system_path)?, &args)?;
                 stages.mark("config");
                 let generated = material_textures(config.seed, MATERIAL_TEXTURE_SIZE);
@@ -2149,9 +2249,20 @@ fn spawn_direction(args: &Args, sampler: &PlanetSampler) -> DVec3 {
     land
 }
 
-/// Parses the world config text and applies the one run overrides, validating the result.
-fn parse_config(text: &str, args: &Args) -> Result<WorldConfig, String> {
-    let mut config = WorldConfig::from_ron_str(text).map_err(|e| e.to_string())?;
+/// Parses the world config text with its quality preset (`--quality`, else the file's, else
+/// `automatic`, M4.7) and applies the one run overrides, validating the result.
+fn parse_config(text: &str, args: &Args, automatic: QualityPreset) -> Result<WorldConfig, String> {
+    let mut config = WorldConfig::from_ron_str_with_quality(text, args.quality, automatic)
+        .map_err(|e| e.to_string())?;
+    if let Some(r) = args.render_scale {
+        config.display.render_scale = r;
+    }
+    if args.dynamic_resolution {
+        config.display.dynamic_resolution = true;
+    }
+    if let Some(t) = args.frame_time_target_ms {
+        config.display.frame_time_target_ms = t;
+    }
     if let Some(v) = args.voxel_size_m {
         config.voxel_size_m = v;
     }
