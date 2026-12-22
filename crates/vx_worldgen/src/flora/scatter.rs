@@ -36,8 +36,14 @@ use crate::simplex::LANES;
 /// regularity breaks up while two candidates stay at least a tenth of a cell apart.
 const JITTER: f64 = 0.9;
 /// Largest radius in metres within which an accepted plant or rock keeps the smaller layers
-/// away; the margin of cells around a chunk whose larger layers are evaluated for exclusion.
+/// away.
 const MAX_EXCLUSION_M: f64 = 3.0;
+/// Exclusion radius of a tree per unit of its scale, metres.
+const TREE_EXCLUSION_PER_SCALE: f64 = 0.6;
+/// Largest scale of a tree: a cactus at 0.8 + 0.4.
+const MAX_TREE_SCALE: f64 = 1.2;
+/// Added to each layer's margin against rounding in the distances.
+const MARGIN_SLACK_M: f64 = 0.05;
 /// Height in metres above a river's water below which nothing grows in its channel or on the
 /// lowest bank.
 const RIVER_CLEARANCE_M: f64 = 0.6;
@@ -54,7 +60,7 @@ pub(crate) struct Placed {
     pub(crate) warmth: u8,
     pub(crate) jitter: u8,
     /// Radius within which the smaller layers do not grow, metres.
-    exclusion_m: f64,
+    pub(crate) exclusion_m: f64,
 }
 
 /// What the ground is at a site, after the sampler's surface rules (D34) at level 0.
@@ -548,6 +554,47 @@ struct Memos {
     surface: FloraSurfaceMemo,
 }
 
+/// Radius in metres a candidate of `layer` keeps clear of an accepted plant's exclusion.
+pub(crate) fn own_m(layer: Layer) -> f64 {
+    match layer {
+        Layer::Tree => 0.4,
+        Layer::Boulder => 0.8,
+        Layer::Shrub => 0.4,
+        Layer::Ground => 0.12,
+    }
+}
+
+/// Largest exclusion radius in metres of an accepted plant of `layer`, its scale rounded up.
+pub(crate) fn max_exclusion_m(layer: Layer) -> f64 {
+    match layer {
+        Layer::Tree => TREE_EXCLUSION_PER_SCALE * (MAX_TREE_SCALE + 0.5 / INSTANCE_SCALE_UNITS),
+        Layer::Boulder | Layer::Shrub => MAX_EXCLUSION_M,
+        Layer::Ground => 0.0,
+    }
+}
+
+/// The margin of each active layer's pass around a chunk, metres: a candidate of a later layer
+/// anywhere in that layer's widened box is tested against every plant of an earlier layer that
+/// could exclude it, and each of those was itself tested against all of its own, so a margin
+/// candidate is accepted exactly as the chunk holding it accepts it. Each margin is the largest
+/// over the later active layers of their margin plus their reach to this layer's plants; the
+/// last active layer needs none.
+pub(crate) fn layer_margins_m(active: [bool; 4]) -> [f64; 4] {
+    let mut out = [0.0; 4];
+    for k in (0..Layer::ALL.len()).rev() {
+        if !active[k] {
+            continue;
+        }
+        let excluder = Layer::ALL[k];
+        out[k] = Layer::ALL[k + 1..]
+            .iter()
+            .filter(|l| active[**l as usize])
+            .map(|&l| out[l as usize] + max_exclusion_m(excluder) + own_m(l) + MARGIN_SLACK_M)
+            .fold(0.0, f64::max);
+    }
+    out
+}
+
 /// One layer's pass over a chunk.
 struct LayerPass {
     layer: Layer,
@@ -565,6 +612,9 @@ pub(crate) struct Scatter<'a> {
     pub(crate) chunk: &'a Chunk,
     pub(crate) base_voxel_m: f64,
     pub(crate) edits: &'a [Brush],
+    /// Added to every layer's margin: zero in the game; tests widen it to check that the chunk's
+    /// instances do not depend on how far around it the scatter looks.
+    pub(crate) extra_margin_m: f64,
 }
 
 /// Counters of one scatter, for the benchmark.
@@ -623,7 +673,13 @@ impl Scatter<'_> {
         // never drops one of this chunk's.
         let gap: f64 = (1..=key.level).map(|l| sampler.level_gap_m(l)).sum();
         let reach = 2.0 * gap + 0.5;
-        let margin_m = MAX_EXCLUSION_M + 0.5;
+        let mut margins = layer_margins_m(active);
+        for (m, a) in margins.iter_mut().zip(active) {
+            if a && *m > 0.0 {
+                *m += self.extra_margin_m;
+            }
+        }
+        let margin_m = margins.iter().copied().fold(0.0, f64::max);
         let rivers =
             sampler.flora_rivers_near(lo - DVec3::splat(margin_m), hi + DVec3::splat(margin_m));
         let mut excluders: Vec<Placed> = Vec::new();
@@ -634,7 +690,7 @@ impl Scatter<'_> {
             let later = Layer::ALL[layer as usize + 1..]
                 .iter()
                 .any(|l| active[*l as usize]);
-            let margin = if later { MAX_EXCLUSION_M + 0.5 } else { 0.0 };
+            let margin = margins[layer as usize];
             let pass = LayerPass {
                 layer,
                 rivers,
@@ -808,12 +864,7 @@ impl Scatter<'_> {
         if roll >= density {
             return None;
         }
-        let own_m = match layer {
-            Layer::Tree => 0.4,
-            Layer::Boulder => 0.8,
-            Layer::Shrub => 0.4,
-            Layer::Ground => 0.12,
-        };
+        let own_m = own_m(layer);
         let from = excluders.partition_point(|e| e.p.x < s.p.x - MAX_EXCLUSION_M - own_m);
         if excluders[from..]
             .iter()
@@ -903,7 +954,7 @@ impl Scatter<'_> {
         let radius =
             flora.models()[usize::from(model)].radius_m * f64::from(scale_q) / INSTANCE_SCALE_UNITS;
         let exclusion_m = match layer {
-            Layer::Tree => 0.6 * f64::from(scale_q) / INSTANCE_SCALE_UNITS,
+            Layer::Tree => TREE_EXCLUSION_PER_SCALE * f64::from(scale_q) / INSTANCE_SCALE_UNITS,
             Layer::Boulder => (0.7 * radius).min(MAX_EXCLUSION_M),
             Layer::Shrub => (0.5 * radius).min(MAX_EXCLUSION_M),
             Layer::Ground => 0.0,

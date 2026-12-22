@@ -171,6 +171,7 @@ impl Flora {
             chunk,
             base_voxel_m,
             edits,
+            extra_margin_m: 0.0,
         }
         .run(stats)
     }
