@@ -730,6 +730,7 @@ mod tests {
             (5, 0xe478_2c90_ee65_cd0e, 0x44f6_9f17_ee53_e79b),
             (6, 0x1acc_209d_4cb8_c30b, 0x1b28_efb4_30a0_4a1f),
             (7, 0xb3e9_062a_7f74_9bce, 0x1b28_efb4_30a0_4a1f),
+            (8, 0x7d73_8028_9733_187d, 0x1b28_efb4_30a0_4a1f),
         ];
         let built = fingerprint(&shared().0);
         let placeholder = fingerprint(&PlanetAtlas::placeholder(1, &params(64)));
