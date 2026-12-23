@@ -336,6 +336,17 @@ pub struct AtlasParams {
     /// Design default 90 (Landscape Arch spans about 88 m, Kolob Arch about the same). Range
     /// [`AtlasParams::ARCH_SPAN_RANGE_M`].
     pub arch_span_m: f64,
+    /// Depth of the deepest incised canyon (D68, R1) at the reference gravity, metres from the
+    /// rim to the river: the depth a canyon reaches where uplift and discharge are both at their
+    /// full share; gravity scales it like the relief (D69). Design default 1500 (the Grand
+    /// Canyon is about 1,800 m deep, the Fish River Canyon about 550 m). Range
+    /// [`AtlasParams::CANYON_DEPTH_RANGE_M`].
+    pub canyon_depth_m: f64,
+    /// Height of the tallest mesa or butte (D68, R1) at the reference gravity, metres from the
+    /// plain to the caprock; pillar forests reach about the same. Gravity scales it like the
+    /// relief (D69). Design default 350 (the buttes of Monument Valley stand about 300 m, the
+    /// tallest Wulingyuan pillars about 350 m). Range [`AtlasParams::MESA_HEIGHT_RANGE_M`].
+    pub mesa_height_m: f64,
 }
 
 /// Atmosphere of one planet for the Hillaire sky (D8, D25), given as zenith optical depths and
@@ -903,6 +914,8 @@ impl Default for AtlasParams {
             landmark_density: 1.0,
             monolith_height_m: 450.0,
             arch_span_m: 90.0,
+            canyon_depth_m: 1500.0,
+            mesa_height_m: 350.0,
         }
     }
 }
@@ -940,6 +953,10 @@ impl AtlasParams {
     pub const MONOLITH_HEIGHT_RANGE_M: RangeInclusive<f64> = 50.0..=2000.0;
     /// Supported range of `arch_span_m`.
     pub const ARCH_SPAN_RANGE_M: RangeInclusive<f64> = 20.0..=300.0;
+    /// Supported range of `canyon_depth_m`.
+    pub const CANYON_DEPTH_RANGE_M: RangeInclusive<f64> = 100.0..=4000.0;
+    /// Supported range of `mesa_height_m`.
+    pub const MESA_HEIGHT_RANGE_M: RangeInclusive<f64> = 30.0..=1500.0;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1034,6 +1051,16 @@ impl AtlasParams {
             "atlas.arch_span_m",
             self.arch_span_m,
             &Self::ARCH_SPAN_RANGE_M,
+        )?;
+        check(
+            "atlas.canyon_depth_m",
+            self.canyon_depth_m,
+            &Self::CANYON_DEPTH_RANGE_M,
+        )?;
+        check(
+            "atlas.mesa_height_m",
+            self.mesa_height_m,
+            &Self::MESA_HEIGHT_RANGE_M,
         )
     }
 }
@@ -1582,6 +1609,11 @@ impl PlanetParams {
             a.monolith_height_m * height,
             &AtlasParams::MONOLITH_HEIGHT_RANGE_M,
         );
+        a.canyon_depth_m = clamp(
+            a.canyon_depth_m * height,
+            &AtlasParams::CANYON_DEPTH_RANGE_M,
+        );
+        a.mesa_height_m = clamp(a.mesa_height_m * height, &AtlasParams::MESA_HEIGHT_RANGE_M);
         let t = &mut out.terrain;
         t.river_width_cap_m = clamp(
             t.river_width_cap_m * ratio,
@@ -2875,6 +2907,8 @@ mod tests {
             ("landmark_density", AtlasParams::LANDMARK_DENSITY_RANGE),
             ("monolith_height_m", AtlasParams::MONOLITH_HEIGHT_RANGE_M),
             ("arch_span_m", AtlasParams::ARCH_SPAN_RANGE_M),
+            ("canyon_depth_m", AtlasParams::CANYON_DEPTH_RANGE_M),
+            ("mesa_height_m", AtlasParams::MESA_HEIGHT_RANGE_M),
         ] {
             for v in [*range.start(), *range.end()] {
                 planet(&format!("(atlas: ({field}: {v:?}))"))
