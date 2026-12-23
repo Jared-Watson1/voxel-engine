@@ -24,7 +24,8 @@ struct Frame {
     slot_count: u32,
     // Always 0; see `rounded`.
     zero: u32,
-    pad0: u32,
+    // The crossfades' clock in ticks modulo 256 (M4.8 S, `lod_fade_state`).
+    fade_clock: u32,
     pad1: u32,
 };
 
@@ -354,26 +355,36 @@ const CHUNK_MASK_SHIFT: u32 = 8u;
 
 // BEGIN S (M4.8)
 // Level change crossfade: `ChunkEntry::flags` bit 1 marks a chunk in a crossfade, bit 2 its
-// outgoing side, bits 16 to 23 the incoming side's coverage (vx_render::ChunkFade). Both sides
-// test the same 4x4 ordered dither threshold per pixel against the same coverage, the incoming
-// side keeping the pixels under it and the outgoing side the rest, so every pixel shows exactly
-// one of them and the change dissolves over `lod_fade_s` instead of popping.
+// outgoing side, bits 16 to 23 the clock tick it started at (vx_render::ChunkFade), so a chunk's
+// table entry is written only when its crossfade starts and ends. Both sides test the same 4x4
+// ordered dither threshold per pixel against the same coverage, the incoming side keeping the
+// pixels under it and the outgoing side the rest, so every pixel shows exactly one of them and
+// the change dissolves over `lod_fade_s` instead of popping.
 const FLAG_FADING: u32 = 2u;
 const FLAG_FADE_OUT: u32 = 4u;
-const FADE_COVERAGE_SHIFT: u32 = 16u;
+const FADE_SHIFT: u32 = 16u;
+// vx_render::FADE_TICKS.
+const FADE_TICKS: u32 = 128u;
 
-// True when the chunk with table flags `flags` draws the pixel at `pixel`.
-fn lod_fade_keeps(pixel: vec2<f32>, flags: u32) -> bool {
-    if (flags & FLAG_FADING) == 0u {
+// The crossfade bits of `flags` with the start tick replaced by the incoming side's coverage at
+// `clock`, 0 to 255.
+fn lod_fade_state(flags: u32, clock: u32) -> u32 {
+    let age = min((clock - (flags >> FADE_SHIFT)) & 0xffu, FADE_TICKS);
+    return (flags & (FLAG_FADING | FLAG_FADE_OUT)) | ((age * 255u / FADE_TICKS) << FADE_SHIFT);
+}
+
+// True when the chunk in the state `state` (`lod_fade_state`) draws the pixel at `pixel`.
+fn lod_fade_keeps(pixel: vec2<f32>, state: u32) -> bool {
+    if (state & FLAG_FADING) == 0u {
         return true;
     }
     let bayer = array<u32, 16>(0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
     let p = vec2<u32>(pixel) & vec2<u32>(3u);
     // Thresholds at the centres of 16 steps over 0 to 255.
     let threshold = bayer[p.y * 4u + p.x] * 16u + 8u;
-    let coverage = (flags >> FADE_COVERAGE_SHIFT) & 0xffu;
+    let coverage = (state >> FADE_SHIFT) & 0xffu;
     let incoming_here = threshold < coverage;
-    return incoming_here != ((flags & FLAG_FADE_OUT) != 0u);
+    return incoming_here != ((state & FLAG_FADE_OUT) != 0u);
 }
 // END S
 // Highest material id with a weight varying: vx_render::TERRAIN_MATERIAL_IDS minus one. Ids 13 to
@@ -636,7 +647,7 @@ struct VertexOut {
     // metres (M4.8, `rock_tint`).
     @location(9) rock: vec4<f32>,
     // BEGIN S (M4.8)
-    // The chunk's table flags, for the level change crossfade (`lod_fade_keeps`).
+    // The chunk's `lod_fade_state`.
     @location(14) @interpolate(flat) lod_fade: u32,
     // END S
 };
@@ -692,7 +703,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
     out.variation_coarse = VARIATION_PER_PIXEL;
     out.ground_level_code = clamp(round(log2(chunk.voxel_size_m)) + GROUND_LEVEL_BIAS, 1.0, 31.0);
     // BEGIN S (M4.8)
-    out.lod_fade = chunk.flags;
+    out.lod_fade = lod_fade_state(chunk.flags, frame.fade_clock);
     // END S
     if chunk.voxel_size_m <= VARIATION_VERTEX_VOXEL_M {
         out.variation_coarse =

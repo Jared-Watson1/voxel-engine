@@ -206,12 +206,14 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                                 "streaming",
                                 format!(
                                     "{:.0} m/s, coarse {:.1} % ({} leaves), {} level changes in view, {} pops, \
-                                     budgets {} splits / {:.1} MB uploads, {} re-ranked",
+                                     {} fading ({} ghosts), budgets {} splits / {:.1} MB uploads, {} re-ranked",
                                     w.speed_m_s,
                                     100.0 * w.coverage.coarse_area_share,
                                     w.coverage.coarse_leaves,
                                     w.view_commits,
                                     w.pops,
+                                    w.fading,
+                                    w.ghosts,
                                     w.split_starts_budget,
                                     w.upload_bytes_budget as f64 / 1.0e6,
                                     w.reranked_total
@@ -340,8 +342,8 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                                     ui,
                                     "culling",
                                     format!(
-                                        "{} chunks, {} triangles ({} frames old)",
-                                        c.visible_chunks, c.triangles, c.frames_old
+                                        "{} chunks, {} triangles, {} fading ({} frames old)",
+                                        c.visible_chunks, c.triangles, c.fading_triangles, c.frames_old
                                     ),
                                 ),
                                 None => row(ui, "culling", "pending".into()),

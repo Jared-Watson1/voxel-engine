@@ -267,7 +267,8 @@ struct ReadbackSlot {
 /// with no free buffer skips its readback and the statistics simply age.
 struct ReadbackRing {
     slots: Vec<ReadbackSlot>,
-    latest: Option<(Counters, u64)>,
+    /// The main view's counters and its crossfade list's (M4.8 S), and the frame they are of.
+    latest: Option<([Counters; 2], u64)>,
 }
 
 const READBACK_RING: usize = 3;
@@ -278,7 +279,7 @@ impl ReadbackRing {
             .map(|i| ReadbackSlot {
                 buffer: device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(&format!("terrain counters readback {i}")),
-                    size: size_of::<Counters>() as u64,
+                    size: size_of::<[Counters; 2]>() as u64,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 }),
@@ -302,7 +303,11 @@ impl ReadbackRing {
         let Some(slot) = self.slots.iter_mut().find(|s| s.state == SlotState::Free) else {
             return;
         };
-        encoder.copy_buffer_to_buffer(counters, 0, &slot.buffer, 0, size_of::<Counters>() as u64);
+        let size = size_of::<Counters>() as u64;
+        for (k, view) in [MAIN_VIEW, FADE_VIEW].into_iter().enumerate() {
+            let offset = CullPass::draw_args_offset(view);
+            encoder.copy_buffer_to_buffer(counters, offset, &slot.buffer, k as u64 * size, size);
+        }
         slot.frame = frame;
         slot.state = SlotState::Copied;
     }
@@ -343,7 +348,7 @@ impl ReadbackRing {
                 MAP_OK => {
                     let counters = {
                         match slot.buffer.get_mapped_range(..) {
-                            Ok(view) => Some(*bytemuck::from_bytes::<Counters>(&view)),
+                            Ok(view) => Some(*bytemuck::from_bytes::<[Counters; 2]>(&view)),
                             Err(_) => None,
                         }
                     };
@@ -758,13 +763,14 @@ impl CullPass {
         let per_view = size_of::<Counters>()
             + MAX_SLOTS * size_of::<VisibleEntry>()
             + CULL_VIEW_STRIDE as usize;
-        CULL_SLOTS as usize * per_view + READBACK_RING * size_of::<Counters>()
+        CULL_SLOTS as usize * per_view + READBACK_RING * size_of::<[Counters; 2]>()
     }
 
     pub(crate) fn cull_stats(&self, frame_now: u64) -> Option<CullStats> {
-        self.readback.latest.map(|(counters, frame)| CullStats {
-            visible_chunks: counters.group_count_x,
-            triangles: counters.index_count / 3,
+        self.readback.latest.map(|([main, fade], frame)| CullStats {
+            visible_chunks: main.group_count_x + fade.group_count_x,
+            triangles: (main.index_count + fade.index_count) / 3,
+            fading_triangles: fade.index_count / 3,
             frames_old: frame_now.saturating_sub(frame).min(u64::from(u32::MAX)) as u32,
         })
     }

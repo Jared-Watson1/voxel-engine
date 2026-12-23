@@ -7,7 +7,7 @@
 //! octree's own update does bounded work per frame, and nothing here walks every node per frame.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
@@ -19,12 +19,13 @@ use vx_core::{
     WorldConfig, WorldPos,
 };
 use vx_render::{
-    ChunkFade, ChunkPlacement, InstanceHandle, InstancePlacement, MATERIAL_TILE_M, MeshHandle,
-    MeshUpload, Renderer, VARIATION_PERIOD_M,
+    ChunkFade, ChunkPlacement, FADE_TICKS, InstanceHandle, InstancePlacement, MATERIAL_TILE_M,
+    MeshHandle, MeshUpload, PoolError, Renderer, VARIATION_PERIOD_M,
 };
 use vx_voxel::{
-    Brush, BrushShape, Chunk, ChunkKey, ChunkStore, DISTANCE_UNITS_PER_VOXEL, Face, LodCoverage,
-    LodMotion, LodParams, LodStats, LodTree, PackedMesh, Voxel, transition_slab,
+    ALL_FACES_MASK, Brush, BrushShape, Chunk, ChunkKey, ChunkStore, DISTANCE_UNITS_PER_VOXEL, Face,
+    KeyMap, LodCoverage, LodMotion, LodParams, LodStats, LodTree, LodUpdate, PackedMesh, Voxel,
+    cone_sees_box, transition_slab,
 };
 use vx_worldgen::{ChunkClass, Flora, PlanetSampler, mesh_surface_chunk};
 
@@ -64,6 +65,13 @@ pub const VIEW_COMMIT_RANGE_M: f64 = 1500.0;
 const TELEPORT_STEP_M: f64 = 2000.0;
 /// Time constant of the smoothing of the camera velocity estimate, seconds (M4.8 S).
 const VELOCITY_SMOOTHING_S: f64 = 0.25;
+/// Longest time after the world starts or the camera teleports during which level changes swap at
+/// once instead of crossfading, seconds (M4.8 S): the whole view is replaced level by level then,
+/// and a crossfade per level would only hold it back. Ends earlier once the octree settles.
+const CUT_SETTLE_S: f64 = 5.0;
+/// Frames between walks of the octree for the coverage measure, which costs as much as the rest
+/// of a quiet octree update (M4.8 S).
+const COVERAGE_EVERY_FRAMES: u64 = 8;
 /// Most roots the octree may start from: a radius and level count that would give more are
 /// raised to a coarser top level (D30), since every root is generated and meshed at startup.
 const MAX_ROOTS: usize = 4096;
@@ -151,18 +159,97 @@ struct Node {
     visible: bool,
     mask: u8,
     bytes: usize,
-    /// When the key's level change crossfade started and whether it is the outgoing side (M4.8
-    /// S). An outgoing key stays drawn until the crossfade ends.
-    fade: Option<(Instant, bool)>,
+    /// The key's part in a level change crossfade (M4.8 S). An outgoing key stays drawn until
+    /// the octree ends the crossfade.
+    fade: Option<NodeFade>,
 }
 
-/// The mesh of a key the octree released while it faded out (a merge's children, M4.8 S): drawn
-/// as the outgoing side of its crossfade, then freed.
+/// A key's part in a level change crossfade (M4.8 S).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NodeFade {
+    /// The crossfades' clock when it started ([`World::fade_tick`]).
+    start: u8,
+    outgoing: bool,
+    /// The key is one of the finer chunks of the level change.
+    fine: bool,
+}
+
+/// What a key the octree released while it faded out (a merge's children, M4.8 S) still draws
+/// until its crossfade ends.
 struct Ghost {
     key: ChunkKey,
-    mesh: MeshHandle,
     mask: u8,
-    start: Instant,
+    mesh: Option<MeshHandle>,
+    /// Kept only for the layers the coarser chunk does not scatter.
+    instances: Option<InstanceHandle>,
+}
+
+/// Where the resident chunks live: the renderer in the game, a model of its pools in tests. The
+/// methods are the renderer's of the same names.
+pub trait ChunkPool {
+    fn upload_mesh(
+        &mut self,
+        mesh: &MeshUpload,
+        placement: ChunkPlacement,
+    ) -> Result<MeshHandle, PoolError>;
+    fn set_placement(&mut self, handle: MeshHandle, placement: ChunkPlacement);
+    fn set_fade(&mut self, handle: MeshHandle, fade: ChunkFade);
+    fn free_mesh(&mut self, handle: MeshHandle);
+    fn upload_instances(
+        &mut self,
+        instances: &[PackedInstance],
+        placement: InstancePlacement,
+    ) -> Result<InstanceHandle, PoolError>;
+    fn set_instance_placement(&mut self, handle: InstanceHandle, placement: InstancePlacement);
+    fn set_instance_fade(&mut self, handle: InstanceHandle, fade: ChunkFade, layers: u8);
+    fn free_instances(&mut self, handle: InstanceHandle);
+    fn set_fade_clock(&mut self, tick: u8);
+}
+
+impl ChunkPool for Renderer {
+    fn upload_mesh(
+        &mut self,
+        mesh: &MeshUpload,
+        placement: ChunkPlacement,
+    ) -> Result<MeshHandle, PoolError> {
+        Renderer::upload_mesh(self, mesh, placement)
+    }
+
+    fn set_placement(&mut self, handle: MeshHandle, placement: ChunkPlacement) {
+        Renderer::set_placement(self, handle, placement);
+    }
+
+    fn set_fade(&mut self, handle: MeshHandle, fade: ChunkFade) {
+        Renderer::set_fade(self, handle, fade);
+    }
+
+    fn free_mesh(&mut self, handle: MeshHandle) {
+        Renderer::free_mesh(self, handle);
+    }
+
+    fn upload_instances(
+        &mut self,
+        instances: &[PackedInstance],
+        placement: InstancePlacement,
+    ) -> Result<InstanceHandle, PoolError> {
+        Renderer::upload_instances(self, instances, placement)
+    }
+
+    fn set_instance_placement(&mut self, handle: InstanceHandle, placement: InstancePlacement) {
+        Renderer::set_instance_placement(self, handle, placement);
+    }
+
+    fn set_instance_fade(&mut self, handle: InstanceHandle, fade: ChunkFade, layers: u8) {
+        Renderer::set_instance_fade(self, handle, fade, layers);
+    }
+
+    fn free_instances(&mut self, handle: InstanceHandle) {
+        Renderer::free_instances(self, handle);
+    }
+
+    fn set_fade_clock(&mut self, tick: u8) {
+        Renderer::set_fade_clock(self, tick);
+    }
 }
 
 /// Counters shown in the overlay and the BENCH line.
@@ -193,6 +280,8 @@ pub struct WorldStats {
     /// Main thread time of the whole update this frame and its peak.
     pub update_ms: f64,
     pub update_ms_max: f64,
+    /// Main thread time of the octree's update this frame and its peak.
+    pub lod_ms: f64,
     pub lod_ms_max: f64,
     pub rebases: u64,
     pub rebase_ms_max: f64,
@@ -208,8 +297,11 @@ pub struct WorldStats {
     pub coverage: LodCoverage,
     /// Level changes shown inside the view within [`VIEW_COMMIT_RANGE_M`] (M4.8 S).
     pub view_commits: u64,
-    /// Of those, the ones shown without a crossfade: visible pops.
+    /// Of those, the ones that swapped in one frame, without a crossfade: visible pops.
     pub pops: u64,
+    /// Regions in a crossfade and the released chunks still drawn in one (M4.8 S).
+    pub fading: usize,
+    pub ghosts: usize,
     /// Camera speed estimated from its motion between updates, m/s.
     pub speed_m_s: f64,
     /// This frame's split start and upload budgets, scaled by the speed (M4.8 S).
@@ -240,19 +332,9 @@ impl StreamView {
         }
     }
 
-    /// True when the box `min`..`max` seen from `camera` may overlap the cone: its centre's
-    /// angle from the view axis is within the half angle plus the box's angular radius.
+    /// True when the box `min`..`max` seen from `camera` may overlap the cone.
     pub fn sees(&self, camera: DVec3, min: DVec3, max: DVec3) -> bool {
-        let centre = (min + max) * 0.5;
-        let to = centre - camera;
-        let d = to.length();
-        let radius = (max - min).length() * 0.5;
-        if d <= radius {
-            return true;
-        }
-        let angle = (to.dot(self.forward) / d).clamp(-1.0, 1.0).acos();
-        let slack = (radius / d).clamp(-1.0, 1.0).asin();
-        angle <= self.cos_half_angle.acos() + slack
+        cone_sees_box(camera, self.forward, self.cos_half_angle, min, max)
     }
 }
 
@@ -264,7 +346,7 @@ pub struct World {
     flora: Option<Arc<Flora>>,
     jobs: JobSystem,
     lod: LodTree,
-    nodes: HashMap<ChunkKey, Node>,
+    nodes: KeyMap<Node>,
     /// Every brush applied this session. A generate or mesh job replays the brushes that reach
     /// its samples, at its own level, so edits survive eviction and show at every level (D16, D20).
     edits: EditLog,
@@ -293,9 +375,11 @@ pub struct World {
     rerank_due: bool,
     /// The clock of the octree's request deadlines starts here (M4.8 S).
     created: Instant,
-    /// Keys in a level change crossfade and the released meshes fading out (M4.8 S).
-    fading: Vec<ChunkKey>,
+    /// The released chunks still fading out (M4.8 S).
     ghosts: Vec<Ghost>,
+    /// When the world started or the camera last teleported, until the octree settles or
+    /// [`CUT_SETTLE_S`] passes: level changes swap at once.
+    cut_at: Option<Instant>,
 }
 
 impl World {
@@ -333,7 +417,7 @@ impl World {
             flora: None,
             jobs,
             lod,
-            nodes: HashMap::new(),
+            nodes: KeyMap::default(),
             edits: EditLog::default(),
             batches: EditBatches::default(),
             shell_m: shell,
@@ -353,8 +437,8 @@ impl World {
             velocity_m_s: DVec3::ZERO,
             rerank_due: false,
             created: Instant::now(),
-            fading: Vec::new(),
             ghosts: Vec::new(),
+            cut_at: None,
         }
     }
 
@@ -450,12 +534,33 @@ impl World {
 
     /// Runs the main thread part of the pipeline for one frame: the render origin, the octree,
     /// worker results and uploads within the byte budget.
-    pub fn update(&mut self, camera: WorldPos, view: StreamView, renderer: &mut Renderer) {
+    pub fn update(&mut self, camera: WorldPos, view: StreamView, pool: &mut impl ChunkPool) {
+        self.update_at(camera, view, Instant::now(), pool);
+    }
+
+    /// [`World::update`] at the time `now` of the camera's motion and the crossfades.
+    fn update_at(
+        &mut self,
+        camera: WorldPos,
+        view: StreamView,
+        now: Instant,
+        pool: &mut impl ChunkPool,
+    ) {
         profiling::scope!("World::update");
         let start = Instant::now();
         self.frame += 1;
-        self.track_velocity(camera.m, start);
-        self.rebase_if_needed(camera.m, renderer);
+        if self.last_camera.is_none() {
+            self.created = now;
+            self.cut_at = Some(now);
+        }
+        self.track_velocity(camera.m, now);
+        self.rebase_if_needed(camera.m, pool);
+        if self
+            .cut_at
+            .is_some_and(|at| (now - at).as_secs_f64() > CUT_SETTLE_S || self.lod.is_settled())
+        {
+            self.cut_at = None;
+        }
         let lod_start = Instant::now();
         self.scale_budgets();
         let motion = LodMotion {
@@ -463,40 +568,85 @@ impl World {
             forward: view.forward,
             lead_s: self.config.lod_lead_s,
             split_starts: self.stats.split_starts_budget,
-            time_s: (start - self.created).as_secs_f64(),
+            time_s: (now - self.created).as_secs_f64(),
+            fade_s: if self.cut_at.is_none() {
+                self.config.lod_fade_s
+            } else {
+                0.0
+            },
+            view_cos_half_angle: view.cos_half_angle,
         };
         let update = self.lod.update_moving(camera.m, &motion);
-        self.stats.lod_ms_max = self
-            .stats
-            .lod_ms_max
-            .max(lod_start.elapsed().as_secs_f64() * 1.0e3);
+        self.stats.lod_ms = lod_start.elapsed().as_secs_f64() * 1.0e3;
+        self.stats.lod_ms_max = self.stats.lod_ms_max.max(self.stats.lod_ms);
         for request in &update.requests {
             self.request(request.key, request.priority);
         }
         self.rerank(&update.priorities);
         self.reprioritize_jobs();
-        // A level change (an update that both shows and hides keys) crossfades: every key it
-        // shows fades in and every key it hides fades out over `lod_fade_s`, all from this
-        // instant, so the two sides' dither patterns are complementary (M4.8 S).
-        let crossfade = self.config.lod_fade_s > 0.0
-            && update.visibility.iter().any(|v| v.1)
-            && update.visibility.iter().any(|v| !v.1);
-        for &(key, visible) in &update.visibility {
-            let mut truncated = false;
-            if let Some(node) = self.nodes.get_mut(&key) {
-                node.visible = visible;
-                truncated = node.fade.is_some();
-                node.fade = (crossfade && node.mesh.is_some()).then_some((start, !visible));
-                if node.fade.is_some() && !truncated {
-                    self.fading.push(key);
+        self.apply_level_changes(&update, camera.m, &view, self.fade_tick(now), pool);
+        self.poll_results();
+        self.upload(pool);
+        self.refresh_stats();
+        if self.frame.is_multiple_of(COVERAGE_EVERY_FRAMES) {
+            self.stats.coverage = self.lod.coverage(camera.m, view.forward, COVERAGE_RANGE_M);
+        }
+        let ms = start.elapsed().as_secs_f64() * 1.0e3;
+        self.stats.update_ms = ms;
+        self.stats.update_ms_max = self.stats.update_ms_max.max(ms);
+    }
+
+    /// Applies the octree's visibility, crossfade and mask changes to the chunk table and
+    /// releases what it let go. Each changed key is written once, in its final state.
+    fn apply_level_changes(
+        &mut self,
+        update: &LodUpdate,
+        camera: DVec3,
+        view: &StreamView,
+        tick: u8,
+        pool: &mut impl ChunkPool,
+    ) {
+        pool.set_fade_clock(tick);
+        for &region in &update.fade_ends {
+            for key in family(region) {
+                if let Some(node) = self.nodes.get_mut(&key)
+                    && node.fade.take().is_some()
+                {
+                    self.write_node(key, pool);
                 }
             }
-            self.write_placement(key, renderer);
-            self.write_fade(key, start, renderer);
-            if visible && self.in_view(key, camera.m, &view) {
-                self.stats.view_commits += 1;
-                if !crossfade || truncated {
-                    self.stats.pops += 1;
+        }
+        if !update.fade_ends.is_empty() {
+            // Sorted, so the ghosts of a region are found by its key.
+            let mut ended = update.fade_ends.clone();
+            ended.sort_unstable();
+            self.ghosts.retain(|g| {
+                let over = ended.binary_search(&g.key.parent()).is_ok();
+                if over {
+                    free_ghost(g, pool);
+                }
+                !over
+            });
+        }
+        for &(key, visible) in &update.visibility {
+            if let Some(node) = self.nodes.get_mut(&key) {
+                node.visible = visible;
+            }
+        }
+        for fade in &update.fade_starts {
+            for key in family(fade.key) {
+                let coarse = key == fade.key;
+                if let Some(node) = self.nodes.get_mut(&key) {
+                    node.fade = Some(NodeFade {
+                        start: tick,
+                        outgoing: coarse == fade.split,
+                        fine: !coarse,
+                    });
+                    if coarse == fade.split {
+                        // The outgoing side's mask ([`vx_voxel::LodFade`]): the coarse chunk ends
+                        // on the finer level's faces, as its neighbours and its children do (D22).
+                        node.mask = if coarse { ALL_FACES_MASK } else { 0 };
+                    }
                 }
             }
         }
@@ -504,19 +654,22 @@ impl World {
             if let Some(node) = self.nodes.get_mut(&key) {
                 node.mask = mask;
             }
-            self.write_placement(key, renderer);
+            // Every key shown in this update is among the masks.
+            self.write_node(key, pool);
+        }
+        for &(key, visible) in &update.visibility {
+            if !visible {
+                self.write_node(key, pool);
+            } else if self.in_view(key, camera, view) {
+                self.stats.view_commits += 1;
+                if self.nodes.get(&key).is_none_or(|n| n.fade.is_none()) {
+                    self.stats.pops += 1;
+                }
+            }
         }
         for &key in &update.releases {
-            self.remove(key, renderer);
+            self.remove(key, pool);
         }
-        self.advance_fades(start, renderer);
-        self.poll_results();
-        self.upload(renderer);
-        self.refresh_stats();
-        self.stats.coverage = self.lod.coverage(camera.m, view.forward, COVERAGE_RANGE_M);
-        let ms = start.elapsed().as_secs_f64() * 1.0e3;
-        self.stats.update_ms = ms;
-        self.stats.update_ms_max = self.stats.update_ms_max.max(ms);
     }
 
     /// Sets this frame's split start and upload budgets from the camera speed: linear from the
@@ -558,7 +711,10 @@ impl World {
         if !self.uploads.is_empty() {
             let mut uploads = std::mem::take(&mut self.uploads).into_vec();
             for Reverse(u) in &mut uploads {
-                if let Some(node) = self.nodes.get(&u.key) {
+                // An edit's upload keeps its place in front (D9).
+                if u.priority != Priority::EDIT
+                    && let Some(node) = self.nodes.get(&u.key)
+                {
                     u.priority = node.cell.get();
                 }
             }
@@ -583,6 +739,7 @@ impl World {
             let step = camera - last;
             if step.length() > TELEPORT_STEP_M {
                 self.velocity_m_s = DVec3::ZERO;
+                self.cut_at = Some(now);
             } else if dt_s > 0.0 {
                 let k = 1.0 - (-dt_s / VELOCITY_SMOOTHING_S).exp();
                 self.velocity_m_s += (step / dt_s - self.velocity_m_s) * k;
@@ -600,81 +757,61 @@ impl World {
         d_m <= VIEW_COMMIT_RANGE_M && view.sees(camera, min, max)
     }
 
-    /// The incoming side's coverage of a crossfade that started at `start`, 0 to 255, or `None`
-    /// once it is over.
-    fn fade_coverage(&self, start: Instant, now: Instant) -> Option<u8> {
-        let t = (now - start).as_secs_f64() / self.config.lod_fade_s;
-        (t < 1.0).then(|| (t.max(0.0) * 255.0).round() as u8)
+    /// The crossfades' clock at `now`: [`FADE_TICKS`] per `lod_fade_s`, modulo 256.
+    fn fade_tick(&self, now: Instant) -> u8 {
+        if self.config.lod_fade_s <= 0.0 {
+            return 0;
+        }
+        let fades = (now - self.created).as_secs_f64() / self.config.lod_fade_s;
+        ((fades * f64::from(FADE_TICKS)) as u64 % 256) as u8
     }
 
-    /// Writes `key`'s crossfade state to its mesh.
-    fn write_fade(&self, key: ChunkKey, now: Instant, renderer: &mut Renderer) {
+    /// The layers (bit per `Layer`) whose coarsest scattering level is `level`: in a level change
+    /// between `level` and the next, only the finer chunks hold their plants (D59).
+    fn layers_ending_at(&self, level: u8) -> u8 {
+        let max_levels = &self.planet.flora.max_levels;
+        (0..max_levels.len())
+            .filter(|&l| max_levels[l] == u32::from(level))
+            .fold(0, |bits, l| bits | 1 << l)
+    }
+
+    /// Writes `key`'s placement and crossfade to its mesh and its plants.
+    fn write_node(&self, key: ChunkKey, pool: &mut impl ChunkPool) {
         let Some(node) = self.nodes.get(&key) else {
             return;
         };
-        let Some(handle) = node.mesh else {
-            return;
-        };
-        let fade = match node
-            .fade
-            .and_then(|(s, out)| Some((self.fade_coverage(s, now)?, out)))
-        {
-            Some((c, false)) => ChunkFade::In(c),
-            Some((c, true)) => ChunkFade::Out(c),
+        if let Some(handle) = node.mesh {
+            pool.set_placement(handle, self.placement(key, node));
+        }
+        if let Some(handle) = node.instances {
+            pool.set_instance_placement(handle, self.instance_placement(key, node.visible));
+        }
+        self.write_fade(key, node, pool);
+    }
+
+    fn write_fade(&self, key: ChunkKey, node: &Node, pool: &mut impl ChunkPool) {
+        let fade = match node.fade {
             None => ChunkFade::None,
+            Some(f) if f.outgoing => ChunkFade::Out(f.start),
+            Some(f) => ChunkFade::In(f.start),
         };
-        renderer.set_fade(handle, fade);
-    }
-
-    /// Advances every crossfade to `now`: writes the coverage, ends the finished ones (an
-    /// outgoing key is hidden, a ghost freed).
-    fn advance_fades(&mut self, now: Instant, renderer: &mut Renderer) {
-        let mut fading = std::mem::take(&mut self.fading);
-        fading.retain(|&key| {
-            let Some(node) = self.nodes.get_mut(&key) else {
-                return false;
+        if let Some(handle) = node.mesh {
+            pool.set_fade(handle, fade);
+        }
+        if let Some(handle) = node.instances {
+            // The coarse chunk scatters nothing the finer ones lack: its plants swap with theirs.
+            let layers = match node.fade {
+                Some(f) if f.fine => self.layers_ending_at(key.level),
+                _ => 0,
             };
-            let Some((start, _)) = node.fade else {
-                return false;
-            };
-            if (now - start).as_secs_f64() >= self.config.lod_fade_s {
-                node.fade = None;
-                self.write_placement(key, renderer);
-                self.write_fade(key, now, renderer);
-                return false;
-            }
-            self.write_fade(key, now, renderer);
-            true
-        });
-        self.fading = fading;
-        let mut ghosts = std::mem::take(&mut self.ghosts);
-        ghosts.retain(|g| match self.fade_coverage(g.start, now) {
-            Some(c) => {
-                renderer.set_fade(g.mesh, ChunkFade::Out(c));
-                true
-            }
-            None => {
-                renderer.free_mesh(g.mesh);
-                false
-            }
-        });
-        self.ghosts = ghosts;
-    }
-
-    fn write_placement(&self, key: ChunkKey, renderer: &mut Renderer) {
-        if let Some(node) = self.nodes.get(&key) {
-            if let Some(handle) = node.mesh {
-                renderer.set_placement(handle, self.placement(key, node));
-            }
-            if let Some(handle) = node.instances {
-                renderer.set_instance_placement(handle, self.instance_placement(key, node));
-            }
+            let fade = if layers == 0 { ChunkFade::None } else { fade };
+            pool.set_instance_fade(handle, fade, layers);
         }
     }
 
     /// Moves the render origin to the camera when it has drifted beyond the rebase distance and
     /// rewrites every resident chunk's placement once (D23).
-    fn rebase_if_needed(&mut self, camera: DVec3, renderer: &mut Renderer) {
+    fn rebase_if_needed(&mut self, camera: DVec3, pool: &mut impl ChunkPool) {
         if (camera - self.origin).length() <= self.config.origin_rebase_m {
             return;
         }
@@ -682,14 +819,14 @@ impl World {
         self.origin = self.snap_to_voxel_grid(camera);
         for (&key, node) in &self.nodes {
             if let Some(handle) = node.mesh {
-                renderer.set_placement(handle, self.placement(key, node));
+                pool.set_placement(handle, self.placement(key, node));
             }
             if let Some(handle) = node.instances {
-                renderer.set_instance_placement(handle, self.instance_placement(key, node));
+                pool.set_instance_placement(handle, self.instance_placement(key, node.visible));
             }
         }
         for g in &self.ghosts {
-            renderer.set_placement(g.mesh, self.placement_of(g.key, g.mask, true));
+            self.write_ghost(g, pool);
         }
         self.stats.rebases += 1;
         self.stats.rebase_ms_max = self
@@ -698,9 +835,18 @@ impl World {
             .max(start.elapsed().as_secs_f64() * 1.0e3);
     }
 
+    fn write_ghost(&self, g: &Ghost, pool: &mut impl ChunkPool) {
+        if let Some(mesh) = g.mesh {
+            pool.set_placement(mesh, self.placement_of(g.key, g.mask, true));
+        }
+        if let Some(instances) = g.instances {
+            pool.set_instance_placement(instances, self.instance_placement(g.key, true));
+        }
+    }
+
     /// Where `node`'s mesh draws; an outgoing key of a crossfade stays visible until it ends.
     fn placement(&self, key: ChunkKey, node: &Node) -> ChunkPlacement {
-        let fading_out = node.fade.is_some_and(|f| f.1);
+        let fading_out = node.fade.is_some_and(|f| f.outgoing);
         self.placement_of(key, node.mask, node.visible || fading_out)
     }
 
@@ -724,12 +870,12 @@ impl World {
 
     /// Where a chunk's plants draw: its origin relative to the render origin, as the mesh's
     /// (D23), and the metres per unit of the instances' chunk local positions.
-    fn instance_placement(&self, key: ChunkKey, node: &Node) -> InstancePlacement {
+    fn instance_placement(&self, key: ChunkKey, visible: bool) -> InstancePlacement {
         InstancePlacement {
             offset_m: chunk_offset_m(key, self.origin, self.config.voxel_size_m),
             unit_m: (key.voxel_size_m(self.config.voxel_size_m)
                 / vx_core::flora::INSTANCE_UNITS_PER_VOXEL) as f32,
-            visible: node.visible,
+            visible,
         }
     }
 
@@ -910,7 +1056,7 @@ impl World {
     /// Uploads every edit batch that completed this frame whole, whatever its size, so an edit's
     /// levels change together; then queued meshes in priority order until the frame's byte budget
     /// is spent (at least one mesh per frame so a mesh larger than the budget still lands).
-    fn upload(&mut self, renderer: &mut Renderer) {
+    fn upload(&mut self, pool: &mut impl ChunkPool) {
         profiling::scope!("World::upload");
         let start = Instant::now();
         let mut bytes = 0;
@@ -919,14 +1065,14 @@ impl World {
         self.batches
             .release(self.frame, EDIT_BATCH_MAX_FRAMES, &mut released);
         for upload in released {
-            bytes += self.upload_one(upload, renderer, &mut retry);
+            bytes += self.upload_one(upload, pool, &mut retry);
         }
         while let Some(Reverse(upload)) = self.uploads.pop() {
             if bytes > 0 && bytes + upload.bytes() > self.stats.upload_bytes_budget {
                 self.uploads.push(Reverse(upload));
                 break;
             }
-            bytes += self.upload_one(upload, renderer, &mut retry);
+            bytes += self.upload_one(upload, pool, &mut retry);
         }
         for upload in retry {
             self.uploads.push(Reverse(upload));
@@ -941,7 +1087,7 @@ impl World {
     fn upload_one(
         &mut self,
         mut upload: Upload,
-        renderer: &mut Renderer,
+        pool: &mut impl ChunkPool,
         retry: &mut Vec<Upload>,
     ) -> usize {
         let key = upload.key;
@@ -961,7 +1107,7 @@ impl World {
                 regular_index_count: upload.mesh.regular_index_count,
                 transition_index_counts: upload.mesh.transition_index_counts,
             };
-            Some(renderer.upload_mesh(&mesh, self.placement(key, node)))
+            Some(pool.upload_mesh(&mesh, self.placement(key, node)))
         };
         let Some(node) = self.nodes.get_mut(&key) else {
             return size;
@@ -989,20 +1135,16 @@ impl World {
             None => set_mesh(&mut self.counts, node, None),
         };
         if let Some(old) = old {
-            renderer.free_mesh(old);
+            pool.free_mesh(old);
         }
         // The plants replace the old batch with the mesh; a full pool leaves the chunk without
         // them, counted and logged rather than retried (the mesh is what keeps the world whole).
         let instances = if upload.instances.is_empty() {
             None
         } else {
-            let placement = InstancePlacement {
-                offset_m: chunk_offset_m(key, self.origin, self.config.voxel_size_m),
-                unit_m: (key.voxel_size_m(self.config.voxel_size_m)
-                    / vx_core::flora::INSTANCE_UNITS_PER_VOXEL) as f32,
-                visible: node.visible,
-            };
-            match renderer.upload_instances(&upload.instances, placement) {
+            let visible = node.visible;
+            let placement = self.instance_placement(key, visible);
+            match pool.upload_instances(&upload.instances, placement) {
                 Ok(handle) => {
                     self.stats.instance_uploads += 1;
                     Some(handle)
@@ -1024,17 +1166,22 @@ impl World {
             return size;
         };
         if let Some(old) = std::mem::replace(&mut node.instances, instances) {
-            renderer.free_instances(old);
+            pool.free_instances(old);
         }
         set_pending(&mut self.counts, node, false);
+        let faded = node.fade.is_some();
         if !node.reported {
             node.reported = true;
             self.lod.mark_ready(key);
         }
+        if faded {
+            // An edit's remesh in the middle of a crossfade takes over the old mesh's part.
+            self.write_node(key, pool);
+        }
         size
     }
 
-    fn remove(&mut self, key: ChunkKey, renderer: &mut Renderer) {
+    fn remove(&mut self, key: ChunkKey, pool: &mut impl ChunkPool) {
         if let Some(mut node) = self.nodes.remove(&key) {
             node.token.cancel();
             // Cancelled jobs move to the front of the queue at the next re-rank, where a worker
@@ -1042,20 +1189,29 @@ impl World {
             node.cell.set(Priority(1));
             self.rerank_due = true;
             set_pending(&mut self.counts, &mut node, false);
-            if let Some(handle) = set_mesh(&mut self.counts, &mut node, None) {
-                // A key fading out keeps drawing as a ghost until its crossfade ends (M4.8 S).
-                match node.fade {
-                    Some((start, true)) => self.ghosts.push(Ghost {
-                        key,
-                        mesh: handle,
-                        mask: node.mask,
-                        start,
-                    }),
-                    _ => renderer.free_mesh(handle),
+            let mesh = set_mesh(&mut self.counts, &mut node, None);
+            let mut ghost = Ghost {
+                key,
+                mask: node.mask,
+                mesh,
+                instances: node.instances.take(),
+            };
+            // A key fading out keeps drawing until its crossfade ends (M4.8 S), its plants only
+            // where the coarser chunk does not hold the same ones.
+            if let Some(fade) = node.fade.filter(|f| f.outgoing) {
+                let layers = self.layers_ending_at(key.level);
+                if let Some(plants) = ghost.instances {
+                    if layers == 0 {
+                        pool.free_instances(plants);
+                        ghost.instances = None;
+                    } else {
+                        pool.set_instance_fade(plants, ChunkFade::Out(fade.start), layers);
+                    }
                 }
-            }
-            if let Some(handle) = node.instances.take() {
-                renderer.free_instances(handle);
+                self.write_ghost(&ghost, pool);
+                self.ghosts.push(ghost);
+            } else {
+                free_ghost(&ghost, pool);
             }
             self.stats.voxel_bytes -= node.bytes;
             self.batches.forget(key);
@@ -1084,6 +1240,8 @@ impl World {
         s.stages = self.jobs.all_stats();
         s.queued_peak = s.queued_peak.max(self.jobs.queued_total());
         s.lod = self.lod.stats();
+        s.fading = s.lod.fading;
+        s.ghosts = self.ghosts.len();
     }
 
     /// The stored sample at world sample `ws` of `level`, or `None` where no generated chunk
@@ -1270,14 +1428,28 @@ impl World {
     }
 
     /// Frees every GPU mesh; called before the world is dropped so the pools are returned.
-    pub fn release(&mut self, renderer: &mut Renderer) {
+    pub fn release(&mut self, pool: &mut impl ChunkPool) {
         let keys: Vec<ChunkKey> = self.nodes.keys().copied().collect();
         for key in keys {
-            self.remove(key, renderer);
+            self.remove(key, pool);
         }
         for g in self.ghosts.drain(..) {
-            renderer.free_mesh(g.mesh);
+            free_ghost(&g, pool);
         }
+    }
+}
+
+/// `region` and its eight children: the keys a level change of `region` shows or hides.
+fn family(region: ChunkKey) -> impl Iterator<Item = ChunkKey> {
+    std::iter::once(region).chain(region.children().into_iter().flatten())
+}
+
+fn free_ghost(g: &Ghost, pool: &mut impl ChunkPool) {
+    if let Some(mesh) = g.mesh {
+        pool.free_mesh(mesh);
+    }
+    if let Some(instances) = g.instances {
+        pool.free_instances(instances);
     }
 }
 
@@ -1602,5 +1774,461 @@ mod tests {
             camera,
         );
         assert_eq!(a, b);
+    }
+
+    /// A mesh or a batch of plants in [`ModelPool`].
+    #[derive(Debug, Clone, Copy)]
+    struct Resident {
+        offset_m: Vec3,
+        visible: bool,
+        mask: u8,
+        fade: ChunkFade,
+        layers: u8,
+    }
+
+    /// The renderer's chunk table without a GPU.
+    #[derive(Default)]
+    struct ModelPool {
+        clock: u8,
+        next: u16,
+        meshes: std::collections::BTreeMap<u16, Resident>,
+        batches: std::collections::BTreeMap<u16, Resident>,
+        batches_faded: usize,
+    }
+
+    impl Resident {
+        /// The share of its pixels the entry draws at `clock`, as `lod_fade_state` in
+        /// `terrain.wgsl` gives it.
+        fn coverage(&self, clock: u8) -> f64 {
+            let age =
+                |start: u8| (f64::from(clock.wrapping_sub(start)) / f64::from(FADE_TICKS)).min(1.0);
+            match (self.visible, self.fade) {
+                (false, _) => 0.0,
+                (true, ChunkFade::None) => 1.0,
+                (true, ChunkFade::In(start)) => age(start),
+                (true, ChunkFade::Out(start)) => 1.0 - age(start),
+            }
+        }
+    }
+
+    impl ModelPool {
+        fn take(&mut self) -> u16 {
+            self.next += 1;
+            self.next
+        }
+
+        /// The drawn share of every resident mesh.
+        fn coverages(&self) -> std::collections::BTreeMap<u16, f64> {
+            let of = |(&h, r): (&u16, &Resident)| (h, r.coverage(self.clock));
+            self.meshes.iter().map(of).collect()
+        }
+    }
+
+    impl ChunkPool for ModelPool {
+        fn upload_mesh(
+            &mut self,
+            _mesh: &MeshUpload,
+            p: ChunkPlacement,
+        ) -> Result<MeshHandle, PoolError> {
+            let handle = self.take();
+            let resident = Resident {
+                offset_m: p.offset_m,
+                visible: p.visible,
+                mask: p.transition_mask,
+                fade: ChunkFade::None,
+                layers: 0,
+            };
+            self.meshes.insert(handle, resident);
+            Ok(MeshHandle(handle))
+        }
+
+        fn set_placement(&mut self, handle: MeshHandle, p: ChunkPlacement) {
+            let r = self.meshes.get_mut(&handle.0).expect("a resident mesh");
+            (r.offset_m, r.visible, r.mask) = (p.offset_m, p.visible, p.transition_mask);
+        }
+
+        fn set_fade(&mut self, handle: MeshHandle, fade: ChunkFade) {
+            self.meshes
+                .get_mut(&handle.0)
+                .expect("a resident mesh")
+                .fade = fade;
+        }
+
+        fn free_mesh(&mut self, handle: MeshHandle) {
+            self.meshes.remove(&handle.0).expect("a resident mesh");
+        }
+
+        fn upload_instances(
+            &mut self,
+            _instances: &[PackedInstance],
+            p: InstancePlacement,
+        ) -> Result<InstanceHandle, PoolError> {
+            let handle = self.take();
+            let resident = Resident {
+                offset_m: p.offset_m,
+                visible: p.visible,
+                mask: 0,
+                fade: ChunkFade::None,
+                layers: 0,
+            };
+            self.batches.insert(handle, resident);
+            Ok(InstanceHandle(handle))
+        }
+
+        fn set_instance_placement(&mut self, handle: InstanceHandle, p: InstancePlacement) {
+            let r = self.batches.get_mut(&handle.0).expect("a resident batch");
+            (r.offset_m, r.visible) = (p.offset_m, p.visible);
+        }
+
+        fn set_instance_fade(&mut self, handle: InstanceHandle, fade: ChunkFade, layers: u8) {
+            let r = self.batches.get_mut(&handle.0).expect("a resident batch");
+            (r.fade, r.layers) = (fade, layers);
+            assert_eq!(fade == ChunkFade::None, layers == 0);
+            self.batches_faded += usize::from(layers != 0);
+        }
+
+        fn free_instances(&mut self, handle: InstanceHandle) {
+            self.batches.remove(&handle.0).expect("a resident batch");
+        }
+
+        fn set_fade_clock(&mut self, tick: u8) {
+            self.clock = tick;
+        }
+    }
+
+    const FRAME_S: f64 = 1.0 / 60.0;
+
+    /// A small world over a synthetic atlas with its pool, camera and clock: 4 m voxels and a
+    /// short LOD radius keep a level change to a few dozen chunks.
+    struct Rig {
+        world: World,
+        pool: ModelPool,
+        up: DVec3,
+        height_m: f64,
+        view: StreamView,
+        now: Instant,
+    }
+
+    impl Rig {
+        fn new(lod_lead_s: f64, lod_fade_s: f64) -> Self {
+            let mut params = PlanetParams {
+                radius_km: 10.0,
+                ..PlanetParams::default()
+            };
+            params.atlas.cells_per_face = 64;
+            // Shrubs end at level 0 and trees at level 1, so batches of both kinds of level
+            // change hold plants the other side lacks.
+            params.flora.max_levels = [1, 1, 0, 0];
+            let config = WorldConfig {
+                voxel_size_m: 4.0,
+                lod_levels: 6,
+                lod_radius_chunks: 2.0,
+                lod_lead_s,
+                lod_fade_s,
+                ..WorldConfig::default()
+            };
+            config.validate().expect("a valid configuration");
+            let atlas = Arc::new(vx_worldgen::PlanetAtlas::placeholder(1, &params));
+            let sampler = Arc::new(PlanetSampler::new(1, &params, 4.0, atlas));
+            // Land well above the sea.
+            let up = (0..500)
+                .map(|i| {
+                    let a = f64::from(i) * 0.37;
+                    DVec3::new(a.cos(), 0.6 * (a * 0.31).sin(), a.sin()).normalize()
+                })
+                .find(|&d| (40.0..400.0).contains(&sampler.height_m(d)))
+                .expect("a planet with land");
+            let jobs = JobSystem::new(JobSystem::default_worker_count(), &STAGE_NAMES);
+            let ground = up * (params.radius_m() + sampler.height_m(up));
+            let world = World::new(config, sampler, jobs, ground);
+            Self {
+                world,
+                pool: ModelPool::default(),
+                up,
+                height_m: 2_000.0,
+                // Everything is in view.
+                view: StreamView {
+                    forward: -up,
+                    cos_half_angle: -1.0,
+                },
+                now: Instant::now(),
+            }
+        }
+
+        fn camera(&self) -> WorldPos {
+            let ground = self.world.planet.radius_m() + self.world.sampler.height_m(self.up);
+            WorldPos::body_fixed(self.up * (ground + self.height_m))
+        }
+
+        fn frame(&mut self) {
+            self.now += std::time::Duration::from_secs_f64(FRAME_S);
+            let camera = self.camera();
+            self.world
+                .update_at(camera, self.view, self.now, &mut self.pool);
+        }
+
+        fn settle(&mut self) {
+            for _ in 0..200_000 {
+                self.frame();
+                if self.world.is_settled() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
+            panic!("the world never settled");
+        }
+
+        /// The pool holds what the nodes and the ghosts own and nothing else.
+        fn check_ownership(&self) {
+            let w = &self.world;
+            let meshes = w.nodes.values().filter(|n| n.mesh.is_some()).count()
+                + w.ghosts.iter().filter(|g| g.mesh.is_some()).count();
+            let batches = w.nodes.values().filter(|n| n.instances.is_some()).count()
+                + w.ghosts.iter().filter(|g| g.instances.is_some()).count();
+            assert_eq!(self.pool.meshes.len(), meshes);
+            assert_eq!(self.pool.batches.len(), batches);
+        }
+
+        /// Moves between two heights every `period` frames for `frames` frames; the largest
+        /// change of any mesh's drawn share in one frame, counting what appears and disappears.
+        fn bounce(&mut self, frames: usize, period: usize) -> f64 {
+            let mut worst: f64 = 0.0;
+            let mut before = self.pool.coverages();
+            for i in 0..frames {
+                self.height_m = if (i / period) % 2 == 0 { 150.0 } else { 900.0 };
+                self.frame();
+                self.check_ownership();
+                let after = self.pool.coverages();
+                for h in before.keys().chain(after.keys()) {
+                    let at =
+                        |m: &std::collections::BTreeMap<u16, f64>| m.get(h).copied().unwrap_or(0.0);
+                    worst = worst.max((at(&before) - at(&after)).abs());
+                }
+                before = after;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            worst
+        }
+    }
+
+    /// Every mesh's drawn share changes by no more than a frame's part of the crossfade, although
+    /// the camera turns back long before one ends, at the default and at the upper end of the
+    /// range of `lod_fade_s`; no pop is counted.
+    #[test]
+    fn interrupted_level_changes_never_jump() {
+        for lod_fade_s in [WorldConfig::default().lod_fade_s, 1.0] {
+            let mut rig = Rig::new(0.0, lod_fade_s);
+            rig.settle();
+            rig.world.reset_peaks();
+            let worst = rig.bounce(600, 7);
+            let step = FRAME_S / lod_fade_s + 1.5 / f64::from(FADE_TICKS);
+            assert!(worst > 0.0 && worst <= step, "a share jumped by {worst}");
+            let s = rig.world.stats();
+            assert!(s.view_commits > 20, "{} level changes", s.view_commits);
+            assert_eq!(s.pops, 0);
+            rig.height_m = 900.0;
+            rig.settle();
+            assert!(rig.world.ghosts.is_empty());
+            assert!(rig.pool.meshes.values().all(|r| r.fade == ChunkFade::None));
+            assert!(rig.pool.batches.values().all(|r| r.layers == 0));
+            rig.check_ownership();
+        }
+    }
+
+    /// At the lower end of the range every level change swaps at once and counts as a pop.
+    #[test]
+    fn without_a_crossfade_every_level_change_in_view_is_a_pop() {
+        let mut rig = Rig::new(0.0, 0.0);
+        rig.settle();
+        rig.world.reset_peaks();
+        assert_eq!(rig.bounce(300, 60), 1.0);
+        let s = rig.world.stats();
+        assert!(s.view_commits > 20, "{} level changes", s.view_commits);
+        assert_eq!(s.pops, s.view_commits);
+        assert_eq!(s.ghosts, 0);
+    }
+
+    /// A merge's children live on as ghosts without transition cells, follow a rebase of the
+    /// render origin, keep only the plants the parent lacks and leave when the crossfade ends.
+    #[test]
+    fn released_chunks_fade_out_as_ghosts() {
+        let mut rig = Rig::new(0.0, 1.0);
+        rig.height_m = 60.0;
+        rig.settle();
+        rig.height_m = 1_500.0;
+        let mut seen = 0;
+        for _ in 0..400 {
+            rig.frame();
+            rig.check_ownership();
+            if !rig.world.ghosts.is_empty() {
+                seen = seen.max(rig.world.ghosts.len());
+                for g in &rig.world.ghosts {
+                    let parent = &rig.world.nodes[&g.key.parent()];
+                    assert!(parent.visible && parent.mask == ALL_FACES_MASK);
+                    let incoming = parent.fade.expect("the parent fades in");
+                    assert!(!incoming.outgoing && !incoming.fine);
+                    if let Some(MeshHandle(h)) = g.mesh {
+                        let r = rig.pool.meshes[&h];
+                        assert!(r.visible);
+                        assert_eq!(r.fade, ChunkFade::Out(incoming.start));
+                        assert_eq!((r.mask, g.mask), (0, 0));
+                        let offset = chunk_offset_m(g.key, rig.world.origin, 4.0);
+                        assert_eq!(r.offset_m, offset);
+                    }
+                    if let Some(InstanceHandle(h)) = g.instances {
+                        let r = rig.pool.batches[&h];
+                        assert_eq!(r.layers, rig.world.layers_ending_at(g.key.level));
+                        assert_eq!(r.fade, ChunkFade::Out(incoming.start));
+                        assert!(r.visible);
+                    }
+                }
+                // Rebase in the middle of the crossfades.
+                let (origin, camera) = (rig.world.origin, rig.camera());
+                rig.world.origin = origin + DVec3::splat(8_000.0);
+                rig.world.rebase_if_needed(camera.m, &mut rig.pool);
+            }
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        }
+        assert!(seen >= 8, "{seen} ghosts");
+        rig.settle();
+        assert!(rig.world.ghosts.is_empty());
+        rig.world.release(&mut rig.pool);
+        assert!(rig.pool.meshes.is_empty() && rig.pool.batches.is_empty());
+    }
+
+    #[test]
+    fn plants_only_the_finer_chunks_hold_fade_with_them() {
+        let mut rig = Rig::new(0.0, 0.5);
+        rig.world.flora = Some(Arc::new(Flora::new(1, &rig.world.planet.flora)));
+        assert_eq!(rig.world.layers_ending_at(0), 0b1100);
+        assert_eq!(rig.world.layers_ending_at(1), 0b0011);
+        assert_eq!(rig.world.layers_ending_at(2), 0);
+        rig.settle();
+        rig.bounce(400, 50);
+        assert!(!rig.pool.batches.is_empty(), "nothing grows here");
+        assert!(rig.pool.batches_faded > 0);
+    }
+
+    /// The lead at both ends of its range: the camera descends fast and the octree refines the
+    /// more ahead of it the longer the lead; the crossfades hold at both.
+    #[test]
+    fn the_lead_refines_ahead_at_both_ends_of_its_range() {
+        let resident_ahead = |lead_s: f64| {
+            let mut rig = Rig::new(lead_s, 0.3);
+            rig.height_m = 1_200.0;
+            rig.settle();
+            rig.world.reset_peaks();
+            // 1 s at 600 m/s down to 600 m, then the chunks of the two finest levels.
+            for _ in 0..60 {
+                rig.height_m -= 600.0 * FRAME_S;
+                rig.frame();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(rig.world.stats().pops, 0);
+            rig.world.nodes.keys().filter(|k| k.level <= 1).count()
+        };
+        let (none, longest) = (resident_ahead(0.0), resident_ahead(4.0));
+        println!("{longest} fine chunks with the longest lead, {none} without");
+        assert!(longest > none, "{longest} fine chunks against {none}");
+    }
+
+    #[test]
+    fn a_re_rank_leaves_an_edit_in_front() {
+        let mut rig = Rig::new(0.0, 0.3);
+        rig.settle();
+        let keys: Vec<ChunkKey> = rig.world.nodes.keys().copied().take(2).collect();
+        for (key, priority) in [(keys[0], Priority::EDIT), (keys[1], Priority(50))] {
+            let generation = rig.world.nodes[&key].generation;
+            rig.world
+                .queue_upload(key, generation, priority, empty_mesh(key), Vec::new());
+        }
+        let moved: Vec<_> = keys
+            .iter()
+            .map(|&key| vx_voxel::LodRequest {
+                key,
+                priority: Priority(7),
+            })
+            .collect();
+        rig.world.rerank(&moved);
+        let of = |key| {
+            let mut found = rig.world.uploads.iter().filter(|u| u.0.key == key);
+            found.next().expect("a queued upload").0.priority
+        };
+        assert_eq!(of(keys[0]), Priority::EDIT);
+        assert_eq!(of(keys[1]), Priority(7));
+    }
+
+    /// Main thread time of the world update on the fast low flight at the Medium radius with the
+    /// lead and the crossfade each on and off (M4.8 S), without a GPU: the pool only counts.
+    #[test]
+    #[ignore = "timing, run in release"]
+    fn fast_flight_update_timing() {
+        let params = PlanetParams::default();
+        let atlas = Arc::new(vx_worldgen::PlanetAtlas::placeholder(1, &params));
+        let sampler = Arc::new(PlanetSampler::new(1, &params, 1.0, atlas));
+        let default = WorldConfig::default();
+        let (lead, fade) = (default.lod_lead_s, default.lod_fade_s);
+        for (lod_lead_s, lod_fade_s) in [(0.0, 0.0), (0.0, fade), (lead, 0.0), (lead, fade)] {
+            let config = WorldConfig {
+                lod_radius_chunks: 3.0,
+                lod_lead_s,
+                lod_fade_s,
+                ..default.clone()
+            };
+            let mut dir = (0..500)
+                .map(|i| {
+                    let a = f64::from(i) * 0.37;
+                    DVec3::new(a.cos(), 0.6 * (a * 0.31).sin(), a.sin()).normalize()
+                })
+                .find(|&d| (40.0..1500.0).contains(&sampler.height_m(d)))
+                .expect("a planet with land");
+            let ahead = dir.cross(DVec3::Y).normalize();
+            let at = |d: DVec3| d * (params.radius_m() + sampler.height_m(d).max(0.0) + 300.0);
+            let jobs = JobSystem::new(JobSystem::default_worker_count(), &STAGE_NAMES);
+            let mut world = World::new(config, Arc::clone(&sampler), jobs, at(dir));
+            let mut pool = ModelPool::default();
+            let mut fly = |world: &mut World, dir: DVec3| {
+                let started = Instant::now();
+                let view = StreamView::new(ahead, 1.0, 16.0 / 9.0);
+                world.update_at(WorldPos::body_fixed(at(dir)), view, started, &mut pool);
+                let ms = started.elapsed().as_secs_f64() * 1.0e3;
+                let frame = std::time::Duration::from_millis(20);
+                std::thread::sleep(frame.saturating_sub(started.elapsed()));
+                (
+                    ms,
+                    world.stats().lod_ms,
+                    world.stats().coverage.coarse_area_share,
+                )
+            };
+            let settling = Instant::now();
+            while !world.is_settled() && settling.elapsed().as_secs() < 120 {
+                fly(&mut world, dir);
+            }
+            world.reset_peaks();
+            let (mut total, mut lod, mut coarse) = (Vec::new(), 0.0, 0.0);
+            let started = Instant::now();
+            let mut last = started;
+            while started.elapsed().as_secs() < 15 {
+                let step = last.elapsed().as_secs_f64() * 300.0 / params.radius_m();
+                last = Instant::now();
+                dir = (dir + ahead * step).normalize();
+                let (ms, lod_ms, share) = fly(&mut world, dir);
+                total.push(ms);
+                lod += lod_ms;
+                coarse += share;
+            }
+            let n = total.len() as f64;
+            let mean = total.iter().sum::<f64>() / n;
+            total.sort_unstable_by(f64::total_cmp);
+            println!(
+                "lead {lod_lead_s} fade {lod_fade_s}: update {mean:.2} ms mean, {:.2} p99, {:.2} \
+                 max, octree {:.2} mean, coarse {:.4}, {:?}",
+                total[total.len() * 99 / 100],
+                total[total.len() - 1],
+                lod / n,
+                coarse / n,
+                world.stats().lod
+            );
+        }
     }
 }

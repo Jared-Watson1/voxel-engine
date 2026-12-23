@@ -274,6 +274,11 @@ struct StreamPeaks {
     coarse_share_max: f64,
     coarse_leaves_max: usize,
     speed_sum: f64,
+    /// Main thread milliseconds of the octree's update and of the whole world update, summed.
+    lod_ms_sum: f64,
+    world_ms_sum: f64,
+    fading_max: usize,
+    ghosts_max: usize,
 }
 
 /// At most this many GPU spikes are logged with their pass breakdown per run.
@@ -2120,6 +2125,10 @@ impl Running {
         p.coarse_share_max = p.coarse_share_max.max(s.coverage.coarse_area_share);
         p.coarse_leaves_max = p.coarse_leaves_max.max(s.coverage.coarse_leaves);
         p.speed_sum += s.speed_m_s;
+        p.lod_ms_sum += s.lod_ms;
+        p.world_ms_sum += s.update_ms;
+        p.fading_max = p.fading_max.max(s.fading);
+        p.ghosts_max = p.ghosts_max.max(s.ghosts);
     }
 
     /// The BENCH-STREAM line (M4.8 S): how well streaming kept up with the camera.
@@ -2136,7 +2145,8 @@ impl Running {
              coverage_range_m={} view_commits={} pops={} view_commit_range_m={} \
              jobs_queued_mean={:.1} jobs_queued_max={} uploads_queued_mean={:.1} \
              uploads_queued_max={} generate_queued_end={} mesh_queued_end={} \
-             generate_cancelled={} mesh_cancelled={} reranked={} lod_lead_s={} lod_fade_s={}",
+             generate_cancelled={} mesh_cancelled={} reranked={} lod_lead_s={} lod_fade_s={} \
+             lod_ms_mean={:.3} world_update_ms_mean={:.3} fading_max={} ghosts_max={}",
             args.flight_fast,
             args.fast_speed_m_s,
             args.fast_height_m,
@@ -2163,6 +2173,10 @@ impl Running {
             stats.as_ref().map_or(0, |s| s.reranked_total),
             self.world.as_ref().map_or(0.0, |w| w.config().lod_lead_s),
             self.world.as_ref().map_or(0.0, |w| w.config().lod_fade_s),
+            p.lod_ms_sum / n,
+            p.world_ms_sum / n,
+            p.fading_max,
+            p.ghosts_max,
         );
     }
 

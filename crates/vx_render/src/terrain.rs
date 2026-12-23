@@ -57,7 +57,9 @@ pub struct FrameUniform {
     /// the shader compiler cannot fold (D22).
     pub zero: u32,
     /// Pads the struct to 208 bytes. Always 0.
-    pub padding: [u32; 2],
+    /// The crossfades' clock in ticks modulo 256 (M4.8 S).
+    pub fade_clock: u32,
+    pub padding: u32,
 }
 
 const _: () = assert!(size_of::<FrameUniform>() == 208);
@@ -86,7 +88,8 @@ impl FrameUniform {
                 .to_array(),
             slot_count,
             zero: 0,
-            padding: [0; 2],
+            fade_clock: 0,
+            padding: 0,
         }
     }
 }
@@ -111,7 +114,7 @@ pub(crate) struct ChunkEntry {
     pub transition_counts: [u32; 3],
     pub voxel_size_m: f32,
     /// [`FLAG_VISIBLE`], the transition mask at [`CHUNK_MASK_SHIFT`] and the crossfade
-    /// ([`FLAG_FADING`], [`FLAG_FADE_OUT`], the coverage at [`FADE_COVERAGE_SHIFT`]; M4.8 S).
+    /// ([`ChunkFade::flags`], M4.8 S).
     pub flags: u32,
     /// The chunk origin modulo [`crate::VARIATION_PERIOD_M`] packed by
     /// [`crate::pack_variation_phase`].
@@ -142,26 +145,9 @@ impl ChunkEntry {
             voxel_size_m: placement.voxel_size_m,
             flags: visible
                 | u32::from(placement.transition_mask & 0x3f) << CHUNK_MASK_SHIFT
-                | fade_flags(mesh.fade),
+                | mesh.fade.flags(),
             variation_phase: crate::pack_variation_phase(placement.variation_phase_m),
         }
-    }
-}
-
-/// `ChunkEntry::flags` bit 1: the chunk takes part in a level change crossfade (M4.8 S). Matches
-/// `FLAG_FADING` in `terrain.wgsl`.
-pub(crate) const FLAG_FADING: u32 = 1 << 1;
-/// `ChunkEntry::flags` bit 2: the chunk is the outgoing side of its crossfade.
-pub(crate) const FLAG_FADE_OUT: u32 = 1 << 2;
-/// `ChunkEntry::flags` bits 16 to 23: the incoming side's coverage, 0 to 255.
-pub(crate) const FADE_COVERAGE_SHIFT: u32 = 16;
-
-/// The crossfade bits of a chunk table entry.
-fn fade_flags(fade: ChunkFade) -> u32 {
-    match fade {
-        ChunkFade::None => 0,
-        ChunkFade::In(c) => FLAG_FADING | u32::from(c) << FADE_COVERAGE_SHIFT,
-        ChunkFade::Out(c) => FLAG_FADING | FLAG_FADE_OUT | u32::from(c) << FADE_COVERAGE_SHIFT,
     }
 }
 
@@ -226,6 +212,8 @@ pub(crate) struct TerrainPass {
     fade_pipeline: wgpu::RenderPipeline,
     materials: MaterialArray,
     cull: CullPass,
+    /// See [`crate::Renderer::set_fade_clock`].
+    fade_clock: u8,
     frame_index: u64,
     slot_count_this_frame: u32,
 }
@@ -316,6 +304,7 @@ impl TerrainPass {
             fade_pipeline,
             materials,
             cull,
+            fade_clock: 0,
             frame_index: 0,
             slot_count_this_frame: 0,
         }
@@ -422,6 +411,10 @@ impl TerrainPass {
             }
         };
         self.write_entry(slot, entry);
+    }
+
+    pub(crate) fn set_fade_clock(&mut self, tick: u8) {
+        self.fade_clock = tick;
     }
 
     pub(crate) fn set_fade(&mut self, handle: MeshHandle, fade: ChunkFade) {
@@ -584,12 +577,13 @@ impl TerrainPass {
             self.last_writes = _writes;
         }
 
-        let uniform = FrameUniform::new(
+        let mut uniform = FrameUniform::new(
             frame.view_proj,
             frame.camera_offset_m,
             &frame.planet,
             slot_count as u32,
         );
+        uniform.fade_clock = u32::from(self.fade_clock);
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         self.cull
             .write_view(queue, MAIN_VIEW, &CullView::new(&uniform.planes, true));

@@ -234,6 +234,14 @@ fn chunk_entry_packs_counts_mask_and_visibility() {
         0x3f << CHUNK_MASK_SHIFT,
         "hidden, and only six mask bits"
     );
+    let outgoing = ResidentMesh {
+        fade: ChunkFade::Out(0xab),
+        ..mesh
+    };
+    assert_eq!(
+        ChunkEntry::new(&outgoing).flags,
+        entry.flags | crate::FLAG_FADING | crate::FLAG_FADE_OUT | 0xab << crate::FADE_SHIFT
+    );
     let bytes = bytemuck::bytes_of(&entry);
     assert_eq!(bytes.len(), 64);
     assert_eq!(&bytes[48..52], &8.0f32.to_ne_bytes());
@@ -1296,7 +1304,7 @@ fn draw_writes_albedo_and_normal_to_the_gbuffer() {
 const FADE_BEGIN: &str = "// BEGIN S (M4.8)\n// Level change crossfade";
 const FADE_END: &str = "// END S";
 
-/// The crossfade's constants and `lod_fade_keeps`, cut from the shipped shader text.
+/// The crossfade's constants, `lod_fade_state` and `lod_fade_keeps`, cut from the shipped shader text.
 fn fade_wgsl() -> &'static str {
     let begin = TERRAIN_WGSL.find(FADE_BEGIN).expect("BEGIN S marker");
     let end = begin + TERRAIN_WGSL[begin..].find(FADE_END).expect("END S marker");
@@ -1307,28 +1315,33 @@ const FADE_KERNEL: &str = r#"
 @group(0) @binding(0) var<storage, read> flags: array<u32>;
 @group(0) @binding(1) var<storage, read_write> kept: array<u32>;
 
+// Low enough that the older crossfades started before the clock wrapped.
+const CLOCK: u32 = 40u;
+
 // One invocation per (flags, pixel) pair: 16 pixels of the 4x4 pattern per flags value.
 @compute @workgroup_size(16)
 fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let pixel = vec2<f32>(f32(lane % 4u) + 0.5 + 8.0, f32(lane / 4u) + 0.5 + 4.0);
-    kept[group.x * 16u + lane] = select(0u, 1u, lod_fade_keeps(pixel, flags[group.x]));
+    let state = lod_fade_state(flags[group.x], CLOCK);
+    kept[group.x * 16u + lane] = select(0u, 1u, lod_fade_keeps(pixel, state));
 }
 "#;
 
-/// The two sides of a level change crossfade (M4.8 S) keep complementary pixels at every
-/// coverage, so no pixel shows both meshes or neither (rule 6), the incoming share follows the
-/// coverage, and a chunk outside a crossfade keeps every pixel.
+/// The two sides of a level change crossfade (M4.8 S) keep complementary pixels at every age, so no pixel shows both meshes or neither (rule 6), the incoming share follows
+/// the age up to `FADE_TICKS`, across the clock's wrap, and a chunk outside a crossfade keeps every pixel.
 #[test]
 fn crossfade_sides_cover_every_pixel_exactly_once() {
     let Some((device, queue)) = headless_device() else {
         eprintln!("no GPU adapter available, skipping the crossfade test");
         return;
     };
-    let coverages: Vec<u8> = (0..=255).step_by(5).chain([255]).collect();
+    // The last ages are of a crossfade the world ends a little late.
+    let ages: Vec<u8> = (0..=crate::FADE_TICKS as u8 + 40).step_by(4).collect();
     let mut cases = vec![FLAG_VISIBLE];
-    for &c in &coverages {
-        cases.push(FLAG_VISIBLE | super::fade_flags(ChunkFade::In(c)));
-        cases.push(FLAG_VISIBLE | super::fade_flags(ChunkFade::Out(c)));
+    for &age in &ages {
+        let start = 40u8.wrapping_sub(age);
+        cases.push(FLAG_VISIBLE | ChunkFade::In(start).flags());
+        cases.push(FLAG_VISIBLE | ChunkFade::Out(start).flags());
     }
     let source = format!("{}\n{}", fade_wgsl(), FADE_KERNEL);
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -1394,16 +1407,16 @@ fn crossfade_sides_cover_every_pixel_exactly_once() {
     let pixels = |case: usize| &kept[case * 16..case * 16 + 16];
     assert!(pixels(0).iter().all(|&k| k == 1), "no crossfade keeps all");
     let mut previous_in = 0;
-    for (i, &c) in coverages.iter().enumerate() {
+    for (i, &age) in ages.iter().enumerate() {
         let (inc, out) = (pixels(1 + 2 * i), pixels(2 + 2 * i));
         for p in 0..16 {
-            assert_eq!(inc[p] + out[p], 1, "coverage {c} pixel {p}");
+            assert_eq!(inc[p] + out[p], 1, "age {age} pixel {p}");
         }
         let kept_in: u32 = inc.iter().sum();
-        let expected = f64::from(c) / 255.0 * 16.0;
+        let expected = (f64::from(age) / f64::from(crate::FADE_TICKS)).min(1.0) * 16.0;
         assert!(
             (f64::from(kept_in) - expected).abs() <= 1.0,
-            "coverage {c}: {kept_in} of 16 incoming"
+            "age {age}: {kept_in} of 16 incoming"
         );
         assert!(kept_in >= previous_in, "the incoming share never shrinks");
         previous_in = kept_in;
@@ -1411,11 +1424,11 @@ fn crossfade_sides_cover_every_pixel_exactly_once() {
     assert_eq!(
         pixels(1).iter().sum::<u32>(),
         0,
-        "coverage 0 is all outgoing"
+        "a new crossfade is all outgoing"
     );
     assert_eq!(
         pixels(cases.len() - 2).iter().sum::<u32>(),
         16,
-        "coverage 255 is all incoming"
+        "a finished crossfade is all incoming"
     );
 }

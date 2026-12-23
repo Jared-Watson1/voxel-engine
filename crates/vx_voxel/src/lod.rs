@@ -48,12 +48,26 @@
 //! re-ranked as the camera moves ([`LodUpdate::priorities`]). A camera at rest behaves exactly as
 //! with [`LodTree::update`].
 //!
+//! # Crossfades (M4.8 S)
+//!
+//! With [`LodMotion::fade_s`] above 0 a split or merge inside the view cone starts a crossfade:
+//! the caller draws the outgoing and the incoming chunks of the region together until the tree
+//! ends it ([`LodUpdate::fade_starts`], [`LodUpdate::fade_ends`]). Two rules keep that seamless:
+//!
+//! - a region in a crossfade counts as both its levels in the 2:1 balance, so a level change that
+//!   would touch either of them from two levels away, or change the region itself again, waits for
+//!   the crossfade to end (its children are generated meanwhile). No crossfade is ever cut short;
+//! - while any chunk of the finer level is drawn on either side of a face, every coarser chunk on
+//!   that face draws its transition cells: the coarse chunk of a crossfade on all six faces, its
+//!   neighbours towards it. All of them then end on the same full resolution face, bit for bit
+//!   (D22, D26), whichever of them a pixel shows.
+//!
 //! Residency: drawn leaves, staged children and split nodes whose children are all drawn leaves
 //! (the only nodes that can merge, so a merge back is instant) are resident. A split node with a
 //! split child is a grandparent and is released; it is requested again when its last split child
 //! merges. Children of a merged node are released with it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 use std::time::Instant;
@@ -122,8 +136,14 @@ pub struct LodMotion {
     pub lead_s: f64,
     /// Most split starts this update.
     pub split_starts: usize,
-    /// Seconds on the caller's monotonic clock, the base of the request deadlines; 0 at rest.
+    /// Seconds on the caller's monotonic clock, the base of the request deadlines and of the
+    /// crossfades; 0 at rest.
     pub time_s: f64,
+    /// Seconds a level change in view crossfades; 0 swaps at once.
+    pub fade_s: f64,
+    /// Cosine of the half angle of the cone around `forward` outside which a level change swaps
+    /// at once; -1 crossfades every change.
+    pub view_cos_half_angle: f64,
 }
 
 impl Default for LodMotion {
@@ -135,9 +155,49 @@ impl Default for LodMotion {
             lead_s: 0.0,
             split_starts: MAX_SPLIT_STARTS_PER_UPDATE,
             time_s: 0.0,
+            fade_s: 0.0,
+            view_cos_half_angle: -1.0,
         }
     }
 }
+
+/// True when the box `min`..`max` seen from `camera` may overlap the cone around the unit vector
+/// `forward` of half angle `acos(cos_half_angle)`: its centre's angle from the axis is within the
+/// half angle plus the angular radius of the box's bounding sphere.
+pub fn cone_sees_box(
+    camera: DVec3,
+    forward: DVec3,
+    cos_half_angle: f64,
+    min: DVec3,
+    max: DVec3,
+) -> bool {
+    let to = (min + max) * 0.5 - camera;
+    let d = to.length();
+    let radius = (max - min).length() * 0.5;
+    if d <= radius || cos_half_angle <= -1.0 {
+        return true;
+    }
+    let angle = (to.dot(forward) / d).clamp(-1.0, 1.0).acos();
+    let slack = (radius / d).clamp(-1.0, 1.0).asin();
+    angle <= cos_half_angle.acos() + slack
+}
+
+/// A level change that crossfades (M4.8 S). A split's outgoing side is `key`, to be drawn with
+/// every bit of its transition mask set, and its incoming side the children shown in the same
+/// update; a merge's outgoing side is the children hidden in the same update, to be drawn with a
+/// mask of 0 (a merge waits until nothing finer touches them), and its incoming side `key`. The
+/// caller keeps the outgoing chunks drawn until the update that lists `key` in
+/// [`LodUpdate::fade_ends`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LodFade {
+    /// The coarse chunk of the level change.
+    pub key: ChunkKey,
+    /// True for a split, false for a merge.
+    pub split: bool,
+}
+
+/// The transition mask with every face set, of the coarse chunk of a crossfade.
+pub const ALL_FACES_MASK: u8 = 0x3f;
 
 /// A key the caller should make ready: generate its data and mesh it (or find it empty), then
 /// report with [`LodTree::mark_ready`]. Lower priorities are more urgent (`vx_core::Priority`).
@@ -149,8 +209,9 @@ pub struct LodRequest {
     pub priority: Priority,
 }
 
-/// Changes from one [`LodTree::update`], to apply in this order: start the requests, apply the
-/// visibility and mask changes (a handful of chunk table writes, D23), then release.
+/// Changes from one [`LodTree::update`], to apply in this order: start the requests, end the
+/// finished crossfades, apply the visibility changes, the new crossfades and the mask changes (a
+/// handful of chunk table writes, D23), then release.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LodUpdate {
     /// Newly needed keys, most urgent first.
@@ -166,6 +227,10 @@ pub struct LodUpdate {
     /// Keys requested in an earlier update and still pending whose priority moved as the camera
     /// moved (M4.8 S): the caller re-ranks their queued jobs.
     pub priorities: Vec<LodRequest>,
+    /// Level changes of this update that crossfade (M4.8 S).
+    pub fade_starts: Vec<LodFade>,
+    /// Coarse keys of the crossfades that ended with this update (M4.8 S).
+    pub fade_ends: Vec<ChunkKey>,
 }
 
 impl LodUpdate {
@@ -176,6 +241,8 @@ impl LodUpdate {
             && self.visibility.is_empty()
             && self.masks.is_empty()
             && self.priorities.is_empty()
+            && self.fade_starts.is_empty()
+            && self.fade_ends.is_empty()
     }
 }
 
@@ -198,6 +265,8 @@ pub struct LodStats {
     pub resident: usize,
     /// Keys reported through [`LodTree::mark_failed`].
     pub failed_total: u64,
+    /// Regions in a crossfade (M4.8 S).
+    pub fading: usize,
 }
 
 /// How much of the drawn surface near the camera is coarser than the tree wants (M4.8 S): a
@@ -244,6 +313,13 @@ const BEHIND_VIEW_S: f64 = 0.5;
 /// which bounds the main thread cost of a long queue during fast flight.
 const RERANK_STEPS: u32 = 32;
 const RERANK_EVERY_UPDATES: u64 = 4;
+/// `LodTree::wake_m` of a staged node whose request is pending: only the re-rank looks at it.
+const WAKE_STAGED: f64 = -1.0;
+/// While the camera leads, every node is looked at this often whatever its wake distance: the
+/// point of the path nearest a box can outrun both ends of the path in a turn.
+const WAKE_EVERY_UPDATES: u64 = 8;
+/// Share of the compared distance held back from a wake distance against rounding.
+const WAKE_MARGIN: f64 = 1.0e-6;
 /// Slowest camera, m/s, and the cosine of the smallest turn since the last scan that re-rank
 /// queued keys.
 const RERANK_MIN_SPEED_M_S: f64 = 0.5;
@@ -279,9 +355,13 @@ fn child_touches(offset: IVec3, child: usize) -> bool {
     })
 }
 
-/// Fx style hasher for chunk keys: the index is only looked up, never iterated.
+/// Fx style hasher for maps keyed by [`ChunkKey`] that are only looked up: their iteration order
+/// must never reach an output (engineering rule 2).
 #[derive(Default)]
-struct KeyHasher(u64);
+pub struct KeyHasher(u64);
+
+/// A map keyed by [`ChunkKey`] for lookups in hot code ([`KeyHasher`]).
+pub type KeyMap<V> = HashMap<ChunkKey, V, BuildHasherDefault<KeyHasher>>;
 
 impl KeyHasher {
     const SEED: u64 = 0x517c_c1b7_2722_0a95;
@@ -346,6 +426,9 @@ struct Node {
     requested_at: u64,
     /// Priority of the latest request, for re-ranking while pending (M4.8 S).
     priority: u32,
+    /// The node is the coarse chunk of a crossfade: a split node still drawn on its way out, or
+    /// a merged leaf on its way in (M4.8 S).
+    fading: bool,
 }
 
 impl Node {
@@ -364,6 +447,7 @@ impl Node {
             forced_at: NEVER,
             requested_at: NEVER,
             priority: 0,
+            fading: false,
         }
     }
 
@@ -405,7 +489,14 @@ pub struct LodTree {
     top_level: u8,
     nodes: Vec<Option<Node>>,
     free: Vec<u32>,
-    index: HashMap<ChunkKey, u32, BuildHasherDefault<KeyHasher>>,
+    /// Per slot the value of `travel_m` before which the scan of `advance` need not look at the
+    /// node (M4.8 S): the camera is too far from the distance at which it would split or merge.
+    /// Any change to the node wakes it (`node_mut`). [`WAKE_STAGED`] marks a staged pending node.
+    wake_m: Vec<f64>,
+    /// Metres the camera and its look ahead point moved since the start, summed: no distance the
+    /// scan compares changes by more.
+    travel_m: f64,
+    index: KeyMap<u32>,
     roots: Vec<u32>,
     roots_requested: bool,
     roots_ready: usize,
@@ -432,6 +523,8 @@ pub struct LodTree {
     out: LodUpdate,
     mask_dirty: Vec<ChunkKey>,
     residency_dirty: Vec<ChunkKey>,
+    /// The crossfades in progress in the order they started: end time, slot and key.
+    fades: VecDeque<(f64, u32, ChunkKey)>,
 }
 
 /// A per key test the tree asks before requesting a key, beyond the radii of the shell: true when
@@ -456,6 +549,8 @@ impl LodTree {
             top_level,
             nodes: Vec::new(),
             free: Vec::new(),
+            wake_m: Vec::new(),
+            travel_m: 0.0,
             index: HashMap::default(),
             roots: Vec::new(),
             roots_requested: false,
@@ -479,6 +574,7 @@ impl LodTree {
             out: LodUpdate::default(),
             mask_dirty: Vec::new(),
             residency_dirty: Vec::new(),
+            fades: VecDeque::new(),
         };
         let extent = ChunkKey::at_level(top_level, 0, 0, 0).extent_m(params.base_voxel_size_m);
         let outer = params.shell_m.1;
@@ -591,6 +687,7 @@ impl LodTree {
         profiling::scope!("LodTree::update");
         let start = Instant::now();
         self.now += 1;
+        let was_m = (self.camera_m, self.lead_m);
         self.camera_m = camera_m;
         self.motion = *motion;
         let lead_m = motion.velocity_m_s * motion.lead_s.max(0.0);
@@ -599,6 +696,7 @@ impl LodTree {
         } else {
             DVec3::ZERO
         };
+        self.travel_m += was_m.0.distance(self.camera_m) + was_m.1.distance(self.lead_m);
         // Queued keys are re-ranked only while the camera moves or turns: at rest every deadline
         // drifts by the same clock, which leaves their order as it is.
         let turned = motion.forward.dot(self.rerank_forward) < RERANK_TURN_COS;
@@ -618,12 +716,13 @@ impl LodTree {
                 self.show(self.roots[i]);
             }
         }
+        self.end_fades();
         if self.roots_committed {
             self.advance();
         }
         self.settle_residency();
         let out = self.finish_output();
-        self.settled = out.is_empty() && self.pending == 0;
+        self.settled = out.is_empty() && self.pending == 0 && self.fades.is_empty();
         self.update_ms = start.elapsed().as_secs_f64() * 1.0e3;
         out
     }
@@ -712,6 +811,7 @@ impl LodTree {
             update_ms: self.update_ms,
             resident: self.resident,
             failed_total: self.failed_total,
+            fading: self.fades.len(),
         }
     }
 
@@ -768,7 +868,9 @@ impl LodTree {
             .expect("slot indices held by the tree point at live nodes")
     }
 
+    /// The node at `slot` for a change, which the next scan of `advance` looks at.
     fn node_mut(&mut self, slot: u32) -> &mut Node {
+        self.wake_m[slot as usize] = 0.0;
         self.nodes[slot as usize]
             .as_mut()
             .expect("slot indices held by the tree point at live nodes")
@@ -784,10 +886,12 @@ impl LodTree {
         let slot = match self.free.pop() {
             Some(slot) => {
                 self.nodes[slot as usize] = Some(node);
+                self.wake_m[slot as usize] = 0.0;
                 slot
             }
             None => {
                 self.nodes.push(Some(node));
+                self.wake_m.push(0.0);
                 (self.nodes.len() - 1) as u32
             }
         };
@@ -963,13 +1067,35 @@ impl LodTree {
         let mut starts = Vec::new();
         let mut reranked = Vec::new();
         let moving = self.lead_m != DVec3::ZERO;
-        for (slot, node) in self.nodes.iter().enumerate() {
-            let Some(node) = node else { continue };
+        let merge_reach = merge_radius * (1.0 - WAKE_MARGIN);
+        let mut wake = std::mem::take(&mut self.wake_m);
+        for (slot, wake_m) in wake.iter_mut().enumerate() {
+            let turn = slot as u64 + self.now;
+            let asleep = if *wake_m == WAKE_STAGED {
+                !(self.rerank_scan && turn.is_multiple_of(RERANK_EVERY_UPDATES))
+            } else {
+                *wake_m > self.travel_m
+                    && !(moving
+                        && *wake_m < f64::INFINITY
+                        && turn.is_multiple_of(WAKE_EVERY_UPDATES))
+            };
+            if asleep {
+                continue;
+            }
+            let Some(node) = &self.nodes[slot] else {
+                *wake_m = f64::INFINITY;
+                continue;
+            };
             if node.role == Role::Staged {
+                *wake_m = if node.status == Status::Pending {
+                    WAKE_STAGED
+                } else {
+                    f64::INFINITY
+                };
                 if self.rerank_scan
                     && node.status == Status::Pending
                     && node.requested_at != self.now
-                    && (slot as u64 + self.now).is_multiple_of(RERANK_EVERY_UPDATES)
+                    && turn.is_multiple_of(RERANK_EVERY_UPDATES)
                 {
                     // A key already needed drifts later as the clock runs on, so the keys
                     // needed now are served nearest first, the camera's position at the time
@@ -980,6 +1106,16 @@ impl LodTree {
                         reranked.push((slot as u32, priority));
                     }
                 }
+                continue;
+            }
+            // Most nodes can do nothing whatever their distance: a finest leaf, a split node
+            // over split children. The distance is measured only for the rest.
+            let idle = match node.role {
+                Role::Leaf => node.key.level == 0,
+                _ => node.fading || node.drawn_children != node.child_count,
+            };
+            if idle {
+                *wake_m = f64::INFINITY;
                 continue;
             }
             let candidate = Candidate {
@@ -1002,18 +1138,26 @@ impl LodTree {
                     }
                 }
                 Role::Leaf => {
-                    if node.key.level > 0 && d < radius {
+                    if d < radius {
                         starts.push(candidate);
+                    } else {
+                        let slack = d * (1.0 - WAKE_MARGIN) - radius;
+                        *wake_m = self.travel_m + slack * self.extent_m(node.key.level);
                     }
                 }
                 Role::Split => {
-                    if d > merge_radius && node.drawn_children == node.child_count {
+                    if d > merge_radius {
                         merges.push(candidate);
+                    } else {
+                        let slack = merge_reach - d;
+                        *wake_m = self.travel_m + slack * self.extent_m(node.key.level);
                     }
                 }
                 Role::Staged => {}
             }
         }
+
+        self.wake_m = wake;
 
         for (slot, priority) in reranked {
             let node = self.node_mut(slot);
@@ -1112,7 +1256,9 @@ impl LodTree {
         }
         let blockers = self.split_blockers(c.key);
         if blockers.is_empty() {
-            self.commit_split(c.slot);
+            if !self.fade_holds_split(c.key) {
+                self.commit_split(c.slot);
+            }
             return;
         }
         let now = self.now;
@@ -1122,6 +1268,69 @@ impl LodTree {
                 self.forced_total += 1;
                 self.start_split(b);
             }
+        }
+    }
+
+    /// True when splitting the leaf `key` has to wait for a crossfade (M4.8 S): its own, or one
+    /// of a split region of the next level that contains or touches it, whose coarse chunk is
+    /// still drawn two levels above the children of `key`.
+    fn fade_holds_split(&self, key: ChunkKey) -> bool {
+        if self.fades.is_empty() {
+            return false;
+        }
+        let fading = |k: ChunkKey, role: Role| {
+            self.index.get(&k).is_some_and(|&s| {
+                let n = self.node(s);
+                n.fading && n.role == role
+            })
+        };
+        if fading(key, Role::Leaf) {
+            return true;
+        }
+        if key.level >= self.top_level {
+            return false;
+        }
+        // The regions of the next level that touch `key` lie on its side of the parent.
+        let (parent, position) = (key.parent(), child_position(key));
+        (0..8).any(|i| {
+            let step = |axis: usize| match ((i >> axis) & 1, (position >> axis) & 1) {
+                (0, _) => 0,
+                (_, 0) => -1,
+                _ => 1,
+            };
+            fading(parent.offset(step(0), step(1), step(2)), Role::Split)
+        })
+    }
+
+    /// Starts the crossfade of the level change just committed at `slot`, when it is in view.
+    fn begin_fade(&mut self, slot: u32, split: bool) {
+        let m = self.motion;
+        if m.fade_s <= 0.0 {
+            return;
+        }
+        let key = self.node(slot).key;
+        let (min, max) = key.bounds_m(self.params.base_voxel_size_m);
+        if !cone_sees_box(self.camera_m, m.forward, m.view_cos_half_angle, min, max) {
+            return;
+        }
+        self.node_mut(slot).fading = true;
+        self.fades.push_back((m.time_s + m.fade_s, slot, key));
+        self.out.fade_starts.push(LodFade { key, split });
+    }
+
+    /// Ends the crossfades whose time is up; their masks and those of their neighbours follow.
+    fn end_fades(&mut self) {
+        while let Some(&(end_s, slot, key)) = self.fades.front() {
+            if end_s > self.motion.time_s {
+                break;
+            }
+            self.fades.pop_front();
+            // A region in a crossfade neither splits, merges nor leaves with its parent's merge,
+            // so its node is still there.
+            self.node_mut(slot).fading = false;
+            self.mask_dirty.push(key);
+            self.mark_face_neighbours_dirty(key);
+            self.out.fade_ends.push(key);
         }
     }
 
@@ -1171,6 +1380,7 @@ impl LodTree {
             self.show(c);
         }
         self.mark_face_neighbours_dirty(key);
+        self.begin_fade(slot, true);
         if parent != NONE {
             let p = self.node_mut(parent);
             p.drawn_children -= 1;
@@ -1188,12 +1398,13 @@ impl LodTree {
         if node.role != Role::Split
             || node.status != Status::Ready
             || node.drawn_children != node.child_count
+            || node.fading
         {
             return false;
         }
         let children_settled = node.children().all(|ch| {
             let n = self.node(ch);
-            n.role == Role::Leaf && !n.pending_split
+            n.role == Role::Leaf && !n.pending_split && !n.fading
         });
         if !children_settled || self.merge_refused(c.key) {
             return false;
@@ -1203,7 +1414,8 @@ impl LodTree {
     }
 
     /// True when merging `key` would put it next to a leaf two levels finer: a same level
-    /// neighbour has a child touching `key` that is split or has a pending split.
+    /// neighbour has a child touching `key` that is split, has a pending split or is still fading
+    /// in over its own children.
     fn merge_refused(&self, key: ChunkKey) -> bool {
         NEIGHBOUR_OFFSETS.iter().any(|o| {
             let Some(&s) = self.index.get(&key.offset(o.x, o.y, o.z)) else {
@@ -1215,7 +1427,7 @@ impl LodTree {
                     let c = q.children[i];
                     c != NONE && child_touches(*o, i) && {
                         let cn = self.node(c);
-                        cn.role == Role::Split || cn.pending_split
+                        cn.role == Role::Split || cn.pending_split || cn.fading
                     }
                 })
         })
@@ -1235,6 +1447,7 @@ impl LodTree {
         let (key, parent) = (node.key, node.parent);
         self.show(slot);
         self.mark_face_neighbours_dirty(key);
+        self.begin_fade(slot, false);
         if parent != NONE {
             let p = self.node_mut(parent);
             p.drawn_children += 1;
@@ -1273,13 +1486,22 @@ impl LodTree {
         self.residency_dirty = dirty;
     }
 
+    /// Transition mask of the leaf `key`: the faces across which a finer chunk is drawn or a
+    /// region crossfades, and every face while `key` itself fades in over finer chunks.
     fn compute_mask(&self, key: ChunkKey) -> u8 {
+        if self.index.get(&key).is_some_and(|&s| self.node(s).fading) {
+            return ALL_FACES_MASK;
+        }
         let mut mask = 0;
         for face in Face::ALL {
             let Some(&s) = self.index.get(&key.neighbour(face)) else {
                 continue;
             };
             let q = self.node(s);
+            if q.fading {
+                mask |= face.bit();
+                continue;
+            }
             if q.role != Role::Split {
                 continue;
             }
@@ -1324,14 +1546,14 @@ impl LodTree {
             if self.node(slot).role != Role::Leaf {
                 continue;
             }
+            let old = self.node(slot).mask;
             let mask = self.compute_mask(key);
             let shown = out
                 .visibility
                 .binary_search_by_key(&key, |v| v.0)
                 .is_ok_and(|i| out.visibility[i].1);
-            let node = self.node_mut(slot);
-            if shown || node.mask != mask {
-                node.mask = mask;
+            if shown || old != mask {
+                self.node_mut(slot).mask = mask;
                 out.masks.push((key, mask));
             }
         }
@@ -1473,6 +1695,10 @@ mod tests {
         sample_points: usize,
         update_ms: Vec<f64>,
         motion: LodMotion,
+        /// Per crossfade in progress its coarse key: whether it is a split, and the outgoing
+        /// chunks with their masks.
+        fades: HashMap<ChunkKey, (bool, Vec<(ChunkKey, u8)>)>,
+        fades_started: usize,
     }
 
     impl Sim {
@@ -1505,6 +1731,8 @@ mod tests {
                 sample_points: 400,
                 update_ms: Vec::new(),
                 motion: LodMotion::default(),
+                fades: HashMap::new(),
+                fades_started: 0,
             }
         }
 
@@ -1588,6 +1816,30 @@ mod tests {
                     self.queue.insert(qk, job);
                     self.queued.insert(r.key, qk);
                 }
+            }
+            for key in &u.fade_ends {
+                assert!(self.fades.remove(key).is_some(), "{key:?} ended twice");
+            }
+            for f in &u.fade_starts {
+                let out = if f.split {
+                    vec![(f.key, ALL_FACES_MASK)]
+                } else {
+                    let children = f.key.children().expect("a merged key has children");
+                    children
+                        .iter()
+                        .filter(|c| self.drawn.contains_key(c))
+                        .map(|c| (*c, 0))
+                        .collect()
+                };
+                let changed = |k: &ChunkKey, v| u.visibility.contains(&(*k, v));
+                assert!(out.iter().all(|(k, _)| changed(k, false)));
+                assert!(f.split || changed(&f.key, true));
+                assert!(
+                    self.fades.insert(f.key, (f.split, out)).is_none(),
+                    "the crossfade of {:?} was interrupted",
+                    f.key
+                );
+                self.fades_started += 1;
             }
             for &(key, visible) in &u.visibility {
                 if visible {
@@ -1738,21 +1990,27 @@ mod tests {
                 }
             }
 
+            // Everything drawn: the leaves and the outgoing chunks of the crossfades.
+            let mut pieces = self.drawn.clone();
+            for &(k, mask) in self.fades.values().flat_map(|f| &f.1) {
+                assert!(
+                    pieces.insert(k, mask).is_none(),
+                    "{k:?} drawn twice in a crossfade"
+                );
+            }
+
             // 2:1 balance over faces, edges and corners.
-            for &k in self.drawn.keys() {
+            for &k in pieces.keys() {
                 for o in NEIGHBOUR_OFFSETS {
                     let q = k.offset(o.x, o.y, o.z);
-                    if self.drawn.contains_key(&q) || q.level >= top {
+                    if q.level >= top {
                         continue;
                     }
                     let mut a = q.parent();
-                    if self.drawn.contains_key(&a) {
-                        continue;
-                    }
                     while a.level < top {
                         a = a.parent();
                         assert!(
-                            !self.drawn.contains_key(&a),
+                            !pieces.contains_key(&a),
                             "{k:?} touches {a:?}, two or more levels coarser"
                         );
                     }
@@ -1760,23 +2018,32 @@ mod tests {
             }
 
             // Masks by brute force: a face bit is set when a drawn key one level finer lies
-            // across that face.
-            for (&k, &mask) in &self.drawn {
+            // across that face, and every bit while finer chunks of a crossfade fill the key's
+            // own box, so all coarse chunks on a face with a fine one end on the same full
+            // resolution face.
+            for (&k, &mask) in &pieces {
                 let mut expected = 0;
                 for face in Face::ALL {
                     let finer = k.neighbour(face).children().is_some_and(|c| {
                         c.iter().enumerate().any(|(i, c)| {
                             (i >> face.axis()) & 1 == usize::from(!face.is_high())
-                                && self.drawn.contains_key(c)
+                                && pieces.contains_key(c)
                         })
                     });
-                    if finer {
+                    // A crossfading neighbour draws all its transition cells, also towards a side
+                    // without children (they lie outside the shell).
+                    if finer || self.fades.contains_key(&k.neighbour(face)) {
                         expected |= face.bit();
                     }
                 }
+                if self.fades.contains_key(&k) {
+                    expected = ALL_FACES_MASK;
+                }
                 assert_eq!(mask, expected, "mask of {k:?}");
-                assert_eq!(self.tree.mask(k), expected);
-                assert!(self.tree.is_drawn(k));
+                if self.drawn.contains_key(&k) {
+                    assert_eq!(self.tree.mask(k), expected);
+                    assert!(self.tree.is_drawn(k));
+                }
             }
         }
 
@@ -1951,6 +2218,7 @@ mod tests {
                 lead_s,
                 split_starts,
                 time_s: if lead_s < 0.0 { 0.0 } else { dt * i as f64 },
+                ..LodMotion::default()
             };
             sim.step(p * r);
             share += sim.tree.coverage(p * r, travel, 2_000.0).coarse_area_share;
@@ -1969,6 +2237,114 @@ mod tests {
              {ahead:.4} ({ahead_pending} pending)"
         );
         assert!(ahead < 0.9 * before, "lead {ahead} against {before}");
+    }
+
+    /// The same flight at both ends of the ranges of `WorldConfig::lod_lead_s` (0 to 4 s) and
+    /// `lod_fade_s` (0 to 1 s): the structure holds at every step, no crossfade is interrupted
+    /// (`Sim::apply`), every coarse chunk on a face with a fine one draws its transition cells
+    /// and no two chunks two levels apart touch while either is still drawn (`check_structure`).
+    #[test]
+    fn level_changes_stay_seamless_at_both_ends_of_the_lead_and_fade_ranges() {
+        let dir = descent_dir();
+        let east = dir.cross(DVec3::Y).normalize();
+        let steps = if cfg!(debug_assertions) { 90 } else { 400 };
+        for lead_s in [0.0, 0.5, 4.0] {
+            for fade_s in [0.0, 0.3, 1.0] {
+                let r = 10_120.0;
+                let mut sim = Sim::new(defaults_10km(), false);
+                sim.fail_one_in = u64::MAX;
+                sim.throughput = 200;
+                sim.sample_points = 40;
+                sim.check_every = 3;
+                sim.settle(dir * r, 2_000);
+                sim.checks = true;
+                let (dt, speed) = (1.0 / 60.0, 300.0);
+                let mut p = dir;
+                for i in 0..steps {
+                    // Out, then back over ground just refined, so merges meet fresh splits.
+                    let heading = if i < steps * 2 / 3 { 1.0 } else { -1.0 };
+                    let travel = east * heading;
+                    p = (p + travel * (speed * dt / r)).normalize();
+                    sim.motion = LodMotion {
+                        velocity_m_s: travel * speed,
+                        forward: travel,
+                        lead_s,
+                        time_s: dt * f64::from(i),
+                        fade_s,
+                        ..LodMotion::default()
+                    };
+                    sim.step(p * r);
+                }
+                assert_eq!(
+                    sim.fades_started > 0,
+                    fade_s > 0.0,
+                    "{lead_s} s, {fade_s} s"
+                );
+                // At rest every crossfade ends and the tree settles with the plain masks.
+                sim.motion.velocity_m_s = DVec3::ZERO;
+                for _ in 0..4_000 {
+                    sim.motion.time_s += dt;
+                    sim.step(p * r);
+                    if sim.tree.is_settled() {
+                        break;
+                    }
+                }
+                assert!(sim.tree.is_settled(), "{lead_s} s, {fade_s} s");
+                assert!(sim.fades.is_empty());
+                assert_eq!(sim.tree.stats().fading, 0);
+            }
+        }
+    }
+
+    /// A camera that turns back in the middle of a crossfade: the region finishes it before it
+    /// changes again, and a level change outside the view cone swaps without one.
+    #[test]
+    fn a_crossfade_runs_its_full_time_and_only_in_view() {
+        let dir = descent_dir();
+        let (near, far) = (dir * 10_002.0, dir * 10_600.0);
+        let fade_s = 0.3;
+        let mut sim = Sim::new(defaults_10km(), true);
+        sim.fail_one_in = u64::MAX;
+        sim.settle(far, 2_000);
+        sim.motion.fade_s = fade_s;
+        let mut started: HashMap<ChunkKey, f64> = HashMap::new();
+        let mut ended = 0;
+        for i in 0..900 {
+            // Down and up again every five frames, much faster than the fade.
+            let camera = if (i / 5) % 2 == 0 { near } else { far };
+            sim.motion.time_s = f64::from(i) / 60.0;
+            let u = sim.step(camera);
+            for key in &u.fade_ends {
+                let lasted = sim.motion.time_s - started.remove(key).expect("a started crossfade");
+                assert!(
+                    (fade_s - 1.0e-9..fade_s + 1.5 / 60.0).contains(&lasted),
+                    "{key:?} faded for {lasted} s"
+                );
+                ended += 1;
+            }
+            for f in &u.fade_starts {
+                started.insert(f.key, sim.motion.time_s);
+            }
+        }
+        assert!(ended > 50, "{ended} crossfades");
+
+        // Looking straight away from the ground nothing below is in view.
+        let mut sim = Sim::new(defaults_10km(), true);
+        sim.fail_one_in = u64::MAX;
+        sim.settle(far, 2_000);
+        sim.motion = LodMotion {
+            forward: dir,
+            fade_s,
+            view_cos_half_angle: 0.9,
+            ..LodMotion::default()
+        };
+        let camera = dir * 10_400.0;
+        for i in 0..200 {
+            sim.motion.time_s = f64::from(i) / 60.0;
+            sim.step(camera);
+        }
+        let splits = sim.tree.stats().splits_total;
+        assert!(splits > 0 && sim.fades_started * 10 < splits as usize);
     }
 
     #[test]
@@ -1994,8 +2370,8 @@ mod tests {
             velocity_m_s: east * 300.0,
             forward: east,
             lead_s: 1.0,
-            split_starts: MAX_SPLIT_STARTS_PER_UPDATE,
             time_s: 10.0,
+            ..LodMotion::default()
         };
         let (pa, pb) = (
             tree.priority(ahead, false, false),
@@ -2128,6 +2504,51 @@ mod tests {
             log
         };
         assert!(run() == run());
+    }
+
+    /// The scan that skips the nodes asleep (`LodTree::wake_m`) gives the updates of a scan of
+    /// every node: through a descent, a turn in place, a teleport and a flight with a lead.
+    #[test]
+    fn sleeping_nodes_change_no_update() {
+        let run = |all_awake: bool| {
+            let mut sim = Sim::new(defaults_10km(), false);
+            let dir = descent_dir();
+            let east = dir.cross(DVec3::Y).normalize();
+            let mut log = Vec::new();
+            let mut step = |sim: &mut Sim, p: DVec3| {
+                if all_awake {
+                    sim.tree.wake_m.fill(0.0);
+                }
+                log.push(sim.step(p));
+            };
+            for i in 0..=60 {
+                step(&mut sim, dir * (10_000.0 + altitude(i, 60)));
+            }
+            for i in 0..200 {
+                sim.motion = LodMotion {
+                    velocity_m_s: east * 300.0,
+                    forward: east,
+                    lead_s: 0.5,
+                    time_s: f64::from(i) / 60.0,
+                    fade_s: 0.2,
+                    ..LodMotion::default()
+                };
+                step(&mut sim, dir * 10_100.0 + east * (5.0 * f64::from(i)));
+            }
+            sim.motion = LodMotion {
+                time_s: 10.0,
+                forward: -east,
+                ..LodMotion::default()
+            };
+            for _ in 0..60 {
+                step(&mut sim, -dir * 10_002.0);
+            }
+            log
+        };
+        let (skipped, all) = (run(false), run(true));
+        for (i, (a, b)) in skipped.iter().zip(&all).enumerate() {
+            assert!(a == b, "update {i} differs");
+        }
     }
 
     /// A shell test that excludes keys lying wholly more than 40 m under the 10 km surface (like

@@ -94,8 +94,9 @@ const CULL_WORKGROUP_SIZE: u32 = 64u;
 const COMPACT_WORKGROUP_SIZE: u32 = 256u;
 const FLAG_VISIBLE: u32 = 1u;
 // BEGIN S (M4.8)
-// crates/vx_render/src/terrain.rs FLAG_FADING.
+// crates/vx_render/src/terrain.rs FLAG_FADING and FLAG_FADE_OUT.
 const FLAG_FADING: u32 = 2u;
+const FLAG_FADE_OUT: u32 = 4u;
 // END S
 const CHUNK_MASK_SHIFT: u32 = 8u;
 const CHUNK_VOXELS: f32 = 32.0;
@@ -203,7 +204,12 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     // The main view sends the chunks of a level change crossfade to their own list (slot
     // `flags.w`, `region.w` indices after the main region), drawn with the discarding pipeline.
     // A full list clamps like a cascade's region and the chunk falls back to the main list.
+    // In a shadow cascade only the incoming side casts, so no surface is shadowed by the
+    // other level's copy of itself.
     let split = cull_view.flags.w;
+    if split == 0u && (chunk.flags & FLAG_FADE_OUT) != 0u {
+        return;
+    }
     if split != 0u && (chunk.flags & FLAG_FADING) != 0u {
         let fade_dst = atomicAdd(&counters[split].index_count, count);
         let fade_end = cull_view.region.w;
