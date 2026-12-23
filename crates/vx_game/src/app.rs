@@ -1722,7 +1722,15 @@ impl Running {
         self.renderer
             .set_vegetation_params(&crate::vegetation::params(
                 &config,
-                &config.lighting,
+                &if args.no_impostors {
+                    vx_core::LightingParams {
+                        impostor_range_m: 0.0,
+                        canopy_relief: 0.0,
+                        ..config.lighting
+                    }
+                } else {
+                    config.lighting
+                },
                 &planet.flora,
             ));
         self.apply_display(&config, args);
@@ -2283,7 +2291,7 @@ impl Running {
             "BENCH-VEGETATION no_vegetation={} drawn_instances={} drawn_triangles={} \
              resident_instances={} batches={} draws_per_view={} gpu_vegetation_mb={:.1} \
              gpu_vegetation_cull_ms_mean={:.3} scatter_ms_last={:.3} scatter_ms_max={:.3} \
-             instance_upload_failures={}",
+             instance_upload_failures={} no_impostors={} drawn_impostors={} impostor_models={}",
             args.no_vegetation,
             vegetation.drawn_instances,
             vegetation.drawn_triangles,
@@ -2295,6 +2303,9 @@ impl Running {
             stats.as_ref().map_or(0.0, |s| s.last_scatter_ms),
             stats.as_ref().map_or(0.0, |s| s.scatter_ms_max),
             stats.as_ref().map_or(0, |s| s.instance_upload_failures),
+            args.no_impostors,
+            vegetation.drawn_impostors,
+            vegetation.impostor_models,
         );
         println!(
             "BENCH-SURFACE-MAP no_surface_map={} gpu_surface_map_mb={:.1} budget_mb={:.1}",
@@ -2445,7 +2456,11 @@ fn spawn_startup(
                     }
                 }
                 stages.mark("spawn");
-                let flora = Arc::new(vx_worldgen::Flora::new(config.seed, &params.flora));
+                // The far trees each level scatters follow the octree's radius (M4.8 V).
+                let flora = Arc::new(
+                    vx_worldgen::Flora::new(config.seed, &params.flora)
+                        .with_draw_radius(config.lod_radius_chunks, config.voxel_size_m),
+                );
                 let vegetation_models = crate::vegetation::prepare_models(&flora)?;
                 stages.mark("flora");
                 let discovery = Arc::new(vx_worldgen::Discovery::new(&atlas, &params, config.seed));

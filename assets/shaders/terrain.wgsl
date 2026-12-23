@@ -349,6 +349,67 @@ fn surface_map_albedo(dir: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> vec3<f32>
 }
 // END A
 
+// BEGIN V (M4.8)
+// Far canopy relief (M4.8 V, amends D59): beyond the impostors forest is a canopy over the
+// ground, so the vertex stage lifts the surface along the radial up by the canopy height of the
+// vertex's climate times its cover, growing with the camera distance from `from_m` to `full_m`,
+// and the fragment stage gives it crowns: a 10 m bump on the normal, darker gaps and the lift's
+// own slope at the forest's edges, faded by the pixel's footprint. The lift reads only the
+// vertex's position and its word 3 bits 20 to 31, which a transition vertex shares with the
+// finer chunk's face vertex (the blend's transition test), so no crack opens between levels.
+// Matches `CanopyRelief` in `crates/vx_render/src/materials.rs` (engineering rule 9).
+struct CanopyRelief {
+    from_m: f32,
+    full_m: f32,
+    // LightingParams::canopy_relief; 0 lifts nothing and draws no crowns.
+    scale: f32,
+    // Distance at which the crown detail is whole.
+    crown_from_m: f32,
+};
+
+@group(1) @binding(9) var<uniform> canopy_relief: CanopyRelief;
+
+// Canopy heights of closed stands, metres: boreal conifers, temperate broadleaf and dry warm
+// woodland (after the tree models' mature heights with the stand field's ages, D71). Tuning
+// without a measured source.
+const CANOPY_HEIGHT_COLD_M: f32 = 17.0;
+const CANOPY_HEIGHT_TEMPERATE_M: f32 = 22.0;
+const CANOPY_HEIGHT_DRY_M: f32 = 9.0;
+// Crown cell (the variation period over it is whole: 3,000 cells), the bump's height over its
+// cell, and the albedo of a gap and of a lit crown top against the canopy colour.
+const CROWN_M: f32 = 10.0;
+const CROWN_CELLS: i32 = 3000;
+const CROWN_BUMP: f32 = 0.9;
+const CROWN_GAP: f32 = 0.5;
+const CROWN_TOP: f32 = 1.15;
+
+// The lift in metres of a vertex with canopy cover `cover`, ground moisture `m` and warmth `w`
+// at `distance_m` from the camera.
+fn canopy_lift(cover: f32, m: f32, w: f32, distance_m: f32) -> f32 {
+    if canopy_relief.scale <= 0.0 || cover <= 0.0 {
+        return 0.0;
+    }
+    let leaf = mix(CANOPY_HEIGHT_COLD_M, CANOPY_HEIGHT_TEMPERATE_M, smoothstep(0.0, 0.5, w));
+    let dry = (1.0 - smoothstep(0.35, 0.7, m)) * smoothstep(0.5, 1.0, w);
+    let height = mix(leaf, CANOPY_HEIGHT_DRY_M, dry);
+    let grow = smoothstep(canopy_relief.from_m, canopy_relief.full_m, distance_m);
+    return canopy_relief.scale * height * smoothstep(0.1, 0.6, cover) * grow;
+}
+
+// The surface normal `n` tilted by the slope of a height `h` given the screen derivatives of the
+// position and of the height (Mikkelsen 2020, surface gradient).
+fn tilt_by_height(n: vec3<f32>, dpx: vec3<f32>, dpy: vec3<f32>, dhx: f32, dhy: f32) -> vec3<f32> {
+    let r1 = cross(dpy, n);
+    let r2 = cross(n, dpx);
+    let det = dot(dpx, r1);
+    if abs(det) < 1.0e-12 {
+        return n;
+    }
+    let grad = sign(det) * (dhx * r1 + dhy * r2);
+    return normalize(abs(det) * n - grad);
+}
+// END V
+
 const TRIPLANAR_SHARPNESS: f32 = 4.0;
 const CHUNK_MASK_SHIFT: u32 = 8u;
 // Highest material id with a weight varying: vx_render::TERRAIN_MATERIAL_IDS minus one. Ids 13 to
@@ -610,6 +671,10 @@ struct VertexOut {
     // xyz: the direction from the planet centre. w: the depth below the rock column's datum,
     // metres (M4.8, `rock_tint`).
     @location(9) rock: vec4<f32>,
+    // BEGIN V (M4.8)
+    // x: the canopy lift in metres. y: the weight of the crown detail by camera distance.
+    @location(10) canopy_relief: vec2<f32>,
+    // END V
 };
 
 // `vx_render::GROUND_LEVEL_BIAS`: the G-buffer normal is the unit normal times one plus the level
@@ -681,6 +746,17 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
         f32(v.w >> GROUND_WARMTH_SHIFT) / 3.0,
         canopy * smoothstep(materials.canopy_from_m, materials.canopy_full_m, length(relative_m)),
     );
+    // BEGIN V (M4.8)
+    let distance_m = length(relative_m);
+    let lift = canopy_lift(canopy, out.weight12_tint.y, out.weight12_tint.z, distance_m);
+    out.canopy_relief = vec2<f32>(
+        lift,
+        smoothstep(canopy_relief.crown_from_m, canopy_relief.full_m, distance_m),
+    );
+    if lift > 0.0 {
+        out.clip = frame.view_proj * vec4<f32>(relative_m + out.rock.xyz * lift, 1.0);
+    }
+    // END V
     return out;
 }
 
@@ -951,6 +1027,42 @@ fn fs_main(in: VertexOut) -> GBuffer {
         }
     }
 
+    // BEGIN V (M4.8)
+    // Derivatives in uniform control flow, used only where the canopy is.
+    let relief_dpx = dpdx(in.world_phase_m);
+    let relief_dpy = dpdy(in.world_phase_m);
+    let lift_dx = dpdx(in.canopy_relief.x);
+    let lift_dy = dpdy(in.canopy_relief.x);
+    if canopy > 0.0 && canopy_relief.scale > 0.0 {
+        // The lifted shell's own slope: forest edges stand as lit or shaded walls.
+        normal = tilt_by_height(normal, relief_dpx, relief_dpy, lift_dx, lift_dy);
+        let crown_weight = canopy * in.canopy_relief.y;
+        if crown_weight > 0.0 {
+            let footprint = max(length(relief_dpx), length(relief_dpy));
+            let detail = 1.0 - smoothstep(0.3 * CROWN_M, 1.5 * CROWN_M, footprint);
+            var gaps = 0.88;
+            if detail > 0.0 {
+                // Crowns as the bumps of a value noise of the crown cell; the gradient by central
+                // differences, held in the surface's plane.
+                let x = in.world_phase_m / CROWN_M;
+                let h = value_noise(x, CROWN_CELLS);
+                let e = 0.25;
+                let g = vec3<f32>(
+                    value_noise(x + vec3<f32>(e, 0.0, 0.0), CROWN_CELLS) - value_noise(x - vec3<f32>(e, 0.0, 0.0), CROWN_CELLS),
+                    value_noise(x + vec3<f32>(0.0, e, 0.0), CROWN_CELLS) - value_noise(x - vec3<f32>(0.0, e, 0.0), CROWN_CELLS),
+                    value_noise(x + vec3<f32>(0.0, 0.0, e), CROWN_CELLS) - value_noise(x - vec3<f32>(0.0, 0.0, e), CROWN_CELLS),
+                ) / (2.0 * e);
+                let tangent = g - n * dot(g, n);
+                normal = normalize(normal - CROWN_BUMP * detail * crown_weight * tangent);
+                let top = smoothstep(-0.6, 0.7, h);
+                gaps = mix(gaps, mix(CROWN_GAP, CROWN_TOP, top), detail);
+                openness = mix(openness, mix(openness, 0.25 + 0.75 * top, crown_weight), detail);
+            }
+            // Past the crowns' resolution the gaps' share remains as a darker canopy.
+            rgb = rgb * mix(1.0, gaps, crown_weight);
+        }
+    }
+    // END V
     var out: GBuffer;
     out.albedo = vec4<f32>(rgb, roughness);
     out.normal = vec4<f32>(normal * (1.0 + in.ground_level_code), 1.0 - openness);

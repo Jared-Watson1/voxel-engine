@@ -19,6 +19,14 @@
 //! vegetation's share of those passes has no timestamp of its own (Apple GPUs time pass
 //! boundaries only; a pass of its own would reload and store the G-buffer) and is measured by
 //! the `--no-vegetation` A/B, as the water's share of the lighting pass is (D42).
+//!
+//! Far trees (M4.8 V, amends D59): beyond `VegetationParams::impostor_from_m` a tree is an
+//! octahedral impostor baked from its own model when the models arrive ([`impostor`]): the cull
+//! appends it to its view's impostor list, one non indexed indirect draw of camera facing quads
+//! per view, drawn after the models into the G-buffer and into the shadow cascades. Models and
+//! impostors crossfade with one dither over a band; far trees thin by a roll from their yaw, the
+//! same in every chunk level, so a tree keeps its place, size and look through every change of
+//! representation.
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -29,6 +37,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use vx_core::{ModelVertex, PackedInstance};
+
+mod impostor;
+
+pub(crate) use impostor::{IMPOSTOR_BAKE_WGSL, IMPOSTOR_WGSL};
 
 use crate::cull::{VIEW_PLANES, ViewPlanes, frustum_planes, view_planes};
 use crate::pool::RangeAllocator;
@@ -56,6 +68,18 @@ pub const INSTANCE_POOL_INSTANCES: usize = 1 << 20;
 /// Visible instances the main view's list holds, and each shadow view's.
 const MAIN_REGION: u32 = 256 * 1024;
 const SHADOW_REGION: u32 = 64 * 1024;
+/// Impostors the main view's list holds, and each shadow view's (M4.8 V).
+const MAIN_IMPOSTORS: u32 = 192 * 1024;
+const SHADOW_IMPOSTORS: u32 = 64 * 1024;
+/// `ModelEntry::impostor` of a model without an impostor.
+const NO_IMPOSTOR: u32 = u32::MAX;
+/// The tree layer, whose models get impostors.
+const TREE_LAYER: u8 = 0;
+/// `wgpu::util::DrawIndirectArgs`, as the cull writes each view's impostor draw.
+const QUAD_ARGS_BYTES: u64 = 16;
+/// Bits of `ViewEntry::region[3]`: the view draws models, impostors.
+const VIEW_MODELS: u32 = 1;
+const VIEW_IMPOSTORS: u32 = 2;
 /// Byte distance between two draws' entries in the per draw uniform buffer: the largest
 /// `min_uniform_buffer_offset_alignment` a device may require.
 const DRAW_STRIDE: u64 = 256;
@@ -106,7 +130,8 @@ struct ModelEntry {
     first_draw: u32,
     lods: u32,
     voxel_bits: u32,
-    pad: u32,
+    /// Atlas layer of the model's impostor, [`NO_IMPOSTOR`] for none (M4.8 V).
+    impostor: u32,
 }
 
 /// Matches `struct Draw` in `vegetation_cull.wgsl`.
@@ -131,6 +156,9 @@ pub struct PreparedVegetationModels {
     extents: Vec<f32>,
     /// Per draw: the model's layer.
     draw_layers: Vec<u8>,
+    /// Per impostor atlas layer: the model and its full detail draw (first index, index count,
+    /// base vertex), which the bake renders.
+    impostor_layers: Vec<(u32, u32, u32, i32)>,
 }
 
 impl PreparedVegetationModels {
@@ -158,7 +186,17 @@ impl PreparedVegetationModels {
                 first_draw: out.draws.len() as u32,
                 lods: m.lods.len() as u32,
                 voxel_bits: m.voxel_m.to_bits(),
-                pad: 0,
+                impostor: if m.layer == TREE_LAYER {
+                    out.impostor_layers.push((
+                        i as u32,
+                        out.indices.len() as u32,
+                        m.lods[0].indices.len() as u32,
+                        out.vertices.len() as i32,
+                    ));
+                    out.impostor_layers.len() as u32 - 1
+                } else {
+                    NO_IMPOSTOR
+                },
             });
             out.extents.push(m.height_m.max(m.radius_m));
             for lod in &m.lods {
@@ -195,27 +233,61 @@ impl PreparedVegetationModels {
     fn uploaded_bytes(&self) -> usize {
         self.bytes() + MAX_VIEWS * self.draws.len() * DRAW_STRIDE as usize
     }
+
+    /// Bytes of the impostor atlas the models bake (M4.8 V).
+    fn atlas_bytes(&self) -> usize {
+        let layers = self.impostor_layers.len();
+        if layers == 0 {
+            0
+        } else {
+            impostor::atlas_bytes(layers, impostor::frame_px(layers))
+        }
+    }
+
+    /// Tree models, each with an impostor layer.
+    pub fn impostor_models(&self) -> usize {
+        self.impostor_layers.len()
+    }
 }
 
 /// GPU bytes of the vegetation's pools, tables and lists without the models, with a batch
 /// table of `table_capacity` entries.
 fn fixed_bytes(table_capacity: usize) -> usize {
     let views_total = MAX_VIEWS * MAX_DRAWS;
-    let visible_total = MAIN_REGION as usize + (MAX_VIEWS - 1) * SHADOW_REGION as usize;
     INSTANCE_POOL_INSTANCES * size_of::<PackedInstance>()
         + table_capacity * size_of::<BatchEntry>()
         + MAX_VIEWS * size_of::<ViewEntry>()
-        + 3 * views_total * 4
-        + views_total * ARGS_BYTES as usize
-        + visible_total * 16
+        + (3 * views_total + MAX_VIEWS) * 4
+        + (views_total + MAX_VIEWS) * ARGS_BYTES as usize
+        + visible_records() * 16
         + MAX_DRAWS * ARGS_BYTES as usize
+        + QUAD_ARGS_BYTES as usize
+        + size_of::<impostor::ImpostorUniform>()
+        + MAX_VIEWS * impostor::VIEW_STRIDE as usize
 }
+
+/// Byte offset in the draw arguments of a view's impostor draw.
+fn impostor_args_offset(view: usize) -> u64 {
+    (MAX_VIEWS * MAX_DRAWS + view) as u64 * ARGS_BYTES
+}
+
+/// Records of the visible list: each view's model region, then each view's impostor list
+/// (M4.8 V).
+fn visible_records() -> usize {
+    MAIN_REGION as usize
+        + (MAX_VIEWS - 1) * SHADOW_REGION as usize
+        + MAIN_IMPOSTORS as usize
+        + (MAX_VIEWS - 1) * SHADOW_IMPOSTORS as usize
+}
+
+/// First record of the impostor lists in the visible list.
+const IMPOSTOR_RECORDS_START: u32 = MAIN_REGION + (MAX_VIEWS as u32 - 1) * SHADOW_REGION;
 
 /// The most GPU bytes the vegetation holds with `models`: the instance pool, the batch table
 /// grown to every addressable batch, the views' lists and arguments and the uploaded models.
 /// Checked against `Budgets::GPU_VEGETATION_BYTES` for the largest model set.
 pub fn vegetation_bytes_at_most(models: &PreparedVegetationModels) -> usize {
-    fixed_bytes(MAX_BATCHES) + models.uploaded_bytes()
+    fixed_bytes(MAX_BATCHES) + models.uploaded_bytes() + models.atlas_bytes()
 }
 
 /// How far and how finely the vegetation draws (D59), from `LightingParams` and the octree's
@@ -231,12 +303,24 @@ pub struct VegetationParams {
     pub shadow_cascades: u32,
     /// Sway at the top of a plant as a share of its height; 0 holds the plants still.
     pub sway: f32,
-    /// Share of the tree range from which far trees thin out.
-    pub thin_from: f32,
-    /// Share of the trees kept at the end of the range (the kept ones grow to keep the cover).
-    pub thin_keep: f32,
-    /// Share of each layer's range over which its instances shrink away at the end.
+    /// Distance from which far trees thin out (`FloraParams::far_thin_from_m`).
+    pub thin_from_m: f32,
+    /// Smallest share of the trees kept (the kept ones grow to keep the cover,
+    /// `FloraParams::far_tree_keep_min`).
+    pub keep_min: f32,
+    /// Share of each layer's range over which its instances shrink away at the end (the
+    /// impostors fade out over it instead).
     pub fade: f32,
+    /// Whether trees beyond `impostor_from_m` draw as impostors to the tree range
+    /// (`range_m[0]`); false draws them as models (M4.8 V).
+    pub impostors: bool,
+    /// The crossfade band from a tree's model to its impostor, metres from the camera.
+    pub impostor_from_m: f32,
+    pub impostor_to_m: f32,
+    /// Shadow cascades, nearest first, the impostors cast into.
+    pub impostor_shadow_cascades: u32,
+    /// Scale of the terrain's far canopy relief beyond the trees (`LightingParams::canopy_relief`).
+    pub canopy_relief: f32,
 }
 
 impl Default for VegetationParams {
@@ -246,9 +330,14 @@ impl Default for VegetationParams {
             lod_m: 30.0,
             shadow_cascades: 2,
             sway: 0.01,
-            thin_from: 0.45,
-            thin_keep: 0.4,
+            thin_from_m: 300.0,
+            keep_min: 0.25,
             fade: 0.08,
+            impostors: false,
+            impostor_from_m: 100.0,
+            impostor_to_m: 140.0,
+            impostor_shadow_cascades: 3,
+            canopy_relief: 1.0,
         }
     }
 }
@@ -287,6 +376,10 @@ pub struct VegetationStats {
     pub frames_old: u32,
     /// Draws (model levels) per view.
     pub draws: usize,
+    /// Impostors the main view drew, read back a few frames late (M4.8 V).
+    pub drawn_impostors: u32,
+    /// Tree models baked into the impostor atlas; 0 before the bake or without trees.
+    pub impostor_models: usize,
 }
 
 /// Matches `struct Params` in `vegetation_cull.wgsl`.
@@ -295,6 +388,7 @@ pub struct VegetationStats {
 struct CullParams {
     range_m: [f32; 4],
     lod: [f32; 4],
+    impostor: [f32; 4],
     view_count: u32,
     draw_count: u32,
     batch_count: u32,
@@ -308,9 +402,10 @@ struct CullParams {
 struct ViewEntry {
     planes: ViewPlanes,
     region: [u32; 4],
+    impostor: [u32; 4],
 }
 
-const _: () = assert!(size_of::<ViewEntry>() == 208);
+const _: () = assert!(size_of::<ViewEntry>() == 224);
 
 /// Matches `struct Batch` in `vegetation_cull.wgsl`.
 #[repr(C)]
@@ -334,7 +429,8 @@ const _: () = assert!(size_of::<BatchEntry>() == 48);
 struct DrawUniform {
     time_s: f32,
     sway: f32,
-    pad: [f32; 2],
+    fade_from_m: f32,
+    fade_to_m: f32,
 }
 
 /// Matches `struct DrawView` in `vegetation.wgsl`, one per view and draw at `DRAW_STRIDE`.
@@ -371,6 +467,8 @@ struct Batch {
 pub(crate) struct ShadowDraw {
     pub(crate) pass: usize,
     pub(crate) planes: ViewPlanes,
+    /// The cascade the pass renders.
+    pub(crate) cascade: usize,
 }
 
 const MAP_IDLE: u8 = 0;
@@ -416,13 +514,19 @@ pub(crate) struct VegetationPass {
     readback_frame: u64,
     copied: bool,
     stats_drawn: (u32, u64),
+    stats_impostors: u32,
     stats_frame: Option<u64>,
     cull_layout: wgpu::BindGroupLayout,
     draw_layout: wgpu::BindGroupLayout,
     draw_view_layout: wgpu::BindGroupLayout,
     cull_pipelines: Option<CullPipelines>,
     gbuffer: Option<wgpu::RenderPipeline>,
+    /// The G-buffer pipeline of the tree model levels that can lie in the crossfade band.
+    gbuffer_fade: Option<wgpu::RenderPipeline>,
     shadow: Option<wgpu::RenderPipeline>,
+    /// Per draw: it uses `gbuffer_fade`.
+    fade_draws: Vec<bool>,
+    impostors: ImpostorResources,
     cull_group: Option<wgpu::BindGroup>,
     draw_group: Option<wgpu::BindGroup>,
     models: Option<Models>,
@@ -433,6 +537,69 @@ pub(crate) struct VegetationPass {
     unclipped: bool,
     source: String,
     cull_source: String,
+}
+
+/// The impostors' buffers, atlas and pipelines (M4.8 V).
+struct ImpostorResources {
+    uniform: wgpu::Buffer,
+    views: wgpu::Buffer,
+    draw_layout: wgpu::BindGroupLayout,
+    view_layout: wgpu::BindGroupLayout,
+    view_group: wgpu::BindGroup,
+    draw_group: Option<wgpu::BindGroup>,
+    gbuffer: Option<wgpu::RenderPipeline>,
+    shadow: Option<wgpu::RenderPipeline>,
+    atlas: Option<impostor::Atlas>,
+    /// Per cull view after the main one: it draws impostors.
+    shadow_views: Vec<bool>,
+    source: String,
+}
+
+impl ImpostorResources {
+    fn new(device: &wgpu::Device) -> Self {
+        let views = buffer(
+            device,
+            "impostor views",
+            MAX_VIEWS as u64 * impostor::VIEW_STRIDE,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+        let view_layout = impostor::view_layout(device);
+        let view_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("impostor view"),
+            layout: &view_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &views,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(size_of::<impostor::ImpostorViewEntry>() as u64),
+                }),
+            }],
+        });
+        Self {
+            uniform: buffer(
+                device,
+                "impostor uniform",
+                size_of::<impostor::ImpostorUniform>() as u64,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            ),
+            views,
+            draw_layout: impostor::draw_layout(device),
+            view_layout,
+            view_group,
+            draw_group: None,
+            gbuffer: None,
+            shadow: None,
+            atlas: None,
+            shadow_views: Vec::new(),
+            source: IMPOSTOR_WGSL.to_string(),
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let fixed = self.uniform.size() + self.views.size();
+        fixed as usize + self.atlas.as_ref().map_or(0, |a| a.bytes)
+    }
 }
 
 struct CullPipelines {
@@ -495,8 +662,7 @@ impl VegetationPass {
     pub(crate) fn new(device: &wgpu::Device, unclipped: bool) -> Self {
         let storage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
         let views_total = MAX_VIEWS * MAX_DRAWS;
-        let visible_total =
-            u64::from(MAIN_REGION) + (MAX_VIEWS as u64 - 1) * u64::from(SHADOW_REGION);
+        let visible_total = visible_records() as u64;
         let compute = wgpu::ShaderStages::COMPUTE;
         let cull_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vegetation cull"),
@@ -584,7 +750,7 @@ impl VegetationPass {
             counters: buffer(
                 device,
                 "vegetation counters",
-                (2 * views_total * 4) as u64,
+                ((2 * views_total + MAX_VIEWS) * 4) as u64,
                 storage,
             ),
             bases: buffer(
@@ -596,27 +762,31 @@ impl VegetationPass {
             args: buffer(
                 device,
                 "vegetation draw args",
-                views_total as u64 * ARGS_BYTES,
+                (views_total + MAX_VIEWS) as u64 * ARGS_BYTES,
                 storage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_SRC,
             ),
             visible: buffer(device, "vegetation visible", visible_total * 16, storage),
             readback: buffer(
                 device,
                 "vegetation args readback",
-                MAX_DRAWS as u64 * ARGS_BYTES,
+                MAX_DRAWS as u64 * ARGS_BYTES + QUAD_ARGS_BYTES,
                 wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             ),
             readback_state: Arc::new(AtomicU8::new(MAP_IDLE)),
             readback_frame: 0,
             copied: false,
             stats_drawn: (0, 0),
+            stats_impostors: 0,
             stats_frame: None,
             cull_layout,
             draw_layout,
             draw_view_layout,
             cull_pipelines: None,
             gbuffer: None,
+            gbuffer_fade: None,
             shadow: None,
+            fade_draws: Vec::new(),
+            impostors: ImpostorResources::new(device),
             cull_group: None,
             draw_group: None,
             models: None,
@@ -631,15 +801,64 @@ impl VegetationPass {
 
     pub(crate) fn set_params(&mut self, params: &VegetationParams) {
         self.params = *params;
+        self.update_fade_draws();
+    }
+
+    /// Whether trees draw as impostors this frame: asked for, and the atlas baked.
+    fn impostors_on(&self) -> bool {
+        self.params.impostors && self.impostors.atlas.is_some()
+    }
+
+    /// Marks the tree model levels whose distances meet the crossfade band, which draw through
+    /// the fading pipeline.
+    fn update_fade_draws(&mut self) {
+        let Some(models) = &self.models else {
+            self.fade_draws.clear();
+            return;
+        };
+        let p = &self.params;
+        let (from, to) = (p.impostor_from_m, p.impostor_to_m);
+        let on = self.params.impostors && self.impostors.atlas.is_some();
+        self.fade_draws = models
+            .prepared
+            .draws
+            .iter()
+            .enumerate()
+            .map(|(k, d)| {
+                let m = &models.prepared.models[d.model as usize];
+                if !on || m.impostor == NO_IMPOSTOR {
+                    return false;
+                }
+                let level = k as u32 - m.first_draw;
+                let first = p.lod_m.max(1.0) * m.lod_scale;
+                let near = if level == 0 {
+                    0.0
+                } else {
+                    first * (1u32 << (level - 1).min(30)) as f32
+                };
+                let far = if level + 1 >= m.lods {
+                    f32::MAX
+                } else {
+                    first * (1u32 << level.min(30)) as f32
+                };
+                near < to && far > from
+            })
+            .collect();
     }
 
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
 
-    /// Shadow cascades the vegetation casts into.
+    /// Shadow cascades the vegetation casts into: the models' and, when drawn, the impostors'.
     pub(crate) fn shadow_cascades(&self) -> u32 {
-        self.params.shadow_cascades
+        if self.impostors_on() {
+            self.params
+                .shadow_cascades
+                .max(self.params.impostor_shadow_cascades)
+        } else {
+            self.params.shadow_cascades
+        }
     }
 
     /// True when there is anything to cull and draw this frame.
@@ -735,6 +954,21 @@ impl VegetationPass {
         });
         self.cull_group = None;
         self.draw_group = None;
+        self.impostors.draw_group = None;
+        self.impostors.atlas = None;
+        if let Some(m) = &self.models {
+            let source = impostor::BakeSource {
+                vertices: &m.vertices,
+                indices: &m.indices,
+                models: &m.models,
+                layers: &prepared.impostor_layers,
+            };
+            match impostor::bake(device, queue, IMPOSTOR_BAKE_WGSL, &source) {
+                Ok(atlas) => self.impostors.atlas = atlas,
+                Err(e) => tracing::error!("impostor bake: {e}"),
+            }
+        }
+        self.update_fade_draws();
     }
 
     /// Copies a batch into the pool with its placement; the batch slot is written into every
@@ -811,7 +1045,7 @@ impl VegetationPass {
             extent = extent.max(model_extent * i.scale() as f32);
         }
         // The far trees grow by up to the inverse square root of the kept share.
-        let growth = 1.0 / self.params.thin_keep.clamp(0.1, 1.0).sqrt();
+        let growth = 1.0 / self.params.keep_min.clamp(0.1, 1.0).sqrt();
         ((lo + hi) * 0.5, (hi - lo).length() * 0.5 + extent * growth)
     }
 
@@ -871,6 +1105,14 @@ impl VegetationPass {
                 self.frame.saturating_sub(f).min(u64::from(u32::MAX)) as u32
             }),
             draws: self.models.as_ref().map_or(0, |m| m.prepared.draws.len()),
+            drawn_impostors: self.stats_impostors,
+            impostor_models: if self.impostors.atlas.is_some() {
+                self.models
+                    .as_ref()
+                    .map_or(0, |m| m.prepared.impostor_layers.len())
+            } else {
+                0
+            },
         }
     }
 
@@ -880,11 +1122,11 @@ impl VegetationPass {
         let fixed = self.instances.size()
             + self.batch_table.size()
             + self.views.size()
-            + 3 * views_total * 4
-            + views_total * ARGS_BYTES
+            + (3 * views_total + MAX_VIEWS as u64) * 4
+            + (views_total + MAX_VIEWS as u64) * ARGS_BYTES
             + self.visible.size()
             + self.readback.size();
-        fixed as usize + self.models.as_ref().map_or(0, |m| m.bytes)
+        fixed as usize + self.models.as_ref().map_or(0, |m| m.bytes) + self.impostors.bytes()
     }
 
     fn build_pipelines(&mut self, device: &wgpu::Device, shadow_layout: &wgpu::BindGroupLayout) {
@@ -903,11 +1145,29 @@ impl VegetationPass {
                 &self.source,
                 self.unclipped,
             ) {
-                Ok((g, s)) => {
+                Ok((g, f, s)) => {
                     self.gbuffer = Some(g);
+                    self.gbuffer_fade = Some(f);
                     self.shadow = Some(s);
                 }
                 Err(e) => tracing::error!("vegetation draw pipelines: {e}"),
+            }
+        }
+        let im = &mut self.impostors;
+        if im.gbuffer.is_none() || im.shadow.is_none() {
+            match impostor::build_draw(
+                device,
+                &im.draw_layout,
+                &im.view_layout,
+                shadow_layout,
+                &im.source,
+                self.unclipped,
+            ) {
+                Ok((g, s)) => {
+                    im.gbuffer = Some(g);
+                    im.shadow = Some(s);
+                }
+                Err(e) => tracing::error!("impostor draw pipelines: {e}"),
             }
         }
     }
@@ -966,6 +1226,34 @@ impl VegetationPass {
                 ],
             }));
         }
+        if self.impostors.draw_group.is_none()
+            && let Some(atlas) = &self.impostors.atlas
+        {
+            let im = &self.impostors;
+            self.impostors.draw_group =
+                Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("impostor draw"),
+                    layout: &im.draw_layout,
+                    entries: &[
+                        entry(0, frame_uniform),
+                        entry(1, &im.uniform),
+                        entry(2, &self.visible),
+                        entry(3, &models.models),
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&atlas.albedo_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: wgpu::BindingResource::TextureView(&atlas.normal_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: wgpu::BindingResource::Sampler(&atlas.sampler),
+                        },
+                    ],
+                }));
+        }
         if self.draw_group.is_none() {
             self.draw_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("vegetation draw"),
@@ -981,38 +1269,69 @@ impl VegetationPass {
             }));
         }
         let draw_count = models.prepared.draws.len() as u32;
+        let impostors_on = self.params.impostors && self.impostors.atlas.is_some();
         let p = &self.params;
         let range = p.range_m.map(|r| r.max(0.0));
         let mut views = vec![ViewEntry {
             planes: view_planes(&frustum_planes(frame.view_proj)),
-            region: [0, MAIN_REGION, 0, 0],
+            region: [0, MAIN_REGION, 0, VIEW_MODELS | VIEW_IMPOSTORS],
+            impostor: [IMPOSTOR_RECORDS_START, MAIN_IMPOSTORS, 0, 0],
         }];
         self.shadow_draws.clear();
+        self.impostors.shadow_views.clear();
         for draw in shadow_draws.iter().take(MAX_VIEWS - 1) {
-            let start = MAIN_REGION + views.len() as u32 * SHADOW_REGION - SHADOW_REGION;
+            let n = views.len() as u32 - 1;
+            let models_cast = draw.cascade < p.shadow_cascades as usize;
+            let impostors_cast = impostors_on && draw.cascade < p.impostor_shadow_cascades as usize;
+            if !models_cast && !impostors_cast {
+                continue;
+            }
+            let flags = (u32::from(models_cast) * VIEW_MODELS)
+                | (u32::from(impostors_cast) * VIEW_IMPOSTORS);
             views.push(ViewEntry {
                 planes: draw.planes,
-                region: [start, SHADOW_REGION, 1, 0],
+                region: [MAIN_REGION + n * SHADOW_REGION, SHADOW_REGION, 1, flags],
+                impostor: [
+                    IMPOSTOR_RECORDS_START + MAIN_IMPOSTORS + n * SHADOW_IMPOSTORS,
+                    SHADOW_IMPOSTORS,
+                    0,
+                    0,
+                ],
             });
             self.shadow_draws.push(*draw);
+            self.impostors.shadow_views.push(impostors_cast);
         }
         self.view_count = views.len() as u32;
+        let mut view_entries = vec![0u8; MAX_VIEWS * impostor::VIEW_STRIDE as usize];
+        for (k, v) in views.iter().enumerate() {
+            let e = impostor::ImpostorViewEntry {
+                first: v.impostor[0],
+                pad: [0; 3],
+            };
+            let at = k * impostor::VIEW_STRIDE as usize;
+            view_entries[at..at + size_of::<impostor::ImpostorViewEntry>()]
+                .copy_from_slice(bytemuck::bytes_of(&e));
+        }
+        queue.write_buffer(&self.impostors.views, 0, &view_entries);
         views.resize(
             MAX_VIEWS,
             ViewEntry {
                 planes: [[0.0; 4]; VIEW_PLANES],
                 region: [0; 4],
+                impostor: [0; 4],
             },
         );
         queue.write_buffer(&self.views, 0, bytemuck::cast_slice(&views));
+        let (band_from, band_to) = (p.impostor_from_m, p.impostor_to_m.max(p.impostor_from_m));
         let params = CullParams {
             range_m: range,
             lod: [
                 p.lod_m.max(1.0),
-                p.thin_from,
-                p.thin_keep.clamp(0.05, 1.0),
+                p.thin_from_m.max(1.0),
+                p.keep_min.clamp(0.05, 1.0),
                 p.fade.clamp(0.0, 1.0),
             ],
+            impostor: [f32::from(u8::from(impostors_on)), band_from, band_to, 0.0],
             view_count: self.view_count,
             draw_count,
             batch_count: self.batches.len() as u32,
@@ -1022,9 +1341,24 @@ impl VegetationPass {
         let uniform = DrawUniform {
             time_s: frame.water.time_s,
             sway: p.sway,
-            pad: [0.0; 2],
+            fade_from_m: if impostors_on { band_from } else { 0.0 },
+            fade_to_m: if impostors_on { band_to } else { 0.0 },
         };
         queue.write_buffer(&self.draw_uniform, 0, bytemuck::bytes_of(&uniform));
+        let impostor_uniform = impostor::ImpostorUniform {
+            band: [band_from, band_to, range[0], p.fade.clamp(0.01, 1.0)],
+            thin: [
+                p.thin_from_m.max(1.0),
+                p.keep_min.clamp(0.05, 1.0),
+                0.2,
+                0.0,
+            ],
+        };
+        queue.write_buffer(
+            &self.impostors.uniform,
+            0,
+            bytemuck::bytes_of(&impostor_uniform),
+        );
     }
 
     fn write_table(&mut self, queue: &wgpu::Queue) {
@@ -1104,17 +1438,33 @@ impl VegetationPass {
             return;
         };
         profiling::scope!("vegetation draw");
-        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, &[]);
         pass.set_index_buffer(models.indices.slice(..), wgpu::IndexFormat::Uint32);
         let d = models.prepared.draws.len();
+        let fade = self.gbuffer_fade.as_ref().unwrap_or(pipeline);
+        let mut current = None;
         for k in 0..d {
+            let fading = self.fade_draws.get(k).copied().unwrap_or(false);
+            if current != Some(fading) {
+                pass.set_pipeline(if fading { fade } else { pipeline });
+                current = Some(fading);
+            }
             pass.set_bind_group(
                 1,
                 &models.draw_view_group,
                 &[(k as u64 * DRAW_STRIDE) as u32],
             );
             pass.draw_indexed_indirect(&self.args, k as u64 * ARGS_BYTES);
+        }
+        if self.impostors_on()
+            && let (Some(pipeline), Some(group)) =
+                (&self.impostors.gbuffer, &self.impostors.draw_group)
+        {
+            profiling::scope!("impostor draw");
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.set_bind_group(1, &self.impostors.view_group, &[0]);
+            pass.draw_indirect(&self.args, impostor_args_offset(0));
         }
     }
 
@@ -1158,6 +1508,27 @@ impl VegetationPass {
             );
             pass.draw_indexed_indirect(&self.args, slot as u64 * ARGS_BYTES);
         }
+        let casts = self
+            .impostors
+            .shadow_views
+            .get(view - 1)
+            .copied()
+            .unwrap_or(false);
+        if casts
+            && self.impostors_on()
+            && let (Some(pipeline), Some(group)) =
+                (&self.impostors.shadow, &self.impostors.draw_group)
+        {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.set_bind_group(
+                1,
+                &self.impostors.view_group,
+                &[(view as u64 * impostor::VIEW_STRIDE) as u32],
+            );
+            pass.set_bind_group(2, shadow_group, &[shadow_offset]);
+            pass.draw_indirect(&self.args, impostor_args_offset(view));
+        }
     }
 
     /// Copies the main view's draw arguments for the stats every few frames.
@@ -1173,6 +1544,13 @@ impl VegetationPass {
         };
         let bytes = models.prepared.draws.len() as u64 * ARGS_BYTES;
         encoder.copy_buffer_to_buffer(&self.args, 0, &self.readback, 0, bytes);
+        encoder.copy_buffer_to_buffer(
+            &self.args,
+            impostor_args_offset(0),
+            &self.readback,
+            MAX_DRAWS as u64 * ARGS_BYTES,
+            QUAD_ARGS_BYTES,
+        );
         self.copied = true;
         self.readback_frame = self.frame;
     }
@@ -1208,6 +1586,9 @@ impl VegetationPass {
                         .sum();
                     self.stats_drawn = (instances, triangles);
                     self.stats_frame = Some(self.readback_frame);
+                    let at = MAX_DRAWS * ARGS_BYTES as usize;
+                    let quad: &[u32] = bytemuck::cast_slice(&view[at..at + 16]);
+                    self.stats_impostors = quad[1];
                 }
                 self.readback.unmap();
                 self.readback_state.store(MAP_IDLE, Ordering::Release);
@@ -1228,7 +1609,7 @@ impl VegetationPass {
         source: &str,
         shadow_layout: &wgpu::BindGroupLayout,
     ) -> Result<(), String> {
-        let (g, s) = build_draw(
+        let (g, f, s) = build_draw(
             device,
             &self.draw_layout,
             &self.draw_view_layout,
@@ -1237,8 +1618,31 @@ impl VegetationPass {
             self.unclipped,
         )?;
         self.gbuffer = Some(g);
+        self.gbuffer_fade = Some(f);
         self.shadow = Some(s);
         self.source = source.to_string();
+        Ok(())
+    }
+
+    /// Rebuilds the impostor pipelines from new `impostor.wgsl` source.
+    pub(crate) fn reload_impostor(
+        &mut self,
+        device: &wgpu::Device,
+        source: &str,
+        shadow_layout: &wgpu::BindGroupLayout,
+    ) -> Result<(), String> {
+        let im = &mut self.impostors;
+        let (g, s) = impostor::build_draw(
+            device,
+            &im.draw_layout,
+            &im.view_layout,
+            shadow_layout,
+            source,
+            self.unclipped,
+        )?;
+        im.gbuffer = Some(g);
+        im.shadow = Some(s);
+        im.source = source.to_string();
         Ok(())
     }
 
@@ -1308,7 +1712,14 @@ fn build_draw(
     shadow_layout: &wgpu::BindGroupLayout,
     source: &str,
     unclipped: bool,
-) -> Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), String> {
+) -> Result<
+    (
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+        wgpu::RenderPipeline,
+    ),
+    String,
+> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("vegetation.wgsl"),
@@ -1319,49 +1730,53 @@ fn build_draw(
         bind_group_layouts: &[Some(draw_layout), Some(draw_view_layout)],
         immediate_size: 0,
     });
-    let gbuffer = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("vegetation gbuffer"),
-        layout: Some(&gbuffer_layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode: Some(wgpu::Face::Back),
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(DEPTH_COMPARE),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[
-                Some(wgpu::ColorTargetState {
-                    format: GBUFFER_ALBEDO_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                }),
-                Some(wgpu::ColorTargetState {
-                    format: GBUFFER_NORMAL_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                }),
-            ],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
+    let gbuffer_pipeline = |label: &str, fragment: &str| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&gbuffer_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(DEPTH_COMPARE),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(fragment),
+                compilation_options: Default::default(),
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: GBUFFER_ALBEDO_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: GBUFFER_NORMAL_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let gbuffer = gbuffer_pipeline("vegetation gbuffer", "fs_main");
+    let gbuffer_fade = gbuffer_pipeline("vegetation gbuffer fade", "fs_fade");
     let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("vegetation shadow"),
         bind_group_layouts: &[
@@ -1404,7 +1819,7 @@ fn build_draw(
         cache: None,
     });
     match pollster::block_on(scope.pop()) {
-        None => Ok((gbuffer, shadow)),
+        None => Ok((gbuffer, gbuffer_fade, shadow)),
         Some(error) => Err(error.to_string()),
     }
 }

@@ -226,7 +226,7 @@ fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
     // The bound the budget test holds to counts the buffers the pass made.
     assert_eq!(
         memory.vegetation_bytes,
-        fixed_bytes(INITIAL_BATCHES) + prepared.uploaded_bytes()
+        fixed_bytes(INITIAL_BATCHES) + prepared.uploaded_bytes() + prepared.atlas_bytes()
     );
     assert!(memory.vegetation_bytes <= vegetation_bytes_at_most(&prepared));
     assert!(
@@ -311,4 +311,99 @@ fn the_built_in_shaders_build_every_pipeline() {
         shadow.unclipped(),
     )
     .expect("the draw pipelines");
+    impostor::build_draw(
+        &device,
+        &pass.impostors.draw_layout,
+        &pass.impostors.view_layout,
+        shadow.pass_layout(),
+        IMPOSTOR_WGSL,
+        shadow.unclipped(),
+    )
+    .expect("the impostor pipelines");
+}
+
+/// A tree model (layer 0) of a red box, for the impostor tests.
+fn red_tree() -> VegetationModel {
+    VegetationModel {
+        lods: vec![box_lod(4, 8, [230, 20, 20]), box_lod(4, 8, [230, 20, 20])],
+        voxel_m: 0.5,
+        height_m: 4.0,
+        radius_m: 1.0,
+        layer: 0,
+        lod_scale: 1.0,
+    }
+}
+
+#[test]
+fn a_far_tree_draws_as_its_baked_impostor_and_a_near_one_as_its_model() {
+    let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+        eprintln!("no GPU adapter available, skipping the impostor test");
+        return;
+    };
+    let pools = TerrainPoolConfig {
+        vertex_bytes: 1 << 16,
+        index_bytes: 1 << 16,
+    };
+    let mut passes = FramePasses::new(
+        &device,
+        &queue,
+        (320, 180),
+        pools,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    let prepared = PreparedVegetationModels::new(&[red_tree()]).expect("models");
+    assert_eq!(prepared.impostor_models(), 1);
+    passes.vegetation.set_models(&device, &queue, &prepared);
+    let models = passes.vegetation.models.as_ref().expect("uploaded models");
+    let source = impostor::BakeSource {
+        vertices: &models.vertices,
+        indices: &models.indices,
+        models: &models.models,
+        layers: &prepared.impostor_layers,
+    };
+    let baked = impostor::bake(&device, &queue, IMPOSTOR_BAKE_WGSL, &source).expect("the bake");
+    assert!(baked.is_some(), "the bake made no atlas");
+    assert!(passes.vegetation.impostors.atlas.is_some());
+    passes.vegetation.set_params(&VegetationParams {
+        impostors: true,
+        impostor_from_m: 10.0,
+        impostor_to_m: 14.0,
+        ..VegetationParams::default()
+    });
+    let instance = PackedInstance::new(InstanceFields {
+        position: [0, 0, 0],
+        model: 0,
+        yaw: 0,
+        scale: 64,
+        ..Default::default()
+    });
+    // 40 m away: past the crossfade band, so only the impostor can draw it.
+    let placement = InstancePlacement {
+        offset_m: Vec3::new(0.0, -8.0, -40.0),
+        unit_m: 1.0 / 2048.0,
+        visible: true,
+    };
+    let handle = passes
+        .vegetation
+        .upload(&queue, &[instance], placement)
+        .expect("upload");
+    let far = red_pixels(&mut passes, &device, &queue);
+    assert!(far > 20, "the impostor wrote {far} albedo pixels");
+    // With the band beyond it, the model draws it; both cover about the same pixels.
+    passes.vegetation.set_params(&VegetationParams {
+        impostors: true,
+        impostor_from_m: 100.0,
+        impostor_to_m: 140.0,
+        ..VegetationParams::default()
+    });
+    let near = red_pixels(&mut passes, &device, &queue);
+    assert!(near > 20, "the model wrote {near} albedo pixels");
+    let ratio = far as f64 / near as f64;
+    assert!(
+        (0.6..1.5).contains(&ratio),
+        "impostor {far} and model {near} pixels differ"
+    );
+    passes.vegetation.free(handle);
+    let memory = passes.gpu_memory();
+    assert!(memory.vegetation_bytes <= vegetation_bytes_at_most(&prepared));
 }

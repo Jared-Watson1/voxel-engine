@@ -925,6 +925,7 @@ impl ShadowPass {
             .map(|(k, p)| crate::vegetation::ShadowDraw {
                 pass: k,
                 planes: p.planes,
+                cascade: p.cascade,
             })
             .collect()
     }

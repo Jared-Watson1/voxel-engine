@@ -54,9 +54,15 @@ impl Budgets {
     /// its own compute pass. Proposed by the M4.6 work order for the G-buffer and shadow share.
     pub const VEGETATION_MS: f64 = 1.0;
     /// GPU bytes of the vegetation (D59): the model pool, the instance pool and its batch table,
-    /// the visible lists of the main view and the near cascades and the draw arguments.
-    /// Proposed by the M4.6 work order.
-    pub const GPU_VEGETATION_BYTES: usize = 48_000_000;
+    /// the visible lists of the main view and the near cascades and the draw arguments, and
+    /// since M4.8 V the impostor lists and the impostor atlas (at most
+    /// [`Budgets::GPU_IMPOSTOR_BYTES`]). Proposed by the M4.6 work order at 48 MB, raised by the
+    /// atlas's budget in M4.8 V.
+    pub const GPU_VEGETATION_BYTES: usize = 88_000_000;
+    /// GPU bytes of the tree impostor atlas (M4.8 V): albedo and normal arrays with their mips,
+    /// one layer per tree model; the view size shrinks to stay within it when a world has many
+    /// tree variants (34 MB for the 12 models of the design default at 64 texels per view).
+    pub const GPU_IMPOSTOR_BYTES: usize = 36_000_000;
     /// Generate plus mesh of one 32^3 chunk on one worker.
     pub const CHUNK_GENERATE_MESH_MS: f64 = 4.0;
     /// Compressed voxel data resident in RAM, apron included: 1.5 GB (decimal, as in the design

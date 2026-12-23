@@ -3,9 +3,17 @@
 // distance from the camera picks, and appended to that view's list of its model level, so one
 // indexed indirect draw per model level and view draws them all. Four dispatches in one compute
 // pass: `reset` clears the counters, `count` counts each draw's instances, `prefix` gives each
-// draw its region and writes its indirect arguments, `write` fills the regions. `count` and
-// `write` run the same test, so their decisions agree. Units are metres; positions are relative
-// to the camera, built from the batch's offset from the render origin (D4, D23).
+// draw its region and writes its indirect arguments and each view's impostor draw's, `write`
+// fills the regions. `count` and `write` run the same test, so their decisions agree; `count`
+// also appends the trees drawn as impostors to the view's impostor list (M4.8 V). Units are
+// metres; positions are relative to the camera, built from the batch's offset from the render
+// origin (D4, D23).
+//
+// Far trees (M4.8 V): a tree is kept while its thinning roll (from its yaw, the same in every
+// chunk level) is below the share kept at its distance, `tree_keep`, and the kept ones grow by
+// the inverse square root of the share; the model draws to the end of the crossfade band and the
+// impostor from its start, each dithered against the other in `vegetation.wgsl` and
+// `impostor.wgsl`.
 //
 // `Frame` repeats the definition in `terrain.wgsl`; `Params`, `View`, `Batch`, `Model`, `Draw`
 // and `Args` match `CullParams`, `ViewEntry`, `BatchEntry`, `ModelEntry`, `DrawEntry` and
@@ -27,10 +35,13 @@ struct Frame {
 struct Params {
     // Draw distance of each layer (trees, boulders, shrubs, ground plants).
     range_m: vec4<f32>,
-    // x: distance of the first coarser level for a voxel share of 1. y: share of the tree range
-    // from which trees thin out. z: share of the trees kept at the range. w: share of each
-    // layer's range over which its instances shrink away at the end.
+    // x: distance of the first coarser level for a voxel share of 1. y: distance from which
+    // trees thin out. z: smallest share of the trees kept. w: share of each layer's range over
+    // which its instances shrink away at the end.
     lod: vec4<f32>,
+    // x: 1 when trees draw as impostors. y and z: the crossfade band from the model to the
+    // impostor. w: 0.
+    impostor: vec4<f32>,
     view_count: u32,
     draw_count: u32,
     batch_count: u32,
@@ -44,8 +55,11 @@ struct View {
     // unused planes always pass.
     planes: array<vec4<f32>, VIEW_PLANES>,
     // x: first instance of the view's region in the visible list. y: instances the region holds.
-    // z: 1 to leave out the ground plants (shadow views). w: 0.
+    // z: 1 to leave out the ground plants (shadow views). w: bit 0 the view draws models, bit 1
+    // impostors.
     region: vec4<u32>,
+    // x: first record of the view's region in the impostor list. y: records it holds. z and w: 0.
+    impostor: vec4<u32>,
 };
 
 struct Batch {
@@ -78,9 +92,11 @@ struct Model {
     layer: u32,
     first_draw: u32,
     lods: u32,
-    pad0: u32,
-    pad1: u32,
+    voxel_bits: u32,
+    // Layer of the model's impostor in the atlas, `NO_IMPOSTOR` for none.
+    impostor: u32,
 };
+
 
 struct Draw {
     first_index: u32,
@@ -119,6 +135,10 @@ const MAX_VIEWS: u32 = 5u;
 @group(0) @binding(8) var<storage, read_write> bases: array<u32>;
 @group(0) @binding(9) var<storage, read_write> args: array<Args>;
 @group(0) @binding(10) var<storage, read_write> visible: array<Visible>;
+// The impostors share the buffers above, within the eight storage buffers a stage may bind
+// everywhere: per view the impostor records appended are `counters[2 * counter_stride + view]`,
+// the view's impostor list is a region of `visible` and its draw's arguments are
+// `args[counter_stride + view]`, read as `wgpu::util::DrawIndirectArgs` (its first four words).
 
 // crates/vx_render/src/cull.rs VIEW_PLANES.
 const VIEW_PLANES: u32 = 12u;
@@ -126,6 +146,22 @@ const WORKGROUP: u32 = 64u;
 const INSTANCE_UNIT_SCALE: f32 = 64.0;
 const GROUND_LAYER: u32 = 3u;
 const TREE_LAYER: u32 = 0u;
+const NO_IMPOSTOR: u32 = 0xffffffffu;
+const VIEW_MODELS: u32 = 1u;
+const VIEW_IMPOSTORS: u32 = 2u;
+
+// vx_core::flora::thin_roll of the yaw in bits 0 to 7: its bits reversed.
+fn thin_roll(yaw: u32) -> f32 {
+    return (f32(reverseBits(yaw & 0xffu) >> 24u) + 0.5) / 256.0;
+}
+
+// vx_core::flora::far_tree_keep.
+fn tree_keep(d: f32) -> f32 {
+    if d <= params.lod.y {
+        return 1.0;
+    }
+    return max(params.lod.y / d, params.lod.z);
+}
 
 fn sphere_visible(view: u32, centre: vec3<f32>, radius: f32) -> bool {
     for (var i = 0u; i < VIEW_PLANES; i++) {
@@ -148,12 +184,17 @@ struct Decision {
     keep: bool,
     draw: u32,
     record: Visible,
+    // The tree is also drawn as an impostor; its record carries the scale before the thinning's
+    // growth, which the impostor's vertex stage applies itself.
+    impostor: bool,
+    impostor_record: Visible,
 };
 
 // The test `count` and `write` share: the instance's place, range, thinning, level and frustum.
 fn decide(view: u32, batch: Batch, index: u32) -> Decision {
     var out: Decision;
     out.keep = false;
+    out.impostor = false;
     let inst = instances[index];
     let local = vec3<f32>(f32(inst.w0 & 0xffffu), f32(inst.w0 >> 16u), f32(inst.w1 & 0xffffu));
     let position = batch.offset_m + local * batch.unit_m - frame.camera_offset_m.xyz;
@@ -168,22 +209,47 @@ fn decide(view: u32, batch: Batch, index: u32) -> Decision {
         return out;
     }
     var scale = f32((inst.w2 >> 16u) & 0xffu) / INSTANCE_UNIT_SCALE;
+    let flags = views[view].region.w;
+    var models_drawn = (flags & VIEW_MODELS) != 0u;
+    var impostor = false;
+    var fade = 1.0 - smoothstep(1.0 - params.lod.w, 1.0, d / range);
     if model.layer == TREE_LAYER {
-        // Far trees thin out, the kept ones grow to keep the cover (the canopy tint fills in).
-        let keep = mix(1.0, params.lod.z, smoothstep(params.lod.y, 1.0, d / range));
-        let roll = f32(hash(inst.w0 ^ hash(inst.w1 ^ (inst.w2 << 1u))) >> 8u) / 16777216.0;
-        if roll >= keep {
+        // Far trees thin out, the kept ones grow to keep the cover (M4.8 V).
+        let keep = tree_keep(d);
+        if thin_roll(inst.w2 >> 8u) >= keep {
             return out;
         }
         scale = scale * inverseSqrt(keep);
+        if params.impostor.x > 0.0 && model.impostor != NO_IMPOSTOR {
+            // The main view crossfades over the band; a shadow view switches at its middle.
+            var band_from = params.impostor.y;
+            var band_to = params.impostor.z;
+            if views[view].region.z != 0u {
+                band_from = 0.5 * (band_from + band_to);
+                band_to = band_from;
+            }
+            impostor = (flags & VIEW_IMPOSTORS) != 0u && d >= band_from;
+            models_drawn = models_drawn && d < band_to;
+            // The impostor fades itself out at the end of the range; the model ends in the band.
+            fade = 1.0;
+        }
     }
-    scale = scale * (1.0 - smoothstep(1.0 - params.lod.w, 1.0, d / range));
-    if scale <= 0.0 {
+    scale = scale * fade;
+    if scale <= 0.0 || !(models_drawn || impostor) {
         return out;
     }
     let up = normalize(position - frame.planet.xyz);
     let centre = position + up * (0.5 * model.height_m * scale);
     if !sphere_visible(view, centre, model.radius_m * scale) {
+        return out;
+    }
+    if impostor {
+        out.impostor = true;
+        out.impostor_record.position_m = position;
+        out.impostor_record.packed = model_index | (inst.w2 & 0xff00u) | ((inst.w2 >> 8u) & 0xff0000u)
+            | (((inst.w2 >> 16u) & 0xffu) << 24u);
+    }
+    if !models_drawn {
         return out;
     }
     let first = params.lod.x * model.lod_scale;
@@ -206,6 +272,9 @@ fn reset(@builtin(global_invocation_id) id: vec3<u32>) {
     if i < params.view_count * params.draw_count {
         atomicStore(&counters[i], 0u);
         atomicStore(&counters[params.counter_stride + i], 0u);
+    }
+    if i < MAX_VIEWS {
+        atomicStore(&counters[2u * params.counter_stride + i], 0u);
     }
 }
 
@@ -237,6 +306,12 @@ fn count(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
         if d.keep {
             atomicAdd(&counters[view * params.draw_count + d.draw], 1u);
         }
+        if d.impostor {
+            let place = atomicAdd(&counters[2u * params.counter_stride + view], 1u);
+            if place < views[view].impostor.y {
+                visible[views[view].impostor.x + place] = d.impostor_record;
+            }
+        }
     }
 }
 
@@ -264,6 +339,15 @@ fn prefix(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
         args[slot] = a;
         used += n;
     }
+    // Vertex count, instance count, first vertex, first instance.
+    var q: Args;
+    q.index_count = 6u;
+    q.instance_count =
+        min(atomicLoad(&counters[2u * params.counter_stride + view]), views[view].impostor.y);
+    q.first_index = 0u;
+    q.base_vertex = 0;
+    q.first_instance = 0u;
+    args[params.counter_stride + view] = q;
 }
 
 // The same workgroups as `count`; each kept instance takes the next place of its draw's region.

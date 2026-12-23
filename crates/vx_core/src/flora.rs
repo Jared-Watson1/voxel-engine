@@ -200,9 +200,94 @@ impl ModelVertex {
     }
 }
 
+/// Largest octree level a scatter keep table covers ([`level_keep`]).
+pub const MAX_SCATTER_LEVEL: usize = 5;
+
+/// The thinning roll of a tree, 0 to 1, from its yaw (M4.8 V): the yaw's bits reversed, so the
+/// trees kept at any share are spread evenly over the turns and every representation (model,
+/// impostor, any chunk level) reads the same roll from the same tree. Mirrored by `thin_roll` in
+/// `vegetation_cull.wgsl` and `impostor.wgsl`.
+pub fn thin_roll(yaw: u8) -> f64 {
+    (f64::from(yaw.reverse_bits()) + 0.5) / 256.0
+}
+
+/// Share of the trees kept at `distance_m` from the camera (M4.8 V): 1 up to `from_m`, then
+/// `from_m` over the distance down to `keep_min`. A tree is kept while its [`thin_roll`] is
+/// below the share. Mirrored by `tree_keep` in `vegetation_cull.wgsl` and `impostor.wgsl`.
+pub fn far_tree_keep(distance_m: f64, from_m: f64, keep_min: f64) -> f64 {
+    if distance_m <= from_m {
+        1.0
+    } else {
+        (from_m / distance_m).max(keep_min)
+    }
+}
+
+/// Distance from the camera within which every point lies in a drawn chunk of `level` or finer:
+/// a node of the next level splits within `lod_radius_chunks` of its own extent (D20).
+pub fn level_coverage_m(lod_radius_chunks: f64, voxel_m: f64, level: u32) -> f64 {
+    lod_radius_chunks * crate::CHUNK_SIZE as f64 * voxel_m * f64::from(1u32 << (level + 1).min(30))
+}
+
+/// Share of the trees each octree level's chunks scatter (M4.8 V): every tree up to
+/// `FloraParams::max_levels[0]`, then up to `FloraParams::far_tree_level` the trees kept at the
+/// nearest distance from the camera a drawn chunk of the level can have (the coverage of the
+/// level below), so the cull's thinning by distance never asks for a tree its chunk lacks;
+/// none above. The far subset depends on the octree's radius, a choice of how the world is
+/// drawn, not on what grows (D5).
+pub fn level_keep(
+    params: &crate::FloraParams,
+    lod_radius_chunks: f64,
+    voxel_m: f64,
+) -> [f64; MAX_SCATTER_LEVEL + 1] {
+    std::array::from_fn(|level| {
+        let level = level as u32;
+        if level <= params.max_levels[0] {
+            1.0
+        } else if level <= params.far_tree_level {
+            far_tree_keep(
+                level_coverage_m(lod_radius_chunks, voxel_m, level - 1),
+                params.far_thin_from_m,
+                params.far_tree_keep_min,
+            )
+        } else {
+            0.0
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_thinning_spreads_the_kept_trees_over_the_turns_and_keeps_its_levels_consistent() {
+        // Any share keeps about that share of the 256 yaws, spread over every quarter turn.
+        for keep in [0.1, 0.25, 0.3, 0.5, 0.9] {
+            let kept: Vec<u8> = (0..=255u8).filter(|&y| thin_roll(y) < keep).collect();
+            assert!((kept.len() as f64 - 256.0 * keep).abs() <= 1.0, "{keep}");
+            for quarter in 0..4u8 {
+                assert!(kept.iter().any(|y| y / 64 == quarter), "{keep} {quarter}");
+            }
+        }
+        assert_eq!(far_tree_keep(10.0, 300.0, 0.3), 1.0);
+        assert_eq!(far_tree_keep(600.0, 300.0, 0.3), 0.5);
+        assert_eq!(far_tree_keep(5000.0, 300.0, 0.3), 0.3);
+        let params = crate::FloraParams::default();
+        let keep = level_keep(&params, 4.0, 1.0);
+        assert_eq!(keep[..3], [1.0, 1.0, 1.0]);
+        assert_eq!(level_coverage_m(4.0, 1.0, 2), 1024.0);
+        // A chunk of level 3 is drawn no nearer than 1,024 m, where the cull keeps 300 / 1,024.
+        assert!((keep[3] - 300.0 / 1024.0).abs() < 1e-12);
+        assert_eq!(keep[4], 0.25);
+        assert_eq!(keep[5], 0.0);
+        // The cull never wants more at a drawn chunk's distance than the chunk scattered.
+        for level in 3..=4u32 {
+            let near = level_coverage_m(4.0, 1.0, level - 1);
+            for d in [near, near * 1.5, near * 4.0] {
+                assert!(far_tree_keep(d, 300.0, 0.25) <= keep[level as usize] + 1e-12);
+            }
+        }
+    }
 
     #[test]
     fn instance_fields_round_trip() {

@@ -19,7 +19,9 @@
 //! tiles the chunk's own fill has cached.
 
 use glam::DVec3;
-use vx_core::flora::{INSTANCE_SCALE_UNITS, INSTANCE_UNITS_PER_VOXEL, MAX_INSTANCE_MOISTURE};
+use vx_core::flora::{
+    INSTANCE_SCALE_UNITS, INSTANCE_UNITS_PER_VOXEL, MAX_INSTANCE_MOISTURE, thin_roll,
+};
 use vx_core::{FloraParams, InstanceFields, PackedInstance};
 use vx_voxel::{Brush, Chunk, ChunkKey, SAMPLES_PER_AXIS, Voxel};
 
@@ -688,7 +690,12 @@ impl Scatter<'_> {
         let key = self.chunk.key();
         let params = self.flora.params();
         let level = u32::from(key.level);
-        let active: [bool; 4] = std::array::from_fn(|l| level <= params.max_levels[l]);
+        // The far trees (M4.8 V): above the trees' own levels, a level's chunks scatter only the
+        // trees the cull keeps at that level's distance.
+        let far_keep = self.flora.level_keep(level);
+        let active: [bool; 4] = std::array::from_fn(|l| {
+            level <= params.max_levels[l] || (l == Layer::Tree as usize && far_keep > 0.0)
+        });
         let mut out = Vec::new();
         if !active.iter().any(|&a| a) || params.cover <= 0.0 {
             return out;
@@ -766,6 +773,12 @@ impl Scatter<'_> {
                         stats.candidates += 1;
                         let (dir, hash) = candidate(layer_seed, n, face, i, j);
                         if nth(hash, 2) >= params.cover * max_density(layer) {
+                            continue;
+                        }
+                        if layer == Layer::Tree
+                            && far_keep < 1.0
+                            && thin_roll(yaw_of(hash)) >= far_keep
+                        {
                             continue;
                         }
                         match field.ray(dir) {
@@ -1026,7 +1039,7 @@ impl Scatter<'_> {
             p: s.p,
             layer,
             model,
-            yaw: (nth(c.hash, 7) * 256.0) as u8,
+            yaw: yaw_of(c.hash),
             scale: scale_q,
             moisture: (site.moisture * f64::from(MAX_INSTANCE_MOISTURE)).round() as u8,
             warmth: warmth_class(site.temperature_c),
@@ -1034,6 +1047,13 @@ impl Scatter<'_> {
             exclusion_m,
         })
     }
+}
+
+/// The yaw of a candidate from its hash stream, in 1/256 of a turn; also its thinning roll's
+/// source (`vx_core::flora::thin_roll`), so the far trees are thinned before their surface is
+/// evaluated.
+fn yaw_of(hash: u64) -> u8 {
+    (nth(hash, 7) * 256.0) as u8
 }
 
 /// The largest density of a layer at cover 1, for the early out on the candidate's roll.

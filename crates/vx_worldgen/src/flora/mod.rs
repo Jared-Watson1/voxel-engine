@@ -29,7 +29,7 @@ pub use species::{Layer, Species};
 use crate::PlanetSampler;
 use crate::ground::GroundMemo;
 use crate::seed::{STREAM_FLORA, derive_seed64};
-use vx_core::flora::{MODEL_ORIGIN_XZ, MODEL_ORIGIN_Y};
+use vx_core::flora::{MAX_SCATTER_LEVEL, MODEL_ORIGIN_XZ, MODEL_ORIGIN_Y, level_keep};
 
 /// One model of a species, colour kind and variant, with its levels of detail.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +83,8 @@ pub struct Flora {
     /// Index of the first model of each species.
     first: [u8; Species::COUNT],
     clump_seed: u64,
+    /// Share of the trees each level's chunks scatter (`vx_core::flora::level_keep`).
+    level_keep: [f64; MAX_SCATTER_LEVEL + 1],
 }
 
 impl Flora {
@@ -116,12 +118,28 @@ impl Flora {
                 }
             }
         }
+        let config = vx_core::WorldConfig::default();
         Self {
             params: *params,
             models,
             first,
             clump_seed: derive_seed64(seed, STREAM_FLORA ^ 0xC1),
+            level_keep: level_keep(params, config.lod_radius_chunks, config.voxel_size_m),
         }
+    }
+
+    /// Sets the octree the far trees are scattered for (M4.8 V): its radius in chunks and its
+    /// level 0 voxel, from which each level's share of the trees follows
+    /// (`vx_core::flora::level_keep`). [`Flora::new`] assumes the design defaults.
+    pub fn with_draw_radius(mut self, lod_radius_chunks: f64, voxel_m: f64) -> Self {
+        self.level_keep = level_keep(&self.params, lod_radius_chunks, voxel_m);
+        self
+    }
+
+    /// Share of the trees the chunks of `level` scatter: 1 up to `FloraParams::max_levels[0]`,
+    /// the far trees' share up to `FloraParams::far_tree_level`, 0 above.
+    pub fn level_keep(&self, level: u32) -> f64 {
+        self.level_keep.get(level as usize).copied().unwrap_or(0.0)
     }
 
     /// The parameters the models were built with.
@@ -147,8 +165,8 @@ impl Flora {
 
     /// The instances of `chunk` (its samples at its level with the edits applied; base voxel
     /// `base_voxel_m`): every one whose place on the level 0 surface lies in the chunk's box,
-    /// given the edits that reach the chunk; nothing for levels above every layer's
-    /// `FloraParams::max_levels`.
+    /// given the edits that reach the chunk; above `FloraParams::max_levels[0]` only the far
+    /// trees ([`Flora::level_keep`]); nothing above every layer's levels.
     pub fn scatter(
         &self,
         sampler: &PlanetSampler,
