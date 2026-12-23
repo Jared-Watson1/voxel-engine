@@ -1379,7 +1379,8 @@ impl Renderer {
 
     /// River coverage counts landed since the last call, oldest first, each a frame one to four
     /// renders ago (M4.8 W): the pixels on a grid of one in [`COVERAGE_STRIDE`] squared whose
-    /// water is a river corridor.
+    /// water is a river corridor. Not every frame is sampled; each sample carries its frame
+    /// number.
     pub fn take_river_coverage(&mut self) -> Vec<RiverCoverageSample> {
         self.passes.water.coverage.take()
     }
@@ -1573,7 +1574,8 @@ pub(crate) struct FramePasses {
     /// The render scale's upscale into the surface (M4.7); idle at a scale of 1.
     upscale: upscale::UpscalePass,
     timer: timing::GpuTimer,
-    /// Frames encoded; its parity picks the exposure buffers (D41, [`post::Exposure`]).
+    /// Frames encoded; its parity picks the exposure buffers (D41, [`post::Exposure`]), and it
+    /// numbers the river coverage samples.
     frame: u64,
 }
 
@@ -1803,7 +1805,7 @@ impl FramePasses {
         self.atmosphere.encode_sky_sh(encoder, &mut self.timer);
         self.water.encode_pattern(encoder);
         self.water.coverage.poll(device);
-        self.water.coverage.encode_clear(encoder);
+        self.water.coverage.encode_clear(encoder, self.frame);
         self.lighting.encode(
             device,
             encoder,

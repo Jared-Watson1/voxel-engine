@@ -1,8 +1,9 @@
 //! River coverage (M4.8 W): the lighting pass counts the pixels on a grid of one in
 //! [`COVERAGE_STRIDE`] squared whose water hit is a river corridor (`river_coverage` in
 //! `water.wgsl`), and the count is read back a few frames later through a ring of mapped
-//! buffers. The game compares successive counts to find frames on which river water left the
-//! view (`river_missing_frames` in the BENCH line).
+//! buffers. A frame that finds every buffer in flight is not sampled, so the samples carry the
+//! renderer's frame number: the game compares the counts of consecutive frames to find frames
+//! on which river water left the view (`river_missing_frames` in the BENCH line).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -24,7 +25,9 @@ const MAP_FAILED: u8 = 3;
 /// One frame's count of river pixels on the counted grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RiverCoverageSample {
-    /// The renderer's frame number the count belongs to.
+    /// The renderer's frame number the count belongs to (frames encoded, counted from 1).
+    /// Consecutive samples may be more than one frame apart: a frame finding no idle readback
+    /// buffer is not sampled.
     pub frame: u64,
     /// Counted pixels on the grid whose water is a river corridor.
     pub river_samples: u32,
@@ -84,9 +87,9 @@ impl RiverCoverage {
         &self.counter
     }
 
-    /// Zeroes the counter before the lighting pass.
-    pub(crate) fn encode_clear(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        self.frame += 1;
+    /// Zeroes the counter before the lighting pass of the renderer's frame `frame`.
+    pub(crate) fn encode_clear(&mut self, encoder: &mut wgpu::CommandEncoder, frame: u64) {
+        self.frame = frame;
         encoder.clear_buffer(&self.counter, 0, None);
     }
 
