@@ -1967,8 +1967,10 @@ mod tests {
                 .update_at(camera, self.view, self.now, &mut self.pool);
         }
 
+        /// Bounded by time, not frames: the jobs share the machine with every other test.
         fn settle(&mut self) {
-            for _ in 0..200_000 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+            while std::time::Instant::now() < deadline {
                 self.frame();
                 if self.world.is_settled() {
                     return;
