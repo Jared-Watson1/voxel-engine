@@ -3512,7 +3512,7 @@ fn planet_fill_timing() {
                         let t0 = Instant::now();
                         s.fill_chunk(&mut chunk);
                         let t1 = Instant::now();
-                        let skip = s.level_gap_m(level) < 2.0 * chunk.voxel_size_m();
+                        let skip = s.chunk_gap_m(key) < 2.0 * chunk.voxel_size_m();
                         let slabs = Face::ALL.map(|face| {
                             if skip && chunk.face_is_saturated(face) {
                                 return None;

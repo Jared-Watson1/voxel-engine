@@ -532,7 +532,7 @@ fn measure(
     sampler.fill_chunk(&mut chunk);
     let t1 = Instant::now();
     // As the game does: faces whose samples all sit at the clamp get no slab (D26).
-    let skip_saturated = sampler.level_gap_m(key.level) < 2.0 * chunk.voxel_size_m();
+    let skip_saturated = sampler.chunk_gap_m(key) < 2.0 * chunk.voxel_size_m();
     let slabs = Face::ALL.map(|face| {
         if skip_saturated && chunk.face_is_saturated(face) {
             return None;
@@ -574,7 +574,7 @@ fn diagnose_faces(sampler: &PlanetSampler, config: &WorldConfig, key: ChunkKey) 
     let chunk_ms = ms(t0.elapsed());
     let stats = sampler.height_cache_stats();
     let chunk_nodes = (stats.misses - before) * stats.tile_nodes as u64;
-    let skip_saturated = sampler.level_gap_m(key.level) < 2.0 * chunk.voxel_size_m();
+    let skip_saturated = sampler.chunk_gap_m(key) < 2.0 * chunk.voxel_size_m();
     println!(
         "    {key:?}: chunk {chunk_ms:.3} ms, {chunk_nodes} nodes, has_surface {}, skip allowed {skip_saturated}",
         chunk.has_surface()

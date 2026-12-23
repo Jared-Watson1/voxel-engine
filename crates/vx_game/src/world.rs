@@ -43,7 +43,7 @@ const POOL_FULL_LOG_INTERVAL_S: f64 = 2.0;
 /// no hole opens (D20); a full pool is an error the overlay shows, not a silent gap.
 const UPLOAD_RETRY_FRAMES: u32 = 120;
 /// A transition slab on a face saturated at the distance clamp (about four voxels) is skipped only
-/// while the sampler's estimate of the gap between this level's surface and the finer one stays
+/// while the sampler's estimate of the gap between this chunk's surface and the finer one stays
 /// under this many voxels of the level (D26).
 const MAX_GAP_FOR_SLAB_SKIP_VOXELS: f64 = 2.0;
 /// Coarsest level whose resident samples a picking ray reads before falling back to the sampler.
@@ -1040,7 +1040,7 @@ impl MeshJob {
         jobs.spawn(STAGE_MESH, priority, token, move |token| {
             let start = Instant::now();
             let base_voxel_size_m = self.sampler.base_voxel_size_m();
-            let skip_saturated = self.sampler.level_gap_m(self.key.level)
+            let skip_saturated = self.sampler.chunk_gap_m(self.key)
                 < MAX_GAP_FOR_SLAB_SKIP_VOXELS * self.chunk.voxel_size_m();
             let slabs = Face::ALL.map(|face| {
                 if skip_saturated && self.chunk.face_is_saturated(face) {
