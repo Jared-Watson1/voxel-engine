@@ -3597,25 +3597,38 @@ impl RiverCode {
     }
 }
 
-/// The deepest cut of each of the two rivers that cut a node deepest, for the smooth join of
-/// their carves where two valleys meet (D52). Each river's cut is the minimum over its own
-/// segments (the hard minimum, since consecutive segments of one river agree at their joint);
-/// the two are the smallest and second smallest of those minima, ties broken by the river index,
-/// so the result does not depend on the order the segments come in.
+/// Rivers [`ConfluenceCuts`] keeps per node: the deepest cuts of up to this many rivers. The
+/// join stays continuous while no more rivers than this cut a node; past it the shallowest are
+/// dropped, which changes the height only where a dropped river's cut lies within the join's
+/// width of the second deepest (nine valleys meeting at one node).
+const CONFLUENCE_RIVERS: usize = NODE_SEGMENTS;
+
+/// The deepest cut of each river that cuts a node, for the smooth join of the carves where
+/// valleys meet (D52). Each river's cut is the minimum over its own segments (the hard minimum,
+/// since consecutive segments of one river agree at their joint); the entries are ordered by
+/// cut, ties broken by the river index then the higher water level, so the result does not
+/// depend on the order the segments come in.
 #[derive(Debug, Clone, Copy)]
 struct ConfluenceCuts {
-    /// `(cut, river, level)` with `first.0 <= second.0`; a cut of 0 is no entry.
-    first: (f64, u32, f64),
-    second: (f64, u32, f64),
+    /// `(cut, river, level)` of each river with a cut (a negative change), in no order.
+    rivers: [(f64, u32, f64); CONFLUENCE_RIVERS],
+    count: usize,
 }
 
 impl Default for ConfluenceCuts {
     fn default() -> Self {
         Self {
-            first: (0.0, u32::MAX, f64::MIN),
-            second: (0.0, u32::MAX, f64::MIN),
+            rivers: [(0.0, u32::MAX, f64::MIN); CONFLUENCE_RIVERS],
+            count: 0,
         }
     }
+}
+
+/// Whether entry `a` comes before entry `b` in a [`ConfluenceCuts`]: the deeper cut, then the
+/// lower river index, then the higher water level.
+#[inline(always)]
+fn cut_before(a: (f64, u32, f64), b: (f64, u32, f64)) -> bool {
+    a.0 < b.0 || (a.0 == b.0 && (a.1 < b.1 || (a.1 == b.1 && a.2 > b.2)))
 }
 
 impl ConfluenceCuts {
@@ -3627,46 +3640,62 @@ impl ConfluenceCuts {
             return;
         }
         let entry = (delta_m, river, level_m);
-        let before = |a: (f64, u32, f64), b: (f64, u32, f64)| {
-            a.0 < b.0 || (a.0 == b.0 && (a.1 < b.1 || (a.1 == b.1 && a.2 > b.2)))
-        };
-        if river == self.first.1 {
-            if before(entry, self.first) {
-                self.first = entry;
+        let kept = &mut self.rivers[..self.count];
+        if let Some(own) = kept.iter_mut().find(|e| e.1 == river) {
+            if cut_before(entry, *own) {
+                *own = entry;
             }
-        } else if river == self.second.1 {
-            if before(entry, self.second) {
-                self.second = entry;
-                if before(self.second, self.first) {
-                    std::mem::swap(&mut self.first, &mut self.second);
-                }
+            return;
+        }
+        if self.count < CONFLUENCE_RIVERS {
+            self.rivers[self.count] = entry;
+            self.count += 1;
+            return;
+        }
+        // Full: the entry replaces the last in order if it comes before it.
+        let mut last = 0;
+        for k in 1..CONFLUENCE_RIVERS {
+            if cut_before(self.rivers[last], self.rivers[k]) {
+                last = k;
             }
-        } else if self.first.1 == u32::MAX || before(entry, self.first) {
-            self.second = self.first;
-            self.first = entry;
-        } else if self.second.1 == u32::MAX || before(entry, self.second) {
-            self.second = entry;
+        }
+        if cut_before(entry, self.rivers[last]) {
+            self.rivers[last] = entry;
         }
     }
 
     /// How much deeper than the hard minimum the polynomial smooth minimum of width `blend_m`
     /// cuts a node whose hard height is `hard_m` (Quilez, "smooth minimum"):
-    /// `k / 4 max(1 - |a - b| / k, 0)^2` for the two rivers' cuts `a` and `b`. The width `k` is a
+    /// `k / 4 max(1 - |a - b| / k, 0)^2` for the two deepest cuts `a` and `b`. The width `k` is a
     /// C1 soft minimum of `blend_m`, the shallower of the two cuts (so the join fades out
-    /// continuously where either river's carve ends) and four times the height above the higher
-    /// of the two water levels plus the freeboard (so the join only rounds dry ground, the spur
-    /// between the valleys, and never opens water outside the corridors or deepens a channel).
-    /// At most `blend_m / 4`. Continuous except where a third river's cut overtakes the second's
-    /// at a different water level.
+    /// continuously where either river's carve ends) and four times the height above the water
+    /// plus the freeboard (so the join only rounds dry ground, the spur between the valleys, and
+    /// never opens water outside the corridors or deepens a channel). The water is the higher
+    /// level of the two deepest rivers, raised towards the level of each further river by a
+    /// weight that falls from 1 where its cut equals the second deepest to 0 where it lies the
+    /// soft minimum of `blend_m` and the second cut above it: so where a third river's cut
+    /// overtakes the second's the two are weighted alike, and the height is continuous. At most
+    /// `blend_m / 4`.
     #[inline(always)]
     fn extra_cut_m(&self, blend_m: f64, hard_m: f64) -> f64 {
-        if self.second.1 == u32::MAX {
+        if self.count < 2 || blend_m <= 0.0 {
             return 0.0;
         }
-        let room = hard_m - (self.first.2.max(self.second.2) + FREEBOARD_M);
-        if blend_m <= 0.0 || room <= 0.0 {
-            return 0.0;
+        let kept = &self.rivers[..self.count];
+        let (mut first, mut second) = if cut_before(kept[0], kept[1]) {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        for (k, &e) in kept.iter().enumerate().skip(2) {
+            if cut_before(e, kept[first]) {
+                second = first;
+                first = k;
+            } else if cut_before(e, kept[second]) {
+                second = k;
+            }
         }
+        let (a, b) = (kept[first], kept[second]);
         // `b m(a / b)` with `m(x) = x - x^2 / 4` under 2 and 1 above is a C1 minimum of `a` and
         // `b` never over either, so the width meets its limits without a kink where one takes
         // over from another.
@@ -3674,9 +3703,23 @@ impl ConfluenceCuts {
             let x = a / b;
             if x < 2.0 { b * (x - 0.25 * x * x) } else { b }
         };
-        let k = soft_min(-self.second.0, blend_m);
-        let k = soft_min(4.0 * room, k);
-        let gap = self.second.0 - self.first.0;
+        let width = soft_min(-b.0, blend_m);
+        let pair = a.2.max(b.2);
+        let mut water = pair;
+        for (k, &e) in kept.iter().enumerate() {
+            if k == first || k == second || e.2 <= pair {
+                continue;
+            }
+            let x = ((e.0 - b.0) / width).clamp(0.0, 1.0);
+            let weight = 1.0 - x * x * (3.0 - 2.0 * x);
+            water = water.max(pair + weight * (e.2 - pair));
+        }
+        let room = hard_m - (water + FREEBOARD_M);
+        if room <= 0.0 {
+            return 0.0;
+        }
+        let k = soft_min(4.0 * room, width);
+        let gap = b.0 - a.0;
         if gap >= k {
             return 0.0;
         }

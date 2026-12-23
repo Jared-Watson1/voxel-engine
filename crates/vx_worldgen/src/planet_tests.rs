@@ -3971,3 +3971,50 @@ fn the_fall_early_out_agrees_with_the_level_curve() {
     }
     assert!(falls > 100 && early > 100, "{falls} falls, {early} without");
 }
+
+/// Where a third river's cut crosses the second's the join stays continuous (rule 6, D52): three
+/// rivers at different water levels, the second and third cuts swapping order along a path,
+/// with the ground near the water so the room above it bounds the join's width. No step above
+/// a small tolerance between neighbouring points of the path, for any order of the cuts. At the
+/// default blend and the top of its range.
+#[test]
+fn the_confluence_join_is_continuous_where_a_third_cut_crosses() {
+    let default = TerrainParams::default().confluence_blend_m;
+    let top = *TerrainParams::CONFLUENCE_BLEND_RANGE_M.end();
+    for blend in [default, top] {
+        let steps = 4000;
+        let mut previous: Option<f64> = None;
+        let mut worst = 0.0f64;
+        for k in 0..=steps {
+            let t = f64::from(k) / f64::from(steps);
+            // River 0 cuts deepest; river 1 (level 0) and river 2 (level 3) cross at t = 0.5.
+            let cuts = [
+                (0u32, -12.0, 0.0),
+                (1, -11.0 + 4.0 * t, 0.0),
+                (2, -7.0 - 4.0 * t, 3.0),
+            ];
+            let hard = 4.0;
+            let extras: Vec<f64> = [[0, 1, 2], [2, 1, 0], [1, 2, 0]]
+                .iter()
+                .map(|order| {
+                    let mut join = ConfluenceCuts::default();
+                    for &i in order {
+                        let (river, cut, level) = cuts[i];
+                        join.add(river, cut, level);
+                    }
+                    join.extra_cut_m(blend, hard)
+                })
+                .collect();
+            assert!(
+                extras.iter().all(|&e| e.to_bits() == extras[0].to_bits()),
+                "blend {blend} t {t}: the order changes the join {extras:?}"
+            );
+            if let Some(p) = previous {
+                worst = worst.max((extras[0] - p).abs());
+            }
+            previous = Some(extras[0]);
+        }
+        println!("blend {blend}: largest step {worst:.4} m");
+        assert!(worst < 0.01, "blend {blend}: the join steps by {worst} m");
+    }
+}
