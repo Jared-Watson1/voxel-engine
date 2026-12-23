@@ -19,14 +19,15 @@ use glam::{Mat4, Vec3};
 use vx_core::PackedVertex;
 
 use crate::cull::{
-    CHUNK_MASK_SHIFT, CullPass, CullView, FLAG_VISIBLE, MAIN_VIEW, MAX_SLOTS, frustum_planes,
+    CHUNK_MASK_SHIFT, CullPass, CullView, FADE_VIEW, FLAG_VISIBLE, MAIN_VIEW, MAX_SLOTS,
+    frustum_planes,
 };
 use crate::materials::MaterialArray;
 use crate::pool::{Range, RangeAllocator};
 use crate::{
-    ChunkPlacement, CullStats, DEPTH_COMPARE, DEPTH_FORMAT, FrameInput, GBUFFER_ALBEDO_FORMAT,
-    GBUFFER_NORMAL_FORMAT, MATERIAL_TILE_M, MeshHandle, MeshUpload, PlanetView, PoolError,
-    PoolStats, PreparedMaterialTextures, TerrainPoolConfig,
+    ChunkFade, ChunkPlacement, CullStats, DEPTH_COMPARE, DEPTH_FORMAT, FrameInput,
+    GBUFFER_ALBEDO_FORMAT, GBUFFER_NORMAL_FORMAT, MATERIAL_TILE_M, MeshHandle, MeshUpload,
+    PlanetView, PoolError, PoolStats, PreparedMaterialTextures, TerrainPoolConfig,
 };
 
 /// Built in copy of `assets/shaders/terrain.wgsl`, so the first frame needs no file I/O. The file
@@ -56,7 +57,9 @@ pub struct FrameUniform {
     /// the shader compiler cannot fold (D22).
     pub zero: u32,
     /// Pads the struct to 208 bytes. Always 0.
-    pub padding: [u32; 2],
+    /// The crossfades' clock in ticks modulo 256 (M4.8 S).
+    pub fade_clock: u32,
+    pub padding: u32,
 }
 
 const _: () = assert!(size_of::<FrameUniform>() == 208);
@@ -85,7 +88,8 @@ impl FrameUniform {
                 .to_array(),
             slot_count,
             zero: 0,
-            padding: [0; 2],
+            fade_clock: 0,
+            padding: 0,
         }
     }
 }
@@ -109,7 +113,8 @@ pub(crate) struct ChunkEntry {
     /// face `2k + 1` in the high half.
     pub transition_counts: [u32; 3],
     pub voxel_size_m: f32,
-    /// [`FLAG_VISIBLE`] and the transition mask at [`CHUNK_MASK_SHIFT`].
+    /// [`FLAG_VISIBLE`], the transition mask at [`CHUNK_MASK_SHIFT`] and the crossfade
+    /// ([`ChunkFade::flags`], M4.8 S).
     pub flags: u32,
     /// The chunk origin modulo [`crate::VARIATION_PERIOD_M`] packed by
     /// [`crate::pack_variation_phase`].
@@ -138,7 +143,9 @@ impl ChunkEntry {
             regular_count: mesh.regular_count,
             transition_counts: [t[0] | t[1] << 16, t[2] | t[3] << 16, t[4] | t[5] << 16],
             voxel_size_m: placement.voxel_size_m,
-            flags: visible | u32::from(placement.transition_mask & 0x3f) << CHUNK_MASK_SHIFT,
+            flags: visible
+                | u32::from(placement.transition_mask & 0x3f) << CHUNK_MASK_SHIFT
+                | mesh.fade.flags(),
             variation_phase: crate::pack_variation_phase(placement.variation_phase_m),
         }
     }
@@ -161,6 +168,8 @@ struct ResidentMesh {
     regular_count: u32,
     transition_counts: [u16; 6],
     placement: ChunkPlacement,
+    /// The level change crossfade the chunk takes part in (M4.8 S).
+    fade: ChunkFade,
 }
 
 /// Chunk table writes of one [`TerrainPass::prepare_frame`].
@@ -197,8 +206,14 @@ pub(crate) struct TerrainPass {
     frame_bind_group: wgpu::BindGroup,
     pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
+    /// The same shader with `fs_fade`, which discards the other side's pixels of a level change
+    /// crossfade; only the chunks in a crossfade draw with it, so the discard never costs the
+    /// rest their early depth test (M4.8 S).
+    fade_pipeline: wgpu::RenderPipeline,
     materials: MaterialArray,
     cull: CullPass,
+    /// See [`crate::Renderer::set_fade_clock`].
+    fade_clock: u8,
     frame_index: u64,
     slot_count_this_frame: u32,
 }
@@ -252,7 +267,7 @@ impl TerrainPass {
             bind_group_layouts: &[Some(&frame_layout), Some(materials.layout())],
             immediate_size: 0,
         });
-        let pipeline = build_pipeline(device, &pipeline_layout, TERRAIN_WGSL)
+        let (pipeline, fade_pipeline) = build_pipeline(device, &pipeline_layout, TERRAIN_WGSL)
             .expect("the built in terrain shader must compile");
         let frame_bind_group =
             frame_bind_group(device, &frame_layout, &uniform, &vertex_pool, &table_buffer);
@@ -286,15 +301,18 @@ impl TerrainPass {
             frame_bind_group,
             pipeline_layout,
             pipeline,
+            fade_pipeline,
             materials,
             cull,
+            fade_clock: 0,
             frame_index: 0,
             slot_count_this_frame: 0,
         }
     }
 
     pub(crate) fn reload(&mut self, device: &wgpu::Device, source: &str) -> Result<(), String> {
-        self.pipeline = build_pipeline(device, &self.pipeline_layout, source)?;
+        (self.pipeline, self.fade_pipeline) =
+            build_pipeline(device, &self.pipeline_layout, source)?;
         Ok(())
     }
 
@@ -371,6 +389,7 @@ impl TerrainPass {
             regular_count: mesh.regular_index_count,
             transition_counts,
             placement,
+            fade: ChunkFade::None,
         };
         self.write_entry(slot, ChunkEntry::new(&resident));
         self.slots[usize::from(slot)] = Some(resident);
@@ -388,6 +407,26 @@ impl TerrainPass {
             Some(Some(_)) => return,
             _ => {
                 tracing::warn!("set_placement: slot {slot} holds no mesh");
+                return;
+            }
+        };
+        self.write_entry(slot, entry);
+    }
+
+    pub(crate) fn set_fade_clock(&mut self, tick: u8) {
+        self.fade_clock = tick;
+    }
+
+    pub(crate) fn set_fade(&mut self, handle: MeshHandle, fade: ChunkFade) {
+        let slot = handle.0;
+        let entry = match self.slots.get_mut(usize::from(slot)) {
+            Some(Some(mesh)) if mesh.fade != fade => {
+                mesh.fade = fade;
+                ChunkEntry::new(mesh)
+            }
+            Some(Some(_)) => return,
+            _ => {
+                tracing::warn!("set_fade: slot {slot} holds no mesh");
                 return;
             }
         };
@@ -538,15 +577,18 @@ impl TerrainPass {
             self.last_writes = _writes;
         }
 
-        let uniform = FrameUniform::new(
+        let mut uniform = FrameUniform::new(
             frame.view_proj,
             frame.camera_offset_m,
             &frame.planet,
             slot_count as u32,
         );
+        uniform.fade_clock = u32::from(self.fade_clock);
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         self.cull
             .write_view(queue, MAIN_VIEW, &CullView::new(&uniform.planes, true));
+        self.cull
+            .write_view(queue, FADE_VIEW, &CullView::new(&uniform.planes, true));
         self.cull.reset_counters(queue);
         self.slot_count_this_frame = slot_count as u32;
     }
@@ -588,6 +630,8 @@ impl TerrainPass {
         pass.set_bind_group(1, self.materials.bind_group(), &[]);
         pass.set_index_buffer(self.cull.compacted().slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed_indirect(self.cull.counters(), 0);
+        pass.set_pipeline(&self.fade_pipeline);
+        pass.draw_indexed_indirect(self.cull.counters(), CullPass::draw_args_offset(FADE_VIEW));
     }
 
     pub(crate) fn encode_readback(&mut self, encoder: &mut wgpu::CommandEncoder) {
@@ -723,24 +767,43 @@ fn frame_bind_group(
     })
 }
 
-/// Builds the pipeline inside a validation error scope, because WGSL errors surface at module
-/// creation and entry point or binding mismatches only at pipeline creation. No vertex buffers:
-/// the vertex shader pulls from the pool by `vertex_index`.
+/// Builds the pipelines (`fs_main` and the crossfade's `fs_fade`) inside a validation error
+/// scope, because WGSL errors surface at module creation and entry point or binding mismatches
+/// only at pipeline creation. No vertex buffers: the vertex shader pulls from the pool by
+/// `vertex_index`.
 fn build_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
     source: &str,
-) -> Result<wgpu::RenderPipeline, String> {
+) -> Result<(wgpu::RenderPipeline, wgpu::RenderPipeline), String> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("terrain.wgsl"),
         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
     });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    let pipelines =
+        ["fs_main", "fs_fade"].map(|fragment| terrain_pipeline(device, layout, &module, fragment));
+    // wgpu-core resolves error scopes synchronously on native, so this returns immediately.
+    match pollster::block_on(scope.pop()) {
+        None => {
+            let [opaque, fade] = pipelines;
+            Ok((opaque, fade))
+        }
+        Some(error) => Err(error.to_string()),
+    }
+}
+
+fn terrain_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    fragment: &str,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("terrain"),
         layout: Some(layout),
         vertex: wgpu::VertexState {
-            module: &module,
+            module,
             entry_point: Some("vs_main"),
             compilation_options: Default::default(),
             buffers: &[],
@@ -760,8 +823,8 @@ fn build_pipeline(
         }),
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs_main"),
+            module,
+            entry_point: Some(fragment),
             compilation_options: Default::default(),
             targets: &[
                 Some(wgpu::ColorTargetState {
@@ -778,12 +841,7 @@ fn build_pipeline(
         }),
         multiview_mask: None,
         cache: None,
-    });
-    // wgpu-core resolves error scopes synchronously on native, so this returns immediately.
-    match pollster::block_on(scope.pop()) {
-        None => Ok(pipeline),
-        Some(error) => Err(error.to_string()),
-    }
+    })
 }
 
 #[cfg(test)]

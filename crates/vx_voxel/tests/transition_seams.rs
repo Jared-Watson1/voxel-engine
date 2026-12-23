@@ -12,8 +12,8 @@ use glam::{DVec3, IVec3};
 use vx_core::PackedVertex;
 use vx_core::mesh::{FLAG_TRANSITION_FULL_RES, secondary_position_voxels};
 use vx_voxel::{
-    Chunk, ChunkKey, Face, Material, PackedMesh, SampleBlock, mesh_chunk, mesh_chunk_lod,
-    transition_slab,
+    ALL_FACES_MASK, Chunk, ChunkKey, Face, Material, PackedMesh, SampleBlock, mesh_chunk,
+    mesh_chunk_lod, transition_slab,
 };
 
 /// Signed distance in metres and material at a frame position, for chunks of `level`.
@@ -658,6 +658,52 @@ fn same_level_pair_over_a_finer_level_shares_its_face() {
             }
         }
     }
+}
+
+/// The faces of a level change crossfade (M4.8 S). While level 1 chunk A dissolves into its level
+/// 0 children, A draws with every face's transition cells and its level 1 neighbours with those
+/// of the face towards A (`LodFade`), so the surface through A is as closed as the one through
+/// its children, whichever of them a pixel shows: A with a neighbour on each of two faces and the
+/// one diagonal to it, whose mask is empty, and A beside a chunk that crossfades too. With the
+/// mask A had before the crossfade the seam opens.
+#[test]
+fn a_chunk_fading_out_stays_closed_against_its_neighbours() {
+    let mut would_open = 0;
+    for base_m in voxel_sizes() {
+        let fields: Vec<(Box<dyn Field>, &str)> = vec![
+            (
+                Box::new(spheres(base_m, vec![DVec3::new(32.0, 32.0, 16.0)], 10.0)),
+                "sphere",
+            ),
+            (Box::new(sine_terrain(base_m)), "sine"),
+            (Box::new(noisy_plane(base_m, 8)), "noise"),
+            (
+                Box::new(perturbed(base_m, noisy_plane(base_m, 9), 0.5)),
+                "perturbed noise",
+            ),
+        ];
+        for (field, name) in fields {
+            let chunk =
+                |x, y, mask| Meshed::new(ChunkKey::at_level(1, x, y, 0), mask, base_m, &field);
+            let around = |a_mask| {
+                [
+                    chunk(0, 0, a_mask),
+                    chunk(1, 0, Face::LowX.bit()),
+                    chunk(0, 1, Face::LowY.bit()),
+                    chunk(1, 1, 0),
+                ]
+            };
+            let what = format!("crossfade {name} at {base_m} m");
+            let report = assert_watertight(&around(ALL_FACES_MASK), base_m, &what);
+            if name == "sphere" {
+                assert_eq!(report.boundary_edges, 0, "{what}: the sphere is not closed");
+            }
+            let pair = [chunk(0, 0, ALL_FACES_MASK), chunk(1, 0, ALL_FACES_MASK)];
+            assert_watertight(&pair, base_m, &format!("{what}, both"));
+            would_open += watertight(&around(0), base_m).unmatched.len();
+        }
+    }
+    assert!(would_open > 0, "the plain mask never opened the seam");
 }
 
 /// The line where a transition face meets a same level face: level 1 chunk A with level 0 chunks

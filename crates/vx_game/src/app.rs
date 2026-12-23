@@ -32,7 +32,7 @@ use crate::camera::{FlyCamera, MoveInput};
 use crate::capture::{self, CaptureOutcome};
 use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
 use crate::exposure::{self, Exposure};
-use crate::flight::{Descent, EYE_HEIGHT_M, Flight, SurfaceLoop, tangent_axes};
+use crate::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop, tangent_axes};
 use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
@@ -44,7 +44,7 @@ use crate::shadows::{ShadowBench, Shadows};
 use crate::sky::{Sky, clock_text, star_records};
 use crate::stats::{FrameSamples, Summary};
 use crate::water_looks::WaterLooks;
-use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, World};
+use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, StreamView, World};
 
 const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
 const NEAR_PLANE_M: f32 = 0.05;
@@ -256,6 +256,29 @@ struct BenchPeaks {
     render_scale_changes: u32,
     /// River pixels per frame read back from the lighting pass (M4.8 W).
     river_coverage: crate::river_coverage::RiverCoverageTrack,
+    /// Streaming measures (M4.8 S): frames over `Budgets::FRAME_MS`, the queued jobs and uploads
+    /// summed over the measured frames with their peaks, the coverage share summed and its peak,
+    /// and the samples taken.
+    stream: StreamPeaks,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct StreamPeaks {
+    frames_over_target: u32,
+    samples: u32,
+    jobs_queued_sum: f64,
+    jobs_queued_max: usize,
+    uploads_queued_sum: f64,
+    uploads_queued_max: usize,
+    coarse_share_sum: f64,
+    coarse_share_max: f64,
+    coarse_leaves_max: usize,
+    speed_sum: f64,
+    /// Main thread milliseconds of the octree's update and of the whole world update, summed.
+    lod_ms_sum: f64,
+    world_ms_sum: f64,
+    fading_max: usize,
+    ghosts_max: usize,
 }
 
 /// At most this many GPU spikes are logged with their pass breakdown per run.
@@ -830,7 +853,12 @@ impl Running {
             self.record_walk(args);
             if let Some(world) = &mut self.world {
                 let rebases_before = world.stats().rebases;
-                world.update(self.camera.position, &mut self.renderer);
+                let view = StreamView::new(
+                    self.camera.forward(),
+                    f64::from(self.camera.projection.fov_y_rad),
+                    f64::from(self.camera.projection.aspect),
+                );
+                world.update(self.camera.position, view, &mut self.renderer);
                 let rebased = world.stats().rebases != rebases_before;
                 let cull = RiverCull::new(
                     self.camera.position.m,
@@ -963,6 +991,7 @@ impl Running {
                     .add(&coverage, args.river_walk && !args.no_water);
                 self.bench_samples.push(dt_s * 1.0e3, cpu_ms);
                 self.peaks.cpu_ms_max = self.peaks.cpu_ms_max.max(cpu_ms);
+                self.record_stream(dt_s * 1.0e3);
                 if dt_s * 1.0e3 > LONG_FRAME_MS {
                     self.peaks.long_frames += 1;
                     self.peaks.long_frame_cpu_ms_sum += cpu_ms;
@@ -1620,7 +1649,16 @@ impl Running {
                     }
                     let radius_m = system.planet.params.radius_m();
                     let up = self.camera.up();
-                    let flight = if args.descent {
+                    let flight = if args.flight_fast {
+                        Some(Flight::Fast(FastFlight::new(
+                            radius_m,
+                            up,
+                            self.camera.forward(),
+                            args.fast_speed_m_s,
+                            args.fast_height_m,
+                            args.fast_seconds,
+                        )))
+                    } else if args.descent {
                         Some(Flight::Descent(Descent::new(
                             radius_m,
                             up,
@@ -2067,6 +2105,81 @@ impl Running {
         }
     }
 
+    /// Adds one measured frame to the streaming measures (M4.8 S).
+    fn record_stream(&mut self, frame_ms: f64) {
+        let p = &mut self.peaks.stream;
+        if frame_ms > Budgets::FRAME_MS {
+            p.frames_over_target += 1;
+        }
+        let Some(world) = &self.world else {
+            return;
+        };
+        let s = world.stats();
+        let jobs = self.jobs.queued_total();
+        p.samples += 1;
+        p.jobs_queued_sum += jobs as f64;
+        p.jobs_queued_max = p.jobs_queued_max.max(jobs);
+        p.uploads_queued_sum += s.upload_queued as f64;
+        p.uploads_queued_max = p.uploads_queued_max.max(s.upload_queued);
+        p.coarse_share_sum += s.coverage.coarse_area_share;
+        p.coarse_share_max = p.coarse_share_max.max(s.coverage.coarse_area_share);
+        p.coarse_leaves_max = p.coarse_leaves_max.max(s.coverage.coarse_leaves);
+        p.speed_sum += s.speed_m_s;
+        p.lod_ms_sum += s.lod_ms;
+        p.world_ms_sum += s.update_ms;
+        p.fading_max = p.fading_max.max(s.fading);
+        p.ghosts_max = p.ghosts_max.max(s.ghosts);
+    }
+
+    /// The BENCH-STREAM line (M4.8 S): how well streaming kept up with the camera.
+    fn report_stream(&self, args: &Args, frames: usize) {
+        let p = &self.peaks.stream;
+        let n = f64::from(p.samples.max(1));
+        let stats = self.world.as_ref().map(|w| w.stats().clone());
+        let generate = self.jobs.stats(STAGE_GENERATE);
+        let mesh = self.jobs.stats(STAGE_MESH);
+        println!(
+            "BENCH-STREAM flight_fast={} fast_speed_m_s={} fast_height_m={} fast_seconds={} \
+             frames={} frames_over_target={} frames_over_target_pct={:.2} speed_m_s_mean={:.1} \
+             coarse_share_mean={:.4} coarse_share_max={:.4} coarse_leaves_max={} \
+             coverage_range_m={} view_commits={} pops={} view_commit_range_m={} \
+             jobs_queued_mean={:.1} jobs_queued_max={} uploads_queued_mean={:.1} \
+             uploads_queued_max={} generate_queued_end={} mesh_queued_end={} \
+             generate_cancelled={} mesh_cancelled={} reranked={} lod_lead_s={} lod_fade_s={} \
+             lod_ms_mean={:.3} world_update_ms_mean={:.3} fading_max={} ghosts_max={}",
+            args.flight_fast,
+            args.fast_speed_m_s,
+            args.fast_height_m,
+            args.fast_seconds,
+            frames,
+            p.frames_over_target,
+            100.0 * f64::from(p.frames_over_target) / frames.max(1) as f64,
+            p.speed_sum / n,
+            p.coarse_share_sum / n,
+            p.coarse_share_max,
+            p.coarse_leaves_max,
+            crate::world::COVERAGE_RANGE_M,
+            stats.as_ref().map_or(0, |s| s.view_commits),
+            stats.as_ref().map_or(0, |s| s.pops),
+            crate::world::VIEW_COMMIT_RANGE_M,
+            p.jobs_queued_sum / n,
+            p.jobs_queued_max,
+            p.uploads_queued_sum / n,
+            p.uploads_queued_max,
+            generate.queued,
+            mesh.queued,
+            generate.cancelled,
+            mesh.cancelled,
+            stats.as_ref().map_or(0, |s| s.reranked_total),
+            self.world.as_ref().map_or(0.0, |w| w.config().lod_lead_s),
+            self.world.as_ref().map_or(0.0, |w| w.config().lod_fade_s),
+            p.lod_ms_sum / n,
+            p.world_ms_sum / n,
+            p.fading_max,
+            p.ghosts_max,
+        );
+    }
+
     fn report_bench(&self, args: &Args) {
         let Some(summary) = Summary::from_samples(&self.bench_samples) else {
             tracing::error!("benchmark collected no frames");
@@ -2248,6 +2361,7 @@ impl Running {
             self.peaks.river_coverage.mean_pct(),
         );
         println!("{line}");
+        self.report_stream(args, summary.frames);
         if let Some(d) = &self.discovery {
             let (sighted, found) = d.counts();
             println!(
@@ -2579,6 +2693,12 @@ fn parse_config(text: &str, args: &Args, automatic: QualityPreset) -> Result<Wor
     }
     if let Some(l) = args.lod_levels {
         config.lod_levels = l;
+    }
+    if let Some(s) = args.lod_lead_s {
+        config.lod_lead_s = s;
+    }
+    if let Some(s) = args.lod_fade_s {
+        config.lod_fade_s = s;
     }
     config.validate().map_err(|e| e.to_string())?;
     Ok(config)

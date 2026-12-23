@@ -101,7 +101,28 @@ impl Budgets {
     /// texel BC1 map (67.1 MB) does not fit.
     pub const GPU_SURFACE_MAP_BYTES: usize = 64 * 1024 * 1024;
     /// Mesh bytes copied to the GPU per frame; the upload stage stops for the frame once reached.
+    /// The budget of a camera at rest; it rises with the speed towards
+    /// [`Budgets::UPLOAD_BYTES_PER_FRAME_FAST`] (M4.8 S).
     pub const UPLOAD_BYTES_PER_FRAME: usize = 4_000_000;
+    /// The upload budget of a camera at [`Budgets::STREAMING_FAST_SPEED_M_S`] or faster (M4.8
+    /// S): fast flight needs the chunks it outruns uploaded sooner, and an upload costs about
+    /// 1 ms of main thread per 4 MB on the Radeon 860M, inside [`Budgets::MAIN_THREAD_MS`].
+    pub const UPLOAD_BYTES_PER_FRAME_FAST: usize = 8_000_000;
+    /// Octree split starts per update for a camera at rest (`vx_voxel::lod`, D20).
+    pub const SPLIT_STARTS_PER_UPDATE: usize = 64;
+    /// Octree split starts per update at [`Budgets::STREAMING_FAST_SPEED_M_S`] or faster (M4.8
+    /// S); each start requests up to eight keys, ranked by when the camera needs them.
+    pub const SPLIT_STARTS_PER_UPDATE_FAST: usize = 192;
+    /// Camera speed at which the streaming budgets reach their fast values, rising linearly from
+    /// rest (M4.8 S): the fast low flight of the M4.8 exit.
+    pub const STREAMING_FAST_SPEED_M_S: f64 = 300.0;
+    /// Queued jobs above which the split starts stay at their value at rest whatever the speed
+    /// (M4.8 S): more starts would only lengthen a queue the workers are not draining, and the
+    /// octree's update walks every pending key.
+    pub const STREAMING_QUEUED_JOBS_MAX: usize = 16_000;
+    /// Frames between re-rankings of the queued jobs' heap (M4.8 S); the priority cells change at
+    /// once, the heap is rebuilt by a worker this often.
+    pub const STREAMING_RERANK_FRAMES: u64 = 4;
     /// Terrain triangles on screen after culling.
     pub const TERRAIN_TRIANGLES_ON_SCREEN: u64 = 3_000_000;
 }

@@ -80,6 +80,18 @@ pub struct WorldConfig {
     /// camera at the boundary does not thrash. Design default 1.0. Supported range
     /// [`WorldConfig::LOD_HYSTERESIS_RANGE_CHUNKS`].
     pub lod_hysteresis_chunks: f64,
+    /// Seconds of travel the octree refines ahead of a moving camera (M4.8 S): splits, merges
+    /// and request priorities measure to the path from the camera to its position this far
+    /// ahead at its current velocity. Design default 0.5: at 300 m/s and 300 m it halves the
+    /// area drawn coarser than wanted for a third more resident chunks, where 1.0 s reaches a
+    /// tenth for half again as many (measured at Medium, M4.8 S). Supported range
+    /// [`WorldConfig::LOD_LEAD_RANGE_S`];
+    /// 0 refines around the camera only, as before M4.8.
+    pub lod_lead_s: f64,
+    /// Seconds over which a level change crossfades the coarse and fine meshes with a screen
+    /// door dither (M4.8 S), so a split or merge never pops. Design default 0.3. Supported range
+    /// [`WorldConfig::LOD_FADE_RANGE_S`]; 0 swaps at once, as before M4.8.
+    pub lod_fade_s: f64,
     /// The render origin rebases when the camera is farther than this from it (D4, D23). Design
     /// default 4,000 m: f32 offsets within it keep a quarter millimetre of resolution. Supported
     /// range [`WorldConfig::ORIGIN_REBASE_RANGE_M`], further limited by
@@ -669,6 +681,8 @@ impl Default for WorldConfig {
             lod_levels: 14,
             lod_radius_chunks: 4.0,
             lod_hysteresis_chunks: 1.0,
+            lod_lead_s: 0.5,
+            lod_fade_s: 0.3,
             origin_rebase_m: 4000.0,
             lighting: LightingParams::default(),
             quality: Some(QualityPreset::High),
@@ -2109,6 +2123,10 @@ impl WorldConfig {
     pub const LOD_RADIUS_RANGE_CHUNKS: RangeInclusive<f64> = 2.0..=16.0;
     /// Supported range of `lod_hysteresis_chunks`.
     pub const LOD_HYSTERESIS_RANGE_CHUNKS: RangeInclusive<f64> = 0.0..=4.0;
+    /// Supported range of `lod_lead_s`.
+    pub const LOD_LEAD_RANGE_S: RangeInclusive<f64> = 0.0..=4.0;
+    /// Supported range of `lod_fade_s`.
+    pub const LOD_FADE_RANGE_S: RangeInclusive<f64> = 0.0..=1.0;
     /// Supported range of `origin_rebase_m`.
     pub const ORIGIN_REBASE_RANGE_M: RangeInclusive<f64> = 1000.0..=16000.0;
 
@@ -2165,6 +2183,8 @@ impl WorldConfig {
             self.lod_hysteresis_chunks,
             &Self::LOD_HYSTERESIS_RANGE_CHUNKS,
         )?;
+        check("lod_lead_s", self.lod_lead_s, &Self::LOD_LEAD_RANGE_S)?;
+        check("lod_fade_s", self.lod_fade_s, &Self::LOD_FADE_RANGE_S)?;
         check(
             "origin_rebase_m",
             self.origin_rebase_m,
@@ -2825,6 +2845,8 @@ mod tests {
                 "lod_hysteresis_chunks",
                 WorldConfig::LOD_HYSTERESIS_RANGE_CHUNKS,
             ),
+            ("lod_lead_s", WorldConfig::LOD_LEAD_RANGE_S),
+            ("lod_fade_s", WorldConfig::LOD_FADE_RANGE_S),
             ("origin_rebase_m", WorldConfig::ORIGIN_REBASE_RANGE_M),
         ] {
             for v in [*range.start(), *range.end()] {

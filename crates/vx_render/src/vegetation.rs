@@ -360,6 +360,10 @@ struct Args {
 
 const ARGS_BYTES: u64 = size_of::<Args>() as u64;
 
+/// `BatchEntry::flags` bits 4 to 7: the layers that grow or shrink with the batch's crossfade
+/// (M4.8 S). Bit 0 is the visibility, the crossfade bits are `ChunkFade::flags`.
+const FADE_LAYERS_SHIFT: u32 = 4;
+
 struct Batch {
     range: crate::pool::Range,
     entry: BatchEntry,
@@ -822,7 +826,8 @@ impl VegetationPass {
             return;
         };
         let e = &mut batch.entry;
-        let flags = u32::from(placement.visible);
+        // The crossfade bits stay (M4.8 S, `set_fade`).
+        let flags = (e.flags & !1) | u32::from(placement.visible);
         if e.offset_m == placement.offset_m.to_array()
             && e.unit_m == placement.unit_m
             && e.flags == flags
@@ -833,6 +838,21 @@ impl VegetationPass {
         e.unit_m = placement.unit_m;
         e.flags = flags;
         self.mark(slot);
+    }
+
+    /// See [`crate::Renderer::set_instance_fade`] (M4.8 S).
+    pub(crate) fn set_fade(&mut self, handle: InstanceHandle, fade: crate::ChunkFade, layers: u8) {
+        let slot = handle.0;
+        let Some(Some(batch)) = self.batches.get_mut(usize::from(slot)) else {
+            tracing::warn!("set_instance_fade: batch {slot} holds nothing");
+            return;
+        };
+        let layers = u32::from(layers & 0xf) << FADE_LAYERS_SHIFT;
+        let flags = (batch.entry.flags & 1) | fade.flags() | layers;
+        if batch.entry.flags != flags {
+            batch.entry.flags = flags;
+            self.mark(slot);
+        }
     }
 
     pub(crate) fn free(&mut self, handle: InstanceHandle) {

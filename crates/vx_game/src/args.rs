@@ -11,6 +11,9 @@ pub struct Args {
     pub voxel_size_m: Option<f64>,
     pub lod_radius_chunks: Option<f64>,
     pub lod_levels: Option<u32>,
+    /// `--lod-lead` and `--lod-fade`: `lod_lead_s` and `lod_fade_s` for this run (M4.8 S).
+    pub lod_lead_s: Option<f64>,
+    pub lod_fade_s: Option<f64>,
     /// Planet radius override for this run (the 50 km parameter run of D11).
     pub radius_km: Option<f64>,
     /// Planet preset from `assets/config/planets/<name>.ron` that replaces the planet block of
@@ -33,6 +36,12 @@ pub struct Args {
     pub descent_top_km: f64,
     /// Seconds for each of the climb and the way down.
     pub descent_climb_s: f64,
+    /// Fly the fast low flight of M4.8 S: a straight great circle along the start heading at
+    /// `fast_speed_m_s` and `fast_height_m` above the terrain for `fast_seconds`.
+    pub flight_fast: bool,
+    pub fast_speed_m_s: f64,
+    pub fast_height_m: f64,
+    pub fast_seconds: f64,
     /// Local solar time at the start position as a fraction of a day (0.25 sunrise, 0.5 noon).
     pub time_of_day: Option<f64>,
     /// Simulation seconds per real second at startup.
@@ -127,6 +136,9 @@ OPTIONS:
     --voxel-size <m>        override voxel_size_m from assets/config/world.ron for this run
     --lod-radius <chunks>   override lod_radius_chunks for this run
     --lod-levels <n>        override lod_levels for this run
+    --lod-lead <s>          override lod_lead_s, the octree's look ahead (0 refines around the
+                            camera only)
+    --lod-fade <s>          override lod_fade_s, the level change crossfade (0 swaps at once)
     --radius-km <km>        override the planet radius from assets/config/system.ron (the river
                             area threshold scales with the surface, the relief, ocean depth and
                             shape noise with the square root of the radius)
@@ -142,6 +154,11 @@ OPTIONS:
     --descent               stand on the surface, climb to orbit and come back (the M2 exit run)
     --descent-top <km>      altitude of the descent's top (default 100)
     --descent-climb <s>     seconds for the climb and for the way down (default 30)
+    --flight-fast           fly a straight line low and fast along the start heading (the
+                            streaming stress run, M4.8 S)
+    --fast-speed <m/s>      speed of --flight-fast (default 300)
+    --fast-height <m>       height of --flight-fast above the terrain (default 300)
+    --fast-seconds <s>      length of --flight-fast (default 30)
     --time-of-day <f>       local solar time at the start, fraction of a day (0.25 sunrise)
     --warp <x>              simulation seconds per real second at startup (default 1)
     --exposure <ev>         a fixed exposure in stops (default: automatic, but fixed at 0.5 in
@@ -205,6 +222,7 @@ impl Args {
             || self.screenshot.is_some()
             || self.flight_km.is_some()
             || self.descent
+            || self.flight_fast
             || self.walk_test
     }
 
@@ -234,6 +252,8 @@ impl Args {
             voxel_size_m: None,
             lod_radius_chunks: None,
             lod_levels: None,
+            lod_lead_s: None,
+            lod_fade_s: None,
             radius_km: None,
             planet: None,
             seed: None,
@@ -247,6 +267,10 @@ impl Args {
             descent: false,
             descent_top_km: 100.0,
             descent_climb_s: 30.0,
+            flight_fast: false,
+            fast_speed_m_s: 300.0,
+            fast_height_m: 300.0,
+            fast_seconds: 30.0,
             time_of_day: None,
             warp: None,
             exposure_ev: None,
@@ -287,11 +311,17 @@ impl Args {
                 "--voxel-size" => args.voxel_size_m = Some(value()?.parse()?),
                 "--lod-radius" => args.lod_radius_chunks = Some(value()?.parse()?),
                 "--lod-levels" => args.lod_levels = Some(value()?.parse()?),
+                "--lod-lead" => args.lod_lead_s = Some(value()?.parse()?),
+                "--lod-fade" => args.lod_fade_s = Some(value()?.parse()?),
                 "--radius-km" => args.radius_km = Some(value()?.parse()?),
                 "--planet" => args.planet = Some(value()?),
                 "--descent" => args.descent = true,
                 "--descent-top" => args.descent_top_km = value()?.parse()?,
                 "--descent-climb" => args.descent_climb_s = value()?.parse()?,
+                "--flight-fast" => args.flight_fast = true,
+                "--fast-speed" => args.fast_speed_m_s = value()?.parse()?,
+                "--fast-height" => args.fast_height_m = value()?.parse()?,
+                "--fast-seconds" => args.fast_seconds = value()?.parse()?,
                 "--time-of-day" => args.time_of_day = Some(value()?.parse()?),
                 "--warp" => args.warp = Some(value()?.parse()?),
                 "--exposure" => args.exposure_ev = Some(value()?.parse()?),
@@ -351,6 +381,9 @@ impl Args {
         }
         if args.descent_top_km <= 0.0 || args.descent_climb_s <= 0.0 {
             bail!("descent top and climb time must be positive");
+        }
+        if args.fast_speed_m_s <= 0.0 || args.fast_height_m <= 0.0 || args.fast_seconds <= 0.0 {
+            bail!("fast flight speed, height and length must be positive");
         }
         if args.warp.is_some_and(|w| !(w >= 0.0 && w.is_finite())) {
             bail!("warp must be zero or positive");
@@ -465,6 +498,7 @@ mod tests {
             "--bench-seconds 10",
             "--screenshot a.png",
             "--river-walk",
+            "--flight-fast",
         ] {
             let a = parse(flags).unwrap().unwrap();
             for kind in [
@@ -507,6 +541,17 @@ mod tests {
         assert!(parse("--voxel-size").is_err());
         assert!(parse("--size 100").is_err());
         assert!(parse("--flight-km 0").is_err());
+        assert!(parse("--flight-fast --fast-speed 0").is_err());
+        let fast = parse("--flight-fast --fast-speed 500 --fast-height 150 --fast-seconds 12")
+            .unwrap()
+            .unwrap();
+        assert!(fast.flight_fast && fast.automated());
+        let lod = parse("--lod-lead 0 --lod-fade 0.5").unwrap().unwrap();
+        assert_eq!((lod.lod_lead_s, lod.lod_fade_s), (Some(0.0), Some(0.5)));
+        assert_eq!(
+            (fast.fast_speed_m_s, fast.fast_height_m, fast.fast_seconds),
+            (500.0, 150.0, 12.0)
+        );
         assert!(parse("--help").unwrap().is_none());
         assert!(!parse("").unwrap().unwrap().automated());
         let walk = parse("--walk-test").unwrap().unwrap();

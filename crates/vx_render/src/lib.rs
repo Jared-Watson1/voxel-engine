@@ -330,6 +330,46 @@ pub struct ChunkPlacement {
     pub visible: bool,
 }
 
+/// A chunk's part in a level change crossfade (M4.8 S): after an octree split or merge the
+/// outgoing and incoming meshes both draw for a moment, each discarding the pixels of a screen
+/// door pattern the other keeps, so the change dissolves instead of popping. The value is the
+/// tick of the crossfades' clock ([`Renderer::set_fade_clock`]) the crossfade started at, the
+/// same on both sides so their patterns are complementary; the incoming side covers everything
+/// [`FADE_TICKS`] later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChunkFade {
+    /// Drawn whole.
+    #[default]
+    None,
+    /// The incoming side since this tick.
+    In(u8),
+    /// The outgoing side since this tick.
+    Out(u8),
+}
+
+/// Ticks a crossfade lasts. Half the range of the clock, so a crossfade that ends a few frames
+/// late still reads as over.
+pub const FADE_TICKS: u32 = 128;
+
+/// `flags` bit 1 of a chunk or batch table entry: it takes part in a level change crossfade (M4.8
+/// S). Matches `FLAG_FADING` in the shaders.
+pub(crate) const FLAG_FADING: u32 = 1 << 1;
+/// `flags` bit 2: the outgoing side of its crossfade.
+pub(crate) const FLAG_FADE_OUT: u32 = 1 << 2;
+/// `flags` bits 16 to 23: the clock tick the crossfade started at.
+pub(crate) const FADE_SHIFT: u32 = 16;
+
+impl ChunkFade {
+    /// The crossfade bits of a table entry's flags.
+    pub(crate) fn flags(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::In(start) => FLAG_FADING | u32::from(start) << FADE_SHIFT,
+            Self::Out(start) => FLAG_FADING | FLAG_FADE_OUT | u32::from(start) << FADE_SHIFT,
+        }
+    }
+}
+
 /// The planet as the GPU needs it, relative to the camera.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlanetView {
@@ -702,6 +742,8 @@ pub struct CullStats {
     pub visible_chunks: u32,
     /// Triangles in the index ranges of the visible chunks.
     pub triangles: u32,
+    /// Of those, the triangles of chunks in a level change crossfade (M4.8 S).
+    pub fading_triangles: u32,
     /// Frames since the readback that produced these values.
     pub frames_old: u32,
 }
@@ -1124,6 +1166,27 @@ impl Renderer {
     /// may be handed to the next upload.
     pub fn free_mesh(&mut self, handle: MeshHandle) {
         self.passes.terrain.free_mesh(handle);
+    }
+
+    /// Sets the mesh's part in a level change crossfade (M4.8 S); a four byte flag change in its
+    /// chunk table entry. The mesh draws only where its placement is visible.
+    pub fn set_fade(&mut self, handle: MeshHandle, fade: ChunkFade) {
+        self.passes.terrain.set_fade(handle, fade);
+    }
+
+    /// Sets the crossfades' clock for the next frame, in ticks modulo 256; a crossfade lasts
+    /// [`FADE_TICKS`] of them.
+    pub fn set_fade_clock(&mut self, tick: u8) {
+        self.passes.terrain.set_fade_clock(tick);
+    }
+
+    /// Sets a batch's part in its chunk's level change crossfade (M4.8 S). A plant stands at the
+    /// same place in the chunks of every level that scatters its layer (D59), so in a crossfade
+    /// the incoming batch draws those whole and the outgoing batch leaves them out; the layers
+    /// in `layers` (bit per `VegetationModel::layer`), which only this side's level scatters,
+    /// grow in or shrink away with the crossfade.
+    pub fn set_instance_fade(&mut self, handle: InstanceHandle, fade: ChunkFade, layers: u8) {
+        self.passes.vegetation.set_fade(handle, fade, layers);
     }
 
     /// Sets the planet's atmosphere (D25); the static LUTs are recomputed over the next two

@@ -19,7 +19,10 @@ pub use block::{SLAB_DEPTH, SLAB_WIDTH, SampleBlock, transition_slab};
 pub use brush::{Brush, BrushOp, BrushShape};
 pub use chunk::{Chunk, DISTANCE_UNITS_PER_VOXEL, Material, SAMPLES_PER_AXIS, Voxel};
 pub use key::{ChunkKey, Face};
-pub use lod::{LodParams, LodRequest, LodStats, LodTree, LodUpdate};
+pub use lod::{
+    ALL_FACES_MASK, KeyMap, LodCoverage, LodFade, LodMotion, LodParams, LodRequest, LodStats,
+    LodTree, LodUpdate, cone_sees_box,
+};
 pub use mesh::{PackedMesh, mesh_chunk, mesh_chunk_lod};
 pub use store::ChunkStore;
 

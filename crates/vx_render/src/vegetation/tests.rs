@@ -196,6 +196,38 @@ fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
     );
 
     passes.vegetation.set_placement(handle, placement);
+
+    // A level change crossfade (M4.8 S): a layer both levels scatter draws whole from the
+    // incoming batch alone; one only this level scatters grows in and shrinks away.
+    let at = |passes: &mut FramePasses, fade, layers, tick| {
+        passes.vegetation.set_fade(handle, fade, layers);
+        passes.terrain.set_fade_clock(tick);
+        red_pixels(passes, &device, &queue)
+    };
+    use crate::ChunkFade::{In, None as Whole, Out};
+    assert_eq!(at(&mut passes, In(10), 0, 10), drawn);
+    assert_eq!(at(&mut passes, Out(10), 0, 10), 0);
+    let trees = 1 << 0;
+    assert_eq!(at(&mut passes, In(10), trees, 10), 0);
+    let half = at(&mut passes, In(10), trees, 74);
+    assert!(half > 0 && half < drawn, "{half} of {drawn} half way in");
+    assert_eq!(at(&mut passes, Out(10), trees, 74), half);
+    assert_eq!(at(&mut passes, In(10), trees, 138), drawn);
+    assert_eq!(at(&mut passes, Out(10), trees, 10), drawn);
+    assert_eq!(at(&mut passes, Out(10), trees, 138), 0);
+    // A placement change (a rebase) keeps the crossfade.
+    passes.vegetation.set_placement(
+        handle,
+        InstancePlacement {
+            visible: false,
+            ..placement
+        },
+    );
+    passes.vegetation.set_placement(handle, placement);
+    passes.terrain.set_fade_clock(10);
+    assert_eq!(red_pixels(&mut passes, &device, &queue), drawn);
+    assert_eq!(at(&mut passes, Whole, 0, 138), drawn);
+
     passes.vegetation.set_enabled(false);
     assert_eq!(
         red_pixels(&mut passes, &device, &queue),

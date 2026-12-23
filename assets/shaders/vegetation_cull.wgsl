@@ -20,7 +20,8 @@ struct Frame {
     planet: vec4<f32>,
     slot_count: u32,
     zero: u32,
-    pad0: u32,
+    // The crossfades' clock in ticks modulo 256 (M4.8 S).
+    fade_clock: u32,
     pad1: u32,
 };
 
@@ -58,7 +59,8 @@ struct Batch {
     radius_m: f32,
     first: u32,
     count: u32,
-    // Bit 0: visible.
+    // Bit 0: visible. Bits 1, 2 and 16 to 23: the level change crossfade, as the chunk table's
+    // (terrain.wgsl). Bits 4 to 7: the layers that grow or shrink with it (`fade_scale`).
     flags: u32,
     pad: u32,
 };
@@ -144,6 +146,31 @@ fn hash(x: u32) -> u32 {
     return h ^ (h >> 16u);
 }
 
+// BEGIN S (M4.8)
+const FLAG_FADING: u32 = 2u;
+const FLAG_FADE_OUT: u32 = 4u;
+const FADE_LAYERS_SHIFT: u32 = 4u;
+const FADE_SHIFT: u32 = 16u;
+// vx_render::FADE_TICKS.
+const FADE_TICKS: u32 = 128u;
+
+// Scale of a plant of `layer` in its chunk's level change crossfade; 0 leaves it out. A plant
+// both levels scatter stands at one place in both batches, so the incoming batch draws it whole
+// and the outgoing one never; a plant only this batch's level scatters grows in or shrinks away.
+fn fade_scale(flags: u32, layer: u32) -> f32 {
+    if (flags & FLAG_FADING) == 0u {
+        return 1.0;
+    }
+    let outgoing = (flags & FLAG_FADE_OUT) != 0u;
+    if (flags & (1u << (FADE_LAYERS_SHIFT + min(layer, 3u)))) == 0u {
+        return select(1.0, 0.0, outgoing);
+    }
+    let age = min((frame.fade_clock - (flags >> FADE_SHIFT)) & 0xffu, FADE_TICKS);
+    let t = f32(age) / f32(FADE_TICKS);
+    return select(t, 1.0 - t, outgoing);
+}
+// END S
+
 struct Decision {
     keep: bool,
     draw: u32,
@@ -168,6 +195,12 @@ fn decide(view: u32, batch: Batch, index: u32) -> Decision {
         return out;
     }
     var scale = f32((inst.w2 >> 16u) & 0xffu) / INSTANCE_UNIT_SCALE;
+    // BEGIN S (M4.8)
+    scale *= fade_scale(batch.flags, model.layer);
+    if scale <= 0.0 {
+        return out;
+    }
+    // END S
     if model.layer == TREE_LAYER {
         // Far trees thin out, the kept ones grow to keep the cover (the canopy tint fills in).
         let keep = mix(1.0, params.lod.z, smoothstep(params.lod.y, 1.0, d / range));

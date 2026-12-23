@@ -67,10 +67,11 @@ struct CullView {
     planes: array<vec4<f32>, VIEW_PLANES>,
     // x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. y and z: with
     // y above 1 only the slots s with s % y == z, a part of the far cascade's back layer (D37).
-    // w: 0.
+    // w: for the main view the slot of the crossfade's list (M4.8 S), else 0.
     flags: vec4<u32>,
     // x: the view's slot, which picks its counters and visible list. y: first index of its
-    // region of the compacted buffer. z: indices the region holds.
+    // region of the compacted buffer. z: indices the region holds. w: for the main view the
+    // indices of the crossfade's list after its region (M4.8 S), else 0.
     region: vec4<u32>,
 };
 
@@ -92,6 +93,11 @@ const VIEW_PLANES: u32 = 12u;
 const CULL_WORKGROUP_SIZE: u32 = 64u;
 const COMPACT_WORKGROUP_SIZE: u32 = 256u;
 const FLAG_VISIBLE: u32 = 1u;
+// BEGIN S (M4.8)
+// crates/vx_render/src/terrain.rs FLAG_FADING and FLAG_FADE_OUT.
+const FLAG_FADING: u32 = 2u;
+const FLAG_FADE_OUT: u32 = 4u;
+// END S
 const CHUNK_MASK_SHIFT: u32 = 8u;
 const CHUNK_VOXELS: f32 = 32.0;
 // Relative slack on both horizon inequalities so f32 rounding never culls a chunk on the limb.
@@ -194,6 +200,30 @@ fn cull(@builtin(global_invocation_id) id: vec3<u32>) {
     if cull_view.flags.x != 0u && horizon_hidden(min_m, max_m) {
         return;
     }
+    // BEGIN S (M4.8)
+    // The main view sends the chunks of a level change crossfade to their own list (slot
+    // `flags.w`, `region.w` indices after the main region), drawn with the discarding pipeline.
+    // A full list clamps like a cascade's region and the chunk falls back to the main list.
+    // In a shadow cascade only the incoming side casts, so no surface is shadowed by the
+    // other level's copy of itself.
+    let split = cull_view.flags.w;
+    if split == 0u && (chunk.flags & FLAG_FADE_OUT) != 0u {
+        return;
+    }
+    if split != 0u && (chunk.flags & FLAG_FADING) != 0u {
+        let fade_dst = atomicAdd(&counters[split].index_count, count);
+        let fade_end = cull_view.region.w;
+        if fade_dst + count <= fade_end {
+            let f = atomicAdd(&counters[split].group_count_x, 1u);
+            visible[split * VISIBLE_PER_VIEW + f] =
+                Visible(slot, cull_view.region.y + cull_view.region.z + fade_dst);
+            return;
+        }
+        if fade_dst <= fade_end {
+            atomicMin(&counters[split].index_count, fade_dst);
+        }
+    }
+    // END S
     let view = cull_view.region.x;
     let dst = atomicAdd(&counters[view].index_count, count);
     // A cascade's region holds a quarter of the index pool and casters past its end are dropped

@@ -5,12 +5,21 @@
 //! token is cancelled before a worker picks it up never runs; a running job polls its own token.
 //! Results travel on channels owned by the caller. Workers may spawn jobs, so one pipeline stage
 //! can queue the next without a round trip through the main thread.
+//!
+//! A job queued with [`JobSystem::spawn_ranked`] takes its priority from a [`PriorityCell`] the
+//! owner may change while the job waits (M4.8 S: streaming reorders chunk jobs by when the camera
+//! will need them). [`JobSystem::reprioritize`] only raises a flag; the next worker to take a job
+//! re-reads every cell and rebuilds the heap.
+//!
+//! The heap has its own lock, which only workers take: a new job lands in an inbox the workers
+//! empty into the heap, so whoever queues a job or reads the queue length waits at most for a few
+//! moves under the inbox lock, never for a heap rebuild (D9).
 
 use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -31,6 +40,29 @@ impl Priority {
     /// always after edits.
     pub fn streaming(distance_sq_chunks: u64) -> Self {
         Self(u32::try_from(distance_sq_chunks.saturating_add(1)).unwrap_or(u32::MAX))
+    }
+}
+
+/// A priority shared by its owner and the jobs queued with it ([`JobSystem::spawn_ranked`]); a
+/// change takes effect at the next [`JobSystem::reprioritize`].
+#[derive(Debug, Clone)]
+pub struct PriorityCell(Arc<AtomicU32>);
+
+impl PriorityCell {
+    /// A cell holding `priority`.
+    pub fn new(priority: Priority) -> Self {
+        Self(Arc::new(AtomicU32::new(priority.0)))
+    }
+
+    /// The current priority.
+    pub fn get(&self) -> Priority {
+        Priority(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Changes the priority of every job queued with this cell, effective once
+    /// [`JobSystem::reprioritize`] is called.
+    pub fn set(&self, priority: Priority) {
+        self.0.store(priority.0, Ordering::Relaxed);
     }
 }
 
@@ -91,17 +123,33 @@ struct Inner {
 }
 
 struct Shared {
-    queue: Mutex<Queue>,
+    /// Taken by everyone, always for a constant number of moves.
+    inbox: Mutex<Inbox>,
+    /// Signalled with the inbox lock's state: a job became ready or the shutdown began.
     wake: Condvar,
+    /// Taken by workers only, before the inbox when both are held.
+    heap: Mutex<Heap>,
+    /// Set by [`JobSystem::reprioritize`]; the next worker to take a job re-reads the cells.
+    reorder: AtomicBool,
     stages: Vec<Mutex<StageSlot>>,
 }
 
-/// The shutdown flag lives under the queue lock so a worker cannot miss the notification between
-/// checking the flag and waiting on the condvar.
-struct Queue {
-    heap: BinaryHeap<QueuedJob>,
+/// The count and the shutdown flag live under the inbox lock so a worker cannot miss the
+/// notification between checking them and waiting on the condvar.
+struct Inbox {
+    /// Jobs queued since a worker last emptied the inbox into the heap.
+    arrived: Vec<QueuedJob>,
+    /// Jobs in the inbox and the heap that no worker has claimed yet. A worker claims one before
+    /// it looks for it, so the jobs held are never fewer than the claims outstanding.
+    ready: usize,
     next_seq: u64,
     shutdown: bool,
+}
+
+struct Heap {
+    jobs: BinaryHeap<QueuedJob>,
+    /// Swapped with [`Inbox::arrived`], so neither side allocates once warm.
+    spare: Vec<QueuedJob>,
 }
 
 #[derive(Default)]
@@ -124,6 +172,8 @@ struct QueuedJob {
     key: Reverse<JobKey>,
     stage: Stage,
     cancel: CancelToken,
+    /// The job's priority cell when queued with [`JobSystem::spawn_ranked`].
+    cell: Option<PriorityCell>,
     job: Job,
 }
 
@@ -178,12 +228,18 @@ impl JobSystem {
             "JobSystem::new: at least one stage name is required"
         );
         let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue {
-                heap: BinaryHeap::new(),
+            inbox: Mutex::new(Inbox {
+                arrived: Vec::new(),
+                ready: 0,
                 next_seq: 0,
                 shutdown: false,
             }),
             wake: Condvar::new(),
+            heap: Mutex::new(Heap {
+                jobs: BinaryHeap::new(),
+                spare: Vec::new(),
+            }),
+            reorder: AtomicBool::new(false),
             stages: stage_names
                 .iter()
                 .map(|&name| {
@@ -238,19 +294,53 @@ impl JobSystem {
         cancel: CancelToken,
         job: impl FnOnce(&CancelToken) + Send + 'static,
     ) {
+        self.push(stage, priority, None, cancel, Box::new(job));
+    }
+
+    /// Queues a job whose priority follows `cell`: it starts at the cell's current value and
+    /// moves when the cell changes and [`JobSystem::reprioritize`] is called before a worker
+    /// takes it.
+    ///
+    /// Panics if `stage` is outside the names given to [`JobSystem::new`].
+    pub fn spawn_ranked(
+        &self,
+        stage: Stage,
+        cell: PriorityCell,
+        cancel: CancelToken,
+        job: impl FnOnce(&CancelToken) + Send + 'static,
+    ) {
+        self.push(stage, cell.get(), Some(cell), cancel, Box::new(job));
+    }
+
+    /// Asks the workers to re-read the priority cells of every queued job before taking the
+    /// next one. Lock free: the next worker to take a job rebuilds the heap.
+    pub fn reprioritize(&self) {
+        self.inner.shared.reorder.store(true, Ordering::Release);
+    }
+
+    fn push(
+        &self,
+        stage: Stage,
+        priority: Priority,
+        cell: Option<PriorityCell>,
+        cancel: CancelToken,
+        job: Job,
+    ) {
         let shared = &self.inner.shared;
         // The queued counter rises before the push so the worker's decrement after the pop can
         // never observe it at zero.
         lock_recover(self.stage_slot(stage)).stats.queued += 1;
         {
-            let mut queue = lock_recover(&shared.queue);
-            let seq = queue.next_seq;
-            queue.next_seq += 1;
-            queue.heap.push(QueuedJob {
+            let mut inbox = lock_recover(&shared.inbox);
+            let seq = inbox.next_seq;
+            inbox.next_seq += 1;
+            inbox.ready += 1;
+            inbox.arrived.push(QueuedJob {
                 key: Reverse(JobKey { priority, seq }),
                 stage,
                 cancel,
-                job: Box::new(job),
+                cell,
+                job,
             });
         }
         shared.wake.notify_one();
@@ -273,7 +363,7 @@ impl JobSystem {
 
     /// Jobs waiting across every stage.
     pub fn queued_total(&self) -> usize {
-        lock_recover(&self.inner.shared.queue).heap.len()
+        lock_recover(&self.inner.shared.inbox).ready
     }
 
     fn stage_slot(&self, stage: Stage) -> &Mutex<StageSlot> {
@@ -290,7 +380,7 @@ impl JobSystem {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        lock_recover(&self.shared.queue).shutdown = true;
+        lock_recover(&self.shared.inbox).shutdown = true;
         self.shared.wake.notify_all();
         let current = thread::current().id();
         for handle in self.workers.drain(..) {
@@ -314,21 +404,40 @@ fn worker_loop(shared: &Shared) {
 
 impl Shared {
     /// Blocks until a job is available. Returns `None` once shutdown is requested; queued jobs are
-    /// then left in the heap and dropped with it.
+    /// then left where they are and dropped with the pool.
     fn next_job(&self) -> Option<QueuedJob> {
-        let mut queue = lock_recover(&self.queue);
-        loop {
-            if queue.shutdown {
-                return None;
+        {
+            let mut inbox = lock_recover(&self.inbox);
+            loop {
+                if inbox.shutdown {
+                    return None;
+                }
+                if inbox.ready > 0 {
+                    inbox.ready -= 1;
+                    break;
+                }
+                inbox = self
+                    .wake
+                    .wait(inbox)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
-            if let Some(queued) = queue.heap.pop() {
-                return Some(queued);
-            }
-            queue = self
-                .wake
-                .wait(queue)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+        let mut heap = lock_recover(&self.heap);
+        let Heap { jobs, spare } = &mut *heap;
+        std::mem::swap(&mut lock_recover(&self.inbox).arrived, spare);
+        jobs.extend(spare.drain(..));
+        if self.reorder.swap(false, Ordering::AcqRel) {
+            let mut all = std::mem::take(jobs).into_vec();
+            for queued in &mut all {
+                if let Some(cell) = &queued.cell {
+                    queued.key.0.priority = cell.get();
+                }
+            }
+            *jobs = BinaryHeap::from(all);
+        }
+        let job = jobs.pop();
+        debug_assert!(job.is_some(), "a claimed job is in the inbox or the heap");
+        job
     }
 
     /// Runs one popped job with no lock held, so the job may spawn and may drop the last
@@ -414,6 +523,67 @@ mod tests {
                 open = self.changed.wait(open).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_changed_cell_reorders_the_queued_jobs() {
+        let js = JobSystem::new(1, &["ranked"]);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let gate = Gate::new();
+        {
+            let gate = gate.clone();
+            js.spawn(Stage(0), Priority::EDIT, CancelToken::new(), move |_| {
+                gate.wait()
+            });
+        }
+        wait_until("gate job to start", || js.stats(Stage(0)).running == 1);
+        let cells: Vec<_> = [("near", 5), ("far", 10), ("fixed", 7)]
+            .into_iter()
+            .map(|(label, priority)| {
+                let cell = PriorityCell::new(Priority(priority));
+                let order = order.clone();
+                js.spawn_ranked(Stage(0), cell.clone(), CancelToken::new(), move |_| {
+                    order.lock().unwrap().push(label);
+                });
+                cell
+            })
+            .collect();
+        // "far" becomes the most urgent; "near" falls behind the plain job at 7.
+        cells[1].set(Priority(1));
+        cells[0].set(Priority(9));
+        js.reprioritize();
+        gate.open();
+        wait_until("all jobs to complete", || js.stats(Stage(0)).completed == 4);
+        assert_eq!(*order.lock().unwrap(), ["far", "fixed", "near"]);
+    }
+
+    /// Queueing, re-ranking and reading the queue length while a worker holds the heap for a
+    /// rebuild return at once (D9); the job runs when the heap is free.
+    #[test]
+    fn queueing_never_waits_for_a_heap_rebuild() {
+        let js = JobSystem::new(1, &["held"]);
+        let held = lock_recover(&js.inner.shared.heap);
+        let (tx, rx) = mpsc::channel();
+        let caller = {
+            let js = js.clone();
+            thread::spawn(move || {
+                for n in 0..3 {
+                    js.spawn(Stage(0), Priority(n), CancelToken::new(), |_| {});
+                }
+                js.reprioritize();
+                let queued = js.queued_total();
+                drop(js);
+                tx.send(queued).unwrap();
+            })
+        };
+        // The worker may have claimed one job and wait for the heap with it.
+        let queued = rx.recv_timeout(TIMEOUT).expect("the caller waited");
+        assert!((2..=3).contains(&queued), "{queued} queued");
+        assert_eq!(js.stats(Stage(0)).completed, 0);
+        drop(held);
+        caller.join().unwrap();
+        wait_until("all jobs to complete", || js.stats(Stage(0)).completed == 3);
+        assert_eq!(js.queued_total(), 0);
     }
 
     #[test]
@@ -620,11 +790,11 @@ mod tests {
             drop(js);
             done_tx.send(()).unwrap();
         });
-        wait_until("shutdown flag", || lock_recover(&shared.queue).shutdown);
+        wait_until("shutdown flag", || lock_recover(&shared.inbox).shutdown);
         gate.open();
         done_rx.recv_timeout(TIMEOUT).expect("shutdown deadlocked");
         assert_eq!(ran.load(SeqCst), 0, "queued jobs ran after shutdown");
-        assert_eq!(lock_recover(&shared.queue).heap.len(), 100);
+        assert_eq!(lock_recover(&shared.inbox).ready, 100);
         let weak = Arc::downgrade(&shared);
         drop(shared);
         assert!(

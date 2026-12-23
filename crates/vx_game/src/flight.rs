@@ -1,7 +1,8 @@
 //! Scripted flights for measurements, so the exit runs need nobody at the keyboard: a square loop
 //! over the planet's surface at a fixed height (the M1 run, `--flight-km`), and the M2 descent:
 //! standing on the surface, a climb straight up to orbit, a hold, and the way back down
-//! (`--descent`).
+//! (`--descent`), and the fast low flight of M4.8 S (`--flight-fast`): a straight great circle
+//! at a few hundred metres above the terrain at a few hundred m/s.
 //!
 //! Heights come from a function of the body fixed direction (the sampler's full detail height
 //! above the mean radius), so the flights run before any chunk is generated.
@@ -26,9 +27,17 @@ const DESCENT_TOP_HOLD_S: f64 = 4.0;
 const DESCENT_GROUND_PITCH_RAD: f64 = -0.08;
 const DESCENT_TOP_PITCH_RAD: f64 = -1.45;
 
+/// Downward pitch of the fast flight's view in radians (about 10 degrees).
+const FAST_PITCH_RAD: f64 = -0.17;
+/// Time constant in seconds of the fast flight's height smoothing; the camera never goes below
+/// `FAST_MIN_HEIGHT_SHARE` of its height above the terrain under it.
+const FAST_HEIGHT_SMOOTHING_S: f64 = 2.0;
+const FAST_MIN_HEIGHT_SHARE: f64 = 0.5;
+
 pub enum Flight {
     Loop(SurfaceLoop),
     Descent(Descent),
+    Fast(FastFlight),
 }
 
 impl Flight {
@@ -36,6 +45,7 @@ impl Flight {
         match self {
             Self::Loop(f) => f.total_m() / f.speed_m_s,
             Self::Descent(d) => d.duration_s(),
+            Self::Fast(f) => f.duration_s,
         }
     }
 
@@ -47,6 +57,7 @@ impl Flight {
         match self {
             Self::Loop(f) => (f.distance_m / f.total_m()).clamp(0.0, 1.0),
             Self::Descent(d) => (d.time_s / d.duration_s()).clamp(0.0, 1.0),
+            Self::Fast(f) => (f.time_s / f.duration_s).clamp(0.0, 1.0),
         }
     }
 
@@ -55,7 +66,65 @@ impl Flight {
         match self {
             Self::Loop(f) => f.advance(dt_s, height_m),
             Self::Descent(d) => d.advance(dt_s, height_m),
+            Self::Fast(f) => f.advance(dt_s, height_m),
         }
+    }
+}
+
+/// A great circle from `start_dir` along `heading` flown at `speed_m_s` and `height_above_m`
+/// over the terrain for `duration_s` (M4.8 S): the streaming stress run. The height follows the
+/// terrain smoothed over a couple of seconds, so ridges pass under the camera at varying heights.
+pub struct FastFlight {
+    radius_m: f64,
+    start_dir: DVec3,
+    heading: DVec3,
+    speed_m_s: f64,
+    height_above_m: f64,
+    duration_s: f64,
+    time_s: f64,
+    height_m: Option<f64>,
+}
+
+impl FastFlight {
+    pub fn new(
+        radius_m: f64,
+        start_dir: DVec3,
+        heading: DVec3,
+        speed_m_s: f64,
+        height_above_m: f64,
+        duration_s: f64,
+    ) -> Self {
+        let start_dir = start_dir.normalize();
+        let heading =
+            (heading - start_dir * heading.dot(start_dir)).normalize_or(tangent_axes(start_dir).0);
+        Self {
+            radius_m,
+            start_dir,
+            heading,
+            speed_m_s,
+            height_above_m,
+            duration_s,
+            time_s: 0.0,
+            height_m: None,
+        }
+    }
+
+    fn advance(&mut self, dt_s: f64, height_m: impl Fn(DVec3) -> f64) -> (WorldPos, DVec3) {
+        self.time_s = (self.time_s + dt_s).min(self.duration_s);
+        let angle = self.speed_m_s * self.time_s / self.radius_m;
+        let dir = self.start_dir * angle.cos() + self.heading * angle.sin();
+        let travel = self.heading * angle.cos() - self.start_dir * angle.sin();
+        let ground = height_m(dir);
+        let target = ground + self.height_above_m;
+        let height = match self.height_m {
+            None => target,
+            Some(h) => h + (target - h) * (1.0 - (-dt_s / FAST_HEIGHT_SMOOTHING_S).exp()),
+        }
+        .max(ground + FAST_MIN_HEIGHT_SHARE * self.height_above_m);
+        self.height_m = Some(height);
+        let position = dir * (self.radius_m + height);
+        let forward = travel * FAST_PITCH_RAD.cos() + dir * FAST_PITCH_RAD.sin();
+        (WorldPos::body_fixed(position), position + forward * 100.0)
     }
 }
 
@@ -258,6 +327,25 @@ mod tests {
         assert!((highest - 100_000.0).abs() < 1.0, "{highest}");
         let (end, _) = flight.advance(0.05, flat);
         assert!((end.m - ground.m).length() < 1.0e-6);
+    }
+
+    #[test]
+    fn fast_flight_covers_its_distance_at_its_height() {
+        let start = DVec3::new(0.1, 0.9, -0.3);
+        let mut flight = Flight::Fast(FastFlight::new(R, start, DVec3::X, 300.0, 300.0, 10.0));
+        let (first, _) = flight.advance(0.0, flat);
+        let mut last = first;
+        while !flight.done() {
+            let (p, target) = flight.advance(1.0 / 60.0, flat);
+            assert!((p.m.length() - (R + 5.0 + 300.0)).abs() < 1.0e-6);
+            assert!(
+                (target - p.m).dot(p.m) < 0.0,
+                "the view points below the horizon"
+            );
+            last = p;
+        }
+        let arc_m = first.m.normalize().angle_between(last.m.normalize()) * R;
+        assert!((arc_m - 3000.0).abs() < 1.0, "{arc_m}");
     }
 
     #[test]
