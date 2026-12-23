@@ -10,8 +10,13 @@
 // frame at `LightingParams::bloom_intensity`, with no threshold. Values are those of the HDR
 // target (radiance times the pre-exposure).
 //
-// `crates/vx_render/src/post.rs` owns the chain and dispatches both entry points; `BloomLevel`
-// matches `BloomLevelUniform` there (engineering rule 9).
+// The first level's downsample (`downsample_first`) also bins the auto exposure's histogram
+// (`exposure.wgsl`, D41) from the values it stores, so the half resolution level is not read back
+// by a separate pass (M4.7: the histogram pass cost 0.07 to 0.13 ms at 1080p on the Radeon 860M).
+//
+// `crates/vx_render/src/post.rs` owns the chain and dispatches the entry points; `BloomLevel`
+// matches `BloomLevelUniform` there (engineering rule 9), `Exposure` and `PreviousExposure` the
+// structs of the same names in `exposure.wgsl`.
 
 struct BloomLevel {
     // Upsample: weight of the coarser level in the running mean, the number of levels below this
@@ -49,14 +54,10 @@ fn box_weight(c: vec3<f32>, base: f32) -> f32 {
     return base * mix(1.0, 1.0 / (1.0 + dot(c, LUMA)), level.karis);
 }
 
-@compute @workgroup_size(8, 8)
-fn downsample(@builtin(global_invocation_id) id: vec3<u32>) {
-    let size = textureDimensions(destination);
-    if any(id.xy >= size) {
-        return;
-    }
+// The 13 tap downsample of destination texel `id`.
+fn downsample_value(id: vec2<u32>, size: vec2<u32>) -> vec3<f32> {
     let texel = 1.0 / vec2<f32>(textureDimensions(source));
-    let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(size);
+    let uv = (vec2<f32>(id) + 0.5) / vec2<f32>(size);
     // The 13 taps in source texels around the destination texel's centre, each on a texel corner
     // so one bilinear tap averages four texels:
     //   a . b . c
@@ -89,8 +90,111 @@ fn downsample(@builtin(global_invocation_id) id: vec3<u32>) {
     let w3 = box_weight(bottom_left, 0.125);
     let w4 = box_weight(bottom_right, 0.125);
     let sum = centre * w0 + top_left * w1 + top_right * w2 + bottom_left * w3 + bottom_right * w4;
-    let out = sum / (w0 + w1 + w2 + w3 + w4);
-    textureStore(destination, id.xy, vec4<f32>(out, 1.0));
+    return sum / (w0 + w1 + w2 + w3 + w4);
+}
+
+@compute @workgroup_size(8, 8)
+fn downsample(@builtin(global_invocation_id) id: vec3<u32>) {
+    let size = textureDimensions(destination);
+    if any(id.xy >= size) {
+        return;
+    }
+    textureStore(destination, id.xy, vec4<f32>(downsample_value(id.xy, size), 1.0));
+}
+
+struct Exposure {
+    pre: f32,
+    ev: f32,
+    target_ev: f32,
+    histogram: array<atomic<u32>, 256>,
+};
+
+struct PreviousExposure {
+    pre: f32,
+    ev: f32,
+    target_ev: f32,
+    histogram: array<u32, 256>,
+};
+
+// The frame's exposure buffer, whose histogram was cleared before the pass, and the previous
+// frame's, whose `pre` the frame was lit with.
+@group(1) @binding(0) var<storage, read_write> exposure: Exposure;
+@group(1) @binding(1) var<storage, read> previous: PreviousExposure;
+
+// The binning of `exposure.wgsl`, which the tests of post.rs hold equal.
+const BINS: u32 = 256u;
+const LOG2_MIN: f32 = -24.0;
+const LOG2_MAX: f32 = 16.0;
+const NO_BIN: u32 = 0xffffffffu;
+
+fn finite(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+fn bin_of(luminance: f32) -> u32 {
+    if !finite(luminance) || !(luminance >= exp2(LOG2_MIN)) {
+        return 0u;
+    }
+    let t = (log2(luminance) - LOG2_MIN) / (LOG2_MAX - LOG2_MIN);
+    return 1u + u32(clamp(t * f32(BINS - 1u), 0.0, f32(BINS - 2u)));
+}
+
+var<workgroup> first_bins: array<atomic<u32>, 256>;
+var<workgroup> first_keys: array<u32, 64>;
+
+// `downsample` of the first level, binning each stored texel's luminance (the pre-exposure
+// divided out) into the frame's histogram: the histogram `exposure.wgsl` builds from the stored
+// level, bin for bin. Each row of eight texels adds its runs of equal bins to a shared histogram,
+// merged into the frame's once per bin.
+@compute @workgroup_size(8, 8)
+fn downsample_first(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(local_invocation_id) local: vec3<u32>,
+    @builtin(local_invocation_index) index: u32,
+) {
+    for (var b = index; b < BINS; b += 64u) {
+        atomicStore(&first_bins[b], 0u);
+    }
+    let size = textureDimensions(destination);
+    var key = NO_BIN;
+    if all(id.xy < size) {
+        let out = downsample_value(id.xy, size);
+        textureStore(destination, id.xy, vec4<f32>(out, 1.0));
+        // The value as the rgba16float level stores it.
+        let rg = unpack2x16float(pack2x16float(out.rg));
+        let stored = vec3<f32>(rg, unpack2x16float(pack2x16float(vec2<f32>(out.b, 0.0))).x);
+        let pre = select(1.0, previous.pre, finite(previous.pre) && previous.pre > 0.0);
+        key = bin_of(dot(stored, LUMA) / pre);
+    }
+    first_keys[index] = key;
+    workgroupBarrier();
+    if local.x == 0u {
+        var bin = NO_BIN;
+        var count = 0u;
+        for (var x = 0u; x < 8u; x++) {
+            let b = first_keys[local.y * 8u + x];
+            if b != bin {
+                if count > 0u {
+                    atomicAdd(&first_bins[bin], count);
+                }
+                bin = b;
+                count = 0u;
+            }
+            if b != NO_BIN {
+                count += 1u;
+            }
+        }
+        if count > 0u {
+            atomicAdd(&first_bins[bin], count);
+        }
+    }
+    workgroupBarrier();
+    for (var b = index; b < BINS; b += 64u) {
+        let n = atomicLoad(&first_bins[b]);
+        if n > 0u {
+            atomicAdd(&exposure.histogram[b], n);
+        }
+    }
 }
 
 // The 3 x 3 tent (1 2 1, 2 4 2, 1 2 1 over 16) of the coarser level: four bilinear taps half a

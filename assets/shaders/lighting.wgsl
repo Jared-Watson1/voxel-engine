@@ -134,6 +134,21 @@ fn march_view(camera: vec3<f32>, dir: vec3<f32>, t_limit: f32) -> ScatteringResu
     return march_view_towards(camera, dir, t_limit, frame.sun_direction.xyz);
 }
 
+// `march_view_towards` the sun and the light towards `second` in one march
+// (`integrate_scattering_pair`), per unit illuminance of each.
+fn march_view_pair(camera: vec3<f32>, dir: vec3<f32>, t_limit: f32, second: vec3<f32>) -> ScatteringPair {
+    let entry = distance_to_atmosphere(camera, dir);
+    if entry < 0.0 || entry >= t_limit {
+        var none: ScatteringPair;
+        none.sun = vec3<f32>(0.0);
+        none.second = vec3<f32>(0.0);
+        none.transmittance = vec3<f32>(1.0);
+        return none;
+    }
+    let origin = camera + entry * dir;
+    return integrate_scattering_pair(origin, dir, second, t_limit - entry, VIEW_STEPS, entry == 0.0, view_ground_radius());
+}
+
 // The march of `march_view_towards` for both lights at once, the illuminance applied:
 // `integrate_scattering_lights` of atmosphere.wgsl (the sun's march plus the second light's by
 // `second_light_weight`, D43), entering the atmosphere first when the camera is above it.
@@ -960,26 +975,31 @@ fn sky_air(ray: vec3<f32>, camera: vec3<f32>, lut_camera: vec3<f32>, lut_weight:
         let origin_r = length(origin);
         lut_transmittance = transmittance_to_top(origin_r, dot(ray, origin / origin_r));
     }
+    let blend = second_light_weight();
+    let second = atmosphere_frame.second_light.xyz;
+    // Both lights share one march while the second counts (`march_view_pair`).
     var march: ScatteringResult;
     march.luminance = vec3<f32>(0.0);
     march.transmittance = vec3<f32>(1.0);
+    var march_second = vec3<f32>(0.0);
     if march_weight > 0.0 {
-        march = march_view(camera, ray, 1.0e30);
+        if blend > 0.0 {
+            let pair = march_view_pair(camera, ray, 1.0e30, second);
+            march.luminance = pair.sun;
+            march.transmittance = pair.transmittance;
+            march_second = pair.second;
+        } else {
+            march = march_view(camera, ray, 1.0e30);
+        }
     }
 
     var out: SkyAir;
     out.luminance = mix(lut_luminance, march.luminance, march_weight) * e_sun;
     out.transmittance = mix(lut_transmittance, march.transmittance, march_weight);
-    let blend = second_light_weight();
     if blend > 0.0 {
-        let second = atmosphere_frame.second_light.xyz;
         var lut_second = vec3<f32>(0.0);
         if lut_used {
             lut_second = sky_view_lookup(sky_view_lut_second, lut_camera, ray, second, false);
-        }
-        var march_second = vec3<f32>(0.0);
-        if march_weight > 0.0 {
-            march_second = march_view_towards(camera, ray, 1.0e30, second).luminance;
         }
         let second_sky = mix(lut_second, march_second, march_weight) * atmosphere_frame.second_illuminance.rgb;
         out.luminance += second_sky * blend;

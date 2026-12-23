@@ -832,17 +832,119 @@ fn sky_view_lights(lut: texture_2d<f32>, camera: vec3<f32>, dir: vec3<f32>, hits
 
 // In-scattering and transmittance along a view ray from `origin` (inside the atmosphere) for
 // `t_limit` metres, the lights' illuminance applied to the luminance: the sun's march plus the
-// second light's times `second_light_weight` (D43, additive), which doubles the cost only while
-// the weight is above 0. The arguments are those of `integrate_scattering`. The lighting's march
-// of the air path (`march_view_lights`).
+// second light's times `second_light_weight` (D43, additive). The arguments are those of
+// `integrate_scattering`. The lighting's march of the air path (`march_view_lights`) and of the
+// sky (`sky_air`). With the weight at 0 this is the sun's `integrate_scattering` alone, bit for
+// bit; above 0 both lights share one march (`integrate_scattering_pair`), so the second light
+// costs its lookups and not a second march of the medium.
 fn integrate_scattering_lights(origin: vec3<f32>, dir: vec3<f32>, t_limit: f32, steps: f32, quadratic: bool, ground_radius: f32) -> ScatteringResult {
-    var result = integrate_scattering(origin, dir, frame.sun_direction.xyz, t_limit, steps, quadratic, false, true, false, ground_radius);
-    result.luminance *= frame.sun_illuminance.rgb;
     let blend = second_light_weight();
-    if blend > 0.0 {
-        let second = integrate_scattering(origin, dir, atmosphere_frame.second_light.xyz, t_limit, steps, quadratic, false, true, false, ground_radius);
-        result.luminance += second.luminance * atmosphere_frame.second_illuminance.rgb * blend;
+    if blend <= 0.0 {
+        var result = integrate_scattering(origin, dir, frame.sun_direction.xyz, t_limit, steps, quadratic, false, true, false, ground_radius);
+        result.luminance *= frame.sun_illuminance.rgb;
+        return result;
     }
+    let pair = integrate_scattering_pair(origin, dir, atmosphere_frame.second_light.xyz, t_limit, steps, quadratic, ground_radius);
+    var result: ScatteringResult;
+    result.luminance = pair.sun * frame.sun_illuminance.rgb + pair.second * atmosphere_frame.second_illuminance.rgb * blend;
+    result.transmittance = pair.transmittance;
+    result.multi_scat_as_1 = vec3<f32>(0.0);
+    return result;
+}
+
+// The in-scattering per unit illuminance of the sun and of `second` along one march.
+struct ScatteringPair {
+    sun: vec3<f32>,
+    second: vec3<f32>,
+    transmittance: vec3<f32>,
+};
+
+// `integrate_scattering` for the sun and the light towards `second` at once (non uniform phase,
+// multiple scattering, no ground term): the steps, the medium and its transmittance depend only
+// on the ray, so they are sampled once and each light adds its phase, its transmittance to the
+// top and its multiple scattering (M4.7: the second march of the moonlit night measured 1.1 ms
+// at 1,500 km in M4). Each light's sum is the expression `integrate_scattering` accumulates.
+fn integrate_scattering_pair(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    second: vec3<f32>,
+    t_limit: f32,
+    steps: f32,
+    quadratic: bool,
+    ground_radius: f32,
+) -> ScatteringPair {
+    var result: ScatteringPair;
+    result.sun = vec3<f32>(0.0);
+    result.second = vec3<f32>(0.0);
+    result.transmittance = vec3<f32>(1.0);
+
+    let t_bottom = ray_sphere_nearest(origin, dir, ground_radius);
+    var t_top = ray_sphere_nearest(origin, dir, top_radius());
+    if length(origin) >= top_radius() - ground_offset() {
+        t_top = ray_sphere(origin, dir, top_radius()).y;
+    }
+    var t_max = 0.0;
+    if t_bottom < 0.0 {
+        if t_top < 0.0 {
+            return result;
+        }
+        t_max = t_top;
+    } else if t_top > 0.0 {
+        t_max = min(t_top, t_bottom);
+    } else {
+        t_max = t_bottom;
+    }
+    let hits_ground = t_bottom > 0.0 && t_bottom <= t_max && t_bottom <= t_limit;
+    let dense_end = !quadratic && (hits_ground || t_limit < t_max);
+    t_max = min(t_max, t_limit);
+    if t_max <= 0.0 {
+        return result;
+    }
+
+    let sun = frame.sun_direction.xyz;
+    let cos_sun = dot(sun, dir);
+    let phase_r_sun = rayleigh_phase(cos_sun);
+    let phase_m_sun = mie_phase(cos_sun);
+    let cos_second = dot(second, dir);
+    let phase_r_second = rayleigh_phase(cos_second);
+    let phase_m_second = mie_phase(cos_second);
+
+    var throughput = vec3<f32>(1.0);
+    let n = max(steps, 1.0);
+    let count = u32(n);
+    let sample = select(SEGMENT_SAMPLE_OUTSIDE, SEGMENT_SAMPLE, quadratic);
+    for (var i = 0u; i < count; i++) {
+        var t0 = f32(i) / n;
+        var t1 = f32(i + 1u) / n;
+        if quadratic {
+            t0 = t0 * t0;
+            t1 = t1 * t1;
+        } else if dense_end {
+            t0 = 1.0 - (1.0 - t0) * (1.0 - t0);
+            t1 = 1.0 - (1.0 - t1) * (1.0 - t1);
+        }
+        t0 *= t_max;
+        t1 *= t_max;
+        let dt = t1 - t0;
+        let p = origin + (t0 + dt * sample) * dir;
+        let r = length(p);
+        let up = p / r;
+        let medium = sample_medium(r);
+        let sample_transmittance = exp(-medium.extinction * dt);
+        let ext = max(medium.extinction, vec3<f32>(1.0e-12));
+        let mu_sun = dot(sun, up);
+        let s_sun = transmittance_to_top(r, mu_sun) * planet_shadow(r, mu_sun)
+            * (medium.rayleigh * phase_r_sun + medium.mie * phase_m_sun)
+            + multi_scattering(r, mu_sun) * medium.scattering;
+        let mu_second = dot(second, up);
+        let s_second = transmittance_to_top(r, mu_second) * planet_shadow(r, mu_second)
+            * (medium.rayleigh * phase_r_second + medium.mie * phase_m_second)
+            + multi_scattering(r, mu_second) * medium.scattering;
+        result.sun += throughput * ((s_sun - s_sun * sample_transmittance) / ext);
+        result.second += throughput * ((s_second - s_second * sample_transmittance) / ext);
+        throughput *= sample_transmittance;
+    }
+    result.transmittance = throughput;
     return result;
 }
 
