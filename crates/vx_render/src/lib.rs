@@ -73,8 +73,9 @@ pub use capture::CapturedImage;
 pub use cull::frustum_planes;
 pub use post::{ExposureControl, ExposureReadout};
 pub use river::{
-    CarveFade, RIVER_ATTRIBUTE_FORMAT, RIVER_INDEX_POOL_BYTES, RIVER_SPEED_RANGE_M_S,
-    RIVER_VERTEX_POOL_BYTES, RiverMeshHandle, RiverPlacement, RiverStats, RiverVertex,
+    CarveFade, GROUND_LEVEL_BIAS, RIVER_ATTRIBUTE_FORMAT, RIVER_INDEX_POOL_BYTES,
+    RIVER_SPEED_RANGE_M_S, RIVER_VERTEX_POOL_BYTES, RiverMeshHandle, RiverPlacement, RiverStats,
+    RiverVertex,
 };
 pub use shadow::{
     CascadeRender, ElevationMap, RenderPart, SHADOW_FORMAT, ShadowCascade, ShadowLayer,
@@ -1755,7 +1756,7 @@ impl FramePasses {
         // The water reads the river targets only on frames this pass wrote them (a flag in its
         // uniform), so nothing stale shows on frames without corridors.
         self.river
-            .encode_depth(encoder, &self.targets, &mut self.timer, rivers);
+            .encode_depth(device, encoder, &self.targets, &mut self.timer, rivers);
         self.ao
             .encode(device, encoder, &self.targets, &mut self.timer);
         self.shadow.encode_far(device, encoder, &mut self.timer);

@@ -325,7 +325,14 @@ struct VertexOut {
     // chunks of voxels up to `VARIATION_VERTEX_VOXEL_M`; `VARIATION_PER_PIXEL` in coarser chunks,
     // where the fragment stage evaluates the octave (D49).
     @location(7) variation_coarse: f32,
+    // The chunk's ground level code for the G-buffer normal's length (`vx_render::GROUND_LEVEL_BIAS`).
+    @location(8) @interpolate(flat) ground_level_code: f32,
 };
+
+// `vx_render::GROUND_LEVEL_BIAS`: the G-buffer normal is the unit normal times one plus the level
+// code of the chunk's voxel, `round(log2(voxel_size_m)) + GROUND_LEVEL_BIAS` in 1 to 31, which
+// the river pass reads to draw water over ground too coarse to carve its channel (M4.8 W, D52).
+const GROUND_LEVEL_BIAS: f32 = 8.0;
 
 // Largest voxel size whose chunks take the coarse octave per vertex. Linear interpolation of a
 // 300 m wave over a 16 m edge is off by at most (2 pi 16 / 300)^2 / 8 = 1.4 % of the octave,
@@ -366,6 +373,7 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
     );
     out.world_phase_m = local_m + phase_units * VARIATION_PHASE_UNIT_M;
     out.variation_coarse = VARIATION_PER_PIXEL;
+    out.ground_level_code = clamp(round(log2(chunk.voxel_size_m)) + GROUND_LEVEL_BIAS, 1.0, 31.0);
     if chunk.voxel_size_m <= VARIATION_VERTEX_VOXEL_M {
         out.variation_coarse =
             value_noise(out.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
@@ -615,6 +623,6 @@ fn fs_main(in: VertexOut) -> GBuffer {
 
     var out: GBuffer;
     out.albedo = vec4<f32>(rgb, roughness);
-    out.normal = vec4<f32>(normal, 1.0 - openness);
+    out.normal = vec4<f32>(normal * (1.0 + in.ground_level_code), 1.0 - openness);
     return out;
 }

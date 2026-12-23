@@ -872,7 +872,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     shade.surface = vec3<f32>(0.0);
     shade.through = vec3<f32>(1.0);
     if wet {
-        shade = shade_water(ray, hit, t_ground, h_ground);
+        shade = shade_water(coord, ray, hit, t_ground, h_ground);
     }
     // The half resolution lighting's air in front of the terrain (SPLIT_LIGHTING), where found.
     var split_air: AirPath;

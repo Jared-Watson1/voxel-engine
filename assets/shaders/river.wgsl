@@ -22,6 +22,9 @@ struct RiverFrame {
     // x: distance per metre of carve voxel where the far fade starts. y: where it ends. z: the
     // coarsest voxel the octree draws, metres. w: 1 when the fade is on.
     fade: vec4<f32>,
+    // x: levels a valley outlasts its channel in the carve (0 without a fade). y: the bias of
+    // the ground level code in the G-buffer normal (`GROUND_LEVEL_BIAS`). z, w: unused.
+    ground: vec4<f32>,
 };
 
 struct Placement {
@@ -37,6 +40,9 @@ struct Placement {
 
 @group(0) @binding(0) var<uniform> river: RiverFrame;
 @group(0) @binding(1) var<storage, read> placements: array<Placement>;
+// The terrain pass's depth and G-buffer normal (whose length carries the ground's level code).
+@group(1) @binding(0) var ground_depth: texture_depth_2d;
+@group(1) @binding(1) var ground_normal: texture_2d<f32>;
 
 // `RIVER_SPEED_RANGE_M_S` in river.rs.
 const SPEED_RANGE_M_S: f32 = 8.0;
@@ -57,6 +63,21 @@ struct VertexOut {
 
 // Share of the corridor's half width from which the water fades out towards its outer edge.
 const EDGE_FADE_FROM: f32 = 0.7;
+
+// `RIVER_BANK_REACH_M` in water.wgsl: a corridor farther than this behind the terrain neither
+// shows nor marks a bank, so it leaves the pixel to a corridor behind it.
+const BANK_REACH_M: f32 = 30.0;
+// Over ground too coarse to carve the channel (M4.8 W): the ground may stand over the water by
+// this share of its voxel, and lie this many voxels in front of the corridor along the view, and
+// still be taken for the unresolved bed rather than for ground that hides the water.
+const COARSE_RISE_VOXELS: f32 = 0.25;
+const COARSE_REACH_VOXELS: f32 = 2.0;
+// Depth of the water over an unresolved bed: this share of the ground voxel, at most
+// UNRESOLVED_DEPTH_M, so the river reads as a body of water where its bed lies at the water line.
+const UNRESOLVED_DEPTH_VOXELS: f32 = 0.5;
+const UNRESOLVED_DEPTH_M: f32 = 1.5;
+// Shallowest view across the surface the unresolved depth is measured along.
+const GRAZING_COS: f32 = 0.02;
 
 // How much a reach of each class (`vx_worldgen::ReachClass`: cascade, riffle and pool,
 // meandering, braided, waterfall) churns its surface into white water where it runs fast.
@@ -100,10 +121,10 @@ fn vs_main(
     return out;
 }
 
-// Share of the water kept at `distance_m` from the camera for a reach carved down to the voxel
-// `2^carve_level` metres (`CarveFade` in river.rs): 1 while the octree cannot draw the ground
-// coarser than that voxel, 0 from the first distance at which it can draw twice that voxel, which
-// no longer carves the reach.
+// Share of the water kept at `distance_m` from the camera for a reach whose valley is carved down
+// to the voxel `2^carve_level` metres (`CarveFade` in river.rs): 1 while the octree cannot draw
+// the ground coarser than that voxel, 0 from the first distance at which it can draw twice that
+// voxel, which no longer carves the valley.
 fn carve_fade(distance_m: f32, carve_level: u32) -> f32 {
     if river.fade.w < 0.5 {
         return 1.0;
@@ -125,14 +146,63 @@ fn dither(clip: vec2<f32>) -> f32 {
     return (f32(index) + 0.5) / 16.0;
 }
 
+// The voxel exponent (log2 of its size in metres) of the terrain at `coord` from the length of
+// the G-buffer normal, or a level finer than any carve where the pixel holds no terrain level
+// (the vegetation, the sky).
+fn ground_level(coord: vec2<i32>) -> f32 {
+    let code = round(length(textureLoad(ground_normal, coord, 0).xyz) - 1.0);
+    return select(-64.0, code - river.ground.y, code >= 0.5);
+}
+
+struct FragmentOut {
+    @location(0) attributes: u32,
+    @builtin(frag_depth) depth: f32,
+};
+
 // `RIVER_ATTRIBUTE_FORMAT` in river.rs: the velocity companded into two snorm8 (bits 0 to 15),
 // the palette index (16 to 23), the white water weight (24 to 27) and the fade (28 to 31): the
 // far fade times the fade towards the corridor's outer edge.
+//
+// Against the terrain (M4.8 W, D52): where the ground at the pixel is fine enough to carve the
+// channel in full, the depth is the corridor's own and a corridor more than a bank's reach behind
+// the ground is dropped (it would only hide a corridor behind it). Where the ground is coarser
+// (the channel carved in part or not at all at that level, or the octree still refining), its bed
+// lies near the water line or above it: a corridor behind such ground by at most a share of its
+// voxel in height and a few voxels along the view is drawn over it, and the surface is moved
+// towards the camera so the bed lies UNRESOLVED_DEPTH_M under it, which the water reads as depth.
 @fragment
-fn fs_main(in: VertexOut) -> @location(0) u32 {
+fn fs_main(in: VertexOut) -> FragmentOut {
+    // The face normal comes first: derivatives need uniform control flow.
+    let face = cross(dpdx(in.relative_m), dpdy(in.relative_m));
     let carve_level = (in.packed >> 19u) & 15u;
     let d = dither(in.clip.xy);
-    let keep = carve_fade(length(in.relative_m), carve_level) * (1.0 - smoothstep(EDGE_FADE_FROM, 1.0, in.edge));
+    let t = length(in.relative_m);
+    var out: FragmentOut;
+    out.depth = in.clip.z;
+    let coord = vec2<i32>(in.clip.xy);
+    let ground = textureLoad(ground_depth, coord, 0);
+    if ground > 0.0 {
+        // Reverse-Z: distances along one ray go as the inverse of the depth.
+        let t_ground = t * in.clip.z / ground;
+        var resolved = true;
+        let level = ground_level(coord);
+        if level >= f32(carve_level) - river.ground.x {
+            let voxel = exp2(level);
+            let ray = in.relative_m / max(t, 1.0e-6);
+            let cos_view = max(abs(dot(ray, face)) / max(length(face), 1.0e-12), GRAZING_COS);
+            let in_front = t - t_ground;
+            if in_front * cos_view <= COARSE_RISE_VOXELS * voxel && in_front <= COARSE_REACH_VOXELS * voxel {
+                resolved = false;
+                let depth_m = min(UNRESOLVED_DEPTH_VOXELS * voxel, UNRESOLVED_DEPTH_M);
+                let t_surface = max(min(t, t_ground - depth_m / cos_view), 0.5 * min(t, t_ground));
+                out.depth = in.clip.z * t / t_surface;
+            }
+        }
+        if resolved && t - t_ground > BANK_REACH_M {
+            discard;
+        }
+    }
+    let keep = carve_fade(t, carve_level) * (1.0 - smoothstep(EDGE_FADE_FROM, 1.0, in.edge));
     let fade = u32(floor(keep * 15.0 + d));
     if fade == 0u {
         discard;
@@ -143,5 +213,6 @@ fn fs_main(in: VertexOut) -> @location(0) u32 {
     let velocity = pack4x8snorm(vec4<f32>(companded, 0.0, 0.0)) & 0xffffu;
     let whitewater = u32(floor(saturate(in.whitewater) * 15.0 + d));
     let palette = in.packed >> 24u;
-    return velocity | (palette << 16u) | (min(whitewater, 15u) << 24u) | (min(fade, 15u) << 28u);
+    out.attributes = velocity | (palette << 16u) | (min(whitewater, 15u) << 24u) | (min(fade, 15u) << 28u);
+    return out;
 }

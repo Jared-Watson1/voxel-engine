@@ -838,6 +838,9 @@ impl Running {
                             coarsest_voxel_m: (c.voxel_size_m
                                 * f64::from(1u32 << c.lod_levels.saturating_sub(1).min(31)))
                                 as f32,
+                            valley_levels_over_channel: vx_worldgen::valley_levels_over_channel(
+                                w.planet(),
+                            ),
                         }
                     }),
                 },

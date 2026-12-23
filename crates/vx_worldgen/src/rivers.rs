@@ -1138,9 +1138,10 @@ pub struct RiverVertex {
     /// Depth of the water under the vertex in metres (the bed's depth below the surface; zero
     /// where the ground stands above the water).
     pub depth_m: f32,
-    /// Coarsest level of the octree at which the terrain still carves this reach, for a base
-    /// voxel of 1 m (add `log2(base voxel size in metres)` for another base): from a coarser
-    /// level the valley is gone from the ground and the water must fade or sink.
+    /// Coarsest level of the octree at which the terrain still carves this reach's valley, for
+    /// a base voxel of 1 m (add `log2(base voxel size in metres)` for another base): from a
+    /// coarser level the valley is gone from the ground and the water must fade. The channel
+    /// itself is carved [`valley_levels_over_channel`] levels finer (M4.8 W).
     pub carve_level: u8,
     /// What the water carries at the section's upstream river point
     /// ([`PlanetAtlas::river_water_mix`]), for the look of the water body (D57).
@@ -1343,16 +1344,48 @@ fn par_map<T: Sync, U: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> U + 
         .collect()
 }
 
-/// Coarsest level (base voxel 1 m) at which a channel `width_m` wide is still carved: the
-/// carve keeps a feature from two node spacings (`carve_strength`, spacing
-/// `SPACING_MAX_OVER_MEAN * 2^level` m), fully from four. A channel narrower than two spacings of
-/// level 0 (2.17 m) is not carved at all and reads level 0.
-fn carve_level_of(width_m: f64) -> u8 {
+/// Coarsest level (base voxel 1 m) at which a feature `width_m` wide is still carved: the carve
+/// keeps a feature from two node spacings (`carve_strength`, spacing
+/// `SPACING_MAX_OVER_MEAN * 2^level` m), fully from four. A feature narrower than two spacings
+/// of level 0 (2.17 m) is not carved at all and reads level 0.
+fn level_carving(width_m: f64) -> u8 {
     let mut level = 0u8;
     while level < 31 && width_m > 2.0 * SPACING_MAX_OVER_MEAN * f64::from(1u32 << (level + 1)) {
         level += 1;
     }
     level
+}
+
+/// Width in metres of the valley the carve cuts for a river of atlas width `nominal_width_m` at
+/// every node: the floodplain and the band that bridges nothing ([`RiverShape::band_start_m`],
+/// the weight of `Profile::weight` in planet.rs). Nodes that bridge taller ground widen the band
+/// and carve to coarser levels still.
+fn valley_width_m(shape: &RiverShape, nominal_width_m: f64) -> f64 {
+    let (flat_m, band0_m) = shape.band_start_m(nominal_width_m);
+    2.0 * (flat_m + shape.band_m(band0_m, 0.0))
+}
+
+/// Coarsest level (base voxel 1 m) at which the terrain still carves the valley of a river of
+/// atlas width `nominal_width_m` (M4.8 W, D52): the corridor's water lives as long as its valley
+/// is drawn, over ground too coarse to carve the channel itself (the river pass draws it over
+/// that ground, `river.wgsl`). The channel was the measure before M4.8, and the water faded
+/// kilometres before its dry valley.
+fn carve_level_of(shape: &RiverShape, nominal_width_m: f64) -> u8 {
+    level_carving(valley_width_m(shape, nominal_width_m))
+}
+
+/// How many levels the valley of a river outlasts its channel in the carve (D52): the ratio of
+/// the nominal valley's width to the river's does not depend on the width, so the coarsest level
+/// carving the channel is the corridor vertex's [`RiverVertex::carve_level`] less this, or one
+/// more; rounded up, so the channel is never taken as carved where it is not.
+pub fn valley_levels_over_channel(params: &PlanetParams) -> u8 {
+    let shape = RiverShape::new(0, params);
+    let ratio = valley_width_m(&shape, 1.0);
+    let mut levels = 0u8;
+    while levels < 15 && f64::from(1u32 << levels) < ratio {
+        levels += 1;
+    }
+    levels
 }
 
 /// Depth averaged speed in metres per second at `x_across` half widths from the channel's centre
@@ -1403,7 +1436,7 @@ fn section_at(line: &Centreline, x: f64, shape: &RiverShape) -> Section {
         dir,
         tangent,
         class: class as u8,
-        carve_level: carve_level_of(reach.nominal_width_m),
+        carve_level: carve_level_of(shape, reach.nominal_width_m),
         vertices,
         point: 0,
         order: 0,
@@ -1808,5 +1841,61 @@ mod par_map_tests {
             assert_eq!(par_map(&items, threads, f), one);
         }
         assert!(par_map(&[] as &[u64], 7, f).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod carve_level_tests {
+    use super::*;
+
+    /// Share of a feature `width_m` wide kept at `level` (base voxel 1 m), `carve_strength` in
+    /// planet.rs.
+    fn strength(width_m: f64, level: u8) -> f64 {
+        let spacing_m = SPACING_MAX_OVER_MEAN * f64::from(1u32 << level);
+        (width_m / (2.0 * spacing_m) - 1.0).clamp(0.0, 1.0)
+    }
+
+    /// The water of a river keeps to `32 lod_radius_chunks 2^(carve_level + 1)` metres
+    /// (`vx_render::CarveFade`), the first distance the octree may draw voxels of the level after
+    /// the carve level. For rivers 4, 10, 63 and 150 m wide that is no nearer than the first
+    /// distance at which a level no longer carves the valley (the floodplain and its base band,
+    /// the weight of every node on the floodplain), at the defaults and at both ends of the
+    /// valley width factor; the channel itself is carved `valley_levels_over_channel` levels
+    /// finer, or one finer still. Before M4.8 the water faded with the channel.
+    #[test]
+    fn water_fades_no_earlier_than_its_valley() {
+        let lod_radius_chunks = 4.0;
+        let distance_of = |level: u8| 32.0 * lod_radius_chunks * f64::from(1u32 << level);
+        let range = vx_core::TerrainParams::VALLEY_WIDTH_FACTOR_RANGE;
+        for factor in [*range.start(), 8.0, *range.end()] {
+            let mut params = PlanetParams::default();
+            params.terrain.valley_width_factor = factor;
+            let shape = RiverShape::new(1, &params);
+            let over = valley_levels_over_channel(&params);
+            for width in [4.0, 10.0, 63.0, 150.0] {
+                let level = carve_level_of(&shape, width);
+                assert!(level <= 15, "the vertex holds 4 bits: {level}");
+                let valley = valley_width_m(&shape, width);
+                let stops = (0..32u8)
+                    .find(|&l| strength(valley, l) <= 0.0)
+                    .expect("a level that no longer carves");
+                let keep_m = distance_of(level + 1);
+                println!(
+                    "factor {factor}, width {width} m: valley {valley:.0} m, carve level {level}, \
+                     carve stops at level {stops} ({:.0} m), water kept to {keep_m:.0} m",
+                    distance_of(stops)
+                );
+                assert!(strength(valley, level) > 0.0, "carved at its level");
+                assert!(
+                    keep_m >= distance_of(stops),
+                    "{width} m: faded before its valley"
+                );
+                let channel = level_carving(width);
+                assert!(
+                    level >= channel && channel + over >= level && channel + over <= level + 1,
+                    "{width} m: channel level {channel}, valley {level}, {over} levels apart"
+                );
+            }
+        }
     }
 }

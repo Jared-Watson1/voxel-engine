@@ -532,8 +532,10 @@ fn find_water(
             let t = depth_scale / river_depth;
             let h = altitude_along(t, b);
             if river_depth > depth {
-                // Corridors seen from below their own level are not drawn.
-                if t < hit.t && h < h_cam {
+                // The river pass culls corridors seen from beneath (their back faces), so a
+                // corridor here is seen from above whatever its level against the camera's: a
+                // reach upstream of a walker lies over the eye and is still water (M4.8 W).
+                if t < hit.t {
                     hit.t = t;
                     hit.level = h;
                     hit.river = true;
@@ -640,12 +642,63 @@ struct WaterShade {
     through: vec3<f32>,
 };
 
-// Shades the surface `hit` along the unit view `ray` over the terrain hit `t_ground` along it at
-// `h_ground` above the mean radius (FAR for none). The surface receives the shadow light's
-// visibility (D37, D42).
-fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> WaterShade {
+// The camera relative point of the river depth target at `coord`, w 0 where no corridor is drawn
+// there or the pixel lies off the target.
+fn river_point(coord: vec2<i32>) -> vec4<f32> {
+    let size = vec2<i32>(textureDimensions(river_depth_tex));
+    if any(coord < vec2<i32>(0)) || any(coord >= size) {
+        return vec4<f32>(0.0);
+    }
+    let d = textureLoad(river_depth_tex, coord, 0);
+    if d <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let uv = (vec2<f32>(coord) + 0.5) / frame.params.xy;
+    return vec4<f32>(unproject(vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0), d), 1.0);
+}
+
+// The step from `centre` to the nearer of the corridor points one pixel to either side along
+// `axis`, signed as the step to the positive side; zero where neither side holds a corridor.
+fn river_step(coord: vec2<i32>, axis: vec2<i32>, centre: vec3<f32>) -> vec3<f32> {
+    let a = river_point(coord + axis);
+    let b = river_point(coord - axis);
+    let da = select(FAR, length(a.xyz - centre), a.w > 0.0);
+    let db = select(FAR, length(b.xyz - centre), b.w > 0.0);
+    if min(da, db) >= FAR {
+        return vec3<f32>(0.0);
+    }
+    return select(centre - b.xyz, a.xyz - centre, da <= db);
+}
+
+// Unit normal of the corridor surface at the pixel `coord` (camera relative point `centre`) from
+// its neighbours in the river depth target, on the side of `up`; `up` where the neighbours do not
+// span the surface. A reach is not level: seen up its slope from under its level (a walker looking
+// upstream) the ray meets the surface from above although it rises against the radial up, and the
+// depth, the Fresnel term and the waves need the surface's own normal (M4.8 W). The nearer
+// neighbour on each axis keeps the normal off another corridor behind the silhouette.
+fn river_surface_normal(coord: vec2<i32>, centre: vec3<f32>, up: vec3<f32>) -> vec3<f32> {
+    let n = cross(river_step(coord, vec2<i32>(1, 0), centre), river_step(coord, vec2<i32>(0, 1), centre));
+    let l = length(n);
+    if l <= 1.0e-12 {
+        return up;
+    }
+    let s = n / l;
+    let facing = select(s, -s, dot(s, up) < 0.0);
+    // A slope steeper than a waterfall's face is a fold at a silhouette, not the surface.
+    return select(up, facing, dot(facing, up) > 0.2);
+}
+
+// Shades the surface `hit` along the unit view `ray` through the pixel `coord` over the terrain
+// hit `t_ground` along it at `h_ground` above the mean radius (FAR for none). The surface
+// receives the shadow light's visibility (D37, D42).
+fn shade_water(coord: vec2<i32>, ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> WaterShade {
     let p = frame.camera.xyz + hit.t * ray;
-    let up = normalize(p);
+    let radial = normalize(p);
+    // A river's surface follows its reach's slope; the sea and the lakes are level.
+    var up = radial;
+    if hit.river {
+        up = river_surface_normal(coord, hit.t * ray, radial);
+    }
     let sun = frame.sun_direction.xyz;
 
     // The wave normal first, before the light terms are live. A river's velocity is stored along
@@ -669,7 +722,7 @@ fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> W
     let slope = wave.xyz - up * dot(wave.xyz, up);
     let n = normalize(up - slope);
 
-    var light = surface_light(bottom_radius() + max(hit.level, ground_offset()), up);
+    var light = surface_light(bottom_radius() + max(hit.level, ground_offset()), radial);
     // The shadow light's visibility, which both lights take, as on the terrain.
     let visibility = sun_visibility(hit.t * ray, up, hit.t);
     light.sun *= visibility;
@@ -679,14 +732,16 @@ fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> W
     var depth_m = DEEP_M;
     if t_ground < FAR {
         path = max(t_ground - hit.t, 0.0);
-        depth_m = max(hit.level - h_ground, 0.0);
+        // Level water: the ground's depth under the level. A river: the path's depth under its
+        // sloping surface, which the levels miss where the ray climbs the reach.
+        depth_m = select(max(hit.level - h_ground, 0.0), path * cos_incidence, hit.river);
     }
     let v = -ray;
     let fresnel = schlick(dot(n, v));
     var reflected = reflect(ray, n);
-    let rise = dot(reflected, up);
+    let rise = dot(reflected, radial);
     if rise < 0.01 {
-        reflected = normalize(reflected + up * (0.01 - rise));
+        reflected = normalize(reflected + radial * (0.01 - rise));
     }
     var surface = fresnel * sky_reflection(reflected, light, fresnel);
     let sun_n = dot(n, sun);
@@ -703,7 +758,7 @@ fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> W
     let body = body_of(hit);
     let bottom = exp(-body.absorption_shallow * path);
     let own = vec3<f32>(1.0) - exp(-body.absorption_deep * path);
-    surface += (1.0 - fresnel) * lambert(body.scattering, up, up, light) * own;
+    surface += (1.0 - fresnel) * lambert(body.scattering, radial, radial, light) * own;
 
     // Foam. The sea and the lakes: a solid line along the shore where the water is shallow, its
     // soft outer edge wandering a little with the waves, gone by the foam depth. Rivers: white
@@ -716,7 +771,7 @@ fn shade_water(ray: vec3<f32>, hit: WaterHit, t_ground: f32, h_ground: f32) -> W
         foam = 1.0 - smoothstep(0.4, 0.85, depth_m / foam_depth + 0.12 * wave.w);
     }
     if foam > 0.0 {
-        surface = mix(surface, lambert(water.foam.rgb, n, up, light), foam);
+        surface = mix(surface, lambert(water.foam.rgb, n, radial, light), foam);
     }
 
     var out: WaterShade;

@@ -683,6 +683,7 @@ fn the_far_fade_removes_water_above_the_carve_level() {
         Some(crate::CarveFade {
             lod_radius_chunks: 0.05,
             coarsest_voxel_m,
+            valley_levels_over_channel: 0,
         })
     };
     let level = |carve_level: u8| StripWater {
@@ -1527,4 +1528,340 @@ fn lighting_cost_breakdown() {
             );
         }
     }
+}
+
+/// A corridor of `width_m` whose surface lies at `y(d)` metres above the camera at `d` metres
+/// ahead (along -z), from `d0_m` to `d1_m` in `pieces` pieces, of still water that never fades,
+/// counter clockwise seen from above as the river builder winds it.
+fn sloped_corridor(
+    width_m: f32,
+    d0_m: f32,
+    d1_m: f32,
+    pieces: u32,
+    y: impl Fn(f32) -> f32,
+) -> (Vec<crate::RiverVertex>, Vec<u32>) {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for k in 0..=pieces {
+        let d = d0_m + (d1_m - d0_m) * k as f32 / pieces as f32;
+        for x in [-0.5 * width_m, 0.5 * width_m] {
+            vertices.push(crate::RiverVertex::new(
+                [x, y(d), -d],
+                [0.0, 0.0],
+                2,
+                15,
+                false,
+                0,
+            ));
+        }
+    }
+    for k in 0..pieces {
+        let a = 2 * k;
+        indices.extend_from_slice(&[a, a + 1, a + 3, a, a + 3, a + 2]);
+    }
+    (vertices, indices)
+}
+
+/// Pixel box `(x0, y0, x1, y1)` (inclusive) that the camera relative points project into.
+fn screen_box(
+    frame: &FrameInput,
+    width: u32,
+    height: u32,
+    points: &[Vec3],
+) -> (u32, u32, u32, u32) {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for p in points {
+        let c = frame.view_proj * p.extend(1.0);
+        let ndc = c.truncate() / c.w;
+        let x = ((0.5 * ndc.x + 0.5) * width as f32) as u32;
+        let y = ((0.5 - 0.5 * ndc.y) * height as f32) as u32;
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    (x0, y0, x1.min(width - 1), y1.min(height - 1))
+}
+
+/// Writes `image` as `water-<name>.ppm` into `$VX_PREVIEW_DIR` when it is set.
+fn dump(s: &Scene, image: &[[u8; 3]], name: &str) {
+    let Ok(dir) = std::env::var("VX_PREVIEW_DIR") else {
+        return;
+    };
+    let mut ppm = format!("P6\n{} {}\n255\n", s.width, s.height).into_bytes();
+    for px in image {
+        ppm.extend_from_slice(px);
+    }
+    let path = std::path::Path::new(&dir).join(format!("water-{name}.ppm"));
+    std::fs::write(&path, ppm).expect("write preview");
+}
+
+/// Share of the pixels in `b` where `wet` differs from `dry` by over 30 summed over the
+/// channels: water seen steeply through its own body reads dark blue green rather than blue.
+fn changed_in(s: &Scene, wet: &[[u8; 3]], dry: &[[u8; 3]], b: (u32, u32, u32, u32)) -> f32 {
+    let mut hits = 0;
+    let mut all = 0;
+    for y in b.1..=b.3 {
+        for x in b.0..=b.2 {
+            let (w, d) = (s.pixel(wet, x, y), s.pixel(dry, x, y));
+            let diff: i32 = (0..3)
+                .map(|c| (i32::from(w[c]) - i32::from(d[c])).abs())
+                .sum();
+            all += 1;
+            hits += u32::from(diff > 30);
+        }
+    }
+    hits as f32 / all.max(1) as f32
+}
+
+/// Share of the pixels in `b` that `test` accepts.
+fn share_in(
+    s: &Scene,
+    image: &[[u8; 3]],
+    b: (u32, u32, u32, u32),
+    test: fn([u8; 3]) -> bool,
+) -> f32 {
+    let mut hits = 0;
+    let mut all = 0;
+    for y in b.1..=b.3 {
+        for x in b.0..=b.2 {
+            all += 1;
+            hits += u32::from(test(s.pixel(image, x, y)));
+        }
+    }
+    hits as f32 / all.max(1) as f32
+}
+
+/// The camera stands on a bank 5 m over the water at its feet and looks up a steep reach (a
+/// rise of 10 %), whose surface 100 m ahead lies 5 m above the camera (D52, M4.8 W). The ray
+/// meets the surface from above, so the water is drawn although its level is over the camera's;
+/// before M4.8 the water rejected every corridor above the camera's altitude, which hid the
+/// reaches upstream of a walker.
+#[test]
+fn river_seen_from_below_its_level_is_drawn() {
+    let Some(mut s) = Scene::new(480, 288) else {
+        eprintln!("no GPU adapter available, skipping river_seen_from_below_its_level_is_drawn");
+        return;
+    };
+    let surface = |d: f32| -5.0 + 0.1 * d;
+    // Ground 2 m under the surface everywhere ahead, a plane rising with the reach.
+    s.terrain(
+        Vec3::new(-100.0, 0.0, -200.0),
+        200.0,
+        4,
+        |_, z| surface(200.0 - z) - 2.0,
+        |_| BROWN,
+    );
+    s.set_level_map(8, |_, _, _| f32::MIN);
+    let frame = enabled(&frame_input(
+        RADIUS_M,
+        2.0,
+        Vec3::new(0.0, 0.7, 0.7),
+        Vec3::new(0.0, 0.0, -1.0),
+        s.width,
+        s.height,
+    ));
+    s.render(&frame, 3);
+    let dry = s.read_display();
+    let (vertices, indices) = sloped_corridor(30.0, 20.0, 160.0, 14, surface);
+    s.passes
+        .river
+        .upload_mesh(
+            &s.device,
+            &s.queue,
+            &vertices,
+            &indices,
+            placed(Vec3::ZERO, 200.0, true),
+        )
+        .expect("corridor");
+    s.render(&frame, 3);
+    let wet = s.read_display();
+    dump(&s, &dry, "upstream-dry");
+    dump(&s, &wet, "upstream");
+    let at = |d: f32, x: f32| Vec3::new(x, surface(d), -d);
+    let b = screen_box(
+        &frame,
+        s.width,
+        s.height,
+        &[
+            at(80.0, -9.0),
+            at(80.0, 9.0),
+            at(120.0, -9.0),
+            at(120.0, 9.0),
+        ],
+    );
+    assert!(b.0 < b.2 && b.1 < b.3, "the box is on screen: {b:?}");
+    assert!(
+        share_in(&s, &dry, b, red_over_blue) > 0.9,
+        "the dry ground fills the box {b:?}"
+    );
+    let share = share_in(&s, &wet, b, blue_over_red);
+    assert!(
+        share > 0.9,
+        "water covers {:.0} % of the corridor's box {b:?}",
+        100.0 * share
+    );
+}
+
+/// A corridor seen from beneath (a reach above the camera, its underside towards the eye) does
+/// not take the pixel from a reach behind it that is seen from above: the steep reach of a fall
+/// beyond keeps its water (D52, M4.8 W). Before M4.8 the nearer corridor held the river depth
+/// target, was then rejected, and the reach behind it was lost.
+#[test]
+fn a_lower_reach_behind_a_higher_one_keeps_its_pixels() {
+    let Some(mut s) = Scene::new(320, 192) else {
+        eprintln!("no GPU adapter available, skipping a_lower_reach_behind_a_higher_one");
+        return;
+    };
+    // The fall: a reach rising 45 degrees from 4 m above the camera at 40 m ahead.
+    let fall = |d: f32| 4.0 + (d - 40.0);
+    s.terrain(
+        Vec3::new(-50.0, 0.0, -100.0),
+        100.0,
+        8,
+        |_, z| {
+            let d = 100.0 - z;
+            if d < 40.0 { 0.0 } else { fall(d) - 2.0 }
+        },
+        |_| BROWN,
+    );
+    s.set_level_map(8, |_, _, _| f32::MIN);
+    let frame = enabled(&frame_input(
+        RADIUS_M,
+        2.0,
+        Vec3::new(0.0, 0.7, 0.7),
+        Vec3::new(0.0, 0.35, -1.0),
+        s.width,
+        s.height,
+    ));
+    s.render(&frame, 3);
+    let dry = s.read_display();
+    let (fall_vertices, fall_indices) = sloped_corridor(30.0, 40.0, 70.0, 6, fall);
+    s.passes
+        .river
+        .upload_mesh(
+            &s.device,
+            &s.queue,
+            &fall_vertices,
+            &fall_indices,
+            placed(Vec3::ZERO, 100.0, true),
+        )
+        .expect("fall");
+    s.render(&frame, 3);
+    let alone = s.read_display();
+    dump(&s, &alone, "fall-alone");
+    let at = |d: f32, x: f32| Vec3::new(x, fall(d), -d);
+    let b = screen_box(
+        &frame,
+        s.width,
+        s.height,
+        &[at(50.0, -8.0), at(50.0, 8.0), at(60.0, -8.0), at(60.0, 8.0)],
+    );
+    assert!(b.0 < b.2 && b.1 < b.3, "the box is on screen: {b:?}");
+    let share_alone = changed_in(&s, &alone, &dry, b);
+    // A flat reach 3 m over the camera from 5 to 40 m ahead, wide, seen from beneath, in front.
+    let (over_vertices, over_indices) = sloped_corridor(60.0, 5.0, 40.0, 4, |_| 3.0);
+    s.passes
+        .river
+        .upload_mesh(
+            &s.device,
+            &s.queue,
+            &over_vertices,
+            &over_indices,
+            placed(Vec3::ZERO, 100.0, true),
+        )
+        .expect("reach overhead");
+    s.render(&frame, 3);
+    let both = s.read_display();
+    let share_both = changed_in(&s, &both, &dry, b);
+    let moved = changed_in(&s, &both, &alone, b);
+    assert!(
+        share_alone > 0.9 && share_both > 0.9,
+        "the fall's water covers {:.0} % of its box {b:?} alone and {:.0} % behind the reach overhead",
+        100.0 * share_alone,
+        100.0 * share_both
+    );
+    assert!(
+        moved < 0.02,
+        "the reach overhead changes {:.0} % of the fall's pixels",
+        100.0 * moved
+    );
+}
+
+/// Share of the pixels of the corridor's middle (the 8 m by 30 m strip 3 m under the camera of
+/// [`shore_frame`], its valley carved to level 7 and its channel to level 4) that water changes,
+/// over flat ground standing `rise_m` over the water on a chunk of `ground_voxel_m` voxels.
+fn water_over_ground(rise_m: f32, ground_voxel_m: f32) -> Option<f32> {
+    use crate::river::tests::{STILL, StripWater};
+    let mut s = Scene::new(160, 96)?;
+    let size_m = 32.0 * ground_voxel_m;
+    s.flat(
+        Vec3::new(-0.5 * size_m, -3.0 + rise_m, -size_m + 2.0),
+        size_m,
+        BROWN,
+    );
+    s.set_level_map(8, |_, _, _| f32::MIN);
+    let mut frame = enabled(&shore_frame(RADIUS_M, s.width, s.height));
+    // Far fade distances beyond the scene, so only the ground decides.
+    frame.water.carve_fade = Some(crate::CarveFade {
+        lod_radius_chunks: 1000.0,
+        coarsest_voxel_m: 8192.0,
+        valley_levels_over_channel: 3,
+    });
+    s.render(&frame, 3);
+    let dry = s.read_display();
+    let water = StripWater {
+        carve_level: 7,
+        ..STILL
+    };
+    let (vertices, indices) = crate::river::tests::strip_of(8.0, 30.0, 6, water);
+    s.passes
+        .river
+        .upload_mesh(
+            &s.device,
+            &s.queue,
+            &vertices,
+            &indices,
+            placed(Vec3::new(0.0, -3.0, -1.0), 30.0, true),
+        )
+        .expect("corridor");
+    s.render(&frame, 3);
+    let wet = s.read_display();
+    dump(&s, &wet, &format!("coarse-{rise_m}-{ground_voxel_m}"));
+    let at = |z: f32, x: f32| Vec3::new(x, -3.0, -z);
+    let b = screen_box(
+        &frame,
+        s.width,
+        s.height,
+        &[at(6.0, -2.5), at(6.0, 2.5), at(20.0, -2.5), at(20.0, 2.5)],
+    );
+    Some(changed_in(&s, &wet, &dry, b))
+}
+
+/// Ground too coarse to carve a river's channel (D52, M4.8 W): a chunk of 64 m voxels (level 6)
+/// under a reach whose channel is carved only to level 4 holds its bed at the water line or
+/// above it. The water is drawn over that ground, with its bed at the level and with the ground
+/// a metre over the water, as it would be once the octree refines; ground of 1 m voxels, which
+/// carves the channel, still hides a corridor a metre under it (a bank).
+#[test]
+fn water_shows_over_ground_too_coarse_to_carve_its_channel() {
+    let Some(level) = water_over_ground(0.0, 64.0) else {
+        eprintln!("no GPU adapter available, skipping water_shows_over_ground_too_coarse");
+        return;
+    };
+    let Some(over) = water_over_ground(1.0, 64.0) else {
+        return;
+    };
+    let Some(fine) = water_over_ground(1.0, 1.0) else {
+        return;
+    };
+    println!(
+        "water over coarse ground at the level {:.2}, a metre over it {:.2}, fine ground a metre over it {:.2}",
+        level, over, fine
+    );
+    assert!(
+        level > 0.85 && over > 0.85,
+        "the coarse ground covers the water"
+    );
+    assert!(fine < 0.05, "a fine bank hides the corridor under it");
 }

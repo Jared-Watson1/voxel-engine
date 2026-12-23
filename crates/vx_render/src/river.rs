@@ -9,8 +9,10 @@
 //! caller culls on the CPU and sets [`RiverPlacement::visible`]. The pass issues one
 //! `draw_indexed` per visible mesh with the slot as its first instance, which the vertex shader
 //! reads through `@builtin(instance_index)`, and forms `(local + offset) - camera_offset` in f32
-//! as the terrain shader does (D4). Faces are not culled: a corridor is flat and its winding is
-//! the river builder's; the water ignores corridors seen from below their own level.
+//! as the terrain shader does (D4). Back faces are culled: the river builder winds corridors
+//! counter clockwise seen from above, so a corridor seen from beneath (the eye under its surface)
+//! draws nothing and leaves the pixel to a corridor behind it, while a reach above the eye seen
+//! from above (upstream of a walker) is drawn (M4.8 W).
 //!
 //! The fragment stage writes [`RIVER_ATTRIBUTE_FORMAT`] per pixel: the velocity along the
 //! camera's tangent axes, the look palette index, the white water weight of the reach class and
@@ -155,10 +157,11 @@ pub struct RiverPlacement {
 /// What the far fade of the river water needs from the terrain octree (D20, D52): a leaf of
 /// level `L` (voxel `v 2^L`) is drawn only where the camera is at least `lod_radius_chunks`
 /// extents of 32 voxels from its box, so at a distance `d` the ground is never coarser than the
-/// voxel `d / (32 lod_radius_chunks)`. A reach carved down to the voxel `2^carve_level` metres
-/// keeps its water to `32 lod_radius_chunks 2^carve_level` metres and loses it by twice that, the
-/// first distance at which a voxel of `2^(carve_level + 1)` metres can be drawn. Independent of
-/// the base voxel size.
+/// voxel `d / (32 lod_radius_chunks)`. A reach whose valley is carved down to the voxel
+/// `2^carve_level` metres ([`RiverVertex::carve_level`]) keeps its water to
+/// `32 lod_radius_chunks 2^carve_level` metres and loses it by twice that, the first distance at
+/// which a voxel of `2^(carve_level + 1)` metres can be drawn. Independent of the base voxel
+/// size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CarveFade {
     /// `WorldConfig::lod_radius_chunks`.
@@ -166,7 +169,22 @@ pub struct CarveFade {
     /// The voxel of the octree's top level in metres (`voxel_size_m * 2^(lod_levels - 1)`): a
     /// reach whose carve survives every drawn voxel never fades.
     pub coarsest_voxel_m: f32,
+    /// How many levels a river's valley outlasts its channel in the carve
+    /// (`vx_worldgen::valley_levels_over_channel`): ground of the voxel
+    /// `2^(carve_level - valley_levels_over_channel)` metres or coarser does not carve the channel
+    /// in full, and the river pass draws the water over it ([`GROUND_LEVEL_BIAS`], M4.8 W).
+    pub valley_levels_over_channel: u8,
 }
+
+/// The terrain's level code in the G-buffer normal (M4.8 W, D52): the terrain pass writes the
+/// unit normal times `1 + code`, `code` = `round(log2(voxel_size_m)) + GROUND_LEVEL_BIAS` of the
+/// chunk the pixel lies on (1 to 31), and the vegetation writes unit normals (code 0, no ground
+/// level). Every reader of the normal normalises it; the river pass decodes the ground voxel at a
+/// pixel as `2^(round(|n| - 1) - GROUND_LEVEL_BIAS)` metres, and draws a corridor over ground
+/// too coarse to carve its channel (the bed would lie at the water line) or still coarse while
+/// the octree refines (the valley not carved at all), within a tolerance of a share of that
+/// voxel.
+pub const GROUND_LEVEL_BIAS: f32 = 8.0;
 
 /// A river mesh resident in the river pools, from [`crate::Renderer::upload_river_mesh`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -202,11 +220,15 @@ pub(crate) struct RiverFrameUniform {
     /// (`32 lod_radius_chunks`). y: where it ends (twice x). z: the coarsest voxel the octree
     /// draws, metres. w: 1 when the fade is on ([`CarveFade`] given).
     pub fade: [f32; 4],
+    /// x: levels the valley outlasts the channel ([`CarveFade::valley_levels_over_channel`], 0
+    /// without a fade). y: [`GROUND_LEVEL_BIAS`]. z, w: unused.
+    pub ground: [f32; 4],
 }
 
-const _: () = assert!(size_of::<RiverFrameUniform>() == 128);
+const _: () = assert!(size_of::<RiverFrameUniform>() == 144);
 const _: () = assert!(std::mem::offset_of!(RiverFrameUniform, camera_offset_m) == 64);
 const _: () = assert!(std::mem::offset_of!(RiverFrameUniform, fade) == 112);
+const _: () = assert!(std::mem::offset_of!(RiverFrameUniform, ground) == 128);
 
 /// One placement slot, matching `struct Placement` in `assets/shaders/river.wgsl`.
 #[repr(C)]
@@ -297,6 +319,8 @@ pub(crate) struct RiverPass {
     uniform: wgpu::Buffer,
     layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
+    /// The terrain depth and G-buffer normal (group 1).
+    ground_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
     drawn_last_frame: usize,
@@ -339,9 +363,26 @@ impl RiverPass {
             ],
         });
         let bind_group = create_bind_group(device, &layout, &uniform, &placement_buffer);
+        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let ground_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("river ground"),
+            entries: &[
+                texture(0, wgpu::TextureSampleType::Depth),
+                texture(1, wgpu::TextureSampleType::Float { filterable: false }),
+            ],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("river depth"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&ground_layout)],
             immediate_size: 0,
         });
         let pipeline = build_pipeline(device, &pipeline_layout, RIVER_WGSL)
@@ -359,6 +400,7 @@ impl RiverPass {
             uniform,
             layout,
             bind_group,
+            ground_layout,
             pipeline_layout,
             pipeline,
             drawn_last_frame: 0,
@@ -551,12 +593,17 @@ impl RiverPass {
             let start = 32.0 * f.lod_radius_chunks;
             [start, 2.0 * start, f.coarsest_voxel_m, 1.0]
         });
+        let over = frame
+            .water
+            .carve_fade
+            .map_or(0.0, |f| f32::from(f.valley_levels_over_channel));
         let uniform = RiverFrameUniform {
             view_proj: frame.view_proj.to_cols_array_2d(),
             camera_offset_m: frame.camera_offset_m.extend(0.0).to_array(),
             camera_east: east.extend(0.0).to_array(),
             camera_north: north.extend(0.0).to_array(),
             fade,
+            ground: [over, GROUND_LEVEL_BIAS, 0.0, 0.0],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
     }
@@ -566,6 +613,7 @@ impl RiverPass {
     /// written.
     pub(crate) fn encode_depth(
         &mut self,
+        device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         targets: &FrameTargets,
         timer: &mut GpuTimer,
@@ -580,6 +628,22 @@ impl RiverPass {
             return false;
         };
         profiling::scope!("river depth pass");
+        // The terrain's depth and G-buffer normal, which the corridors are tested against
+        // (M4.8 W); the targets change with the surface size, so the group is made per frame.
+        let ground = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("river ground"),
+            layout: &self.ground_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&targets.depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&targets.normal),
+                },
+            ],
+        });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("river depth"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -605,6 +669,7 @@ impl RiverPass {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_bind_group(1, &ground, &[]);
         pass.set_vertex_buffer(0, pools.vertex.slice(..));
         pass.set_index_buffer(pools.index.slice(..), wgpu::IndexFormat::Uint32);
         let mut drawn = 0;
@@ -700,9 +765,13 @@ fn build_pipeline(
                 ],
             })],
         },
+        // The river builder winds every corridor counter clockwise seen from above
+        // (`vx_worldgen::RiverTile::indices`), so a back face is a surface seen from beneath:
+        // culled, it neither draws nor takes the pixel from a corridor behind it (M4.8 W, D52).
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
-            cull_mode: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
             ..Default::default()
         },
         depth_stencil: Some(wgpu::DepthStencilState {
@@ -751,6 +820,7 @@ pub(crate) mod tests {
                 std::mem::offset_of!(RiverFrameUniform, camera_east),
                 std::mem::offset_of!(RiverFrameUniform, camera_north),
                 std::mem::offset_of!(RiverFrameUniform, fade),
+                std::mem::offset_of!(RiverFrameUniform, ground),
             ]
             .map(|o| o as u32)
         );
@@ -1017,7 +1087,7 @@ pub(crate) mod tests {
         assert_eq!(handle.0, 1);
         pass.prepare_frame(&device, &queue, &frame);
         let mut encoder = device.create_command_encoder(&Default::default());
-        assert!(pass.encode_depth(&mut encoder, &targets, &mut timer, true));
+        assert!(pass.encode_depth(&device, &mut encoder, &targets, &mut timer, true));
         queue.submit([encoder.finish()]);
         assert_eq!(pass.stats().drawn_last_frame, 1);
 
