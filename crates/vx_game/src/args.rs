@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
-use vx_core::QualityPreset;
+use vx_core::{AdapterKind, QualityPreset};
 
 /// Command line options. Every scale value still comes from the config files; the overrides
 /// below replace single fields for one run and are validated against the same ranges.
@@ -191,6 +191,23 @@ impl Args {
             || self.flight_km.is_some()
             || self.descent
             || self.walk_test
+    }
+
+    /// The preset used when neither `--quality` nor `world.ron` names one (M4.7), with the
+    /// reason for the log: `High` for an automated run, whose figures the budgets and the gates
+    /// refer to (D46), else the adapter's [`QualityPreset::for_adapter`].
+    pub fn fallback_quality(&self, adapter: AdapterKind) -> (QualityPreset, &'static str) {
+        if self.automated() {
+            (
+                QualityPreset::High,
+                "automated runs measure at the preset of the budgets",
+            )
+        } else {
+            (
+                QualityPreset::for_adapter(adapter),
+                "the automatic choice for the adapter",
+            )
+        }
     }
 
     pub fn parse(mut it: impl Iterator<Item = String>) -> anyhow::Result<Option<Self>> {
@@ -409,6 +426,54 @@ mod tests {
         // The last --size wins (the bench script passes one before the run's own).
         let size = parse("--size 1920x1080 --size 2880x1920").unwrap().unwrap();
         assert_eq!((size.width, size.height), (2880, 1920));
+    }
+
+    /// Automated runs measure at High unless a preset is named (M4.7, D46); interactive runs keep
+    /// the adapter's choice.
+    #[test]
+    fn automated_runs_fall_back_to_high_and_interactive_runs_to_the_adapter() {
+        for flags in [
+            "--descent",
+            "--walk-test",
+            "--flight-km 2",
+            "--bench-seconds 30 --edit-test",
+            "--bench-seconds 10",
+            "--screenshot a.png",
+            "--river-walk",
+        ] {
+            let a = parse(flags).unwrap().unwrap();
+            for kind in [
+                AdapterKind::Integrated,
+                AdapterKind::Software,
+                AdapterKind::Discrete,
+            ] {
+                assert_eq!(a.fallback_quality(kind).0, QualityPreset::High, "{flags}");
+            }
+        }
+        let interactive = parse("").unwrap().unwrap();
+        for kind in [
+            AdapterKind::Integrated,
+            AdapterKind::Software,
+            AdapterKind::Discrete,
+        ] {
+            assert_eq!(
+                interactive.fallback_quality(kind).0,
+                QualityPreset::for_adapter(kind)
+            );
+        }
+        // A named preset, on the command line or in the file, wins over the fallback.
+        let descent = parse("--descent --quality low").unwrap().unwrap();
+        let fallback = descent.fallback_quality(AdapterKind::Integrated).0;
+        let config =
+            vx_core::WorldConfig::from_ron_str_with_quality("(quality: Medium)", None, fallback)
+                .unwrap();
+        assert_eq!(config.quality, Some(QualityPreset::Medium));
+        let config =
+            vx_core::WorldConfig::from_ron_str_with_quality("()", descent.quality, fallback)
+                .unwrap();
+        assert_eq!(config.quality, Some(QualityPreset::Low));
+        let config = vx_core::WorldConfig::from_ron_str_with_quality("()", None, fallback).unwrap();
+        assert_eq!(config.quality, Some(QualityPreset::High));
     }
 
     #[test]

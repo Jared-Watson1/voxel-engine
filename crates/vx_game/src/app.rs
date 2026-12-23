@@ -36,7 +36,7 @@ use crate::hud::{self, HudData, HudWaypoint};
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
-use crate::resolution::DynamicResolution;
+use crate::resolution::{DynamicResolution, FrameGpuTime, ResolutionState};
 use crate::river_walk::RiverWalk;
 use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
 use crate::shadows::{ShadowBench, Shadows};
@@ -289,8 +289,8 @@ struct Running {
     /// The sun's shadow cascades between frames (D37).
     shadows: Shadows,
     shadow_bench: ShadowBench,
-    /// The preset chosen from the adapter, used when neither `world.ron` nor `--quality` names
-    /// one (M4.7).
+    /// The preset used when neither `world.ron` nor `--quality` names one (M4.7): High for an
+    /// automated run, else the adapter's ([`Args::fallback_quality`]).
     automatic_quality: QualityPreset,
     /// Dynamic resolution, when `display.dynamic_resolution` is on (M4.7).
     dynamic_resolution: Option<DynamicResolution>,
@@ -459,9 +459,10 @@ impl Running {
         )?;
         renderer.set_ao_enabled(!args.no_ao);
         renderer.set_vegetation_enabled(!args.no_vegetation);
-        let automatic_quality = QualityPreset::for_adapter(renderer.info().adapter_kind);
+        let (automatic_quality, reason) = args.fallback_quality(renderer.info().adapter_kind);
         tracing::info!(
-            "automatic quality preset {automatic_quality} for the {} adapter {}",
+            "quality preset {automatic_quality} unless --quality or world.ron names one: {reason} \
+             (the {} adapter {})",
             renderer.info().device_type,
             renderer.info().adapter
         );
@@ -934,8 +935,12 @@ impl Running {
         if status == FrameStatus::Presented
             && let Some(dynamic) = &mut self.dynamic_resolution
         {
-            let gpu_ms = self.renderer.gpu_timings().map(|t| t.total_ms());
-            if let Some(scale) = dynamic.update(gpu_ms, self.renderer.render_scale()) {
+            // Only the scene's passes follow the render scale; the fixed ones are its floor.
+            let gpu = self.renderer.gpu_timings().map(|t| FrameGpuTime {
+                scaled_ms: t.scene_scaled_ms(),
+                fixed_ms: t.fixed_ms(),
+            });
+            if let Some(scale) = dynamic.update(gpu, self.renderer.render_scale()) {
                 self.renderer.set_render_scale(scale);
                 self.peaks.render_scale_changes += 1;
             }
@@ -1459,17 +1464,26 @@ impl Running {
     }
 
     /// Applies the resolved quality: the render scale (or dynamic resolution from it), the
-    /// upscale's sharpening and whether ambient occlusion runs (`--no-ao` wins), M4.7.
+    /// upscale's sharpening and whether ambient occlusion runs (`--no-ao` wins), M4.7. A reload
+    /// that keeps the running world's quality and display fields keeps the render scale dynamic
+    /// resolution reached and its controller.
     fn apply_display(&mut self, config: &WorldConfig, args: &Args) {
         let display = config.display;
-        self.renderer.set_render_scale(display.render_scale);
         self.renderer
             .set_upscale_sharpness(display.upscale_sharpness);
         self.renderer
             .set_ao_enabled(!args.no_ao && config.lighting.ambient_occlusion);
-        self.dynamic_resolution = display
-            .dynamic_resolution
-            .then(|| DynamicResolution::new(display.frame_time_target_ms));
+        let unchanged = self
+            .world
+            .as_ref()
+            .is_some_and(|w| w.config().quality == config.quality && w.config().display == display);
+        if !unchanged {
+            self.renderer.set_render_scale(display.render_scale);
+            let has_timings = self.renderer.has_gpu_timings();
+            self.dynamic_resolution = display
+                .dynamic_resolution
+                .then(|| DynamicResolution::new(display.frame_time_target_ms, has_timings));
+        }
         let (w, h) = self.renderer.scene_size();
         let dynamic = if display.dynamic_resolution {
             format!(", dynamic to {:.1} ms", display.frame_time_target_ms)
@@ -1703,12 +1717,15 @@ impl Running {
             scene: {
                 let (sw, sh) = self.renderer.scene_size();
                 let dynamic = self.dynamic_resolution.map_or_else(String::new, |d| {
-                    format!(
-                        ", dynamic to {:.1} ms (gpu {})",
-                        d.target_ms(),
-                        d.smoothed_ms()
-                            .map_or_else(|| "settling".into(), |ms| format!("{ms:.1} ms"))
-                    )
+                    let state = match d.state() {
+                        ResolutionState::NoGpuTimings => "no GPU timings, scale held".into(),
+                        ResolutionState::Settling => "settling".into(),
+                        ResolutionState::Tracking { gpu_ms } => format!("gpu {gpu_ms:.1} ms"),
+                        ResolutionState::FixedBound { fixed_ms } => {
+                            format!("fixed passes {fixed_ms:.1} ms over the target, scale held")
+                        }
+                    };
+                    format!(", dynamic to {:.1} ms ({state})", d.target_ms())
                 });
                 format!(
                     "quality {}, render scale {:.2}, {sw}x{sh}{dynamic}",

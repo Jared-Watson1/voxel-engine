@@ -398,6 +398,46 @@ impl GpuTimings {
     /// terrain and the cascade passes, so their share of [`Budgets::VEGETATION_MS`] is measured
     /// by the `--no-vegetation` A/B.
     pub const VEGETATION_PASSES: [&'static str; 1] = ["vegetation cull"];
+    /// Names of the passes whose cost does not follow the scene's pixel count (M4.7): the
+    /// shadow cascades and their culls, the main view's cull, the vegetation cull, the atmosphere
+    /// LUTs and the sky SH (fixed sizes), the exposure (reads the histogram), the upscale and
+    /// egui (the window's size). Dynamic resolution scales the rest
+    /// ([`GpuTimings::scene_scaled_ms`]).
+    pub const FIXED_PASSES: [&'static str; 17] = [
+        "shadow 0",
+        "shadow 1",
+        "shadow 2",
+        "shadow 3",
+        "far shadow",
+        "cull",
+        "vegetation cull",
+        "transmittance lut",
+        "multiple scattering lut",
+        "sky view lut",
+        "aerial perspective lut",
+        "sky view lut (second light)",
+        "aerial perspective lut (second light)",
+        "sky sh",
+        "exposure",
+        "upscale",
+        "egui",
+    ];
+
+    /// GPU time of the passes whose cost does not follow the scene's pixel count
+    /// ([`GpuTimings::FIXED_PASSES`]).
+    pub fn fixed_ms(&self) -> f64 {
+        self.sum_of(&Self::FIXED_PASSES)
+    }
+
+    /// GPU time of the passes at the scene's resolution, which follow the render scale: every
+    /// timed pass but [`GpuTimings::FIXED_PASSES`].
+    pub fn scene_scaled_ms(&self) -> f64 {
+        self.passes
+            .iter()
+            .filter(|(n, _)| !Self::FIXED_PASSES.contains(n))
+            .map(|(_, ms)| ms)
+            .sum()
+    }
 
     fn sum_of(&self, names: &[&str]) -> f64 {
         self.passes
@@ -1118,6 +1158,12 @@ impl Renderer {
     /// completed yet.
     pub fn gpu_timings(&self) -> Option<GpuTimings> {
         self.passes.timer.timings()
+    }
+
+    /// Whether the adapter has timestamp queries, so [`Renderer::gpu_timings`] can ever return
+    /// timings.
+    pub fn has_gpu_timings(&self) -> bool {
+        self.passes.timer.supported()
     }
 
     /// Uploads a prepared material texture array (mip chains built by
@@ -2176,6 +2222,11 @@ mod tests {
         assert!(close(t.post_ms(), 0.8));
         assert!(close(t.sky_and_post_ms(), 2.05));
         assert!((t.total_ms() - 9.9).abs() < 1.0e-9);
+        // Shadows, cull, sky view LUT, sky SH, exposure, upscale and egui do not scale with the
+        // scene's pixels; the terrain, river depth, AO, lighting, bloom and tonemap do.
+        assert!(close(t.fixed_ms(), 2.6));
+        assert!(close(t.scene_scaled_ms(), 7.3));
+        assert!((t.fixed_ms() + t.scene_scaled_ms() - t.total_ms()).abs() < 1.0e-9);
         // Every pass the renderer times belongs to at most one budget group.
         let groups = [
             &GpuTimings::CULL_PASSES[..],
