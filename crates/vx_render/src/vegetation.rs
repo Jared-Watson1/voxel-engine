@@ -524,8 +524,8 @@ pub(crate) struct VegetationPass {
     /// The G-buffer pipeline of the tree model levels that can lie in the crossfade band.
     gbuffer_fade: Option<wgpu::RenderPipeline>,
     shadow: Option<wgpu::RenderPipeline>,
-    /// Per draw: it uses `gbuffer_fade`.
-    fade_draws: Vec<bool>,
+    /// Per draw: how the model level draws while impostors are on.
+    fade_draws: Vec<DrawKind>,
     impostors: ImpostorResources,
     cull_group: Option<wgpu::BindGroup>,
     draw_group: Option<wgpu::BindGroup>,
@@ -539,6 +539,18 @@ pub(crate) struct VegetationPass {
     cull_source: String,
 }
 
+/// How a model level draws (M4.8 V).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawKind {
+    /// Through the plain pipelines.
+    Plain,
+    /// Through the fading G-buffer pipeline: its distances meet the crossfade band.
+    Fade,
+    /// Not at all: a tree level wholly beyond the band, which the impostors draw instead, so
+    /// its draw would always be empty.
+    Skip,
+}
+
 /// The impostors' buffers, atlas and pipelines (M4.8 V).
 struct ImpostorResources {
     uniform: wgpu::Buffer,
@@ -550,8 +562,8 @@ struct ImpostorResources {
     gbuffer: Option<wgpu::RenderPipeline>,
     shadow: Option<wgpu::RenderPipeline>,
     atlas: Option<impostor::Atlas>,
-    /// Per cull view after the main one: it draws impostors.
-    shadow_views: Vec<bool>,
+    /// Per cull view after the main one: it draws models, impostors.
+    shadow_views: Vec<(bool, bool)>,
     source: String,
 }
 
@@ -827,7 +839,7 @@ impl VegetationPass {
             .map(|(k, d)| {
                 let m = &models.prepared.models[d.model as usize];
                 if !on || m.impostor == NO_IMPOSTOR {
-                    return false;
+                    return DrawKind::Plain;
                 }
                 let level = k as u32 - m.first_draw;
                 let first = p.lod_m.max(1.0) * m.lod_scale;
@@ -841,7 +853,13 @@ impl VegetationPass {
                 } else {
                     first * (1u32 << level.min(30)) as f32
                 };
-                near < to && far > from
+                if near >= to {
+                    DrawKind::Skip
+                } else if far > from {
+                    DrawKind::Fade
+                } else {
+                    DrawKind::Plain
+                }
             })
             .collect();
     }
@@ -1299,7 +1317,9 @@ impl VegetationPass {
                 ],
             });
             self.shadow_draws.push(*draw);
-            self.impostors.shadow_views.push(impostors_cast);
+            self.impostors
+                .shadow_views
+                .push((models_cast, impostors_cast));
         }
         self.view_count = views.len() as u32;
         let mut view_entries = vec![0u8; MAX_VIEWS * impostor::VIEW_STRIDE as usize];
@@ -1444,7 +1464,11 @@ impl VegetationPass {
         let fade = self.gbuffer_fade.as_ref().unwrap_or(pipeline);
         let mut current = None;
         for k in 0..d {
-            let fading = self.fade_draws.get(k).copied().unwrap_or(false);
+            let kind = self.fade_draws.get(k).copied().unwrap_or(DrawKind::Plain);
+            if kind == DrawKind::Skip {
+                continue;
+            }
+            let fading = kind == DrawKind::Fade;
             if current != Some(fading) {
                 pass.set_pipeline(if fading { fade } else { pipeline });
                 current = Some(fading);
@@ -1496,8 +1520,17 @@ impl VegetationPass {
         pass.set_bind_group(2, shadow_group, &[shadow_offset]);
         pass.set_index_buffer(models.indices.slice(..), wgpu::IndexFormat::Uint32);
         let d = models.prepared.draws.len();
+        let (models_cast, casts) = self
+            .impostors
+            .shadow_views
+            .get(view - 1)
+            .copied()
+            .unwrap_or((true, false));
         for k in 0..d {
-            if models.prepared.draw_layers[k] == GROUND_LAYER {
+            if !models_cast
+                || models.prepared.draw_layers[k] == GROUND_LAYER
+                || self.fade_draws.get(k) == Some(&DrawKind::Skip)
+            {
                 continue;
             }
             let slot = view * d + k;
@@ -1508,12 +1541,6 @@ impl VegetationPass {
             );
             pass.draw_indexed_indirect(&self.args, slot as u64 * ARGS_BYTES);
         }
-        let casts = self
-            .impostors
-            .shadow_views
-            .get(view - 1)
-            .copied()
-            .unwrap_or(false);
         if casts
             && self.impostors_on()
             && let (Some(pipeline), Some(group)) =

@@ -1,12 +1,12 @@
 // Octahedral impostors of the trees (M4.8 V, amends D59): each tree model is baked once at
 // startup, from its own voxel model, into a grid of orthographic views over the upper hemisphere
 // (a hemi-octahedral map after Ryan Brucks' octahedral impostors, 2018): premultiplied albedo
-// and coverage in one array layer, the model space normal and the depth along the view in the
-// other. Beyond the models' range each tree is one camera facing quad that blends the three
-// views nearest the direction it is seen from, reprojected onto each view's plane, and writes
-// the G-buffer as the models do (albedo with the GGX roughness in alpha, the normal with the
-// cavity in w, D39) with a per pixel depth from the baked depth, so the lighting, the ambient
-// occlusion and the aerial perspective treat it as geometry. The shadow entry points draw the
+// and coverage in a layer of one array, the model space normal and the depth along the view in
+// the same layer of the other. Beyond the models' range each tree is one camera facing quad
+// that blends the three views nearest the direction it is seen from, reprojected onto each
+// view's plane, and writes the G-buffer as the models do (albedo with the GGX roughness in
+// alpha, the normal with the cavity in w, D39) at the depth of the crown's centre, so the
+// lighting, the ambient occlusion and the aerial perspective treat it as geometry. The shadow entry points draw the
 // same quad facing the light into the cascades, cut by the coverage of the view from the light.
 //
 // `impostor_bake.wgsl` bakes the atlas. Entry points here: `vs_main` and `fs_main` draw the
@@ -204,8 +204,16 @@ fn impostor_corner(instance: u32, vertex: u32, light: vec3<f32>) -> DrawOut {
     }
     right = normalize(right);
     let quad_up = cross(toward, right);
+    // The quad holds the model's cylinder (the horizontal radius, out of the bounding radius and
+    // the height) as seen from `toward`: a third of the bounding square's pixels for a conifer
+    // seen from the side, where the overdraw of a forest is greatest.
+    let radius = model.radius_m * scale;
+    let half_height = 0.5 * model.height_m * scale;
+    let across = sqrt(max(radius * radius - half_height * half_height, 0.0));
+    let sin_up = min(abs(dot(toward, up)), 1.0);
+    let half_size = EXTENT * vec2<f32>(across, min(half_height * sqrt(1.0 - sin_up * sin_up) + across * sin_up, radius));
     let c = CORNERS[vertex];
-    let p = centre + (right * c.x + quad_up * c.y) * extent;
+    let p = centre + right * (c.x * half_size.x) + quad_up * (c.y * half_size.y);
     // The view direction in model space, held to the upper hemisphere the atlas covers.
     var v = vec3<f32>(dot(toward, east), max(dot(toward, up), 0.0), dot(toward, north));
     v = select(vec3<f32>(0.0, 1.0, 0.0), normalize(v), dot(v, v) > 1.0e-8);
@@ -282,39 +290,37 @@ fn vs_shadow(@builtin(instance_index) instance: u32, @builtin(vertex_index) vert
     return out;
 }
 
-struct Sampled {
-    // Linear colour, unpremultiplied.
-    albedo: vec3<f32>,
-    cover: f32,
-    // Model space unit normal and the depth towards the viewer over the extent, -1 to 1.
-    normal: vec3<f32>,
-    depth: f32,
-};
-
 fn tile(uv: vec2<f32>, frame_index: u32) -> vec2<f32> {
     let cell = vec2<f32>(f32(frame_index % FRAMES), f32(frame_index / FRAMES));
     return (cell + clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0))) / f32(FRAMES);
 }
 
-// The three views blended by their weights (coverage weighted, from premultiplied texels).
-fn sample_views(in: DrawOut) -> Sampled {
+// The mip level of the atlas for the pixel, from the screen derivatives of the first view's
+// tile coordinates, so the samples after a discard need no implicit derivatives.
+fn atlas_level(in: DrawOut) -> f32 {
+    let texels = f32(textureDimensions(atlas_albedo).x / FRAMES);
+    let d = max(length(dpdx(in.uv01.xy)), length(dpdy(in.uv01.xy))) * texels;
+    return max(log2(max(d, 1.0e-6)), 0.0);
+}
+
+// The coverage of the three views blended by their weights, and their premultiplied albedo.
+fn sample_albedo(in: DrawOut, level: f32) -> vec4<f32> {
     let layer = in.frames.w;
-    let a0 = textureSample(atlas_albedo, atlas_sampler, tile(in.uv01.xy, in.frames.x), layer);
-    let a1 = textureSample(atlas_albedo, atlas_sampler, tile(in.uv01.zw, in.frames.y), layer);
-    let a2 = textureSample(atlas_albedo, atlas_sampler, tile(in.uv2, in.frames.z), layer);
-    let n0 = textureSample(atlas_normal, atlas_sampler, tile(in.uv01.xy, in.frames.x), layer);
-    let n1 = textureSample(atlas_normal, atlas_sampler, tile(in.uv01.zw, in.frames.y), layer);
-    let n2 = textureSample(atlas_normal, atlas_sampler, tile(in.uv2, in.frames.z), layer);
     let w = in.weights;
-    let a = a0 * w.x + a1 * w.y + a2 * w.z;
-    let n = n0 * w.x + n1 * w.y + n2 * w.z;
-    var out: Sampled;
-    out.cover = a.a;
-    let inv = 1.0 / max(a.a, 1.0e-4);
-    out.albedo = a.rgb * inv;
-    out.normal = n.xyz * inv * 2.0 - 1.0;
-    out.depth = n.w * inv * 2.0 - 1.0;
-    return out;
+    return textureSampleLevel(atlas_albedo, atlas_sampler, tile(in.uv01.xy, in.frames.x), layer, level) * w.x
+        + textureSampleLevel(atlas_albedo, atlas_sampler, tile(in.uv01.zw, in.frames.y), layer, level) * w.y
+        + textureSampleLevel(atlas_albedo, atlas_sampler, tile(in.uv2, in.frames.z), layer, level) * w.z;
+}
+
+// The views' normals and depths blended as `sample_albedo` blends the albedo (coverage weighted,
+// from premultiplied texels), unpremultiplied by the coverage `cover`.
+fn sample_normal(in: DrawOut, level: f32, cover: f32) -> vec4<f32> {
+    let layer = in.frames.w;
+    let w = in.weights;
+    let n = textureSampleLevel(atlas_normal, atlas_sampler, tile(in.uv01.xy, in.frames.x), layer, level) * w.x
+        + textureSampleLevel(atlas_normal, atlas_sampler, tile(in.uv01.zw, in.frames.y), layer, level) * w.y
+        + textureSampleLevel(atlas_normal, atlas_sampler, tile(in.uv2, in.frames.z), layer, level) * w.z;
+    return n / max(cover, 1.0e-4) * 2.0 - 1.0;
 }
 
 // Interleaved gradient noise (Jimenez 2014) of the pixel, 0 to 1: the crossfade's dither, the
@@ -326,42 +332,56 @@ fn crossfade_noise(pixel: vec2<f32>) -> f32 {
 struct GBuffer {
     @location(0) albedo: vec4<f32>,
     @location(1) normal: vec4<f32>,
-    @builtin(frag_depth) depth: f32,
 };
 
 @fragment
 fn fs_main(in: DrawOut) -> GBuffer {
-    let s = sample_views(in);
+    let level = atlas_level(in);
     // The crossfade band: the pixels the model keeps are left to it.
     if crossfade_noise(in.clip.xy) >= in.fade.y {
         discard;
     }
     // Coverage and the fades as a dithered share of the pixels, so the filtered coverage of the
     // coarse atlas levels does not shrink a far crown and a fading tree never pops.
+    let a = sample_albedo(in, level);
     let threshold = fract(crossfade_noise(in.clip.xy + vec2<f32>(5.0, 3.0)) + 0.381966);
-    if s.cover * in.fade.x <= mix(0.15, 0.85, threshold) {
+    if a.a * in.fade.x <= mix(0.15, 0.85, threshold) {
         discard;
     }
+    // The quad stands at the crown's centre and keeps its own depth: a depth written per pixel
+    // would turn off the early depth test for every impostor pixel (measured with the cheaper
+    // terrain crowns: 2 ms off the terrain pass at walk height, under load).
+    let n = sample_normal(in, level, a.a).xyz;
     let north = cross(in.east, in.up);
-    let normal = normalize(in.east * s.normal.x + in.up * s.normal.y + north * s.normal.z);
+    let normal = normalize(in.east * n.x + in.up * n.y + north * n.z);
     let jitter = in.fade.w;
-    let albedo = s.albedo * vec3<f32>(1.0 + 0.08 * jitter, 1.0 + 0.04 * jitter, 1.0 - 0.06 * jitter);
-    // The depth of the crown's surface: the quad's point moved along the ray by the baked depth.
-    let p = in.position_m - normalize(in.position_m) * (s.depth * in.fade.z);
-    let clip = frame.view_proj * vec4<f32>(p, 1.0);
+    let albedo = a.rgb / max(a.a, 1.0e-4)
+        * vec3<f32>(1.0 + 0.08 * jitter, 1.0 + 0.04 * jitter, 1.0 - 0.06 * jitter);
     var out: GBuffer;
     out.albedo = vec4<f32>(albedo, ROUGHNESS);
     // A crown's inside is shaded by its own leaves: the cavity follows the coverage's thinning
     // at the crown's edge, as the models' gaps do.
-    out.normal = vec4<f32>(normal, 0.25 * (1.0 - s.cover));
-    out.depth = clip.z / clip.w;
+    out.normal = vec4<f32>(normal, 0.25 * (1.0 - a.a));
     return out;
 }
 
 @fragment
 fn fs_shadow(in: DrawOut) {
-    let s = sample_views(in);
-    if s.cover * in.fade.x < 0.5 {
+    // The view of the largest weight alone: a cascade texel covers many atlas texels, and two
+    // samples fewer per pixel over the far cascade.
+    let w = in.weights;
+    var uv = in.uv01.xy;
+    var frame_index = in.frames.x;
+    if w.y > w.x && w.y >= w.z {
+        uv = in.uv01.zw;
+        frame_index = in.frames.y;
+    } else if w.z > w.x && w.z > w.y {
+        uv = in.uv2;
+        frame_index = in.frames.z;
+    }
+    let level = atlas_level(in);
+    let cover = textureSampleLevel(atlas_albedo, atlas_sampler, tile(uv, frame_index), in.frames.w, level).a;
+    if cover * in.fade.x < 0.5 {
         discard;
     }
 }

@@ -1042,17 +1042,15 @@ fn fs_main(in: VertexOut) -> GBuffer {
             let detail = 1.0 - smoothstep(0.3 * CROWN_M, 1.5 * CROWN_M, footprint);
             var gaps = 0.88;
             if detail > 0.0 {
-                // Crowns as the bumps of a value noise of the crown cell; the gradient by central
-                // differences, held in the surface's plane.
+                // Crowns as the bumps of a value noise of the crown cell; the gradient by forward
+                // differences along two directions in the surface's plane.
                 let x = in.world_phase_m / CROWN_M;
                 let h = value_noise(x, CROWN_CELLS);
                 let e = 0.25;
-                let g = vec3<f32>(
-                    value_noise(x + vec3<f32>(e, 0.0, 0.0), CROWN_CELLS) - value_noise(x - vec3<f32>(e, 0.0, 0.0), CROWN_CELLS),
-                    value_noise(x + vec3<f32>(0.0, e, 0.0), CROWN_CELLS) - value_noise(x - vec3<f32>(0.0, e, 0.0), CROWN_CELLS),
-                    value_noise(x + vec3<f32>(0.0, 0.0, e), CROWN_CELLS) - value_noise(x - vec3<f32>(0.0, 0.0, e), CROWN_CELLS),
-                ) / (2.0 * e);
-                let tangent = g - n * dot(g, n);
+                let t1 = normalize(cross(n, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.x) > 0.7)));
+                let t2 = cross(n, t1);
+                let tangent = (t1 * (value_noise(x + e * t1, CROWN_CELLS) - h)
+                    + t2 * (value_noise(x + e * t2, CROWN_CELLS) - h)) / e;
                 normal = normalize(normal - CROWN_BUMP * detail * crown_weight * tangent);
                 let top = smoothstep(-0.6, 0.7, h);
                 gaps = mix(gaps, mix(CROWN_GAP, CROWN_TOP, top), detail);
