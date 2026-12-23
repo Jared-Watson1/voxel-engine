@@ -195,36 +195,41 @@ impl PlanetSampler {
     /// Whether a landmark makes the surface at body fixed `p` bare rock or scree (its material
     /// term at the surface): the vegetation's scatter and far canopy skip such ground (D59).
     pub(crate) fn landmark_bare_at(&self, p: DVec3) -> bool {
+        matches!(
+            self.landmark_surface_material(p, 0.0),
+            Some(Material::ROCK | Material::GRAVEL | Material::RED_ROCK | Material::BASALT)
+        )
+    }
+
+    /// The material a landmark gives the surface at body fixed `p` with slope `slope` (rise over
+    /// run), `None` for the terrain's own: what [`Self::landmark_material`] answers at depth
+    /// zero, for the callers without a level (the vegetation and the planet surface map).
+    pub(crate) fn landmark_surface_material(&self, p: DVec3, slope: f64) -> Option<Material> {
         let table = self.atlas.landmarks();
         if table.is_empty() {
-            return false;
+            return None;
         }
         let point = self.atlas_point_at(p);
         let ids = table.near_cell(point.face, point.i, point.j);
         if ids.is_empty() {
-            return false;
+            return None;
         }
         let unit = p.normalize();
         let ground_m = p.length() - self.radius_m;
-        ids.iter().any(|&id| {
+        ids.iter().find_map(|&id| {
             let lm = &table.landmarks[id as usize];
-            let Some(recipe) = lm.kind.recipe() else {
-                return false;
-            };
+            let recipe = lm.kind.recipe()?;
             let at = lm.term_point(unit, self.radius_m, ground_m);
             if at.distance_m >= lm.footprint_m || unit.dot(lm.dir) <= 0.0 {
-                return false;
+                return None;
             }
             let q = MaterialQuery {
                 at,
                 depth_m: 0.0,
-                slope: 0.0,
+                slope,
                 in_sdf: false,
             };
-            matches!(
-                recipe.material_term(lm, &q),
-                Some(Material::ROCK | Material::GRAVEL | Material::RED_ROCK | Material::BASALT)
-            )
+            recipe.material_term(lm, &q)
         })
     }
 

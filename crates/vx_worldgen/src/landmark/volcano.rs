@@ -109,6 +109,15 @@ const BLEND_SHARE: f64 = 0.04;
 /// Ring of the foot level, in basal radii, and its sample count.
 const FOOT_RING: f64 = 0.9;
 const FOOT_SAMPLES: usize = 16;
+/// Main valleys around a cone 14 km in radius, as the azimuth frequency of their noise.
+const VALLEYS: f64 = 6.0;
+/// Crater over basal radius above which a cone's summit is a collapse caldera, and its life
+/// over the dissection time scale (the 1.2 Myr old Valles caldera still has its ring).
+const COLLAPSE_SHARE: f64 = 0.15;
+const CALDERA_OVER_DISSECTION: f64 = 12.0;
+/// Thickness of the lava and ash the material rule lays over the edifice, metres: over a coarse
+/// voxel, so the risers of the far levels show no soil from under it.
+const BLANKET_M: f64 = 8.0;
 /// Gully depth at full dissection over the height.
 const GULLY_DEPTH: f64 = 0.1;
 /// Height of fresh flow lobes over the height (shields).
@@ -222,15 +231,28 @@ impl Form {
         }
     }
 
-    /// Noise lanes at a point of an edifice: 0 the gullies (narrow in azimuth, long in range), 1
-    /// the flow lobes, 2 the caldera outline, 3 the lava field edge.
-    fn noise(&self, k: usize, unit: DVec2, r: f64) -> [f64; 4] {
+    /// Noise lanes at a point of an edifice `radius` wide: 0 the main valleys and 3 their
+    /// tributaries (narrow in azimuth, long in range, so they run downslope and widen; both
+    /// wander by a warp), 1 the flow lobes, 2 the caldera outline.
+    fn noise(&self, k: usize, unit: DVec2, r: f64, radius: f64) -> [f64; 4] {
         let seed = (splitmix64(self.seed ^ k as u64) & 0x7fff_ffff) as i32;
+        let q = unit * r;
+        let w = open_simplex_2s_3d(
+            seed ^ 0x2C6F,
+            [q.x * 3.0, q.x * 3.0, q.x * 9.0, q.x * 9.0],
+            [q.y * 3.0, q.y * 3.0, q.y * 9.0, q.y * 9.0],
+            [5.0, 53.0, 71.0, 97.0],
+        );
+        let u = unit
+            + DVec2::new(f64::from(w[0]), f64::from(w[1])) * 0.12
+            + DVec2::new(f64::from(w[2]), f64::from(w[3])) * 0.04;
+        // More valleys on a wider edifice, though each is wider as well.
+        let f = (VALLEYS * (radius / 14_000.0).sqrt()).clamp(4.0, 16.0);
         let n = open_simplex_2s_3d(
             seed,
-            [unit.x * 22.0, unit.x * 4.0, unit.x * 1.5, unit.x * 2.5 * r],
-            [unit.y * 22.0, unit.y * 4.0, unit.y * 1.5, unit.y * 2.5 * r],
-            [r * 3.0, r * 2.0 + 17.0, 31.0, 47.0],
+            [u.x * f, unit.x * 4.0, unit.x * 1.5, u.x * 2.3 * f],
+            [u.y * f, unit.y * 4.0, unit.y * 1.5, u.y * 2.3 * f],
+            [r * 0.8, r * 2.0 + 17.0, 31.0, r * 1.2 + 61.0],
         );
         [
             f64::from(n[0]),
@@ -238,6 +260,18 @@ impl Form {
             f64::from(n[2]),
             f64::from(n[3]),
         ]
+    }
+
+    /// Noise of a lava field's lobate edge at `rho` half widths along `unit`.
+    fn edge_noise(&self, unit: DVec2, rho: f64) -> f64 {
+        let seed = (splitmix64(self.seed ^ 9) & 0x7fff_ffff) as i32;
+        let p = unit * (2.5 * rho);
+        f64::from(open_simplex_2s_3d(seed, [p.x; 4], [p.y; 4], [47.0; 4])[0])
+    }
+
+    /// Whether the summit collapsed into a caldera (Crater Lake) and not a mere vent crater.
+    fn collapsed(&self) -> bool {
+        self.kind == VolcanoKind::Strato && self.caldera > COLLAPSE_SHARE
     }
 
     /// Local coordinates of `p` about an edifice, with the elongation along the axis.
@@ -286,7 +320,7 @@ impl Form {
         if r >= 1.0 {
             return (0.0, 0.0);
         }
-        let n = self.noise(k, unit, r);
+        let n = self.noise(k, unit, r, e.radius);
         let rel = match self.kind {
             VolcanoKind::Shield => self.shield_profile(r),
             _ => self.cone_profile(r),
@@ -299,13 +333,24 @@ impl Form {
         }
         // Radial gullies, deepest on the middle flanks, deeper with age.
         if e.dissection > 0.02 {
-            let valley = (1.0 - n[0].abs() / 0.2).max(0.0);
+            let cut = |x: f64, width: f64| {
+                let v = (1.0 - x.abs() / width).max(0.0);
+                0.5 * v * (1.0 + v)
+            };
             let envelope = (4.0 * r * (1.0 - r)).clamp(0.0, 1.0);
-            h -= e.dissection * GULLY_DEPTH * e.height * envelope * valley * valley;
+            let valleys = cut(n[0], 0.5) + 0.3 * cut(n[3], 0.4);
+            h -= e.dissection * GULLY_DEPTH * e.height * envelope * valleys;
         }
         // The summit caldera or crater, flat floored, on edifices still fresh enough to keep it.
-        if self.caldera > 0.0 && e.dissection < 0.6 {
-            let keep = 1.0 - smoothstep(0.35, 0.6, e.dissection);
+        // A collapse caldera, kilometres wide, outlasts the gullies' time scale many times.
+        let wear = if self.collapsed() {
+            let ages = e.dissection / (1.0 - e.dissection).max(1.0e-6);
+            ages / (ages + CALDERA_OVER_DISSECTION)
+        } else {
+            e.dissection
+        };
+        if self.caldera > 0.0 && wear < 0.6 {
+            let keep = 1.0 - smoothstep(0.35, 0.6, wear);
             let rc = self.caldera * e.radius;
             let rim_rel = match self.kind {
                 VolcanoKind::Shield => self.shield_profile(self.caldera),
@@ -319,9 +364,18 @@ impl Form {
                 pit_q = q - self.axis * along;
                 floor -= along * (e.height / e.radius) * self.exponent * 0.8;
             }
-            let rho = pit_q.length() / rc.max(1.0) * (1.0 + 0.12 * n[2]);
+            let rho = pit_q.length() / rc.max(1.0) * (1.0 + 0.12 * n[2] + 0.06 * n[1]);
             let pit = 1.0 - smoothstep(0.8, 1.0, rho);
             h -= pit * (h - floor).max(0.0);
+            if self.collapsed() {
+                // A younger cone on the caldera floor, an island where a lake stands (Wizard
+                // Island).
+                let c = self.axis * (0.35 * rc);
+                let t = 1.0 - (q - c).length() / (0.32 * rc).max(1.0);
+                if t > 0.0 {
+                    h += 0.7 * self.caldera_depth * keep * t.min(0.88);
+                }
+            }
         }
         (h, (h / e.height).clamp(0.0, 1.0))
     }
@@ -336,9 +390,9 @@ impl Form {
         let unit = if len > 1.0e-6 { p / len } else { DVec2::X };
         let ex = (x.abs() - half_len).max(0.0);
         let rho = ((ex * ex + y * y).sqrt()) / self.radius.max(1.0);
-        let n = self.noise(9, unit, len / self.radius.max(1.0));
+        let edge = self.edge_noise(unit, len / self.radius.max(1.0));
         let thickness = self.lava;
-        let front = 1.0 - smoothstep(0.93, 1.0, rho + 0.12 * n[3]);
+        let front = 1.0 - smoothstep(0.93, 1.0, rho + 0.12 * edge);
         let mut h = thickness * front;
         // The spatter rampart along the fissure.
         if x.abs() < half_len {
@@ -794,7 +848,7 @@ impl Recipe for Volcano {
     }
 
     fn material_term(&self, lm: &Landmark, q: &MaterialQuery) -> Option<Material> {
-        if q.depth_m > 2.0 {
+        if q.depth_m > BLANKET_M {
             return None;
         }
         let f = Form::of(lm);
@@ -803,23 +857,50 @@ impl Recipe for Volcano {
         if h <= 0.5 {
             return None;
         }
-        // Fresh flows cover a share of the flanks that shrinks with age; between them older
-        // flows already carry soil and plants.
-        let flows = || {
+        let r = p.length() / f.radius;
+        let unit = p.normalize_or(DVec2::X);
+        // Streaks down the flank (two widths), patches, and the patches of a lava field.
+        let n = {
             let s = (f.seed & 0x7fff_ffff) as i32;
-            let x = p / 2_500.0;
-            let n = open_simplex_2s_3d(s, [x.x; 4], [x.y; 4], [0.5; 4])[0];
-            let fresh = (1.0 - d / 0.25).clamp(0.0, 1.0);
-            f64::from(n) < 1.4 * fresh - 0.55
+            let (x, y) = (p / 400.0, p / 2_500.0);
+            let k = (f.radius / 14_000.0).sqrt().clamp(0.5, 3.0);
+            let (a, b) = (unit * (9.0 * k), unit * (26.0 * k));
+            open_simplex_2s_3d(
+                s,
+                [a.x, b.x, x.x, y.x],
+                [a.y, b.y, x.y, y.y],
+                [r * 1.2, r * 2.0 + 13.0, 7.0, 0.5],
+            )
+            .map(f64::from)
         };
+        // Fresh flows run from the summit in tongues that part downslope, over a share of the
+        // flanks that shrinks with age; beside them lie older, greyer flows, and between those the
+        // ground already carries soil and plants.
+        let lava = || {
+            let fresh = (1.0 - d / 0.25).clamp(0.0, 1.0);
+            if f.kind == VolcanoKind::Fissure {
+                1.4 * fresh - 0.55 - n[3]
+            } else {
+                let cover = fresh * 0.75 * (1.15 - 1.1 * r) - 0.8 * (1.0 - fresh);
+                cover - (0.6 * n[0] + 0.35 * n[1] + 0.12 * n[2])
+            }
+        };
+        let ragged = 0.2 * n[0] + 0.12 * n[1] + 0.05 * n[2];
         match f.kind {
             // Fresh lava: dark basalt the plants have not yet taken.
-            VolcanoKind::Shield | VolcanoKind::Fissure if d < 0.25 && rel > 0.02 && flows() => {
-                Some(Material::BASALT)
+            VolcanoKind::Shield | VolcanoKind::Fissure if d < 0.25 && rel > 0.02 => {
+                let fresh = lava();
+                if fresh > 0.3 {
+                    Some(Material::BASALT)
+                } else if fresh > 0.0 {
+                    Some(Material::ROCK)
+                } else {
+                    None
+                }
             }
             // A fresh cone's upper slopes are loose ash and scoria.
-            VolcanoKind::Strato if d < 0.35 && rel > 0.45 => Some(Material::GRAVEL),
-            VolcanoKind::Strato if rel > 0.8 => Some(Material::ROCK),
+            VolcanoKind::Strato if d < 0.35 && rel > 0.45 + ragged => Some(Material::GRAVEL),
+            VolcanoKind::Strato if rel > 0.75 + ragged => Some(Material::ROCK),
             _ => None,
         }
     }

@@ -108,6 +108,9 @@ fn depth_cap_m(params: &PlanetParams) -> f64 {
 
 /// Least height above the sea level of an inland crater's floor, metres.
 const FLOOR_ABOVE_SEA_M: f64 = 15.0;
+/// Thickness of the surface materials a crater lays down, metres: over a coarse voxel, so the
+/// risers of the far levels show no ground from under it.
+const BLANKET_M: f64 = 8.0;
 /// Wear above which a crater is not placed.
 const MAX_WEAR: f64 = 0.85;
 
@@ -176,35 +179,46 @@ impl Form {
     }
 
     /// Noise lanes at the point: 0 the rim scallop (by azimuth), 1 the central massifs, 2 the
-    /// rays (narrow in azimuth, long in range), 3 the terrace wobble.
-    fn noise(&self, unit: DVec2, r: f64) -> [f64; 4] {
+    /// rays (narrow in azimuth, long in range), 3 the terrace wobble, 4 the fine scallop, 5 the
+    /// rim height and terrace strength (by azimuth), 6 the ragged edge of the ejecta, 7 the
+    /// crags of the central massifs.
+    fn noise(&self, unit: DVec2, r: f64) -> [f64; 8] {
         let n = open_simplex_2s_3d(
             self.seed,
             [unit.x * 1.3, unit.x * 3.0 * r, unit.x * 7.0, unit.x * 2.2],
             [unit.y * 1.3, unit.y * 3.0 * r, unit.y * 7.0, unit.y * 2.2],
             [0.0, 11.0, r * 0.12 + 23.0, r * 1.5 + 37.0],
         );
-        [
-            f64::from(n[0]),
-            f64::from(n[1]),
-            f64::from(n[2]),
-            f64::from(n[3]),
-        ]
+        let q = unit * r;
+        let m = open_simplex_2s_3d(
+            self.seed ^ 0x51AB,
+            [unit.x * 4.5, unit.x * 2.6, q.x * 9.0, q.x * 14.0],
+            [unit.y * 4.5, unit.y * 2.6, q.y * 9.0, q.y * 14.0],
+            [3.0, 19.0, 29.0, 41.0],
+        );
+        let mut out = [0.0; 8];
+        for l in 0..4 {
+            out[l] = f64::from(n[l]);
+            out[l + 4] = f64::from(m[l]);
+        }
+        out
     }
 
     /// The radial unit vector and the normalised distance (1 at the rim crest) with the scallop.
-    fn place(&self, at: &TermPoint) -> (DVec2, f64, [f64; 4]) {
+    fn place(&self, at: &TermPoint) -> (DVec2, f64, [f64; 8]) {
         let p = DVec2::new(at.east_m, at.north_m);
         let len = p.length();
         let unit = if len > 1.0e-6 { p / len } else { DVec2::X };
         let r0 = len / self.radius;
         let n = self.noise(unit, r0);
-        (unit, r0 * (1.0 + self.scallop * n[0]), n)
+        (unit, r0 * (1.0 + self.scallop * (n[0] + 0.45 * n[4])), n)
     }
 
     /// Height of the crater form over the base at normalised distance `r`, metres.
-    fn profile(&self, unit: DVec2, r: f64, n: &[f64; 4]) -> f64 {
+    fn profile(&self, unit: DVec2, r: f64, n: &[f64; 8]) -> f64 {
         let w = self.wear;
+        // The rim crest rises and dips around the crater.
+        let rim = self.rim * (1.0 + 0.3 * n[5]);
         if r >= 1.0 {
             // Structural uplift and ejecta: the cube law, zero at the reach, longer downrange.
             let reach = self.reach * (1.0 + 0.25 * unit.dot(self.downrange));
@@ -212,9 +226,9 @@ impl Form {
             let fall = ((inv(r) - inv(reach)) / (1.0 - inv(reach))).max(0.0);
             // Worn rims slump outwards: a softer fall.
             let fall = fall * (1.0 - w) + fall.sqrt() * fall * w;
-            return self.rim * fall;
+            return rim * fall;
         }
-        let span = self.depth + self.rim;
+        let span = self.depth + rim;
         let mut z = if self.form == 0 {
             // A bowl; wear fills the bottom flat.
             let e = r * r;
@@ -222,7 +236,8 @@ impl Form {
             -self.depth + span * flat
         } else {
             let t = ((r - self.floor) / (1.0 - self.floor)).clamp(0.0, 1.0);
-            let t = (t + 0.03 * n[3] * t * (1.0 - t)).clamp(0.0, 1.0);
+            // Slump blocks: the benches wander, merge and die out along the wall.
+            let t = (t + 0.4 * n[3] * t * (1.0 - t)).clamp(0.0, 1.0);
             // Terraces: benches and risers, softened by wear.
             let k = self.terraces.max(1.0);
             let s = t * k;
@@ -230,7 +245,7 @@ impl Form {
             let f = s - step;
             let f4 = f * f * f * f;
             let stair = ((step + f4) / k).min(1.0);
-            let strength = 0.8 * (1.0 - 1.5 * w).max(0.0);
+            let strength = 0.8 * (1.0 - 1.5 * w).max(0.0) * (0.75 + 0.6 * n[5]).clamp(0.2, 1.0);
             let t = t + (stair - t) * strength;
             // Walls steepen towards the rim.
             let wall = t * (0.45 + 0.55 * t);
@@ -240,13 +255,13 @@ impl Form {
             let q = r / self.peak_radius;
             if q < 1.0 {
                 let b = (1.0 - q * q) * (1.0 - q * q);
-                z += self.peak * b * (0.55 + 0.6 * n[1]).max(0.15);
+                z += self.peak * b * (0.85 + 0.3 * n[1] + 0.25 * n[7]).clamp(0.45, 1.2);
             }
         } else if self.form == 2 {
             let q = (r - PEAK_RING_SHARE) / (0.6 * self.peak_radius);
             if q.abs() < 1.0 {
                 let b = (1.0 - q * q) * (1.0 - q * q);
-                z += self.peak * b * (0.35 + 0.8 * n[1]).max(0.0);
+                z += self.peak * b * (0.6 + 0.5 * n[1] + 0.25 * n[7]).clamp(0.05, 1.2);
             }
         }
         z
@@ -423,18 +438,19 @@ impl Recipe for Crater {
     }
 
     fn material_term(&self, lm: &Landmark, q: &MaterialQuery) -> Option<Material> {
-        if q.depth_m > 1.5 {
+        if q.depth_m > BLANKET_M {
             return None;
         }
         let f = Form::of(lm);
         let (_, r, n) = f.place(&q.at);
         // Blocky ejecta on the rim of a fresh crater, bright rays beyond it.
-        if f.wear < 0.4 && (0.97..1.25).contains(&r) {
-            return Some(Material::GRAVEL);
-        }
-        if f.rays > 0.0 && r > 1.0 && r < f.reach * 1.25 {
-            let fade = 1.0 - smoothstep(1.0, f.reach * 1.25, r);
-            if n[2] > 0.62 - 0.25 * f.rays * fade {
+        if f.wear < 0.4 && r > 0.97 {
+            // Whole at the crest, breaking up into rays that thin out to the reach; without
+            // rays the blanket ends on its ragged edge.
+            let u = ((r - 1.0) / (1.25 * f.reach - 1.0)).max(0.0);
+            let near = (u / 0.2).min(1.0);
+            let cut = -1.3 + 1.6 * near + 0.7 * u + 3.0 * (1.0 - f.rays) * u;
+            if u < 1.0 && n[2] + 0.4 * n[6] > cut {
                 return Some(Material::GRAVEL);
             }
         }
