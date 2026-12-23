@@ -163,8 +163,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             r.compounds,
         );
         let near = viewpoint(&atlas, e, radius_m, near_distance_m(e), NEAR_ALTITUDE_KM);
-        let far_m =
-            (r.visibility_m * FAR_SHARE).clamp(FAR_MIN_M.max(3.0 * e.footprint_m), FAR_MAX_M);
+        let far_m = far_distance_m(r.visibility_m, e.footprint_m);
         let far_alt_km = (r.rise_m * 0.002).max(FAR_MIN_ALTITUDE_KM);
         let far = viewpoint(&atlas, e, radius_m, far_m, far_alt_km);
         let shot = e.name.to_lowercase().replace(' ', "-");
@@ -281,4 +280,25 @@ fn clear_sight(
         let p = a.lerp(b, t);
         p.length() - radius_m >= atlas.elevation_m(p).max(0.0)
     })
+}
+
+/// Distance of the far viewpoint: a share of the visibility, at least three footprints out, and
+/// never so near that a form wider than the usual cap is seen only from its own flank.
+fn far_distance_m(visibility_m: f64, footprint_m: f64) -> f64 {
+    let most_m = FAR_MAX_M.max(1.2 * footprint_m);
+    let least_m = FAR_MIN_M.max(3.0 * footprint_m).min(most_m);
+    (visibility_m * FAR_SHARE).clamp(least_m, most_m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn far_view_of_a_form_wider_than_the_cap_stands_outside_it() {
+        let d = far_distance_m(73_600.0, 93_800.0);
+        assert!(d > 93_800.0 && d.is_finite(), "{d}");
+        let small = far_distance_m(73_600.0, 500.0);
+        assert!((FAR_MIN_M..=FAR_MAX_M).contains(&small), "{small}");
+    }
 }
