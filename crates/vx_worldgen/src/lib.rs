@@ -11,6 +11,7 @@ pub mod atlas;
 mod blend;
 mod cache;
 mod cubemap;
+pub mod discovery;
 mod erosion_filter;
 pub mod flora;
 pub mod geology;
@@ -32,6 +33,7 @@ pub use atlas::{
 };
 pub use blend::mesh_surface_chunk;
 pub use cache::HeightCacheStats;
+pub use discovery::{Discovery, DiscoveryEntry, Remarkability};
 pub use flora::{Flora, FloraModel, FloraSite, Layer, ModelMesh, ScatterStats, Species};
 pub use geology::{Geology, Province, ProvinceKind};
 pub use ground::GroundMemo;

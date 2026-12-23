@@ -557,12 +557,12 @@ fn falls(atlas: &PlanetAtlas, radius_m: f64, count: usize) {
 }
 
 /// Body fixed axes: +Y north, +X the prime meridian, east towards -Z.
-fn direction(lat_deg: f64, lon_deg: f64) -> DVec3 {
+pub(crate) fn direction(lat_deg: f64, lon_deg: f64) -> DVec3 {
     let (lat, lon) = (lat_deg.to_radians(), lon_deg.to_radians());
     DVec3::new(lat.cos() * lon.cos(), lat.sin(), -lat.cos() * lon.sin())
 }
 
-fn lat_lon(d: DVec3) -> (f64, f64) {
+pub(crate) fn lat_lon(d: DVec3) -> (f64, f64) {
     let d = d.normalize();
     (
         d.y.clamp(-1.0, 1.0).asin().to_degrees(),
@@ -571,7 +571,7 @@ fn lat_lon(d: DVec3) -> (f64, f64) {
 }
 
 /// Heading clockwise from north at `from` towards `to`, degrees in 0 to 360.
-fn heading_deg(from: DVec3, to: DVec3) -> f64 {
+pub(crate) fn heading_deg(from: DVec3, to: DVec3) -> f64 {
     let (east, north) = tangent_axes(from);
     let v = to - from * to.dot(from);
     east.dot(v)

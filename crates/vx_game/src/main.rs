@@ -5,6 +5,7 @@ mod app;
 mod args;
 mod camera;
 mod capture;
+mod discovery;
 mod edits;
 mod exposure;
 mod flight;

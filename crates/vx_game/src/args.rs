@@ -60,6 +60,8 @@ pub struct Args {
     pub river_walk: bool,
     /// Apply a scripted dig or place every few frames during the measurement.
     pub edit_test: bool,
+    /// Open the list of sighted and found landmarks at the start (D70; L toggles it).
+    pub landmark_list: bool,
     /// Brush radius in voxels at startup.
     pub brush_radius_voxels: Option<f64>,
     /// Hide the debug overlay.
@@ -154,6 +156,7 @@ OPTIONS:
     --river-walk            the walk test along the bank of the river nearest the start,
                             downstream (30 s unless --bench-seconds says otherwise)
     --edit-test             apply scripted brushes during the measurement
+    --landmark-list         open the list of sighted and found landmarks (L toggles it)
     --brush-radius <voxels> brush radius at startup (default 3)
     --no-overlay            hide the debug overlay (shown by default in automated runs, F3 otherwise)
     --no-hud                hide the HUD (with --no-overlay, the terrain alone)
@@ -185,7 +188,9 @@ hold the right mouse button to look. V switches walk and fly. Walk: WASD, Space 
 sprints. Fly: WASD, Space or E up, Shift or Q down (up is away from the planet, speed follows
 altitude), scroll to scale the speed. Left mouse button applies the brush, B switches dig and
 place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab cycles the
-active one, Backspace removes it. H toggles the HUD, F3 the debug overlay. , and . slow or
+active one, Backspace removes it. Landmarks within sight show as faint marks with their name;
+arriving at one finds it (a named waypoint); L lists the sighted and found ones. H toggles the
+HUD, F3 the debug overlay. , and . slow or
 speed up time (the slowest step pauses), - and = change the exposure, F12 screenshot.";
 
 impl Args {
@@ -249,6 +254,7 @@ impl Args {
             walk: false,
             walk_test: false,
             river_walk: false,
+            landmark_list: false,
             edit_test: false,
             brush_radius_voxels: None,
             no_overlay: false,
@@ -291,6 +297,7 @@ impl Args {
                 "--heading" => args.heading_deg = Some(value()?.parse()?),
                 "--walk" => args.walk = true,
                 "--walk-test" => args.walk_test = true,
+                "--landmark-list" => args.landmark_list = true,
                 "--river-walk" => {
                     args.river_walk = true;
                     args.walk_test = true;

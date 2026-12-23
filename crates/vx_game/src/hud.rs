@@ -1,6 +1,7 @@
 //! The game HUD (M2.5): a compass strip with waypoint bearings, the active waypoint, altitude,
 //! speed, local solar time and warp, mode and brush, a crosshair, and waypoint markers on screen
-//! or at the edge. Drawn with an egui painter on the background layer from values gathered once
+//! or at the edge, sighted landmarks as faint marks with their name and distance, the notice of
+//! a sighting or a find and the list of landmarks behind L (D70). Drawn with an egui painter on the background layer from values gathered once
 //! per frame; the debug overlay is a separate window behind F3.
 
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, Vec2};
@@ -16,6 +17,8 @@ const MARGIN_PT: f32 = 16.0;
 const CROSSHAIR_PT: f32 = 6.0;
 /// Half size of a waypoint marker.
 const MARKER_SIZE_PT: f32 = 7.0;
+/// Radius of a sighted landmark's ring.
+const LANDMARK_RING_PT: f32 = 5.0;
 
 pub struct HudWaypoint {
     pub name: String,
@@ -23,6 +26,21 @@ pub struct HudWaypoint {
     pub bearing_deg: f64,
     pub distance_m: f64,
     pub active: bool,
+}
+
+/// A sighted landmark not yet found (D70).
+pub struct HudLandmark {
+    pub name: String,
+    pub marker: Marker,
+    pub bearing_deg: f64,
+    pub distance_m: f64,
+}
+
+/// The newest discovery notice: `fade` runs from 1 when it appears to 0 when it goes.
+pub struct HudNotice {
+    pub text: String,
+    pub found: bool,
+    pub fade: f32,
 }
 
 /// Values shown in the HUD, gathered once per frame.
@@ -41,6 +59,11 @@ pub struct HudData {
     pub warp: f64,
     pub brush: String,
     pub waypoints: Vec<HudWaypoint>,
+    /// Sighted landmarks, drawn fainter than the waypoints.
+    pub landmarks: Vec<HudLandmark>,
+    pub notice: Option<HudNotice>,
+    /// The list of sighted and found landmarks, a heading line first, while it is open.
+    pub landmark_list: Option<Vec<String>>,
     pub cursor_captured: bool,
     /// Pixels per egui point, to place markers computed in physical pixels.
     pub pixels_per_point: f32,
@@ -59,6 +82,7 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     let dim = Color32::from_rgba_unmultiplied(235, 235, 225, 150);
     let accent = Color32::from_rgb(255, 196, 64);
     let back = Color32::from_black_alpha(96);
+    let faint = Color32::from_rgba_unmultiplied(190, 225, 255, 170);
     let font = FontId::proportional(14.0);
     let small = FontId::proportional(12.0);
     let mono = FontId::monospace(14.0);
@@ -74,6 +98,22 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         [c - Vec2::Y * CROSSHAIR_PT, c + Vec2::Y * CROSSHAIR_PT],
         stroke,
     );
+
+    // Sighted landmarks: a small ring with the name and distance when on screen; off screen
+    // only the compass shows them.
+    for l in &d.landmarks {
+        if let Marker::OnScreen { x_px, y_px } = l.marker {
+            let p = Pos2::new(x_px / d.pixels_per_point, y_px / d.pixels_per_point);
+            painter.circle_stroke(p, LANDMARK_RING_PT, Stroke::new(1.0, faint));
+            painter.text(
+                p - Vec2::Y * (LANDMARK_RING_PT + 3.0),
+                Align2::CENTER_BOTTOM,
+                format!("{} {}", l.name, distance_text(l.distance_m)),
+                small.clone(),
+                faint,
+            );
+        }
+    }
 
     // Waypoint markers: a diamond with the name and distance on screen, an arrow at the edge.
     for w in &d.waypoints {
@@ -191,6 +231,16 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
             );
         }
     }
+    for l in &d.landmarks {
+        let turn = crate::nav::turn_deg(d.heading_deg, l.bearing_deg);
+        let clamped = turn.clamp(-COMPASS_HALF_SPAN_DEG, COMPASS_HALF_SPAN_DEG);
+        let x = strip.center().x + clamped as f32 * px_per_deg;
+        painter.circle_stroke(
+            Pos2::new(x, strip.bottom() - 4.0),
+            3.0,
+            Stroke::new(1.0, faint),
+        );
+    }
     for w in &d.waypoints {
         let turn = crate::nav::turn_deg(d.heading_deg, w.bearing_deg);
         let clamped = turn.clamp(-COMPASS_HALF_SPAN_DEG, COMPASS_HALF_SPAN_DEG);
@@ -222,6 +272,56 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         mono.clone(),
         text,
     );
+
+    if let Some(n) = &d.notice {
+        let alpha = (n.fade * 4.0).min(1.0);
+        let colour = if n.found { accent } else { faint };
+        let colour = colour.gamma_multiply(alpha);
+        let size = if n.found { 22.0 } else { 16.0 };
+        let p = Pos2::new(c.x, strip.bottom() + 52.0);
+        let galley = painter.layout_no_wrap(n.text.clone(), FontId::proportional(size), colour);
+        let rect = galley
+            .rect
+            .translate(p - galley.rect.center_top())
+            .expand(6.0);
+        painter.rect_filled(rect, 4.0, back.gamma_multiply(alpha));
+        painter.galley(rect.min + Vec2::splat(6.0), galley, colour);
+    }
+
+    if let Some(lines) = &d.landmark_list {
+        let top_right = Pos2::new(screen.right() - MARGIN_PT, screen.top() + MARGIN_PT);
+        let width = lines
+            .iter()
+            .map(|l| {
+                painter
+                    .layout_no_wrap(l.clone(), small.clone(), text)
+                    .rect
+                    .width()
+            })
+            .fold(0.0, f32::max);
+        let line_h = 16.0;
+        let rect = Rect::from_min_size(
+            top_right - Vec2::new(width + 12.0, 0.0),
+            Vec2::new(width + 12.0, lines.len() as f32 * line_h + 8.0),
+        );
+        painter.rect_filled(rect, CornerRadius::same(4), back);
+        for (i, line) in lines.iter().enumerate() {
+            let colour = if i == 0 {
+                text
+            } else if line.starts_with("found") {
+                accent
+            } else {
+                faint
+            };
+            painter.text(
+                rect.min + Vec2::new(6.0, 4.0 + i as f32 * line_h),
+                Align2::LEFT_TOP,
+                line,
+                small.clone(),
+                colour,
+            );
+        }
+    }
 
     if let Some(status) = &d.status {
         let p = screen.center() + Vec2::Y * 40.0;
@@ -293,9 +393,9 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         );
     }
     let help = if d.cursor_captured {
-        "Esc releases the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, H hud, F3 overlay"
+        "Esc releases the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
     } else {
-        "Click to capture the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, H hud, F3 overlay"
+        "Click to capture the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
     };
     painter.text(
         Pos2::new(c.x, screen.bottom() - MARGIN_PT),

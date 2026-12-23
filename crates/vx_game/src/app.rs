@@ -30,9 +30,10 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::args::Args;
 use crate::camera::{FlyCamera, MoveInput};
 use crate::capture::{self, CaptureOutcome};
+use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
 use crate::exposure::{self, Exposure};
 use crate::flight::{Descent, EYE_HEIGHT_M, Flight, SurfaceLoop, tangent_axes};
-use crate::hud::{self, HudData, HudWaypoint};
+use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
@@ -176,6 +177,8 @@ struct Startup {
     /// The vegetation's models and scatter rules (D59), and the models packed for the GPU.
     flora: Arc<vx_worldgen::Flora>,
     vegetation_models: vx_render::PreparedVegetationModels,
+    /// The planet's landmarks scored, named and ranked (D70).
+    discovery: Arc<vx_worldgen::Discovery>,
     load_ms: f64,
 }
 
@@ -268,6 +271,8 @@ struct Running {
     camera_placed: bool,
     player: Player,
     waypoints: Waypoints,
+    /// The landmarks sighted and found this session (D70).
+    discovery: Option<DiscoveryState>,
     input: MoveInput,
     looking: bool,
     cursor_captured: bool,
@@ -413,6 +418,11 @@ impl Running {
                             self.waypoints.remove_active();
                         }
                         KeyCode::KeyH if pressed && !event.repeat => self.show_hud = !self.show_hud,
+                        KeyCode::KeyL if pressed && !event.repeat => {
+                            if let Some(d) = &mut self.discovery {
+                                d.show_list = !d.show_list;
+                            }
+                        }
                         KeyCode::F3 if pressed && !event.repeat => {
                             self.show_overlay = !self.show_overlay;
                         }
@@ -633,6 +643,7 @@ impl Running {
                 WorldPos::body_fixed(DVec3::ZERO),
             ),
             waypoints: Waypoints::default(),
+            discovery: None,
             cursor_captured: false,
             fly_clearance: !args.automated(),
             show_hud: !args.no_hud,
@@ -693,6 +704,36 @@ impl Running {
             }
             PlayerMode::Walk => PlayerMode::Fly,
         };
+    }
+
+    /// Sighted and found landmarks (D70): found ones become named waypoints. An automated run
+    /// starts once the world has settled, so a notice is still showing at its screenshot.
+    fn update_discovery(&mut self, args: &Args) {
+        if args.automated() && self.automation == Automation::WaitingForWorld {
+            return;
+        }
+        let (Some(world), Some(discovery)) = (&self.world, &mut self.discovery) else {
+            return;
+        };
+        let eye = self.camera.position.m;
+        let now_s = self.started.elapsed().as_secs_f64();
+        for event in discovery.update(eye, world.sampler().atlas(), now_s) {
+            match event {
+                DiscoveryEvent::Found(id) => {
+                    let e = &discovery.table().entries()[id as usize];
+                    let radius_m = discovery.table().radius_m();
+                    tracing::info!("found {} ({}, rank {})", e.name, e.kind.name(), e.rank);
+                    self.waypoints.add(
+                        e.name.clone(),
+                        WorldPos::body_fixed(e.dir * (radius_m + e.top_m())),
+                    );
+                }
+                DiscoveryEvent::Sighted(id) => {
+                    let e = &discovery.table().entries()[id as usize];
+                    tracing::info!("sighted {} ({}, rank {})", e.name, e.kind.name(), e.rank);
+                }
+            }
+        }
     }
 
     /// Drops a waypoint at the aimed surface point within the brush reach, or at the feet.
@@ -793,6 +834,7 @@ impl Running {
                     .update(&cull, world.origin(), rebased, &mut self.renderer);
             }
             self.scripted_edit(args);
+            self.update_discovery(args);
         }
         sections.update_ms = ms_since(update_start);
 
@@ -1121,6 +1163,7 @@ impl Running {
             BrushOp::Dig => format!("dig {:.0}", self.brush.radius_voxels),
             BrushOp::Place(m) => format!("place {} {:.0}", m.name(), self.brush.radius_voxels),
         };
+        let (landmarks, notice, landmark_list) = self.hud_landmarks(from, radius_m, w, h);
         HudData {
             mode: self.player.mode.name(),
             grounded: self.player.grounded,
@@ -1148,10 +1191,82 @@ impl Running {
             warp: self.sky.as_ref().map_or(1.0, Sky::warp),
             brush,
             waypoints,
+            landmarks,
+            notice,
+            landmark_list,
             cursor_captured: self.cursor_captured,
             pixels_per_point: self.egui_ctx.pixels_per_point(),
             status: self.startup_status(),
         }
+    }
+
+    /// Sighted landmarks as faint markers, the newest discovery notice, and the list of sighted
+    /// and found landmarks when it is open (D70).
+    fn hud_landmarks(
+        &self,
+        from: DVec3,
+        radius_m: f64,
+        w: u32,
+        h: u32,
+    ) -> (
+        Vec<HudLandmark>,
+        Option<hud::HudNotice>,
+        Option<Vec<String>>,
+    ) {
+        let Some(d) = &self.discovery else {
+            return (Vec::new(), None, None);
+        };
+        let begin = Instant::now();
+        let camera_m = self.camera.position.m;
+        let view_proj = self.camera.view_proj();
+        let distance = |p: DVec3| match self.player.mode {
+            PlayerMode::Walk => nav::surface_distance_m(from, p, radius_m),
+            PlayerMode::Fly => (p - from).length(),
+        };
+        let mut markers = Vec::new();
+        let mut list = d.show_list.then(Vec::new);
+        for (e, seen) in d.log() {
+            let top = e.dir * (radius_m + e.top_m());
+            if seen == Seen::Sighted {
+                markers.push(HudLandmark {
+                    name: e.name.clone(),
+                    marker: nav::project(view_proj, camera_m, top, w, h),
+                    bearing_deg: nav::bearing_deg(from, top),
+                    distance_m: distance(top),
+                });
+            }
+            if let Some(list) = &mut list {
+                list.push(format!(
+                    "{:<8} {} ({}) {}",
+                    if seen == Seen::Found {
+                        "found"
+                    } else {
+                        "sighted"
+                    },
+                    e.name,
+                    e.kind.name(),
+                    hud::distance_text(distance(top))
+                ));
+            }
+        }
+        if let Some(list) = &mut list {
+            let (sighted, found) = d.counts();
+            list.insert(
+                0,
+                format!(
+                    "Landmarks: {found} found, {sighted} sighted of {}",
+                    d.table().entries().len()
+                ),
+            );
+        }
+        let now_s = self.started.elapsed().as_secs_f64();
+        let notice = d.notice(now_s).map(|(n, left)| hud::HudNotice {
+            text: n.text.clone(),
+            found: n.found,
+            fade: left as f32,
+        });
+        d.record_hud_us(begin.elapsed().as_secs_f64() * 1.0e6);
+        (markers, notice, list)
     }
 
     /// What the startup thread is doing while there is no world yet.
@@ -1567,6 +1682,7 @@ impl Running {
             rivers,
             river_walk,
             flora,
+            discovery,
             ..
         } = startup;
         let planet = system.planet.params;
@@ -1625,6 +1741,9 @@ impl Running {
         self.rivers = RiverSet::default();
         self.pending_rivers = Some(rivers);
         self.river_walk = river_walk;
+        let mut state = DiscoveryState::new(discovery);
+        state.show_list = args.landmark_list;
+        self.discovery = Some(state);
         self.world = Some(world);
         self.world_since = Some(Instant::now());
         self.world_error = None;
@@ -2105,6 +2224,18 @@ impl Running {
             self.peaks.river_coverage.mean_pct(),
         );
         println!("{line}");
+        if let Some(d) = &self.discovery {
+            let (sighted, found) = d.counts();
+            println!(
+                "BENCH-DISCOVERY landmarks={} sighted={sighted} found={found} \
+                 update_us_mean={:.2} update_us_max={:.2} hud_us_mean={:.2} hud_us_max={:.2}",
+                d.table().entries().len(),
+                d.update_us_sum / d.updates.max(1) as f64,
+                d.update_us_max,
+                d.hud_us_mean(),
+                d.hud_us_max(),
+            );
+        }
         // The planet's physical character (D69): the preset and what it sets.
         if let Some(p) = planet {
             println!(
@@ -2285,6 +2416,8 @@ fn spawn_startup(
                 let flora = Arc::new(vx_worldgen::Flora::new(config.seed, &params.flora));
                 let vegetation_models = crate::vegetation::prepare_models(&flora)?;
                 stages.mark("flora");
+                let discovery = Arc::new(vx_worldgen::Discovery::new(&atlas, &params, config.seed));
+                stages.mark("discovery");
                 tracing::info!("startup stages: {}", stages.report());
                 let (tiles_tx, tiles_rx) = channel();
                 let rivers = (Arc::clone(&sampler), tiles_tx);
@@ -2304,6 +2437,7 @@ fn spawn_startup(
                     river_walk,
                     flora,
                     vegetation_models,
+                    discovery,
                     load_ms: start.elapsed().as_secs_f64() * 1.0e3,
                 };
                 Ok((startup, rivers))

@@ -1,7 +1,9 @@
 //! Headless tools: `bench-chunk` measures generate and mesh of single planet chunks on one thread
-//! (engineering rule 5), so regressions are numbers; `atlas` builds and views the planet atlas.
+//! (engineering rule 5), so regressions are numbers; `atlas` builds and views the planet atlas;
+//! `landmarks` ranks the planet's landmarks with views of each (D70).
 
 mod atlas_view;
+mod landmarks;
 mod scenic;
 
 use std::time::Instant;
@@ -23,6 +25,7 @@ USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [
                             [--atlas-cells <n>] [--placeholder] [--cold-only] [--no-blend]
                             [--borders]
        vx_tools scenic [--planet <name>] [--radius-km <km>] [--seed <n>] [--count <n>] [--latitude <deg> --longitude <deg>]
+       vx_tools landmarks [--planet <name>] [--seed <n>] [--top <n>] [--kind <name>] [--atlas-dir <dir>]
        vx_tools atlas [--planet <name>] [--radius-km <km>] [--seed <n>] [--cells <n>] [--precipitation-erosion <0..1>] [--threads <n>] [--out <dir>]
                       [--channel <name|all>] [--no-cache] [--placeholder]
                       [--view <lon>,<lat>,<width degrees>]
@@ -85,6 +88,13 @@ fn main() {
     };
     if command == "atlas" {
         if let Err(e) = atlas_view::run(args) {
+            eprintln!("{e}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+        return;
+    }
+    if command == "landmarks" {
+        if let Err(e) = landmarks::run(args) {
             eprintln!("{e}\n\n{USAGE}");
             std::process::exit(2);
         }

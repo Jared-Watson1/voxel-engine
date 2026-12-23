@@ -9,8 +9,8 @@ use std::time::Instant;
 use glam::DVec3;
 use vx_core::PlanetParams;
 use vx_worldgen::{
-    AtlasProgress, AtlasReport, AtlasSample, AtlasStage, Biome, HydroSample, LandmarkKind,
-    PlanetAtlas, ProvinceKind,
+    AtlasProgress, AtlasReport, AtlasSample, AtlasStage, Biome, Discovery, HydroSample,
+    LandmarkKind, PlanetAtlas, ProvinceKind,
 };
 
 const WIDTH: usize = 2048;
@@ -263,7 +263,8 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             t.continental_share()
         );
     }
-    print_geology(&atlas);
+    let discovery = Discovery::new(&atlas, &planet, options.seed);
+    print_geology(&atlas, &discovery);
     for channel in &wanted {
         let image = match *channel {
             "elevation" => elevation_image(&samples, &planet, &view),
@@ -311,7 +312,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             "provinces" => province_image(&atlas, &view),
             "landmarks" => {
                 let mut image = elevation_image(&samples, &planet, &view);
-                draw_landmarks(&mut image, &atlas, &view);
+                draw_landmarks(&mut image, &atlas, &discovery, &view);
                 image
             }
             "plates" | "boundaries" | "uplift" => {
@@ -808,7 +809,7 @@ fn lat_lon(d: DVec3) -> (f64, f64) {
 }
 
 /// Province and landmark counts, the provinces per kind and every landmark with its position.
-fn print_geology(atlas: &PlanetAtlas) {
+fn print_geology(atlas: &PlanetAtlas, discovery: &Discovery) {
     let provinces = atlas.provinces();
     let mut per_kind = [0usize; ProvinceKind::COUNT];
     for p in provinces {
@@ -849,13 +850,17 @@ fn print_geology(atlas: &PlanetAtlas) {
     println!("  {} landmarks", landmarks.len());
     for l in landmarks {
         let (lat, lon) = lat_lon(l.dir);
+        let entry = &discovery.entries()[l.id as usize];
         println!(
-            "    landmark {} {} at --latitude {lat:.4} --longitude {lon:.4}: footprint {:.0} m, base {:.0} m, height {:.0} m, score {:.2}",
+            "    landmark {} {} \"{}\" (rank {}, remarkability {:.1}) at --latitude {lat:.4} --longitude {lon:.4}: footprint {:.0} m, base {:.0} m, relief {:.0} m, recipe score {:.2}",
             l.id,
             l.kind.name(),
+            entry.name,
+            entry.rank,
+            entry.remark.score,
             l.footprint_m,
             l.base_m,
-            l.params.values[0],
+            entry.remark.relief_m,
             l.score
         );
     }
@@ -900,33 +905,51 @@ fn province_image(atlas: &PlanetAtlas, view: &View) -> Image {
     image
 }
 
-/// Landmark footprints as circles over the elevation, coloured by kind, with a cross at the
-/// centre.
-fn draw_landmarks(image: &mut Image, atlas: &PlanetAtlas, view: &View) {
+/// Colour of a landmark kind on the overlay: a fixed hue per kind id, so a kind added later gets
+/// its own colour without a table.
+fn kind_colour(kind: LandmarkKind) -> [u8; 3] {
+    match kind {
+        LandmarkKind::Monolith => [255, 40, 40],
+        k => hue(f64::from(k as u8) * 137.508),
+    }
+}
+
+/// Landmark footprints as circles over the elevation, coloured by kind (printed as a key), with
+/// a cross at the centre whose arms grow with the remarkability; the ten most remarkable get a
+/// second ring.
+fn draw_landmarks(image: &mut Image, atlas: &PlanetAtlas, discovery: &Discovery, view: &View) {
     let radius_m = atlas.radius_m();
-    for l in atlas.landmarks().landmarks() {
-        let colour = match l.kind {
-            LandmarkKind::Monolith => [255, 40, 40],
-            _ => [255, 255, 255],
-        };
-        let (cx, cy) = view.pixel(l.dir);
-        let r_px = (l.footprint_m / radius_m).to_degrees() / view.deg_per_px;
-        let r_px = r_px.max(4.0);
-        let steps = (r_px * 8.0).ceil().max(32.0) as usize;
-        for k in 0..steps {
-            let a = k as f64 / steps as f64 * std::f64::consts::TAU;
-            let (px, py) = (cx + r_px * a.cos(), cy + r_px * a.sin());
-            if px >= 0.0 && py >= 0.0 && (px as usize) < WIDTH && (py as usize) < HEIGHT {
-                image[py as usize * WIDTH + px as usize] = colour;
+    let mut put = |px: i64, py: i64, colour: [u8; 3]| {
+        if px >= 0 && py >= 0 && (px as usize) < WIDTH && (py as usize) < HEIGHT {
+            image[py as usize * WIDTH + px as usize] = colour;
+        }
+    };
+    let mut key: Vec<String> = Vec::new();
+    for e in discovery.ranked().collect::<Vec<_>>().into_iter().rev() {
+        let colour = kind_colour(e.kind);
+        let label = format!("{} {:?}", e.kind.name(), colour);
+        if !key.contains(&label) {
+            key.push(label);
+        }
+        let (cx, cy) = view.pixel(e.dir);
+        let r_px = ((e.footprint_m / radius_m).to_degrees() / view.deg_per_px).max(4.0);
+        let rings: &[f64] = if e.rank <= 10 { &[1.0, 1.6] } else { &[1.0] };
+        for &ring in rings {
+            let r = r_px * ring;
+            let steps = (r * 8.0).ceil().max(32.0) as usize;
+            for k in 0..steps {
+                let a = k as f64 / steps as f64 * std::f64::consts::TAU;
+                put((cx + r * a.cos()) as i64, (cy + r * a.sin()) as i64, colour);
             }
         }
-        for d in -6i64..=6 {
-            for (px, py) in [(cx as i64 + d, cy as i64), (cx as i64, cy as i64 + d)] {
-                if px >= 0 && py >= 0 && (px as usize) < WIDTH && (py as usize) < HEIGHT {
-                    image[py as usize * WIDTH + px as usize] = colour;
-                }
-            }
+        let arm = 4 + (f64::from(e.remark.score) / 10.0) as i64;
+        for d in -arm..=arm {
+            put(cx as i64 + d, cy as i64, colour);
+            put(cx as i64, cy as i64 + d, colour);
         }
+    }
+    if !key.is_empty() {
+        println!("  landmark overlay colours: {}", key.join(", "));
     }
 }
 
