@@ -10,8 +10,8 @@
 // The view culled against is a `CullView` bound at a dynamic offset: the main view at the first
 // slot, each shadow cascade at its own (D37), so one pipeline serves every view. The planes in
 // `Frame` are the main view's and are not read here. A cascade's view turns the horizon test
-// off (casters behind the horizon still shadow what the camera sees) and may keep only the even
-// or odd chunk slots.
+// off (casters behind the horizon still shadow what the camera sees), may keep only the even or
+// odd chunk slots, and may add planes that keep only the casters of the receivers it serves.
 
 struct Frame {
     view_proj: mat4x4<f32>,
@@ -62,8 +62,9 @@ struct Visible {
 
 // One view the cull pass tests the chunks against.
 struct CullView {
-    // Frustum planes as (normal, distance), inside positive; unused planes always pass.
-    planes: array<vec4<f32>, 6>,
+    // Planes as (normal, distance), inside positive: the frustum or light box, then for a shadow
+    // cascade the planes that bound its casters to its receivers; unused planes always pass.
+    planes: array<vec4<f32>, VIEW_PLANES>,
     // x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. y and z: with
     // y above 1 only the slots s with s % y == z, a part of the far cascade's back layer (D37).
     // w: 0.
@@ -86,6 +87,8 @@ struct CullView {
 // view slots follow each other in `visible`.
 const VISIBLE_PER_VIEW: u32 = 65535u;
 
+// crates/vx_render/src/cull.rs VIEW_PLANES.
+const VIEW_PLANES: u32 = 12u;
 const CULL_WORKGROUP_SIZE: u32 = 64u;
 const COMPACT_WORKGROUP_SIZE: u32 = 256u;
 const FLAG_VISIBLE: u32 = 1u;
@@ -105,7 +108,7 @@ fn chunk_mask(chunk: ChunkEntry) -> u32 {
 // Positive vertex test: the corner furthest along the plane normal is outside only when the
 // whole box is. A box straddling a plane passes.
 fn aabb_inside(min_m: vec3<f32>, max_m: vec3<f32>) -> bool {
-    for (var i = 0u; i < 6u; i++) {
+    for (var i = 0u; i < VIEW_PLANES; i++) {
         let plane = cull_view.planes[i];
         let corner = select(min_m, max_m, plane.xyz > vec3<f32>(0.0));
         if dot(plane.xyz, corner) + plane.w < 0.0 {

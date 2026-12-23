@@ -13,7 +13,9 @@
 //! The cascade passes run before the main view's cull (D37): one compute pass culls the chunk
 //! table once per layer rendered this frame, each through its own `CullView` slot (light box
 //! planes with the near plane pushed `caster_reach_m` towards the light, no horizon test, the
-//! slot part of the far cascade's back layer), and compacts each layer's casters into its own
+//! slot part of the far cascade's back layer, and for the cascades rendered whole every frame or
+//! every second frame the planes of [`receiver_planes`], which drop the casters whose shadow
+//! cannot reach a receiver the cascade serves), and compacts each layer's casters into its own
 //! region of the one compacted index buffer; the depth only draws follow with the terrain's
 //! vertex stage (`shadow.wgsl`), timed as `"shadow 0"` to `"shadow 3"`, the first holding the
 //! culls. Sharing one compute pass matters on the M1, where each boundary between dependent
@@ -39,7 +41,7 @@ use glam::{DVec3, Mat4, Vec3, Vec4};
 use vx_core::shadow::{CascadeLayer, CascadePlan, CascadeState, MAX_CASCADES, SlotPart};
 
 use crate::FrameInput;
-use crate::cull::{CullView, light_planes};
+use crate::cull::{CullView, ViewPlanes, light_planes, view_planes};
 use crate::terrain::TerrainPass;
 use crate::timing::GpuTimer;
 
@@ -389,6 +391,121 @@ impl ShadowUniform {
     }
 }
 
+/// Widening of the receiver pyramid's half angles in radians: a middle cascade rendered on one
+/// frame is read on the next, when the camera may have turned (D37).
+const RECEIVER_TURN_MARGIN_RAD: f32 = 0.1;
+/// Metres the receiver pyramid's apex moves back behind the camera: the camera's travel between
+/// a middle cascade's render and its last read (6 m at 3,000 km/h and 60 frames per second).
+const RECEIVER_TRAVEL_MARGIN_M: f32 = 8.0;
+/// Texels the receivers' outline grows by in the map: the lookup's tent filter reaches 1.5
+/// texels and its normal offset a few more (`shadow_sample.wgsl`).
+const RECEIVER_FILTER_MARGIN_TEXELS: f32 = 8.0;
+
+/// Planes that keep a cascade's casters to those whose shadow can fall on a receiver it serves
+/// (M4.7). The lookup picks a cascade for points of the view frustum closer than its split
+/// (`shadow_sample.wgsl`), so its receivers lie in the pyramid of the view frustum cut at the
+/// split. A caster shadows the points behind it along the light, so the casters that matter lie
+/// in that pyramid swept towards the light: in the light's clip space the prism over the
+/// pyramid's outline, no deeper than the pyramid's deepest point. The outline's edges and that
+/// depth give up to six planes, camera relative like the light box's; the pyramid is widened by
+/// [`RECEIVER_TURN_MARGIN_RAD`] and [`RECEIVER_TRAVEL_MARGIN_M`] and its outline by
+/// [`RECEIVER_FILTER_MARGIN_TEXELS`]. `view_proj` is the camera's (reverse-Z perspective,
+/// rotation only view), `light_view_proj` the cascade's orthographic one, `size` the layer's
+/// texels across. No planes when the view is not a perspective one.
+pub(crate) fn receiver_planes(
+    view_proj: Mat4,
+    light_view_proj: Mat4,
+    split_far_m: f32,
+    size: u32,
+) -> Vec<[f32; 4]> {
+    let (r0, r1, r3) = (view_proj.row(0), view_proj.row(1), view_proj.row(3));
+    let forward = r3.truncate();
+    let (fx, fy) = (r0.truncate().length(), r1.truncate().length());
+    if forward.length_squared() < 0.5 || fx <= 0.0 || fy <= 0.0 || split_far_m <= 0.0 {
+        return Vec::new();
+    }
+    let forward = forward.normalize();
+    let right = r0.truncate() / fx;
+    let up = r1.truncate() / fy;
+    let widen = |f: f32| ((1.0 / f).atan() + RECEIVER_TURN_MARGIN_RAD).tan();
+    let (tx, ty) = (widen(fx), widen(fy));
+    let apex = -forward * RECEIVER_TRAVEL_MARGIN_M;
+    let depth = split_far_m + RECEIVER_TRAVEL_MARGIN_M;
+    let mut points = vec![apex];
+    for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+        points.push(apex + depth * (forward + sx * tx * right + sy * ty * up));
+    }
+    let (l0, l1, l2) = (
+        light_view_proj.row(0),
+        light_view_proj.row(1),
+        light_view_proj.row(2),
+    );
+    let clip: Vec<glam::Vec2> = points
+        .iter()
+        .map(|p| glam::Vec2::new(l0.dot(p.extend(1.0)), l1.dot(p.extend(1.0))))
+        .collect();
+    let hull = convex_hull(&clip);
+    if hull.len() < 3 {
+        return Vec::new();
+    }
+    let mut planes = Vec::with_capacity(hull.len() + 1);
+    let margin = RECEIVER_FILTER_MARGIN_TEXELS * 2.0 / size.max(1) as f32;
+    for (k, &a) in hull.iter().enumerate() {
+        let b = hull[(k + 1) % hull.len()];
+        let edge = b - a;
+        // Counter clockwise outline: the inside lies to the left of each edge.
+        let n = glam::Vec2::new(-edge.y, edge.x);
+        let length = n.length();
+        if length <= 0.0 {
+            continue;
+        }
+        let plane = l0 * n.x + l1 * n.y - Vec4::W * (n.dot(a) - margin * length);
+        let scale = plane.truncate().length();
+        if scale > 0.0 {
+            planes.push((plane / scale).to_array());
+        }
+    }
+    let deepest = points
+        .iter()
+        .map(|p| l2.dot(p.extend(1.0)))
+        .fold(f32::MIN, f32::max);
+    let plane = Vec4::W * deepest - l2;
+    let scale = plane.truncate().length();
+    if scale > 0.0 {
+        planes.push((plane / scale).to_array());
+    }
+    planes
+}
+
+/// Counter clockwise convex hull of `points` (Andrew's monotone chain), without collinear
+/// points.
+fn convex_hull(points: &[glam::Vec2]) -> Vec<glam::Vec2> {
+    let mut sorted = points.to_vec();
+    sorted.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    if sorted.len() < 3 {
+        return sorted;
+    }
+    let cross = |o: glam::Vec2, a: glam::Vec2, b: glam::Vec2| (a - o).perp_dot(b - o);
+    let mut hull: Vec<glam::Vec2> = Vec::with_capacity(2 * sorted.len());
+    let chain = |hull: &mut Vec<glam::Vec2>, p: glam::Vec2, start: usize| {
+        while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0
+        {
+            hull.pop();
+        }
+        hull.push(p);
+    };
+    for &p in &sorted {
+        chain(&mut hull, p, 0);
+    }
+    hull.pop();
+    let start = hull.len();
+    for &p in sorted.iter().rev() {
+        chain(&mut hull, p, start);
+    }
+    hull.pop();
+    hull
+}
+
 /// Matches `struct PassView` in `assets/shaders/shadow.wgsl`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
@@ -428,7 +545,7 @@ struct PlannedPass {
     /// Keep the layer's content: a part of a back layer after the first.
     load: bool,
     /// The cull planes of the pass's casters, light space with the caster reach (D37).
-    planes: [[f32; 4]; 6],
+    planes: ViewPlanes,
 }
 
 /// The shadow array with its views; a 1 x 1 stub until [`ShadowPass::configure`] and for a shape
@@ -734,11 +851,25 @@ impl ShadowPass {
                     RenderPart::All => (0, 0),
                     RenderPart::Slots { of, index } => (of, index),
                 };
-                let planes = light_planes(view_proj, reach_depth);
+                let mut planes = light_planes(view_proj, reach_depth).to_vec();
+                // Cascade 0 renders every frame and the middle cascades every second one, so their
+                // casters can be bound to the receivers of this frame's view (with a margin for
+                // the next). The far cascade's layer serves for many frames while the camera
+                // turns, so it keeps every caster in its box.
+                let far = self.far_cascade().is_some_and(|(f, _)| f == cascade);
+                if cascade == 0 || !far {
+                    planes.extend(receiver_planes(
+                        frame.view_proj,
+                        view_proj,
+                        c.split_far_m,
+                        shape.size,
+                    ));
+                }
+                let planes = view_planes(&planes);
                 terrain.cull().write_view(
                     queue,
                     1 + k as u32,
-                    &CullView::new(planes, false).with_slots(of, index),
+                    &CullView::new(&planes, false).with_slots(of, index),
                 );
                 queue.write_buffer(
                     &self.pass_views,

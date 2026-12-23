@@ -40,7 +40,9 @@ struct Params {
 
 struct View {
     // Inside positive; the sixth plane always passes for the main view (far plane at infinity).
-    planes: array<vec4<f32>, 6>,
+    // A shadow view adds the planes that bound its casters to its receivers (terrain_cull.wgsl);
+    // unused planes always pass.
+    planes: array<vec4<f32>, VIEW_PLANES>,
     // x: first instance of the view's region in the visible list. y: instances the region holds.
     // z: 1 to leave out the ground plants (shadow views). w: 0.
     region: vec4<u32>,
@@ -118,13 +120,15 @@ const MAX_VIEWS: u32 = 5u;
 @group(0) @binding(9) var<storage, read_write> args: array<Args>;
 @group(0) @binding(10) var<storage, read_write> visible: array<Visible>;
 
+// crates/vx_render/src/cull.rs VIEW_PLANES.
+const VIEW_PLANES: u32 = 12u;
 const WORKGROUP: u32 = 64u;
 const INSTANCE_UNIT_SCALE: f32 = 64.0;
 const GROUND_LAYER: u32 = 3u;
 const TREE_LAYER: u32 = 0u;
 
 fn sphere_visible(view: u32, centre: vec3<f32>, radius: f32) -> bool {
-    for (var i = 0u; i < 6u; i++) {
+    for (var i = 0u; i < VIEW_PLANES; i++) {
         let p = views[view].planes[i];
         if dot(p.xyz, centre) + p.w < -radius {
             return false;

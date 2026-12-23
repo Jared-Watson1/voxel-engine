@@ -30,7 +30,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use vx_core::{ModelVertex, PackedInstance};
 
-use crate::cull::frustum_planes;
+use crate::cull::{VIEW_PLANES, ViewPlanes, frustum_planes, view_planes};
 use crate::pool::RangeAllocator;
 use crate::{
     DEPTH_COMPARE, DEPTH_FORMAT, FrameInput, GBUFFER_ALBEDO_FORMAT, GBUFFER_NORMAL_FORMAT,
@@ -306,11 +306,11 @@ struct CullParams {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 struct ViewEntry {
-    planes: [[f32; 4]; 6],
+    planes: ViewPlanes,
     region: [u32; 4],
 }
 
-const _: () = assert!(size_of::<ViewEntry>() == 112);
+const _: () = assert!(size_of::<ViewEntry>() == 208);
 
 /// Matches `struct Batch` in `vegetation_cull.wgsl`.
 #[repr(C)]
@@ -366,11 +366,11 @@ struct Batch {
 }
 
 /// A shadow cascade render this frame the vegetation casts into: its pass index in the shadow
-/// pass's plan and its light planes.
+/// pass's plan and its caster planes (the terrain's, D37).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ShadowDraw {
     pub(crate) pass: usize,
-    pub(crate) planes: [[f32; 4]; 6],
+    pub(crate) planes: ViewPlanes,
 }
 
 const MAP_IDLE: u8 = 0;
@@ -984,7 +984,7 @@ impl VegetationPass {
         let p = &self.params;
         let range = p.range_m.map(|r| r.max(0.0));
         let mut views = vec![ViewEntry {
-            planes: frustum_planes(frame.view_proj),
+            planes: view_planes(&frustum_planes(frame.view_proj)),
             region: [0, MAIN_REGION, 0, 0],
         }];
         self.shadow_draws.clear();
@@ -1000,7 +1000,7 @@ impl VegetationPass {
         views.resize(
             MAX_VIEWS,
             ViewEntry {
-                planes: [[0.0; 4]; 6],
+                planes: [[0.0; 4]; VIEW_PLANES],
                 region: [0; 4],
             },
         );

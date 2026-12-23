@@ -94,9 +94,9 @@ const _: () = assert!(size_of::<VisibleEntry>() == 8);
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct CullView {
-    /// Frustum planes as (normal, distance), inside positive ([`frustum_planes`],
-    /// [`light_planes`]).
-    pub planes: [[f32; 4]; 6],
+    /// Planes as (normal, distance), inside positive ([`frustum_planes`], [`light_planes`] and
+    /// a cascade's receiver planes); unused ones are [`PASS_PLANE`].
+    pub planes: ViewPlanes,
     /// x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. y and z: only
     /// the slots `s` with `s % y == z` are culled when y is above 1, a part of the far
     /// cascade's back layer (D37); every slot with y 0 or 1. w: 0.
@@ -107,13 +107,32 @@ pub(crate) struct CullView {
     pub region: [u32; 4],
 }
 
-const _: () = assert!(size_of::<CullView>() == 128);
+const _: () = assert!(size_of::<CullView>() == 224);
+
+/// Planes a cull view holds: the six of a frustum or light box and up to six more that bound a
+/// shadow cascade's casters to the receivers it serves (M4.7). Matches `VIEW_PLANES` in
+/// `terrain_cull.wgsl` and `vegetation_cull.wgsl`.
+pub(crate) const VIEW_PLANES: usize = 12;
+/// A cull view's planes.
+pub(crate) type ViewPlanes = [[f32; 4]; VIEW_PLANES];
+/// A plane every point passes, filling the unused entries of [`ViewPlanes`].
+pub(crate) const PASS_PLANE: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+
+/// `planes` followed by [`PASS_PLANE`]s; planes past [`VIEW_PLANES`] are dropped, which only
+/// keeps more of the view.
+pub(crate) fn view_planes(planes: &[[f32; 4]]) -> ViewPlanes {
+    let mut out = [PASS_PLANE; VIEW_PLANES];
+    for (o, p) in out.iter_mut().zip(planes) {
+        *o = *p;
+    }
+    out
+}
 
 impl CullView {
     /// The view of `planes` over every slot, with the horizon test when `horizon` is set.
-    pub(crate) fn new(planes: [[f32; 4]; 6], horizon: bool) -> Self {
+    pub(crate) fn new(planes: &[[f32; 4]], horizon: bool) -> Self {
         Self {
-            planes,
+            planes: view_planes(planes),
             flags: [u32::from(horizon), 0, 0, 0],
             region: [0; 4],
         }
@@ -965,14 +984,15 @@ mod tests {
             ]
             .map(|o| o as u32)
         );
-        let main = CullView::new(planes(), true);
+        let main = CullView::new(&planes(), true);
         assert_eq!(main.flags, [1, 0, 0, 0]);
         assert_eq!(main.region, [0; 4], "written by CullPass::write_view");
-        assert_eq!(CullView::new(planes(), false).flags[0], 0);
+        assert_eq!(CullView::new(&planes(), false).flags[0], 0);
         assert_eq!(
-            CullView::new(planes(), false).with_slots(8, 3).flags,
+            CullView::new(&planes(), false).with_slots(8, 3).flags,
             [0, 8, 3, 0]
         );
+        assert_eq!(main.planes[6..], [PASS_PLANE; VIEW_PLANES - 6]);
     }
 
     #[test]
