@@ -54,7 +54,9 @@
 //!
 //! The monolith ([`monolith`]) is the worked example.
 
+pub mod falls;
 pub mod monolith;
+pub mod seacliff;
 
 use std::collections::BTreeSet;
 
@@ -146,9 +148,31 @@ impl LandmarkKind {
     /// recipes: a phase 2 recipe replaces its `None` here.
     pub fn recipe(self) -> Option<&'static dyn Recipe> {
         match self {
+            Self::Falls => Some(&falls::Falls),
             Self::Monolith => Some(&monolith::Monolith),
+            Self::SeaCliff => Some(&seacliff::SeaCliff),
             _ => None,
         }
+    }
+}
+
+/// A line of recipe specific detail for the tools (R3: falls and sea cliffs), `None` for kinds
+/// without one.
+pub fn detail(lm: &Landmark) -> Option<String> {
+    match lm.kind {
+        LandmarkKind::Falls => Some(falls::describe(lm)),
+        LandmarkKind::SeaCliff => Some(seacliff::describe(lm)),
+        _ => None,
+    }
+}
+
+/// A place to stand and a point to look at for a screenshot of the landmark (unit directions),
+/// for the tools; `None` for kinds without one.
+pub fn viewpoint(lm: &Landmark, radius_m: f64) -> Option<(DVec3, DVec3)> {
+    match lm.kind {
+        LandmarkKind::Falls => Some(falls::viewpoint(lm, radius_m)),
+        LandmarkKind::SeaCliff => Some(seacliff::viewpoint(lm, radius_m)),
+        _ => None,
     }
 }
 
@@ -405,6 +429,7 @@ pub struct AtlasView<'a> {
     pub(crate) hardness: &'a [f64],
     pub(crate) events: &'a Events,
     pub(crate) hydro: Option<ViewHydro<'a>>,
+    pub(crate) rivers: &'a [crate::atlas::River],
 }
 
 impl AtlasView<'_> {
@@ -518,6 +543,12 @@ impl AtlasView<'_> {
             strahler: h.strahler[v],
             lake: h.lake[v] != u32::MAX,
         })
+    }
+
+    /// The traced rivers with their discharge and hydraulic geometry (the atlas's
+    /// [`crate::PlanetAtlas::rivers`], same indices); empty in the pre hydrology stage.
+    pub fn rivers(&self) -> &[crate::atlas::River] {
+        self.rivers
     }
 
     /// Annual mean temperature (Celsius) and moisture (0 to 1) at `v`; `None` in the pre
@@ -1086,8 +1117,12 @@ mod tests {
         };
         let atlas = crate::PlanetAtlas::build(1, &params, 4, &crate::AtlasProgress::default());
         let lms = atlas.landmarks().landmarks();
-        assert!(!lms.is_empty(), "no monolith at seed 1");
-        assert!(lms.len() <= monolith::Monolith.max_count(&params));
+        let monoliths = lms
+            .iter()
+            .filter(|l| l.kind == LandmarkKind::Monolith)
+            .count();
+        assert!(monoliths > 0, "no monolith at seed 1");
+        assert!(monoliths <= monolith::Monolith.max_count(&params));
         for (k, a) in lms.iter().enumerate() {
             assert_eq!(a.id as usize, k);
             for b in &lms[k + 1..] {

@@ -21,6 +21,8 @@ use vx_core::PlanetParams;
 use crate::atlas::{PlanetAtlas, RiverPoint, RiverSegment, grid_u, locate, node_direction};
 use crate::cubemap::SPACING_MAX_OVER_MEAN;
 use crate::hydro::{ReachClass, WaterMix};
+use crate::landmark::Landmark;
+use crate::landmark::falls::{self, FallsIndex};
 use crate::planet::PlanetSampler;
 use crate::river_curve::{
     ClassRule, CrossSection, LevelCurve, catmull_rom, monotone_cubic, quintic_point, smoothstep,
@@ -322,6 +324,10 @@ pub(crate) struct ReachProfile {
     /// Share in 0 to 1 of the waterfall character (D52): how much of the cascade's steps are
     /// falls with plunge pools.
     pub(crate) fall: f64,
+    /// Share in 0 to 1 of the water falling free over an escarpment fall's lip or churning in its
+    /// plunge pool (D68, [`crate::landmark::falls`]): the carve's fill gives way, the class is a
+    /// waterfall and the surface runs white.
+    pub(crate) free_fall: f64,
 }
 
 /// A segment's centreline: `pieces + 1` unit directions from the segment's first point to its
@@ -370,9 +376,17 @@ pub(crate) struct Centreline {
     /// The segment's two atlas points and the inverse squared length of the chord between them.
     chord: [DVec3; 2],
     inv_chord_sq: f64,
+    /// The escarpment fall on this segment and the planet radius (D68): its river level replaces
+    /// the level curve and the cascade's steps inside the segment.
+    falls: Option<(Landmark, f64)>,
 }
 
 impl Centreline {
+    /// The escarpment fall on this segment, if any.
+    pub(crate) fn falls(&self) -> Option<&Landmark> {
+        self.falls.as_ref().map(|(lm, _)| lm)
+    }
+
     /// Value of the per vertex array `v` (ghost indexed) at piece coordinate `x`, Catmull-Rom.
     #[inline(always)]
     fn smooth(&self, v: &[f64; MAX_PIECES + 3], x: f64) -> f64 {
@@ -478,7 +492,21 @@ impl Centreline {
     pub(crate) fn profile_at_piece(&self, x: f64) -> ReachProfile {
         let u = self.spline_u(x);
         let width_m = self.smooth(&self.width_m, x).max(1e-3);
-        let (level_m, slope, cascade, fall, pool) = self.level_at(u, width_m);
+        let (mut level_m, mut slope, mut cascade, mut fall, mut pool) = self.level_at(u, width_m);
+        let mut free_fall = 0.0;
+        if let Some((lm, radius_m)) = &self.falls {
+            // The fall's level replaces the curve and its steps (which fade out at the segment's
+            // ends, where the fall's level gives way to the curve again).
+            let (z, s) = self.level.at(u);
+            let dir = self.curve(x).0.normalize();
+            let r = falls::river_level(lm, dir, *radius_m, z);
+            level_m = r.level_m;
+            slope = s + (r.slope - s) * r.weight;
+            cascade = (self.rule.cascade_weight(s) * (1.0 - r.weight)).max(r.churn);
+            fall = r.free_fall.max(fall * (1.0 - r.weight));
+            pool *= 1.0 - r.weight;
+            free_fall = r.free_fall.max(r.churn);
+        }
         let discharge =
             self.discharge_m3_s[0] + (self.discharge_m3_s[1] - self.discharge_m3_s[0]) * u;
         ReachProfile {
@@ -492,6 +520,7 @@ impl Centreline {
             discharge_m3_s: discharge,
             cascade,
             fall,
+            free_fall,
         }
     }
 
@@ -503,11 +532,18 @@ impl Centreline {
     pub(crate) fn chord_level_m(&self, n: DVec3) -> f64 {
         let [a, b] = self.chord;
         let t = ((n - a).dot(b - a) * self.inv_chord_sq).clamp(0.0, 1.0);
-        self.level.at(t).0
+        let level = self.level.at(t).0;
+        match &self.falls {
+            Some((lm, radius_m)) => falls::chord_level(lm, n.normalize(), *radius_m, level),
+            None => level,
+        }
     }
 
     /// The class of the reach at profile `p`.
     pub(crate) fn class_of(&self, p: &ReachProfile) -> ReachClass {
+        if p.free_fall > 0.3 {
+            return ReachClass::Waterfall;
+        }
         self.rule
             .class(p.slope, p.discharge_m3_s, p.nominal_width_m)
     }
@@ -644,7 +680,7 @@ pub(crate) fn controls(points: &[RiverPoint], from: usize) -> [DVec3; 4] {
 }
 
 /// The level curve of the segment from `points[from]` (D52).
-fn level_curve(points: &[RiverPoint], from: usize, radius_m: f64) -> LevelCurve {
+pub(crate) fn level_curve(points: &[RiverPoint], from: usize, radius_m: f64) -> LevelCurve {
     let level = |i: Option<usize>| i.and_then(|i| points.get(i)).map(|p| f64::from(p.level_m));
     let len = |i: usize| match (points.get(i), points.get(i + 1)) {
         (Some(a), Some(b)) => (b.dir - a.dir).length() * radius_m,
@@ -667,7 +703,7 @@ fn level_curve(points: &[RiverPoint], from: usize, radius_m: f64) -> LevelCurve 
 
 /// The uniform Catmull-Rom spline through `c` at `u` in 0 to 1, normalised.
 #[inline(always)]
-fn spline(c: &[DVec3; 4], u: f64) -> DVec3 {
+pub(crate) fn spline(c: &[DVec3; 4], u: f64) -> DVec3 {
     let u2 = u * u;
     let u3 = u2 * u;
     let w0 = 0.5 * (-u3 + 2.0 * u2 - u);
@@ -744,6 +780,7 @@ struct SegmentInput<'a> {
     /// Noise phase at `u = 0`, its growth over the segment and the river's place in the noise.
     noise: (f64, f64, DVec3),
     level: LevelCurve,
+    falls: Option<(Landmark, f64)>,
 }
 
 /// Moved directions (the spline plus the meander offset) and the width noise at spline
@@ -762,6 +799,7 @@ fn curve_samples(
         shape,
         noise: (phase0, phase_span, origin),
         level,
+        falls,
     } = input;
     let (a, b) = *ends;
     let n = us.len();
@@ -788,6 +826,9 @@ fn curve_samples(
         };
         phase[i] = phase0 + phase_span * u;
         straight[i] = 1.0 - shape.rule.cascade_weight(level.at(u).1);
+        if let Some((lm, radius_m)) = falls {
+            straight[i] *= 1.0 - falls::straightening(lm, base[i], *radius_m);
+        }
     }
     let mut meander = [0.0f64; FINE_MAX + 3];
     for first in (0..n).step_by(LANES) {
@@ -848,11 +889,25 @@ pub(crate) fn centreline(points: &[RiverPoint], from: usize, shape: &RiverShape)
 /// that grows with the chord length over [`LENGTH_LIMIT_WIDTHS`] widths and the turn over
 /// [`TURN_LIMIT`], so bends get short pieces and straight reaches long ones, up to
 /// [`MAX_PIECES`] in all (the cost is then scaled to fit).
+#[cfg(test)]
 pub(crate) fn centreline_at_phase(
     points: &[RiverPoint],
     from: usize,
     phase0: f64,
     shape: &RiverShape,
+) -> Centreline {
+    centreline_with_falls(points, from, phase0, shape, None)
+}
+
+/// [`centreline_at_phase`] for a segment that holds the escarpment fall `falls` (D68): the
+/// meander fades out where the fall's level takes over (a river over bedrock at a fall runs
+/// straight), and the fall's level replaces the level curve.
+pub(crate) fn centreline_with_falls(
+    points: &[RiverPoint],
+    from: usize,
+    phase0: f64,
+    shape: &RiverShape,
+    falls: Option<Landmark>,
 ) -> Centreline {
     let radius_m = shape.radius_m;
     let c = controls(points, from);
@@ -869,6 +924,7 @@ pub(crate) fn centreline_at_phase(
         shape,
         noise: (phase0, phase_span, origin),
         level,
+        falls: falls.map(|lm| (lm, radius_m)),
     };
 
     // Fine pass: sample the curve and measure its cost between samples.
@@ -1120,6 +1176,7 @@ pub(crate) fn centreline_at_phase(
             let len_sq = (c[2] - c[1]).length_squared();
             if len_sq > 0.0 { 1.0 / len_sq } else { 0.0 }
         },
+        falls: falls.map(|lm| (lm, radius_m)),
     }
 }
 
@@ -1228,6 +1285,8 @@ const SECTION_SPACING_MIN_M: f64 = 6.0;
 const SECTION_SPACING_MAX_M: f64 = 400.0;
 /// Most sub sections of one piece.
 const MAX_SUBDIVISIONS: usize = 48;
+/// Most subdivisions of a piece crossing an escarpment fall's arcs and pools (D68).
+const FALLS_MAX_SUBDIVISIONS: usize = 512;
 /// Share of the radius of curvature the corridor's inner half width stays under, so the inner
 /// edge never folds.
 const INNER_FOLD_SHARE: f64 = 0.8;
@@ -1269,10 +1328,16 @@ pub(crate) fn river_tiles_on(
     let radius_m = params.radius_m();
     let shape = RiverShape::new(seed, params);
     let grid = TileGrid::new(atlas.cells_per_face(), cells_per_tile);
+    let falls = FallsIndex::of(atlas);
 
     let rivers: Vec<usize> = (0..atlas.rivers().len()).collect();
     let sections = par_map(&rivers, threads, |&river_index| {
-        let mut sections = river_sections(&atlas.rivers()[river_index].points, &shape);
+        let mut sections = river_sections(
+            &atlas.rivers()[river_index].points,
+            &shape,
+            &falls,
+            river_index as u32,
+        );
         for s in &mut sections {
             s.water_mix = atlas.river_water_mix(river_index, s.point as usize);
         }
@@ -1425,7 +1490,11 @@ fn section_at(line: &Centreline, x: f64, shape: &RiverShape) -> Section {
         let bed = section.target(d, 1.0);
         let depth_m = (-bed).max(0.0);
         let x_across = ((y_m - centre_m) / a_eff).abs();
-        let speed = speed_at(&reach, x_across);
+        let mut speed = speed_at(&reach, x_across);
+        if reach.free_fall > 0.0 && x_across < 1.0 {
+            // Over a fall's lip and in its pool the water runs as fast as the target holds.
+            speed += (SPEED_MAX_M_S - speed) * reach.free_fall;
+        }
         let p = (dir + left * (y_m / radius_m)).normalize() * (radius_m + reach.level_m);
         SectionVertex {
             position_m: p,
@@ -1448,13 +1517,20 @@ fn section_at(line: &Centreline, x: f64, shape: &RiverShape) -> Section {
 /// The sections of a river: every centreline piece of every segment, subdivided where the curve
 /// departs from its chord or the sections would be farther apart than the surface can be
 /// trusted to follow `z_w` (a cascade's sills need a spacing of a fraction of a step).
-fn river_sections(points: &[RiverPoint], shape: &RiverShape) -> Vec<Section> {
+fn river_sections(
+    points: &[RiverPoint],
+    shape: &RiverShape,
+    falls: &FallsIndex,
+    river: u32,
+) -> Vec<Section> {
     let phases = river_phases(points, shape);
     phases
         .iter()
         .enumerate()
         .take(points.len().saturating_sub(1))
-        .flat_map(|(from, &phase)| segment_sections(points, from, phase, shape))
+        .flat_map(|(from, &phase)| {
+            segment_sections(points, from, phase, shape, falls.get(river, from as u32))
+        })
         .collect()
 }
 
@@ -1467,10 +1543,11 @@ fn segment_sections(
     from: usize,
     phase: f64,
     shape: &RiverShape,
+    falls: Option<Landmark>,
 ) -> Vec<Section> {
     let radius_m = shape.radius_m;
     let mut out: Vec<Section> = Vec::new();
-    let line = centreline_at_phase(points, from, phase, shape);
+    let line = centreline_with_falls(points, from, phase, shape, falls);
     if from == 0 {
         out.push(section_at(&line, 0.0, shape));
     }
@@ -1491,8 +1568,19 @@ fn segment_sections(
             (SECTION_SPACING_WIDTHS * mid.width_m)
                 .clamp(SECTION_SPACING_MIN_M, SECTION_SPACING_MAX_M)
         };
+        // An escarpment fall's arcs and pools get sections a fraction of the arc apart, so the
+        // falling sheet follows its curve (D68).
+        let fine = line
+            .falls()
+            .and_then(|lm| falls::section_spacing_m(lm, start, end, radius_m));
+        let spacing_m = fine.map_or(spacing_m, |f| spacing_m.min(f));
+        let limit = if fine.is_some() {
+            FALLS_MAX_SUBDIVISIONS
+        } else {
+            MAX_SUBDIVISIONS
+        };
         let by_length = (length_m / spacing_m).ceil() as usize;
-        let n = by_curve.max(by_length).clamp(1, MAX_SUBDIVISIONS);
+        let n = by_curve.max(by_length).clamp(1, limit);
         for j in 1..=n {
             out.push(section_at(&line, k as f64 + j as f64 / n as f64, shape));
         }
@@ -1829,8 +1917,13 @@ impl RiverCorridors {
         let atlas = self.sampler.atlas();
         let points = &atlas.rivers()[river as usize].points;
         let phase = self.sampler.river_phase(river, from);
-        let mut sections =
-            segment_sections(points, from as usize, phase, self.sampler.river_shape());
+        let mut sections = segment_sections(
+            points,
+            from as usize,
+            phase,
+            self.sampler.river_shape(),
+            self.sampler.falls_on(river, from),
+        );
         for s in &mut sections {
             s.water_mix = atlas.river_water_mix(river as usize, s.point as usize);
         }

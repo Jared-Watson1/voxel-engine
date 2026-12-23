@@ -54,8 +54,9 @@ pub(crate) const CATMULL_ROM_OVERSHOOT_F64: f64 = pyramid::CATMULL_ROM_OVERSHOOT
 /// the discharge (D53); the erodibility follows the precipitation. Version 6: the geology layer
 /// (D67): the tectonic fields kept, provinces with rock columns, volcano, crater and ice lists,
 /// and the landmarks (D68) written into the elevation before the drainage (pre hydrology) or
-/// after the hydrology.
-pub const ATLAS_VERSION: u32 = 6;
+/// after the hydrology. Version 7: the post hydrology recipes see the final river widths, and
+/// the falls and sea cliff landmarks (M4.8 R3).
+pub const ATLAS_VERSION: u32 = 7;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
 /// the cache file.

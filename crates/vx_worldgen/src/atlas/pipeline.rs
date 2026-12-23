@@ -237,6 +237,7 @@ fn build(
             &tectonics,
             &fields.hardness,
             None,
+            &[],
             params,
             seed,
         );
@@ -289,8 +290,19 @@ fn build(
             threshold_m2: rivers::threshold_m2(&graph, params),
             params,
         });
-        // The post hydrology landmarks read the drainage and the climate and write their large
-        // form into the stored elevation (D68); the climate and biomes are not recomputed.
+        let mut river_mix = Vec::new();
+        let mut river_offsets = vec![0u32];
+        for (river, ids) in rivers.iter_mut().zip(&river_vertices) {
+            for (point, &v) in river.points.iter_mut().zip(ids) {
+                point.discharge_m3_s = h.discharge[v as usize] as f32;
+                river_mix.push(h.vertex_mix[v as usize]);
+            }
+            river_offsets.push(river_mix.len() as u32);
+        }
+        rivers::apply_hydraulic_geometry(&mut rivers, params);
+        // The post hydrology landmarks read the drainage, the climate and the rivers (with their
+        // discharge and hydraulic geometry) and write their large form into the stored elevation
+        // (D68); the climate, biomes and river courses are not recomputed.
         let moisture = graph.vertex_values(&climate.moisture);
         geo.elevation = std::mem::take(&mut surface.elevation);
         let written = geo.stage(
@@ -306,6 +318,7 @@ fn build(
                 temperature_c: &temperature_c,
                 moisture: &moisture,
             }),
+            &rivers,
             params,
             seed,
         );
@@ -313,16 +326,6 @@ fn build(
         if written {
             elevation = graph.to_face_grids(&to_f32(&surface.elevation), 0.0, threads);
         }
-        let mut river_mix = Vec::new();
-        let mut river_offsets = vec![0u32];
-        for (river, ids) in rivers.iter_mut().zip(&river_vertices) {
-            for (point, &v) in river.points.iter_mut().zip(ids) {
-                point.discharge_m3_s = h.discharge[v as usize] as f32;
-                river_mix.push(h.vertex_mix[v as usize]);
-            }
-            river_offsets.push(river_mix.len() as u32);
-        }
-        rivers::apply_hydraulic_geometry(&mut rivers, params);
         let grid = |values: &[f32]| graph.to_face_grids(values, 0.0, threads);
         let discharge: Vec<f32> = h.discharge.iter().map(|&q| q as f32).collect();
         let lake_ids = graph.to_face_grids(
@@ -444,6 +447,7 @@ impl BuildGeology {
         tectonics: &VertexTectonics,
         hardness: &[f64],
         hydro: Option<ViewHydro<'_>>,
+        rivers: &[super::River],
         params: &PlanetParams,
         seed: u64,
     ) -> bool {
@@ -457,6 +461,7 @@ impl BuildGeology {
                 hardness,
                 events: &self.events,
                 hydro,
+                rivers,
             };
             landmark::run_stage(stage, &view, params, seed, &mut self.placed)
         };
@@ -651,6 +656,7 @@ mod tests {
             (4, 0x700d_e561_eeb7_94b1, 0x8b30_4943_d92a_c06b),
             (5, 0xe478_2c90_ee65_cd0e, 0x44f6_9f17_ee53_e79b),
             (6, 0x1acc_209d_4cb8_c30b, 0x1b28_efb4_30a0_4a1f),
+            (7, 0x5c35_0b82_3b31_1fcc, 0x1b28_efb4_30a0_4a1f),
         ];
         let built = fingerprint(&shared().0);
         let placeholder = fingerprint(&PlanetAtlas::placeholder(1, &params(64)));

@@ -571,7 +571,7 @@ fn lat_lon(d: DVec3) -> (f64, f64) {
 }
 
 /// Heading clockwise from north at `from` towards `to`, degrees in 0 to 360.
-fn heading_deg(from: DVec3, to: DVec3) -> f64 {
+pub(crate) fn heading_deg(from: DVec3, to: DVec3) -> f64 {
     let (east, north) = tangent_axes(from);
     let v = to - from * to.dot(from);
     east.dot(v)
