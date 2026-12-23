@@ -78,8 +78,11 @@ impl VoxelGrid {
 
     /// The grid at twice the cell size: a coarse cell is solid when at least `keep` of its
     /// eight fine cells are, or when at least two are of a palette entry `structural` lists
-    /// (trunks and stems, which would otherwise vanish at coarse levels); it takes the most
-    /// common solid entry, structural ones first, ties to the lower index. `origin` must be even.
+    /// (trunks and stems, which would otherwise vanish at coarse levels). A cell solid by `keep`
+    /// takes the most common entry of the larger group, structural or not (so a crown with a
+    /// trunk or branches through it keeps its foliage colour at coarse levels, D71); a cell
+    /// solid by its structure alone takes the most common structural entry; ties go to the lower
+    /// index. `origin` must be even.
     pub(crate) fn downsample(&self, keep: usize, structural: &[u8]) -> VoxelGrid {
         debug_assert!(self.origin.iter().all(|o| o % 2 == 0));
         let dims = self.dims.map(|d| d.div_ceil(2));
@@ -104,10 +107,11 @@ impl VoxelGrid {
                             }
                         }
                     }
-                    let value = if structure >= 2 {
+                    let value = if solid >= keep {
+                        let trunk = structure * 2 > solid;
+                        best(&counts, |c| structural.contains(&c) == trunk)
+                    } else if structure >= 2 {
                         best(&counts, |c| structural.contains(&c))
-                    } else if solid >= keep {
-                        best(&counts, |_| true)
                     } else {
                         0
                     };
@@ -210,6 +214,23 @@ mod tests {
         assert_eq!(d.get(0, 1, 0), 1);
         assert_eq!(d.get(1, 0, 1), 3, "the majority entry wins");
         assert_eq!(d.solid(), 3);
+        // Foliage of two shades around two trunk cells: the foliage outnumbers the trunk, so the
+        // coarse cell keeps a foliage shade though the trunk is the most common single entry.
+        let mut c = VoxelGrid::new([2, 2, 2], [0, 0, 0]);
+        for (k, (x, y, z)) in [
+            (0, 0, 0),
+            (0, 1, 0),
+            (1, 0, 0),
+            (1, 1, 0),
+            (0, 0, 1),
+            (1, 0, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            c.set(x, y, z, [1, 1, 2, 2, 3, 4][k]);
+        }
+        assert_eq!(c.downsample(3, &[1]).get(0, 0, 0), 2);
     }
 
     #[test]

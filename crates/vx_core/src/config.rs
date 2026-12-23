@@ -2137,6 +2137,20 @@ pub struct FloraParams {
     /// Seeded variants generated per species. Design default 3. Range
     /// [`FloraParams::VARIANTS_RANGE`].
     pub variants: u32,
+    /// First wavelength of the stand noise that splits wooded land into forests, groves and
+    /// open ground (D71). Design default 400. Range [`FloraParams::STAND_SCALE_RANGE_M`].
+    pub stand_scale_m: f64,
+    /// Share of the land open where the climate supports a closed forest: the clearings and
+    /// meadows of the stand field (D71). Design default 0.15. Range
+    /// [`FloraParams::CLEARING_SHARE_RANGE`].
+    pub clearing_share: f64,
+    /// First wavelength of the disturbance field (fire, windthrow and slides) whose patches hold
+    /// young forest or none (D71). Design default 1,500. Range
+    /// [`FloraParams::DISTURBANCE_SCALE_RANGE_M`].
+    pub disturbance_scale_m: f64,
+    /// Scale of the largest individuals of old stands over a mature tree (D71). Design default
+    /// 1.6. Range [`FloraParams::MAX_AGE_SCALE_RANGE`].
+    pub max_age_scale: f64,
 }
 
 impl Default for FloraParams {
@@ -2150,6 +2164,10 @@ impl Default for FloraParams {
             season_amplitude_c: 10.0,
             slope_share: 0.8,
             variants: 3,
+            stand_scale_m: 400.0,
+            clearing_share: 0.15,
+            disturbance_scale_m: 1500.0,
+            max_age_scale: 1.6,
         }
     }
 }
@@ -2172,6 +2190,14 @@ impl FloraParams {
     pub const SLOPE_SHARE_RANGE: RangeInclusive<f64> = 0.1..=1.0;
     /// Supported range of `variants`.
     pub const VARIANTS_RANGE: RangeInclusive<u32> = 1..=8;
+    /// Supported range of `stand_scale_m`.
+    pub const STAND_SCALE_RANGE_M: RangeInclusive<f64> = 100.0..=2000.0;
+    /// Supported range of `clearing_share`.
+    pub const CLEARING_SHARE_RANGE: RangeInclusive<f64> = 0.0..=0.5;
+    /// Supported range of `disturbance_scale_m`.
+    pub const DISTURBANCE_SCALE_RANGE_M: RangeInclusive<f64> = 300.0..=6000.0;
+    /// Supported range of `max_age_scale`.
+    pub const MAX_AGE_SCALE_RANGE: RangeInclusive<f64> = 1.0..=2.5;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -2207,6 +2233,26 @@ impl FloraParams {
             "flora.variants",
             f64::from(self.variants),
             &u32_range(&Self::VARIANTS_RANGE),
+        )?;
+        check(
+            "flora.stand_scale_m",
+            self.stand_scale_m,
+            &Self::STAND_SCALE_RANGE_M,
+        )?;
+        check(
+            "flora.clearing_share",
+            self.clearing_share,
+            &Self::CLEARING_SHARE_RANGE,
+        )?;
+        check(
+            "flora.disturbance_scale_m",
+            self.disturbance_scale_m,
+            &Self::DISTURBANCE_SCALE_RANGE_M,
+        )?;
+        check(
+            "flora.max_age_scale",
+            self.max_age_scale,
+            &Self::MAX_AGE_SCALE_RANGE,
         )
     }
 }
@@ -2353,6 +2399,13 @@ mod tests {
             ("tree_line_c", FloraParams::TREE_LINE_RANGE_C),
             ("season_amplitude_c", FloraParams::SEASON_RANGE_C),
             ("slope_share", FloraParams::SLOPE_SHARE_RANGE),
+            ("stand_scale_m", FloraParams::STAND_SCALE_RANGE_M),
+            ("clearing_share", FloraParams::CLEARING_SHARE_RANGE),
+            (
+                "disturbance_scale_m",
+                FloraParams::DISTURBANCE_SCALE_RANGE_M,
+            ),
+            ("max_age_scale", FloraParams::MAX_AGE_SCALE_RANGE),
         ] {
             for v in [*range.start(), *range.end()] {
                 flora(&format!("{field}: {v:?}")).unwrap_or_else(|e| panic!("{field}: {e}"));

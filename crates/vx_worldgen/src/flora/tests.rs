@@ -79,10 +79,13 @@ fn find_site(want: impl Fn(&Site) -> bool) -> DVec3 {
 fn forest() -> DVec3 {
     static D: OnceLock<DVec3> = OnceLock::new();
     *D.get_or_init(|| {
+        let rules = Rules::new(sampler(), flora().params());
+        // In a closed stand of the stand field (D71), not one of its clearings.
         find_site(|s| {
             matches!(s.ground, Ground::Grass(0))
                 && (6.0..16.0).contains(&s.temperature_c)
                 && s.moisture > 0.65
+                && super::stand::stand_at(s.p.normalize(), s, &rules).canopy > 0.8
         })
     })
 }
@@ -369,26 +372,26 @@ fn tree_density_rises_with_moisture_and_falls_above_the_tree_line() {
     };
     let mut last = 0.0;
     for m in [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] {
-        let d = rules.tree_density(&site(10.0, m, 15.0));
+        let d = rules.tree_potential(&site(10.0, m, 15.0));
         assert!(d >= last, "density falls with moisture at {m}");
         last = d;
     }
     assert!(last > 0.8);
-    assert!(rules.tree_density(&site(10.0, 0.0, 15.0)) < 0.05);
+    assert!(rules.tree_potential(&site(10.0, 0.0, 15.0)) < 0.05);
     let line = flora().params().tree_line_c;
-    assert_eq!(rules.tree_density(&site(2.0, 0.9, line - 2.0)), 0.0);
-    assert!(rules.tree_density(&site(2.0, 0.9, line + 2.0)) > 0.8);
+    assert_eq!(rules.tree_potential(&site(2.0, 0.9, line - 2.0)), 0.0);
+    assert!(rules.tree_potential(&site(2.0, 0.9, line + 2.0)) > 0.8);
     let mut steep = site(10.0, 0.9, 15.0);
     steep.slope = 0.59;
-    assert!(rules.tree_density(&steep) < 0.01);
+    assert!(rules.tree_potential(&steep) < 0.01);
     let mut snow = site(10.0, 0.9, 15.0);
     snow.ground = Ground::Snow;
-    assert_eq!(rules.tree_density(&snow), 0.0);
+    assert_eq!(rules.tree_potential(&snow), 0.0);
     // The erosion filter's spurs thin a half open wood, its gullies thicken it (D54).
     let (mut spur, mut gully) = (site(10.0, 0.45, 15.0), site(10.0, 0.45, 15.0));
     (spur.ridge, gully.ridge) = (1.0, -1.0);
-    let open = rules.tree_density(&site(10.0, 0.45, 15.0));
-    assert!(rules.tree_density(&spur) < open && open < rules.tree_density(&gully));
+    let open = rules.tree_potential(&site(10.0, 0.45, 15.0));
+    assert!(rules.tree_potential(&spur) < open && open < rules.tree_potential(&gully));
 }
 
 #[test]
@@ -532,6 +535,33 @@ fn the_range_ends_of_every_parameter_build_and_scatter() {
         ..base
     });
     assert!(steep <= gentle);
+    // The stand field's parameters (D71) at both ends of their ranges; no clearings at all
+    // leave at least as many trees in the forest as the widest.
+    let with_trees = |params: &FloraParams| {
+        placed_by(&Flora::new(SEED, params), s, key, &[])
+            .iter()
+            .filter(|p| p.layer == Layer::Tree)
+            .count()
+    };
+    for end in [0, 1] {
+        let pick = |r: &std::ops::RangeInclusive<f64>| if end == 0 { *r.start() } else { *r.end() };
+        with_trees(&FloraParams {
+            stand_scale_m: pick(&FloraParams::STAND_SCALE_RANGE_M),
+            disturbance_scale_m: pick(&FloraParams::DISTURBANCE_SCALE_RANGE_M),
+            max_age_scale: pick(&FloraParams::MAX_AGE_SCALE_RANGE),
+            ..base
+        });
+    }
+    let clearings = |clearing_share: f64| {
+        with_trees(&FloraParams {
+            clearing_share,
+            ..base
+        })
+    };
+    assert!(
+        clearings(*FloraParams::CLEARING_SHARE_RANGE.start())
+            >= clearings(*FloraParams::CLEARING_SHARE_RANGE.end())
+    );
     // At level 1 the default's shrubs and ground plants are gone, at level 6 everything.
     assert!(
         placed(s, key.parent(), &[])
@@ -712,4 +742,367 @@ fn each_layer_looks_as_far_as_the_later_layers_reach() {
     // The tree pass looks past the boulder pass by the boulder's reach to the trees.
     let all = layer_margins_m([true; 4]);
     assert!(all[0] > all[1] + 1.5 && all[1] > all[2] + 3.0, "{all:?}");
+}
+
+/// A tree the stand field accepts on the scatter's tree grid (D71), in a square's tangent frame.
+#[derive(Debug, Clone, Copy)]
+struct SquareTree {
+    /// Metres east and north of the square's centre, in its tangent frame.
+    at: (f64, f64),
+    species: Species,
+    age: f64,
+    height_m: f64,
+}
+
+/// The trees over a square of `side_m` around `dir`, from the scatter's own candidates and
+/// acceptance (the stand field, the species, the size by age), without the chunks: the tree
+/// layer is the first, so no other layer excludes a tree. The sites are at slope 0. Also the
+/// forest support of each 50 m cell's candidates, averaged.
+fn square_trees(dir: DVec3, side_m: f64) -> (Vec<SquareTree>, Vec<f64>) {
+    let s = sampler();
+    let f = flora();
+    let params = f.params();
+    let rules = Rules::new(s, params);
+    let mut memo = crate::ground::GroundMemo::new();
+    let centre = dir * (s.radius_m() + s.height_m(dir));
+    let east = DVec3::Y.cross(dir).normalize_or(DVec3::X);
+    let north = dir.cross(east);
+    let half = 0.5 * side_m;
+    let cells_per_side = (side_m / 50.0) as usize;
+    let mut support = vec![(0.0, 0usize); cells_per_side * cells_per_side];
+    let n = scatter::cells(s.radius_m(), params.spacing_m[Layer::Tree as usize]);
+    let layer_seed = crate::seed::derive_seed64(SEED, crate::seed::STREAM_SCATTER);
+    let reach = DVec3::splat(half + 50.0);
+    let mut trees = Vec::new();
+    for (face, i_lo, i_hi, j_lo, j_hi) in scatter::cell_ranges(centre - reach, centre + reach, n) {
+        for j in j_lo..=j_hi {
+            for i in i_lo..=i_hi {
+                let (d, hash) = scatter::candidate(layer_seed, n, face, i, j);
+                if d.dot(dir) < 0.99 {
+                    continue;
+                }
+                let p = d * (s.radius_m() + s.height_m(d));
+                let at = ((p - centre).dot(east), (p - centre).dot(north));
+                if at.0.abs() >= half || at.1.abs() >= half {
+                    continue;
+                }
+                let site = rules.site(s, p, 0.0, None, &mut memo);
+                let cell = ((at.1 + half) / 50.0) as usize * cells_per_side
+                    + ((at.0 + half) / 50.0) as usize;
+                if matches!(site.ground, Ground::Grass(_)) {
+                    support[cell].0 += rules.forest_support(&site);
+                }
+                support[cell].1 += 1;
+                let stand = super::stand::stand_at(d, &site, &rules);
+                if super::grid::nth(hash, 2) >= f64::from(stand.density) {
+                    continue;
+                }
+                let species = [Species::Conifer, Species::Broadleaf, Species::Acacia]
+                    [super::stand::species_of(&stand, super::grid::nth(hash, 3))];
+                let variants = params.variants as usize;
+                let (scale, variant) = scatter::tree_size(
+                    f64::from(stand.age),
+                    species,
+                    hash,
+                    variants,
+                    params.max_age_scale,
+                );
+                let model = &f.models()[usize::from(f.model_index(species, 0, variant))];
+                trees.push(SquareTree {
+                    at,
+                    species,
+                    age: f64::from(stand.age),
+                    height_m: model.height_m * scale * (0.45 + 0.55 * rules.tree_line(&site)),
+                });
+            }
+        }
+    }
+    let support = support
+        .iter()
+        .map(|&(sum, count)| sum / count.max(1) as f64)
+        .collect();
+    (trees, support)
+}
+
+/// The trees of a 4 km square of temperate wet ground where conifers and broadleaf trees both
+/// grow, and the forest support of its 50 m cells.
+fn mixed_forest_square() -> &'static (Vec<SquareTree>, Vec<f64>) {
+    static SQ: OnceLock<(Vec<SquareTree>, Vec<f64>)> = OnceLock::new();
+    SQ.get_or_init(|| {
+        let rules = Rules::new(sampler(), flora().params());
+        let dir = find_site(|s| {
+            let (conifer, _) = rules.tree_shares(s);
+            matches!(s.ground, Ground::Grass(0))
+                && (0.3..0.7).contains(&conifer)
+                && s.moisture > 0.65
+                && rules.forest_support(s) > 0.95
+        });
+        let start = Instant::now();
+        let out = square_trees(dir, 4000.0);
+        eprintln!(
+            "{} trees over 4 km at {dir} in {:.1} s",
+            out.0.len(),
+            start.elapsed().as_secs_f64()
+        );
+        out
+    })
+}
+
+#[test]
+fn stands_cluster_into_forests_and_clearings() {
+    let (trees, support) = mixed_forest_square();
+    let per_side = (support.len() as f64).sqrt() as usize;
+    let mut counts = vec![0usize; support.len()];
+    for t in trees {
+        let cell =
+            ((t.at.1 + 2000.0) / 50.0) as usize * per_side + ((t.at.0 + 2000.0) / 50.0) as usize;
+        counts[cell] += 1;
+    }
+    // The cells of temperate wet ground: where the climate alone would close the forest.
+    let wet: Vec<f64> = counts
+        .iter()
+        .zip(support)
+        .filter(|&(_, &s)| s > 0.8)
+        .map(|(&c, _)| c as f64)
+        .collect();
+    assert!(
+        wet.len() * 2 > counts.len(),
+        "{} wet cells of {}",
+        wet.len(),
+        counts.len()
+    );
+    let mean = wet.iter().sum::<f64>() / wet.len() as f64;
+    let var = wet.iter().map(|c| (c - mean) * (c - mean)).sum::<f64>() / wet.len() as f64;
+    let cv = var.sqrt() / mean;
+    let empty = wet.iter().filter(|&&c| c == 0.0).count() as f64 / wet.len() as f64;
+    eprintln!(
+        "{} wet cells, mean {mean:.1} trees per 50 m cell, coefficient of variation {cv:.2}, {:.1} % empty",
+        wet.len(),
+        100.0 * empty
+    );
+    assert!(cv > 0.8, "coefficient of variation {cv}");
+    assert!(empty >= 0.1, "empty share {empty}");
+}
+
+#[test]
+fn species_cluster() {
+    let (trees, _) = mixed_forest_square();
+    // Nearest neighbours through 25 m buckets.
+    let key = |at: (f64, f64)| {
+        (
+            ((at.0 + 2000.0) / 25.0) as i64,
+            ((at.1 + 2000.0) / 25.0) as i64,
+        )
+    };
+    let mut buckets: std::collections::BTreeMap<(i64, i64), Vec<usize>> = Default::default();
+    for (k, t) in trees.iter().enumerate() {
+        buckets.entry(key(t.at)).or_default().push(k);
+    }
+    let (mut same, mut pairs) = (0usize, 0usize);
+    let mut seen = [0usize; 3];
+    for (k, t) in trees.iter().enumerate() {
+        let (bx, by) = key(t.at);
+        let mut best = (f64::MAX, usize::MAX);
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                for &o in buckets
+                    .get(&(bx + dx, by + dy))
+                    .map_or(&[][..], Vec::as_slice)
+                {
+                    if o == k {
+                        continue;
+                    }
+                    let (ex, ey) = (trees[o].at.0 - t.at.0, trees[o].at.1 - t.at.1);
+                    let d = (ex * ex + ey * ey).sqrt();
+                    if d < best.0 {
+                        best = (d, o);
+                    }
+                }
+            }
+        }
+        if best.1 == usize::MAX {
+            continue;
+        }
+        pairs += 1;
+        same += usize::from(trees[best.1].species == t.species);
+        seen[t.species as usize] += 1;
+    }
+    let share = same as f64 / pairs.max(1) as f64;
+    eprintln!(
+        "{pairs} trees with a neighbour, {:.1} % of the same species, by species {seen:?}",
+        100.0 * share
+    );
+    // Both species grow in the square.
+    assert!(seen[0] * 10 > pairs && seen[1] * 10 > pairs, "{seen:?}");
+    assert!(share > 0.7, "same species share {share}");
+}
+
+#[test]
+fn tree_height_follows_stand_age() {
+    let (trees, _) = mixed_forest_square();
+    let mean = |lo: f64, hi: f64| {
+        let (sum, n) = trees
+            .iter()
+            .filter(|t| t.species == Species::Broadleaf && (lo..hi).contains(&t.age))
+            .fold((0.0, 0usize), |(s, n), t| (s + t.height_m, n + 1));
+        (sum / n.max(1) as f64, n)
+    };
+    let (young, n_young) = mean(0.0, 0.35);
+    let (old, n_old) = mean(0.7, 1.01);
+    let tallest = trees.iter().map(|t| t.height_m).fold(0.0, f64::max);
+    eprintln!(
+        "broadleaf: young stands {young:.1} m ({n_young}), old stands {old:.1} m ({n_old}), tallest tree {tallest:.1} m"
+    );
+    assert!(n_young > 20 && n_old > 20, "{n_young} young, {n_old} old");
+    assert!(old > 1.4 * young, "old {old} m, young {young} m");
+    // A few large individuals stand over the old stands.
+    let max_model = flora()
+        .models()
+        .iter()
+        .filter(|m| m.species == Species::Conifer || m.species == Species::Broadleaf)
+        .map(|m| m.height_m)
+        .fold(0.0, f64::max);
+    assert!(
+        tallest > max_model,
+        "tallest {tallest} m, largest model {max_model} m"
+    );
+    // Size rises with age for any tree's own values.
+    let params = flora().params();
+    for k in 0..200u64 {
+        let h = splitmix64(k);
+        let (young, _) = scatter::tree_size(0.1, Species::Conifer, h, 3, params.max_age_scale);
+        let (old, _) = scatter::tree_size(0.9, Species::Conifer, h, 3, params.max_age_scale);
+        assert!(old > young);
+    }
+}
+
+#[test]
+fn scatter_is_deterministic_across_threads() {
+    // A forest edge: the chunks around the nearest place east of a forest where the stand's
+    // canopy changes from closed to open.
+    let s = sampler();
+    let rules = Rules::new(s, flora().params());
+    let mut memo = crate::ground::GroundMemo::new();
+    let base = forest();
+    let east = DVec3::Y.cross(base).normalize();
+    let mut canopy_at = |d: DVec3| {
+        let p = d * (s.radius_m() + s.height_m(d));
+        let site = rules.site(s, p, 0.0, None, &mut memo);
+        super::stand::stand_at(d, &site, &rules).canopy
+    };
+    let inside = canopy_at(base) > 0.5;
+    let mut edge = None;
+    for k in 1..400 {
+        let d = (base + east * (10.0 * k as f64 / s.radius_m())).normalize();
+        if (canopy_at(d) > 0.5) != inside {
+            edge = Some(d);
+            break;
+        }
+    }
+    let edge = edge.expect("a forest edge within 4 km");
+    let keys = keys_around(edge, 0, 1);
+    let reference: Vec<Vec<Placed>> = keys.iter().map(|&k| placed(s, k, &[])).collect();
+    let trees: usize = reference
+        .iter()
+        .flatten()
+        .filter(|p| p.layer == Layer::Tree)
+        .count();
+    assert!(trees > 0);
+    let fresh = new_sampler(8);
+    let results: Vec<(usize, Vec<Placed>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let fresh = &fresh;
+                let keys = &keys;
+                scope.spawn(move || {
+                    (0..keys.len())
+                        .rev()
+                        .filter(|i| i % 4 == t)
+                        .map(|i| (i, placed(fresh, keys[i], &[])))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert_eq!(results.len(), keys.len());
+    for (i, list) in results {
+        assert_eq!(list, reference[i], "key {:?}", keys[i]);
+    }
+}
+
+#[test]
+fn stands_never_place_trees_on_rock_water_or_snow() {
+    let s = sampler();
+    let rules = Rules::new(s, flora().params());
+    let mut memo = crate::ground::GroundMemo::new();
+    // The field itself: no density off grass and desert sand, none on slopes past the limit.
+    let mut mosaic = [0usize; 2];
+    for k in 0..12_000u64 {
+        let d = direction(k ^ 0x57A4D);
+        let p = d * (s.radius_m() + s.height_m(d));
+        let mut site = rules.site(s, p, 0.0, None, &mut memo);
+        let stand = super::stand::stand_at(d, &site, &rules);
+        if matches!(
+            site.ground,
+            Ground::Water | Ground::Rock | Ground::Snow | Ground::Beach | Ground::Gravel
+        ) {
+            assert_eq!(stand.density, 0.0, "{:?}", site.ground);
+        }
+        // Where the climate half supports a forest (a biome border, the tree line), the land is
+        // a mosaic of forest and open ground, not a thin even wood ending in a line.
+        if matches!(site.ground, Ground::Grass(_))
+            && (0.3..0.7).contains(&rules.forest_support(&site))
+        {
+            mosaic[usize::from(stand.canopy > 0.05)] += 1;
+        }
+        site.slope = rules.plant_slope() * 1.01;
+        assert_eq!(super::stand::stand_at(d, &site, &rules).density, 0.0);
+    }
+    eprintln!(
+        "half supported sites: {} open, {} forest",
+        mosaic[0], mosaic[1]
+    );
+    assert!(mosaic[0] > 10 && mosaic[1] > 10, "{mosaic:?}");
+    // The scatter: no tree on water, snow, ice, beach or rock, within the tolerance of the
+    // borders where the direct node function and the node grid disagree (as for every layer).
+    let (mut checked, mut mismatched) = (0, 0);
+    for k in 0..400u64 {
+        let d = direction(k ^ 0x7EE5);
+        for key in keys_around(d, 0, 0) {
+            for p in placed(s, key, &[]) {
+                if p.layer != Layer::Tree {
+                    continue;
+                }
+                let up = p.p.normalize();
+                let site = rules.site(s, p.p, 0.0, None, &mut memo);
+                if let Some(level) = s.water_level_m(up) {
+                    assert!(site.altitude_m >= level, "under water at {:?}", p.p);
+                }
+                assert!(
+                    !matches!(site.ground, Ground::Water | Ground::Snow | Ground::Beach),
+                    "{:?}",
+                    site.ground
+                );
+                checked += 1;
+                let material = s.sample(p.p - up * 0.4, 0).1;
+                if [
+                    Material::SNOW,
+                    Material::ICE,
+                    Material::ROCK,
+                    Material::BASALT,
+                ]
+                .contains(&material)
+                {
+                    mismatched += 1;
+                }
+            }
+        }
+    }
+    eprintln!("{mismatched} of {checked} trees on rock, snow or ice");
+    assert!(checked > 50, "only {checked} trees");
+    assert!(mismatched * 200 <= checked, "{mismatched} of {checked}");
 }

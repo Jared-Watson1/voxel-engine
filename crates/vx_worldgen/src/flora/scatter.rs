@@ -5,6 +5,12 @@
 //! larger layers first, so trees claim space before boulders, shrubs and ground plants. After
 //! Hammes 2001 and Guerrilla's GPU placement in Horizon Zero Dawn (GDC 2017), on the CPU.
 //!
+//! The trees follow the stand field (D71, `stand.rs`): its density decides where forests,
+//! groves, clearings and lone trees stand, its age the model variant and the scale (with a few
+//! large individuals in old stands), its species selector the species, so neighbouring trees
+//! share theirs. Shrubs crowd a forest's mantle and the disturbance patches; ground plants thin
+//! under its canopy.
+//!
 //! Every accepted candidate's place is the level 0 surface along its direction, evaluated
 //! directly (`planet::flora_surface`), so a plant is the same whichever chunk and level scatter
 //! it; a chunk emits the candidates whose place lies in its box, so the chunks of one level
@@ -20,6 +26,7 @@ use vx_voxel::{Brush, Chunk, ChunkKey, SAMPLES_PER_AXIS, Voxel};
 use super::Flora;
 use super::grid::{nth, smoothstep, value_noise};
 use super::species::{Layer, Species};
+use super::stand::{CLOSED, StandSeeds, cover_at, species_of, stand_at};
 use crate::PlanetSampler;
 use crate::atlas::Biome;
 use crate::cubemap::{
@@ -40,8 +47,9 @@ const JITTER: f64 = 0.9;
 const MAX_EXCLUSION_M: f64 = 3.0;
 /// Exclusion radius of a tree per unit of its scale, metres.
 const TREE_EXCLUSION_PER_SCALE: f64 = 0.6;
-/// Largest scale of a tree: a cactus at 0.8 + 0.4.
-const MAX_TREE_SCALE: f64 = 1.2;
+/// Largest scale of a tree: a large individual of an old stand at the end of the range of
+/// `FloraParams::max_age_scale` (see [`tree_size`]).
+const MAX_TREE_SCALE: f64 = 1.12 * 2.5;
 /// Added to each layer's margin against rounding in the distances.
 const MARGIN_SLACK_M: f64 = 0.05;
 /// Height in metres above a river's water below which nothing grows in its channel or on the
@@ -110,6 +118,10 @@ pub(crate) struct SiteInputs {
 /// Share by which the erosion filter's spurs thin the forest and its gullies thicken it (D59).
 /// Tuning without a source.
 const RIDGE_TREES: f64 = 0.35;
+/// Factor by which shrubs thicken on a forest's mantle and in a recent disturbance (D71), and
+/// the most their density reaches. Tuning without a source.
+const SHRUB_EDGE: f64 = 0.7;
+const MAX_SHRUB_DENSITY: f64 = 0.6;
 
 /// The constants of the densities.
 pub(crate) struct Rules {
@@ -121,6 +133,7 @@ pub(crate) struct Rules {
     moderate_slope: f64,
     plant_slope: f64,
     params: FloraParams,
+    stand_seeds: StandSeeds,
 }
 
 impl Rules {
@@ -135,7 +148,25 @@ impl Rules {
             moderate_slope: sampler.moderate_slope(),
             plant_slope: params.slope_share * planet.terrain.rock_slope,
             params: *params,
+            stand_seeds: StandSeeds::new(sampler.seed()),
         }
+    }
+
+    pub(crate) fn params(&self) -> &FloraParams {
+        &self.params
+    }
+
+    pub(crate) fn stand_seeds(&self) -> &StandSeeds {
+        &self.stand_seeds
+    }
+
+    pub(crate) fn radius_m(&self) -> f64 {
+        self.radius_m
+    }
+
+    /// The slope (rise over run) at which plants stop growing.
+    pub(crate) fn plant_slope(&self) -> f64 {
+        self.plant_slope
     }
 
     /// The site at surface point `p` with slope `slope` and unit normal `normal`.
@@ -221,7 +252,7 @@ impl Rules {
     }
 
     /// Share of the slope limit of plants left at `slope`: 1 on gentle ground, 0 at the limit.
-    fn slope_factor(&self, slope: f64) -> f64 {
+    pub(crate) fn slope_factor(&self, slope: f64) -> f64 {
         1.0 - smoothstep(0.55 * self.plant_slope, self.plant_slope, slope)
     }
 
@@ -262,7 +293,7 @@ impl Rules {
     }
 
     /// 0 above the tree line, 1 a degree below it, from the growing season mean.
-    fn tree_line(&self, site: &Site) -> f64 {
+    pub(crate) fn tree_line(&self, site: &Site) -> f64 {
         smoothstep(
             self.params.tree_line_c - 1.5,
             self.params.tree_line_c + 1.0,
@@ -279,24 +310,40 @@ impl Rules {
         smoothstep(threshold - 0.1, threshold + 0.1, site.moisture)
     }
 
-    /// Acceptance probability of a tree, and of a cactus where the ground is desert sand.
-    pub(crate) fn tree_density(&self, site: &Site) -> f64 {
-        let cover = self.params.cover;
+    /// How fully the climate supports a closed forest on grass ground, 0 to 1, before the
+    /// slope: the share of the land the stand field makes forest (D71).
+    pub(crate) fn forest_support(&self, site: &Site) -> f64 {
+        // Gullies hold water and shelter, spurs dry out in the wind (D59, D54).
+        let shelter = 1.0 - RIDGE_TREES * site.ridge.clamp(-1.0, 1.0);
+        (Self::forest(site) * shelter).min(1.0) * self.tree_line(site)
+    }
+
+    /// Density of the scattered savanna trees where the climate is warm and too dry for a
+    /// forest of the given support.
+    pub(crate) fn savanna(&self, site: &Site, support: f64) -> f64 {
+        let warm = smoothstep(17.0, 22.0, site.temperature_c);
+        0.12 * warm * smoothstep(0.12, 0.3, site.moisture) * (1.0 - support)
+    }
+
+    /// The tree density the climate alone would give if the forest spread evenly (D59 before
+    /// the stand field): the mean of the stand field's density over a large area, about.
+    #[cfg(test)]
+    pub(crate) fn tree_potential(&self, site: &Site) -> f64 {
         match site.ground {
             Ground::Grass(_) => {
-                // Gullies hold water and shelter, spurs dry out in the wind (D59, D54).
-                let shelter = 1.0 - RIDGE_TREES * site.ridge.clamp(-1.0, 1.0);
-                let forest = (Self::forest(site) * shelter).min(1.0) * self.tree_line(site);
-                let warm = smoothstep(17.0, 22.0, site.temperature_c);
-                let savanna = 0.12 * warm * smoothstep(0.12, 0.3, site.moisture) * (1.0 - forest);
-                cover * (0.92 * forest + savanna) * self.slope_factor(site.slope)
+                let forest = self.forest_support(site);
+                self.params.cover
+                    * (CLOSED * forest + self.savanna(site, forest))
+                    * self.slope_factor(site.slope)
             }
-            Ground::Sand => {
-                let hot = smoothstep(16.0, 22.0, site.temperature_c);
-                cover * 0.05 * hot * self.slope_factor(site.slope)
-            }
-            _ => 0.0,
+            _ => self.tree_density(site),
         }
+    }
+
+    /// Acceptance probability of a tree, and of a cactus where the ground is desert sand: the
+    /// stand field's density (D71).
+    pub(crate) fn tree_density(&self, site: &Site) -> f64 {
+        cover_at(site.p.normalize_or(DVec3::Y), site, self).density
     }
 
     fn boulder_density(&self, site: &Site) -> f64 {
@@ -317,7 +364,8 @@ impl Rules {
         self.params.cover * (0.03 + 0.4 * rocky + barren)
     }
 
-    fn shrub_density(&self, site: &Site) -> f64 {
+    /// Shrubs crowd a forest's mantle and a recent disturbance (`edge`, D71).
+    fn shrub_density(&self, site: &Site, edge: f64) -> f64 {
         let base = match site.ground {
             Ground::Grass(_) => 1.0,
             Ground::Sand => 0.3,
@@ -329,19 +377,21 @@ impl Rules {
             self.params.tree_line_c - 1.5,
             site.growing_c,
         );
+        let edge = 1.0 + SHRUB_EDGE * edge.clamp(0.0, 1.0);
         self.params.cover
             * base
             * line
-            * (0.1 + 0.32 * smoothstep(0.2, 0.65, site.moisture))
+            * ((0.1 + 0.32 * smoothstep(0.2, 0.65, site.moisture)) * edge).min(MAX_SHRUB_DENSITY)
             * self.slope_factor(site.slope)
     }
 
-    fn ground_density(&self, site: &Site) -> f64 {
+    /// Ground plants thin under a closed canopy (`canopy`, D71).
+    fn ground_density(&self, site: &Site, canopy: f64) -> f64 {
         let Ground::Grass(kind) = site.ground else {
             return 0.0;
         };
         let base = [0.85, 0.7, 0.45][usize::from(kind)];
-        let shade = 1.0 - 0.45 * Self::forest(site) * self.tree_line(site);
+        let shade = 1.0 - 0.45 * canopy.clamp(0.0, 1.0);
         self.params.cover * base * shade * self.slope_factor(site.slope)
     }
 
@@ -352,18 +402,18 @@ impl Rules {
             return 0.0;
         }
         let cover = self.params.cover.max(1e-9);
-        (self.tree_density(site) / (0.92 * cover)).clamp(0.0, 1.0)
+        (self.tree_density(site) / (CLOSED * cover)).clamp(0.0, 1.0)
     }
 }
 
 /// Cells per face edge of a layer's grid.
-fn cells(radius_m: f64, spacing_m: f64) -> i64 {
+pub(crate) fn cells(radius_m: f64, spacing_m: f64) -> i64 {
     ((std::f64::consts::FRAC_PI_2 * radius_m / spacing_m).ceil() as i64).max(2)
 }
 
 /// Inclusive cell index ranges of every face the box `lo` to `hi` projects onto, with `n` cells
 /// per face edge.
-fn cell_ranges(lo: DVec3, hi: DVec3, n: i64) -> Vec<(u8, i64, i64, i64, i64)> {
+pub(crate) fn cell_ranges(lo: DVec3, hi: DVec3, n: i64) -> Vec<(u8, i64, i64, i64, i64)> {
     let corners: [DVec3; 8] = std::array::from_fn(|k| {
         DVec3::new(
             if k & 1 == 0 { lo.x } else { hi.x },
@@ -397,7 +447,7 @@ fn cell_ranges(lo: DVec3, hi: DVec3, n: i64) -> Vec<(u8, i64, i64, i64, i64)> {
 }
 
 /// The candidate of cell `(i, j)` of `face`: its unit direction and its hash stream.
-fn candidate(layer_seed: u64, n: i64, face: u8, i: i64, j: i64) -> (DVec3, u64) {
+pub(crate) fn candidate(layer_seed: u64, n: i64, face: u8, i: i64, j: i64) -> (DVec3, u64) {
     let h = splitmix64(layer_seed ^ ((face as u64) << 58) ^ ((i as u64) << 29) ^ j as u64);
     let u = 0.5 + JITTER * (nth(h, 0) - 0.5);
     let v = 0.5 + JITTER * (nth(h, 1) - 0.5);
@@ -855,11 +905,18 @@ impl Scatter<'_> {
         let mut site = rules.site(self.sampler, s.p, s.slope, normal, memo);
         site.ridge = s.ridge;
         let roll = nth(c.hash, 2);
+        // The stand field (D71) along the candidate's direction: the trees' density, age and
+        // species, the shrubs' mantle and the ground plants' shade.
+        let mut stand = None;
         let density = match layer {
-            Layer::Tree => rules.tree_density(&site),
+            Layer::Tree => {
+                let s = stand_at(c.dir, &site, rules);
+                stand = Some(s);
+                f64::from(s.density)
+            }
             Layer::Boulder => rules.boulder_density(&site),
-            Layer::Shrub => rules.shrub_density(&site),
-            Layer::Ground => rules.ground_density(&site),
+            Layer::Shrub => rules.shrub_density(&site, cover_at(c.dir, &site, rules).edge),
+            Layer::Ground => rules.ground_density(&site, cover_at(c.dir, &site, rules).canopy),
         };
         if roll >= density {
             return None;
@@ -899,28 +956,26 @@ impl Scatter<'_> {
         }
         let flora = self.flora;
         let variants = flora.params().variants as usize;
-        let variant = ((nth(c.hash, 4) * variants as f64) as usize).min(variants - 1);
+        let mut variant = ((nth(c.hash, 4) * variants as f64) as usize).min(variants - 1);
         let (species, kind, scale) = match layer {
             Layer::Tree => {
                 if site.ground == Ground::Sand {
                     (Species::Cactus, 0, 0.8 + 0.4 * nth(c.hash, 5))
                 } else {
-                    let (conifer, acacia) = rules.tree_shares(&site);
-                    let pick = nth(c.hash, 3);
-                    let species = if pick < conifer {
-                        Species::Conifer
-                    } else if pick < conifer + (1.0 - conifer) * acacia {
-                        Species::Acacia
-                    } else {
-                        Species::Broadleaf
-                    };
+                    let stand = stand.unwrap_or(super::stand::Stand::BARE);
+                    let species = [Species::Conifer, Species::Broadleaf, Species::Acacia]
+                        [species_of(&stand, nth(c.hash, 3))];
+                    let (scale, v) = tree_size(
+                        f64::from(stand.age),
+                        species,
+                        c.hash,
+                        variants,
+                        flora.params().max_age_scale,
+                    );
+                    variant = v;
                     // Trees shrink towards the tree line (krummholz).
                     let line = rules.tree_line(&site);
-                    (
-                        species,
-                        0,
-                        (0.85 + 0.3 * nth(c.hash, 5)) * (0.45 + 0.55 * line),
-                    )
+                    (species, 0, scale * (0.45 + 0.55 * line))
                 }
             }
             Layer::Boulder => (Species::Boulder, 0, 0.6 + 0.9 * nth(c.hash, 5)),
@@ -978,9 +1033,33 @@ fn max_density(layer: Layer) -> f64 {
     match layer {
         Layer::Tree => 1.0,
         Layer::Boulder => 0.9,
-        Layer::Shrub => 0.45,
+        Layer::Shrub => MAX_SHRUB_DENSITY,
         Layer::Ground => 0.85,
     }
+}
+
+/// Share of the trees of an old stand that grow to the largest individuals (D71).
+const LARGE_SHARE: f64 = 0.12;
+
+/// The scale of a tree of `species` in a stand of `age` (0 to 1) and its model variant: the
+/// variants are ordered by size, so older stands take the larger ones and a larger scale; in old
+/// stands of conifers and broadleaf trees a share grows to `max_age_scale` (D71).
+pub(crate) fn tree_size(
+    age: f64,
+    species: Species,
+    hash: u64,
+    variants: usize,
+    max_age_scale: f64,
+) -> (f64, usize) {
+    let size = (0.15 + 0.7 * age + 0.4 * (nth(hash, 4) - 0.5)).clamp(0.0, 0.999);
+    let variant = ((size * variants as f64) as usize).min(variants - 1);
+    let mut scale = (0.6 + 0.4 * age) * (0.88 + 0.24 * nth(hash, 5));
+    let large = matches!(species, Species::Conifer | Species::Broadleaf)
+        && nth(hash, 9) < LARGE_SHARE * smoothstep(0.6, 0.9, age);
+    if large {
+        scale *= max_age_scale * (0.9 + 0.1 * nth(hash, 10));
+    }
+    (scale, variant)
 }
 
 /// A hash key of the cell of `size_m` holding `p`.

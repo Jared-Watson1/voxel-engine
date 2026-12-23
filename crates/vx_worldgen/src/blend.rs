@@ -1383,7 +1383,10 @@ mod tests {
     /// now `ChunkKey { level: 0, x: 183, y: 14795, z: -11550 }`). The tests run with the cover off.
     /// Re-pinned 2026-12-01 (D59): the blend writes the far canopy into word 3 bits 20 to 23, so
     /// the border chunk moves to `0x1467_f89c_0dae_9001`; the plain chunk has no trees.
-    const BORDER_CHECKSUM: u64 = 0x1467_f89c_0dae_9001;
+    /// Re-pinned 2026-12-22 by M4.8 workstream F (D71): the far canopy follows the stand field
+    /// (forests, clearings, groves and disturbance patches instead of the climate's even
+    /// density), so the border chunk moves to `0x907a_0aba_467a_f431`.
+    const BORDER_CHECKSUM: u64 = 0x907a_0aba_467a_f431;
     const PLAIN_CHECKSUM: u64 = 0xc97f_627c_2515_42c4;
 
     #[test]

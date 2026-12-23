@@ -6,14 +6,15 @@
 //! it on its startup thread). [`Flora::scatter`] runs on a chunk's mesh job (rule 3) and is a
 //! pure function of the chunk key, the seed, the atlas, the parameters and the edits that reach
 //! the chunk (rule 2): the same instances for any thread count, cache state or visit order.
-//! [`Flora::apply_canopy`] writes the far canopy cover into a finished mesh's vertices, from the
-//! same tree density the scatter accepts against, for the terrain pass beyond the trees' draw
-//! distance.
+//! The terrain mesh's biome blend writes the far canopy cover into the vertices from the same
+//! tree density the scatter accepts against (the stand field, D71), so forests, clearings and
+//! groves keep their outlines beyond the trees' draw distance.
 
 mod grid;
 mod mesh;
 pub(crate) mod scatter;
 mod species;
+mod stand;
 
 use glam::DVec3;
 use vx_core::{FloraParams, PackedInstance};
@@ -55,8 +56,10 @@ pub struct FloraModel {
 pub struct FloraSite {
     /// The tree cover the scatter accepts against, 0 to 1 (1 a closed forest).
     pub tree_cover: f64,
-    /// The tree species most of the trees there would be.
+    /// The tree species most of the trees there are (the stand's, D71).
     pub tree: Species,
+    /// Age of the stand, 0 for fresh regrowth to 1 for an old forest (D71).
+    pub stand_age: f64,
     /// The ground: grass, dry grass, tundra, sand, gravel, rock, snow, beach or water.
     pub ground: &'static str,
     /// Annual mean temperature at the surface, degrees Celsius.
@@ -190,19 +193,16 @@ impl Flora {
             Some(surface.normal),
             &mut GroundMemo::new(),
         );
-        let (conifer, acacia) = rules.tree_shares(&site);
+        let stand = stand::stand_at(dir.normalize_or(DVec3::Y), &site, &rules);
         let tree = if site.ground == scatter::Ground::Sand {
             Species::Cactus
-        } else if conifer >= 0.5 {
-            Species::Conifer
-        } else if acacia >= 0.5 {
-            Species::Acacia
         } else {
-            Species::Broadleaf
+            [Species::Conifer, Species::Broadleaf, Species::Acacia][stand::species_of(&stand, 0.5)]
         };
         FloraSite {
             tree_cover: rules.canopy(&site),
             tree,
+            stand_age: f64::from(stand.age),
             ground: match site.ground {
                 scatter::Ground::Grass(0) => "grass",
                 scatter::Ground::Grass(1) => "dry grass",

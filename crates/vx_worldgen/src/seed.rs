@@ -16,6 +16,9 @@ pub(crate) const STREAM_EROSION: u64 = 0x54;
 pub(crate) const STREAM_FLORA: u64 = 0x60;
 /// Vegetation scatter candidates (D59).
 pub(crate) const STREAM_SCATTER: u64 = 0x61;
+/// Forest stand fields: stands, disturbance, age and species patches (D71). Four streams from
+/// here up.
+pub(crate) const STREAM_STAND: u64 = 0x68;
 
 /// splitmix64 finaliser (Steele, Lea and Flood, "Fast splittable pseudorandom number generators",
 /// 2014). Wrapping integer arithmetic only.

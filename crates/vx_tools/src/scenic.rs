@@ -380,6 +380,61 @@ fn flora_sites(sampler: &PlanetSampler, flora: &Flora, radius_m: f64, count: usi
             );
         }
     }
+    forest_edges(sampler, flora, radius_m, count, &sites);
+}
+
+/// Clearings in wet forest land (D71) facing the nearest forest edge: a site without trees whose
+/// probes at 80 to 200 m along one of 16 headings reach a closed stand, printed with the heading
+/// towards it.
+fn forest_edges(
+    sampler: &PlanetSampler,
+    flora: &Flora,
+    radius_m: f64,
+    count: usize,
+    sites: &[(DVec3, FloraSite)],
+) {
+    println!("forest edges (from a clearing):");
+    let mut kept: Vec<DVec3> = Vec::new();
+    for (d, s) in sites {
+        if kept.len() >= count {
+            break;
+        }
+        let wet_clearing = s.tree_cover < 0.02
+            && s.ground == "grass"
+            && s.moisture > 0.6
+            && matches!(s.tree, Species::Broadleaf | Species::Conifer);
+        if !wet_clearing
+            || kept
+                .iter()
+                .any(|k| (*k - *d).length() * radius_m < SPACING_M)
+        {
+            continue;
+        }
+        let east = DVec3::Y.cross(*d).normalize_or(DVec3::X);
+        let north = d.cross(east);
+        let found = (0..16).find_map(|k| {
+            let a = std::f64::consts::TAU * f64::from(k) / 16.0;
+            let towards = east * a.sin() + north * a.cos();
+            [80.0, 120.0, 160.0, 200.0].iter().find_map(|&m| {
+                let p = (*d + towards * (m / radius_m)).normalize();
+                let there = flora.describe(sampler, p);
+                (there.tree_cover > 0.7 && there.slope < 0.3).then_some((p, m, there))
+            })
+        });
+        let Some((edge, metres, there)) = found else {
+            continue;
+        };
+        kept.push(*d);
+        let (lat, lon) = lat_lon(*d);
+        println!(
+            "  --latitude {lat:.4} --longitude {lon:.4} --heading {:.0}   {:?} stand of age {:.2} at {metres:.0} m, {:.1} C, moisture {:.2}",
+            heading_deg(*d, edge),
+            there.tree,
+            there.stand_age,
+            there.temperature_c,
+            there.moisture
+        );
+    }
 }
 
 /// Height in metres above the place from which the confluence and fall views look down.
