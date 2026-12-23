@@ -79,6 +79,14 @@ const UNRESOLVED_DEPTH_M: f32 = 1.5;
 // Shallowest view across the surface the unresolved depth is measured along.
 const GRAZING_COS: f32 = 0.02;
 
+// BEGIN R3 (M4.8)
+// An escarpment fall's sheet: the largest cosine between its face and the vertical, the voxels of
+// rock across the sheet that may stand before it, and how far in front of that rock it is drawn.
+const FALL_STEEP_COS: f32 = 0.5;
+const FALL_REACH_VOXELS: f32 = 2.5;
+const FALL_FRONT_M: f32 = 0.6;
+// END R3
+
 // How much a reach of each class (`vx_worldgen::ReachClass`: cascade, riffle and pool,
 // meandering, braided, waterfall) churns its surface into white water where it runs fast.
 fn whitewater_of(reach_class: u32) -> f32 {
@@ -198,6 +206,23 @@ fn fs_main(in: VertexOut) -> FragmentOut {
                 out.depth = in.clip.z * t / t_surface;
             }
         }
+        // BEGIN R3 (M4.8)
+        // The sheet of an escarpment fall (class 4, steep) hangs a few metres in front of its
+        // wall, less than a voxel of the terrain at a distance: rock standing before it by up to
+        // FALL_REACH_VOXELS of its voxel across the sheet is the unresolved wall, so the sheet is
+        // drawn over it and the water never breaks off down the drop (D52, D68).
+        if resolved && ((in.packed >> 16u) & 7u) == 4u {
+            let radial = cross(river.camera_east.xyz, river.camera_north.xyz);
+            let n = face / max(length(face), 1.0e-12);
+            let voxel = exp2(max(level, 0.0));
+            let across = (t - t_ground) * abs(dot(in.relative_m, n)) / max(t, 1.0e-6);
+            if abs(dot(n, radial)) < FALL_STEEP_COS && t > t_ground - FALL_FRONT_M
+                && across <= FALL_REACH_VOXELS * voxel {
+                resolved = false;
+                out.depth = in.clip.z * t / max(min(t, t_ground - FALL_FRONT_M), 0.5 * t_ground);
+            }
+        }
+        // END R3
         if resolved && t - t_ground > BANK_REACH_M {
             discard;
         }

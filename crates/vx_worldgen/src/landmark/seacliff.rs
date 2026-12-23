@@ -52,6 +52,7 @@ use crate::river_curve::smoothstep;
 use crate::rock::Draw;
 use crate::seed::splitmix64;
 
+use super::falls::benched;
 use super::{
     AtlasView, Landmark, LandmarkKind, LandmarkParams, LandmarkSite, MaterialQuery, Recipe,
     RecipeStage, SdfBounds, SdfTerm, TermPoint,
@@ -75,6 +76,8 @@ const ARCH_SPAN_M: f64 = 70.0;
 const COAST_PROBE_M: f64 = 3_000.0;
 /// Farthest fetch measured, metres.
 const FETCH_MAX_M: f64 = 400_000.0;
+/// Rise of an arch's vault as a share of its fin's height.
+const VAULT_RISE: f64 = 0.6;
 /// Most stacks.
 const MAX_STACKS: usize = 8;
 /// Lateral fade beyond the half length, as a share of it.
@@ -83,13 +86,15 @@ const ALONG_FADE: f64 = 0.3;
 const PLATFORM_SLOPE: f64 = 0.004;
 /// Amplitude of the gullies and buttresses along the cliff line, metres.
 const GULLY_M: f64 = 14.0;
+/// Height of cliff per bench in the face, metres.
+const BENCH_M: f64 = 45.0;
 /// Width of the rounded brink of the cliff, metres.
 const BRINK_M: f64 = 25.0;
 /// Gradient and depth of the step from the platform's outer edge to the sea floor.
 const OUTER_STEP_SLOPE: f64 = 0.2;
 const OUTER_STEP_DEPTH_M: f64 = 8.0;
 /// Lowest the platform falls to, metres above the sea.
-const PLATFORM_FLOOR_M: f64 = 0.15;
+const PLATFORM_FLOOR_M: f64 = 0.6;
 
 /// The decoded form.
 #[derive(Debug, Clone, Copy)]
@@ -167,10 +172,13 @@ impl Shape {
     /// The cliff line: the headlands and bays, and the buttresses and gullies the joints cut
     /// into the face (tens of metres).
     fn edge(&self, t: f64) -> f64 {
-        self.amplitude * self.lobe(t)
-            + GULLY_M
-                * (noise1(self.seed ^ 0x6A11, t / 45.0)
-                    + 0.5 * noise1(self.seed ^ 0x6A12, t / 17.0))
+        self.amplitude * self.lobe(t) + self.gully(t)
+    }
+
+    /// The buttresses and gullies the joints cut into the face (tens of metres).
+    fn gully(&self, t: f64) -> f64 {
+        GULLY_M
+            * (noise1(self.seed ^ 0x6A11, t / 45.0) + 0.5 * noise1(self.seed ^ 0x6A12, t / 17.0))
     }
 
     /// Share of a bay's pocket beach at `t`.
@@ -247,6 +255,17 @@ impl Shape {
         (0.3 * self.span).clamp(5.0, 20.0)
     }
 
+    /// Width of the skirt a stack or fin of height `h` widens by from its crown to its foot.
+    fn skirt_m(&self, h: f64) -> f64 {
+        (h / self.wall_slope).max(1.5)
+    }
+
+    /// Half depth of the vault along the coast: through the fin and both its skirts, for a vault
+    /// of the given rise ([`VAULT_RISE`] of the fin's height).
+    fn vault_half_depth(&self, rise: f64) -> f64 {
+        self.fin_half_thickness() + self.skirt_m(rise / VAULT_RISE) + 3.0
+    }
+
     /// The platform's surface `x` metres seaward of the cliff's foot.
     fn platform_at(&self, x: f64) -> f64 {
         (self.level - PLATFORM_SLOPE * x.max(0.0)).max(PLATFORM_FLOOR_M)
@@ -265,7 +284,9 @@ impl Shape {
         let top = if x <= 0.0 {
             // The tableland falls inland at a steady slope (the cliff cut into it) and rounds
             // over at the brink.
-            let u = (-x / self.inland).min(1.0);
+            // The gullies fade inland, so they do not run on as furrows over the tableland.
+            let back = -x - self.gully(t) * smoothstep(-x / (8.0 * GULLY_M));
+            let u = (back.max(0.0) / self.inland).min(1.0);
             let brink = smoothstep((-x / BRINK_M).min(1.0));
             ground.max(cliff * (1.0 - u) * (0.97 + 0.03 * brink))
         } else {
@@ -281,7 +302,8 @@ impl Shape {
                 .max(-OUTER_STEP_DEPTH_M)
         };
         let sea = ground.min(plat);
-        let k = smoothstep(x / face);
+        // The beds of the face weather back unevenly into benches, their number from the height.
+        let k = benched(x / face, (cliff / BENCH_M).round().clamp(1.0, 8.0));
         let mut h = top * (1.0 - k) + sea * k;
         // Stacks and the fin on the platform.
         let (pillars, n) = self.pillars();
@@ -310,7 +332,7 @@ impl Shape {
                 len - p.r * (1.0 + rough)
             };
             let base = self.platform_at(p.s - edge - face);
-            let width = (1.0 * p.h / self.wall_slope).max(1.5);
+            let width = self.skirt_m(p.h);
             let k = self.seed ^ (i as u64) << 24;
             let crown = 1.0
                 - 0.12
@@ -339,7 +361,7 @@ impl Shape {
         // The vault in the fin's outer half, so the piers stand on the platform.
         let s = fin.s + 0.15 * fin.r;
         let floor = self.platform_at(s - edge - face);
-        Some((s, fin.t, floor, 0.5 * self.span, 0.6 * fin.h))
+        Some((s, fin.t, floor, 0.5 * self.span, VAULT_RISE * fin.h))
     }
 
     /// The height term's range: the raise to the cliff top (a headland's full height) and the
@@ -491,7 +513,7 @@ impl Recipe for SeaCliff {
             .clamp(25.0, cap.max(25.0));
             let inland = (6.0 * height).clamp(800.0, 3_500.0);
             let platform = (40.0 + 300.0 * exposure * (1.2 - hardness)).clamp(30.0, 300.0);
-            let level = draw.range(0.2, 0.6);
+            let level = draw.range(0.7, 1.3);
             let amplitude = (100.0 + 900.0 * variability + 150.0 * exposure).clamp(80.0, 550.0);
             let wavelength = draw.range(500.0, 1_400.0);
             let stacks = (exposure * hardness * 10.0 * draw.range(0.5, 1.2)).round();
@@ -571,7 +593,7 @@ impl Recipe for SeaCliff {
         let sh = Shape::of(lm);
         let (s, t, floor, half_span, rise) = sh.vault()?;
         let p = sh.normal * s + sh.normal.perp() * t;
-        let thick = sh.fin_half_thickness() + 4.0;
+        let thick = sh.vault_half_depth(rise) + 1.0;
         Some(SdfBounds {
             centre: DVec3::new(p.x, p.y, floor + 0.5 * rise - f64::from(lm.base_m)),
             radius_m: (half_span * half_span + rise * rise + thick * thick).sqrt() + 6.0,
@@ -589,7 +611,7 @@ impl Recipe for SeaCliff {
         let e = ((u / half_span) * (u / half_span) + (z / rise) * (z / rise)).sqrt();
         let d_vault = (e - 1.0) * half_span.min(rise);
         let d_floor = -(z + 0.5);
-        let d_slab = v.abs() - (sh.fin_half_thickness() + 3.0);
+        let d_slab = v.abs() - sh.vault_half_depth(rise);
         Some(SdfTerm::Subtract(d_vault.max(d_floor).max(d_slab)))
     }
 
@@ -757,6 +779,32 @@ mod tests {
             };
             assert!(d > 2.0, "{dir}: {d}");
         }
+    }
+
+    /// Along the coast through the vault's axis nothing is left solid: the skirts of the fin are
+    /// cut as well as its core.
+    #[test]
+    fn the_arch_opens_through_the_whole_fin() {
+        let c = SeaCliff;
+        let lm = landmark(11, 30.0);
+        let sh = Shape::of(&lm);
+        let (s, t, floor, _, rise) = sh.vault().expect("vault");
+        let z = floor + 0.4 * rise;
+        let mut solid_without = false;
+        let reach = sh.vault_half_depth(rise) + 5.0;
+        for k in -40..=40 {
+            let dt = f64::from(k) / 40.0 * reach;
+            let q = at(&lm, s, t + dt, -5.0);
+            let ground = q.ground_m + c.height_term(&lm, &q);
+            let p = sh.normal * s + sh.normal.perp() * (t + dt);
+            let local = DVec3::new(p.x, p.y, z - f64::from(lm.base_m));
+            let Some(SdfTerm::Subtract(d)) = c.sdf_term(&lm, local) else {
+                panic!("a subtraction");
+            };
+            solid_without |= z < ground;
+            assert!(z >= ground || d < 0.0, "solid {dt} m from the axis");
+        }
+        assert!(solid_without, "a fin to cut");
     }
 
     /// Two seeds give different coasts.

@@ -1476,7 +1476,14 @@ fn section_at(line: &Centreline, x: f64, shape: &RiverShape) -> Section {
     let a = 0.5 * reach.width_m;
     let centre_m = channel_centre_offset_m(a, reach.bank);
     let (cross, _) = shape.cross_section(&reach, centre_m);
-    let half_m = a + (cross.flat - a).min(a).max(0.0) + centre_m.abs();
+    let mut half_m = a + (cross.flat - a).min(a).max(0.0) + centre_m.abs();
+    // A sheet falling free has no banks to hide the corridor's margin: it narrows to the channel.
+    let sheet = if line.falls().is_some() {
+        smoothstep(4.0 * reach.fall)
+    } else {
+        0.0
+    };
+    half_m += (a + centre_m.abs() - half_m) * sheet;
     let left = dir.cross(tangent);
     let kappa = reach.curvature_per_m;
     let a_eff = a.max(1e-3);
@@ -1491,10 +1498,14 @@ fn section_at(line: &Centreline, x: f64, shape: &RiverShape) -> Section {
         let depth_m = (-bed).max(0.0);
         let x_across = ((y_m - centre_m) / a_eff).abs();
         let mut speed = speed_at(&reach, x_across);
-        if reach.free_fall > 0.0 && x_across < 1.0 {
-            // Over a fall's lip and in its pool the water runs as fast as the target holds.
-            speed += (SPEED_MAX_M_S - speed) * reach.free_fall;
-        }
+        // Over a fall's lip (and, inside the channel, in its pool) the water runs as fast as the
+        // target holds.
+        let fast = if x_across < 1.0 {
+            reach.free_fall
+        } else {
+            sheet
+        };
+        speed += (SPEED_MAX_M_S - speed) * fast;
         let p = (dir + left * (y_m / radius_m)).normalize() * (radius_m + reach.level_m);
         SectionVertex {
             position_m: p,

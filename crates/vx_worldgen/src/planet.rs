@@ -104,6 +104,10 @@ const NODE_SEGMENTS: usize = 8;
 /// Depth of cut in metres over which another segment's fill gives way at a node (D52).
 const FILL_YIELD_M: f64 = 1.0;
 
+/// Height over the river's bed the carve's target takes under a fall's free arc, more than any
+/// ground stands above it, metres.
+const OPEN_FALL_M: f64 = 1.0e5;
+
 /// Width of a river's bank zone beyond the waterline in half widths of the channel (D57): the
 /// ground the bank materials (a point bar's sand, a riffle's gravel bars) cover.
 const BANK_ZONE_HALF_WIDTHS: f64 = 0.5;
@@ -2816,11 +2820,13 @@ impl PlanetSampler {
         let mut count = 0;
         let mut overflow = false;
         let mut fade = 0.0f64;
+        let mut settled = 0.0f64;
         let shape = &self.river_shape;
         let spacing = lv.spacing_m;
         for segment in segments {
             if let Some(profile) = self.carve_profile(lv, segment, n, elevation_m, noise_m) {
                 fade = fade.max(profile.weight(shape, spacing, noise_m.abs()));
+                settled = settled.max(profile.settled);
                 if count < NODE_SEGMENTS {
                     kept[count] = profile;
                     count += 1;
@@ -2829,7 +2835,8 @@ impl PlanetSampler {
                 }
             }
         }
-        let h = elevation_m + noise_m * (1.0 - fade);
+        // Where a fall's height term already took the noise out, no river fades it again (D68).
+        let h = elevation_m + noise_m * (1.0 - fade * (1.0 - settled));
         if count == 0 {
             return (h, RiverCode::NONE);
         }
@@ -2965,17 +2972,25 @@ impl PlanetSampler {
         let edge = d.min(section.flat);
         let chord_level = segment.line.chord_level_m(n);
         let base = level + (chord_level - level) * smoothstep(beyond / band0.max(1e-9));
+        let (confine, settled) = segment.line.falls().map_or((0.0, 0.0), |lm| {
+            falls::confinement(lm, n.normalize(), self.radius_m)
+        });
+        // Under a fall's arc the river lies in the air over its wall: nothing is cut to it.
+        let open_m = if segment.line.falls().is_some() {
+            reach.fall * OPEN_FALL_M
+        } else {
+            0.0
+        };
         Some(Profile {
             beyond_m: beyond,
             band0_m: band0,
             flat_m: flat_n,
-            target: base + section.target(edge, channel),
+            target: base + section.target(edge, channel) + open_m,
             fill_target: base + section.fill(edge, channel, FREEBOARD_M),
             // Under a fall's arc and in its plunge pool nothing is filled (D68).
             cap: depth * (1.0 + BANK_SHARE * reach.bank.abs()) * (1.0 - reach.free_fall),
-            confine: segment.line.falls().map_or(0.0, |lm| {
-                falls::confinement(lm, n.normalize(), self.radius_m)
-            }),
+            confine,
+            settled,
             across_m: z * a,
             half_width_m: a,
             floodplain_m: section.flat,
@@ -3798,6 +3813,9 @@ struct Profile {
     /// Share in 0 to 1 by which an escarpment fall's rock confines the band beyond the
     /// floodplain (D68): the band's weight falls by it.
     confine: f64,
+    /// Share in 0 to 1 of an escarpment fall's gorge floor (D68), whose height term already
+    /// cancels the noise.
+    settled: f64,
 }
 
 impl Default for Profile {
@@ -3817,6 +3835,7 @@ impl Default for Profile {
             class: ReachClass::Meandering,
             river: 0,
             confine: 0.0,
+            settled: 0.0,
         }
     }
 }

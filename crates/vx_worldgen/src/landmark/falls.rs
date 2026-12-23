@@ -127,6 +127,17 @@ const SCARP_FADE: f64 = 0.35;
 const SCARP_LOBES: [f64; 4] = [0.45, 0.3, 0.1, 0.25];
 /// Most the term lowers the ground beyond the drop (the ground's own noise), metres.
 const GROUND_ALLOWANCE_M: f64 = 300.0;
+/// Narrowest and widest gorge walls (the horizontal run from the floor to the rim), metres.
+const WALL_MIN_M: f64 = 6.0;
+const WALL_MAX_M: f64 = 80.0;
+/// Benches in a gorge wall and how sharp they are (0 none, 1 level treads).
+const WALL_BENCHES: f64 = 4.0;
+const BENCH_SHARE: f64 = 0.9;
+/// Farthest a gorge wall's alcoves stand back, as a share of the gorge's half width.
+const ALCOVE_SHARE: f64 = 0.8;
+/// Side slope of the old valley above the gorge, and how far its foot is rounded, metres.
+const VALLEY_SIDE_SLOPE: f64 = 0.35;
+const SHELF_ROUND_M: f64 = 12.0;
 /// Deepest plunge pool, metres.
 const POOL_DEPTH_MAX_M: f64 = 40.0;
 
@@ -290,6 +301,10 @@ struct Shape {
     tail_slope: f64,
     gorge: f64,
     half_width: f64,
+    /// Width of the channel at the lip.
+    width: f64,
+    /// Width of the gorge walls beyond the floor, from the drop and the rock's slope.
+    wall_width: f64,
     scarp_half: f64,
     lobes: f64,
     wall_slope: f64,
@@ -322,6 +337,15 @@ fn noise1(seed: u64, x: f64) -> f64 {
     };
     let w = smoothstep(f);
     h(i) * (1.0 - w) + h(i + 1.0) * w
+}
+
+/// A wall's profile from 0 at `x = 0` to 1 at `x = 1` in `benches` steps: steep faces with
+/// narrow benches between them, as beds of uneven strength weather.
+pub(crate) fn benched(x: f64, benches: f64) -> f64 {
+    let t = smoothstep(x) * benches;
+    let i = t.floor();
+    let f = t - i;
+    (i + f + BENCH_SHARE * (smoothstep(f) - f)) / benches
 }
 
 impl Shape {
@@ -392,6 +416,8 @@ impl Shape {
             tail_slope,
             gorge: f(12),
             half_width,
+            width,
+            wall_width: (1.5 * drop / wall_slope).clamp(WALL_MIN_M, WALL_MAX_M),
             scarp_half: (SCARP_SHARE[setting] * len).min(SCARP_HALF_MAX_M),
             lobes: SCARP_LOBES[setting],
             wall_slope,
@@ -460,11 +486,17 @@ impl Shape {
     /// less the plunge pools (whose bowls are centred on the axis).
     fn floor(&self, a: f64, c: f64) -> f64 {
         let mut z = self.river(a).0;
+        // The water falls clear of its wall in a niche; beside it the wall stands out as far as
+        // the rock's slope asks.
+        let beside = smoothstep((c.abs() - 0.8 * self.width) / self.width);
         for tier in self.tiers.iter().take(self.n) {
             let land = tier.a + tier.x;
-            if a >= tier.a && a <= land {
-                let h = tier.top - tier.bot;
-                z = tier.top - h * smoothstep((a - tier.a) / tier.wall);
+            let h = tier.top - tier.bot;
+            let apron = (1.5 * h / self.wall_slope).clamp(tier.wall, tier.x + self.width);
+            let wall = tier.wall + beside * (apron - tier.wall);
+            if a >= tier.a && a <= tier.a + wall.max(tier.x) {
+                let foot = if a <= land { tier.bot } else { z };
+                z = tier.top - (tier.top - foot) * smoothstep((a - tier.a) / wall);
             }
             let r2 = ((a - land) * (a - land) + c * c) / (tier.pool_r * tier.pool_r);
             if r2 < 1.0 {
@@ -498,20 +530,47 @@ impl Shape {
         self.gorge + self.lobes * room * lobe / 1.5 * open
     }
 
+    /// How far the gorge's side at `(a, c)` stands back beyond its half width: alcoves and
+    /// buttresses along each wall, none at the head (which stays round) nor over the floor.
+    fn alcove_m(&self, a: f64, c: f64) -> f64 {
+        let r = self.half_width;
+        let open = smoothstep((a - r) / r);
+        if open <= 0.0 {
+            return 0.0;
+        }
+        let side = self.seed ^ if c < 0.0 { 0xA1C0 } else { 0xA1C1 };
+        let n = 0.65 * noise1(side, a / (1.8 * r)) + 0.35 * noise1(side ^ 0x10, a / (0.55 * r));
+        open * ALCOVE_SHARE * r * (0.5 + 0.5 * n)
+    }
+
     /// Weight in 0 to 1 of the gorge floor against the plateau: 1 inside the stadium from the
-    /// lip downstream (a semicircular head of the gorge's half width), 0 beyond its walls, and
-    /// faded towards the segment's downstream end.
+    /// lip downstream (a semicircular head of the gorge's half width, its apex on the lip), 0
+    /// beyond its walls, which rise outside the stadium in benches, and faded towards the
+    /// segment's downstream end.
     fn gorge_weight(&self, a: f64, c: f64) -> f64 {
         let r = self.half_width;
-        let along = a.clamp(r, self.d);
-        let dist = DVec2::new(a - along, c).length() - r;
-        let wall = self.tiers[0]
-            .wall
-            .max(1.5 * 50.0 / self.wall_slope)
-            .min(0.5 * r);
-        let w = smoothstep(-dist / wall);
+        let along = a.clamp(r, self.d.max(r));
+        let dist = DVec2::new(a - along, c).length() - r - self.alcove_m(a, c);
+        let w = 1.0 - benched(dist / self.wall_width, WALL_BENCHES);
         let fade = END_FADE * (self.u + self.d);
         w * smoothstep((self.d - a) / fade)
+    }
+
+    /// Share in 0 to 1 of the ground beyond the escarpment (its foot) at `(a, c)`.
+    fn below_scarp(&self, a: f64, c: f64) -> f64 {
+        let cliff_m = (self.caprock_level(a) - self.river(a).0).max(1.0);
+        smoothstep((a - self.scarp_at(c)) / (1.5 * cliff_m / self.wall_slope))
+    }
+
+    /// Share in 0 to 1 of the ground downstream of the gorge's head wall.
+    fn head_weight(&self, a: f64) -> f64 {
+        smoothstep((a + self.wall_width) / self.wall_width)
+    }
+
+    /// Share in 0 to 1 of the old valley's shelf, which starts well upstream of the head wall,
+    /// so the carve's own valley hands over to it without a step.
+    fn shelf_weight(&self, a: f64) -> f64 {
+        smoothstep((a + 8.0 * self.wall_width) / (4.0 * self.wall_width))
     }
 
     /// The ground with the form, given the ground without it.
@@ -522,11 +581,16 @@ impl Shape {
         let lateral = self.lateral_weight(c);
         let atlas = self.atlas_level(a);
         let (river, _, _) = self.river(a);
-        let scarp = self.scarp_at(c);
         let cap = self.caprock_level(a);
-        let cliff_m = (cap - river).max(1.0);
-        let below = smoothstep((a - scarp) / (1.5 * cliff_m / self.wall_slope));
+        let below = self.below_scarp(a, c);
         let plateau = ground + lateral * ((1.0 - below) * (cap - atlas) + below * (river - atlas));
+        // The valley the river held before the lip walked upstream stays as a shelf on both sides
+        // of the gorge, so the valley above the lip runs on over it to the escarpment.
+        let shelf = cap + VALLEY_SIDE_SLOPE * (c.abs() - self.half_width).max(0.0);
+        let over = (plateau - shelf).max(0.0);
+        let head = self.shelf_weight(a);
+        let cut = over * over / (over + SHELF_ROUND_M);
+        let plateau = plateau - lateral * head * (1.0 - below) * cut;
         let floor = self.floor(a, c);
         plateau - self.gorge_weight(a, c) * (plateau - floor).max(0.0)
     }
@@ -583,16 +647,23 @@ pub(crate) fn chord_level(lm: &Landmark, dir: DVec3, radius_m: f64, level: f64) 
     level + w * (z - level)
 }
 
-/// Share in 0 to 1 by which a fall confines the carve of its river at `dir`: the valley band
-/// beyond the floodplain gives way to the gorge walls and the plateau (rock, not a soft valley
-/// side).
-pub(crate) fn confinement(lm: &Landmark, dir: DVec3, radius_m: f64) -> f64 {
+/// How a fall confines the carve of its river at `dir`, both in 0 to 1. The first: the share by
+/// which the valley band beyond the floodplain gives way to the gorge walls and the plateau
+/// (rock, not a soft valley side), 0 upstream of the gorge's head, where the river keeps its own
+/// valley. The second: the weight of the gorge floor and of the shelf above it, where the height
+/// term already took the noise out of the ground, so the carve must not take it out again.
+pub(crate) fn confinement(lm: &Landmark, dir: DVec3, radius_m: f64) -> (f64, f64) {
     let s = Shape::of(lm);
     let (a, c) = s.coords(&lm.term_point(dir, radius_m, 0.0));
     if a <= -s.u || a >= s.d {
-        return 0.0;
+        return (0.0, 0.0);
     }
-    s.end_weight(a) * s.lateral_weight(c)
+    let head = s.head_weight(a);
+    (
+        s.end_weight(a) * s.lateral_weight(c) * head,
+        s.gorge_weight(a, c)
+            .max(s.lateral_weight(c) * s.shelf_weight(a) * (1.0 - s.below_scarp(a, c))),
+    )
 }
 
 /// Spacing in metres of the corridor's sections where the segment's piece from `dir0` to `dir1`
@@ -1125,6 +1196,67 @@ mod tests {
         let z = down.ground_m + f.height_term(&lm, &down);
         assert!((z - s.river(a).0).abs() < 1.0, "{z} {}", s.river(a).0);
         assert!(s.caprock_level(a) - z > 50.0);
+    }
+
+    /// The ground the sampler makes agrees with the water at every fall of an atlas: the gorge
+    /// floor lies at the river's level (neither the noise nor the carve moves it off), and the
+    /// wall stands clear behind the falling sheet, so the water never lies inside the rock.
+    #[test]
+    fn the_sampled_gorge_holds_the_river_and_the_sheet_falls_clear() {
+        let params = PlanetParams {
+            atlas: vx_core::AtlasParams {
+                cells_per_face: 256,
+                ..vx_core::AtlasParams::default()
+            },
+            ..PlanetParams::default()
+        };
+        let atlas = std::sync::Arc::new(PlanetAtlas::build(
+            1,
+            &params,
+            4,
+            &crate::AtlasProgress::default(),
+        ));
+        let falls: Vec<Landmark> = atlas
+            .landmarks()
+            .landmarks()
+            .iter()
+            .filter(|l| l.kind == LandmarkKind::Falls)
+            .copied()
+            .collect();
+        assert!(!falls.is_empty(), "no falls at seed 1");
+        let sampler = crate::PlanetSampler::new(1, &params, 1.0, atlas);
+        for lm in &falls {
+            let s = Shape::of(lm);
+            let (e, n) = lm.frame();
+            let dir = |a: f64, c: f64| {
+                let p = s.axis * a + s.axis.perp() * c;
+                (lm.dir * sampler.radius_m() + e * p.x + n * p.y).normalize()
+            };
+            let what = describe(lm);
+            let last = s.tiers[s.n - 1];
+            let start = last.a + last.x + 2.0 * last.pool_r + 2.0 * s.wall_width;
+            for k in 0..8 {
+                let a = start + (s.gorge - start).max(0.0) * f64::from(k) / 8.0;
+                for c in [-0.7, 0.7] {
+                    let ground = sampler.height_m(dir(a, c * s.half_width));
+                    let level = s.river(a).0;
+                    assert!(
+                        (ground - level).abs() < 4.0,
+                        "{what}: ground {ground} at level {level}, {a} m below the lip"
+                    );
+                }
+            }
+            for tier in s.tiers.iter().take(s.n) {
+                // Two thirds of the way out the water has fallen 4 / 9 of the drop.
+                let a = tier.a + tier.x * 2.0 / 3.0;
+                let ground = sampler.height_m(dir(a, 0.0));
+                let level = s.river(a).0;
+                assert!(
+                    ground < level - 0.3 * (tier.top - tier.bot),
+                    "{what}: ground {ground} under the sheet at {level}"
+                );
+            }
+        }
     }
 
     /// Two seeds give different tier shares, and the setting and segment round trip.
