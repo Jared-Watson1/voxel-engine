@@ -52,6 +52,7 @@ mod materials;
 mod pool;
 mod post;
 mod river;
+mod river_coverage;
 mod shadow;
 mod stars;
 mod terrain;
@@ -77,6 +78,7 @@ pub use river::{
     RIVER_SPEED_RANGE_M_S, RIVER_VERTEX_POOL_BYTES, RiverMeshHandle, RiverPlacement, RiverStats,
     RiverVertex,
 };
+pub use river_coverage::{COVERAGE_STRIDE, RiverCoverageSample};
 pub use shadow::{
     CascadeRender, ElevationMap, RenderPart, SHADOW_FORMAT, ShadowCascade, ShadowLayer,
     ShadowLight, ShadowMaps, ShadowView,
@@ -1346,6 +1348,13 @@ impl Renderer {
         self.passes.terrain.cull_stats()
     }
 
+    /// River coverage counts landed since the last call, oldest first, each a frame one to four
+    /// renders ago (M4.8 W): the pixels on a grid of one in [`COVERAGE_STRIDE`] squared whose
+    /// water is a river corridor.
+    pub fn take_river_coverage(&mut self) -> Vec<RiverCoverageSample> {
+        self.passes.water.coverage.take()
+    }
+
     /// Compiles new source for one of [`SHADER_FILES`] (a file name under `assets/shaders/`). On
     /// any error every previous pipeline built from that file stays in use and the error is
     /// returned for logging (engineering rule 9).
@@ -1508,6 +1517,7 @@ impl Renderer {
             self.capture.after_submit();
             self.passes.terrain.after_submit();
             self.passes.vegetation.after_submit();
+            self.passes.water.coverage.after_submit();
             self.passes.timer.after_submit();
             self.queue.present(surface_texture);
         }
@@ -1763,6 +1773,8 @@ impl FramePasses {
         self.atmosphere.encode_luts(encoder, &mut self.timer);
         self.atmosphere.encode_sky_sh(encoder, &mut self.timer);
         self.water.encode_pattern(encoder);
+        self.water.coverage.poll(device);
+        self.water.coverage.encode_clear(encoder);
         self.lighting.encode(
             device,
             encoder,
@@ -1777,6 +1789,7 @@ impl FramePasses {
             parity,
             &mut self.timer,
         );
+        self.water.coverage.encode_readback(encoder, width, height);
         self.post.encode_bloom(
             device,
             encoder,
@@ -2060,6 +2073,7 @@ mod tests {
             passes.timer.end_frame(&mut encoder);
             queue.submit([encoder.finish()]);
             passes.terrain.after_submit();
+            passes.water.coverage.after_submit();
             passes.timer.after_submit();
             device
                 .poll(wgpu::PollType::wait_indefinitely())
@@ -2186,6 +2200,7 @@ mod tests {
             passes.timer.end_frame(&mut encoder);
             queue.submit([encoder.finish()]);
             passes.terrain.after_submit();
+            passes.water.coverage.after_submit();
             passes.timer.after_submit();
         }
         let rgba = read_rgba8(&device, &queue, &display);

@@ -200,11 +200,13 @@ impl Scene {
             self.passes.timer.end_frame(&mut encoder);
             self.queue.submit([encoder.finish()]);
             self.passes.terrain.after_submit();
+            self.passes.water.coverage.after_submit();
             self.passes.timer.after_submit();
             self.device
                 .poll(wgpu::PollType::wait_indefinitely())
                 .expect("poll");
             self.passes.timer.poll(&self.device);
+            self.passes.water.coverage.poll(&self.device);
             if let Some(t) = self.passes.timer.timings().filter(|t| t.frames_old == 0) {
                 timings = Some(t);
             }
@@ -1791,7 +1793,7 @@ fn a_lower_reach_behind_a_higher_one_keeps_its_pixels() {
 /// Share of the pixels of the corridor's middle (the 8 m by 30 m strip 3 m under the camera of
 /// [`shore_frame`], its valley carved to level 7 and its channel to level 4) that water changes,
 /// over flat ground standing `rise_m` over the water on a chunk of `ground_voxel_m` voxels.
-fn water_over_ground(rise_m: f32, ground_voxel_m: f32) -> Option<f32> {
+fn water_over_ground(rise_m: f32, ground_voxel_m: f32) -> Option<(f32, u32)> {
     use crate::river::tests::{STILL, StripWater};
     let mut s = Scene::new(160, 96)?;
     let size_m = 32.0 * ground_voxel_m;
@@ -1810,6 +1812,7 @@ fn water_over_ground(rise_m: f32, ground_voxel_m: f32) -> Option<f32> {
     });
     s.render(&frame, 3);
     let dry = s.read_display();
+    let _ = s.passes.water.coverage.take();
     let water = StripWater {
         carve_level: 7,
         ..STILL
@@ -1827,6 +1830,13 @@ fn water_over_ground(rise_m: f32, ground_voxel_m: f32) -> Option<f32> {
         .expect("corridor");
     s.render(&frame, 3);
     let wet = s.read_display();
+    let counted = s
+        .passes
+        .water
+        .coverage
+        .take()
+        .last()
+        .map_or(0, |c| c.river_samples);
     dump(&s, &wet, &format!("coarse-{rise_m}-{ground_voxel_m}"));
     let at = |z: f32, x: f32| Vec3::new(x, -3.0, -z);
     let b = screen_box(
@@ -1835,7 +1845,7 @@ fn water_over_ground(rise_m: f32, ground_voxel_m: f32) -> Option<f32> {
         s.height,
         &[at(6.0, -2.5), at(6.0, 2.5), at(20.0, -2.5), at(20.0, 2.5)],
     );
-    Some(changed_in(&s, &wet, &dry, b))
+    Some((changed_in(&s, &wet, &dry, b), counted))
 }
 
 /// Ground too coarse to carve a river's channel (D52, M4.8 W): a chunk of 64 m voxels (level 6)
@@ -1845,16 +1855,19 @@ fn water_over_ground(rise_m: f32, ground_voxel_m: f32) -> Option<f32> {
 /// carves the channel, still hides a corridor a metre under it (a bank).
 #[test]
 fn water_shows_over_ground_too_coarse_to_carve_its_channel() {
-    let Some(level) = water_over_ground(0.0, 64.0) else {
+    let Some((level, level_counted)) = water_over_ground(0.0, 64.0) else {
         eprintln!("no GPU adapter available, skipping water_shows_over_ground_too_coarse");
         return;
     };
-    let Some(over) = water_over_ground(1.0, 64.0) else {
+    let Some((over, _)) = water_over_ground(1.0, 64.0) else {
         return;
     };
-    let Some(fine) = water_over_ground(1.0, 1.0) else {
+    let Some((fine, fine_counted)) = water_over_ground(1.0, 1.0) else {
         return;
     };
+    // The river coverage count (`river_missing_frames`) sees what the image shows.
+    assert!(level_counted > 50, "river pixels counted: {level_counted}");
+    assert_eq!(fine_counted, 0, "no river pixels behind the bank");
     println!(
         "water over coarse ground at the level {:.2}, a metre over it {:.2}, fine ground a metre over it {:.2}",
         level, over, fine

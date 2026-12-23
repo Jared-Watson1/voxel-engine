@@ -337,6 +337,15 @@ impl LightingPass {
                 entry(11, S::FRAGMENT, uniform(size_of::<ShadowUniform>())),
                 w12,
                 w14,
+                entry(
+                    15,
+                    S::FRAGMENT,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -529,6 +538,7 @@ impl LightingPass {
                     buffer(11, resources.shadow.uniform()),
                     view(12, &targets.river_attributes),
                     buffer(14, water.palette),
+                    buffer(15, water.coverage),
                 ],
             });
             self.lights = Some((key, group));

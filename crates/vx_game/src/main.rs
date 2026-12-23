@@ -14,6 +14,7 @@ mod overlay;
 mod player;
 mod profiler;
 mod resolution;
+mod river_coverage;
 mod river_walk;
 mod rivers;
 mod shadows;

@@ -115,6 +115,10 @@ struct PaletteEntry {
 @group(3) @binding(12) var river_attr_tex: texture_2d<u32>;
 @group(3) @binding(13) var wave_pattern_out: texture_storage_3d<rgba8snorm, write>;
 @group(3) @binding(14) var<uniform> water_palette: array<PaletteEntry, 256>;
+// Pixels on a grid of one in COVERAGE_STRIDE squared whose water is a river corridor, read
+// back by `river_coverage.rs` (M4.8 W).
+@group(3) @binding(15) var<storage, read_write> river_coverage: atomic<u32>;
+const COVERAGE_STRIDE: i32 = 4;
 
 // Levels under this are the map's no water sentinel (`PlanetAtlas::NO_WATER`, f32::MIN).
 const NO_WATER_BELOW: f32 = -1.0e30;

@@ -41,6 +41,7 @@ use vx_core::Budgets;
 use crate::atmosphere::AtmospherePass;
 use crate::lighting::{LightingPass, LightingSources};
 use crate::river::CarveFade;
+use crate::river_coverage::RiverCoverage;
 use crate::{FrameInput, texel_bytes};
 
 pub(crate) const WATER_WGSL: &str = include_str!("../../../assets/shaders/water.wgsl");
@@ -490,6 +491,8 @@ pub(crate) struct WaterBindings<'a> {
     pub wave_pattern: &'a wgpu::TextureView,
     pub wave_sampler: &'a wgpu::Sampler,
     pub palette: &'a wgpu::Buffer,
+    /// The river coverage counter at 15 (M4.8 W).
+    pub coverage: &'a wgpu::Buffer,
 }
 
 /// The water's resources and the wave pattern pipeline; the shading runs in the lighting pass.
@@ -517,6 +520,8 @@ pub(crate) struct WaterPass {
     level_generation: u64,
     /// The render origin recovered from the frame inputs, held until a rebase moves it.
     origin_m: Option<DVec3>,
+    /// River pixels counted by the lighting pass (M4.8 W).
+    pub(crate) coverage: RiverCoverage,
 }
 
 impl WaterPass {
@@ -625,6 +630,7 @@ impl WaterPass {
             max_level_m: f32::MIN,
             level_generation: 0,
             origin_m: None,
+            coverage: RiverCoverage::new(device),
         }
     }
 
@@ -637,6 +643,7 @@ impl WaterPass {
             wave_pattern: &self.pattern_view,
             wave_sampler: &self.wave_sampler,
             palette: &self.palette,
+            coverage: self.coverage.counter(),
         }
     }
 

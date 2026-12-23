@@ -213,6 +213,8 @@ struct BenchPeaks {
     render_scale_sum: f64,
     render_scale_frames: u32,
     render_scale_changes: u32,
+    /// River pixels per frame read back from the lighting pass (M4.8 W).
+    river_coverage: crate::river_coverage::RiverCoverageTrack,
 }
 
 /// At most this many GPU spikes are logged with their pass breakdown per run.
@@ -870,7 +872,11 @@ impl Running {
 
         if status == FrameStatus::Presented {
             self.samples.push(dt_s * 1.0e3, cpu_ms);
+            let coverage = self.renderer.take_river_coverage();
             if matches!(self.automation, Automation::Measuring { .. }) {
+                self.peaks
+                    .river_coverage
+                    .add(&coverage, args.river_walk && !args.no_water);
                 self.bench_samples.push(dt_s * 1.0e3, cpu_ms);
                 self.peaks.cpu_ms_max = self.peaks.cpu_ms_max.max(cpu_ms);
                 if dt_s * 1.0e3 > LONG_FRAME_MS {
@@ -1926,7 +1932,9 @@ impl Running {
              no_bloom={} no_water={} auto_exposure={} river_walk={} river_walk_points={} \
              river_walk_across_error_m={:.1} river_walk_outside_pct={:.1} quality={} \
              render_scale={:.2} render_scale_mean={:.3} scene_resolution={}x{} \
-             dynamic_resolution={} render_scale_changes={} adapter_type={}",
+             dynamic_resolution={} render_scale_changes={} adapter_type={} river_missing_frames={} \
+             river_coverage_samples={} river_coverage_frames_with_river={} \
+             river_coverage_pct_mean={:.3}",
             config.map_or(f64::NAN, |c| c.voxel_size_m),
             planet.map_or(f64::NAN, |p| p.radius_km),
             config.map_or(0, |c| c.lod_levels),
@@ -2048,6 +2056,10 @@ impl Running {
             self.dynamic_resolution.is_some(),
             self.peaks.render_scale_changes,
             info.device_type,
+            self.peaks.river_coverage.missing,
+            self.peaks.river_coverage.samples,
+            self.peaks.river_coverage.samples_with_river,
+            self.peaks.river_coverage.mean_pct(),
         );
         println!("{line}");
         // The planet's physical character (D69): the preset and what it sets.
