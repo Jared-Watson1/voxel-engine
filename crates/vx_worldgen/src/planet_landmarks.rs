@@ -6,11 +6,11 @@
 //! The hooks run at the levels whose node function reads the mip 0 atlas (`Level::mip == 0`):
 //! coarser levels read the box filtered mips, which hold the landmarks' atlas blur.
 
-use glam::DVec3;
-use vx_voxel::Material;
+use glam::{DVec3, IVec3};
+use vx_voxel::{ChunkKey, Material};
 
 use super::{
-    AtlasPoint, Evaluated, Level, PlanetSampler, atlas_cell, catmull_rom_weights,
+    AtlasPoint, Evaluated, Level, N, PlanetSampler, atlas_cell, catmull_rom_weights,
     interpolate_stencil,
 };
 use crate::cubemap::CubeFace;
@@ -60,7 +60,8 @@ impl PlanetSampler {
             let Some(recipe) = lm.kind.recipe() else {
                 continue;
             };
-            let at = lm.term_point(unit, self.radius_m, ground + noise);
+            let mut at = lm.term_point(unit, self.radius_m, ground + noise);
+            at.spacing_m = lv.spacing_m;
             if at.distance_m < lm.footprint_m && unit.dot(lm.dir) > 0.0 {
                 add += recipe.height_term(lm, &at);
             }
@@ -89,6 +90,9 @@ impl PlanetSampler {
             let Some(recipe) = lm.kind.recipe() else {
                 continue;
             };
+            if lv.voxel_size_m > recipe.sdf_max_voxel_m(lm) {
+                continue;
+            }
             let Some(b) = recipe.sdf_bounds(lm) else {
                 continue;
             };
@@ -120,12 +124,52 @@ impl PlanetSampler {
         let table = self.atlas.landmarks();
         self.sdf_landmarks.iter().any(|&id| {
             let lm = &table.landmarks[id as usize];
-            let Some(b) = lm.kind.recipe().and_then(|r| r.sdf_bounds(lm)) else {
+            let Some(recipe) = lm.kind.recipe() else {
+                return false;
+            };
+            if lv.voxel_size_m > recipe.sdf_max_voxel_m(lm) {
+                return false;
+            }
+            let Some(b) = recipe.sdf_bounds(lm) else {
                 return false;
             };
             let c = lm.to_body(b.centre, self.radius_m);
             let nearest = c.clamp(lo, hi);
             (nearest - c).length_squared() <= b.radius_m * b.radius_m
+        })
+    }
+
+    /// Whether the box of `key` (apron included) lies within reach of a landmark: the larger of
+    /// its footprint and its signed distance bounds on the tangent plane, widened by the reach of
+    /// the key level's node stencil and coarse mip (`Level::reach_rad`), which holds every node
+    /// and atlas cell a sample of the box reads. A horizontal test only (conservative): see
+    /// [`PlanetSampler::chunk_gap_m`].
+    pub(super) fn key_meets_landmark(&self, key: ChunkKey) -> bool {
+        let table = self.atlas.landmarks();
+        if table.is_empty() {
+            return false;
+        }
+        let lv = self.level(key.level);
+        let lo = key.world_sample(IVec3::NEG_ONE).as_dvec3() * lv.voxel_size_m;
+        let hi = key.world_sample(IVec3::splat(N as i32 - 2)).as_dvec3() * lv.voxel_size_m;
+        let centre = 0.5 * (lo + hi);
+        let r = centre.length();
+        if r <= 0.0 {
+            return true;
+        }
+        let unit = centre / r;
+        // The box's half diagonal seen on the mean sphere from the planet centre.
+        let half_m = 0.5 * (hi - lo).length() * (self.radius_m / r).max(1.0);
+        let margin_m = lv.reach_rad * self.radius_m + half_m;
+        table.landmarks.iter().any(|lm| {
+            let Some(recipe) = lm.kind.recipe() else {
+                return false;
+            };
+            let sdf_m = recipe
+                .sdf_bounds(lm)
+                .map_or(0.0, |b| b.centre.truncate().length() + b.radius_m);
+            let reach_m = lm.footprint_m.max(sdf_m) + margin_m;
+            (unit - lm.dir).length() * self.radius_m <= reach_m
         })
     }
 
@@ -399,6 +443,134 @@ mod tests {
                 "level {level}: the fast fill differs"
             );
             let _ = IVec3::ZERO;
+        }
+    }
+
+    /// Needles: monoliths 6 m in radius with walls of exponent 8 and heights of 60 to 300 m on
+    /// a 4 by 4 grid 300 m apart, narrower than the node spacing of level 3 and coarser, so the
+    /// coarse levels miss most of a needle the finer ones show (as a sea stack, a hoodoo or a
+    /// pillar of a height term would be).
+    fn needles() -> PlanetSampler {
+        let p = params();
+        let base = Arc::new(PlanetAtlas::placeholder(SEED, &p));
+        let dir = plain(&base);
+        let east = dir.cross(DVec3::Y).normalize();
+        let north = east.cross(dir);
+        let sites: Vec<_> = (0..16)
+            .map(|k| {
+                let mut v = values(0.0, 1.0);
+                v.seed = 100 + k as u64;
+                v.values[0] = 60.0 + 16.0 * k as f32;
+                v.values[1] = 6.0;
+                v.values[2] = 1.0;
+                v.values[5] = 8.0;
+                let (a, b) = (f64::from(k % 4) - 1.5, f64::from(k / 4) - 1.5);
+                let d = (dir * 600_000.0 + east * (300.0 * a + 7.0 * b) + north * (300.0 * b))
+                    .normalize();
+                (LandmarkKind::Monolith, d, 6.0 * 1.9, v)
+            })
+            .collect();
+        PlanetSampler::new(
+            SEED,
+            &p,
+            1.0,
+            Arc::new(atlas_with_landmarks(SEED, &p, &sites)),
+        )
+    }
+
+    /// Faces the game would skip (saturated, `allowed(key)` true) whose transition slab holds
+    /// geometry, over the keys along every needle at levels 1 to 6.
+    fn skipped_faces_with_geometry(
+        s: &PlanetSampler,
+        allowed: impl Fn(ChunkKey) -> bool,
+    ) -> Vec<String> {
+        use vx_voxel::{Face, mesh_chunk_lod, transition_slab};
+        let config = WorldConfig {
+            voxel_size_m: 1.0,
+            ..WorldConfig::default()
+        };
+        let mut misses = Vec::new();
+        for level in 1..=6u8 {
+            let size = 32.0 * f64::from(1u32 << level);
+            let mut keys: Vec<ChunkKey> = Vec::new();
+            for lm in s.atlas.landmarks().landmarks() {
+                let top = f64::from(lm.params.values[0]);
+                let mut z = -size;
+                while z < top + size {
+                    let p = lm.to_body(DVec3::new(0.0, 0.0, z), s.radius_m);
+                    let key = ChunkKey::containing_at(WorldPos::body_fixed(p), level, &config);
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                    z += 0.25 * size;
+                }
+            }
+            for key in keys {
+                if !allowed(key) {
+                    continue;
+                }
+                let mut chunk = Chunk::new(key, 1.0);
+                s.fill_chunk(&mut chunk);
+                let slabs = vx_voxel::Face::ALL.map(|f| {
+                    let mut slab = transition_slab(key, f, 1.0)?;
+                    s.fill_block(&mut slab);
+                    Some(slab)
+                });
+                let mesh = mesh_chunk_lod(&chunk, &slabs);
+                for (k, f) in Face::ALL.iter().enumerate() {
+                    if chunk.face_is_saturated(*f) && mesh.transition_index_counts[k] > 0 {
+                        misses.push(format!(
+                            "{key:?} {f:?}: {} indices",
+                            mesh.transition_index_counts[k]
+                        ));
+                    }
+                }
+            }
+        }
+        misses
+    }
+
+    /// The two voxel slab skip never drops a transition face that holds geometry on a landmark
+    /// (rule 6, D26): with the level's estimate alone the needles leave saturated faces whose
+    /// slabs hold the finer level's needle (a hole where the needle crosses into a coarser
+    /// chunk); with [`PlanetSampler::chunk_gap_m`] every chunk meeting a needle builds its slabs.
+    /// Off the footprints the chunk gap is the level gap, bit for bit.
+    #[test]
+    fn the_slab_skip_keeps_every_transition_face_on_a_landmark() {
+        let s = needles();
+        let skip = |gap: f64, key: ChunkKey| gap < 2.0 * key.voxel_size_m(1.0);
+        let level_only = skipped_faces_with_geometry(&s, |key| skip(s.level_gap_m(key.level), key));
+        assert!(
+            !level_only.is_empty(),
+            "the needles no longer exercise the slab skip"
+        );
+        let per_chunk = skipped_faces_with_geometry(&s, |key| skip(s.chunk_gap_m(key), key));
+        assert!(
+            per_chunk.is_empty(),
+            "faces skipped with geometry: {per_chunk:#?}"
+        );
+
+        let lm = s.atlas.landmarks().landmarks()[0];
+        let (east, _) = lm.frame();
+        let config = WorldConfig {
+            voxel_size_m: 1.0,
+            ..WorldConfig::default()
+        };
+        for level in 0..=12u8 {
+            let far = (lm.dir * 600_000.0 + east * 120_000.0).normalize() * 600_300.0;
+            let key = ChunkKey::containing_at(WorldPos::body_fixed(far), level, &config);
+            if level <= 8 {
+                assert_eq!(
+                    s.chunk_gap_m(key).to_bits(),
+                    s.level_gap_m(level).to_bits(),
+                    "level {level}"
+                );
+            }
+            let on = lm.to_body(DVec3::new(0.0, 0.0, 30.0), 600_000.0);
+            let key = ChunkKey::containing_at(WorldPos::body_fixed(on), level, &config);
+            if level > 0 {
+                assert_eq!(s.chunk_gap_m(key), f64::INFINITY, "level {level}");
+            }
         }
     }
 }

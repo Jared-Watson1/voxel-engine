@@ -1350,6 +1350,23 @@ impl PlanetSampler {
         (height + filter) * banded + detail + coarse.rivers.gap_m
     }
 
+    /// [`PlanetSampler::level_gap_m`] for one chunk: the level's estimate off the landmarks, and
+    /// unbounded (`f64::INFINITY`) for a chunk of level 1 or coarser whose box meets a
+    /// landmark's footprint or signed distance bounds widened by the level's stencil and mip
+    /// reach. The level estimate covers the noise, the filter and the carve only; a landmark's
+    /// height term (a wall, a needle narrower than the node spacing) and its signed distance term
+    /// can move the surface between two levels by far more, so such chunks build every
+    /// transition slab (D26, D68). The slab skip compares this value, never the level's, against
+    /// two voxels. Landmarks are rare, so chunks off them keep the level's value at the cost of
+    /// one bounds test per landmark.
+    pub fn chunk_gap_m(&self, key: ChunkKey) -> f64 {
+        if key.level > 0 && self.key_meets_landmark(key) {
+            f64::INFINITY
+        } else {
+            self.level_gap_m(key.level)
+        }
+    }
+
     /// Inner and outer radius between which the surface lies at every level: outside the outer
     /// radius every sample of every level is outside the solid (positive distance), inside the
     /// inner radius every sample is inside. Margins: the atlas surface range (noise reach,

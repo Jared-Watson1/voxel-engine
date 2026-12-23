@@ -48,12 +48,20 @@
 //!    [`Recipe::material_term`] for bare rock or scree on the form. Rock colour comes from the
 //!    province's rock column per pixel; a form of its own rock adds an intrusion province
 //!    ([`ElevationGrid::add_intrusion`]) in its [`Recipe::write_elevation`].
+//!    Thin or steep forms need care across levels (rule 6): a heightfield cannot hold a
+//!    vertical wall or a form narrower than about two node spacings (its grid rings into
+//!    crumbs), so widen and lower such a form by [`TermPoint::spacing_m`]; build walls and
+//!    overhangs as the signed distance term and leave it out of levels too coarse for it with
+//!    [`Recipe::sdf_max_voxel_m`]. Chunks meeting a footprint or the distance bounds build all
+//!    their transition slabs ([`crate::PlanetSampler::chunk_gap_m`]), so the levels may differ
+//!    there by any amount without a seam. The arch ([`arch`]) is the worked example of both.
 //! 6. Tests next to the recipe: two seeds or two planets give visibly different instances, the
 //!    form shows in [`crate::PlanetSampler::height_m`] and the atlas elevation, and the chunk
 //!    gate holds inside and outside the footprint (`vx_tools bench-chunk`).
 //!
 //! The monolith ([`monolith`]) is the worked example.
 
+pub mod arch;
 pub mod monolith;
 
 use std::collections::BTreeSet;
@@ -147,6 +155,7 @@ impl LandmarkKind {
     pub fn recipe(self) -> Option<&'static dyn Recipe> {
         match self {
             Self::Monolith => Some(&monolith::Monolith),
+            Self::Arch => Some(&arch::Arch),
             _ => None,
         }
     }
@@ -229,6 +238,7 @@ impl Landmark {
             north_m: radius_m * dir.dot(north),
             distance_m: radius_m * along.length(),
             ground_m,
+            spacing_m: 0.0,
         }
     }
 
@@ -266,6 +276,14 @@ pub struct TermPoint {
     /// The ground without any landmark, metres above the sea level: the atlas, the shape noise
     /// and the erosion filter at the node (the atlas alone in the build).
     pub ground_m: f64,
+    /// Node spacing in metres of the grid the height term is sampled on: the level's in the
+    /// sampler, the atlas vertex spacing in the build, 0 from [`Landmark::term_point`] and for
+    /// material queries. The grid's interpolant cannot hold a form much narrower than two
+    /// spacings; a recipe with thin forms widens them to about that (and lowers them to keep
+    /// their volume) so a coarse level shows a broad low form instead of a sliver that breaks
+    /// into fragments between its samples. Coarse levels already differ from fine ones inside
+    /// footprints ([`crate::PlanetSampler::chunk_gap_m`]).
+    pub spacing_m: f64,
 }
 
 /// A bounded signed distance term (metres, negative inside the solid) and how it joins the
@@ -352,6 +370,14 @@ pub trait Recipe: Sync {
         None
     }
 
+    /// The coarsest voxel size (metres) of a level at which the sampler joins the signed
+    /// distance term; coarser levels leave it out, so a form thinner than they resolve (a
+    /// lintel, a fin's window, a tor's corestones) vanishes whole instead of breaking into
+    /// floating fragments or holes. The default joins it at every level the hooks run at.
+    fn sdf_max_voxel_m(&self, _landmark: &Landmark) -> f64 {
+        f64::INFINITY
+    }
+
     /// The material of a solid sample on the form, `None` to keep the terrain's.
     fn material_term(&self, _landmark: &Landmark, _query: &MaterialQuery) -> Option<Material> {
         None
@@ -365,7 +391,8 @@ pub fn write_height_terms<R: Recipe + ?Sized>(
     landmark: &Landmark,
 ) {
     for v in grid.nodes_within(landmark.dir, landmark.footprint_m) {
-        let at = landmark.term_point(grid.dir(v), grid.radius_m(), grid.ground_m(v));
+        let mut at = landmark.term_point(grid.dir(v), grid.radius_m(), grid.ground_m(v));
+        at.spacing_m = grid.spacing_m();
         let dh = recipe.height_term(landmark, &at);
         grid.add_m(v, dh);
     }
@@ -898,7 +925,8 @@ pub(crate) fn atlas_with_landmarks(
                     let Some(recipe) = lm.kind.recipe() else {
                         continue;
                     };
-                    let at = lm.term_point(dir, radius_m, ground);
+                    let mut at = lm.term_point(dir, radius_m, ground);
+                    at.spacing_m = std::f64::consts::FRAC_PI_2 * radius_m / f64::from(n);
                     if at.distance_m < lm.footprint_m && dir.dot(lm.dir) > 0.0 {
                         add += recipe.height_term(lm, &at);
                     }
@@ -1086,8 +1114,12 @@ mod tests {
         };
         let atlas = crate::PlanetAtlas::build(1, &params, 4, &crate::AtlasProgress::default());
         let lms = atlas.landmarks().landmarks();
-        assert!(!lms.is_empty(), "no monolith at seed 1");
-        assert!(lms.len() <= monolith::Monolith.max_count(&params));
+        let count = |kind| lms.iter().filter(|l| l.kind == kind).count();
+        assert!(count(LandmarkKind::Monolith) > 0, "no monolith at seed 1");
+        for kind in lms.iter().map(|l| l.kind) {
+            let recipe = kind.recipe().expect("a placed kind has a recipe");
+            assert!(count(kind) <= recipe.max_count(&params), "{kind:?}");
+        }
         for (k, a) in lms.iter().enumerate() {
             assert_eq!(a.id as usize, k);
             for b in &lms[k + 1..] {

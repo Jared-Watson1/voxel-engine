@@ -331,6 +331,11 @@ pub struct AtlasParams {
     /// (Uluru stands 348 m, Spitzkoppe about 700 m over its plain). Range
     /// [`AtlasParams::MONOLITH_HEIGHT_RANGE_M`].
     pub monolith_height_m: f64,
+    /// Longest natural arch span (D68) at the reference gravity in rock of the sandstone
+    /// family's strength, metres; gravity scales it as `g_ref / g` up to twice the value (D69).
+    /// Design default 90 (Landscape Arch spans about 88 m, Kolob Arch about the same). Range
+    /// [`AtlasParams::ARCH_SPAN_RANGE_M`].
+    pub arch_span_m: f64,
 }
 
 /// Atmosphere of one planet for the Hillaire sky (D8, D25), given as zenith optical depths and
@@ -897,6 +902,7 @@ impl Default for AtlasParams {
             province_spacing_km: 200.0,
             landmark_density: 1.0,
             monolith_height_m: 450.0,
+            arch_span_m: 90.0,
         }
     }
 }
@@ -932,6 +938,8 @@ impl AtlasParams {
     pub const LANDMARK_DENSITY_RANGE: RangeInclusive<f64> = 0.0..=4.0;
     /// Supported range of `monolith_height_m`.
     pub const MONOLITH_HEIGHT_RANGE_M: RangeInclusive<f64> = 50.0..=2000.0;
+    /// Supported range of `arch_span_m`.
+    pub const ARCH_SPAN_RANGE_M: RangeInclusive<f64> = 20.0..=300.0;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1021,6 +1029,11 @@ impl AtlasParams {
             "atlas.monolith_height_m",
             self.monolith_height_m,
             &Self::MONOLITH_HEIGHT_RANGE_M,
+        )?;
+        check(
+            "atlas.arch_span_m",
+            self.arch_span_m,
+            &Self::ARCH_SPAN_RANGE_M,
         )
     }
 }
@@ -2861,6 +2874,7 @@ mod tests {
             ),
             ("landmark_density", AtlasParams::LANDMARK_DENSITY_RANGE),
             ("monolith_height_m", AtlasParams::MONOLITH_HEIGHT_RANGE_M),
+            ("arch_span_m", AtlasParams::ARCH_SPAN_RANGE_M),
         ] {
             for v in [*range.start(), *range.end()] {
                 planet(&format!("(atlas: ({field}: {v:?}))"))
