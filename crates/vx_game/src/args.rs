@@ -106,6 +106,9 @@ pub struct Args {
     /// Draw without the planet surface map (M4.8 A): it is neither loaded nor baked and the far
     /// terrain keeps the per vertex materials, the A/B of its cost and look.
     pub no_surface_map: bool,
+    /// Draw the trees as models to the vegetation range, without impostors or the far canopy
+    /// relief (the M4.6 look, the A/B of M4.8 V).
+    pub no_impostors: bool,
     /// `--quality`: the preset for this run, over the one in `world.ron` and the automatic
     /// choice (M4.7).
     pub quality: Option<QualityPreset>,
@@ -196,6 +199,8 @@ OPTIONS:
                             share of the G-buffer and shadow passes)
     --no-surface-map        draw the far terrain without the planet surface map (neither loaded
                             nor baked; the A/B of its cost and look)
+    --no-impostors          draw the trees as models to the vegetation range, without impostors
+                            or the far canopy relief (the M4.6 look)
     --quality <preset>      low, medium, high or ultra (default: quality in world.ron, else
                             medium on an integrated GPU and high otherwise); fields written in
                             world.ron still override the preset
@@ -298,6 +303,7 @@ impl Args {
             no_water: false,
             no_vegetation: false,
             no_surface_map: false,
+            no_impostors: false,
             quality: None,
             render_scale: None,
             dynamic_resolution: false,
@@ -364,6 +370,7 @@ impl Args {
                 "--no-water" => args.no_water = true,
                 "--no-vegetation" => args.no_vegetation = true,
                 "--no-surface-map" => args.no_surface_map = true,
+                "--no-impostors" => args.no_impostors = true,
                 "--quality" => {
                     let v = value()?;
                     args.quality = Some(QualityPreset::from_name(&v).with_context(|| {
@@ -462,7 +469,8 @@ mod tests {
                 .unwrap();
         assert!(all.no_shadows && all.no_ao && all.no_bloom && all.no_water && all.no_vegetation);
         assert!(all.no_surface_map && !none.no_surface_map);
-        assert!(!none.no_vegetation);
+        assert!(!none.no_vegetation && !none.no_impostors);
+        assert!(parse("--no-impostors").unwrap().unwrap().no_impostors);
         assert!(!all.automated());
     }
 

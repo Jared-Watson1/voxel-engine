@@ -289,6 +289,48 @@ fn a_parent_scatters_exactly_what_its_children_do() {
 }
 
 #[test]
+fn the_far_levels_scatter_the_kept_share_of_the_same_trees() {
+    // M4.8 V: a chunk above the trees' own levels holds exactly its children's trees whose
+    // thinning roll is under the level's share, with the same place, model, yaw and scale, so
+    // a tree does not move when its chunk's level or its representation changes.
+    let s = sampler();
+    let f = flora();
+    let mut compared = 0;
+    for level in [3u8, 4] {
+        let keep = f.level_keep(u32::from(level));
+        assert!(
+            keep > 0.0 && keep <= f.level_keep(u32::from(level) - 1),
+            "{level}"
+        );
+        for parent in keys_around(forest(), level, 0) {
+            let started = Instant::now();
+            let from_parent = placed(s, parent, &[]);
+            eprintln!(
+                "level {level}: {} far trees in {:.1} ms",
+                from_parent.len(),
+                started.elapsed().as_secs_f64() * 1e3
+            );
+            assert!(from_parent.iter().all(|p| p.layer == Layer::Tree));
+            let from_children: Vec<Placed> = parent
+                .children()
+                .unwrap()
+                .iter()
+                .flat_map(|&c| placed(s, c, &[]))
+                .filter(|p| p.layer == Layer::Tree && vx_core::flora::thin_roll(p.yaw) < keep)
+                .collect();
+            assert_eq!(
+                bits(&from_parent),
+                bits(&from_children),
+                "parent {parent:?}"
+            );
+            compared += from_parent.len();
+        }
+    }
+    assert!(compared > 0);
+    assert_eq!(f.level_keep(5), 0.0);
+}
+
+#[test]
 fn neighbouring_chunks_share_out_the_candidates_without_doubles() {
     let s = sampler();
     let mut all: Vec<Placed> = Vec::new();

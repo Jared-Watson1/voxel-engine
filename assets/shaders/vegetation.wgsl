@@ -5,7 +5,8 @@
 // `vegetation_cull.wgsl` (positions relative to the camera, D4), the vertices are pulled from the
 // model pool. A model's up is the radial up at the instance, its yaw turns it about that axis.
 // Both vertex entry points share `place`, so the sway and every placement agree between the
-// G-buffer and the shadows.
+// G-buffer and the shadows. Trees in the crossfade band to their impostors (M4.8 V) draw through
+// `fs_fade`, which drops the pixels the impostor of `impostor.wgsl` draws (the same dither).
 //
 // `Frame` repeats the definition in `terrain.wgsl`; `Vegetation`, `DrawView` and `Model` match
 // `DrawUniform`, `DrawViewEntry` and `ModelEntry` in `crates/vx_render/src/vegetation.rs`;
@@ -29,8 +30,9 @@ struct Vegetation {
     time_s: f32,
     // Sway amplitude at the top of a model as a share of its height; 0 holds it still.
     sway: f32,
-    pad0: f32,
-    pad1: f32,
+    // The crossfade band from a tree's model to its impostor (M4.8 V); equal ends draw no band.
+    fade_from_m: f32,
+    fade_to_m: f32,
 };
 
 struct Visible {
@@ -145,6 +147,8 @@ struct VertexOut {
     // Model space position in voxels of the drawn level, for the per voxel shading.
     @location(2) cell: vec3<f32>,
     @location(3) @interpolate(flat) roughness: f32,
+    // The instance's progress through the crossfade band, 0 before it (M4.8 V).
+    @location(4) @interpolate(flat) band: f32,
 };
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
@@ -187,6 +191,10 @@ fn vs_main(@builtin(instance_index) instance: u32, @builtin(vertex_index) vertex
     // A quarter voxel behind the face, so `floor` picks the voxel the face belongs to.
     out.cell = p.model / f32(1u << draw.lod) - face_normal((v.paint >> 24u) & 7u) * 0.25;
     out.roughness = ROUGHNESS[material & 3u];
+    out.band = 0.0;
+    if vegetation.fade_to_m > vegetation.fade_from_m {
+        out.band = smoothstep(vegetation.fade_from_m, vegetation.fade_to_m, length(inst.position_m));
+    }
     return out;
 }
 
@@ -203,14 +211,33 @@ struct GBuffer {
     @location(1) normal: vec4<f32>,
 };
 
-@fragment
-fn fs_main(in: VertexOut) -> GBuffer {
+fn shade(in: VertexOut) -> GBuffer {
     // Each voxel of the drawn level gets its own shade, so a merged face still reads as blocks.
     let shade = 0.86 + 0.28 * cell_hash(vec3<i32>(floor(in.cell)));
     var out: GBuffer;
     out.albedo = vec4<f32>(in.albedo * shade, in.roughness);
     out.normal = vec4<f32>(normalize(in.normal), 0.0);
     return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> GBuffer {
+    return shade(in);
+}
+
+// Interleaved gradient noise (Jimenez 2014) of the pixel, 0 to 1: the crossfade's dither, the
+// same function in `impostor.wgsl`, so the model and the impostor share out each pixel.
+fn crossfade_noise(pixel: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+// A tree model in the crossfade band: the pixels the impostor takes are left to it (M4.8 V).
+@fragment
+fn fs_fade(in: VertexOut) -> GBuffer {
+    if crossfade_noise(in.clip.xy) < in.band {
+        discard;
+    }
+    return shade(in);
 }
 
 @vertex

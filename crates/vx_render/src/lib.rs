@@ -73,6 +73,7 @@ use winit::window::Window;
 
 pub use capture::CapturedImage;
 pub use cull::frustum_planes;
+pub use materials::CanopyRelief;
 pub use post::{ExposureControl, ExposureReadout};
 pub use river::{
     CarveFade, GROUND_LEVEL_BIAS, RIVER_ATTRIBUTE_FORMAT, RIVER_INDEX_POOL_BYTES,
@@ -767,7 +768,7 @@ pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// pipelines for `atmosphere.wgsl`); `terrain.wgsl` rebuilds the terrain's and the shadow
 /// cascades', which copy its vertex section; every other file rebuilds the pipelines of its own
 /// pass.
-pub const SHADER_FILES: [&str; 17] = [
+pub const SHADER_FILES: [&str; 18] = [
     "terrain.wgsl",
     "terrain_cull.wgsl",
     "atmosphere.wgsl",
@@ -784,6 +785,7 @@ pub const SHADER_FILES: [&str; 17] = [
     "exposure.wgsl",
     "vegetation.wgsl",
     "vegetation_cull.wgsl",
+    "impostor.wgsl",
     "upscale.wgsl",
 ];
 /// Depth clear value for reverse-Z: 0.0 is infinitely far.
@@ -1434,15 +1436,36 @@ impl Renderer {
 
     /// Sets the vegetation's draw distances, levels of detail and shadows;
     /// [`VegetationParams::default`] until called. The terrain's far canopy tint (D59) fades in
-    /// from where the trees thin out to the end of their range.
+    /// under the thinning far trees and its relief (M4.8 V) rises over the impostors' last
+    /// stretch, where they fade out, so no ring marks the end of the trees.
     pub fn set_vegetation_params(&mut self, params: &VegetationParams) {
         self.passes.vegetation.set_params(params);
-        let range = params.range_m[0];
-        self.passes.terrain.set_canopy_fade(
-            &self.queue,
-            params.thin_from.clamp(0.0, 1.0) * range,
-            range,
-        );
+        let range = params.range_m[0].max(1.0);
+        let (tint, relief) = if params.impostors {
+            (
+                (params.thin_from_m.min(0.5 * range), 0.5 * range),
+                CanopyRelief {
+                    from_m: 0.45 * range,
+                    full_m: (1.0 - params.fade.clamp(0.0, 0.5)) * range,
+                    scale: params.canopy_relief,
+                    crown_from_m: 0.3 * range,
+                },
+            )
+        } else {
+            (
+                (params.thin_from_m.min(0.6 * range), range),
+                CanopyRelief {
+                    from_m: 0.8 * range,
+                    full_m: 1.6 * range,
+                    scale: params.canopy_relief,
+                    crown_from_m: 0.6 * range,
+                },
+            )
+        };
+        self.passes
+            .terrain
+            .set_canopy_fade(&self.queue, tint.0, tint.1);
+        self.passes.terrain.set_canopy_relief(&self.queue, &relief);
     }
 
     /// Switches the vegetation's cull and draws (`--no-vegetation` for the A/B); on by default.
@@ -1803,6 +1826,10 @@ impl FramePasses {
                 .vegetation
                 .reload(device, source, self.shadow.pass_layout()),
             "vegetation_cull.wgsl" => self.vegetation.reload_cull(device, source),
+            "impostor.wgsl" => {
+                self.vegetation
+                    .reload_impostor(device, source, self.shadow.pass_layout())
+            }
             "river.wgsl" => self.river.reload(device, source),
             "tonemap.wgsl" => self.post.reload(device, source),
             "upscale.wgsl" => self.upscale.reload(device, source),

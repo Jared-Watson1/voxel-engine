@@ -239,6 +239,32 @@ const DEBUG_COLOURS: [[u8; 3]; 6] = [
     [240, 240, 245],
 ];
 
+/// Matches `struct CanopyRelief` in `terrain.wgsl` (M4.8 V): the camera distances over which
+/// far forest lifts the terrain by its canopy height, and the lift's scale (0 for none).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct CanopyRelief {
+    /// Distance from which the lift grows, metres.
+    pub from_m: f32,
+    /// Distance at which it is whole, metres.
+    pub full_m: f32,
+    /// Scale of the canopy heights (`LightingParams::canopy_relief`).
+    pub scale: f32,
+    /// Distance at which the crown detail of the relief is whole: where the impostors begin to
+    /// thin into the canopy, metres.
+    pub crown_from_m: f32,
+}
+
+impl CanopyRelief {
+    /// No relief.
+    pub const OFF: Self = Self {
+        from_m: 1.0e9,
+        full_m: 2.0e9,
+        scale: 0.0,
+        crown_from_m: 1.0e9,
+    };
+}
+
 pub(crate) struct MaterialArray {
     layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
@@ -249,6 +275,8 @@ pub(crate) struct MaterialArray {
     rock: wgpu::Buffer,
     /// The contents last written to `rock`.
     rock_data: RockUniform,
+    /// [`CanopyRelief`] at binding 6 (M4.8 V).
+    relief: wgpu::Buffer,
     /// The province texture (binding 4) and column buffer (binding 5).
     provinces: ProvinceResources,
     /// The albedo array bound at binding 0.
@@ -359,6 +387,19 @@ impl MaterialArray {
                         },
                         count: None,
                     },
+                    // The far canopy relief (M4.8 V): the vertex stage lifts the canopy.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                size_of::<CanopyRelief>() as u64
+                            ),
+                        },
+                        count: None,
+                    },
                 ],
             });
         // Anisotropy needs linear filters on all three axes; four samples is enough for terrain
@@ -394,10 +435,17 @@ impl MaterialArray {
             mapped_at_creation: false,
         });
         queue.write_buffer(&rock, 0, bytemuck::bytes_of(&RockUniform::zeroed()));
+        let relief = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain canopy relief"),
+            size: size_of::<CanopyRelief>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&relief, 0, bytemuck::bytes_of(&CanopyRelief::OFF));
         let provinces = ProvinceResources::placeholder(device, queue);
         let surface = SurfaceMapGpu::new(device, queue);
         let bind_group = make_bind_group(
-            device, &layout, &view, &sampler, &uniform, &rock, &provinces, &surface,
+            device, &layout, &view, &sampler, &uniform, &rock, &relief, &provinces, &surface,
         );
         Self {
             layout,
@@ -406,6 +454,7 @@ impl MaterialArray {
             uniform,
             rock,
             rock_data: RockUniform::zeroed(),
+            relief,
             provinces,
             surface,
             albedo: view,
@@ -438,6 +487,7 @@ impl MaterialArray {
             &self.sampler,
             &self.uniform,
             &self.rock,
+            &self.relief,
             &self.provinces,
             &self.surface,
         );
@@ -460,6 +510,11 @@ impl MaterialArray {
         self.data.canopy_from_m = from_m.max(0.0);
         self.data.canopy_full_m = full_m.max(self.data.canopy_from_m + 1.0);
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
+    }
+
+    /// Sets the far canopy relief (M4.8 V).
+    pub(crate) fn set_canopy_relief(&mut self, queue: &wgpu::Queue, relief: &CanopyRelief) {
+        queue.write_buffer(&self.relief, 0, bytemuck::bytes_of(relief));
     }
 
     /// Sets the rock column of `rock_tint` (M4.8); provinces set before stay in use.
@@ -513,6 +568,7 @@ impl MaterialArray {
             &self.sampler,
             &self.uniform,
             &self.rock,
+            &self.relief,
             &self.provinces,
             &self.surface,
         );
@@ -534,6 +590,7 @@ impl MaterialArray {
             &self.sampler,
             &self.uniform,
             &self.rock,
+            &self.relief,
             &self.provinces,
             &self.surface,
         );
@@ -555,7 +612,11 @@ impl MaterialArray {
     /// Bytes of every level of every layer, of the roughness and rock uniforms and of the
     /// province texture and columns.
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes + size_of::<MaterialUniform>() + size_of::<RockUniform>() + self.provinces.bytes
+        self.bytes
+            + size_of::<MaterialUniform>()
+            + size_of::<RockUniform>()
+            + size_of::<CanopyRelief>()
+            + self.provinces.bytes
     }
 }
 
@@ -651,6 +712,7 @@ fn make_bind_group(
     sampler: &wgpu::Sampler,
     uniform: &wgpu::Buffer,
     rock: &wgpu::Buffer,
+    relief: &wgpu::Buffer,
     provinces: &ProvinceResources,
     surface: &SurfaceMapGpu,
 ) -> wgpu::BindGroup {
@@ -693,6 +755,10 @@ fn make_bind_group(
             wgpu::BindGroupEntry {
                 binding: 8,
                 resource: surface.uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: relief.as_entire_binding(),
             },
         ],
     })

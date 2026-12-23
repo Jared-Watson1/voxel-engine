@@ -78,6 +78,15 @@ const UNRESOLVED_DEPTH_VOXELS: f32 = 0.5;
 const UNRESOLVED_DEPTH_M: f32 = 1.5;
 // Shallowest view across the surface the unresolved depth is measured along.
 const GRAZING_COS: f32 = 0.02;
+// BEGIN V (M4.8)
+// The canopy relief's tallest lift at the default scale (`CANOPY_HEIGHT_TEMPERATE_M` in
+// terrain.wgsl with a margin) and the camera distance from which it may grow (the relief starts
+// at 0.8 of the tree range of 1,000 m without impostors and later with them). The reach over the
+// rise is held under 1 / CANOPY_COS.
+const CANOPY_RISE_M: f32 = 24.0;
+const CANOPY_FROM_M: f32 = 800.0;
+const CANOPY_COS: f32 = 0.25;
+// END V
 
 // BEGIN R3 (M4.8)
 // An escarpment fall's sheet: the largest cosine between its face and the vertical, the voxels of
@@ -194,12 +203,29 @@ fn fs_main(in: VertexOut) -> FragmentOut {
         let t_ground = t * in.clip.z / ground;
         var resolved = true;
         let level = ground_level(coord);
-        if level >= f32(carve_level) - river.ground.x {
+        let coarse = level >= f32(carve_level) - river.ground.x;
+        // BEGIN V (M4.8)
+        // Far forest lifts the terrain by its canopy (`CanopyRelief` in terrain.wgsl), which the
+        // coarse vertices spread over a narrow river: canopy standing over the water by up to the
+        // lift is taken for the water's banks, not for ground that hides it.
+        let canopy_rise = CANOPY_RISE_M * smoothstep(CANOPY_FROM_M, 2.0 * CANOPY_FROM_M, t);
+        // END V
+        if coarse || canopy_rise > 0.0 {
             let voxel = exp2(level);
             let ray = in.relative_m / max(t, 1.0e-6);
             let cos_view = max(abs(dot(ray, face)) / max(length(face), 1.0e-12), GRAZING_COS);
             let in_front = t - t_ground;
-            if in_front * cos_view <= COARSE_RISE_VOXELS * voxel && in_front <= COARSE_REACH_VOXELS * voxel {
+            var rise = 0.0;
+            var reach = -1.0;
+            if coarse {
+                rise = COARSE_RISE_VOXELS * voxel;
+                reach = COARSE_REACH_VOXELS * voxel;
+            }
+            if in_front > 0.0 {
+                rise = max(rise, canopy_rise);
+                reach = max(reach, canopy_rise / max(cos_view, CANOPY_COS));
+            }
+            if in_front * cos_view <= rise && in_front <= reach {
                 resolved = false;
                 let depth_m = min(UNRESOLVED_DEPTH_VOXELS * voxel, UNRESOLVED_DEPTH_M);
                 let t_surface = max(min(t, t_ground - depth_m / cos_view), 0.5 * min(t, t_ground));

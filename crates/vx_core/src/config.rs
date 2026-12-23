@@ -202,6 +202,22 @@ pub struct LightingParams {
     /// cascade's parts by slot are not followed, so a value over 2 has no effect with the
     /// default three cascades. Design default 2. Range [`LightingParams::SHADOW_CASCADES_RANGE`].
     pub vegetation_shadow_cascades: u32,
+    /// Distance from the camera within which trees are drawn as impostors beyond their models
+    /// (M4.8 V, amends D59): one camera facing quad per tree from `impostor_from_m` on, baked at
+    /// startup from the tree's own voxel model, further limited to the distance within which the
+    /// octree keeps `FloraParams::far_tree_level`. Beyond, the forest is the terrain's canopy
+    /// relief. 0 draws the trees as models to `vegetation_range_m` (the M4.6 behaviour). Design
+    /// default 3,000. Range [`LightingParams::IMPOSTOR_RANGE_M`].
+    pub impostor_range_m: f64,
+    /// Distance from the camera at which a tree begins its dithered crossfade from its model to
+    /// its impostor (M4.8 V); the crossfade ends at 1.4 times it, where the model stops. Design
+    /// default 100. Range [`LightingParams::IMPOSTOR_FROM_RANGE_M`].
+    pub impostor_from_m: f64,
+    /// Scale of the far canopy relief (M4.8 V): far forest lifts the terrain surface by this
+    /// times the canopy height of its climate, with a crown scale normal and gap darkening. 0
+    /// keeps the flat canopy tint of D59. Design default 1. Range
+    /// [`LightingParams::CANOPY_RELIEF_RANGE`].
+    pub canopy_relief: f64,
     /// Whether ambient occlusion is drawn (D40); false skips its passes and the lighting reads a
     /// visibility of 1, as `--no-ao` does. Design default true; `Low` turns it off
     /// ([`QualityPreset`]).
@@ -715,6 +731,9 @@ impl Default for LightingParams {
             vegetation_range_m: 1000.0,
             vegetation_lod_m: 30.0,
             vegetation_shadow_cascades: 2,
+            impostor_range_m: 3000.0,
+            impostor_from_m: 100.0,
+            canopy_relief: 1.0,
             ambient_occlusion: true,
         }
     }
@@ -757,6 +776,12 @@ impl LightingParams {
     pub const VEGETATION_RANGE_M: RangeInclusive<f64> = 0.0..=5000.0;
     /// Supported range of `vegetation_lod_m`.
     pub const VEGETATION_LOD_RANGE_M: RangeInclusive<f64> = 5.0..=500.0;
+    /// Supported range of `impostor_range_m`.
+    pub const IMPOSTOR_RANGE_M: RangeInclusive<f64> = 0.0..=8000.0;
+    /// Supported range of `impostor_from_m`.
+    pub const IMPOSTOR_FROM_RANGE_M: RangeInclusive<f64> = 20.0..=1000.0;
+    /// Supported range of `canopy_relief`.
+    pub const CANOPY_RELIEF_RANGE: RangeInclusive<f64> = 0.0..=2.0;
 
     /// Checks every field against its supported range and the orderings the fields document.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -878,6 +903,21 @@ impl LightingParams {
             "lighting.vegetation_lod_m",
             self.vegetation_lod_m,
             &Self::VEGETATION_LOD_RANGE_M,
+        )?;
+        check(
+            "lighting.impostor_range_m",
+            self.impostor_range_m,
+            &Self::IMPOSTOR_RANGE_M,
+        )?;
+        check(
+            "lighting.impostor_from_m",
+            self.impostor_from_m,
+            &Self::IMPOSTOR_FROM_RANGE_M,
+        )?;
+        check(
+            "lighting.canopy_relief",
+            self.canopy_relief,
+            &Self::CANOPY_RELIEF_RANGE,
         )?;
         check(
             "lighting.vegetation_shadow_cascades",
@@ -2298,6 +2338,20 @@ pub struct FloraParams {
     /// Scale of the largest individuals of old stands over a mature tree (D71). Design default
     /// 1.6. Range [`FloraParams::MAX_AGE_SCALE_RANGE`].
     pub max_age_scale: f64,
+    /// Coarsest octree level whose chunks scatter the far trees (M4.8 V): the levels above
+    /// `max_levels[0]` up to this one scatter only the trees kept at their distance
+    /// ([`crate::flora::level_keep`]), the same trees the finer levels place, for the impostors
+    /// drawn beyond the tree models. Design default 4 (4,096 m at the defaults). Range
+    /// [`FloraParams::LEVEL_RANGE`]; values under `max_levels[0]` add nothing.
+    pub far_tree_level: u32,
+    /// Camera distance from which the far trees thin out (M4.8 V): the share kept falls as this
+    /// over the distance down to `far_tree_keep_min`, and the kept trees grow by the inverse
+    /// square root of the share so the forest's cover holds. Design default 300. Range
+    /// [`FloraParams::FAR_THIN_RANGE_M`].
+    pub far_thin_from_m: f64,
+    /// Smallest share of the far trees kept (M4.8 V). Design default 0.25. Range
+    /// [`FloraParams::FAR_KEEP_RANGE`].
+    pub far_tree_keep_min: f64,
 }
 
 impl Default for FloraParams {
@@ -2315,6 +2369,9 @@ impl Default for FloraParams {
             clearing_share: 0.15,
             disturbance_scale_m: 1500.0,
             max_age_scale: 1.6,
+            far_tree_level: 4,
+            far_thin_from_m: 300.0,
+            far_tree_keep_min: 0.25,
         }
     }
 }
@@ -2345,6 +2402,10 @@ impl FloraParams {
     pub const DISTURBANCE_SCALE_RANGE_M: RangeInclusive<f64> = 300.0..=6000.0;
     /// Supported range of `max_age_scale`.
     pub const MAX_AGE_SCALE_RANGE: RangeInclusive<f64> = 1.0..=2.5;
+    /// Supported range of `far_thin_from_m`.
+    pub const FAR_THIN_RANGE_M: RangeInclusive<f64> = 50.0..=5000.0;
+    /// Supported range of `far_tree_keep_min`.
+    pub const FAR_KEEP_RANGE: RangeInclusive<f64> = 0.1..=1.0;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -2400,6 +2461,21 @@ impl FloraParams {
             "flora.max_age_scale",
             self.max_age_scale,
             &Self::MAX_AGE_SCALE_RANGE,
+        )?;
+        check(
+            "flora.far_tree_level",
+            f64::from(self.far_tree_level),
+            &u32_range(&Self::LEVEL_RANGE),
+        )?;
+        check(
+            "flora.far_thin_from_m",
+            self.far_thin_from_m,
+            &Self::FAR_THIN_RANGE_M,
+        )?;
+        check(
+            "flora.far_tree_keep_min",
+            self.far_tree_keep_min,
+            &Self::FAR_KEEP_RANGE,
         )
     }
 }
@@ -2528,6 +2604,9 @@ mod tests {
         for (field, range) in [
             ("vegetation_range_m", LightingParams::VEGETATION_RANGE_M),
             ("vegetation_lod_m", LightingParams::VEGETATION_LOD_RANGE_M),
+            ("impostor_range_m", LightingParams::IMPOSTOR_RANGE_M),
+            ("impostor_from_m", LightingParams::IMPOSTOR_FROM_RANGE_M),
+            ("canopy_relief", LightingParams::CANOPY_RELIEF_RANGE),
         ] {
             for v in [*range.start(), *range.end()] {
                 world(&format!("{field}: {v:?}")).unwrap_or_else(|e| panic!("{field}: {e}"));
@@ -2553,6 +2632,8 @@ mod tests {
                 FloraParams::DISTURBANCE_SCALE_RANGE_M,
             ),
             ("max_age_scale", FloraParams::MAX_AGE_SCALE_RANGE),
+            ("far_thin_from_m", FloraParams::FAR_THIN_RANGE_M),
+            ("far_tree_keep_min", FloraParams::FAR_KEEP_RANGE),
         ] {
             for v in [*range.start(), *range.end()] {
                 flora(&format!("{field}: {v:?}")).unwrap_or_else(|e| panic!("{field}: {e}"));
@@ -2573,6 +2654,9 @@ mod tests {
         flora("max_levels: (0, 0, 0, 0)").unwrap();
         flora("max_levels: (5, 5, 5, 5)").unwrap();
         assert!(flora("max_levels: (6, 2, 1, 0)").is_err());
+        flora("far_tree_level: 0").unwrap();
+        flora("far_tree_level: 5").unwrap();
+        assert!(flora("far_tree_level: 6").is_err());
         flora("variants: 1").unwrap();
         flora("variants: 8").unwrap();
         assert!(flora("variants: 0").is_err());
