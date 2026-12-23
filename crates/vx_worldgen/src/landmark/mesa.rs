@@ -54,7 +54,7 @@ use crate::simplex::open_simplex_2s_3d;
 
 use super::profile::{
     Band, BitReader, BitWriter, WallProfile, WallStyle, dequantise, hash_unit, layered_column,
-    quantise, read_bands, smooth01, wall_material, write_bands, write_box_filtered,
+    quantise, read_bands, smooth01, stained, wall_material, write_bands, write_box_filtered,
 };
 use super::{
     AtlasView, ElevationGrid, Landmark, LandmarkKind, LandmarkParams, LandmarkSite, MaterialQuery,
@@ -660,6 +660,7 @@ impl Recipe for Mesa {
             (form.ge, form.gn),
             (east, north),
         );
+        let column = stained(column, form.dryness, lm.params.seed);
         if let Some(id) = grid.add_province(host.kind, column, lm.dir, form.top0, like) {
             for v in grid.nodes_within(lm.dir, lm.footprint_m) {
                 grid.set_province(v, id);

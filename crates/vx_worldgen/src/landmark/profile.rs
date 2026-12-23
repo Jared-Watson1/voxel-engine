@@ -544,6 +544,33 @@ pub(crate) fn layered_column(
     }
 }
 
+/// Rust of a wall relative to its luminance: the colour of iron oxide films, linear.
+const RUST: [f32; 3] = [1.75, 0.86, 0.42];
+
+/// The column with its bands stained by iron: in dry air water seeping from iron bearing beds
+/// leaves a film of oxide on the walls below, more on some beds than on others, so a grey
+/// limestone stands as a red cliff (the Redwall Limestone's "prominent, red-stained cliffs",
+/// <https://en.wikipedia.org/wiki/Redwall_Limestone>). `dryness` is 1 less the moisture; the
+/// share of rust per band is tuning, drawn from `seed`.
+pub(crate) fn stained(mut column: RockColumn, dryness: f64, seed: u64) -> RockColumn {
+    for (k, band) in column.bands.iter_mut().enumerate() {
+        let u = hash_unit(seed ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        // The film builds up on a standing cliff; a crumbling slope sheds it with its debris.
+        let share = if f64::from(band.hardness) > HARD_FROM {
+            0.5 + 0.5 * u
+        } else {
+            0.05 + 0.5 * u
+        };
+        let w = (dryness.clamp(0.0, 1.0) * share) as f32;
+        let c = band.colour;
+        let light = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+        // A film also darkens a pale bed.
+        let target = RUST.map(|r| (r * light * (1.0 - 0.35 * light)).min(1.0));
+        band.colour = std::array::from_fn(|i| c[i] + (target[i] - c[i]) * w);
+    }
+    column
+}
+
 /// Writes a form into the atlas elevation box filtered over the node spacing (4 x 4 samples
 /// per node on the tangent plane), so the far levels hold the mean of walls, mesas and pillars
 /// rather than a point sample of them. `term` is the recipe's height term.
@@ -617,6 +644,19 @@ mod tests {
             span_m: 600.0,
             span_from_m: 0.0,
         }
+    }
+
+    /// Dry air rusts the bands by different amounts and wet air leaves them.
+    #[test]
+    fn dry_walls_rust_and_wet_ones_do_not() {
+        let host = RockColumn::for_planet(1, 600_000.0);
+        let redness = |c: &RockColumn| -> Vec<f32> {
+            c.bands.iter().map(|b| b.colour[0] / b.colour[2]).collect()
+        };
+        assert_eq!(stained(host.clone(), 0.0, 7), host);
+        let (before, after) = (redness(&host), redness(&stained(host.clone(), 0.9, 7)));
+        assert!(before.iter().zip(&after).all(|(a, b)| b >= a));
+        assert!(before.iter().zip(&after).any(|(a, b)| *b > 1.3 * a));
     }
 
     #[test]

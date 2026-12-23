@@ -20,10 +20,18 @@
 //! Park Service, <https://home.nps.gov/grca/learn/nature/geologicformations.htm>; University of
 //! Rhode Island, <https://web.uri.edu/geofieldtrip/?p=46>); the Fish River Canyon is about
 //! 550 m deep. `AtlasParams::canyon_depth_m` (1,500) is the depth at full uplift and discharge.
-//! The mean wall slope rises with the column's hardness (gorges in hard rock are narrow) and with
+//! The mean wall slope is two to three times the Grand Canyon's, so that a gorge fits an upwarp
+//! the size of this small planet's river reaches with land left beyond its rims; it rises with
+//! the column's hardness (gorges in hard rock are narrow) and with
 //! dryness; these factors are tuning against the two examples, not a measured law.
 //!
-//! How the form meets the river: the term raises the plateau around the river and leaves the
+//! The upwarp: the land rises to its full height over the middle of a long oval along the river
+//! and falls smoothly to the plain at its outline, as the Kaibab Plateau does across the
+//! Colorado's course, so the river enters low country, sinks between walls that grow to the
+//! full depth and comes out again. The strata stay level (the column has one plane), so the
+//! flanks bevel them under their soil.
+//!
+//! How the form meets the river: the term raises the land around the river and leaves the
 //! floor (the river's valley as the carve makes it, plus its meander belt) as it is, so the
 //! river and the carve, which run after the height terms, keep their levels: the water flows at
 //! the bottom by construction. Rivers that cross the plateau elsewhere are cut through by their
@@ -40,7 +48,7 @@
 //! north gradients (12 bits each, signed, `GRADIENT_MAX`), the wall style (mean slope, soft
 //! slope, cliff slope, cliff limit, dryness), the bands, the plateau's half length and half width
 //! (100 m steps) and the noise share, then the river as knots on the tangent plane (the centre
-//! knot and 7 bit deltas of [`KNOT_STEP_M`] to the others, upstream first) and up to three
+//! knot and 6 bit deltas of [`KNOT_STEP_M`] to the others, upstream first) and up to three
 //! tributaries (junction knot, floor gradient, floor half width, knots).
 
 use std::cell::RefCell;
@@ -57,7 +65,7 @@ use crate::simplex::open_simplex_2s_3d;
 
 use super::profile::{
     Band, BitReader, BitWriter, WallProfile, WallStyle, dequantise, hash_unit, layered_column,
-    quantise, read_bands, smooth_min, smooth01, wall_material, write_bands,
+    quantise, read_bands, smooth_min, smooth01, stained, wall_material, write_bands,
 };
 use super::{
     AtlasView, ElevationGrid, Landmark, LandmarkKind, LandmarkParams, LandmarkSite, MaterialQuery,
@@ -82,13 +90,14 @@ const MIN_LEVEL_M: f64 = 150.0;
 /// Least depth worth a canyon, metres.
 const MIN_DEPTH_M: f64 = 200.0;
 /// Most knots of the main river and of a tributary (whole path).
-const MAX_KNOTS: usize = 11;
+const MAX_KNOTS: usize = 13;
 const MAX_SIDE_DELTAS: usize = 3;
 /// Least knots on each side of the centre.
 const MIN_SIDE_KNOTS: usize = 3;
-/// Quantisation of the knot deltas, metres (7 bit signed steps: up to 3.15 km).
-const KNOT_STEP_M: f64 = 50.0;
-const DELTA_BITS: usize = 7;
+/// Quantisation of the knot deltas, metres (6 bit signed steps: up to 3.1 km; the error does not
+/// add up along the river and stays inside the floor's margin).
+const KNOT_STEP_M: f64 = 100.0;
+const DELTA_BITS: usize = 6;
 /// Largest plane gradient stored (rise over run).
 const GRADIENT_MAX: f64 = 0.02;
 /// Largest distance of a river level from the fitted plane a site keeps, metres.
@@ -101,11 +110,13 @@ const SIDE_MARGIN_M: f64 = 1000.0;
 const CLIFF_LIMIT_M: f64 = 250.0;
 /// Share of the upwarp's half axes over which it stands at its full height; the land falls to
 /// the plain over the rest.
-const FLAT_SHARE: f64 = 0.45;
+const FLAT_SHARE: f64 = 0.5;
 /// How far the lobes of the upwarp's outline reach beyond its half axes (a share of them).
 const LOBE_REACH: f64 = 0.14;
 /// Subdivisions per spline span of the river polylines.
 const SPAN_PIECES: usize = 6;
+/// Run over which the walls rise out of the floor's own ground, metres.
+const FOOT_M: f64 = 150.0;
 /// How far a surface point may lie under the wall and still count as wall, metres.
 const ON_WALL_M: f64 = 12.0;
 /// Width of the smooth minimum joining a side canyon to the main one, metres.
@@ -458,8 +469,9 @@ impl Canyon {
 
     /// The height of the canyon's walls at tangent plane position `p`, metres above the river
     /// plane: 0 on the floor, climbing through the strata away from the river and its
-    /// tributaries without end (the upwarp cuts it off at the rim).
-    fn wall_m(&self, f: &Form, p: DVec2) -> f64 {
+    /// tributaries without end (the upwarp cuts it off at the rim). With it the distance from
+    /// `p` to the nearest floor, 0 or less on one.
+    fn wall_m(&self, f: &Form, p: DVec2) -> (f64, f64) {
         // Wall noise on three scales, from the wall's own width (spurs and amphitheatres) to a
         // few tens of metres. It depends on the position only: a noise that read the height the
         // wall reaches would jump across each cliff, where that height changes faster than the
@@ -484,12 +496,14 @@ impl Canyon {
             }
         };
         let (d_main, _) = nearest(&f.main, p);
-        let mut wall = climb(0.0, d_main - f.floor_half);
+        let mut outside = d_main - f.floor_half;
+        let mut wall = climb(0.0, outside);
         for s in &f.sides {
             let (d, arc) = nearest(&s.line, p);
             wall = smooth_min(wall, climb(arc * s.gradient, d - s.floor_half), JOIN_M);
+            outside = outside.min(d - s.floor_half);
         }
-        wall
+        (wall, outside)
     }
 
     /// How far the upwarp lifts the land at tangent plane position `p`, metres: the full depth
@@ -520,8 +534,12 @@ impl Canyon {
         if lift <= 0.0 {
             return at.ground_m;
         }
-        let wall = f.plane_m(p) + self.wall_m(f, p);
-        at.ground_m + (wall - at.ground_m).clamp(0.0, lift)
+        let (wall, outside) = self.wall_m(f, p);
+        // The floor keeps its ground even where that lies under the river's plane (the fit
+        // leaves up to `PLANE_RESIDUAL_M`): filled to the plane it would stand over the river
+        // as a terrace the carve cuts a trench through.
+        let foot = smooth01(outside / FOOT_M);
+        at.ground_m + (f.plane_m(p) + wall - at.ground_m).clamp(0.0, lift) * foot
     }
 }
 
@@ -581,7 +599,7 @@ fn river_floor_half_m(params: &PlanetParams, w: f64) -> f64 {
     let wavelength = (t.meander_wavelength_widths * w).max(t.meander_min_wavelength_m);
     let ratio = wavelength / (11.0 * w.max(1.0));
     let meander = (t.meander_share * 0.5 * t.valley_width_factor * w).min(1.6 * w * ratio * ratio);
-    valley + meander + 40.0
+    valley + meander + 70.0
 }
 
 fn river_width_m(params: &PlanetParams, q: f64) -> f64 {
@@ -791,7 +809,7 @@ impl Recipe for Canyon {
             let bands = formation_bands(col, depth / cycles);
             let hardness = col.mean_hardness();
             let mean_slope =
-                ((0.3 + 0.7 * hardness * hardness) * (0.65 + 0.7 * dryness)).clamp(0.12, 1.4);
+                ((0.45 + 0.9 * hardness * hardness) * (0.65 + 0.7 * dryness)).clamp(0.2, 1.4);
             let soft_slope = (stable * (0.7 + 0.35 * dryness)).clamp(0.2, 2.5);
             let cliff_slope = ((3.5 + 4.5 * dryness) * gravity_ratio.sqrt()).clamp(2.0, 14.0);
             let cliff_limit = (CLIFF_LIMIT_M * gravity_ratio).clamp(40.0, 1100.0);
@@ -813,7 +831,9 @@ impl Recipe for Canyon {
             };
             let profile = WallProfile::new(&bands, &style, 0.0, depth + 1.0);
             let run = profile.run_at(depth);
-            let half_width = ((floor_half + run + SIDE_MARGIN_M) / FLAT_SHARE).min(12_700.0);
+            let half_width = ((floor_half + run + SIDE_MARGIN_M) / FLAT_SHARE)
+                .max(half_length)
+                .min(12_700.0);
             if half_length < 0.6 * half_width || half_length < 3000.0 {
                 continue;
             }
@@ -933,6 +953,7 @@ impl Recipe for Canyon {
             (form.ge, form.gn),
             (east, north),
         );
+        let column = stained(column, form.dryness, lm.params.seed);
         if let Some(id) = grid.add_province(host.kind, column, lm.dir, form.f0, like) {
             for v in grid.nodes_within(lm.dir, lm.footprint_m) {
                 let p = local(radius, east, north, grid.dir(v));
@@ -967,7 +988,7 @@ impl Recipe for Canyon {
         let z = q.at.ground_m - form.plane_m(p);
         // Only the walls: the floor, the rim's plateau and the upwarp's flanks keep the ground
         // of their climate.
-        if q.depth_m > 6.0 || z < 3.0 || self.wall_m(&form, p) > z + ON_WALL_M {
+        if q.depth_m > 6.0 || z < 3.0 || self.wall_m(&form, p).0 > z + ON_WALL_M {
             return None;
         }
         wall_material(&form.profile, z, q.slope, form.dryness)
@@ -1118,7 +1139,7 @@ mod tests {
         assert_eq!(back.sides.len(), 1);
         assert!((back.depth - s.depth).abs() < 1.0);
         for (a, b) in back.knots.iter().zip(&s.knots) {
-            assert!((*a - *b).length() < 40.0, "{a} {b}");
+            assert!((*a - *b).length() < 75.0, "{a} {b}");
         }
     }
 
@@ -1149,6 +1170,17 @@ mod tests {
             last = h;
         }
         assert_eq!(c.height_term(&lm, &at(&lm, 0.0, 13_900.0, ground)), 0.0);
+    }
+
+    /// Ground lying under the river's plane is not filled on the floor.
+    #[test]
+    fn the_floor_is_not_filled_to_the_plane() {
+        let (params, stored) = spec().pack(5).expect("fits");
+        let lm = landmark(params, 14_000.0);
+        for k in 0..20 {
+            let y = -0.9 * stored.floor_half + 0.09 * stored.floor_half * f64::from(k);
+            assert_eq!(Canyon.height_term(&lm, &at(&lm, 0.0, y, 860.0)), 0.0);
+        }
     }
 
     #[test]
