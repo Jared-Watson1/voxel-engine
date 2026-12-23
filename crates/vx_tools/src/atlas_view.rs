@@ -863,7 +863,30 @@ fn print_geology(atlas: &PlanetAtlas, discovery: &Discovery) {
             entry.remark.relief_m,
             l.score
         );
+        if l.kind == vx_worldgen::LandmarkKind::Arch {
+            print_arch_view(l, atlas.radius_m());
+        }
     }
+}
+
+/// An arch's span and opening, and a standpoint across its fin at three openings' distance
+/// looking through the window (values layout in `vx_worldgen::landmark::arch`).
+fn print_arch_view(l: &vx_worldgen::Landmark, radius_m: f64) {
+    let v = &l.params.values;
+    let axis = glam::DVec2::new(f64::from(v[3]), f64::from(v[4])).normalize_or(glam::DVec2::X);
+    let across = glam::DVec2::new(-axis.y, axis.x);
+    let window = axis * f64::from(v[8]);
+    let back = 3.0 * f64::from(v[6]).max(20.0);
+    let stand = window + across * back;
+    let at = l.to_body(DVec3::new(stand.x, stand.y, 0.0), radius_m);
+    let (lat, lon) = lat_lon(at);
+    let heading = (-across.x).atan2(-across.y).to_degrees().rem_euclid(360.0);
+    let far = window + across * 1500.0;
+    let (far_lat, far_lon) = lat_lon(l.to_body(DVec3::new(far.x, far.y, 0.0), radius_m));
+    println!(
+        "      span {:.0} m, opening {:.0} m, fin {:.0} m thick, {} fins; through the window: --walk --latitude {lat:.5} --longitude {lon:.5} --heading {heading:.0}; from 1.5 km: --altitude 0.25 --pitch -8 --latitude {far_lat:.5} --longitude {far_lon:.5} --heading {heading:.0}",
+        v[5], v[6], v[2], v[12]
+    );
 }
 
 /// Provinces: a hue per province from its id over a base per kind, the rock column's top band

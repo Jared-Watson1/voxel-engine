@@ -60,7 +60,8 @@ impl PlanetSampler {
             let Some(recipe) = lm.kind.recipe() else {
                 continue;
             };
-            let at = lm.term_point(unit, self.radius_m, ground + noise);
+            let mut at = lm.term_point(unit, self.radius_m, ground + noise);
+            at.spacing_m = lv.spacing_m;
             if at.distance_m < lm.footprint_m && unit.dot(lm.dir) > 0.0 {
                 add += recipe.height_term(lm, &at);
             }
@@ -89,6 +90,9 @@ impl PlanetSampler {
             let Some(recipe) = lm.kind.recipe() else {
                 continue;
             };
+            if lv.voxel_size_m > recipe.sdf_max_voxel_m(lm) {
+                continue;
+            }
             let Some(b) = recipe.sdf_bounds(lm) else {
                 continue;
             };
@@ -120,7 +124,13 @@ impl PlanetSampler {
         let table = self.atlas.landmarks();
         self.sdf_landmarks.iter().any(|&id| {
             let lm = &table.landmarks[id as usize];
-            let Some(b) = lm.kind.recipe().and_then(|r| r.sdf_bounds(lm)) else {
+            let Some(recipe) = lm.kind.recipe() else {
+                return false;
+            };
+            if lv.voxel_size_m > recipe.sdf_max_voxel_m(lm) {
+                return false;
+            }
+            let Some(b) = recipe.sdf_bounds(lm) else {
                 return false;
             };
             let c = lm.to_body(b.centre, self.radius_m);
