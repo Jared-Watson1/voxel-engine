@@ -26,7 +26,7 @@ use vx_voxel::{Brush, Chunk, ChunkKey, SAMPLES_PER_AXIS, Voxel};
 use super::Flora;
 use super::grid::{nth, smoothstep, value_noise};
 use super::species::{Layer, Species};
-use super::stand::{CLOSED, StandSeeds, cover_at, species_of, stand_at};
+use super::stand::{CLOSED, StandSeeds, cover_at, density_at, species_of, stand_at};
 use crate::PlanetSampler;
 use crate::atlas::Biome;
 use crate::cubemap::{
@@ -344,7 +344,7 @@ impl Rules {
     /// stand field's density (D71).
     #[cfg(test)]
     pub(crate) fn tree_density(&self, site: &Site) -> f64 {
-        cover_at(site.p.normalize_or(DVec3::Y), site, self, 0.0).density
+        density_at(site.p.normalize_or(DVec3::Y), site, self, 0.0)
     }
 
     fn boulder_density(&self, site: &Site) -> f64 {
@@ -405,7 +405,7 @@ impl Rules {
             return 0.0;
         }
         let cover = self.params.cover.max(1e-9);
-        let density = cover_at(site.p.normalize_or(DVec3::Y), site, self, spacing_m).density;
+        let density = density_at(site.p.normalize_or(DVec3::Y), site, self, spacing_m);
         (density / (CLOSED * cover)).clamp(0.0, 1.0)
     }
 }

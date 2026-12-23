@@ -325,20 +325,25 @@ pub(crate) struct CrestGrid {
     lv: Level,
     carve: CarveMemo,
     slots: Vec<Option<(TileKey, Arc<Tile>)>>,
+    /// The last cell's stencil: a mesh's vertices arrive in runs within one cell of the grid
+    /// (M4.8 perf).
+    last: Option<(CubeFace, i32, i32, CrestStencil)>,
 }
+
+/// The 4 x 4 node heights around a cell and the ridge values of its four nodes.
+type CrestStencil = ([f64; 16], [f32; 4]);
 
 impl CrestGrid {
     /// The 4 x 4 nodes `i - 1` to `i + 2`, `j - 1` to `j + 2` of `face`, as
     /// `PlanetSampler::stencil_from_cache` gathers them.
     /// The 4 x 4 node heights around cell `(i, j)` and the erosion filter's ridge values of the
     /// four nodes of the cell itself (D54), row major.
-    fn stencil(
-        &mut self,
-        s: &PlanetSampler,
-        face: CubeFace,
-        i: i32,
-        j: i32,
-    ) -> ([f64; 16], [f32; 4]) {
+    fn stencil(&mut self, s: &PlanetSampler, face: CubeFace, i: i32, j: i32) -> CrestStencil {
+        if let Some((f, li, lj, stencil)) = self.last
+            && (f, li, lj) == (face, i, j)
+        {
+            return stencil;
+        }
         let mut out = [0.0; 16];
         let mut ridge = [0.0f32; 4];
         for jj in 0..4 {
@@ -361,6 +366,7 @@ impl CrestGrid {
                 }
             }
         }
+        self.last = Some((face, i, j, (out, ridge)));
         (out, ridge)
     }
 }
@@ -2203,6 +2209,7 @@ impl PlanetSampler {
             lv: self.level(level),
             carve: CarveMemo::default(),
             slots: vec![None; CREST_SLOTS],
+            last: None,
         }
     }
 

@@ -6,6 +6,7 @@ use vx_core::{AtlasParams, FloraParams, PlanetParams, WorldConfig, WorldPos};
 use vx_voxel::{Brush, BrushOp, BrushShape, Chunk, ChunkKey, Material};
 
 use super::scatter::{Ground, Placed, Rules, Site};
+use super::stand::{cover_at, density_at};
 use super::*;
 use crate::PlanetAtlas;
 use crate::seed::splitmix64;
@@ -426,6 +427,32 @@ fn packed_instances_round_trip_their_place() {
         assert!((back - p.p).length() < 1.0e-3);
         assert_eq!(q.model(), p.model);
     }
+}
+
+/// The far canopy's density skips the fields that cannot reach it (M4.8 perf): the same bits as
+/// the full cover's, with and without band limiting, inside and outside the forests.
+#[test]
+fn the_density_alone_equals_the_density_of_the_full_cover() {
+    let s = sampler();
+    let rules = Rules::new(s, flora().params());
+    let mut memo = crate::ground::GroundMemo::new();
+    let (mut bare, mut wooded) = (0, 0);
+    for k in 0..20_000u64 {
+        let d = direction(k ^ 0xDE45);
+        let p = d * (s.radius_m() + s.height_m(d));
+        let site = rules.site(s, p, 0.3 * (k % 4) as f64, None, &mut memo);
+        for spacing_m in [0.0, 1.0, 16.0, 128.0, 1024.0] {
+            let full = cover_at(d, &site, &rules, spacing_m);
+            let alone = density_at(d, &site, &rules, spacing_m);
+            assert_eq!(alone.to_bits(), full.density.to_bits(), "{k} {spacing_m}");
+            if full.canopy > 0.0 {
+                wooded += 1;
+            } else {
+                bare += 1;
+            }
+        }
+    }
+    assert!(bare > 1000 && wooded > 1000, "{bare} bare, {wooded} wooded");
 }
 
 #[test]

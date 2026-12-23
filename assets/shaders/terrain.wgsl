@@ -142,31 +142,70 @@ const BAND_SLOPE_FROM: f32 = 0.45;
 const BAND_SLOPE_FULL: f32 = 0.85;
 
 // The band colour at depth `d` (metres below the datum after the fold and the dip) of a column
-// given by its bands, count, cycle and soft edge. Mirrored by `RockColumn::tint` in
-// `crates/vx_worldgen/src/rock.rs`.
-fn band_colour(bands: array<vec4<f32>, 6>, n: u32, cycle: f32, e: f32, d: f32) -> vec3<f32> {
+// given by its bands, count, cycle and soft edge, in two copies that read the bands where they
+// lie, the planet's column in the uniform and a province's in the storage buffer: an array passed
+// by value and indexed at run time is copied into registers or scratch, which held every pixel of
+// the pass to a lower occupancy (M4.8 perf, about 1 ms of the walk on the Radeon 860M). Mirrored
+// by `RockColumn::tint` in `crates/vx_worldgen/src/rock.rs`.
+fn planet_band_colour(d: f32) -> vec3<f32> {
+    let n = rock_column.count;
+    let cycle = rock_column.cycle_m;
+    let e = rock_column.edge_m;
     let x = d - floor(d / cycle) * cycle;
     var k = n - 1u;
     for (var i = 1u; i < n; i++) {
-        if x < bands[i].w {
+        if x < rock_column.bands[i].w {
             k = i - 1u;
             break;
         }
     }
-    let top = bands[k].w;
-    let bottom = select(cycle, bands[min(k + 1u, 5u)].w, k + 1u < n);
-    let previous = bands[(k + n - 1u) % n].rgb;
-    let following = bands[(k + 1u) % n].rgb;
-    let c = mix(previous, bands[k].rgb, smoothstep(-e, e, x - top));
+    let top = rock_column.bands[k].w;
+    let bottom = select(cycle, rock_column.bands[min(k + 1u, 5u)].w, k + 1u < n);
+    let previous = rock_column.bands[(k + n - 1u) % n].rgb;
+    let following = rock_column.bands[(k + 1u) % n].rgb;
+    let c = mix(previous, rock_column.bands[k].rgb, smoothstep(-e, e, x - top));
     return mix(c, following, smoothstep(-e, e, x - bottom));
 }
 
-// The thickness weighted mean colour of a column.
-fn bands_mean(bands: array<vec4<f32>, 6>, n: u32, cycle: f32) -> vec3<f32> {
+fn province_band_colour(id: u32, d: f32) -> vec3<f32> {
+    let n = province_columns[id].count;
+    let cycle = province_columns[id].cycle_m;
+    let e = province_columns[id].edge_m;
+    let x = d - floor(d / cycle) * cycle;
+    var k = n - 1u;
+    for (var i = 1u; i < n; i++) {
+        if x < province_columns[id].bands[i].w {
+            k = i - 1u;
+            break;
+        }
+    }
+    let top = province_columns[id].bands[k].w;
+    let bottom = select(cycle, province_columns[id].bands[min(k + 1u, 5u)].w, k + 1u < n);
+    let previous = province_columns[id].bands[(k + n - 1u) % n].rgb;
+    let following = province_columns[id].bands[(k + 1u) % n].rgb;
+    let c = mix(previous, province_columns[id].bands[k].rgb, smoothstep(-e, e, x - top));
+    return mix(c, following, smoothstep(-e, e, x - bottom));
+}
+
+// The thickness weighted mean colour of a column, in the same two copies.
+fn planet_bands_mean() -> vec3<f32> {
+    let n = rock_column.count;
+    let cycle = rock_column.cycle_m;
     var sum = vec3<f32>(0.0);
     for (var i = 0u; i < n; i++) {
-        let bottom = select(cycle, bands[min(i + 1u, 5u)].w, i + 1u < n);
-        sum += bands[i].rgb * (bottom - bands[i].w);
+        let bottom = select(cycle, rock_column.bands[min(i + 1u, 5u)].w, i + 1u < n);
+        sum += rock_column.bands[i].rgb * (bottom - rock_column.bands[i].w);
+    }
+    return sum / max(cycle, 1.0e-3);
+}
+
+fn province_bands_mean(id: u32) -> vec3<f32> {
+    let n = province_columns[id].count;
+    let cycle = province_columns[id].cycle_m;
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < n; i++) {
+        let bottom = select(cycle, province_columns[id].bands[min(i + 1u, 5u)].w, i + 1u < n);
+        sum += province_columns[id].bands[i].rgb * (bottom - province_columns[id].bands[i].w);
     }
     return sum / max(cycle, 1.0e-3);
 }
@@ -181,13 +220,15 @@ fn fold_wave(dir: vec3<f32>, axis: vec4<f32>, radius_m: f32) -> f32 {
 // Province column `id`: its colour at `depth_m` below the mean radius (`mean` false) or its
 // mean colour (`mean` true).
 fn province_colour(id: u32, dir: vec3<f32>, depth_m: f32, mean: bool) -> vec3<f32> {
-    let c = province_columns[id];
     if mean {
-        return bands_mean(c.bands, c.count, c.cycle_m);
+        return province_bands_mean(id);
     }
-    let tilt = c.dip.w * c.datum_radius_m * dot(dir, c.dip.xyz);
-    let d = depth_m + c.datum_m + c.warp_m * fold_wave(dir, c.warp_axis, c.datum_radius_m) + tilt;
-    return band_colour(c.bands, c.count, c.cycle_m, c.edge_m, d);
+    let radius_m = province_columns[id].datum_radius_m;
+    let dip = province_columns[id].dip;
+    let tilt = dip.w * radius_m * dot(dir, dip.xyz);
+    let fold = fold_wave(dir, province_columns[id].warp_axis, radius_m);
+    let d = depth_m + province_columns[id].datum_m + province_columns[id].warp_m * fold + tilt;
+    return province_band_colour(id, d);
 }
 
 // The cube sphere mapping of D21 as `level_texel` in water.wgsl: node coordinates (0 to
@@ -224,28 +265,43 @@ fn provinces_colour(dir: vec3<f32>, depth_m: f32, mean: bool) -> vec3<f32> {
     let hi = i32(cells);
     let i0 = clamp(vec2<i32>(base), vec2<i32>(0), vec2<i32>(hi));
     let i1 = min(i0 + vec2<i32>(1), vec2<i32>(hi));
-    var ids = array<u32, 4>(
-        textureLoad(rock_provinces, i0, layer, 0).r,
-        textureLoad(rock_provinces, vec2<i32>(i1.x, i0.y), layer, 0).r,
-        textureLoad(rock_provinces, vec2<i32>(i0.x, i1.y), layer, 0).r,
-        textureLoad(rock_provinces, i1, layer, 0).r,
-    );
-    var ws = array<f32, 4>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
-    var c = vec3<f32>(0.0);
-    for (var k = 0u; k < 4u; k++) {
-        var w = ws[k];
-        if w <= 0.0 {
-            continue;
-        }
-        for (var m = k + 1u; m < 4u; m++) {
-            if ids[m] == ids[k] {
-                w += ws[m];
-                ws[m] = 0.0;
-            }
-        }
-        c += w * province_colour(ids[k], dir, depth_m, mean);
+    // Unrolled without local arrays (see `planet_band_colour`): each node's weight joins the
+    // first earlier node of the same province with a weight.
+    let a = textureLoad(rock_provinces, i0, layer, 0).r;
+    let b = textureLoad(rock_provinces, vec2<i32>(i1.x, i0.y), layer, 0).r;
+    let c = textureLoad(rock_provinces, vec2<i32>(i0.x, i1.y), layer, 0).r;
+    let d = textureLoad(rock_provinces, i1, layer, 0).r;
+    var wa = (1.0 - f.x) * (1.0 - f.y);
+    var wb = f.x * (1.0 - f.y);
+    var wc = (1.0 - f.x) * f.y;
+    var wd = f.x * f.y;
+    if wa > 0.0 {
+        if b == a { wa += wb; wb = 0.0; }
+        if c == a { wa += wc; wc = 0.0; }
+        if d == a { wa += wd; wd = 0.0; }
     }
-    return c;
+    if wb > 0.0 {
+        if c == b { wb += wc; wc = 0.0; }
+        if d == b { wb += wd; wd = 0.0; }
+    }
+    if wc > 0.0 && d == c {
+        wc += wd;
+        wd = 0.0;
+    }
+    var colour = vec3<f32>(0.0);
+    if wa > 0.0 {
+        colour += wa * province_colour(a, dir, depth_m, mean);
+    }
+    if wb > 0.0 {
+        colour += wb * province_colour(b, dir, depth_m, mean);
+    }
+    if wc > 0.0 {
+        colour += wc * province_colour(c, dir, depth_m, mean);
+    }
+    if wd > 0.0 {
+        colour += wd * province_colour(d, dir, depth_m, mean);
+    }
+    return colour;
 }
 
 // The mean colour of the rock at unit body fixed direction `dir`: the province's column, or the
@@ -254,7 +310,7 @@ fn rock_mean(dir: vec3<f32>) -> vec3<f32> {
     if rock_column.province_cells != 0u {
         return provinces_colour(dir, 0.0, true);
     }
-    return bands_mean(rock_column.bands, rock_column.count, rock_column.cycle_m);
+    return planet_bands_mean();
 }
 
 // The rock colour (linear) at unit body fixed direction `dir` and `depth_below_surface_m` below
@@ -267,7 +323,7 @@ fn rock_tint(dir: vec3<f32>, depth_below_surface_m: f32) -> vec3<f32> {
     }
     let d = depth_below_surface_m
         + rock_column.warp_m * fold_wave(dir, rock_column.warp_axis, rock_column.datum_radius_m);
-    return band_colour(rock_column.bands, rock_column.count, rock_column.cycle_m, rock_column.edge_m, d);
+    return planet_band_colour(d);
 }
 
 // The albedo multiplier of the rock layers given the column colour `rock`: rock 1, gravel 7 and
@@ -579,12 +635,21 @@ fn secondary_position_voxels(
 }
 // END vertex decoding and secondary position
 
+// Eight interpolators, the scalars packed into the spare w of the vec3 ones: the pass draws
+// millions of small triangles, and on the Radeon 860M each further interpolator cost about
+// 0.4 ms of it in the walk (M4.8 perf: ten, with the ground level code flat on its own, cost
+// 1 ms over the eight of M4.7).
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) normal: vec3<f32>,
-    // Displaced chunk local position plus the chunk's texture phase: periodic in the tile length
-    // and independent of the camera and the render origin.
-    @location(1) triplanar_m: vec3<f32>,
+    // xyz: the vertex normal. w: the coarse octave of the variation at the vertex, interpolated
+    // across the triangle, in chunks of voxels up to `VARIATION_VERTEX_VOXEL_M`;
+    // `VARIATION_PER_PIXEL` in coarser chunks, where the fragment stage evaluates the octave (D49).
+    @location(0) normal_coarse: vec4<f32>,
+    // xyz: the displaced chunk local position plus the chunk's texture phase, periodic in the tile
+    // length and independent of the camera and the render origin. w: the chunk's ground level code
+    // for the G-buffer normal's length (`vx_render::GROUND_LEVEL_BIAS`), the same at the three
+    // vertices of a triangle (one chunk), so rounding the interpolated value restores it.
+    @location(1) triplanar_level: vec4<f32>,
     // One weight per material id (0 to 12), so interpolation across a triangle blends
     // materials, never slots: a slot that is empty on one vertex and soil on another would
     // otherwise interpolate a weight onto whichever id the provoking vertex holds. The free ids
@@ -601,15 +666,9 @@ struct VertexOut {
     // Position modulo the variation period: the chunk's packed phase plus the chunk local
     // position, so the pattern is the same whatever the render origin (D49).
     @location(6) world_phase_m: vec3<f32>,
-    // The coarse octave of the variation at the vertex, interpolated across the triangle, in
-    // chunks of voxels up to `VARIATION_VERTEX_VOXEL_M`; `VARIATION_PER_PIXEL` in coarser chunks,
-    // where the fragment stage evaluates the octave (D49).
-    @location(7) variation_coarse: f32,
-    // The chunk's ground level code for the G-buffer normal's length (`vx_render::GROUND_LEVEL_BIAS`).
-    @location(8) @interpolate(flat) ground_level_code: f32,
     // xyz: the direction from the planet centre. w: the depth below the rock column's datum,
     // metres (M4.8, `rock_tint`).
-    @location(9) rock: vec4<f32>,
+    @location(7) rock: vec4<f32>,
 };
 
 // `vx_render::GROUND_LEVEL_BIAS`: the G-buffer normal is the unit normal times one plus the level
@@ -645,8 +704,8 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
 
     var out: VertexOut;
     out.clip = frame.view_proj * vec4<f32>(relative_m, 1.0);
-    out.normal = normal;
-    out.triplanar_m = local_m + chunk.texture_phase_m;
+    let level_code = clamp(round(log2(chunk.voxel_size_m)) + GROUND_LEVEL_BIAS, 1.0, 31.0);
+    out.triplanar_level = vec4<f32>(local_m + chunk.texture_phase_m, level_code);
     // f32 at the planet's radius: about 0.06 m of rounding in the depth, under the bands' soft
     // edge.
     let from_centre = relative_m - frame.planet.xyz;
@@ -660,12 +719,11 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
         f32((chunk.pad0 >> 21u) | ((chunk.pad1 >> 21u) << 11u)),
     );
     out.world_phase_m = local_m + phase_units * VARIATION_PHASE_UNIT_M;
-    out.variation_coarse = VARIATION_PER_PIXEL;
-    out.ground_level_code = clamp(round(log2(chunk.voxel_size_m)) + GROUND_LEVEL_BIAS, 1.0, 31.0);
+    var coarse = VARIATION_PER_PIXEL;
     if chunk.voxel_size_m <= VARIATION_VERTEX_VOXEL_M {
-        out.variation_coarse =
-            value_noise(out.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
+        coarse = value_noise(out.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
     }
+    out.normal_coarse = vec4<f32>(normal, coarse);
     var w = array<f32, 13>();
     for (var i = 0u; i < 4u; i++) {
         let id = min((v.z >> (4u * i)) & 0xfu, MAX_WEIGHTED_ID);
@@ -819,11 +877,11 @@ struct GBuffer {
 
 @fragment
 fn fs_main(in: VertexOut) -> GBuffer {
-    let n = normalize(in.normal);
+    let n = normalize(in.normal_coarse.xyz);
     var blend = pow(abs(n), vec3<f32>(TRIPLANAR_SHARPNESS));
     blend = blend / (blend.x + blend.y + blend.z);
 
-    let p = in.triplanar_m / frame.camera_offset_m.w;
+    let p = in.triplanar_level.xyz / frame.camera_offset_m.w;
     let dx = dpdx(p);
     let dy = dpdy(p);
     // BEGIN A (M4.8)
@@ -856,7 +914,7 @@ fn fs_main(in: VertexOut) -> GBuffer {
         let footprint_m = max(length(dx), length(dy)) * frame.camera_offset_m.w;
         let fade_coarse = 1.0 - smoothstep(0.25 * VARIATION_COARSE_M, VARIATION_COARSE_M, footprint_m);
         let fade_fine = 1.0 - smoothstep(0.25 * VARIATION_FINE_M, VARIATION_FINE_M, footprint_m);
-        s = in.variation_coarse;
+        s = in.normal_coarse.w;
         if s > 1.5 {
             s = value_noise(in.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
         }
@@ -864,9 +922,10 @@ fn fs_main(in: VertexOut) -> GBuffer {
         if fade_fine > 0.0 {
             m = value_noise_plane(in.world_phase_m / VARIATION_FINE_M, n, VARIATION_FINE_CELLS) * fade_fine;
         }
-        // Near the camera only: the patches of a meadow a few metres across (M4.8).
+        // Near the camera only: the patches of a meadow a few metres across (M4.8). Only the
+        // palette reads it, which only grass 3, dry grass 9 and tundra 10 take.
         let fade_near = 1.0 - smoothstep(0.25 * PALETTE_NEAR_M, PALETTE_NEAR_M, footprint_m);
-        if fade_near > 0.0 {
+        if fade_near > 0.0 && in.weights0.w + in.weights2.y + in.weights2.z > 0.0 {
             near = value_noise_plane(in.world_phase_m / PALETTE_NEAR_M, n, PALETTE_NEAR_CELLS) * fade_near;
         }
     }
@@ -886,7 +945,11 @@ fn fs_main(in: VertexOut) -> GBuffer {
             let dir = normalize(in.rock.xyz);
             let steep = length(cross(n, dir));
             let bands = BAND_CONTRAST * smoothstep(BAND_SLOPE_FROM, BAND_SLOPE_FULL, steep);
-            rock = mix(rock_mean(dir), rock_tint(dir, in.rock.w), bands);
+            // The bands only where a slope shows them (M4.8 perf: the mean alone elsewhere).
+            rock = rock_mean(dir);
+            if bands > 0.0 {
+                rock = mix(rock, rock_tint(dir, in.rock.w), bands);
+            }
         }
         for (var i = 0u; i <= MAX_WEIGHTED_ID; i++) {
             let weight = weights[i / 4u][i % 4u];
@@ -941,8 +1004,8 @@ fn fs_main(in: VertexOut) -> GBuffer {
         let h = albedo.a;
         let dhdx = dpdx(h);
         let dhdy = dpdy(h);
-        let px = dpdx(in.triplanar_m);
-        let py = dpdy(in.triplanar_m);
+        let px = dpdx(in.triplanar_level.xyz);
+        let py = dpdy(in.triplanar_level.xyz);
         let lx = length(px);
         let ly = length(py);
         if lx > 1.0e-6 && ly > 1.0e-6 {
@@ -953,6 +1016,6 @@ fn fs_main(in: VertexOut) -> GBuffer {
 
     var out: GBuffer;
     out.albedo = vec4<f32>(rgb, roughness);
-    out.normal = vec4<f32>(normal * (1.0 + in.ground_level_code), 1.0 - openness);
+    out.normal = vec4<f32>(normal * (1.0 + round(in.triplanar_level.w)), 1.0 - openness);
     return out;
 }
