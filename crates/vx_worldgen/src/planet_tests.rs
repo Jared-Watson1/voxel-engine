@@ -1117,9 +1117,11 @@ fn every_material_appears_at_the_defaults() {
         })
         .collect();
     println!("surface material shares: {}", shares.join(", "));
-    // Soil never forms the surface layer.
+    // Soil never forms the surface layer, nor red rock since M4.8 (desert slopes are sand in
+    // the voxels; the ground cover blends red rock onto their vertices).
+    let cover_only = |m: Material| m == Material::SOIL || m == Material::RED_ROCK;
     let missing = |counts: &[usize; Material::COUNT]| {
-        (1..Material::COUNT).any(|id| counts[id] == 0 && Material(id as u8) != Material::SOIL)
+        (1..Material::COUNT).any(|id| counts[id] == 0 && !cover_only(Material(id as u8)))
     };
     for k in total..20 * total {
         if !missing(&counts) {
@@ -1147,7 +1149,7 @@ fn every_material_appears_at_the_defaults() {
     assert!(!seen[usize::from(Material::AIR.0)], "air inside the solid");
     for (id, &count) in counts.iter().enumerate().skip(1) {
         let m = Material(id as u8);
-        if m == Material::SOIL {
+        if cover_only(m) {
             continue;
         }
         assert!(count > 0, "{} never appears at the surface", m.name());

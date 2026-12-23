@@ -439,6 +439,10 @@ impl TerrainPass {
         self.materials.set_canopy_fade(queue, from_m, full_m);
     }
 
+    pub(crate) fn set_rock_palette(&mut self, queue: &wgpu::Queue, palette: &crate::RockPalette) {
+        self.materials.set_rock_palette(queue, palette);
+    }
+
     pub(crate) fn set_material_textures(
         &mut self,
         device: &wgpu::Device,

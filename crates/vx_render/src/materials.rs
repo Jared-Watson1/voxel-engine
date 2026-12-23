@@ -7,7 +7,9 @@
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{MaterialTextures, PreparedMaterialTextures, TERRAIN_MATERIAL_IDS};
+use crate::{
+    MAX_ROCK_BANDS, MaterialTextures, PreparedMaterialTextures, RockPalette, TERRAIN_MATERIAL_IDS,
+};
 
 /// Matches `struct Materials` in `assets/shaders/terrain.wgsl` (engineering rule 9): the GGX
 /// roughness of material id `i` at `roughness[i / 4][i % 4]`.
@@ -45,6 +47,54 @@ impl MaterialUniform {
     }
 }
 
+/// Matches `struct RockColumn` in `assets/shaders/terrain.wgsl` (engineering rule 9): the bands
+/// of [`RockPalette`] with each band's top within the cycle, and the fold.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct RockUniform {
+    /// xyz: linear colour. w: depth of the band's top within the cycle, metres.
+    pub bands: [[f32; 4]; MAX_ROCK_BANDS],
+    /// xyz: unit fold axis. w: fold wavelength, metres.
+    pub warp_axis: [f32; 4],
+    pub cycle_m: f32,
+    pub count: u32,
+    pub datum_radius_m: f32,
+    pub warp_m: f32,
+    pub edge_m: f32,
+    /// 0 until a palette is set: the shader then leaves the rock's texture colour.
+    pub enabled: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+
+const _: () = assert!(size_of::<RockUniform>() == 144);
+
+impl RockUniform {
+    /// The uniform of `palette`, its bands capped at [`MAX_ROCK_BANDS`]; disabled when no band
+    /// has a positive thickness.
+    pub(crate) fn new(palette: &RockPalette) -> Self {
+        let mut out = Self::zeroed();
+        let mut top = 0.0f32;
+        for (i, &(colour, thickness)) in palette.bands.iter().take(MAX_ROCK_BANDS).enumerate() {
+            out.bands[i] = [colour[0], colour[1], colour[2], top];
+            top += thickness.max(0.0);
+            out.count = i as u32 + 1;
+        }
+        out.cycle_m = top;
+        out.warp_axis = [
+            palette.warp_axis[0],
+            palette.warp_axis[1],
+            palette.warp_axis[2],
+            palette.warp_wavelength_m.max(1.0),
+        ];
+        out.datum_radius_m = palette.datum_radius_m;
+        out.warp_m = palette.warp_m;
+        out.edge_m = palette.edge_m.max(1.0e-3);
+        out.enabled = u32::from(top > 0.0);
+        out
+    }
+}
+
 /// Canopy distances before the vegetation's ranges are set: beyond any view.
 const CANOPY_OFF_M: f32 = 1.0e9;
 
@@ -67,6 +117,8 @@ pub(crate) struct MaterialArray {
     sampler: wgpu::Sampler,
     /// [`MaterialUniform`] at binding 2.
     uniform: wgpu::Buffer,
+    /// [`RockUniform`] at binding 3.
+    rock: wgpu::Buffer,
     /// The contents last written to `uniform`.
     data: MaterialUniform,
     bytes: usize,
@@ -107,6 +159,19 @@ impl MaterialArray {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        // The vertex stage measures the depth below the datum (M4.8).
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                size_of::<RockUniform>() as u64
+                            ),
+                        },
+                        count: None,
+                    },
                 ],
             });
         // Anisotropy needs linear filters on all three axes; four samples is enough for terrain
@@ -135,12 +200,20 @@ impl MaterialArray {
         });
         let data = MaterialUniform::new(&debug.roughness);
         queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&data));
-        let bind_group = make_bind_group(device, &layout, &view, &sampler, &uniform);
+        let rock = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain rock column"),
+            size: size_of::<RockUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&rock, 0, bytemuck::bytes_of(&RockUniform::zeroed()));
+        let bind_group = make_bind_group(device, &layout, &view, &sampler, &uniform, &rock);
         Self {
             layout,
             bind_group,
             sampler,
             uniform,
+            rock,
             data,
             bytes,
         }
@@ -163,8 +236,14 @@ impl MaterialArray {
             ..MaterialUniform::new(&textures.roughness)
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
-        self.bind_group =
-            make_bind_group(device, &self.layout, &view, &self.sampler, &self.uniform);
+        self.bind_group = make_bind_group(
+            device,
+            &self.layout,
+            &view,
+            &self.sampler,
+            &self.uniform,
+            &self.rock,
+        );
         self.bytes = bytes;
         Ok(())
     }
@@ -185,6 +264,15 @@ impl MaterialArray {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
     }
 
+    /// Sets the rock column of `rock_tint` (M4.8).
+    pub(crate) fn set_rock_palette(&mut self, queue: &wgpu::Queue, palette: &RockPalette) {
+        queue.write_buffer(
+            &self.rock,
+            0,
+            bytemuck::bytes_of(&RockUniform::new(palette)),
+        );
+    }
+
     pub(crate) fn layout(&self) -> &wgpu::BindGroupLayout {
         &self.layout
     }
@@ -193,9 +281,9 @@ impl MaterialArray {
         &self.bind_group
     }
 
-    /// Bytes of every level of every layer and of the roughness uniform.
+    /// Bytes of every level of every layer and of the roughness and rock uniforms.
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes + size_of::<MaterialUniform>()
+        self.bytes + size_of::<MaterialUniform>() + size_of::<RockUniform>()
     }
 }
 
@@ -289,6 +377,7 @@ fn make_bind_group(
     view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
     uniform: &wgpu::Buffer,
+    rock: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("terrain materials"),
@@ -305,6 +394,10 @@ fn make_bind_group(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: rock.as_entire_binding(),
             },
         ],
     })
@@ -578,6 +671,42 @@ mod tests {
         assert_eq!(uniform.roughness[0], [0.8, 0.9, 0.85, 0.7]);
         assert_eq!(uniform.roughness[1], [0.55, 0.15, 1.0, 1.0]);
         assert_eq!(uniform.roughness[3], [1.0; 4]);
+    }
+
+    #[test]
+    fn the_rock_uniform_matches_the_wgsl() {
+        let (size, offsets) = crate::atmosphere::tests::wgsl_struct_layout(
+            crate::terrain::TERRAIN_WGSL,
+            "RockColumn",
+        );
+        assert_eq!(size as usize, size_of::<RockUniform>());
+        assert_eq!(
+            offsets,
+            [
+                std::mem::offset_of!(RockUniform, bands) as u32,
+                std::mem::offset_of!(RockUniform, warp_axis) as u32,
+                std::mem::offset_of!(RockUniform, cycle_m) as u32,
+                std::mem::offset_of!(RockUniform, count) as u32,
+                std::mem::offset_of!(RockUniform, datum_radius_m) as u32,
+                std::mem::offset_of!(RockUniform, warp_m) as u32,
+                std::mem::offset_of!(RockUniform, edge_m) as u32,
+                std::mem::offset_of!(RockUniform, enabled) as u32,
+                std::mem::offset_of!(RockUniform, pad0) as u32,
+                std::mem::offset_of!(RockUniform, pad1) as u32,
+            ]
+        );
+        let u = RockUniform::new(&RockPalette {
+            bands: vec![([0.1, 0.2, 0.3], 5.0), ([0.4, 0.5, 0.6], 7.0)],
+            datum_radius_m: 600_000.0,
+            warp_m: 10.0,
+            warp_wavelength_m: 2000.0,
+            warp_axis: [0.0, 1.0, 0.0],
+            edge_m: 0.5,
+        });
+        assert_eq!(u.count, 2);
+        assert_eq!(u.cycle_m, 12.0);
+        assert_eq!(u.bands[1], [0.4, 0.5, 0.6, 5.0]);
+        assert_eq!(u.enabled, 1);
     }
 
     /// The G-buffer texel at `(x, y)` of the albedo and normal targets, read by a compute pass

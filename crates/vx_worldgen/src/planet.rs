@@ -273,11 +273,6 @@ struct Level {
     /// lie around the sample's direction.
     reach_rad: f64,
     rivers: RiverLevel,
-    /// Lift of the patch thresholds at this level, 0 where the node spacing is under an eighth
-    /// of the patch wavelength and 1 from half of it, so patches thin out over the coarse
-    /// levels instead of aliasing into speckle at 60 m wavelengths seen from kilometres away
-    /// (D49). A lift of 1 skips the patch kernel.
-    patch_lift: f64,
 }
 
 /// A sample's place on the cube sphere grid.
@@ -1597,10 +1592,6 @@ impl PlanetSampler {
             mip_cells,
             reach_rad,
             rivers,
-            patch_lift: {
-                let w = self.params.terrain.patch_wavelength_m;
-                ((spacing_m - w / 8.0) / (w / 2.0 - w / 8.0)).clamp(0.0, 1.0)
-            },
         }
     }
 
@@ -2171,11 +2162,6 @@ impl PlanetSampler {
     /// The patch noise at four body fixed positions in one kernel call (D49, D58).
     pub(crate) fn patch_noise_lanes(&self, ps: [DVec3; LANES]) -> [f64; LANES] {
         self.noise.patch_lanes(ps)
-    }
-
-    /// The share of the patches faded out at `level` (1 skips them, D49).
-    pub(crate) fn patch_lift_at(&self, level: u8) -> f64 {
-        self.level(level).patch_lift
     }
 
     /// Rise over run above which the surface layer counts a slope as moderate (D34).
@@ -3969,7 +3955,9 @@ pub(crate) fn land_surface_material(biome: Biome, moderate: bool) -> Material {
         Biome::Tundra => Material::TUNDRA,
         Biome::Alpine if moderate => Material::GRAVEL,
         Biome::Alpine => Material::ROCK,
-        Biome::Desert if moderate => Material::RED_ROCK,
+        // Desert slopes are sand in the voxels; the ground cover blends red rock, scree and soil
+        // onto them by slope and shape (M4.8, amending D34): a voxel switch to red rock at the
+        // moderate slope printed blocks of a coarse level's voxel size seen from the air.
         Biome::Desert => Material::SAND,
         Biome::Savanna | Biome::Grassland => Material::DRY_GRASS,
         Biome::Boreal | Biome::Temperate | Biome::Tropical | Biome::Ocean => Material::GRASS,

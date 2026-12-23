@@ -50,7 +50,9 @@ use vx_core::mesh::{
 use vx_voxel::{Chunk, ChunkKey, Material, PackedMesh, SampleBlock, mesh_chunk_lod};
 
 use crate::flora::scatter::{Rules as FloraRules, SiteInputs};
-use crate::ground::{CoverShares, ExposureInput, GroundMemo, quantise_moisture, warmth_class};
+use crate::ground::{
+    CoverShares, ExposureInput, GroundMemo, GroundSite, quantise_moisture, warmth_class,
+};
 use crate::planet::{
     ALPINE_MIN_LIFT_C, BOREAL_ABOVE, COOL_BELOW_C, ClimateMemo, CrestGrid, GRASSLAND_ABOVE,
     RiverGrid, SAVANNA_ABOVE, TEMPERATE_ABOVE, TEMPERATE_BELOW_C, TROPICAL_ABOVE, TUNDRA_BAND_C,
@@ -207,9 +209,9 @@ impl Rules {
         } else if beach {
             Material::SAND
         } else {
-            // Only alpine ground and deserts change with the slope, so only they ask for it.
+            // Only alpine ground changes with the slope, so only it asks for it.
             let biome = land_biome(t_c, lift_c, moisture, self.snow_c);
-            let sloped = matches!(biome, Biome::Alpine | Biome::Desert) && moderate();
+            let sloped = biome == Biome::Alpine && moderate();
             land_surface_material(biome, sloped)
         }
     }
@@ -417,12 +419,14 @@ const ALWAYS_REWRITABLE: MaterialSet = MaterialSet::of(&[
     Material::RED_ROCK,
 ]);
 
-/// Dominant materials whose weight can turn to soil, rock, gravel or mud (D58): the biome ground
-/// and the moderate slope materials.
+/// Dominant materials whose weight can turn to soil, rock, gravel or mud (D58): the biome ground,
+/// desert sand (M4.8; beach sand is kept by the site's sand guard) and the moderate slope
+/// materials.
 const COVER_BASE: MaterialSet = MaterialSet::of(&[
     Material::GRASS,
     Material::DRY_GRASS,
     Material::TUNDRA,
+    Material::SAND,
     Material::GRAVEL,
     Material::RED_ROCK,
 ]);
@@ -436,10 +440,14 @@ const RIVER_BED: MaterialSet = MaterialSet::of(&[
     Material::MUD,
 ]);
 
-/// Materials whose presence in any slot keeps the cover off a vertex: snow, ice and sand (the
-/// snow line, frozen water and beaches).
-const COVER_EXCLUDED: MaterialSet =
-    MaterialSet::of(&[Material::SNOW, Material::ICE, Material::SAND]);
+/// Materials whose presence in any slot keeps the cover off a vertex: snow and ice (the snow line,
+/// frozen water); sand does where standing water lies within the sand guard below (beaches).
+/// Smallest cover share a vertex takes (three of the fifteen weight units).
+const COVER_MIN_SHARE: f64 = 0.2;
+/// Most cover materials a vertex takes besides its base.
+const COVER_MAX_PARTS: usize = 1;
+
+const COVER_EXCLUDED: MaterialSet = MaterialSet::of(&[Material::SNOW, Material::ICE]);
 
 /// Word 2 after the cover `shares` take their parts of the dominant slot's weight, rounded
 /// stochastically with the world anchored `dither` (cumulative, so the parts never exceed the
@@ -448,12 +456,29 @@ const COVER_EXCLUDED: MaterialSet =
 fn apply_cover(word: u32, shares: &CoverShares, dither: f64) -> u32 {
     let mut slots = unpack_slots(word);
     let base = slots[0].1;
-    let parts = [
-        (Material::ROCK, shares.rock),
+    // Desert rock is the warm red rock (D34); the terrain pass colours both from the planet's
+    // rock column (M4.8).
+    let rock = if Material(slots[0].0) == Material::SAND {
+        Material::RED_ROCK
+    } else {
+        Material::ROCK
+    };
+    let mut parts = [
+        (rock, shares.rock),
         (Material::SOIL, shares.soil),
         (Material::GRAVEL, shares.gravel),
         (Material::MUD, shares.mud),
     ];
+    // The terrain pass samples every material a triangle's vertices carry, so a trace share
+    // costs as much as a full one: shares under COVER_MIN_SHARE go back to the base and at most
+    // COVER_MAX_PARTS materials are taken (M4.8, the terrain pass budget).
+    let mut order = [0usize, 1, 2, 3];
+    order.sort_by(|&a, &b| parts[b].1.total_cmp(&parts[a].1));
+    for (rank, &i) in order.iter().enumerate() {
+        if rank >= COVER_MAX_PARTS || parts[i].1 < COVER_MIN_SHARE {
+            parts[i].1 = 0.0;
+        }
+    }
     let (mut cumulative, mut taken) = (0.0, 0u32);
     for (material, share) in parts {
         cumulative += share;
@@ -552,7 +577,6 @@ impl PlanetSampler {
         // face (D22, D26), so it takes the finer level's exposure and river inputs: both chunks
         // then pack it alike (rule 6). Index 0 is the chunk's own level, 1 the finer one.
         let fine_level = key.level.saturating_sub(1);
-        let presence = [key.level, fine_level].map(|l| 1.0 - self.patch_lift_at(l));
         let crest_levels = [key.level, fine_level].map(|l| self.crest_level(l));
         let river_levels = [key.level, fine_level].map(PlanetSampler::river_grid_level);
         let levels = [key.level, fine_level];
@@ -643,9 +667,11 @@ impl PlanetSampler {
             );
             let mut moisture = ground.moisture;
             let dominant = Material((word & 0xF) as u8);
-            let frozen_or_sandy = unpack_slots(word)
-                .iter()
-                .any(|&(m, w)| w > 0 && COVER_EXCLUDED.has(Material(m)));
+            let frozen_or_sandy = unpack_slots(word).iter().any(|&(m, w)| {
+                w > 0
+                    && (COVER_EXCLUDED.has(Material(m))
+                        || (Material(m) == Material::SAND && !site.sand_free))
+            });
             if COVER_BASE.has(dominant)
                 && !on_bed
                 && (word >> 16) & 0xF != 0
@@ -653,24 +679,9 @@ impl PlanetSampler {
                 && !frozen_or_sandy
                 && temperature_c >= rules.snow_c + rules.band_c
             {
-                let grids = &mut crest_grids;
-                let shares = self.cover_shares(
-                    &ground,
-                    normal_up,
-                    presence[fine],
-                    || {
-                        stats.crest_reads += 1;
-                        let grid =
-                            grids[fine].get_or_insert_with(|| self.crest_grid(crest_levels[fine]));
-                        let crest = self.crest_at(grid, p);
-                        ExposureInput {
-                            slope: crest.slope,
-                            convexity: crest.convexity,
-                            ridge: crest.ridge,
-                        }
-                    },
-                    || self.edge_noise(p, normal),
-                );
+                let grid =
+                    crest_grids[fine].get_or_insert_with(|| self.crest_grid(crest_levels[fine]));
+                let shares = self.vertex_cover(grid, &ground, normal_up, p, &mut stats.crest_reads);
                 if shares.total() > 0.0 {
                     word = apply_cover(word, &shares, dither(p));
                     moisture = Self::marsh_moisture(moisture, shares.mud);
@@ -702,6 +713,34 @@ impl PlanetSampler {
                 .with_canopy((canopy * f64::from(MAX_CANOPY)).round() as u8);
         }
         stats
+    }
+
+    /// The cover shares of a ground vertex at body fixed `p` reading the height grid `grid`
+    /// (D58 amended in M4.8): the vertex's level enters only through the grid, which is the same
+    /// for every level up to the crest level, so a point's cover does not change with its
+    /// chunk's level there. Counts the grid reads in `reads`.
+    pub(crate) fn vertex_cover(
+        &self,
+        grid: &mut CrestGrid,
+        ground: &GroundSite,
+        normal_up: f64,
+        p: DVec3,
+        reads: &mut usize,
+    ) -> CoverShares {
+        self.cover_shares(
+            ground,
+            normal_up,
+            || {
+                *reads += 1;
+                let crest = self.crest_at(grid, p);
+                ExposureInput {
+                    slope: crest.slope,
+                    convexity: crest.convexity,
+                    ridge: crest.ridge,
+                }
+            },
+            || self.exposure_noise(p),
+        )
     }
 
     /// The decision's inputs at body fixed `p`, `r` from the centre: the climate there and the
@@ -763,7 +802,6 @@ mod tests {
 
     use super::*;
     use crate::atlas::{FaceGrids, River, RiverPoint};
-    use crate::ground::GroundSite;
     use crate::planet::FILL_CLIMATE_SIDE;
     use crate::{PlanetAtlas, RiverSample};
 
@@ -1986,9 +2024,8 @@ mod tests {
         s.cover_shares(
             &ground_site(moisture, moisture, 50.0),
             cos_of(slope),
-            1.0,
             || ExposureInput {
-                slope: 1.0,
+                slope,
                 convexity,
                 ridge: 0.0,
             },
@@ -1996,63 +2033,79 @@ mod tests {
         )
     }
 
-    /// The exposure (D58, D63): none on gentle slopes whatever the convexity and the noise, more
-    /// on crests than on planar slopes and none in hollows, more with the slope, closed under
-    /// grass as the moisture rises and gone where the level's presence is 0; continuous in every
-    /// input.
+    /// The exposure (D58, D63, M4.8): none on gentle slopes whatever the shape and the noise;
+    /// more with the slope and on crests than on planar slopes and in hollows; less on moister
+    /// ground, with the rock of steep crests kept in every climate; scree in the hollows of steep
+    /// ground; continuous in every input.
     #[test]
-    fn the_exposure_follows_the_slope_the_crests_and_the_dryness() {
+    fn exposure_follows_slope_and_moisture() {
         let s = default_cover();
         let t = &s.params().terrain;
         let full = t.exposure_convexity_full;
-        // Under the start slope the relief and the noise are not even read.
-        for slope in [0.0, 0.05, 0.1, 0.9 * t.exposure_slope_from] {
-            let shares = s.cover_shares(
-                &ground_site(0.0, 0.0, 50.0),
-                cos_of(slope),
-                1.0,
-                || panic!("the relief read at slope {slope}"),
-                || panic!("the noise read at slope {slope}"),
-            );
-            assert_eq!(shares.total(), 0.0, "{slope}: {shares:?}");
-        }
         let total = |m: f64, slope: f64, c: f64, n: f64| shares_at(s, m, slope, c, n).total();
-        // A steep dry crest is exposed, a steep dry hollow is not (no scree under 0.45).
-        assert!(total(0.05, 0.5, full, 0.0) > 0.9);
-        assert_eq!(total(0.05, 0.42, -full, 1.0), 0.0);
-        // Soil and rock on crests over planar slopes over hollows, at every slope and noise;
-        // the hollows of steep slopes hold scree instead.
-        let bare = |slope: f64, c: f64, n: f64| {
-            let shares = shares_at(s, 0.05, slope, c, n);
-            shares.rock + shares.soil
-        };
-        for slope in [0.3, 0.4, 0.5, 0.55] {
-            for n in [-1.0, -0.3, 0.3, 1.0] {
-                let (crest, planar, hollow) = (
-                    bare(slope, full, n),
-                    bare(slope, 0.0, n),
-                    bare(slope, -0.5 * full, n),
-                );
-                assert!(crest >= planar && planar >= hollow, "{slope} {n}");
+        for slope in [0.0, 0.05, 0.1, t.exposure_slope_from] {
+            for n in [-1.0, 0.0, 1.0] {
+                for c in [-full, 0.0, full] {
+                    assert_eq!(total(0.0, slope, c, n), 0.0, "{slope} {n} {c}");
+                }
             }
         }
-        assert!(shares_at(s, 0.05, 0.55, -full, 0.0).gravel > 0.5);
-        assert!(total(0.05, 0.55, 0.0, 0.5) > total(0.05, 0.35, 0.0, 0.5));
-        // Closed under grass at the closing moisture, less on wetter ground.
-        assert_eq!(total(t.patch_moisture_close, 0.5, full, 1.0), 0.0);
-        assert!(total(0.6, 0.5, 0.5 * full, 0.0) < total(0.1, 0.5, 0.5 * full, 0.0));
-        let gone = s.cover_shares(
-            &ground_site(0.05, 0.05, 50.0),
-            cos_of(0.5),
-            0.0,
-            || panic!("relief"),
-            || panic!("noise"),
-        );
-        assert_eq!(gone.total(), 0.0);
-        // Rock where the potential is highest, soil around it.
-        let crest = shares_at(s, 0.0, 0.58, full, 1.0);
-        assert!(crest.rock > 0.5 && crest.soil < crest.rock, "{crest:?}");
-        // Continuous: fine sweeps of the slope, the convexity and the noise.
+        // More with the slope and less with the moisture, at every shape and noise.
+        for c in [-full, -0.3 * full, 0.0, 0.5 * full, full] {
+            for n in [-1.0, 0.0, 1.0] {
+                for m in [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] {
+                    let mut last = 0.0;
+                    for k in 0..=60 {
+                        let slope = t.rock_slope * f64::from(k) / 60.0;
+                        let v = total(m, slope, c, n);
+                        assert!(v >= last - 1e-12, "slope {slope} m {m} c {c} n {n}");
+                        last = v;
+                    }
+                }
+                for k in 0..=10 {
+                    let slope = t.rock_slope * f64::from(k) / 10.0;
+                    let mut last = f64::MAX;
+                    for j in 0..=50 {
+                        let m = f64::from(j) / 50.0;
+                        let v = total(m, slope, c, n);
+                        assert!(v <= last + 1e-12, "slope {slope} m {m} c {c} n {n}");
+                        last = v;
+                    }
+                }
+            }
+        }
+        // More rock on crests than on planar slopes, more on planar slopes than in hollows; on
+        // dry ground the hollows hold earth or scree instead.
+        let at = |m: f64, slope: f64, c: f64| shares_at(s, m, slope, c, 0.0);
+        for slope in [0.3, 0.4, 0.5, 0.55] {
+            for m in [0.05, 0.4, 0.8] {
+                assert!(
+                    at(m, slope, full).rock >= at(m, slope, 0.0).rock,
+                    "{slope} {m}"
+                );
+                assert!(
+                    at(m, slope, 0.0).rock >= at(m, slope, -full).rock,
+                    "{slope} {m}"
+                );
+            }
+            let (hollow, planar) = (at(0.05, slope, -full), at(0.05, slope, 0.0));
+            assert!(
+                hollow.soil + hollow.gravel >= planar.soil + planar.gravel,
+                "{slope}"
+            );
+        }
+        // A steep crest is rock even on moist ground; moist ground shows no bare earth.
+        let wet = shares_at(s, 0.95, 0.58, full, 0.0);
+        assert!(wet.rock > 0.4 && wet.soil == 0.0, "{wet:?}");
+        let dry = shares_at(s, 0.05, 0.58, full, 0.0);
+        assert!(dry.rock > wet.rock && dry.rock > 0.8, "{dry:?}");
+        // Dry moderate slopes show earth, gentle moist meadows nothing.
+        assert!(shares_at(s, 0.05, 0.4, 0.0, 0.0).soil > 0.1);
+        assert_eq!(total(0.9, 0.3, 0.0, 0.0), 0.0);
+        // Scree in the hollows of steep ground.
+        assert!(shares_at(s, 0.05, 0.58, -full, 0.0).gravel > 0.3);
+        assert_eq!(shares_at(s, 0.05, 0.58, full, 0.0).gravel, 0.0);
+        // Continuous: fine sweeps of the slope, the convexity, the moisture and the noise.
         let mut worst = 0.0f64;
         for k in 0..=4000 {
             let x = f64::from(k) / 4000.0;
@@ -2066,72 +2119,44 @@ mod tests {
                     shares_at(s, 0.1, 0.5, full * (2.0 * x - 1.0 + 5e-4), 0.2),
                 ),
                 (
+                    shares_at(s, x, 0.5, 0.0, 0.2),
+                    shares_at(s, x + 2.5e-4, 0.5, 0.0, 0.2),
+                ),
+                (
                     shares_at(s, 0.1, 0.5, 0.0, 2.0 * x - 1.0),
                     shares_at(s, 0.1, 0.5, 0.0, 2.0 * x - 1.0 + 5e-4),
                 ),
             ];
             for (a, b) in pairs {
                 worst = worst
-                    .max((a.total() - b.total()).abs())
-                    .max((a.rock - b.rock).abs());
+                    .max((a.rock - b.rock).abs())
+                    .max((a.soil - b.soil).abs())
+                    .max((a.gravel - b.gravel).abs());
             }
         }
         assert!(worst < 0.02, "largest step {worst}");
     }
 
-    /// Skipping the relief and the noise where they cannot move a share changes no result: at
-    /// random inputs, where the gate skips, every noise gives the same shares.
-    #[test]
-    fn the_exposure_gates_are_exact() {
-        let s = default_cover();
-        let unit = |h: u64| (splitmix64(h) >> 11) as f64 / (1u64 << 53) as f64;
-        let (mut skipped, mut read) = (0, 0);
-        for k in 0..20_000u64 {
-            let wither = unit(4 * k).sqrt();
-            let presence = unit(4 * k + 1).min(1.0);
-            let slope = 0.7 * unit(4 * k + 2);
-            let relief = ExposureInput {
-                slope: 0.8 * unit(4 * k + 3),
-                convexity: 0.3 * (unit(4 * k + 7) - 0.5),
-                ridge: 2.0 * unit(4 * k + 5) - 1.0,
-            };
-            let potential = s.exposure_potential(wither, presence, slope, &relief);
-            if s.noise_moves(potential) {
-                read += 1;
-                continue;
-            }
-            skipped += 1;
-            let base = s.exposure_shares(potential, 0.0);
-            for n in [-1.0, -0.5, 0.5, 1.0] {
-                assert_eq!(s.exposure_shares(potential, n), base, "{potential:?}");
-            }
-        }
-        assert!(skipped > 1000 && read > 300, "{skipped} {read}");
-    }
-
     /// The erosion filter's ridge value moves the exposure like the convexity (D54, D58): on a
-    /// moderate slope without convexity a spur is barer than plain ground, a gully more covered,
-    /// and scree gathers in the gully.
+    /// moderate slope without convexity a spur shows more rock than plain ground, a gully less,
+    /// and scree gathers in the gully of steep ground.
     #[test]
     fn the_ridge_value_bares_spurs_and_covers_gullies() {
         let s = default_cover();
-        let at = |ridge: f64| {
+        let at = |ridge: f64, slope: f64| {
             let relief = ExposureInput {
-                slope: 0.35,
+                slope,
                 convexity: 0.0,
                 ridge,
             };
-            s.exposure_potential(1.0, 1.0, 0.35, &relief)
+            s.exposure_shares(0.1, &relief, 0.0)
         };
-        let (gully, plain, spur) = (at(-1.0), at(0.0), at(1.0));
+        let (gully, plain, spur) = (at(-1.0, 0.5), at(0.0, 0.5), at(1.0, 0.5));
         assert!(
-            gully.0 < plain.0 && plain.0 < spur.0,
+            gully.0 <= plain.0 && plain.0 < spur.0,
             "{gully:?} {plain:?} {spur:?}"
         );
-        assert!(
-            gully.1 >= plain.1 && plain.1 >= spur.1,
-            "{gully:?} {plain:?} {spur:?}"
-        );
+        assert!(at(-1.0, 0.58).2 > at(1.0, 0.58).2);
     }
 
     #[test]
@@ -2141,9 +2166,12 @@ mod tests {
             s.cover_shares(
                 &ground_site(0.9, climate, hand),
                 cos_of(slope),
-                1.0,
-                || panic!("relief"),
-                || panic!("noise"),
+                || ExposureInput {
+                    slope: 0.0,
+                    convexity: 0.0,
+                    ridge: 0.0,
+                },
+                || 0.0,
             )
             .mud
         };
@@ -2158,7 +2186,6 @@ mod tests {
         assert_eq!(
             none.cover_shares(
                 &ground_site(0.9, 0.9, 0.5),
-                1.0,
                 1.0,
                 || panic!("relief"),
                 || panic!("noise")
@@ -2208,7 +2235,11 @@ mod tests {
             .filter(|&&(m, _)| {
                 matches!(
                     Material(m),
-                    Material::SOIL | Material::ROCK | Material::GRAVEL | Material::MUD
+                    Material::SOIL
+                        | Material::ROCK
+                        | Material::RED_ROCK
+                        | Material::GRAVEL
+                        | Material::MUD
                 )
             })
             .map(|&(_, w)| u32::from(w))
@@ -2220,6 +2251,8 @@ mod tests {
         let (s, off) = (cover(), cover_off());
         let rock = s.params().terrain.rock_slope;
         let (mut checked, mut protected, mut tinted, mut covered) = (0, 0, 0, 0);
+        let rules = Rules::new(s);
+        let mut memo = ClimateMemo::new(FILL_CLIMATE_SIDE);
         // Chunks of the sealed materials on some slope, so the cover also fires beside them.
         for dir in (0..60_000u64).map(|k| direction(90_000 + k)) {
             let (m, _, slope) = s.surface_material_at(0, dir);
@@ -2241,16 +2274,20 @@ mod tests {
             {
                 tinted += usize::from(a.ground_moisture() > 0);
                 let dominant = Material(unpack_slots(raw.words[2])[0].0);
-                let sealed = matches!(
-                    dominant,
-                    Material::SNOW
-                        | Material::SAND
-                        | Material::ICE
-                        | Material::MUD
-                        | Material::BASALT
-                ) || unpack_slots(b.words[2]).iter().any(|&(m, w)| {
-                    w > 0 && matches!(Material(m), Material::SNOW | Material::ICE | Material::SAND)
-                });
+                // Sand is sealed where standing water lies within the sand guard (beaches);
+                // desert sand takes the cover (M4.8).
+                let p = from_bits(&world_bits(key, *a));
+                let beach = s
+                    .site(&rules, p, p.length(), &mut memo)
+                    .is_none_or(|site| !site.sand_free);
+                let sealing = |m: Material| {
+                    matches!(m, Material::SNOW | Material::ICE) || (m == Material::SAND && beach)
+                };
+                let sealed = sealing(dominant)
+                    || matches!(dominant, Material::MUD | Material::BASALT)
+                    || unpack_slots(b.words[2])
+                        .iter()
+                        .any(|&(m, w)| w > 0 && sealing(Material(m)));
                 if sealed {
                     assert_eq!(a.words[2], b.words[2], "{dominant:?} covered");
                     protected += 1;
@@ -2445,7 +2482,7 @@ mod tests {
     }
 
     /// On meshes over the dry test planet: no vertex under the exposure's start slope (by the
-    /// smaller of the normal's slope and the smoothed grid's) gains soil, rock or gravel, while
+    /// smoothed grid's slope) gains soil, rock or gravel, while
     /// moderate and steep vertices do, and more of them on crests than in hollows.
     #[test]
     fn the_cover_exposes_steep_and_convex_ground_only() {
@@ -2462,12 +2499,9 @@ mod tests {
                     continue;
                 }
                 let p = from_bits(&world_bits(key, *a));
-                let n = a.unpack().normal.as_dvec3();
-                let up = n.dot(p.normalize());
-                let slope = (1.0 - up * up).max(0.0).sqrt() / up;
                 let c = s.crest_at(&mut grid, p);
                 let exposed = cover_weight(a.words[2]) > cover_weight(b.words[2]);
-                if slope.min(c.slope) < t.exposure_slope_from {
+                if c.slope < t.exposure_slope_from {
                     gentle += 1;
                     gentle_exposed += usize::from(exposed);
                 } else if c.convexity > 0.25 * t.exposure_convexity_full {
@@ -2489,33 +2523,118 @@ mod tests {
         assert!(share(crest_exposed, crest) > share(hollow_exposed, hollow));
     }
 
-    /// The edge noise is in range and a pure function of the position and the normal; on slopes
-    /// it is elongated along the fall line: it changes less over 4 m down the slope than over
-    /// 4 m across it.
+    /// The broad noise is in range and a pure function of the position: the same bits again,
+    /// and it changes little over 4 m.
     #[test]
-    fn the_edge_noise_runs_along_the_fall_line() {
+    fn the_exposure_noise_is_broad_and_pure() {
         let s = cover();
-        let (mut along_sum, mut across_sum) = (0.0, 0.0);
-        for (k, dir) in land_directions(s, 5000, 400).into_iter().enumerate() {
+        let mut worst = 0.0f64;
+        for dir in land_directions(s, 5000, 400) {
             let p = dir * (s.radius_m() + 200.0);
-            let up = dir;
-            let east = up.cross(DVec3::Y).normalize_or(DVec3::X);
-            let north = east.cross(up);
-            let angle = f64::from(k as u32) * 0.7;
-            let downhill = east * (angle as f32 as f64).fract() + north;
-            let downhill = downhill.normalize();
-            let normal = (up * 0.8 + downhill * 0.6).normalize();
-            let across = up.cross(downhill).normalize();
-            let n = s.edge_noise(p, normal);
+            let n = s.exposure_noise(p);
             assert!((-1.0..=1.0).contains(&n));
-            assert_eq!(n.to_bits(), s.edge_noise(p, normal).to_bits());
-            // Steps along the surface: down the fall line it also descends.
-            let fall = (downhill - up * 0.75).normalize();
-            along_sum += (s.edge_noise(p + fall * 4.0, normal) - n).abs();
-            across_sum += (s.edge_noise(p + across * 4.0, normal) - n).abs();
+            assert_eq!(n.to_bits(), s.exposure_noise(p).to_bits());
+            let east = dir.cross(DVec3::Y).normalize_or(DVec3::X);
+            worst = worst.max((s.exposure_noise(p + east * 4.0) - n).abs());
         }
-        println!("mean change over 4 m: along {along_sum:.1}, across {across_sum:.1} (sums)");
-        assert!(along_sum < 0.6 * across_sum, "{along_sum} {across_sum}");
+        assert!(worst < 0.1, "largest change over 4 m: {worst}");
+    }
+
+    /// The cover along 2 km transects on uniform slopes (the relief fixed, only the position
+    /// moving) at every slope from the start slope to the rock slope and three moistures: the
+    /// rock and the soil shares each cross 0.5 at most 4 times (M4.8; the threshold patches of
+    /// D49 and D58 crossed 414 times on the same transects, measured 2026-12-22).
+    #[test]
+    fn no_blotches() {
+        let s = default_cover();
+        let t = &s.params().terrain;
+        let r = s.radius_m() + 200.0;
+        let mut worst = 0usize;
+        for dir in land_directions(s, 4000, 6) {
+            let east = dir.cross(DVec3::Y).normalize_or(DVec3::X);
+            for moisture in [0.05, 0.3, 0.6] {
+                for k in 0..12 {
+                    let slope = t.exposure_slope_from
+                        + (t.rock_slope - t.exposure_slope_from) * f64::from(k) / 11.0;
+                    for convexity in [0.0, 0.5 * t.exposure_convexity_full] {
+                        let (mut last, mut crossings) = (None::<(bool, bool)>, [0usize; 2]);
+                        for step in 0..=2000 {
+                            let p = (dir * r + east * f64::from(step)).normalize() * r;
+                            let shares = s.cover_shares(
+                                &ground_site(moisture, moisture, 50.0),
+                                cos_of(slope),
+                                || ExposureInput {
+                                    slope,
+                                    convexity,
+                                    ridge: 0.0,
+                                },
+                                || s.exposure_noise(p),
+                            );
+                            let now = (shares.rock > 0.5, shares.soil > 0.5);
+                            if let Some(l) = last {
+                                crossings[0] += usize::from(l.0 != now.0);
+                                crossings[1] += usize::from(l.1 != now.1);
+                            }
+                            last = Some(now);
+                        }
+                        worst = worst.max(crossings[0]).max(crossings[1]);
+                    }
+                }
+            }
+        }
+        println!("most crossings of 0.5 on a 2 km transect: {worst}");
+        assert!(worst <= 4, "{worst}");
+    }
+
+    /// The cover at the same point read as a vertex of each level from 0 to 6 (the levels that
+    /// share the default 64 m height grid): every share differs from level 0's by under 0.1
+    /// (M4.8; the D58 exposure faded out over levels 3 to 5 and read a finer grid, a difference
+    /// of 1.0, measured 2026-12-22). The ground site is the same at every level here; in the
+    /// blend the aspect term reads the vertex normal and the river hook stops after level 4,
+    /// which move the moisture a little, not the exposure's inputs.
+    #[test]
+    fn ground_blend_is_continuous_across_levels() {
+        let mut p = PlanetParams::default();
+        p.atlas.cells_per_face = 64;
+        p.terrain.rock_slope = cover_params(1.0, 0.03).terrain.rock_slope;
+        p.terrain.exposure_slope_from = cover_params(1.0, 0.03).terrain.exposure_slope_from;
+        p.terrain.exposure_convexity_full = cover_params(1.0, 0.03).terrain.exposure_convexity_full;
+        let s = cover_sampler(&p);
+        assert!((0..=6).all(|l| s.crest_level(l) == s.crest_level(0)));
+        let (mut worst, mut exposed) = (0.0f64, 0usize);
+        let mut memo = GroundMemo::new();
+        for dir in sloped_directions(&s, 9000, 0.3 * p.terrain.rock_slope, 2.0, 300) {
+            let p = dir * (s.radius_m() + s.grid_height_m(0, dir));
+            let ground = s.ground_site(
+                &s.atlas_point_at(p),
+                s.climate_at(p, &mut memo.climate).moisture(),
+                p,
+                p.length(),
+                None,
+                None,
+                &mut memo,
+            );
+            let mut reads = 0;
+            let at = |level: u8, reads: &mut usize| {
+                let mut grid = s.crest_grid(s.crest_level(level));
+                s.vertex_cover(&mut grid, &ground, 0.9, p, reads)
+            };
+            let base = at(0, &mut reads);
+            exposed += usize::from(base.rock + base.soil + base.gravel > 0.1);
+            for level in 1..=6u8 {
+                let v = at(level, &mut reads);
+                worst = worst
+                    .max((v.rock - base.rock).abs())
+                    .max((v.soil - base.soil).abs())
+                    .max((v.gravel - base.gravel).abs())
+                    .max((v.mud - base.mud).abs());
+            }
+        }
+        println!(
+            "largest share difference from level 0 over levels 1 to 6: {worst} ({exposed} of 300 exposed)"
+        );
+        assert!(exposed > 20, "{exposed}");
+        assert!(worst < 0.1, "{worst}");
     }
 
     /// The dry atlas with one hand made river 8 m wide across land: sixteen points 3 km apart
@@ -2962,13 +3081,12 @@ mod tests {
             let shares = s.cover_shares(
                 &ground,
                 cos_of(slope),
-                1.0,
                 || ExposureInput {
                     slope: c.slope,
                     convexity: c.convexity,
                     ridge: c.ridge,
                 },
-                || s.edge_noise(p, (dir + DVec3::Y * 1e-3).normalize()),
+                || s.exposure_noise(p),
             );
             let bin = ((slope / 0.1) as usize).min(6);
             bins[bin] += 1;

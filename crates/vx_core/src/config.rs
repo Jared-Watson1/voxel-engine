@@ -459,13 +459,14 @@ pub struct TerrainParams {
     /// default 6 km wavelength), the largest tried that keeps the cold chunk medians within 15 %
     /// of the M3 close. Range [`TerrainParams::WARP_RANGE_M`].
     pub warp_m: f64,
-    /// Wavelength of the edge noise of the soil and rock exposure (D49, D58): the lattice of its
-    /// streaks along the fall line and the largest octave of its fractal. Design default 60.0.
+    /// Wavelength of the patch noise kernel (D49, D58): the detail patches of the height noise
+    /// read it at this wavelength; the ground cover's broad noise rescales it to its own fixed
+    /// 2.5 km (M4.8), so the cover does not depend on it. Design default 60.0.
     /// Range [`TerrainParams::PATCH_WAVELENGTH_RANGE_M`].
     pub patch_wavelength_m: f64,
-    /// How readily soil and rock show through the biome surface (D49, D58): they show where the
-    /// exposure potential of slope, convexity and dryness (0 to 1) exceeds `1 - patch_share`,
-    /// rock a little higher; 0 disables the exposure. Design default 0.35.
+    /// How readily soil, rock and scree show through the biome surface (D49, D58, M4.8): the
+    /// exposure potentials of slope, shape and dryness are scaled by `0.65 + patch_share`, so the
+    /// default gives them their tuned edges; 0 disables the exposure. Design default 0.35.
     /// Range [`TerrainParams::UNIT_RANGE`].
     pub patch_share: f64,
     /// Height above the nearest drainage (HAND) at which the riparian wetness of the ground
@@ -476,8 +477,9 @@ pub struct TerrainParams {
     /// at the water saturated whatever the climate. Design default 0.85.
     /// Range [`TerrainParams::UNIT_RANGE`].
     pub riparian_gain: f64,
-    /// Ground moisture at which the soil and rock patches of moderate slopes have closed under
-    /// grass (D58); drier ground shows them in proportion. Design default 0.85.
+    /// Ground moisture at which the ground is fully moist for the exposure (D58, M4.8): bare earth
+    /// has closed under grass and rock keeps its moist share (steep crests stay rock in any
+    /// climate); drier ground shows more of both. Design default 0.85.
     /// Range [`TerrainParams::PATCH_CLOSE_RANGE`].
     pub patch_moisture_close: f64,
     /// Height above the nearest drainage under which wet, flat ground reads as marsh (D58): mud
@@ -492,13 +494,16 @@ pub struct TerrainParams {
     /// Node spacing in metres of the height grid the ground cover reads its smoothed slope and
     /// its convexity from (D58, D63): the grid of the level whose voxels are nearest this size,
     /// or the vertex's own level where that is coarser, so crests and spurs are measured over
-    /// about twice this distance and the detail noise's bumps do not count. Design default 16.0.
+    /// about twice this distance and the detail noise's bumps do not count. Every vertex level up
+    /// to that grid's reads the same grid, so the cover does not change with a chunk's level
+    /// there (M4.8). Design default 64.0 (levels 0 to 6 at 1 m voxels).
     /// Range [`TerrainParams::EXPOSURE_CREST_RANGE_M`].
     pub exposure_crest_m: f64,
     /// Convexity at which a crest or a spur is fully exposed and a hollow fully covered (D58,
     /// D63), in slope units: the mean fall of the grid from a node to its four neighbours over
-    /// their distance (a ridge with flanks of slope `s` has `s / 2`). Design default 0.03, the
-    /// 94th percentile on slopes over 0.15 of the 600 km planet at the default 16 m grid.
+    /// their distance (a ridge with flanks of slope `s` has `s / 2`). Design default 0.07, the
+    /// 95th percentile on slopes over 0.15 of the 600 km planet at the default 64 m grid (0.03
+    /// was the 94th at the 16 m grid of D58).
     /// Range [`TerrainParams::EXPOSURE_CONVEXITY_RANGE`].
     pub exposure_convexity_full: f64,
     /// Height above a river's water surface under which its banks are saturated (D58): the ground
@@ -1037,8 +1042,8 @@ impl Default for TerrainParams {
             patch_moisture_close: 0.85,
             marsh_hand_m: 3.0,
             exposure_slope_from: 0.2,
-            exposure_crest_m: 16.0,
-            exposure_convexity_full: 0.03,
+            exposure_crest_m: 64.0,
+            exposure_convexity_full: 0.07,
             wet_bank_height_m: 1.0,
             strata_m: 12.0,
             meander_share: 0.35,

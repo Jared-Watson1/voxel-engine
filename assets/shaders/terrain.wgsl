@@ -77,6 +77,101 @@ struct Materials {
 @group(1) @binding(1) var material_sampler: sampler;
 @group(1) @binding(2) var<uniform> materials: Materials;
 
+// BEGIN rock column (M4.8)
+// The planet's rock column (vx_render::RockPalette, vx_worldgen::RockColumn): bands from a datum
+// down, repeating every `cycle_m`, folded along one axis. Matches `RockUniform` in
+// `crates/vx_render/src/materials.rs` (engineering rule 9).
+struct RockColumn {
+    // rgb: linear colour. w: depth of the band's top within the cycle, metres.
+    bands: array<vec4<f32>, 6>,
+    // xyz: unit fold axis in the body fixed frame. w: fold wavelength, metres.
+    warp_axis: vec4<f32>,
+    cycle_m: f32,
+    count: u32,
+    datum_radius_m: f32,
+    warp_m: f32,
+    edge_m: f32,
+    // 0 until a palette is set: rock keeps its texture's colour.
+    enabled: u32,
+    pad0: u32,
+    pad1: u32,
+};
+
+@group(1) @binding(3) var<uniform> rock_column: RockColumn;
+
+// Linear means of the rock, red rock and gravel layers (vx_worldgen::textures, base plus half the
+// tint): the layer's albedo is multiplied by the target colour over its mean.
+const MEAN_ROCK: vec3<f32> = vec3<f32>(0.5457, 0.4999, 0.3864); // 195 188 167
+const MEAN_RED_ROCK: vec3<f32> = vec3<f32>(0.4910, 0.1590, 0.0612); // 186 111 70
+const MEAN_GRAVEL: vec3<f32> = vec3<f32>(0.3419, 0.3140, 0.2582); // 158 152 139
+// Red rock (desert slopes, D34) is the column warmed; scree (gravel) the column paler and greyer,
+// broken rock of the bands above. Tuning without a measured source.
+const RED_ROCK_WARMTH: vec3<f32> = vec3<f32>(1.25, 0.88, 0.72);
+const SCREE_GREY: f32 = 0.35;
+const SCREE_LIGHT: f32 = 1.1;
+// Share of a band's difference from the column's mean shown on a cliff, and the sine of the
+// slope over which the bands fade in from the mean: weathered rock on moderate slopes hides its
+// bedding, cliffs show it. Tuning without a measured source.
+const BAND_CONTRAST: f32 = 0.6;
+const BAND_SLOPE_FROM: f32 = 0.45;
+const BAND_SLOPE_FULL: f32 = 0.85;
+
+// The thickness weighted mean colour of the rock column.
+fn rock_mean() -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < rock_column.count; i++) {
+        let bottom = select(rock_column.cycle_m, rock_column.bands[min(i + 1u, 5u)].w, i + 1u < rock_column.count);
+        sum += rock_column.bands[i].rgb * (bottom - rock_column.bands[i].w);
+    }
+    return sum / max(rock_column.cycle_m, 1.0e-3);
+}
+
+// The rock colour (linear) at unit body fixed direction `dir` and `depth_below_surface_m` below
+// the surface: the seam of the geology layer (D67). The body is the M4.8 phase 0 stub: the
+// seeded bands of the planet below a datum at the mean radius (the caller passes minus the
+// height above it), folded by up to `warp_m` along one axis with a smooth triangle wave of the
+// distance along it. Phase 1 replaces only this body with the province's rock column looked up
+// by `dir` and the depth below the original surface. Mirrored by `RockColumn::tint` in
+// `crates/vx_worldgen/src/rock.rs`.
+fn rock_tint(dir: vec3<f32>, depth_below_surface_m: f32) -> vec3<f32> {
+    let n = rock_column.count;
+    let u = dot(dir, rock_column.warp_axis.xyz) * (rock_column.datum_radius_m / rock_column.warp_axis.w);
+    let tri = abs(fract(u) * 2.0 - 1.0);
+    let fold = tri * tri * (3.0 - 2.0 * tri) * 2.0 - 1.0;
+    let d = depth_below_surface_m + rock_column.warp_m * fold;
+    let cycle = rock_column.cycle_m;
+    let x = d - floor(d / cycle) * cycle;
+    var k = n - 1u;
+    for (var i = 1u; i < n; i++) {
+        if x < rock_column.bands[i].w {
+            k = i - 1u;
+            break;
+        }
+    }
+    let top = rock_column.bands[k].w;
+    let bottom = select(cycle, rock_column.bands[min(k + 1u, 5u)].w, k + 1u < n);
+    let previous = rock_column.bands[(k + n - 1u) % n].rgb;
+    let following = rock_column.bands[(k + 1u) % n].rgb;
+    let e = rock_column.edge_m;
+    let c = mix(previous, rock_column.bands[k].rgb, smoothstep(-e, e, x - top));
+    return mix(c, following, smoothstep(-e, e, x - bottom));
+}
+
+// The albedo multiplier of the rock layers given the column colour `rock`: rock 1, gravel 7 and
+// red rock 11; 1 for every other id.
+fn rock_layer_tint(id: u32, rock: vec3<f32>) -> vec3<f32> {
+    if id == 1u {
+        return rock / MEAN_ROCK;
+    } else if id == 11u {
+        return rock * RED_ROCK_WARMTH / MEAN_RED_ROCK;
+    } else if id == 7u {
+        let grey = vec3<f32>(dot(rock, vec3<f32>(0.2126, 0.7152, 0.0722)));
+        return mix(rock, grey, SCREE_GREY) * SCREE_LIGHT / MEAN_GRAVEL;
+    }
+    return vec3<f32>(1.0);
+}
+// END rock column
+
 const TRIPLANAR_SHARPNESS: f32 = 4.0;
 const CHUNK_MASK_SHIFT: u32 = 8u;
 // Highest material id with a weight varying: vx_render::TERRAIN_MATERIAL_IDS minus one. Ids 13 to
@@ -164,6 +259,14 @@ const SOIL_HOT: vec3<f32> = vec3<f32>(1.1, 0.95, 0.86);
 const WET_FROM: f32 = 0.93;
 const WET_ALBEDO: f32 = 0.8;
 const WET_ROUGHNESS: f32 = 0.5;
+// Ground moisture the macro variation (D49) moves the palette lookup by at its extremes (M4.8):
+// greener and drier patches of a few tens to hundreds of metres in one meadow. Tuning without a
+// measured source.
+const PALETTE_MOISTURE_VARIATION: f32 = 0.45;
+// Cell of the third octave the palette's moisture takes near the camera (M4.8), and its cells per
+// variation period (vx_render::VARIATION_PERIOD_M over the cell, so it repeats across a rebase).
+const PALETTE_NEAR_M: f32 = 6.0;
+const PALETTE_NEAR_CELLS: i32 = 5000;
 
 fn moisture_stops(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>, m: f32) -> vec3<f32> {
     var t = mix(a, b, smoothstep(0.1, 0.3, m));
@@ -327,6 +430,9 @@ struct VertexOut {
     @location(7) variation_coarse: f32,
     // The chunk's ground level code for the G-buffer normal's length (`vx_render::GROUND_LEVEL_BIAS`).
     @location(8) @interpolate(flat) ground_level_code: f32,
+    // xyz: the direction from the planet centre. w: the depth below the rock column's datum,
+    // metres (M4.8, `rock_tint`).
+    @location(9) rock: vec4<f32>,
 };
 
 // `vx_render::GROUND_LEVEL_BIAS`: the G-buffer normal is the unit normal times one plus the level
@@ -364,6 +470,11 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
     out.clip = frame.view_proj * vec4<f32>(relative_m, 1.0);
     out.normal = normal;
     out.triplanar_m = local_m + chunk.texture_phase_m;
+    // f32 at the planet's radius: about 0.06 m of rounding in the depth, under the bands' soft
+    // edge.
+    let from_centre = relative_m - frame.planet.xyz;
+    let r = length(from_centre);
+    out.rock = vec4<f32>(from_centre / max(r, 1.0), rock_column.datum_radius_m - r);
     // Three 21 bit fractions of the variation period: x in pad0, y in pad1, z split across the
     // high bits of both (vx_render::pack_variation_phase).
     let phase_units = vec3<f32>(
@@ -552,14 +663,59 @@ fn fs_main(in: VertexOut) -> GBuffer {
     var ground = 0.0;
     let moisture = in.weight12_tint.y;
     let warmth = in.weight12_tint.z;
+    let canopy = in.weight12_tint.w;
+    // The two octaves of the macro variation (D49), each faded out once a pixel spans a quarter
+    // of its cell or more, so distant ground does not shimmer. Evaluated where ground or canopy
+    // is drawn: the palette's moisture takes them too (M4.8), so a meadow is not one green.
+    let ground_weight = in.weights0.z + in.weights0.w + in.weights1.x + in.weights1.w
+        + in.weights2.y + in.weights2.z;
+    var s = 0.0;
+    var m = 0.0;
+    var near = 0.0;
+    if materials.variation > 0.0 && (ground_weight > 0.0 || canopy > 0.0) {
+        let footprint_m = max(length(dx), length(dy)) * frame.camera_offset_m.w;
+        let fade_coarse = 1.0 - smoothstep(0.25 * VARIATION_COARSE_M, VARIATION_COARSE_M, footprint_m);
+        let fade_fine = 1.0 - smoothstep(0.25 * VARIATION_FINE_M, VARIATION_FINE_M, footprint_m);
+        s = in.variation_coarse;
+        if s > 1.5 {
+            s = value_noise(in.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
+        }
+        s *= fade_coarse;
+        if fade_fine > 0.0 {
+            m = value_noise_plane(in.world_phase_m / VARIATION_FINE_M, n, VARIATION_FINE_CELLS) * fade_fine;
+        }
+        // Near the camera only: the patches of a meadow a few metres across (M4.8).
+        let fade_near = 1.0 - smoothstep(0.25 * PALETTE_NEAR_M, PALETTE_NEAR_M, footprint_m);
+        if fade_near > 0.0 {
+            near = value_noise_plane(in.world_phase_m / PALETTE_NEAR_M, n, PALETTE_NEAR_CELLS) * fade_near;
+        }
+    }
     if total > 0.0 {
-        // Once per pixel: the palette is shared by the three grass layers. Id 12 is mud.
-        let palette = ground_palette(moisture, warmth, in.weight12_tint.x / total);
+        // Once per pixel: the palette is shared by the three grass layers. Its moisture is moved
+        // by the variation from at most the last stop (0.8, beyond which the palette is flat), so
+        // wet meadows show greener and paler patches too. Id 12 is mud.
+        let palette_moisture = clamp(
+            min(moisture, 0.8) + PALETTE_MOISTURE_VARIATION * (0.4 * s + 0.3 * m + 0.3 * near),
+            0.0,
+            1.0,
+        );
+        let palette = ground_palette(palette_moisture, warmth, in.weight12_tint.x / total);
+        // Once per pixel where rock, gravel or red rock is drawn: the rock column (M4.8).
+        var rock = MEAN_ROCK;
+        if rock_column.enabled != 0u && (in.weights0.y + in.weights1.w + in.weights2.w) > 0.0 {
+            let dir = normalize(in.rock.xyz);
+            let steep = length(cross(n, dir));
+            let bands = BAND_CONTRAST * smoothstep(BAND_SLOPE_FROM, BAND_SLOPE_FULL, steep);
+            rock = mix(rock_mean(), rock_tint(dir, in.rock.w), bands);
+        }
         for (var i = 0u; i <= MAX_WEIGHTED_ID; i++) {
             let weight = weights[i / 4u][i % 4u];
             if weight > 0.0 {
                 let share = weight / total;
-                let tint = ground_tint(i, palette, moisture, warmth);
+                var tint = ground_tint(i, palette, moisture, warmth);
+                if rock_column.enabled != 0u {
+                    tint *= rock_layer_tint(i, rock);
+                }
                 albedo += triplanar(i, p, dx, dy, blend) * vec4<f32>(tint, 1.0) * share;
                 roughness += roughness_of(i) * share;
                 ground += f32((GROUND_MASK >> i) & 1u) * share;
@@ -577,7 +733,6 @@ fn fs_main(in: VertexOut) -> GBuffer {
     roughness = mix(roughness, min(roughness, WET_ROUGHNESS), wet);
     // Beyond the trees' range the forest is a canopy over the ground (D59); the macro variation
     // below varies it like the ground.
-    let canopy = in.weight12_tint.w;
     var openness = albedo.a;
     if canopy > 0.0 {
         rgb = mix(rgb, canopy_albedo(moisture, warmth), canopy);
@@ -586,20 +741,6 @@ fn fs_main(in: VertexOut) -> GBuffer {
         ground = max(ground, canopy);
     }
     if materials.variation > 0.0 && ground > 0.0 {
-        // Two octaves of value noise on the ground, each faded out once a pixel spans a quarter
-        // of its cell or more, so distant ground does not shimmer (D49).
-        let footprint_m = max(length(dx), length(dy)) * frame.camera_offset_m.w;
-        let fade_coarse = 1.0 - smoothstep(0.25 * VARIATION_COARSE_M, VARIATION_COARSE_M, footprint_m);
-        let fade_fine = 1.0 - smoothstep(0.25 * VARIATION_FINE_M, VARIATION_FINE_M, footprint_m);
-        var s = in.variation_coarse;
-        if s > 1.5 {
-            s = value_noise(in.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
-        }
-        s *= fade_coarse;
-        var m = 0.0;
-        if fade_fine > 0.0 {
-            m = value_noise_plane(in.world_phase_m / VARIATION_FINE_M, n, VARIATION_FINE_CELLS) * fade_fine;
-        }
         let v = 1.0 + materials.variation * (0.7 * s + 0.3 * m);
         let tint = vec3<f32>(1.0 + 0.5 * materials.variation * s, 1.0, 1.0 - 0.5 * materials.variation * s);
         rgb = rgb * mix(vec3<f32>(1.0), v * tint, ground);

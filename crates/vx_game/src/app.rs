@@ -16,7 +16,7 @@ use vx_universe::SystemConfig;
 use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
 use vx_worldgen::{
     AtlasProgress, AtlasReport, AtlasStage, AtlasStats, PlanetAtlas, PlanetSampler, RiverCorridors,
-    material_roughness, material_textures,
+    RockColumn, material_roughness, material_textures,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
@@ -113,6 +113,22 @@ impl App {
 /// The planet's river corridors, built a tile at a time near the camera (D52), and the looks of
 /// the water bodies (D57), whose palette the corridor vertices index; made on the startup thread.
 type RiverWater = (Arc<RiverCorridors>, Arc<WaterLooks>);
+
+/// The renderer's form of a planet's rock column (M4.8, `rock_tint` in `terrain.wgsl`).
+fn rock_palette(column: &RockColumn) -> vx_render::RockPalette {
+    vx_render::RockPalette {
+        bands: column
+            .bands
+            .iter()
+            .map(|b| (b.colour, b.thickness_m as f32))
+            .collect(),
+        datum_radius_m: column.datum_radius_m as f32,
+        warp_m: column.warp_m as f32,
+        warp_wavelength_m: column.warp_wavelength_m as f32,
+        warp_axis: column.warp_axis.as_vec3().to_array(),
+        edge_m: column.edge_m as f32,
+    }
+}
 
 /// Everything loaded off the main thread at startup (D9).
 struct Startup {
@@ -1408,6 +1424,11 @@ impl Running {
                         startup.atlas.cells_per_face()
                     );
                     self.renderer.set_material_textures(&startup.textures);
+                    self.renderer
+                        .set_rock_palette(&rock_palette(&RockColumn::for_planet(
+                            startup.config.seed,
+                            startup.system.planet.params.radius_m(),
+                        )));
                     self.renderer.set_star_catalogue(&startup.stars);
                     self.renderer
                         .set_vegetation_models(&startup.vegetation_models);

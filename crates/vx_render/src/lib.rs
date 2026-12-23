@@ -194,6 +194,30 @@ impl MaterialTextures {
     }
 }
 
+/// Most bands of a [`RockPalette`] (the size of the terrain shader's array).
+pub const MAX_ROCK_BANDS: usize = 6;
+
+/// The rock column the terrain pass colours rock, red rock and scree with through `rock_tint`
+/// in `terrain.wgsl` (M4.8; `vx_worldgen::RockColumn` builds it): bands from a datum down,
+/// repeating, folded along one axis. Until [`Renderer::set_rock_palette`] is called the rock
+/// keeps its texture's colour.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RockPalette {
+    /// Up to [`MAX_ROCK_BANDS`] bands as (linear colour, thickness in metres), the first below
+    /// the datum; more are ignored.
+    pub bands: Vec<([f32; 3], f32)>,
+    /// Radius of the datum the depth is measured from, metres.
+    pub datum_radius_m: f32,
+    /// Fold amplitude, metres.
+    pub warp_m: f32,
+    /// Fold wavelength along `warp_axis`, metres.
+    pub warp_wavelength_m: f32,
+    /// Unit fold axis in the body fixed frame.
+    pub warp_axis: [f32; 3],
+    /// Half width of the soft edge between bands, metres.
+    pub edge_m: f32,
+}
+
 /// Material layers with their mip chains, ready for [`Renderer::set_material_textures`].
 #[derive(Debug, Clone)]
 pub struct PreparedMaterialTextures {
@@ -1185,6 +1209,11 @@ impl Renderer {
                 Budgets::GPU_TERRAIN_BYTES
             );
         }
+    }
+
+    /// Sets the rock column of the terrain pass's `rock_tint` (M4.8).
+    pub fn set_rock_palette(&mut self, palette: &RockPalette) {
+        self.passes.terrain.set_rock_palette(&self.queue, palette);
     }
 
     /// Terrain pool occupancy and the GPU bytes of the pools and material textures.

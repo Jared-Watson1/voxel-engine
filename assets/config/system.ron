@@ -66,8 +66,8 @@
                 // height grid spacing of the smoothed slope and convexity, the convexity of a
                 // fully exposed crest; banks under this height above a river are saturated.
                 exposure_slope_from: 0.2,
-                exposure_crest_m: 16.0,
-                exposure_convexity_full: 0.03,
+                exposure_crest_m: 64.0,
+                exposure_convexity_full: 0.07,
                 wet_bank_height_m: 1.0,
                 strata_m: 12.0,
                 // River character (D50): meanders, width variation with inverse depth, the

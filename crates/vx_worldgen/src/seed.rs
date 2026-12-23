@@ -19,6 +19,8 @@ pub(crate) const STREAM_SCATTER: u64 = 0x61;
 /// Forest stand fields: stands, disturbance, age and species patches (D71). Four streams from
 /// here up.
 pub(crate) const STREAM_STAND: u64 = 0x68;
+/// The rock column stub's bands and fold (M4.8).
+pub(crate) const STREAM_ROCK: u64 = 0x70;
 
 /// splitmix64 finaliser (Steele, Lea and Flood, "Fast splittable pseudorandom number generators",
 /// 2014). Wrapping integer arithmetic only.

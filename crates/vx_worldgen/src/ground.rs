@@ -22,14 +22,14 @@
 //! water level channel steps between cells (HAND is 0 on the sea, lakes and rivers and covers the
 //! shore).
 //!
-//! The exposure of soil, rock and gravel (D49 amended by D58 and D63) follows the land, not a
-//! noise: a potential from the slope (none under `exposure_slope_from`, growing towards
-//! `rock_slope`), the convexity of the ground (crests and spurs exposed from moderate slopes on,
-//! hollows covered) and the dryness (`PlanetSampler::exposure_potential`), both
-//! slope and convexity read from a height grid of about `exposure_crest_m` spacing so the detail
-//! noise's bumps do not count. A noise only breaks the edges: streaks along the fall line plus a
-//! warped fractal, at a quarter of the potential's range. The ridge and crease value of the
-//! erosion filter (D54) is meant to join the convexity in [`ExposureInput`].
+//! The exposure of soil, rock and gravel (D49 amended by D58, D63 and M4.8) follows the land,
+//! not a threshold noise: wide blends of the slope and the shape (convexity plus the erosion
+//! filter's ridge value, D54) of a height grid of about `exposure_crest_m` spacing, the dryness and
+//! a broad noise of about a kilometre (`PlanetSampler::exposure_shares`). Rock bares steep and
+//! convex ground in every climate, bare earth dry slopes and worn crests, scree gathers in the
+//! hollows of steep ground, grass keeps gentle and moist ground. The grid's level is the same for
+//! every vertex level up to it, and nothing else reads the level, so the cover at a point does not
+//! change when its chunk changes level (rule 6).
 //!
 //! The vertex carries the moisture quantised to six bits with a two bit warmth class (word 3 of
 //! [`vx_core::PackedVertex`]); [`PlanetSampler::blend_surface_materials`] sets both, and the soil,
@@ -41,7 +41,6 @@ use crate::PlanetSampler;
 use crate::atlas::AtlasChannel;
 use crate::hydro::RiverSample;
 use crate::planet::{AtlasPoint, ClimateMemo};
-use crate::seed::splitmix64;
 
 /// Annual precipitation at which the precipitation term of the climate wetness saturates, metres
 /// (the land mean at seed 1 is 0.68 m, the wettest cells 2.18 m).
@@ -56,44 +55,32 @@ const ASPECT_FULL_SIN_LATITUDE: f64 = 0.4;
 /// Facing (horizontal normal component along the sun) at which the aspect effect saturates.
 const ASPECT_FACING_FULL: f64 = 0.5;
 
-/// Amplitude of the edge noise in units of the exposure potential (0 to 1): the noise moves an
-/// edge, it cannot expose ground whose potential lies a quarter below the threshold.
-const EXPOSURE_NOISE: f64 = 0.25;
-/// Soft half width of the exposure thresholds in potential units: with the noise's gradient
-/// near 0.25 per 7 m stripe, about 2 m to either side of an edge.
-const EXPOSURE_EDGE: f64 = 0.06;
-/// Potential above the soil threshold at which rock replaces the soil (outcrops on the steepest
-/// crests, scars of soil around them).
-const EXPOSURE_ROCK_STEP: f64 = 0.3;
-/// Potential a full crest adds on moderate slopes, where the slope alone exposes little.
-const CREST_BOOST: f64 = 0.45;
-/// Scree: gravel on slopes from `GRAVEL_SLOPE_FROM` to `GRAVEL_SLOPE_FULL` of `rock_slope`,
-/// more in hollows (where it collects under the rock), above the potential `GRAVEL_THRESHOLD`.
-const GRAVEL_SLOPE_FROM: f64 = 0.75;
-const GRAVEL_SLOPE_FULL: f64 = 0.95;
-const GRAVEL_THRESHOLD: f64 = 0.6;
-/// Streaks of the edge noise: stripe waves across the fall line, `STREAK_ELONGATION` per patch
-/// wavelength, from the corners of a lattice of the patch wavelength, so a streak runs about a
-/// wavelength down the slope and is a quarter of it across.
-const STREAK_ELONGATION: f64 = 4.0;
-/// Shift of the stripes by the warp lane, in stripe periods.
-const STREAK_WARP: f64 = 0.75;
-/// Horizontal share of the normal (the sine of the slope angle) over which the edge noise turns
-/// from the round fractal to the streaks: the fall line is undefined on flat ground.
-const STREAK_FROM: f64 = 0.05;
-const STREAK_FULL: f64 = 0.25;
-/// Offsets in metres that decorrelate the lanes of the edge noise (one kernel call).
-const LANE_OFFSETS_M: [DVec3; 4] = [
-    DVec3::new(91_331.0, -17_713.0, 53_089.0),
-    DVec3::ZERO,
-    DVec3::new(-44_021.0, 70_517.0, -9_257.0),
-    DVec3::new(15_683.0, 33_301.0, -81_119.0),
-];
-/// Frequency of each lane over the patch wavelength: the warp at half of it, the fractal's three
-/// octaves.
-const LANE_FREQUENCIES: [f64; 4] = [0.5, 1.0, 2.13, 4.37];
-/// Salt of the streak phases, mixed with the world seed.
-const STREAK_SALT: u64 = 0x5354_5245_414B_5331;
+/// Amplitude of the broad noise in units of the exposure potential: it moves the cover a little
+/// between slopes of the same shape, it cannot bare a gentle meadow.
+const EXPOSURE_NOISE: f64 = 0.12;
+/// Wavelength of the broad noise, metres: longer than a hillside, so a uniform slope changes its
+/// cover at most a few times in 2 km (900 m gave 6 crossings of 0.5, 2,500 m gives 4).
+const EXPOSURE_NOISE_WAVELENGTH_M: f64 = 2500.0;
+/// Rock potential of a planar slope at the rock slope and of a full crest on it: planar slopes
+/// stay mostly covered (a hillside of rock reads as a quarry), crests and spurs bare first.
+const ROCK_PLANAR: f64 = 0.55;
+const ROCK_CREST: f64 = 0.6;
+/// Rock potential from which rock shows (full at 1).
+const ROCK_FROM: f64 = 0.3;
+/// Share of the rock that stays on fully moist ground: cliffs and crests are rock in any
+/// climate, the dry ones barer.
+const ROCK_WET_SHARE: f64 = 0.55;
+/// Soil potential from which bare earth shows, the potential at which it is full, and its
+/// largest share (grass keeps a little on any slope it can hold).
+const SOIL_FROM: f64 = 0.15;
+const SOIL_FULL: f64 = 0.9;
+const SOIL_MOST: f64 = 0.6;
+/// Scree: gravel from this share of the way from the start slope to the rock slope, in the
+/// hollows of steep ground, full at this hollow shape.
+const GRAVEL_STEEP_FROM: f64 = 0.45;
+const GRAVEL_HOLLOW_FULL: f64 = 0.7;
+/// Offset in metres that decorrelates the broad noise from the other uses of the patch kernel.
+const NOISE_OFFSET_M: DVec3 = DVec3::new(91_331.0, -17_713.0, 53_089.0);
 /// River wetness falls to 0 at this many `0.5 riparian_height_m` above the water (`river_wetness`
 /// is about 1/65 there), so a vertex this high above every listed river needs no river sample.
 const RIVER_WET_REACH: f64 = 8.0;
@@ -323,67 +310,26 @@ impl PlanetSampler {
         climate + (1.0 - climate) * self.params().terrain.riparian_gain * wet
     }
 
-    /// The soil, rock, gravel and mud shares of a ground vertex (D49 amended by D58 and D63, see
-    /// the module documentation): blended weights with soft edges, saturating towards the rock
-    /// slope (where the voxels turn to rock, so a grass vertex there meets it without a step),
-    /// absent where the caller does not ask (water, beaches, snow). `normal_up` is the cosine
-    /// between the vertex normal and the radial up, `presence` the share of the exposure kept at
-    /// the vertex's level (`1 - patch_lift`: none over the coarse levels, where a streak would
-    /// alias). `relief` gives the smoothed slope and the convexity and `noise` the edge noise in
-    /// -1 to 1; each is called only where it can change a share, which changes no result because
-    /// every threshold is a smoothstep that saturates.
+    /// The soil, rock, gravel and mud shares of a ground vertex (D49 amended by D58, D63 and
+    /// M4.8, see the module documentation): wide blends of the smoothed slope and shape of the
+    /// ground, the dryness and a broad noise, absent where the caller does not ask (water,
+    /// beaches, snow). `normal_up` is the cosine between the vertex normal and the radial up (the
+    /// marsh reads it); `relief` gives the smoothed slope, the convexity and the ridge value of
+    /// the height grid the vertex reads and `noise` the broad noise in -1 to 1
+    /// ([`PlanetSampler::exposure_noise`]). Nothing here depends on the vertex's level, so the
+    /// shares at a point agree across the levels that read the same height grid.
     pub(crate) fn cover_shares(
         &self,
         site: &GroundSite,
         normal_up: f64,
-        presence: f64,
         relief: impl FnOnce() -> ExposureInput,
         noise: impl FnOnce() -> f64,
     ) -> CoverShares {
         let t = &self.params().terrain;
         let mut shares = CoverShares::default();
-        let slope = if normal_up > 0.0 {
-            (1.0 - normal_up * normal_up).max(0.0).sqrt() / normal_up
-        } else {
-            f64::MAX
-        };
-        let dry = (1.0 - site.moisture / t.patch_moisture_close).clamp(0.0, 1.0);
-        if t.patch_share > 0.0 && presence > 0.0 && dry > 0.0 {
-            let wither = dry.sqrt();
-            // The most a full crest (or a full hollow, for scree) and the noise at its extreme can
-            // give on the vertex's slope, which bounds the smoothed one: below both thresholds
-            // nothing shows, so the relief is not read.
-            let reach = self.exposure_potential(
-                wither,
-                presence,
-                slope,
-                &ExposureInput {
-                    slope,
-                    convexity: t.exposure_convexity_full,
-                    ridge: 0.0,
-                },
-            );
-            let scree_reach = self.exposure_potential(
-                wither,
-                presence,
-                slope,
-                &ExposureInput {
-                    slope,
-                    convexity: -t.exposure_convexity_full,
-                    ridge: 0.0,
-                },
-            );
-            if reach.0 + reach.2 > self.soil_threshold() - EXPOSURE_EDGE
-                || scree_reach.1 + scree_reach.2 > GRAVEL_THRESHOLD - EXPOSURE_EDGE
-            {
-                let potential = self.exposure_potential(wither, presence, slope, &relief());
-                let n = if self.noise_moves(potential) {
-                    noise()
-                } else {
-                    0.0
-                };
-                (shares.rock, shares.soil, shares.gravel) = self.exposure_shares(potential, n);
-            }
+        if t.patch_share > 0.0 {
+            (shares.rock, shares.soil, shares.gravel) =
+                self.exposure_shares(site.moisture, &relief(), noise());
         }
         if t.marsh_hand_m > 0.0 {
             let flat = smoothstep(MARSH_COS_NONE, MARSH_COS_FULL, normal_up);
@@ -395,74 +341,57 @@ impl PlanetSampler {
         shares
     }
 
-    /// The potential of soil and rock, the potential of scree (each 0 to 1, already scaled by
-    /// `presence`) and the noise's amplitude in the same units, at a vertex of slope `slope`,
-    /// `wither` the root of the dryness, over `relief` (the smoothed slope bounds the slope):
+    /// The rock, soil and gravel shares at ground moisture `moisture` over `relief` with the
+    /// broad noise `n` (-1 to 1):
     ///
     /// ```text
-    /// shape = clamp(convexity / exposure_convexity_full, -1, 1)
-    /// steep = smoothstep(from, from + 3/4 (rock_slope - from), slope)
-    /// crest = CREST_BOOST max(shape, 0) smoothstep(from, from + 1/4 (rock_slope - from), slope)
-    /// soil and rock = wither min(steep + crest, 1) (1 - max(-shape, 0))
-    /// scree = wither smoothstep(0.75 rock_slope, 0.95 rock_slope, slope) (1 - shape) / 2
+    /// steep  = smoothstep(from, rock_slope, slope)                (0 to 1)
+    /// crest  = max(shape, 0), hollow = max(-shape, 0)              (shape from convexity and ridge)
+    /// dry    = clamp(1 - moisture / patch_moisture_close, 0, 1)
+    /// gain   = 0.65 + patch_share                                  (1 at the default)
+    /// rock   = smoothstep(0.3, 1.0, gain (0.55 steep^2 + 0.6 steep crest - 0.5 hollow) + a n) (0.55 + 0.45 dry)
+    /// soil   = 0.6 dry smoothstep(0.15, 0.9, gain (0.8 steep + 0.35 crest steep^0.5 + 0.3 hollow steep) + a n)
+    /// gravel = smoothstep(0.45, 1.0, steep) smoothstep(0.0, 0.7, hollow) (0.5 + 0.5 dry)
     /// ```
     ///
-    /// with `from` the `exposure_slope_from`: nothing under it, planar slopes bare towards the
-    /// rock slope, crests and spurs bare from moderate slopes on, hollows covered (or scree).
-    /// Each potential grows with the slope and with the convexity (the scree with its opposite).
-    pub(crate) fn exposure_potential(
+    /// then gravel within what rock leaves and soil within what both leave: rock on steep ground
+    /// and crests in every climate (less where wet), bare earth on dry slopes and worn crests,
+    /// scree gathered in the hollows of steep ground, grass on gentle and moist ground. Every
+    /// edge spans a large part of its input's range, so the ground changes over hundreds of
+    /// metres, not in blotches (`a` is [`EXPOSURE_NOISE`]).
+    pub(crate) fn exposure_shares(
         &self,
-        wither: f64,
-        presence: f64,
-        slope: f64,
+        moisture: f64,
         relief: &ExposureInput,
+        n: f64,
     ) -> (f64, f64, f64) {
         let t = &self.params().terrain;
-        let rock_slope = self.rock_slope();
-        let from = t.exposure_slope_from;
-        let span = (rock_slope - from).max(0.0);
-        let slope = slope.min(relief.slope);
+        let steep = ramp(t.exposure_slope_from, self.rock_slope(), relief.slope);
         let shape = (relief.convexity / t.exposure_convexity_full + RIDGE_SHAPE * relief.ridge)
             .clamp(-1.0, 1.0);
-        let steep = ramp(from, from + 0.75 * span, slope);
-        let crest = CREST_BOOST * shape.max(0.0) * ramp(from, from + 0.25 * span, slope);
-        let scree = ramp(
-            GRAVEL_SLOPE_FROM * rock_slope,
-            GRAVEL_SLOPE_FULL * rock_slope,
-            slope,
-        );
-        (
-            presence * wither * (steep + crest).min(1.0) * (1.0 + shape.min(0.0)),
-            presence * wither * scree * (0.5 - 0.5 * shape),
-            presence * EXPOSURE_NOISE,
-        )
-    }
-
-    /// Potential at which soil shows (the edge's middle): `1 - patch_share`.
-    fn soil_threshold(&self) -> f64 {
-        1.0 - self.params().terrain.patch_share
-    }
-
-    /// Whether the noise can move any share at `potential` (from
-    /// [`PlanetSampler::exposure_potential`]): false when every threshold lies beyond the noise's
-    /// reach, where each share is 0 or 1 whatever the noise.
-    pub(crate) fn noise_moves(&self, potential: (f64, f64, f64)) -> bool {
-        let (exposure, scree, a) = potential;
-        let soil_at = self.soil_threshold();
-        let moves = |v: f64, at: f64| v + a > at - EXPOSURE_EDGE && v - a < at + EXPOSURE_EDGE;
-        moves(exposure, soil_at)
-            || moves(exposure, soil_at + EXPOSURE_ROCK_STEP)
-            || moves(scree, GRAVEL_THRESHOLD)
-    }
-
-    /// The rock, soil and gravel shares at `potential` with the edge noise `n` (-1 to 1).
-    pub(crate) fn exposure_shares(&self, potential: (f64, f64, f64), n: f64) -> (f64, f64, f64) {
-        let (exposure, scree, a) = potential;
-        let soil_at = self.soil_threshold();
-        let exposed = edge(soil_at, exposure + a * n);
-        let rock = edge(soil_at + EXPOSURE_ROCK_STEP, exposure + a * n);
-        let gravel = edge(GRAVEL_THRESHOLD, scree + a * n) * (1.0 - exposed);
-        (rock, (exposed - rock).max(0.0), gravel)
+        let (crest, hollow) = (shape.max(0.0), (-shape).max(0.0));
+        let dry = (1.0 - moisture / t.patch_moisture_close).clamp(0.0, 1.0);
+        let gain = 0.65 + t.patch_share;
+        let noise = EXPOSURE_NOISE * n;
+        let rock = smoothstep(
+            ROCK_FROM,
+            1.0,
+            gain * (ROCK_PLANAR * steep * steep + ROCK_CREST * steep * crest - 0.5 * hollow)
+                + noise,
+        ) * (ROCK_WET_SHARE + (1.0 - ROCK_WET_SHARE) * dry);
+        let soil = SOIL_MOST
+            * dry
+            * smoothstep(
+                SOIL_FROM,
+                SOIL_FULL,
+                gain * (0.8 * steep + 0.35 * crest * steep.sqrt() + 0.3 * hollow * steep) + noise,
+            );
+        let gravel = smoothstep(GRAVEL_STEEP_FROM, 1.0, steep)
+            * smoothstep(0.0, GRAVEL_HOLLOW_FULL, hollow)
+            * (0.5 + 0.5 * dry);
+        let gravel = gravel.min(1.0 - rock);
+        let soil = soil.min(1.0 - rock - gravel).max(0.0);
+        (rock, soil, gravel)
     }
 
     /// Ground moisture raised to the marsh level by the marsh share of a vertex's mud.
@@ -471,57 +400,14 @@ impl PlanetSampler {
         moisture.max(MARSH_MOISTURE * marsh)
     }
 
-    /// The edge noise of the exposure at body fixed `p` (nonzero) on a surface of unit `normal`,
-    /// in -1 to 1 (D58, D63). One kernel call gives a warp lane and three octaves of the patch
-    /// noise (60, 28 and 14 m at the default wavelength), the round fractal. On slopes it turns
-    /// into streaks along the fall line: from the eight corners of the patch wavelength lattice
-    /// cell holding `p`, stripe waves across the fall line with a hashed phase each, shifted by
-    /// the warp, blended with smooth trilinear weights and normalised by the root of the sum of
-    /// the squared weights so the blend keeps its contrast; a streak runs about a wavelength down
-    /// the slope and is an eighth of it wide. Arithmetic, `floor` and `sqrt` only (D5).
-    pub(crate) fn edge_noise(&self, p: DVec3, normal: DVec3) -> f64 {
-        let lanes = self.patch_noise_lanes(std::array::from_fn(|k| {
-            p * LANE_FREQUENCIES[k] + LANE_OFFSETS_M[k]
-        }));
-        let fractal = (lanes[1] + 0.5 * lanes[2] + 0.25 * lanes[3]) / 1.75;
-        let across = normal.cross(p.normalize());
-        let sine = across.length();
-        let streakiness = ramp(STREAK_FROM, STREAK_FULL, sine);
-        if streakiness <= 0.0 {
-            return fractal;
-        }
-        let across = across / sine;
-        let cell = p / self.params().terrain.patch_wavelength_m;
-        let base = cell.floor();
-        let f = cell - base;
-        let w = f.map(|x| x * x * (3.0 - 2.0 * x));
-        let seed = splitmix64(self.seed() ^ STREAK_SALT);
-        let corner_axis = |b: f64, d: u64| (b as i64 as u64).wrapping_add(d);
-        let (mut sum, mut norm) = (0.0, 0.0);
-        for corner in 0..8u64 {
-            let d = [corner & 1, (corner >> 1) & 1, (corner >> 2) & 1];
-            let side = |axis: usize| {
-                if d[axis] == 1 { w[axis] } else { 1.0 - w[axis] }
-            };
-            let weight = side(0) * side(1) * side(2);
-            let h = splitmix64(
-                seed ^ splitmix64(
-                    corner_axis(base.x, d[0])
-                        ^ splitmix64(
-                            corner_axis(base.y, d[1]) ^ splitmix64(corner_axis(base.z, d[2])),
-                        ),
-                ),
-            );
-            let phase = (h >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
-            let local = f - DVec3::new(d[0] as f64, d[1] as f64, d[2] as f64);
-            let x = STREAK_ELONGATION * local.dot(across) + phase + STREAK_WARP * lanes[0];
-            sum += weight * stripe(x);
-            norm += weight * weight;
-        }
-        // The weights sum to 1, so the sum of their squares is at least an eighth.
-        let streaks = (sum / norm.sqrt()).clamp(-1.0, 1.0);
-        let along = 0.8 * streaks + 0.2 * lanes[3];
-        (fractal + streakiness * (along - fractal)).clamp(-1.0, 1.0)
+    /// The broad noise of the exposure at body fixed `p`, in -1 to 1 (M4.8, amending D58): one
+    /// octave of the patch noise at [`EXPOSURE_NOISE_WAVELENGTH_M`], so the cover differs
+    /// between hillsides of the same shape without breaking into blotches (a uniform slope
+    /// crosses a share of 0.5 at most four times in 2 km, the test `no_blotches`); a function of
+    /// the position alone, so every level reads the same value.
+    pub(crate) fn exposure_noise(&self, p: DVec3) -> f64 {
+        let scale = self.params().terrain.patch_wavelength_m / EXPOSURE_NOISE_WAVELENGTH_M;
+        self.patch_noise_lanes([p * scale + NOISE_OFFSET_M; 4])[0]
     }
 }
 
@@ -554,21 +440,6 @@ fn ramp(edge0: f64, edge1: f64, x: f64) -> f64 {
     } else {
         0.0
     }
-}
-
-/// The soft threshold of the exposure at `at`.
-#[inline(always)]
-fn edge(at: f64, value: f64) -> f64 {
-    smoothstep(at - EXPOSURE_EDGE, at + EXPOSURE_EDGE, value)
-}
-
-/// A periodic wave in -1 to 1 with period 1, C1 everywhere: `2 (16 u^2 (1 - u)^2) - 1` of the
-/// fractional part, a polynomial in place of a cosine (D5).
-#[inline(always)]
-fn stripe(x: f64) -> f64 {
-    let u = x - x.floor();
-    let v = u * (1.0 - u);
-    32.0 * v * v - 1.0
 }
 
 /// The wetness a river sample gives the ground at `altitude_m` above the sea level and the

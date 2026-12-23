@@ -19,6 +19,7 @@ pub mod hydro;
 mod planet;
 mod river_curve;
 pub mod rivers;
+mod rock;
 mod seed;
 mod simplex;
 mod textures;
@@ -36,6 +37,7 @@ pub use planet::{ChunkClass, PlanetSampler};
 pub use rivers::{
     CorridorTile, RiverCorridors, RiverTile, RiverVertex, river_tiles, valley_levels_over_channel,
 };
+pub use rock::{MAX_ROCK_BANDS, RockBand, RockColumn};
 pub use textures::{MaterialTextureSet, material_roughness, material_textures};
 
 #[cfg(test)]
