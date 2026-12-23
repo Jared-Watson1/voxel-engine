@@ -33,6 +33,12 @@ pub struct Args {
     pub descent_top_km: f64,
     /// Seconds for each of the climb and the way down.
     pub descent_climb_s: f64,
+    /// Fly the fast low flight of M4.8 S: a straight great circle along the start heading at
+    /// `fast_speed_m_s` and `fast_height_m` above the terrain for `fast_seconds`.
+    pub flight_fast: bool,
+    pub fast_speed_m_s: f64,
+    pub fast_height_m: f64,
+    pub fast_seconds: f64,
     /// Local solar time at the start position as a fraction of a day (0.25 sunrise, 0.5 noon).
     pub time_of_day: Option<f64>,
     /// Simulation seconds per real second at startup.
@@ -142,6 +148,11 @@ OPTIONS:
     --descent               stand on the surface, climb to orbit and come back (the M2 exit run)
     --descent-top <km>      altitude of the descent's top (default 100)
     --descent-climb <s>     seconds for the climb and for the way down (default 30)
+    --flight-fast           fly a straight line low and fast along the start heading (the
+                            streaming stress run, M4.8 S)
+    --fast-speed <m/s>      speed of --flight-fast (default 300)
+    --fast-height <m>       height of --flight-fast above the terrain (default 300)
+    --fast-seconds <s>      length of --flight-fast (default 30)
     --time-of-day <f>       local solar time at the start, fraction of a day (0.25 sunrise)
     --warp <x>              simulation seconds per real second at startup (default 1)
     --exposure <ev>         a fixed exposure in stops (default: automatic, but fixed at 0.5 in
@@ -205,6 +216,7 @@ impl Args {
             || self.screenshot.is_some()
             || self.flight_km.is_some()
             || self.descent
+            || self.flight_fast
             || self.walk_test
     }
 
@@ -247,6 +259,10 @@ impl Args {
             descent: false,
             descent_top_km: 100.0,
             descent_climb_s: 30.0,
+            flight_fast: false,
+            fast_speed_m_s: 300.0,
+            fast_height_m: 300.0,
+            fast_seconds: 30.0,
             time_of_day: None,
             warp: None,
             exposure_ev: None,
@@ -292,6 +308,10 @@ impl Args {
                 "--descent" => args.descent = true,
                 "--descent-top" => args.descent_top_km = value()?.parse()?,
                 "--descent-climb" => args.descent_climb_s = value()?.parse()?,
+                "--flight-fast" => args.flight_fast = true,
+                "--fast-speed" => args.fast_speed_m_s = value()?.parse()?,
+                "--fast-height" => args.fast_height_m = value()?.parse()?,
+                "--fast-seconds" => args.fast_seconds = value()?.parse()?,
                 "--time-of-day" => args.time_of_day = Some(value()?.parse()?),
                 "--warp" => args.warp = Some(value()?.parse()?),
                 "--exposure" => args.exposure_ev = Some(value()?.parse()?),
@@ -351,6 +371,9 @@ impl Args {
         }
         if args.descent_top_km <= 0.0 || args.descent_climb_s <= 0.0 {
             bail!("descent top and climb time must be positive");
+        }
+        if args.fast_speed_m_s <= 0.0 || args.fast_height_m <= 0.0 || args.fast_seconds <= 0.0 {
+            bail!("fast flight speed, height and length must be positive");
         }
         if args.warp.is_some_and(|w| !(w >= 0.0 && w.is_finite())) {
             bail!("warp must be zero or positive");
@@ -465,6 +488,7 @@ mod tests {
             "--bench-seconds 10",
             "--screenshot a.png",
             "--river-walk",
+            "--flight-fast",
         ] {
             let a = parse(flags).unwrap().unwrap();
             for kind in [
@@ -507,6 +531,15 @@ mod tests {
         assert!(parse("--voxel-size").is_err());
         assert!(parse("--size 100").is_err());
         assert!(parse("--flight-km 0").is_err());
+        assert!(parse("--flight-fast --fast-speed 0").is_err());
+        let fast = parse("--flight-fast --fast-speed 500 --fast-height 150 --fast-seconds 12")
+            .unwrap()
+            .unwrap();
+        assert!(fast.flight_fast && fast.automated());
+        assert_eq!(
+            (fast.fast_speed_m_s, fast.fast_height_m, fast.fast_seconds),
+            (500.0, 150.0, 12.0)
+        );
         assert!(parse("--help").unwrap().is_none());
         assert!(!parse("").unwrap().unwrap().automated());
         let walk = parse("--walk-test").unwrap().unwrap();

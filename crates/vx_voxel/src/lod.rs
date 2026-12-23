@@ -155,6 +155,21 @@ pub struct LodStats {
     pub failed_total: u64,
 }
 
+/// How much of the drawn surface near the camera is coarser than the tree wants (M4.8 S): a
+/// streaming lag measure for the overlay and the BENCH-STREAM line. A drawn leaf is coarser than
+/// wanted when the camera lies within `radius_chunks` of its own extents (the tree would split
+/// it) and it is above level 0. Areas are the squared extents of the leaves, a proxy for the
+/// footprint each covers.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LodCoverage {
+    /// Drawn leaves within the range and in front of the camera.
+    pub leaves: usize,
+    /// Of those, leaves the camera wants split.
+    pub coarse_leaves: usize,
+    /// Squared extent of the coarse leaves over that of all counted leaves, 0 to 1.
+    pub coarse_area_share: f64,
+}
+
 const NONE: u32 = u32::MAX;
 const NEVER: u64 = 0;
 
@@ -588,6 +603,45 @@ impl LodTree {
             resident: self.resident,
             failed_total: self.failed_total,
         }
+    }
+
+    /// The drawn leaves within `range_m` of `camera_m` whose box is not wholly behind the plane
+    /// through the camera normal to `forward`, and how many of them are coarser than wanted
+    /// ([`LodCoverage`]). One pass over the arena.
+    pub fn coverage(&self, camera_m: DVec3, forward: DVec3, range_m: f64) -> LodCoverage {
+        let radius = self.params.radius_chunks;
+        let mut out = LodCoverage::default();
+        let (mut area, mut coarse_area) = (0.0, 0.0);
+        for node in self.nodes.iter().flatten() {
+            if node.role != Role::Leaf {
+                continue;
+            }
+            let (min, max) = node.key.bounds_m(self.params.base_voxel_size_m);
+            let d_m = (min - camera_m)
+                .max(camera_m - max)
+                .max(DVec3::ZERO)
+                .length();
+            if d_m > range_m {
+                continue;
+            }
+            let centre = (min + max) * 0.5;
+            let half_diagonal = (max - min).length() * 0.5;
+            if (centre - camera_m).dot(forward) < -half_diagonal {
+                continue;
+            }
+            let extent = self.extent_m(node.key.level);
+            let a = extent * extent;
+            out.leaves += 1;
+            area += a;
+            if node.key.level > 0 && d_m < radius * extent {
+                out.coarse_leaves += 1;
+                coarse_area += a;
+            }
+        }
+        if area > 0.0 {
+            out.coarse_area_share = coarse_area / area;
+        }
+        out
     }
 
     /// True when the last update changed nothing and no request is outstanding: the tree has
@@ -1617,6 +1671,24 @@ mod tests {
                 assert!(forced > 0, "balance never needed a forced split");
             }
         }
+    }
+
+    #[test]
+    fn coverage_is_complete_when_settled_and_lags_after_a_jump() {
+        let dir = descent_dir();
+        let mut sim = Sim::new(defaults_10km(), false);
+        sim.fail_one_in = u64::MAX;
+        let camera = dir * 10_002.0;
+        sim.settle(camera, 400);
+        let forward = dir.any_orthonormal_vector();
+        let settled = sim.tree.coverage(camera, forward, 2_000.0);
+        assert!(settled.leaves > 0);
+        assert_eq!(settled.coarse_leaves, 0);
+        assert_eq!(settled.coarse_area_share, 0.0);
+        let jumped = (dir * 10_000.0 + forward * 3_000.0).normalize() * 10_002.0;
+        let lagging = sim.tree.coverage(jumped, forward, 2_000.0);
+        assert!(lagging.coarse_leaves > 0);
+        assert!(lagging.coarse_area_share > 0.0 && lagging.coarse_area_share <= 1.0);
     }
 
     #[test]

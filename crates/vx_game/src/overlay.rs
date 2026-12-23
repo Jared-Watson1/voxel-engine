@@ -203,6 +203,18 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                             );
                             row(
                                 ui,
+                                "streaming",
+                                format!(
+                                    "{:.0} m/s, coarse {:.1} % ({} leaves), {} level changes in view, {} pops",
+                                    w.speed_m_s,
+                                    100.0 * w.coverage.coarse_area_share,
+                                    w.coverage.coarse_leaves,
+                                    w.view_commits,
+                                    w.pops
+                                ),
+                            );
+                            row(
+                                ui,
                                 "voxel memory",
                                 format!(
                                     "{:.1} MB, peak {:.1} MB",

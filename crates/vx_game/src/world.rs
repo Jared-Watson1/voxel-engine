@@ -23,8 +23,8 @@ use vx_render::{
     Renderer, VARIATION_PERIOD_M,
 };
 use vx_voxel::{
-    Brush, BrushShape, Chunk, ChunkKey, ChunkStore, DISTANCE_UNITS_PER_VOXEL, Face, LodParams,
-    LodStats, LodTree, PackedMesh, Voxel, transition_slab,
+    Brush, BrushShape, Chunk, ChunkKey, ChunkStore, DISTANCE_UNITS_PER_VOXEL, Face, LodCoverage,
+    LodParams, LodStats, LodTree, PackedMesh, Voxel, transition_slab,
 };
 use vx_worldgen::{ChunkClass, Flora, PlanetSampler, mesh_surface_chunk};
 
@@ -53,6 +53,17 @@ const PICK_MAX_LEVEL: u8 = 3;
 const EDIT_BATCH_MAX_FRAMES: u64 = 60;
 /// Frames between the debug build's full walks that check the pending and meshed counters.
 const COUNTER_CHECK_FRAMES: u64 = 256;
+/// Range of the streaming coverage measure ([`LodCoverage`], M4.8 S): drawn leaves within this
+/// distance of the camera count towards the share drawn coarser than wanted.
+pub const COVERAGE_RANGE_M: f64 = 2000.0;
+/// Level changes committed inside the view and within this distance of the camera count as
+/// visible level changes (M4.8 S); without a crossfade each is a pop.
+pub const VIEW_COMMIT_RANGE_M: f64 = 1500.0;
+/// A camera step longer than this in one update is a teleport, not motion: the velocity estimate
+/// restarts from zero (M4.8 S).
+const TELEPORT_STEP_M: f64 = 2000.0;
+/// Time constant of the smoothing of the camera velocity estimate, seconds (M4.8 S).
+const VELOCITY_SMOOTHING_S: f64 = 0.25;
 /// Most roots the octree may start from: a radius and level count that would give more are
 /// raised to a coarser top level (D30), since every root is generated and meshed at startup.
 const MAX_ROOTS: usize = 4096;
@@ -178,6 +189,51 @@ pub struct WorldStats {
     pub queued_peak: usize,
     pub stages: Vec<StageStats>,
     pub lod: LodStats,
+    /// Drawn leaves near the camera coarser than wanted (M4.8 S).
+    pub coverage: LodCoverage,
+    /// Level changes shown inside the view within [`VIEW_COMMIT_RANGE_M`] (M4.8 S).
+    pub view_commits: u64,
+    /// Of those, the ones shown without a crossfade: visible pops.
+    pub pops: u64,
+    /// Camera speed estimated from its motion between updates, m/s.
+    pub speed_m_s: f64,
+}
+
+/// Where the camera looks, for the streaming measures (M4.8 S).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StreamView {
+    /// Unit view direction in the body fixed frame.
+    pub forward: DVec3,
+    /// Cosine of the half angle of a cone around `forward` that contains the view frustum.
+    pub cos_half_angle: f64,
+}
+
+impl StreamView {
+    /// The cone around `forward` containing a frustum of vertical field of view `fov_y_rad` and
+    /// width over height `aspect`.
+    pub fn new(forward: DVec3, fov_y_rad: f64, aspect: f64) -> Self {
+        let t = (fov_y_rad * 0.5).tan();
+        let half_diagonal = (t * (1.0 + aspect * aspect).sqrt()).atan();
+        Self {
+            forward: forward.normalize_or(DVec3::NEG_Z),
+            cos_half_angle: half_diagonal.cos(),
+        }
+    }
+
+    /// True when the box `min`..`max` seen from `camera` may overlap the cone: its centre's
+    /// angle from the view axis is within the half angle plus the box's angular radius.
+    pub fn sees(&self, camera: DVec3, min: DVec3, max: DVec3) -> bool {
+        let centre = (min + max) * 0.5;
+        let to = centre - camera;
+        let d = to.length();
+        let radius = (max - min).length() * 0.5;
+        if d <= radius {
+            return true;
+        }
+        let angle = (to.dot(self.forward) / d).clamp(-1.0, 1.0).acos();
+        let slack = (radius / d).clamp(-1.0, 1.0).asin();
+        angle <= self.cos_half_angle.acos() + slack
+    }
 }
 
 pub struct World {
@@ -210,6 +266,9 @@ pub struct World {
     last_pool_full_log: Option<Instant>,
     last_edit_reject_log: Option<Instant>,
     stats: WorldStats,
+    /// Camera position and time of the previous update and the smoothed velocity (M4.8 S).
+    last_camera: Option<(DVec3, Instant)>,
+    velocity_m_s: DVec3,
 }
 
 impl World {
@@ -263,6 +322,8 @@ impl World {
             last_pool_full_log: None,
             last_edit_reject_log: None,
             stats: WorldStats::default(),
+            last_camera: None,
+            velocity_m_s: DVec3::ZERO,
         }
     }
 
@@ -358,10 +419,11 @@ impl World {
 
     /// Runs the main thread part of the pipeline for one frame: the render origin, the octree,
     /// worker results and uploads within the byte budget.
-    pub fn update(&mut self, camera: WorldPos, renderer: &mut Renderer) {
+    pub fn update(&mut self, camera: WorldPos, view: StreamView, renderer: &mut Renderer) {
         profiling::scope!("World::update");
         let start = Instant::now();
         self.frame += 1;
+        self.track_velocity(camera.m, start);
         self.rebase_if_needed(camera.m, renderer);
         let lod_start = Instant::now();
         let update = self.lod.update(camera.m);
@@ -377,6 +439,10 @@ impl World {
                 node.visible = visible;
             }
             self.write_placement(key, renderer);
+            if visible && self.in_view(key, camera.m, &view) {
+                self.stats.view_commits += 1;
+                self.stats.pops += 1;
+            }
         }
         for &(key, mask) in &update.masks {
             if let Some(node) = self.nodes.get_mut(&key) {
@@ -390,9 +456,35 @@ impl World {
         self.poll_results();
         self.upload(renderer);
         self.refresh_stats();
+        self.stats.coverage = self.lod.coverage(camera.m, view.forward, COVERAGE_RANGE_M);
         let ms = start.elapsed().as_secs_f64() * 1.0e3;
         self.stats.update_ms = ms;
         self.stats.update_ms_max = self.stats.update_ms_max.max(ms);
+    }
+
+    /// Smooths the camera velocity from its motion since the last update; a step longer than
+    /// [`TELEPORT_STEP_M`] restarts it from rest.
+    fn track_velocity(&mut self, camera: DVec3, now: Instant) {
+        if let Some((last, at)) = self.last_camera {
+            let dt_s = (now - at).as_secs_f64();
+            let step = camera - last;
+            if step.length() > TELEPORT_STEP_M {
+                self.velocity_m_s = DVec3::ZERO;
+            } else if dt_s > 0.0 {
+                let k = 1.0 - (-dt_s / VELOCITY_SMOOTHING_S).exp();
+                self.velocity_m_s += (step / dt_s - self.velocity_m_s) * k;
+            }
+        }
+        self.last_camera = Some((camera, now));
+        self.stats.speed_m_s = self.velocity_m_s.length();
+    }
+
+    /// True when `key`'s box lies within [`VIEW_COMMIT_RANGE_M`] of the camera and may overlap
+    /// the view cone.
+    fn in_view(&self, key: ChunkKey, camera: DVec3, view: &StreamView) -> bool {
+        let (min, max) = key.bounds_m(self.config.voxel_size_m);
+        let d_m = (min - camera).max(camera - max).max(DVec3::ZERO).length();
+        d_m <= VIEW_COMMIT_RANGE_M && view.sees(camera, min, max)
     }
 
     fn write_placement(&self, key: ChunkKey, renderer: &mut Renderer) {
@@ -975,6 +1067,8 @@ impl World {
         s.lod_ms_max = 0.0;
         s.rebase_ms_max = 0.0;
         s.queued_peak = 0;
+        s.view_commits = 0;
+        s.pops = 0;
     }
 
     /// Frees every GPU mesh; called before the world is dropped so the pools are returned.
