@@ -45,6 +45,14 @@ pub(crate) struct UpscalePass {
 
 impl UpscalePass {
     /// `format` is the sRGB view format of the window, which the tonemap and this pass write.
+    ///
+    /// # Panics
+    ///
+    /// Only if the built in [`UPSCALE_WGSL`] fails to compile, which is an invariant of the
+    /// build: the source is embedded with `include_str!`, `the_shader_validates_under_naga`
+    /// validates it and `a_half_scale_scene_fills_the_window` builds the pipeline on a device. Like the
+    /// other passes' built in shaders, a hot reload that fails keeps the previous pipeline
+    /// instead ([`UpscalePass::reload`]).
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("upscale"),
@@ -125,7 +133,8 @@ impl UpscalePass {
         device: &wgpu::Device,
         size: (u32, u32),
     ) -> &wgpu::TextureView {
-        if self.target.as_ref().is_none_or(|t| t.size != size) {
+        self.target.take_if(|t| t.size != size);
+        let target = self.target.get_or_insert_with(|| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("scaled scene"),
                 size: wgpu::Extent3d {
@@ -161,14 +170,14 @@ impl UpscalePass {
                     },
                 ],
             });
-            self.target = Some(SceneTarget {
+            SceneTarget {
                 texture,
                 view,
                 group,
                 size,
-            });
-        }
-        &self.target.as_ref().expect("created above").view
+            }
+        });
+        &target.view
     }
 
     /// Drops the scene target (a render scale of 1 needs none).
