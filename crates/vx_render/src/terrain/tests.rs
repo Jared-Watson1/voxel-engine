@@ -766,7 +766,7 @@ fn an_overflowing_cascade_draws_no_unwritten_index() {
         "{total} indices overflow a region of {size}"
     );
     // Planes every box passes, no horizon test: every chunk is a caster.
-    let everything = CullView::new([[0.0, 0.0, 0.0, 1.0]; 6], false);
+    let everything = CullView::new(&[[0.0, 0.0, 0.0, 1.0]; 6], false);
     let marker = u32::MAX;
     let mut dropped_any = false;
     for repeat in 0..20 {

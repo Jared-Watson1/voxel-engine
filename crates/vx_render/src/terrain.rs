@@ -519,7 +519,7 @@ impl TerrainPass {
         );
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         self.cull
-            .write_view(queue, MAIN_VIEW, &CullView::new(uniform.planes, true));
+            .write_view(queue, MAIN_VIEW, &CullView::new(&uniform.planes, true));
         self.cull.reset_counters(queue);
         self.slot_count_this_frame = slot_count as u32;
     }

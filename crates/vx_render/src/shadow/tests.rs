@@ -855,3 +855,95 @@ fn the_gate_variants_build() {
         }
     }
 }
+
+/// A camera looking along -z from the origin with the turn `yaw` about y, and a cascade's light
+/// box: 600 m across and deep about `centre`, lit from `towards_light`.
+fn receiver_setup(yaw: f32, towards_light: Vec3, centre: Vec3) -> (Mat4, Mat4) {
+    let projection = vx_core::Projection::reverse_z_infinite(1.0, 16.0 / 9.0, 0.1);
+    let view = Mat4::from_rotation_y(-yaw);
+    let l = towards_light.normalize();
+    let side = if l.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+    let x = side.cross(l).normalize();
+    let y = l.cross(x);
+    // Rows: x and y across the box over its half width, depth 0 on the light's side to 1.
+    let row = |axis: Vec3, scale: f32, offset: f32| {
+        (axis * scale).extend(offset - axis.dot(centre) * scale)
+    };
+    let light = Mat4::from_cols(
+        row(x, 1.0 / 300.0, 0.0),
+        row(y, 1.0 / 300.0, 0.0),
+        row(-l, 1.0 / 600.0, 0.5),
+        Vec4::W,
+    )
+    .transpose();
+    (projection * view, light)
+}
+
+fn inside(planes: &[[f32; 4]], p: Vec3) -> bool {
+    planes
+        .iter()
+        .all(|q| Vec3::new(q[0], q[1], q[2]).dot(p) + q[3] >= -1.0e-3)
+}
+
+/// Every receiver the cascade serves, and every point towards the light from one, passes the
+/// receiver planes (M4.7): no caster that can shadow a receiver of the cascade is culled. Points
+/// whose shadow falls behind the camera fail them.
+#[test]
+fn receiver_planes_keep_every_caster_of_the_served_receivers() {
+    let split = 150.0;
+    for (yaw, light) in [
+        (0.0, Vec3::new(0.0, 0.3, -1.0)),
+        (0.0, Vec3::new(0.0, 0.3, 1.0)),
+        (1.2, Vec3::new(1.0, 0.5, 0.2)),
+        (-2.5, Vec3::new(-0.4, 1.0, 0.3)),
+    ] {
+        let (view_proj, light_view_proj) = receiver_setup(yaw, light, Vec3::new(0.0, 0.0, -80.0));
+        let planes = receiver_planes(view_proj, light_view_proj, split, 2048);
+        assert!(
+            (3..=6).contains(&planes.len()),
+            "{} planes at yaw {yaw}",
+            planes.len()
+        );
+        let forward = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
+        let right = forward.cross(Vec3::Y);
+        let l = light.normalize();
+        for i in 0..=10 {
+            for j in -5..=5 {
+                for k in -3..=3 {
+                    let d = split * i as f32 / 10.0;
+                    let p =
+                        forward * d + right * (d * j as f32 / 6.0) + Vec3::Y * (d * k as f32 / 8.0);
+                    if p.length() > split {
+                        continue;
+                    }
+                    for t in [0.0, 10.0, 100.0, 1000.0] {
+                        let q = p + l * t;
+                        assert!(inside(&planes, q), "yaw {yaw}: {p} + {t} towards the light");
+                    }
+                }
+            }
+        }
+        // The shadow of a point well behind the camera and away from the light falls behind it.
+        let away = -forward * 250.0 - l * 50.0;
+        if (-l).dot(forward) < -0.2 {
+            assert!(!inside(&planes, away), "yaw {yaw}: {away} kept");
+        }
+    }
+}
+
+#[test]
+fn the_hull_is_counter_clockwise_without_inner_points() {
+    let points = [
+        glam::Vec2::new(0.0, 0.0),
+        glam::Vec2::new(2.0, 0.0),
+        glam::Vec2::new(1.0, 0.5),
+        glam::Vec2::new(2.0, 2.0),
+        glam::Vec2::new(0.0, 2.0),
+    ];
+    let hull = convex_hull(&points);
+    assert_eq!(hull.len(), 4);
+    for k in 0..4 {
+        let (a, b, c) = (hull[k], hull[(k + 1) % 4], hull[(k + 2) % 4]);
+        assert!((b - a).perp_dot(c - b) > 0.0);
+    }
+}
