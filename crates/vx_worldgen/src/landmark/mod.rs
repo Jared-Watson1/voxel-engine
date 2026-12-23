@@ -54,7 +54,10 @@
 //!
 //! The monolith ([`monolith`]) is the worked example.
 
+pub mod canyon;
+pub mod mesa;
 pub mod monolith;
+pub(crate) mod profile;
 
 use std::collections::BTreeSet;
 
@@ -146,6 +149,8 @@ impl LandmarkKind {
     /// recipes: a phase 2 recipe replaces its `None` here.
     pub fn recipe(self) -> Option<&'static dyn Recipe> {
         match self {
+            Self::Canyon => Some(&canyon::Canyon),
+            Self::Mesa => Some(&mesa::Mesa),
             Self::Monolith => Some(&monolith::Monolith),
             _ => None,
         }
@@ -392,6 +397,14 @@ pub(crate) struct ViewHydro<'a> {
     pub(crate) lake: &'a [u32],
     pub(crate) temperature_c: &'a [f32],
     pub(crate) moisture: &'a [f32],
+    /// The drainage network of the final surface (receivers, donors, areas).
+    pub(crate) network: &'a crate::atlas::erosion::Network,
+    /// The filled surface: a river's level at each of its vertices.
+    pub(crate) fill: &'a [f64],
+    /// Sea vertices.
+    pub(crate) sea: &'a [bool],
+    /// Drainage area in square metres from which a vertex carries a river.
+    pub(crate) river_threshold_m2: f64,
 }
 
 /// The planet as recipes see it in the atlas build: per vertex fields of the sphere graph
@@ -520,6 +533,49 @@ impl AtlasView<'_> {
         })
     }
 
+    /// Whether `v` carries one of the atlas rivers (land, off lakes, drainage area over the
+    /// river threshold); `false` in the pre hydrology stage.
+    pub fn is_river(&self, v: usize) -> bool {
+        self.hydro.as_ref().is_some_and(|h| {
+            !h.sea[v] && h.lake[v] == u32::MAX && h.network.area_m2[v] >= h.river_threshold_m2
+        })
+    }
+
+    /// The vertex `v` drains into; `None` on the sea and in the pre hydrology stage.
+    pub fn downstream(&self, v: usize) -> Option<usize> {
+        let h = self.hydro.as_ref()?;
+        let r = h.network.receiver[v];
+        (r != u32::MAX).then_some(r as usize)
+    }
+
+    /// The main river upstream of river vertex `v`: the river donor with the largest drainage
+    /// area, the vertex the atlas rivers continue up through (`None` at a source).
+    pub fn upstream_main(&self, v: usize) -> Option<usize> {
+        let h = self.hydro.as_ref()?;
+        let mut best = None;
+        let mut best_area = f64::MIN;
+        for &d in h.network.donors_of(v) {
+            let d = d as usize;
+            if self.is_river(d) && h.network.area_m2[d] > best_area {
+                best_area = h.network.area_m2[d];
+                best = Some(d);
+            }
+        }
+        best
+    }
+
+    /// The vertices draining directly into `v` (donor lists in index order); empty in the pre
+    /// hydrology stage.
+    pub fn donors(&self, v: usize) -> &[u32] {
+        self.hydro.as_ref().map_or(&[], |h| h.network.donors_of(v))
+    }
+
+    /// The water level of a river at its vertex `v`, metres above the sea level (the filled
+    /// surface the atlas rivers take their level from); `None` in the pre hydrology stage.
+    pub fn river_level_m(&self, v: usize) -> Option<f64> {
+        self.hydro.as_ref().map(|h| h.fill[v])
+    }
+
     /// Annual mean temperature (Celsius) and moisture (0 to 1) at `v`; `None` in the pre
     /// hydrology stage.
     pub fn climate(&self, v: usize) -> Option<(f64, f64)> {
@@ -585,6 +641,11 @@ impl ElevationGrid<'_> {
         self.graph.dirs[v as usize]
     }
 
+    /// The vertex nearest to `dir`.
+    pub fn vertex_near(&self, dir: DVec3) -> u32 {
+        self.graph.vertex_near(dir)
+    }
+
     /// The elevation of `v` without what landmarks wrote, metres above the sea level.
     pub fn ground_m(&self, v: u32) -> f64 {
         self.elevation[v as usize] - self.contribution[v as usize]
@@ -623,6 +684,44 @@ impl ElevationGrid<'_> {
         );
         self.provinces.push(province);
         Some(id)
+    }
+
+    /// Adds a province of `kind` with the rock column `column` (its `datum_radius_m` should be
+    /// the mean radius plus `datum_m`), centred at `centre`, on the plate and crust of vertex
+    /// `like`; `None` once [`MAX_PROVINCES`] exist. For forms whose walls must show the very
+    /// strata their shape was cut from (a canyon's benches, a mesa's caprock). Stamp it with
+    /// [`ElevationGrid::set_province`].
+    pub fn add_province(
+        &mut self,
+        kind: crate::geology::ProvinceKind,
+        column: crate::rock::RockColumn,
+        centre: DVec3,
+        datum_m: f64,
+        like: u32,
+    ) -> Option<u8> {
+        if self.provinces.len() >= MAX_PROVINCES {
+            return None;
+        }
+        let id = self.provinces.len() as u8;
+        let host = &self.provinces
+            [usize::from(self.province[like as usize]).min(self.provinces.len().saturating_sub(1))];
+        let province = Province {
+            id,
+            kind,
+            age_myr: host.age_myr,
+            plate: host.plate,
+            continental: host.continental,
+            centre,
+            datum_m: datum_m as f32,
+            rock_column: column,
+        };
+        self.provinces.push(province);
+        Some(id)
+    }
+
+    /// The province of `v`.
+    pub fn province_of(&self, v: u32) -> &Province {
+        &self.provinces[usize::from(self.province[v as usize]).min(self.provinces.len() - 1)]
     }
 
     /// Sets the province of `v`.
@@ -1086,8 +1185,12 @@ mod tests {
         };
         let atlas = crate::PlanetAtlas::build(1, &params, 4, &crate::AtlasProgress::default());
         let lms = atlas.landmarks().landmarks();
-        assert!(!lms.is_empty(), "no monolith at seed 1");
-        assert!(lms.len() <= monolith::Monolith.max_count(&params));
+        let monoliths = lms
+            .iter()
+            .filter(|l| l.kind == LandmarkKind::Monolith)
+            .count();
+        assert!(monoliths > 0, "no monolith at seed 1");
+        assert!(monoliths <= monolith::Monolith.max_count(&params));
         for (k, a) in lms.iter().enumerate() {
             assert_eq!(a.id as usize, k);
             for b in &lms[k + 1..] {

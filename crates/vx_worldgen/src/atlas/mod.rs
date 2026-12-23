@@ -17,7 +17,7 @@
 mod biomes;
 mod climate;
 pub(crate) mod drainage;
-mod erosion;
+pub(crate) mod erosion;
 mod file;
 pub(crate) mod graph;
 pub(crate) mod hydrology;
@@ -54,8 +54,9 @@ pub(crate) const CATMULL_ROM_OVERSHOOT_F64: f64 = pyramid::CATMULL_ROM_OVERSHOOT
 /// the discharge (D53); the erodibility follows the precipitation. Version 6: the geology layer
 /// (D67): the tectonic fields kept, provinces with rock columns, volcano, crater and ice lists,
 /// and the landmarks (D68) written into the elevation before the drainage (pre hydrology) or
-/// after the hydrology.
-pub const ATLAS_VERSION: u32 = 6;
+/// after the hydrology. Version 7: the canyon and mesa recipes (D68, M4.8 R1) raise plateaus
+/// around large rivers and write mesa fields and pillar forests, each with its own province.
+pub const ATLAS_VERSION: u32 = 7;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
 /// the cache file.
