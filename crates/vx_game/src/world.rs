@@ -15,16 +15,16 @@ use std::time::Instant;
 use glam::{DVec3, IVec3, Vec3};
 use vx_core::{
     AtmosphereParams, Budgets, CHUNK_SIZE, CancelToken, DisplayParams, JobSystem, LightingParams,
-    PackedInstance, PlanetParams, Priority, QualityPreset, Stage, StageStats, WorldConfig,
-    WorldPos,
+    PackedInstance, PlanetParams, Priority, PriorityCell, QualityPreset, Stage, StageStats,
+    WorldConfig, WorldPos,
 };
 use vx_render::{
-    ChunkPlacement, InstanceHandle, InstancePlacement, MATERIAL_TILE_M, MeshHandle, MeshUpload,
-    Renderer, VARIATION_PERIOD_M,
+    ChunkFade, ChunkPlacement, InstanceHandle, InstancePlacement, MATERIAL_TILE_M, MeshHandle,
+    MeshUpload, Renderer, VARIATION_PERIOD_M,
 };
 use vx_voxel::{
     Brush, BrushShape, Chunk, ChunkKey, ChunkStore, DISTANCE_UNITS_PER_VOXEL, Face, LodCoverage,
-    LodParams, LodStats, LodTree, PackedMesh, Voxel, transition_slab,
+    LodMotion, LodParams, LodStats, LodTree, PackedMesh, Voxel, transition_slab,
 };
 use vx_worldgen::{ChunkClass, Flora, PlanetSampler, mesh_surface_chunk};
 
@@ -135,6 +135,9 @@ struct Node {
     /// generation of this key, or from a previous residency of it, is dropped.
     generation: u64,
     token: CancelToken,
+    /// The octree's priority for the key, shared with its queued generate and mesh jobs and
+    /// re-ranked as the camera moves (M4.8 S).
+    cell: PriorityCell,
     /// Compressed samples once generated; `None` while pending or when the key was classified
     /// as all air or all rock from its bounds.
     store: Option<ChunkStore>,
@@ -148,6 +151,18 @@ struct Node {
     visible: bool,
     mask: u8,
     bytes: usize,
+    /// When the key's level change crossfade started and whether it is the outgoing side (M4.8
+    /// S). An outgoing key stays drawn until the crossfade ends.
+    fade: Option<(Instant, bool)>,
+}
+
+/// The mesh of a key the octree released while it faded out (a merge's children, M4.8 S): drawn
+/// as the outgoing side of its crossfade, then freed.
+struct Ghost {
+    key: ChunkKey,
+    mesh: MeshHandle,
+    mask: u8,
+    start: Instant,
 }
 
 /// Counters shown in the overlay and the BENCH line.
@@ -197,6 +212,11 @@ pub struct WorldStats {
     pub pops: u64,
     /// Camera speed estimated from its motion between updates, m/s.
     pub speed_m_s: f64,
+    /// This frame's split start and upload budgets, scaled by the speed (M4.8 S).
+    pub split_starts_budget: usize,
+    pub upload_bytes_budget: usize,
+    /// Queued keys re-ranked since the world was created.
+    pub reranked_total: u64,
 }
 
 /// Where the camera looks, for the streaming measures (M4.8 S).
@@ -269,6 +289,13 @@ pub struct World {
     /// Camera position and time of the previous update and the smoothed velocity (M4.8 S).
     last_camera: Option<(DVec3, Instant)>,
     velocity_m_s: DVec3,
+    /// Priority cells changed since the job heap was last rebuilt.
+    rerank_due: bool,
+    /// The clock of the octree's request deadlines starts here (M4.8 S).
+    created: Instant,
+    /// Keys in a level change crossfade and the released meshes fading out (M4.8 S).
+    fading: Vec<ChunkKey>,
+    ghosts: Vec<Ghost>,
 }
 
 impl World {
@@ -324,6 +351,10 @@ impl World {
             stats: WorldStats::default(),
             last_camera: None,
             velocity_m_s: DVec3::ZERO,
+            rerank_due: false,
+            created: Instant::now(),
+            fading: Vec::new(),
+            ghosts: Vec::new(),
         }
     }
 
@@ -426,7 +457,15 @@ impl World {
         self.track_velocity(camera.m, start);
         self.rebase_if_needed(camera.m, renderer);
         let lod_start = Instant::now();
-        let update = self.lod.update(camera.m);
+        self.scale_budgets();
+        let motion = LodMotion {
+            velocity_m_s: self.velocity_m_s,
+            forward: view.forward,
+            lead_s: self.config.lod_lead_s,
+            split_starts: self.stats.split_starts_budget,
+            time_s: (start - self.created).as_secs_f64(),
+        };
+        let update = self.lod.update_moving(camera.m, &motion);
         self.stats.lod_ms_max = self
             .stats
             .lod_ms_max
@@ -434,14 +473,31 @@ impl World {
         for request in &update.requests {
             self.request(request.key, request.priority);
         }
+        self.rerank(&update.priorities);
+        self.reprioritize_jobs();
+        // A level change (an update that both shows and hides keys) crossfades: every key it
+        // shows fades in and every key it hides fades out over `lod_fade_s`, all from this
+        // instant, so the two sides' dither patterns are complementary (M4.8 S).
+        let crossfade = self.config.lod_fade_s > 0.0
+            && update.visibility.iter().any(|v| v.1)
+            && update.visibility.iter().any(|v| !v.1);
         for &(key, visible) in &update.visibility {
+            let mut truncated = false;
             if let Some(node) = self.nodes.get_mut(&key) {
                 node.visible = visible;
+                truncated = node.fade.is_some();
+                node.fade = (crossfade && node.mesh.is_some()).then_some((start, !visible));
+                if node.fade.is_some() && !truncated {
+                    self.fading.push(key);
+                }
             }
             self.write_placement(key, renderer);
+            self.write_fade(key, start, renderer);
             if visible && self.in_view(key, camera.m, &view) {
                 self.stats.view_commits += 1;
-                self.stats.pops += 1;
+                if !crossfade || truncated {
+                    self.stats.pops += 1;
+                }
             }
         }
         for &(key, mask) in &update.masks {
@@ -453,6 +509,7 @@ impl World {
         for &key in &update.releases {
             self.remove(key, renderer);
         }
+        self.advance_fades(start, renderer);
         self.poll_results();
         self.upload(renderer);
         self.refresh_stats();
@@ -460,6 +517,62 @@ impl World {
         let ms = start.elapsed().as_secs_f64() * 1.0e3;
         self.stats.update_ms = ms;
         self.stats.update_ms_max = self.stats.update_ms_max.max(ms);
+    }
+
+    /// Sets this frame's split start and upload budgets from the camera speed: linear from the
+    /// values at rest to the fast ones at [`Budgets::STREAMING_FAST_SPEED_M_S`], and back to the
+    /// values at rest while the last update overran [`Budgets::MAIN_THREAD_MS`] or the queue holds
+    /// over [`Budgets::STREAMING_QUEUED_JOBS_MAX`] jobs (M4.8 S, rule 4).
+    fn scale_budgets(&mut self) {
+        let busy = self.jobs.queued_total() > Budgets::STREAMING_QUEUED_JOBS_MAX;
+        let f = if self.stats.update_ms > Budgets::MAIN_THREAD_MS || busy {
+            0.0
+        } else {
+            (self.stats.speed_m_s / Budgets::STREAMING_FAST_SPEED_M_S).clamp(0.0, 1.0)
+        };
+        let lerp = |rest: usize, fast: usize| rest + ((fast - rest) as f64 * f).round() as usize;
+        self.stats.split_starts_budget = lerp(
+            Budgets::SPLIT_STARTS_PER_UPDATE,
+            Budgets::SPLIT_STARTS_PER_UPDATE_FAST,
+        );
+        self.stats.upload_bytes_budget = lerp(
+            Budgets::UPLOAD_BYTES_PER_FRAME,
+            Budgets::UPLOAD_BYTES_PER_FRAME_FAST,
+        );
+    }
+
+    /// Moves the queued jobs and uploads of re-ranked keys to their new priorities (M4.8 S). The
+    /// job heap is rebuilt by the next worker to take a job; the upload heap, a few entries at
+    /// most frames, here.
+    fn rerank(&mut self, priorities: &[vx_voxel::LodRequest]) {
+        if priorities.is_empty() {
+            return;
+        }
+        for r in priorities {
+            if let Some(node) = self.nodes.get(&r.key) {
+                node.cell.set(r.priority);
+            }
+        }
+        self.stats.reranked_total += priorities.len() as u64;
+        self.rerank_due = true;
+        if !self.uploads.is_empty() {
+            let mut uploads = std::mem::take(&mut self.uploads).into_vec();
+            for Reverse(u) in &mut uploads {
+                if let Some(node) = self.nodes.get(&u.key) {
+                    u.priority = node.cell.get();
+                }
+            }
+            self.uploads = BinaryHeap::from(uploads);
+        }
+    }
+
+    /// Asks the workers to rebuild the job heap from the priority cells at most every
+    /// [`Budgets::STREAMING_RERANK_FRAMES`] frames.
+    fn reprioritize_jobs(&mut self) {
+        if self.rerank_due && self.frame.is_multiple_of(Budgets::STREAMING_RERANK_FRAMES) {
+            self.rerank_due = false;
+            self.jobs.reprioritize();
+        }
     }
 
     /// Smooths the camera velocity from its motion since the last update; a step longer than
@@ -485,6 +598,67 @@ impl World {
         let (min, max) = key.bounds_m(self.config.voxel_size_m);
         let d_m = (min - camera).max(camera - max).max(DVec3::ZERO).length();
         d_m <= VIEW_COMMIT_RANGE_M && view.sees(camera, min, max)
+    }
+
+    /// The incoming side's coverage of a crossfade that started at `start`, 0 to 255, or `None`
+    /// once it is over.
+    fn fade_coverage(&self, start: Instant, now: Instant) -> Option<u8> {
+        let t = (now - start).as_secs_f64() / self.config.lod_fade_s;
+        (t < 1.0).then(|| (t.max(0.0) * 255.0).round() as u8)
+    }
+
+    /// Writes `key`'s crossfade state to its mesh.
+    fn write_fade(&self, key: ChunkKey, now: Instant, renderer: &mut Renderer) {
+        let Some(node) = self.nodes.get(&key) else {
+            return;
+        };
+        let Some(handle) = node.mesh else {
+            return;
+        };
+        let fade = match node
+            .fade
+            .and_then(|(s, out)| Some((self.fade_coverage(s, now)?, out)))
+        {
+            Some((c, false)) => ChunkFade::In(c),
+            Some((c, true)) => ChunkFade::Out(c),
+            None => ChunkFade::None,
+        };
+        renderer.set_fade(handle, fade);
+    }
+
+    /// Advances every crossfade to `now`: writes the coverage, ends the finished ones (an
+    /// outgoing key is hidden, a ghost freed).
+    fn advance_fades(&mut self, now: Instant, renderer: &mut Renderer) {
+        let mut fading = std::mem::take(&mut self.fading);
+        fading.retain(|&key| {
+            let Some(node) = self.nodes.get_mut(&key) else {
+                return false;
+            };
+            let Some((start, _)) = node.fade else {
+                return false;
+            };
+            if (now - start).as_secs_f64() >= self.config.lod_fade_s {
+                node.fade = None;
+                self.write_placement(key, renderer);
+                self.write_fade(key, now, renderer);
+                return false;
+            }
+            self.write_fade(key, now, renderer);
+            true
+        });
+        self.fading = fading;
+        let mut ghosts = std::mem::take(&mut self.ghosts);
+        ghosts.retain(|g| match self.fade_coverage(g.start, now) {
+            Some(c) => {
+                renderer.set_fade(g.mesh, ChunkFade::Out(c));
+                true
+            }
+            None => {
+                renderer.free_mesh(g.mesh);
+                false
+            }
+        });
+        self.ghosts = ghosts;
     }
 
     fn write_placement(&self, key: ChunkKey, renderer: &mut Renderer) {
@@ -514,6 +688,9 @@ impl World {
                 renderer.set_instance_placement(handle, self.instance_placement(key, node));
             }
         }
+        for g in &self.ghosts {
+            renderer.set_placement(g.mesh, self.placement_of(g.key, g.mask, true));
+        }
         self.stats.rebases += 1;
         self.stats.rebase_ms_max = self
             .stats
@@ -521,7 +698,13 @@ impl World {
             .max(start.elapsed().as_secs_f64() * 1.0e3);
     }
 
+    /// Where `node`'s mesh draws; an outgoing key of a crossfade stays visible until it ends.
     fn placement(&self, key: ChunkKey, node: &Node) -> ChunkPlacement {
+        let fading_out = node.fade.is_some_and(|f| f.1);
+        self.placement_of(key, node.mask, node.visible || fading_out)
+    }
+
+    fn placement_of(&self, key: ChunkKey, mask: u8, visible: bool) -> ChunkPlacement {
         let origin = key.origin_m(self.config.voxel_size_m);
         let phase = origin.map(|v| v.rem_euclid(MATERIAL_TILE_M));
         let variation = origin.map(|v| v.rem_euclid(VARIATION_PERIOD_M));
@@ -534,8 +717,8 @@ impl World {
                 variation.z as f32,
             ),
             voxel_size_m: key.voxel_size_m(self.config.voxel_size_m) as f32,
-            transition_mask: node.mask,
-            visible: node.visible,
+            transition_mask: mask,
+            visible,
         }
     }
 
@@ -567,6 +750,7 @@ impl World {
         let mut node = Node {
             generation,
             token: CancelToken::new(),
+            cell: PriorityCell::new(priority),
             store: None,
             mesh: None,
             instances: None,
@@ -575,13 +759,14 @@ impl World {
             visible: false,
             mask: 0,
             bytes: 0,
+            fade: None,
         };
         debug_assert!(
             self.lod.is_included(key) || self.sampler.classify(key) == ChunkClass::Surface,
             "{key:?} requested but classified empty"
         );
         set_pending(&mut self.counts, &mut node, true);
-        self.spawn_generate(key, generation, node.token.clone(), priority);
+        self.spawn_generate(key, generation, node.token.clone(), node.cell.clone());
         self.nodes.insert(key, node);
     }
 
@@ -593,7 +778,7 @@ impl World {
         key: ChunkKey,
         generation: u64,
         token: CancelToken,
-        priority: Priority,
+        cell: PriorityCell,
     ) {
         let edits = self.edits.for_key(key);
         let sampler = self.sampler.clone();
@@ -602,7 +787,7 @@ impl World {
         let tx = self.tx.clone();
         let jobs = self.jobs.clone();
         self.jobs
-            .spawn(STAGE_GENERATE, priority, token, move |token| {
+            .spawn_ranked(STAGE_GENERATE, cell.clone(), token, move |token| {
                 let start = Instant::now();
                 let mut chunk = Chunk::new(key, base_voxel_size_m);
                 sampler.fill_chunk(&mut chunk);
@@ -622,7 +807,7 @@ impl World {
                 let _ = tx.send(Message::Generated {
                     key,
                     generation,
-                    priority,
+                    priority: cell.get(),
                     store,
                     has_surface,
                     generate_ms: start.elapsed().as_secs_f64() * 1.0e3,
@@ -631,7 +816,7 @@ impl World {
                     let job = MeshJob {
                         key,
                         generation,
-                        priority,
+                        cell,
                         chunk,
                         sampler,
                         flora,
@@ -737,7 +922,7 @@ impl World {
             bytes += self.upload_one(upload, renderer, &mut retry);
         }
         while let Some(Reverse(upload)) = self.uploads.pop() {
-            if bytes > 0 && bytes + upload.bytes() > Budgets::UPLOAD_BYTES_PER_FRAME {
+            if bytes > 0 && bytes + upload.bytes() > self.stats.upload_bytes_budget {
                 self.uploads.push(Reverse(upload));
                 break;
             }
@@ -852,9 +1037,22 @@ impl World {
     fn remove(&mut self, key: ChunkKey, renderer: &mut Renderer) {
         if let Some(mut node) = self.nodes.remove(&key) {
             node.token.cancel();
+            // Cancelled jobs move to the front of the queue at the next re-rank, where a worker
+            // drops them at once instead of carrying them in the heap (M4.8 S).
+            node.cell.set(Priority(1));
+            self.rerank_due = true;
             set_pending(&mut self.counts, &mut node, false);
             if let Some(handle) = set_mesh(&mut self.counts, &mut node, None) {
-                renderer.free_mesh(handle);
+                // A key fading out keeps drawing as a ghost until its crossfade ends (M4.8 S).
+                match node.fade {
+                    Some((start, true)) => self.ghosts.push(Ghost {
+                        key,
+                        mesh: handle,
+                        mask: node.mask,
+                        start,
+                    }),
+                    _ => renderer.free_mesh(handle),
+                }
             }
             if let Some(handle) = node.instances.take() {
                 renderer.free_instances(handle);
@@ -1030,7 +1228,7 @@ impl World {
             if node.reported {
                 batch.push(key);
             }
-            self.spawn_generate(key, generation, token, Priority::EDIT);
+            self.spawn_generate(key, generation, token, PriorityCell::new(Priority::EDIT));
             changed += 1;
         }
         self.batches.open(&batch, self.frame);
@@ -1077,6 +1275,9 @@ impl World {
         for key in keys {
             self.remove(key, renderer);
         }
+        for g in self.ghosts.drain(..) {
+            renderer.free_mesh(g.mesh);
+        }
     }
 }
 
@@ -1120,7 +1321,7 @@ fn empty_mesh(key: ChunkKey) -> PackedMesh {
 struct MeshJob {
     key: ChunkKey,
     generation: u64,
-    priority: Priority,
+    cell: PriorityCell,
     chunk: Chunk,
     sampler: Arc<PlanetSampler>,
     flora: Option<Arc<Flora>>,
@@ -1130,8 +1331,8 @@ struct MeshJob {
 
 impl MeshJob {
     fn spawn(self, jobs: &JobSystem, token: CancelToken) {
-        let priority = self.priority;
-        jobs.spawn(STAGE_MESH, priority, token, move |token| {
+        let cell = self.cell.clone();
+        jobs.spawn_ranked(STAGE_MESH, cell, token, move |token| {
             let start = Instant::now();
             let base_voxel_size_m = self.sampler.base_voxel_size_m();
             let skip_saturated = self.sampler.level_gap_m(self.key.level)
@@ -1172,7 +1373,7 @@ impl MeshJob {
             let _ = self.tx.send(Message::Meshed {
                 key: self.key,
                 generation: self.generation,
-                priority,
+                priority: self.cell.get(),
                 mesh,
                 instances,
                 mesh_ms: start.elapsed().as_secs_f64() * 1.0e3,

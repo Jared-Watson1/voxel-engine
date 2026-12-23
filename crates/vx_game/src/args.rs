@@ -11,6 +11,9 @@ pub struct Args {
     pub voxel_size_m: Option<f64>,
     pub lod_radius_chunks: Option<f64>,
     pub lod_levels: Option<u32>,
+    /// `--lod-lead` and `--lod-fade`: `lod_lead_s` and `lod_fade_s` for this run (M4.8 S).
+    pub lod_lead_s: Option<f64>,
+    pub lod_fade_s: Option<f64>,
     /// Planet radius override for this run (the 50 km parameter run of D11).
     pub radius_km: Option<f64>,
     /// Planet preset from `assets/config/planets/<name>.ron` that replaces the planet block of
@@ -133,6 +136,9 @@ OPTIONS:
     --voxel-size <m>        override voxel_size_m from assets/config/world.ron for this run
     --lod-radius <chunks>   override lod_radius_chunks for this run
     --lod-levels <n>        override lod_levels for this run
+    --lod-lead <s>          override lod_lead_s, the octree's look ahead (0 refines around the
+                            camera only)
+    --lod-fade <s>          override lod_fade_s, the level change crossfade (0 swaps at once)
     --radius-km <km>        override the planet radius from assets/config/system.ron (the river
                             area threshold scales with the surface, the relief, ocean depth and
                             shape noise with the square root of the radius)
@@ -246,6 +252,8 @@ impl Args {
             voxel_size_m: None,
             lod_radius_chunks: None,
             lod_levels: None,
+            lod_lead_s: None,
+            lod_fade_s: None,
             radius_km: None,
             planet: None,
             seed: None,
@@ -303,6 +311,8 @@ impl Args {
                 "--voxel-size" => args.voxel_size_m = Some(value()?.parse()?),
                 "--lod-radius" => args.lod_radius_chunks = Some(value()?.parse()?),
                 "--lod-levels" => args.lod_levels = Some(value()?.parse()?),
+                "--lod-lead" => args.lod_lead_s = Some(value()?.parse()?),
+                "--lod-fade" => args.lod_fade_s = Some(value()?.parse()?),
                 "--radius-km" => args.radius_km = Some(value()?.parse()?),
                 "--planet" => args.planet = Some(value()?),
                 "--descent" => args.descent = true,
@@ -536,6 +546,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(fast.flight_fast && fast.automated());
+        let lod = parse("--lod-lead 0 --lod-fade 0.5").unwrap().unwrap();
+        assert_eq!((lod.lod_lead_s, lod.lod_fade_s), (Some(0.0), Some(0.5)));
         assert_eq!(
             (fast.fast_speed_m_s, fast.fast_height_m, fast.fast_seconds),
             (500.0, 150.0, 12.0)

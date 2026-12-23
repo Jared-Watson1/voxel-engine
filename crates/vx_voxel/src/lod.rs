@@ -34,7 +34,19 @@
 //! 3. merges, fine first: a split node beyond `radius + hysteresis` whose children are all leaves
 //!    with no pending split merges when it is ready and no leaf two or more levels finer (or a
 //!    pending split that would create one) touches it;
-//! 4. split starts, coarse first: a leaf within `radius` extents requests its children.
+//! 4. split starts, coarse first: a leaf within `radius` extents requests its children, at most
+//!    [`LodMotion::split_starts`] per update.
+//!
+//! # Moving camera (M4.8 S)
+//!
+//! [`LodTree::update_moving`] takes the camera's velocity, view direction and a lead time. The
+//! distance that decides splits, cancels and merges is then measured to the nearest point of the
+//! path the camera covers within the lead time (the camera to the look ahead point), so the tree
+//! refines where the camera will be before it gets there and does not merge what lies just ahead.
+//! Request priorities follow the time until a key is needed (its parent within `radius` extents
+//! of the camera at the camera's closing speed), with keys behind the view later; queued keys are
+//! re-ranked as the camera moves ([`LodUpdate::priorities`]). A camera at rest behaves exactly as
+//! with [`LodTree::update`].
 //!
 //! Residency: drawn leaves, staged children and split nodes whose children are all drawn leaves
 //! (the only nodes that can merge, so a merge back is instant) are resident. A split node with a
@@ -51,8 +63,9 @@ use vx_core::{Priority, WorldConfig};
 
 use crate::key::{ChunkKey, Face};
 
-/// Most new splits started in one update; each requests up to eight children. Bounds the work and
-/// the request burst of a large camera jump, which then settles over several updates.
+/// Most new splits started in one update at rest ([`LodMotion::split_starts`] overrides it);
+/// each requests up to eight children. Bounds the work and the request burst of a large camera
+/// jump, which then settles over several updates.
 pub const MAX_SPLIT_STARTS_PER_UPDATE: usize = 64;
 
 /// Most merges committed in one update; each hides and releases up to eight children. At 64 a
@@ -98,6 +111,34 @@ impl LodParams {
     }
 }
 
+/// How the camera moves, for predictive refinement and request priorities (M4.8 S).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LodMotion {
+    /// Camera velocity in body fixed metres per second.
+    pub velocity_m_s: DVec3,
+    /// Unit view direction; zero when unknown (no key counts as behind the view).
+    pub forward: DVec3,
+    /// Seconds of travel the tree refines ahead of the camera; 0 refines around the camera only.
+    pub lead_s: f64,
+    /// Most split starts this update.
+    pub split_starts: usize,
+    /// Seconds on the caller's monotonic clock, the base of the request deadlines; 0 at rest.
+    pub time_s: f64,
+}
+
+impl Default for LodMotion {
+    /// A camera at rest: refines around the camera, [`MAX_SPLIT_STARTS_PER_UPDATE`] starts.
+    fn default() -> Self {
+        Self {
+            velocity_m_s: DVec3::ZERO,
+            forward: DVec3::ZERO,
+            lead_s: 0.0,
+            split_starts: MAX_SPLIT_STARTS_PER_UPDATE,
+            time_s: 0.0,
+        }
+    }
+}
+
 /// A key the caller should make ready: generate its data and mesh it (or find it empty), then
 /// report with [`LodTree::mark_ready`]. Lower priorities are more urgent (`vx_core::Priority`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,6 +163,9 @@ pub struct LodUpdate {
     /// that face is drawn one level finer). Every key that became visible in this update is
     /// listed too, even with a mask of 0, so a key shown again never keeps a stale mask.
     pub masks: Vec<(ChunkKey, u8)>,
+    /// Keys requested in an earlier update and still pending whose priority moved as the camera
+    /// moved (M4.8 S): the caller re-ranks their queued jobs.
+    pub priorities: Vec<LodRequest>,
 }
 
 impl LodUpdate {
@@ -131,6 +175,7 @@ impl LodUpdate {
             && self.releases.is_empty()
             && self.visibility.is_empty()
             && self.masks.is_empty()
+            && self.priorities.is_empty()
     }
 }
 
@@ -173,11 +218,38 @@ pub struct LodCoverage {
 const NONE: u32 = u32::MAX;
 const NEVER: u64 = 0;
 
-/// Request priority bands: `1 + standby * STANDBY_TIER + (top - level) * DISTANCE_BAND +
-/// min(floor(distance_extents * DISTANCE_STEPS_PER_EXTENT), DISTANCE_BAND - 1)`.
-const DISTANCE_STEPS_PER_EXTENT: f64 = 64.0;
-const DISTANCE_BAND: u32 = 1 << 16;
-const STANDBY_TIER: u32 = 1 << 24;
+/// Request priorities are deadlines (M4.8 S): `1 + standby * STANDBY_TIER + min(deadline_s *
+/// DEADLINE_STEPS_PER_S, STANDBY_TIER - 2)` with `deadline_s = time_s + needed_in_s + (top -
+/// level) * LEVEL_S + distance_extents * DISTANCE_S_PER_EXTENT`: earliest first, an absolute time
+/// on the caller's clock ([`LodMotion::time_s`]) so a key queued early for a point ahead keeps its
+/// place as the camera closes in, instead of being overtaken by keys queued later for the same
+/// moment. At rest (`needed_in_s` 0, a constant clock) the order is coarse before fine, then
+/// nearest first, as before M4.8.
+const DEADLINE_STEPS_PER_S: f64 = 256.0;
+const STANDBY_TIER: u32 = 1 << 31;
+/// Seconds of deadline per level below the top, which orders coarse keys first (a coarse split
+/// unblocks the finer ones) within a sixteenth of a second per level.
+const LEVEL_S: f64 = 1.0 / 16.0;
+/// Seconds of deadline per extent of distance from the camera: nearest first among keys needed
+/// at the same moment; a key four extents away (the split radius) waits a sixteenth of a second.
+const DISTANCE_S_PER_EXTENT: f64 = 1.0 / 64.0;
+/// Longest time until needed a priority holds, seconds; keys the camera is not closing on take it.
+const NEEDED_CAP_S: f64 = 16.0;
+/// Seconds added to the time until needed of a key whose box lies wholly behind the camera: the
+/// view first, then what a turn would show (M4.8 S).
+const BEHIND_VIEW_S: f64 = 0.5;
+/// A queued key is re-ranked when its deadline moves by `RERANK_STEPS` (an eighth of a second; a
+/// turn or a change of speed moves it, the passing of time does not) or its standby tier changes.
+/// Each pending key is checked every `RERANK_EVERY_UPDATES` updates, a quarter of them per update,
+/// which bounds the main thread cost of a long queue during fast flight.
+const RERANK_STEPS: u32 = 32;
+const RERANK_EVERY_UPDATES: u64 = 4;
+/// Slowest camera, m/s, and the cosine of the smallest turn since the last scan that re-rank
+/// queued keys.
+const RERANK_MIN_SPEED_M_S: f64 = 0.5;
+const RERANK_TURN_COS: f64 = 0.999;
+/// Shortest path from the camera to the look ahead point that is treated as motion, metres.
+const MIN_LEAD_M: f64 = 1.0e-3;
 
 /// The 26 offsets of the face, edge and corner neighbours.
 const NEIGHBOUR_OFFSETS: [IVec3; 26] = {
@@ -272,6 +344,8 @@ struct Node {
     /// Update in which a finer split last needed this leaf to split (balance).
     forced_at: u64,
     requested_at: u64,
+    /// Priority of the latest request, for re-ranking while pending (M4.8 S).
+    priority: u32,
 }
 
 impl Node {
@@ -289,6 +363,7 @@ impl Node {
             mask: 0,
             forced_at: NEVER,
             requested_at: NEVER,
+            priority: 0,
         }
     }
 
@@ -338,6 +413,12 @@ pub struct LodTree {
     /// Update counter, starting at 1 so `NEVER` (0) is never a real update.
     now: u64,
     camera_m: DVec3,
+    /// The camera's motion of the current update and the path it covers within the lead time.
+    motion: LodMotion,
+    lead_m: DVec3,
+    /// The view direction at the last re-rank scan, and whether this update scans.
+    rerank_forward: DVec3,
+    rerank_scan: bool,
     pending: usize,
     resident: usize,
     drawn_per_level: Vec<usize>,
@@ -382,6 +463,10 @@ impl LodTree {
             roots_committed: false,
             now: 1,
             camera_m: DVec3::ZERO,
+            motion: LodMotion::default(),
+            lead_m: DVec3::ZERO,
+            rerank_forward: DVec3::ZERO,
+            rerank_scan: false,
             pending: 0,
             resident: 0,
             drawn_per_level: vec![0; usize::from(levels)],
@@ -487,15 +572,40 @@ impl LodTree {
     ///
     /// Requests are sorted most urgent first. The priority of a key at `level`, whose box lies
     /// `d` of its own extents from the camera, is
-    /// `1 + standby * 2^24 + (top_level - level) * 2^16 + min(floor(64 d), 2^16 - 1)`: always
-    /// after `Priority::EDIT`, coarse before fine (a coarse split unblocks the finer ones and a
-    /// root unblocks the first frame), then nearest first in the key's own extents. `standby` is
-    /// 1 for a split parent requested again only so that a later merge is instant, 0 otherwise.
+    /// `1 + standby * 2^31 + floor(256 (t + (top_level - level) / 16 + d / 64))` for a camera at
+    /// rest (`t` the caller's clock, 0 here): always after `Priority::EDIT`, coarse before fine (a
+    /// coarse split unblocks the finer ones and a root unblocks the first frame), then nearest
+    /// first in the key's own extents. `standby` is 1 for a split parent requested again only so
+    /// that a later merge is instant, 0 otherwise. A moving camera adds the time until the key is
+    /// needed ([`LodTree::update_moving`]).
     pub fn update(&mut self, camera_m: DVec3) -> LodUpdate {
+        self.update_moving(camera_m, &LodMotion::default())
+    }
+
+    /// [`LodTree::update`] for a camera moving as `motion` says (M4.8 S): splits, cancels and
+    /// merges measure the distance to the path from `camera_m` to `camera_m + velocity * lead`,
+    /// priorities add the time until each key is needed, split starts are capped at
+    /// `motion.split_starts`, and pending keys whose priority moved are listed in
+    /// [`LodUpdate::priorities`].
+    pub fn update_moving(&mut self, camera_m: DVec3, motion: &LodMotion) -> LodUpdate {
         profiling::scope!("LodTree::update");
         let start = Instant::now();
         self.now += 1;
         self.camera_m = camera_m;
+        self.motion = *motion;
+        let lead_m = motion.velocity_m_s * motion.lead_s.max(0.0);
+        self.lead_m = if lead_m.is_finite() && lead_m.length() > MIN_LEAD_M {
+            lead_m
+        } else {
+            DVec3::ZERO
+        };
+        // Queued keys are re-ranked only while the camera moves or turns: at rest every deadline
+        // drifts by the same clock, which leaves their order as it is.
+        let turned = motion.forward.dot(self.rerank_forward) < RERANK_TURN_COS;
+        self.rerank_scan = motion.velocity_m_s.length() > RERANK_MIN_SPEED_M_S || turned;
+        if self.rerank_scan {
+            self.rerank_forward = motion.forward;
+        }
         if !self.roots_requested {
             self.roots_requested = true;
             for i in 0..self.roots.len() {
@@ -701,30 +811,95 @@ impl LodTree {
     /// Distance from the camera to the box of `key`, in extents of the key's level.
     fn distance_extents(&self, key: ChunkKey) -> f64 {
         let (min, max) = key.bounds_m(self.params.base_voxel_size_m);
+        box_distance_m(min, max, self.camera_m) / self.extent_m(key.level)
+    }
+
+    /// Distance from the camera's path within the lead time to the box of `key`, in extents of
+    /// the key's level: the least of the distances from the camera, from the look ahead point
+    /// and from the point of the path nearest the box's centre (exact for a box small against
+    /// the path, never more than the camera's own distance). Equal to
+    /// [`LodTree::distance_extents`] at rest.
+    fn need_extents(&self, key: ChunkKey) -> f64 {
+        let lead = self.lead_m;
+        if lead == DVec3::ZERO {
+            return self.distance_extents(key);
+        }
+        let (min, max) = key.bounds_m(self.params.base_voxel_size_m);
         let p = self.camera_m;
-        let d = (min - p).max(p - max).max(DVec3::ZERO);
-        d.length() / self.extent_m(key.level)
+        let centre = (min + max) * 0.5;
+        let t = ((centre - p).dot(lead) / lead.length_squared()).clamp(0.0, 1.0);
+        let d = box_distance_m(min, max, p)
+            .min(box_distance_m(min, max, p + lead * t))
+            .min(box_distance_m(min, max, p + lead));
+        d / self.extent_m(key.level)
+    }
+
+    /// Seconds until `key` is needed: 0 once its parent lies within `radius` extents of the
+    /// camera (the parent splits then), otherwise the remaining distance over the camera's
+    /// closing speed towards the parent, at most [`NEEDED_CAP_S`]; plus [`BEHIND_VIEW_S`] when
+    /// the key's box lies wholly behind the camera.
+    fn time_until_needed_s(&self, key: ChunkKey) -> f64 {
+        let cap = NEEDED_CAP_S;
+        let p = self.camera_m;
+        let mut t = 0.0;
+        if key.level < self.top_level {
+            let parent = key.parent();
+            let (min, max) = parent.bounds_m(self.params.base_voxel_size_m);
+            let gap_m = box_distance_m(min, max, p)
+                - self.params.radius_chunks * self.extent_m(parent.level);
+            if gap_m > 0.0 {
+                let to = (min + max) * 0.5 - p;
+                let closing = self.motion.velocity_m_s.dot(to.normalize_or_zero());
+                t = if closing > 0.0 { gap_m / closing } else { cap };
+            }
+        }
+        let forward = self.motion.forward;
+        if forward != DVec3::ZERO {
+            let (min, max) = key.bounds_m(self.params.base_voxel_size_m);
+            let centre = (min + max) * 0.5;
+            if (centre - p).dot(forward) < -(max - min).length() * 0.5 {
+                t += BEHIND_VIEW_S;
+            }
+        }
+        t.min(cap)
     }
 
     fn merge_radius(&self) -> f64 {
         self.params.radius_chunks + self.params.hysteresis_chunks
     }
 
-    fn priority(&self, key: ChunkKey, standby: bool) -> Priority {
-        let rank = u32::from(self.top_level - key.level);
-        let steps = (self.distance_extents(key) * DISTANCE_STEPS_PER_EXTENT)
-            .min(f64::from(DISTANCE_BAND - 1)) as u32;
-        Priority(1 + u32::from(standby) * STANDBY_TIER + rank * DISTANCE_BAND + steps)
+    /// Request priority of `key` (see [`LodTree::update`]); `urgent` keys (children of a split
+    /// forced by balance, which a nearer split waits for) count as needed now.
+    fn priority(&self, key: ChunkKey, standby: bool, urgent: bool) -> Priority {
+        let needed_in_s = if urgent {
+            0.0
+        } else {
+            self.time_until_needed_s(key)
+        };
+        let deadline_s = self.motion.time_s.max(0.0)
+            + needed_in_s
+            + f64::from(self.top_level - key.level) * LEVEL_S
+            + self.distance_extents(key).min(f64::from(1u32 << 16)) * DISTANCE_S_PER_EXTENT;
+        let steps = (deadline_s * DEADLINE_STEPS_PER_S).min(f64::from(STANDBY_TIER - 2)) as u32;
+        Priority(1 + u32::from(standby) * STANDBY_TIER + steps)
+    }
+
+    /// True when the parent of the staged node at `slot` is splitting because balance forced it.
+    fn urgent(&self, slot: u32) -> bool {
+        let parent = self.node(slot).parent;
+        parent != NONE && self.forced_recently(self.node(parent))
     }
 
     fn request(&mut self, slot: u32, standby: bool) {
         let key = self.node(slot).key;
-        let priority = self.priority(key, standby);
+        let urgent = !standby && self.urgent(slot);
+        let priority = self.priority(key, standby, urgent);
         let now = self.now;
         let node = self.node_mut(slot);
         debug_assert_eq!(node.status, Status::Unrequested);
         node.status = Status::Pending;
         node.requested_at = now;
+        node.priority = priority.0;
         self.pending += 1;
         self.resident += 1;
         self.out.requests.push(LodRequest { key, priority });
@@ -786,15 +961,35 @@ impl LodTree {
         let mut cancels = Vec::new();
         let mut merges = Vec::new();
         let mut starts = Vec::new();
+        let mut reranked = Vec::new();
+        let moving = self.lead_m != DVec3::ZERO;
         for (slot, node) in self.nodes.iter().enumerate() {
             let Some(node) = node else { continue };
             if node.role == Role::Staged {
+                if self.rerank_scan
+                    && node.status == Status::Pending
+                    && node.requested_at != self.now
+                    && (slot as u64 + self.now).is_multiple_of(RERANK_EVERY_UPDATES)
+                {
+                    // A key already needed drifts later as the clock runs on, so the keys
+                    // needed now are served nearest first, the camera's position at the time
+                    // (M4.8 S, measured: holding the first deadline triples the lag of
+                    // `refining_ahead_keeps_up_with_a_fast_camera`).
+                    let priority = self.priority(node.key, false, self.urgent(slot as u32));
+                    if rerank(node.priority, priority.0) {
+                        reranked.push((slot as u32, priority));
+                    }
+                }
                 continue;
             }
             let candidate = Candidate {
                 slot: slot as u32,
                 key: node.key,
-                distance_extents: self.distance_extents(node.key),
+                distance_extents: if moving {
+                    self.need_extents(node.key)
+                } else {
+                    self.distance_extents(node.key)
+                },
             };
             let d = candidate.distance_extents;
             match node.role {
@@ -818,6 +1013,13 @@ impl LodTree {
                 }
                 Role::Staged => {}
             }
+        }
+
+        for (slot, priority) in reranked {
+            let node = self.node_mut(slot);
+            node.priority = priority.0;
+            let key = node.key;
+            self.out.priorities.push(LodRequest { key, priority });
         }
 
         commits.sort_unstable_by(coarse_near_first);
@@ -848,7 +1050,7 @@ impl LodTree {
         starts.sort_unstable_by(coarse_near_first);
         let mut started = 0;
         for c in &starts {
-            if started == MAX_SPLIT_STARTS_PER_UPDATE {
+            if started == self.motion.split_starts {
                 break;
             }
             let ok = self
@@ -1060,7 +1262,7 @@ impl LodTree {
             let wanted = node.drawn_children == node.child_count;
             match (wanted, node.status) {
                 (true, Status::Unrequested) => {
-                    let standby = self.distance_extents(key) <= merge_radius;
+                    let standby = self.need_extents(key) <= merge_radius;
                     self.request(slot, standby);
                 }
                 (false, Status::Pending | Status::Ready) => self.release(slot),
@@ -1138,9 +1340,28 @@ impl LodTree {
 
         out.requests
             .sort_unstable_by(|a, b| a.priority.cmp(&b.priority).then(a.key.cmp(&b.key)));
+        // A key released later in the update after its re-rank is not pending any more.
+        out.priorities.retain(|r| {
+            self.index
+                .get(&r.key)
+                .is_some_and(|&s| self.node(s).status == Status::Pending)
+        });
+        out.priorities.sort_unstable_by_key(|r| r.key);
         out.releases.sort_unstable();
         out
     }
+}
+
+/// Distance from `p` to the box `min`..`max`, 0 inside.
+fn box_distance_m(min: DVec3, max: DVec3, p: DVec3) -> f64 {
+    (min - p).max(p - max).max(DVec3::ZERO).length()
+}
+
+/// True when a queued key's priority moved enough to re-rank its jobs: another standby tier or
+/// a deadline [`RERANK_STEPS`] earlier or later.
+fn rerank(old: u32, new: u32) -> bool {
+    old / STANDBY_TIER != new / STANDBY_TIER
+        || (old % STANDBY_TIER).abs_diff(new % STANDBY_TIER) >= RERANK_STEPS
 }
 
 /// Index of `key` in its parent's [`ChunkKey::children`].
@@ -1251,6 +1472,7 @@ mod tests {
         check_every: u64,
         sample_points: usize,
         update_ms: Vec<f64>,
+        motion: LodMotion,
     }
 
     impl Sim {
@@ -1282,6 +1504,7 @@ mod tests {
                 check_every: 1,
                 sample_points: 400,
                 update_ms: Vec::new(),
+                motion: LodMotion::default(),
             }
         }
 
@@ -1323,7 +1546,7 @@ mod tests {
         fn step(&mut self, camera: DVec3) -> LodUpdate {
             self.step += 1;
             self.complete_jobs();
-            let update = self.tree.update(camera);
+            let update = self.tree.update_moving(camera, &self.motion);
             self.update_ms.push(self.tree.stats().update_ms);
             self.apply(&update);
             if self.checks && self.step.is_multiple_of(self.check_every) {
@@ -1354,6 +1577,17 @@ mod tests {
                 let qk = (r.priority, self.seq);
                 self.queue.insert(qk, (r.key, self.step + latency));
                 self.queued.insert(r.key, qk);
+            }
+            // Re-ranked keys move in the queue, keeping their due step (the job system's heap).
+            for r in &u.priorities {
+                assert!(self.resident.contains(&r.key), "re-rank of {:?}", r.key);
+                if let Some(old) = self.queued.get(&r.key).copied()
+                    && let Some(job) = self.queue.remove(&old)
+                {
+                    let qk = (r.priority, old.1);
+                    self.queue.insert(qk, job);
+                    self.queued.insert(r.key, qk);
+                }
             }
             for &(key, visible) in &u.visibility {
                 if visible {
@@ -1689,6 +1923,92 @@ mod tests {
         let lagging = sim.tree.coverage(jumped, forward, 2_000.0);
         assert!(lagging.coarse_leaves > 0);
         assert!(lagging.coarse_area_share > 0.0 && lagging.coarse_area_share <= 1.0);
+    }
+
+    /// A camera 300 m over a 10 km planet at 300 m/s with a job queue that completes 24 keys
+    /// per update at 60 updates per second, re-ranking queued keys as the job system does: the
+    /// mean share of the area ahead drawn coarser than wanted, and the most pending keys. A
+    /// negative `lead_s` gives the tree no motion and no clock.
+    fn fast_flight_lag(lead_s: f64, split_starts: usize) -> (f64, usize) {
+        let dir = descent_dir();
+        let east = dir.cross(DVec3::Y).normalize();
+        let r = 10_300.0;
+        let mut sim = Sim::new(defaults_10km(), false);
+        sim.fail_one_in = u64::MAX;
+        sim.throughput = 24;
+        sim.max_latency = 6;
+        sim.settle(dir * r, 2_000);
+        let (dt, speed) = (1.0 / 60.0, 300.0);
+        let (mut share, mut pending_max) = (0.0, 0);
+        let steps = 600;
+        for i in 0..steps {
+            let angle = speed * dt * i as f64 / r;
+            let p = dir * angle.cos() + east * angle.sin();
+            let travel = east * angle.cos() - dir * angle.sin();
+            sim.motion = LodMotion {
+                velocity_m_s: travel * if lead_s < 0.0 { 0.0 } else { speed },
+                forward: if lead_s < 0.0 { DVec3::ZERO } else { travel },
+                lead_s,
+                split_starts,
+                time_s: if lead_s < 0.0 { 0.0 } else { dt * i as f64 },
+            };
+            sim.step(p * r);
+            share += sim.tree.coverage(p * r, travel, 2_000.0).coarse_area_share;
+            pending_max = pending_max.max(sim.tree.stats().pending);
+        }
+        (share / steps as f64, pending_max)
+    }
+
+    #[test]
+    fn refining_ahead_keeps_up_with_a_fast_camera() {
+        // A negative lead stands for the tree before M4.8: no motion and no deadline clock.
+        let (before, before_pending) = fast_flight_lag(-1.0, MAX_SPLIT_STARTS_PER_UPDATE);
+        let (ahead, ahead_pending) = fast_flight_lag(1.0, MAX_SPLIT_STARTS_PER_UPDATE);
+        println!(
+            "fast flight lag: before M4.8 {before:.4} ({before_pending} pending), with a 1 s lead \
+             {ahead:.4} ({ahead_pending} pending)"
+        );
+        assert!(ahead < 0.9 * before, "lead {ahead} against {before}");
+    }
+
+    #[test]
+    fn a_resting_camera_ranks_as_before_and_a_moving_one_ranks_ahead_first() {
+        let params = defaults_10km();
+        let dir = descent_dir();
+        let camera = dir * 10_002.0;
+        let mut tree = LodTree::new(params);
+        tree.camera_m = camera;
+        let key = containing(&params, camera, 2);
+        let rest = tree.priority(key, false, false);
+        let rank = f64::from(tree.top_level - key.level);
+        let deadline = rank * LEVEL_S + tree.distance_extents(key) * DISTANCE_S_PER_EXTENT;
+        assert_eq!(rest.0, 1 + (deadline * DEADLINE_STEPS_PER_S) as u32);
+        let coarser = containing(&params, camera, 3);
+        assert!(tree.priority(coarser, false, false) < rest, "coarse first");
+        // Two keys 3 km ahead of and behind a camera moving at 300 m/s.
+        let east = dir.cross(DVec3::Y).normalize();
+        let ahead = containing(&params, camera + east * 3_000.0, 2);
+        let behind = containing(&params, camera - east * 3_000.0, 2);
+        tree.camera_m = camera;
+        tree.motion = LodMotion {
+            velocity_m_s: east * 300.0,
+            forward: east,
+            lead_s: 1.0,
+            split_starts: MAX_SPLIT_STARTS_PER_UPDATE,
+            time_s: 10.0,
+        };
+        let (pa, pb) = (
+            tree.priority(ahead, false, false),
+            tree.priority(behind, false, false),
+        );
+        assert!(pa < pb, "ahead {pa:?} behind {pb:?}");
+        assert!(tree.time_until_needed_s(ahead) > 0.0);
+        assert!(
+            tree.priority(behind, false, true) < pb,
+            "urgent keys go first"
+        );
+        assert!(rerank(pa.0, pb.0));
+        assert!(!rerank(pa.0, pa.0 + 1));
     }
 
     #[test]

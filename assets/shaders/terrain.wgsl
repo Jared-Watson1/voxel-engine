@@ -351,6 +351,31 @@ fn surface_map_albedo(dir: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> vec3<f32>
 
 const TRIPLANAR_SHARPNESS: f32 = 4.0;
 const CHUNK_MASK_SHIFT: u32 = 8u;
+
+// BEGIN S (M4.8)
+// Level change crossfade: `ChunkEntry::flags` bit 1 marks a chunk in a crossfade, bit 2 its
+// outgoing side, bits 16 to 23 the incoming side's coverage (vx_render::ChunkFade). Both sides
+// test the same 4x4 ordered dither threshold per pixel against the same coverage, the incoming
+// side keeping the pixels under it and the outgoing side the rest, so every pixel shows exactly
+// one of them and the change dissolves over `lod_fade_s` instead of popping.
+const FLAG_FADING: u32 = 2u;
+const FLAG_FADE_OUT: u32 = 4u;
+const FADE_COVERAGE_SHIFT: u32 = 16u;
+
+// True when the chunk with table flags `flags` draws the pixel at `pixel`.
+fn lod_fade_keeps(pixel: vec2<f32>, flags: u32) -> bool {
+    if (flags & FLAG_FADING) == 0u {
+        return true;
+    }
+    let bayer = array<u32, 16>(0u, 8u, 2u, 10u, 12u, 4u, 14u, 6u, 3u, 11u, 1u, 9u, 15u, 7u, 13u, 5u);
+    let p = vec2<u32>(pixel) & vec2<u32>(3u);
+    // Thresholds at the centres of 16 steps over 0 to 255.
+    let threshold = bayer[p.y * 4u + p.x] * 16u + 8u;
+    let coverage = (flags >> FADE_COVERAGE_SHIFT) & 0xffu;
+    let incoming_here = threshold < coverage;
+    return incoming_here != ((flags & FLAG_FADE_OUT) != 0u);
+}
+// END S
 // Highest material id with a weight varying: vx_render::TERRAIN_MATERIAL_IDS minus one. Ids 13 to
 // 15 are free (D34); a vertex carrying one blends it as id 12, the layer the texture lookup clamps
 // it to anyway.
@@ -610,6 +635,10 @@ struct VertexOut {
     // xyz: the direction from the planet centre. w: the depth below the rock column's datum,
     // metres (M4.8, `rock_tint`).
     @location(9) rock: vec4<f32>,
+    // BEGIN S (M4.8)
+    // The chunk's table flags, for the level change crossfade (`lod_fade_keeps`).
+    @location(14) @interpolate(flat) lod_fade: u32,
+    // END S
 };
 
 // `vx_render::GROUND_LEVEL_BIAS`: the G-buffer normal is the unit normal times one plus the level
@@ -662,6 +691,9 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
     out.world_phase_m = local_m + phase_units * VARIATION_PHASE_UNIT_M;
     out.variation_coarse = VARIATION_PER_PIXEL;
     out.ground_level_code = clamp(round(log2(chunk.voxel_size_m)) + GROUND_LEVEL_BIAS, 1.0, 31.0);
+    // BEGIN S (M4.8)
+    out.lod_fade = chunk.flags;
+    // END S
     if chunk.voxel_size_m <= VARIATION_VERTEX_VOXEL_M {
         out.variation_coarse =
             value_noise(out.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
@@ -817,8 +849,25 @@ struct GBuffer {
     @location(1) normal: vec4<f32>,
 };
 
+// BEGIN S (M4.8)
+// Two entry points over one body: `fs_main` for every chunk outside a level change crossfade and
+// `fs_fade`, with the dither's discard, for the crossfade's own list, so the discard never costs
+// the other chunks their early depth test.
 @fragment
 fn fs_main(in: VertexOut) -> GBuffer {
+    return terrain_gbuffer(in);
+}
+
+@fragment
+fn fs_fade(in: VertexOut) -> GBuffer {
+    if !lod_fade_keeps(in.clip.xy, in.lod_fade) {
+        discard;
+    }
+    return terrain_gbuffer(in);
+}
+// END S
+
+fn terrain_gbuffer(in: VertexOut) -> GBuffer {
     let n = normalize(in.normal);
     var blend = pow(abs(n), vec3<f32>(TRIPLANAR_SHARPNESS));
     blend = blend / (blend.x + blend.y + blend.z);

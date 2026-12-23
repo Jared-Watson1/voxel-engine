@@ -5,12 +5,18 @@
 //! token is cancelled before a worker picks it up never runs; a running job polls its own token.
 //! Results travel on channels owned by the caller. Workers may spawn jobs, so one pipeline stage
 //! can queue the next without a round trip through the main thread.
+//!
+//! A job queued with [`JobSystem::spawn_ranked`] takes its priority from a [`PriorityCell`] the
+//! owner may change while the job waits (M4.8 S: streaming reorders chunk jobs by when the camera
+//! will need them). [`JobSystem::reprioritize`] only raises a flag; the next worker to take a job
+//! re-reads every cell and rebuilds the heap, so the main thread never takes the queue lock for
+//! it (D9).
 
 use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -31,6 +37,29 @@ impl Priority {
     /// always after edits.
     pub fn streaming(distance_sq_chunks: u64) -> Self {
         Self(u32::try_from(distance_sq_chunks.saturating_add(1)).unwrap_or(u32::MAX))
+    }
+}
+
+/// A priority shared by its owner and the jobs queued with it ([`JobSystem::spawn_ranked`]); a
+/// change takes effect at the next [`JobSystem::reprioritize`].
+#[derive(Debug, Clone)]
+pub struct PriorityCell(Arc<AtomicU32>);
+
+impl PriorityCell {
+    /// A cell holding `priority`.
+    pub fn new(priority: Priority) -> Self {
+        Self(Arc::new(AtomicU32::new(priority.0)))
+    }
+
+    /// The current priority.
+    pub fn get(&self) -> Priority {
+        Priority(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Changes the priority of every job queued with this cell, effective once
+    /// [`JobSystem::reprioritize`] is called.
+    pub fn set(&self, priority: Priority) {
+        self.0.store(priority.0, Ordering::Relaxed);
     }
 }
 
@@ -93,6 +122,8 @@ struct Inner {
 struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
+    /// Set by [`JobSystem::reprioritize`]; the next worker to take a job re-reads the cells.
+    reorder: AtomicBool,
     stages: Vec<Mutex<StageSlot>>,
 }
 
@@ -124,6 +155,8 @@ struct QueuedJob {
     key: Reverse<JobKey>,
     stage: Stage,
     cancel: CancelToken,
+    /// The job's priority cell when queued with [`JobSystem::spawn_ranked`].
+    cell: Option<PriorityCell>,
     job: Job,
 }
 
@@ -184,6 +217,7 @@ impl JobSystem {
                 shutdown: false,
             }),
             wake: Condvar::new(),
+            reorder: AtomicBool::new(false),
             stages: stage_names
                 .iter()
                 .map(|&name| {
@@ -238,6 +272,38 @@ impl JobSystem {
         cancel: CancelToken,
         job: impl FnOnce(&CancelToken) + Send + 'static,
     ) {
+        self.push(stage, priority, None, cancel, Box::new(job));
+    }
+
+    /// Queues a job whose priority follows `cell`: it starts at the cell's current value and
+    /// moves when the cell changes and [`JobSystem::reprioritize`] is called before a worker
+    /// takes it.
+    ///
+    /// Panics if `stage` is outside the names given to [`JobSystem::new`].
+    pub fn spawn_ranked(
+        &self,
+        stage: Stage,
+        cell: PriorityCell,
+        cancel: CancelToken,
+        job: impl FnOnce(&CancelToken) + Send + 'static,
+    ) {
+        self.push(stage, cell.get(), Some(cell), cancel, Box::new(job));
+    }
+
+    /// Asks the workers to re-read the priority cells of every queued job before taking the
+    /// next one. Lock free: the next worker to take a job rebuilds the heap.
+    pub fn reprioritize(&self) {
+        self.inner.shared.reorder.store(true, Ordering::Release);
+    }
+
+    fn push(
+        &self,
+        stage: Stage,
+        priority: Priority,
+        cell: Option<PriorityCell>,
+        cancel: CancelToken,
+        job: Job,
+    ) {
         let shared = &self.inner.shared;
         // The queued counter rises before the push so the worker's decrement after the pop can
         // never observe it at zero.
@@ -250,7 +316,8 @@ impl JobSystem {
                 key: Reverse(JobKey { priority, seq }),
                 stage,
                 cancel,
-                job: Box::new(job),
+                cell,
+                job,
             });
         }
         shared.wake.notify_one();
@@ -320,6 +387,15 @@ impl Shared {
         loop {
             if queue.shutdown {
                 return None;
+            }
+            if self.reorder.swap(false, Ordering::AcqRel) {
+                let mut jobs = std::mem::take(&mut queue.heap).into_vec();
+                for queued in &mut jobs {
+                    if let Some(cell) = &queued.cell {
+                        queued.key.0.priority = cell.get();
+                    }
+                }
+                queue.heap = BinaryHeap::from(jobs);
             }
             if let Some(queued) = queue.heap.pop() {
                 return Some(queued);
@@ -414,6 +490,38 @@ mod tests {
                 open = self.changed.wait(open).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_changed_cell_reorders_the_queued_jobs() {
+        let js = JobSystem::new(1, &["ranked"]);
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let gate = Gate::new();
+        {
+            let gate = gate.clone();
+            js.spawn(Stage(0), Priority::EDIT, CancelToken::new(), move |_| {
+                gate.wait()
+            });
+        }
+        wait_until("gate job to start", || js.stats(Stage(0)).running == 1);
+        let cells: Vec<_> = [("near", 5), ("far", 10), ("fixed", 7)]
+            .into_iter()
+            .map(|(label, priority)| {
+                let cell = PriorityCell::new(Priority(priority));
+                let order = order.clone();
+                js.spawn_ranked(Stage(0), cell.clone(), CancelToken::new(), move |_| {
+                    order.lock().unwrap().push(label);
+                });
+                cell
+            })
+            .collect();
+        // "far" becomes the most urgent; "near" falls behind the plain job at 7.
+        cells[1].set(Priority(1));
+        cells[0].set(Priority(9));
+        js.reprioritize();
+        gate.open();
+        wait_until("all jobs to complete", || js.stats(Stage(0)).completed == 4);
+        assert_eq!(*order.lock().unwrap(), ["far", "fixed", "near"]);
     }
 
     #[test]

@@ -330,6 +330,22 @@ pub struct ChunkPlacement {
     pub visible: bool,
 }
 
+/// A chunk's part in a level change crossfade (M4.8 S): after an octree split or merge the
+/// outgoing and incoming meshes both draw for a moment, each discarding the pixels of a screen
+/// door pattern the other keeps, so the change dissolves instead of popping. The value is the
+/// incoming side's coverage, 0 (all outgoing) to 255 (all incoming), the same on both sides of
+/// one crossfade so their patterns are complementary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChunkFade {
+    /// Drawn whole.
+    #[default]
+    None,
+    /// The incoming side at this coverage.
+    In(u8),
+    /// The outgoing side at this coverage of the incoming one.
+    Out(u8),
+}
+
 /// The planet as the GPU needs it, relative to the camera.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PlanetView {
@@ -1124,6 +1140,12 @@ impl Renderer {
     /// may be handed to the next upload.
     pub fn free_mesh(&mut self, handle: MeshHandle) {
         self.passes.terrain.free_mesh(handle);
+    }
+
+    /// Sets the mesh's part in a level change crossfade (M4.8 S); a four byte flag change in its
+    /// chunk table entry. The mesh draws only where its placement is visible.
+    pub fn set_fade(&mut self, handle: MeshHandle, fade: ChunkFade) {
+        self.passes.terrain.set_fade(handle, fade);
     }
 
     /// Sets the planet's atmosphere (D25); the static LUTs are recomputed over the next two

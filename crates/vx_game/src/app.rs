@@ -2136,7 +2136,7 @@ impl Running {
              coverage_range_m={} view_commits={} pops={} view_commit_range_m={} \
              jobs_queued_mean={:.1} jobs_queued_max={} uploads_queued_mean={:.1} \
              uploads_queued_max={} generate_queued_end={} mesh_queued_end={} \
-             generate_cancelled={} mesh_cancelled={}",
+             generate_cancelled={} mesh_cancelled={} reranked={} lod_lead_s={} lod_fade_s={}",
             args.flight_fast,
             args.fast_speed_m_s,
             args.fast_height_m,
@@ -2160,6 +2160,9 @@ impl Running {
             mesh.queued,
             generate.cancelled,
             mesh.cancelled,
+            stats.as_ref().map_or(0, |s| s.reranked_total),
+            self.world.as_ref().map_or(0.0, |w| w.config().lod_lead_s),
+            self.world.as_ref().map_or(0.0, |w| w.config().lod_fade_s),
         );
     }
 
@@ -2676,6 +2679,12 @@ fn parse_config(text: &str, args: &Args, automatic: QualityPreset) -> Result<Wor
     }
     if let Some(l) = args.lod_levels {
         config.lod_levels = l;
+    }
+    if let Some(s) = args.lod_lead_s {
+        config.lod_lead_s = s;
+    }
+    if let Some(s) = args.lod_fade_s {
+        config.lod_fade_s = s;
     }
     config.validate().map_err(|e| e.to_string())?;
     Ok(config)

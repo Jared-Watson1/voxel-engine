@@ -21,6 +21,11 @@
     // lod_radius_chunks: 4.0,
     // Extra extents before a split node merges again. Supported 0 to 4.
     lod_hysteresis_chunks: 1.0,
+    // Seconds of travel the octree refines ahead of a moving camera (M4.8 S). Supported 0 to 4.
+    lod_lead_s: 0.5,
+    // Seconds a level change crossfades its coarse and fine meshes (M4.8 S). Supported 0 to 1;
+    // 0 swaps at once.
+    lod_fade_s: 0.3,
     // The render origin rebases beyond this distance from the camera (D23). Supported 1000 to 16000.
     origin_rebase_m: 4000.0,
     // Shadows, ambient occlusion, exposure, bloom and the star catalogue (M4). See LightingParams

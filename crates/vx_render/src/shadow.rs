@@ -1023,6 +1023,7 @@ impl ShadowPass {
         let mut pass =
             encoder.begin_render_pass(&depth_pass(layer, false, timer.render_writes("shadow 0")));
         self.draw(&mut pass, pipeline, terrain, 0, crate::cull::MAIN_VIEW);
+        self.draw(&mut pass, pipeline, terrain, 0, crate::cull::FADE_VIEW);
     }
 
     /// Draws the compacted list of cull view `view` with pass view `slot`.

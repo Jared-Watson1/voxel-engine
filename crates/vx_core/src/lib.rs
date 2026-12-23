@@ -29,7 +29,7 @@ pub use config::{
 };
 pub use flora::{InstanceFields, ModelVertex, PackedInstance};
 pub use frame::{Frame, WorldPos, camera_relative};
-pub use job::{CancelToken, JobSystem, Priority, Stage, StageStats};
+pub use job::{CancelToken, JobSystem, Priority, PriorityCell, Stage, StageStats};
 pub use mesh::{PackedVertex, VertexAttributes};
 pub use projection::Projection;
 pub use quality::{AdapterKind, DisplayParams, QualityPreset, QualitySettings};

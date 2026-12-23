@@ -199,6 +199,7 @@ fn chunk_entry_packs_counts_mask_and_visibility() {
         index_base: 9,
         regular_count: 300,
         transition_counts: [1, 2, 3, 4, 5, 65535],
+        fade: ChunkFade::None,
         placement: ChunkPlacement {
             offset_m: Vec3::new(1.0, 2.0, 3.0),
             texture_phase_m: Vec3::new(0.5, 1.5, 2.5),
@@ -1290,4 +1291,131 @@ fn draw_writes_albedo_and_normal_to_the_gbuffer() {
     assert_eq!(n[3] & 0x7c00, 0, "w 0 up to a denormal: {n:?}");
     assert_eq!(n[..3], [0, 0, 0x4880], "+Z normal of a 1 m voxel: {n:?}");
     assert_eq!(half(texel(&normal, 4, 8)), [0, 0, 0, 0]);
+}
+
+const FADE_BEGIN: &str = "// BEGIN S (M4.8)\n// Level change crossfade";
+const FADE_END: &str = "// END S";
+
+/// The crossfade's constants and `lod_fade_keeps`, cut from the shipped shader text.
+fn fade_wgsl() -> &'static str {
+    let begin = TERRAIN_WGSL.find(FADE_BEGIN).expect("BEGIN S marker");
+    let end = begin + TERRAIN_WGSL[begin..].find(FADE_END).expect("END S marker");
+    &TERRAIN_WGSL[begin..end]
+}
+
+const FADE_KERNEL: &str = r#"
+@group(0) @binding(0) var<storage, read> flags: array<u32>;
+@group(0) @binding(1) var<storage, read_write> kept: array<u32>;
+
+// One invocation per (flags, pixel) pair: 16 pixels of the 4x4 pattern per flags value.
+@compute @workgroup_size(16)
+fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let pixel = vec2<f32>(f32(lane % 4u) + 0.5 + 8.0, f32(lane / 4u) + 0.5 + 4.0);
+    kept[group.x * 16u + lane] = select(0u, 1u, lod_fade_keeps(pixel, flags[group.x]));
+}
+"#;
+
+/// The two sides of a level change crossfade (M4.8 S) keep complementary pixels at every
+/// coverage, so no pixel shows both meshes or neither (rule 6), the incoming share follows the
+/// coverage, and a chunk outside a crossfade keeps every pixel.
+#[test]
+fn crossfade_sides_cover_every_pixel_exactly_once() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no GPU adapter available, skipping the crossfade test");
+        return;
+    };
+    let coverages: Vec<u8> = (0..=255).step_by(5).chain([255]).collect();
+    let mut cases = vec![FLAG_VISIBLE];
+    for &c in &coverages {
+        cases.push(FLAG_VISIBLE | super::fade_flags(ChunkFade::In(c)));
+        cases.push(FLAG_VISIBLE | super::fade_flags(ChunkFade::Out(c)));
+    }
+    let source = format!("{}\n{}", fade_wgsl(), FADE_KERNEL);
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("crossfade"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("crossfade"),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    if let Some(error) = pollster::block_on(scope.pop()) {
+        panic!("crossfade kernel: {error}");
+    }
+    let input = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("crossfade flags"),
+        size: (cases.len() * 4) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&input, 0, bytemuck::cast_slice(&cases));
+    let output_bytes = (cases.len() * 16 * 4) as u64;
+    let output = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("crossfade kept"),
+        size: output_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let copy = readback_buffer(&device, output_bytes);
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("crossfade"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: input.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: output.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("crossfade"),
+    });
+    {
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("crossfade"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(cases.len() as u32, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &copy, 0, output_bytes);
+    queue.submit([encoder.finish()]);
+    let kept: Vec<u32> = bytemuck::cast_slice(&read_buffer(&device, &copy)).to_vec();
+    let pixels = |case: usize| &kept[case * 16..case * 16 + 16];
+    assert!(pixels(0).iter().all(|&k| k == 1), "no crossfade keeps all");
+    let mut previous_in = 0;
+    for (i, &c) in coverages.iter().enumerate() {
+        let (inc, out) = (pixels(1 + 2 * i), pixels(2 + 2 * i));
+        for p in 0..16 {
+            assert_eq!(inc[p] + out[p], 1, "coverage {c} pixel {p}");
+        }
+        let kept_in: u32 = inc.iter().sum();
+        let expected = f64::from(c) / 255.0 * 16.0;
+        assert!(
+            (f64::from(kept_in) - expected).abs() <= 1.0,
+            "coverage {c}: {kept_in} of 16 incoming"
+        );
+        assert!(kept_in >= previous_in, "the incoming share never shrinks");
+        previous_in = kept_in;
+    }
+    assert_eq!(
+        pixels(1).iter().sum::<u32>(),
+        0,
+        "coverage 0 is all outgoing"
+    );
+    assert_eq!(
+        pixels(cases.len() - 2).iter().sum::<u32>(),
+        16,
+        "coverage 255 is all incoming"
+    );
 }

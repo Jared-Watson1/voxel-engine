@@ -99,10 +99,12 @@ pub(crate) struct CullView {
     pub planes: ViewPlanes,
     /// x: 1 when the horizon test applies (the main view), 0 for a shadow cascade. y and z: only
     /// the slots `s` with `s % y == z` are culled when y is above 1, a part of the far
-    /// cascade's back layer (D37); every slot with y 0 or 1. w: 0.
+    /// cascade's back layer (D37); every slot with y 0 or 1. w: for the main view
+    /// [`FADE_VIEW`], the slot of its crossfade list (M4.8 S), else 0.
     pub flags: [u32; 4],
     /// x: the view's slot, which picks its counters and visible list. y: first index of its
-    /// region of the compacted buffer. z: indices the region holds. w: 0. Written by
+    /// region of the compacted buffer. z: indices the region holds. w: for the main view the
+    /// length of the crossfade list after its region, else 0. Written by
     /// [`CullPass::write_view`].
     pub region: [u32; 4],
 }
@@ -154,6 +156,14 @@ const _: () = assert!(CULL_VIEW_STRIDE >= size_of::<CullView>() as u64);
 pub(crate) const CULL_VIEWS: u64 = 1 + vx_core::shadow::MAX_CASCADES as u64;
 /// Slot of the main view.
 pub(crate) const MAIN_VIEW: u32 = 0;
+/// The view slot of the main view's chunks in a level change crossfade (M4.8 S): culled with the
+/// main view into their own list at the end of its region, drawn with the discarding pipeline.
+pub(crate) const FADE_VIEW: u32 = CULL_VIEWS as u32;
+/// View slots: the cull views and the crossfade's list.
+const CULL_SLOTS: u64 = CULL_VIEWS + 1;
+/// Share of the main view's region kept for the crossfade's list; a chunk that does not fit
+/// draws in the main list without its dither.
+const FADE_REGION_DIVISOR: u32 = 8;
 
 /// Frustum planes as (normal, distance) with the inside positive, extracted from the clip matrix
 /// (Gribb and Hartmann 2001, "Fast Extraction of Viewing Frustum Planes from the World-View-
@@ -486,7 +496,7 @@ impl CullPass {
 
         let counters = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("terrain counters"),
-            size: CULL_VIEWS * size_of::<Counters>() as u64,
+            size: CULL_SLOTS * size_of::<Counters>() as u64,
             usage: wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
@@ -495,7 +505,7 @@ impl CullPass {
         });
         let visible = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("terrain visible lists"),
-            size: CULL_VIEWS * (MAX_SLOTS * size_of::<VisibleEntry>()) as u64,
+            size: CULL_SLOTS * (MAX_SLOTS * size_of::<VisibleEntry>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
@@ -512,7 +522,7 @@ impl CullPass {
         });
         let views = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("terrain cull views"),
-            size: CULL_VIEWS * CULL_VIEW_STRIDE,
+            size: CULL_SLOTS * CULL_VIEW_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -586,11 +596,14 @@ impl CullPass {
     /// shadow cascade after it) with the slot's region of the compacted buffer; lands before the
     /// frame's commands.
     pub(crate) fn write_view(&self, queue: &wgpu::Queue, index: u32, view: &CullView) {
-        debug_assert!(u64::from(index) < CULL_VIEWS);
-        let view = CullView {
+        debug_assert!(u64::from(index) < CULL_SLOTS);
+        let mut view = CullView {
             region: self.region(index),
             ..*view
         };
+        if index == MAIN_VIEW {
+            view.flags[3] = FADE_VIEW;
+        }
         queue.write_buffer(
             &self.views,
             u64::from(index) * CULL_VIEW_STRIDE,
@@ -598,11 +611,17 @@ impl CullPass {
         );
     }
 
-    /// The region of the compacted buffer of view slot `index`: the whole buffer for the main
-    /// view, one of `CULL_VIEWS - 1` equal parts for a cascade, in whole triangles.
+    /// The region of the compacted buffer of view slot `index`, in whole triangles: for the
+    /// main view the whole buffer less the crossfade's list at its end (`w` that list's length),
+    /// one of `CULL_VIEWS - 1` equal parts for a cascade.
     pub(crate) fn region(&self, index: u32) -> [u32; 4] {
+        let fade = self.compacted_indices / FADE_REGION_DIVISOR / 3 * 3;
+        let main = (self.compacted_indices - fade) / 3 * 3;
         if index == MAIN_VIEW {
-            return [index, 0, self.compacted_indices / 3 * 3, 0];
+            return [index, 0, main, fade];
+        }
+        if index == FADE_VIEW {
+            return [index, main, fade, 0];
         }
         let part = self.compacted_indices / (CULL_VIEWS as u32 - 1) / 3 * 3;
         [index, (index - 1) * part, part, 0]
@@ -687,6 +706,15 @@ impl CullPass {
             timestamp_writes: None,
         });
         pass.set_bind_group(0, &self.shared_bind_group, &[]);
+        // The main view's cull also fills the crossfade's list, which starts empty with it.
+        let mut compacts = views.to_vec();
+        if views.contains(&MAIN_VIEW) {
+            compacts.push(FADE_VIEW);
+            let offset = (u64::from(FADE_VIEW) * CULL_VIEW_STRIDE) as u32;
+            pass.set_bind_group(1, &self.counters_bind_group, &[offset]);
+            pass.set_pipeline(&self.reset_pipeline);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
         for &view in views {
             debug_assert!(u64::from(view) < CULL_VIEWS);
             let offset = (u64::from(view) * CULL_VIEW_STRIDE) as u32;
@@ -698,7 +726,7 @@ impl CullPass {
         }
         pass.set_pipeline(&self.compact_pipeline);
         pass.set_bind_group(2, &self.compact_bind_group, &[]);
-        for &view in views {
+        for &view in &compacts {
             let offset = (u64::from(view) * CULL_VIEW_STRIDE) as u32;
             pass.set_bind_group(1, &self.view_bind_group, &[offset]);
             pass.dispatch_workgroups_indirect(
@@ -730,7 +758,7 @@ impl CullPass {
         let per_view = size_of::<Counters>()
             + MAX_SLOTS * size_of::<VisibleEntry>()
             + CULL_VIEW_STRIDE as usize;
-        CULL_VIEWS as usize * per_view + READBACK_RING * size_of::<Counters>()
+        CULL_SLOTS as usize * per_view + READBACK_RING * size_of::<Counters>()
     }
 
     pub(crate) fn cull_stats(&self, frame_now: u64) -> Option<CullStats> {
