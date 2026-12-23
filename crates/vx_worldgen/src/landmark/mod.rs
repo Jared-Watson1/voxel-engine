@@ -64,12 +64,14 @@
 pub mod arch;
 pub mod canyon;
 pub mod crater;
+pub mod falls;
 pub mod glacial;
 pub mod karst;
 pub(crate) mod lakes;
 pub mod mesa;
 pub mod monolith;
 pub(crate) mod profile;
+pub mod seacliff;
 pub mod volcano;
 
 use std::collections::BTreeSet;
@@ -170,8 +172,30 @@ impl LandmarkKind {
             Self::Arch => Some(&arch::Arch),
             Self::Volcano => Some(&volcano::Volcano),
             Self::Crater => Some(&crater::Crater),
+            Self::Falls => Some(&falls::Falls),
+            Self::SeaCliff => Some(&seacliff::SeaCliff),
             _ => None,
         }
+    }
+}
+
+/// A line of recipe specific detail for the tools (R3: falls and sea cliffs), `None` for kinds
+/// without one.
+pub fn detail(lm: &Landmark) -> Option<String> {
+    match lm.kind {
+        LandmarkKind::Falls => Some(falls::describe(lm)),
+        LandmarkKind::SeaCliff => Some(seacliff::describe(lm)),
+        _ => None,
+    }
+}
+
+/// A place to stand and a point to look at for a screenshot of the landmark (unit directions),
+/// for the tools; `None` for kinds without one.
+pub fn viewpoint(lm: &Landmark, radius_m: f64) -> Option<(DVec3, DVec3)> {
+    match lm.kind {
+        LandmarkKind::Falls => Some(falls::viewpoint(lm, radius_m)),
+        LandmarkKind::SeaCliff => Some(seacliff::viewpoint(lm, radius_m)),
+        _ => None,
     }
 }
 
@@ -496,6 +520,7 @@ pub struct AtlasView<'a> {
     pub(crate) hardness: &'a [f64],
     pub(crate) events: &'a Events,
     pub(crate) hydro: Option<ViewHydro<'a>>,
+    pub(crate) rivers: &'a [crate::atlas::River],
 }
 
 impl AtlasView<'_> {
@@ -657,6 +682,12 @@ impl AtlasView<'_> {
     /// surface the atlas rivers take their level from); `None` in the pre hydrology stage.
     pub fn river_level_m(&self, v: usize) -> Option<f64> {
         self.hydro.as_ref().map(|h| h.fill[v])
+    }
+
+    /// The traced rivers with their discharge and hydraulic geometry (the atlas's
+    /// [`crate::PlanetAtlas::rivers`], same indices); empty in the pre hydrology stage.
+    pub fn rivers(&self) -> &[crate::atlas::River] {
+        self.rivers
     }
 
     /// Annual mean temperature (Celsius) and moisture (0 to 1) at `v`; `None` in the pre

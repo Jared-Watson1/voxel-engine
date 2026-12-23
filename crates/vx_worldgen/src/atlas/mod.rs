@@ -61,6 +61,8 @@ pub(crate) use pyramid::{FaceGrids, RiverCells, river_cells};
 /// lakes stand at their water balance.
 /// Version 7 also holds the glacial and karst recipes, their tarns, cenotes and fjords in the
 /// water level channel, and river levels following lowered floors.
+/// Version 7 also gives the post hydrology recipes the final river widths, for the falls and
+/// sea cliff landmarks.
 pub const ATLAS_VERSION: u32 = 7;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of

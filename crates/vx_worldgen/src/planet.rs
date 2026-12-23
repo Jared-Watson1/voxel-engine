@@ -22,8 +22,10 @@ use crate::cubemap::{
 use crate::erosion_filter::{ErosionFilter, FadeInputs, FilterInput};
 use crate::height::{HeightNoise, MAX_GUIDE_OCTAVES, ShapeWeights};
 use crate::hydro::{ReachClass, RiverSample};
+use crate::landmark::Landmark;
+use crate::landmark::falls::{self, FallsIndex};
 use crate::rivers::{
-    BANK_SHARE, Centreline, FREEBOARD_M, MAX_PIECES, RiverShape, centreline_at_phase,
+    BANK_SHARE, Centreline, FREEBOARD_M, MAX_PIECES, RiverShape, centreline_with_falls,
     channel_centre_offset_m, controls, river_phases, speed_at,
 };
 use crate::simplex::LANES;
@@ -101,6 +103,10 @@ const NODE_SEGMENTS: usize = 8;
 
 /// Depth of cut in metres over which another segment's fill gives way at a node (D52).
 const FILL_YIELD_M: f64 = 1.0;
+
+/// Height over the river's bed the carve's target takes under a fall's free arc, more than any
+/// ground stands above it, metres.
+const OPEN_FALL_M: f64 = 1.0e5;
 
 /// Width of a river's bank zone beyond the waterline in half widths of the channel (D57): the
 /// ground the bank materials (a point bar's sand, a riffle's gravel bars) cover.
@@ -224,6 +230,8 @@ pub struct PlanetSampler {
     bridged_max_m: f64,
     /// Landmarks with a signed distance term (D68), in id order.
     sdf_landmarks: Vec<u32>,
+    /// Escarpment falls by the river segment they sit on (D68).
+    falls: FallsIndex,
 }
 
 /// River constants of one level.
@@ -1184,7 +1192,13 @@ impl PlanetSampler {
             river_falls,
             bridged_max_m,
             sdf_landmarks: Self::sdf_landmark_ids(&atlas_for_sdf),
+            falls: FallsIndex::of(&atlas_for_sdf),
         }
+    }
+
+    /// The escarpment fall on segment `from` of river `river`, if any (D68).
+    pub(crate) fn falls_on(&self, river: u32, from: u32) -> Option<Landmark> {
+        self.falls.get(river, from)
     }
 
     /// The river shape parameters and seeds the carve and the corridors share (D50).
@@ -1803,7 +1817,11 @@ impl PlanetSampler {
         let (a, b) = (points[s.from as usize], points[s.from as usize + 1]);
         let falls = self.river_falls[s.river as usize][s.from as usize];
         let bound = |p: &RiverPoint| self.river_shape.depth_bound_m(f64::from(p.depth_m), falls);
-        let floor = (f64::from(a.level_m) - bound(&a)).min(f64::from(b.level_m) - bound(&b));
+        let mut floor = (f64::from(a.level_m) - bound(&a)).min(f64::from(b.level_m) - bound(&b));
+        if let Some(lm) = self.falls_on(s.river, s.from) {
+            // A fall spanning several segments lowers the level of the upper ones to its pools.
+            floor = floor.min(falls::lowest_level_m(&lm) - bound(&a).max(bound(&b)));
+        }
         (floor, bound(&a).max(bound(&b)))
     }
 
@@ -2673,7 +2691,13 @@ impl PlanetSampler {
         }
         drop(read);
         let phase0 = self.river_phases[s.river as usize][from];
-        let line = Arc::new(centreline_at_phase(points, from, phase0, &self.river_shape));
+        let line = Arc::new(centreline_with_falls(
+            points,
+            from,
+            phase0,
+            &self.river_shape,
+            self.falls_on(s.river, s.from),
+        ));
         let mut write = self.lines.write().unwrap_or_else(|e| e.into_inner());
         if write.len() >= SHARED_CENTRELINES {
             write.clear();
@@ -2759,7 +2783,10 @@ impl PlanetSampler {
             let (level_a, level_b) = (f64::from(a.level_m), f64::from(b.level_m));
             let bounds = SegmentBounds {
                 river: s.river,
-                level_lo_m: level_a.min(level_b) - (level_a - level_b).abs(),
+                level_lo_m: (level_a.min(level_b) - (level_a - level_b).abs()).min(
+                    self.falls_on(s.river, s.from)
+                        .map_or(f64::MAX, |lm| falls::lowest_level_m(&lm)),
+                ),
                 valley_half_m,
                 shift_m: BANK_SHARE * 0.5 * widest * shape.width_gain_max(),
                 cap_m: shape
@@ -2852,11 +2879,13 @@ impl PlanetSampler {
         let mut count = 0;
         let mut overflow = false;
         let mut fade = 0.0f64;
+        let mut settled = 0.0f64;
         let shape = &self.river_shape;
         let spacing = lv.spacing_m;
         for segment in segments {
             if let Some(profile) = self.carve_profile(lv, segment, n, elevation_m, noise_m) {
                 fade = fade.max(profile.weight(shape, spacing, noise_m.abs()));
+                settled = settled.max(profile.settled);
                 if count < NODE_SEGMENTS {
                     kept[count] = profile;
                     count += 1;
@@ -2865,7 +2894,8 @@ impl PlanetSampler {
                 }
             }
         }
-        let h = elevation_m + noise_m * (1.0 - fade);
+        // Where a fall's height term already took the noise out, no river fades it again (D68).
+        let h = elevation_m + noise_m * (1.0 - fade * (1.0 - settled));
         if count == 0 {
             return (h, RiverCode::NONE);
         }
@@ -3001,13 +3031,25 @@ impl PlanetSampler {
         let edge = d.min(section.flat);
         let chord_level = segment.line.chord_level_m(n);
         let base = level + (chord_level - level) * smoothstep(beyond / band0.max(1e-9));
+        let (confine, settled) = segment.line.falls().map_or((0.0, 0.0), |lm| {
+            falls::confinement(lm, n.normalize(), self.radius_m)
+        });
+        // Under a fall's arc the river lies in the air over its wall: nothing is cut to it.
+        let open_m = if segment.line.falls().is_some() {
+            reach.fall * OPEN_FALL_M
+        } else {
+            0.0
+        };
         Some(Profile {
             beyond_m: beyond,
             band0_m: band0,
             flat_m: flat_n,
-            target: base + section.target(edge, channel),
+            target: base + section.target(edge, channel) + open_m,
             fill_target: base + section.fill(edge, channel, FREEBOARD_M),
-            cap: depth * (1.0 + BANK_SHARE * reach.bank.abs()),
+            // Under a fall's arc and in its plunge pool nothing is filled (D68).
+            cap: depth * (1.0 + BANK_SHARE * reach.bank.abs()) * (1.0 - reach.free_fall),
+            confine,
+            settled,
             across_m: z * a,
             half_width_m: a,
             floodplain_m: section.flat,
@@ -3826,6 +3868,12 @@ struct Profile {
     class: ReachClass,
     /// Index of the river in the atlas.
     river: u32,
+    /// Share in 0 to 1 by which an escarpment fall's rock confines the band beyond the
+    /// floodplain (D68): the band's weight falls by it.
+    confine: f64,
+    /// Share in 0 to 1 of an escarpment fall's gorge floor (D68), whose height term already
+    /// cancels the noise.
+    settled: f64,
 }
 
 impl Default for Profile {
@@ -3844,6 +3892,8 @@ impl Default for Profile {
             level_m: 0.0,
             class: ReachClass::Meandering,
             river: 0,
+            confine: 0.0,
+            settled: 0.0,
         }
     }
 }
@@ -3861,7 +3911,7 @@ impl Profile {
         if self.beyond_m <= 0.0 {
             strength
         } else {
-            strength * (1.0 - smoothstep(self.beyond_m / band.max(1e-9)))
+            strength * (1.0 - smoothstep(self.beyond_m / band.max(1e-9))) * (1.0 - self.confine)
         }
     }
 }

@@ -38,7 +38,7 @@ use crate::flora::far_canopy_mean_at;
 use crate::flora::scatter::{Rules as FloraRules, SiteInputs};
 use crate::ground::{ExposureInput, GroundMemo};
 use crate::planet::{land_biome, land_surface_material};
-use crate::rivers::centreline_at_phase;
+use crate::rivers::centreline_with_falls;
 use crate::rock::RockColumn;
 use crate::seed::splitmix64;
 use crate::textures::MaterialTextureSet;
@@ -581,7 +581,8 @@ fn river_stamps(sampler: &PlanetSampler, size: u32, r: usize, out: &mut Vec<Stam
     let points = &sampler.atlas().rivers()[r].points;
     for from in 0..points.len().saturating_sub(1) {
         let phase = sampler.river_phase(r as u32, from as u32);
-        let cl = centreline_at_phase(points, from, phase, shape);
+        let falls = sampler.falls_on(r as u32, from as u32);
+        let cl = centreline_with_falls(points, from, phase, shape, falls);
         let pieces = cl.pieces as f64;
         let chord_m = (points[from + 1].dir - points[from].dir).length() * radius_m;
         let widest = f64::from(points[from].width_m.max(points[from + 1].width_m));

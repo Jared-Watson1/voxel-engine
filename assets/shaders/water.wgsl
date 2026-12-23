@@ -637,6 +637,36 @@ fn river_foam(speed: f32, whitewater: f32, depth_m: f32, crest: f32) -> f32 {
     return smoothstep(1.0 - coverage, 1.3 - coverage, height) * min(4.0 * coverage, 1.0);
 }
 
+// BEGIN R3 (M4.8)
+// The falling sheet of an escarpment fall (D52, D68): white water in streaks drawn out along the
+// drop, moving down it: the ripple pattern stretched FALL_STRETCH times along the vertical, moved
+// down at FALL_SPEED_M_S.
+const FALL_STRETCH: f32 = 9.0;
+const FALL_SPEED_M_S: f32 = 14.0;
+// The stored speed (metres per second) over which a churning reach is a falling sheet, the
+// least foam cover of the sheet and the depth its look is that of at least.
+const FALL_SPEED_FROM: f32 = 6.0;
+const FALL_FOAM_LEAST: f32 = 0.62;
+const FALL_DEPTH_M: f32 = 0.6;
+
+// The unit normal of the sheet at `coord`, towards the camera, w the share in 0 to 1 by which it
+// is a falling sheet (0 on a level pool, 1 on a face steeper than about 60 degrees).
+fn fall_sheet(coord: vec2<i32>, ray: vec3<f32>, centre: vec3<f32>, up: vec3<f32>, speed: f32, whitewater: f32) -> vec4<f32> {
+    if whitewater < 0.9 || speed < FALL_SPEED_FROM {
+        return vec4<f32>(up, 0.0);
+    }
+    let n = cross(river_step(coord, vec2<i32>(1, 0), centre), river_step(coord, vec2<i32>(0, 1), centre));
+    let l = length(n);
+    if l <= 1.0e-12 {
+        return vec4<f32>(up, 0.0);
+    }
+    let s = n / l;
+    let steep = 1.0 - smoothstep(0.45, 0.75, abs(dot(s, up)));
+    return vec4<f32>(select(s, -s, dot(s, ray) > 0.0), steep);
+}
+
+// END R3
+
 struct WaterShade {
     // Radiance the surface sends towards the camera before the atmosphere in front of it: the
     // reflected sky, the sun glint, the water's own colour and the foam.
@@ -705,6 +735,20 @@ fn shade_water(coord: vec2<i32>, ray: vec3<f32>, hit: WaterHit, t_ground: f32, h
     }
     let sun = frame.sun_direction.xyz;
 
+    // BEGIN R3 (M4.8)
+    var fall = 0.0;
+    if hit.river {
+        let packed_speed = length(unpack4x8snorm(hit.attributes).xy);
+        let sheet = fall_sheet(coord, ray, hit.t * ray, radial,
+            packed_speed * packed_speed * RIVER_SPEED_RANGE_M_S,
+            f32((hit.attributes >> 24u) & 15u) / 15.0);
+        fall = sheet.w;
+        // Foam scatters the light of the whole sky, so the sheet is lit between its own face and
+        // the vertical.
+        up = normalize(mix(up, normalize(sheet.xyz + 0.8 * radial), fall));
+    }
+    // END R3
+
     // The wave normal first, before the light terms are live. A river's velocity is stored along
     // the camera's tangent axes; here it is laid back onto the tangent plane at the surface.
     let q = water.wave_origin.xyz + hit.t * ray;
@@ -719,7 +763,17 @@ fn shade_water(coord: vec2<i32>, ray: vec3<f32>, hit: WaterHit, t_ground: f32, h
         velocity -= up * dot(velocity, up);
         speed = length(velocity);
         whitewater = f32((hit.attributes >> 24u) & 15u) / 15.0;
-        wave = river_waves(q, velocity, whitewater, hit.t, cos_incidence);
+        // BEGIN R3 (M4.8)
+        // On a falling sheet the same ripples stretched along the drop and moving down it (one
+        // pattern lookup for both, so the lighting keeps its registers).
+        var q_flow = q;
+        var v_flow = velocity;
+        if fall > 0.5 {
+            q_flow = q - radial * (dot(q, radial) * (1.0 - 1.0 / FALL_STRETCH));
+            v_flow = radial * (-FALL_SPEED_M_S / FALL_STRETCH);
+        }
+        wave = river_waves(q_flow, v_flow, whitewater, hit.t, cos_incidence);
+        // END R3
     } else {
         wave = waves_at(q, hit.t, cos_incidence);
     }
@@ -740,6 +794,9 @@ fn shade_water(coord: vec2<i32>, ray: vec3<f32>, hit: WaterHit, t_ground: f32, h
         // sloping surface, which the levels miss where the ray climbs the reach.
         depth_m = select(max(hit.level - h_ground, 0.0), path * cos_incidence, hit.river);
     }
+    // BEGIN R3 (M4.8)
+    depth_m = mix(depth_m, max(depth_m, FALL_DEPTH_M), fall);
+    // END R3
     let v = -ray;
     let fresnel = schlick(dot(n, v));
     var reflected = reflect(ray, n);
@@ -771,6 +828,11 @@ fn shade_water(coord: vec2<i32>, ray: vec3<f32>, hit: WaterHit, t_ground: f32, h
     var foam = 0.0;
     if hit.river {
         foam = river_foam(speed, whitewater, depth_m, wave.w);
+        // BEGIN R3 (M4.8)
+        if fall > 0.0 {
+            foam = mix(foam, mix(FALL_FOAM_LEAST, 1.0, smoothstep(-0.7, 0.5, wave.w)), fall);
+        }
+        // END R3
     } else if foam_depth > 0.0 && depth_m < 1.5 * foam_depth {
         foam = 1.0 - smoothstep(0.4, 0.85, depth_m / foam_depth + 0.12 * wave.w);
     }

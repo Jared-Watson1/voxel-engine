@@ -897,6 +897,16 @@ fn print_geology(atlas: &PlanetAtlas, discovery: &Discovery) {
                 v[0], v[1], v[2], v[4], v[3], v[5], v[6], v[7], v[8], v[9], v[13]
             );
         }
+        if let Some(detail) = vx_worldgen::landmark::detail(l) {
+            println!("      {detail}");
+        }
+        if let Some((stand, target)) = vx_worldgen::landmark::viewpoint(l, atlas.radius_m()) {
+            let (lat, lon) = lat_lon(stand);
+            println!(
+                "      view: --latitude {lat:.5} --longitude {lon:.5} --heading {:.0}",
+                crate::scenic::heading_deg(stand, target)
+            );
+        }
     }
 }
 
