@@ -4003,7 +4003,11 @@ fn river_levels(
 /// `valley_reach_max_m` under four spacings bridges more (up to `bridged_max_m`). The channel's
 /// share keeps the depth term: the bed lies at most `depth_gain_max` times the atlas depth below
 /// the level. The strengths are piecewise linear in the width, so their differences peak at a
-/// kink or an end of the width range the variation spans.
+/// kink or an end of the width range the variation spans. Where two rivers carve at the finer
+/// level their cuts may join by the smooth minimum ([`ConfluenceCuts::extra_cut_m`]), which
+/// cuts at most `confluence_blend_m / 4` below the hard minimum at either level, so the gap
+/// grows by that much: the join's width follows the cuts and the height above the water, both
+/// of which move between the levels, and nothing tighter bounds it without the node's cuts.
 fn river_level(
     atlas: &PlanetAtlas,
     params: &PlanetParams,
@@ -4023,8 +4027,10 @@ fn river_level(
     };
     // A band that is not a whole valley at the coarse level bridges at most this.
     let uncapped = shape.side_slope / 1.5 * 2.0 * spacing_m;
+    let mut fine_carving = 0usize;
     for river in atlas.rivers() {
         let mut carves = false;
+        let mut fine_carves = false;
         let mut floor = f64::MAX;
         let mut deepest = 0.0f64;
         for (k, p) in river.points.iter().enumerate() {
@@ -4039,6 +4045,7 @@ fn river_level(
             floor = floor.min(f64::from(p.level_m) - bound);
             deepest = deepest.max(bound);
             if let Some(fine) = finer_spacing_m {
+                fine_carves |= carve_strength(2.0 * (valley_half + band_max), fine) > 0.0;
                 let (narrow, wide) = (width * (1.0 - shape.width_variation), width * width_gain);
                 let kinks = [2.0, 4.0]
                     .into_iter()
@@ -4069,6 +4076,10 @@ fn river_level(
             out.floor_m = out.floor_m.min(floor);
             out.depth_m = out.depth_m.max(deepest);
         }
+        fine_carving += usize::from(fine_carves);
+    }
+    if fine_carving >= 2 {
+        out.gap_m += 0.25 * shape.confluence_blend_m.max(0.0);
     }
     out
 }

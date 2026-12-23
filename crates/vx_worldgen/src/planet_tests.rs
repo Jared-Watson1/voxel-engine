@@ -3180,23 +3180,42 @@ fn confluences_join_by_a_smooth_minimum() {
 /// Around the confluence the full height at level `L` against level `L - 1` stays under
 /// `level_gap_m(L)` plus a quarter voxel (the rule of
 /// `level_heights_differ_by_less_than_the_level_gap`): the join's smooth minimum moves with the
-/// cuts it joins, and the noise both share cancels in their difference.
+/// cuts it joins, and the noise both share cancels in their difference. The join's own share
+/// (the height with the blend less the height with the hard minimum) differs between the levels
+/// by no more than what the blend adds to the estimate. At the default and the top of the
+/// range.
 #[test]
 fn the_confluence_keeps_the_level_gap() {
-    let (s, join) = confluence_sampler(TerrainParams::default().confluence_blend_m);
-    let dirs = grid_around(join, s.radius_m(), 40, 15.0);
-    for level in 1..=6u8 {
-        let gap = s.level_gap_m(level);
-        let allowed = gap + 0.25 * s.base_voxel_size_m() * f64::from(1u32 << level);
-        let worst = dirs
-            .iter()
-            .map(|&d| (s.grid_height_m(level, d) - s.grid_height_m(level - 1, d)).abs())
-            .fold(0.0f64, f64::max);
-        println!("level {level}: worst {worst:.2} m, gap {gap:.2} m");
-        assert!(
-            worst < allowed,
-            "level {level}: {worst} m against {allowed} m"
-        );
+    let (hard, join) = confluence_sampler(0.0);
+    let dirs = grid_around(join, hard.radius_m(), 40, 15.0);
+    let top = *TerrainParams::CONFLUENCE_BLEND_RANGE_M.end();
+    for blend in [TerrainParams::default().confluence_blend_m, top] {
+        let (s, _) = confluence_sampler(blend);
+        for level in 1..=6u8 {
+            let gap = s.level_gap_m(level);
+            let allowed = gap + 0.25 * s.base_voxel_size_m() * f64::from(1u32 << level);
+            let worst = dirs
+                .iter()
+                .map(|&d| (s.grid_height_m(level, d) - s.grid_height_m(level - 1, d)).abs())
+                .fold(0.0f64, f64::max);
+            let join_share = |l: u8, d: DVec3| s.grid_height_m(l, d) - hard.grid_height_m(l, d);
+            let join_worst = dirs
+                .iter()
+                .map(|&d| (join_share(level, d) - join_share(level - 1, d)).abs())
+                .fold(0.0f64, f64::max);
+            let join_gap = gap - hard.level_gap_m(level);
+            println!(
+                "blend {blend} level {level}: worst {worst:.2} m, gap {gap:.2} m, join {join_worst:.2} m against {join_gap:.2} m"
+            );
+            assert!(
+                worst < allowed,
+                "blend {blend} level {level}: {worst} m against {allowed} m"
+            );
+            assert!(
+                join_worst <= join_gap + 1e-9,
+                "blend {blend} level {level}: the join moves {join_worst} m, the estimate {join_gap} m"
+            );
+        }
     }
 }
 
