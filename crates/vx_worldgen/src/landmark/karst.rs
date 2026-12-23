@@ -581,11 +581,12 @@ impl Recipe for Karst {
             let open = smoothstep(0.9, 1.6, nearest);
             surface -= 0.25 * f.height * f.cones * f.towers * open * inner;
         }
+        // In the wet style every depression ends on the sediment at the water table, so the
+        // cenotes alone hold open water; on dry limestone the table lies deep.
+        let fill = if f.cenote > 0.0 { 1.0 } else { f.wet };
+        let dry = f.water_table + DRY_ABOVE_TABLE_M;
+        surface += (dry - surface).max(0.0) * inner * fill;
         if f.cenote > 0.0 {
-            // Every depression ends on the sediment at the water table, so the cenotes alone
-            // hold open water.
-            let dry = f.water_table + DRY_ABOVE_TABLE_M;
-            surface += (dry - surface).max(0.0) * inner;
             for c in f.cenotes(lm).into_iter().flatten() {
                 let r = (p - c).length() / f.cenote;
                 // No hill stands on a cenote.
@@ -644,6 +645,11 @@ impl Recipe for Karst {
             })
         {
             return Some(Material::ROCK);
+        }
+        // Soil gathers on the floors of the wet dolines: green, not the beach the low ground
+        // near a water level would get.
+        if f.wet > 0.5 && q.slope < 0.6 && q.at.ground_m < f.plain - 2.0 {
+            return Some(Material::GRASS);
         }
         None
     }

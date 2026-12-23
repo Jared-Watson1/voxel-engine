@@ -892,8 +892,8 @@ impl PlanetAtlas {
                 out[k] = body.allowance_m as f32;
                 let share = (body.reach_m / spacing_m).clamp(0.05, 1.0);
                 let outside = -(body.allowance_m * (1.0 - share) / share) as f32;
-                for nj in (j as i32 - 1).max(0)..=(j as i32 + 1).min(n) {
-                    for ni in (i as i32 - 1).max(0)..=(i as i32 + 1).min(n) {
+                for nj in (j - 1).max(0)..=(j + 1).min(n) {
+                    for ni in (i - 1).max(0)..=(i + 1).min(n) {
                         if wet(face, ni, nj).is_none() {
                             let k = usize::from(face) * side * side + nj as usize * side;
                             out[k + ni as usize] = outside;
