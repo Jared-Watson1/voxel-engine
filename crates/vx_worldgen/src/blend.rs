@@ -580,6 +580,7 @@ impl PlanetSampler {
         let crest_levels = [key.level, fine_level].map(|l| self.crest_level(l));
         let river_levels = [key.level, fine_level].map(PlanetSampler::river_grid_level);
         let levels = [key.level, fine_level];
+        let spacings_m = levels.map(|l| self.base_voxel_size_m() * f64::from(1u32 << l));
         let mut crest_grids: [Option<CrestGrid>; 2] = [None, None];
         let mut river_grids: [Option<RiverGrid>; 2] = [None, None];
         let unit_m = self.base_voxel_size_m() / UNITS_PER_VOXEL as f64;
@@ -692,22 +693,26 @@ impl PlanetSampler {
                 stats.changed += 1;
             }
             // The far canopy (D59): the tree cover the scatter accepts against, for the terrain
-            // pass to draw beyond the trees' range.
+            // pass to draw beyond the trees' range, band limited by the vertex spacing of the
+            // level the vertex belongs to (a transition vertex the finer one's, rule 6).
             let slope = if normal_up > 1.0e-6 {
                 (1.0 - normal_up * normal_up).max(0.0).sqrt() / normal_up
             } else {
                 f64::MAX
             };
-            let canopy = flora.canopy(&flora.site_from(SiteInputs {
-                p,
-                slope,
-                altitude_m,
-                temperature_c,
-                lift_c,
-                climate_moisture: site.moisture,
-                moisture,
-                water_m: water,
-            }));
+            let canopy = flora.canopy(
+                &flora.site_from(SiteInputs {
+                    p,
+                    slope,
+                    altitude_m,
+                    temperature_c,
+                    lift_c,
+                    climate_moisture: site.moisture,
+                    moisture,
+                    water_m: water,
+                }),
+                spacings_m[fine],
+            );
             *v = v
                 .with_ground_tint(quantise_moisture(moisture), warmth_class(temperature_c))
                 .with_canopy((canopy * f64::from(MAX_CANOPY)).round() as u8);

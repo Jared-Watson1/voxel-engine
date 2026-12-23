@@ -342,8 +342,9 @@ impl Rules {
 
     /// Acceptance probability of a tree, and of a cactus where the ground is desert sand: the
     /// stand field's density (D71).
+    #[cfg(test)]
     pub(crate) fn tree_density(&self, site: &Site) -> f64 {
-        cover_at(site.p.normalize_or(DVec3::Y), site, self).density
+        cover_at(site.p.normalize_or(DVec3::Y), site, self, 0.0).density
     }
 
     fn boulder_density(&self, site: &Site) -> f64 {
@@ -396,13 +397,16 @@ impl Rules {
     }
 
     /// The far canopy cover at a site (D59): the tree density over its largest value, so a
-    /// closed forest is 1, for the terrain pass beyond the trees' draw distance.
-    pub(crate) fn canopy(&self, site: &Site) -> f64 {
+    /// closed forest is 1, for the terrain pass beyond the trees' draw distance. `spacing_m` is
+    /// the distance between the mesh vertices the value is drawn from: the stand field's detail
+    /// finer than the vertices can carry fades to its mean (rule 6).
+    pub(crate) fn canopy(&self, site: &Site, spacing_m: f64) -> f64 {
         if !matches!(site.ground, Ground::Grass(_)) {
             return 0.0;
         }
         let cover = self.params.cover.max(1e-9);
-        (self.tree_density(site) / (CLOSED * cover)).clamp(0.0, 1.0)
+        let density = cover_at(site.p.normalize_or(DVec3::Y), site, self, spacing_m).density;
+        (density / (CLOSED * cover)).clamp(0.0, 1.0)
     }
 }
 
@@ -915,8 +919,8 @@ impl Scatter<'_> {
                 f64::from(s.density)
             }
             Layer::Boulder => rules.boulder_density(&site),
-            Layer::Shrub => rules.shrub_density(&site, cover_at(c.dir, &site, rules).edge),
-            Layer::Ground => rules.ground_density(&site, cover_at(c.dir, &site, rules).canopy),
+            Layer::Shrub => rules.shrub_density(&site, cover_at(c.dir, &site, rules, 0.0).edge),
+            Layer::Ground => rules.ground_density(&site, cover_at(c.dir, &site, rules, 0.0).canopy),
         };
         if roll >= density {
             return None;

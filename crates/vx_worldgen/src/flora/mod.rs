@@ -200,7 +200,7 @@ impl Flora {
             [Species::Conifer, Species::Broadleaf, Species::Acacia][stand::species_of(&stand, 0.5)]
         };
         FloraSite {
-            tree_cover: rules.canopy(&site),
+            tree_cover: rules.canopy(&site, 0.0),
             tree,
             stand_age: f64::from(stand.age),
             ground: match site.ground {

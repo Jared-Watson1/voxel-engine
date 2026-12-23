@@ -436,7 +436,7 @@ fn the_canopy_follows_the_tree_density_and_is_shared_on_chunk_faces() {
     let d = forest();
     let p = d * (s.radius_m() + s.height_m(d));
     let site = rules.site(s, p, 0.0, Some(d), &mut memo);
-    assert!(rules.canopy(&site) > 0.5);
+    assert!(rules.canopy(&site, 0.0) > 0.5);
     // The blend writes it into the mesh (the seam tests of the blend compare it across faces).
     for level in [0u8, 3] {
         let key = ChunkKey::containing_at(WorldPos::body_fixed(p), level, &config());
@@ -1105,4 +1105,132 @@ fn stands_never_place_trees_on_rock_water_or_snow() {
     eprintln!("{mismatched} of {checked} trees on rock, snow or ice");
     assert!(checked > 50, "only {checked} trees");
     assert!(mismatched * 200 <= checked, "{mismatched} of {checked}");
+}
+
+/// The far canopy a level's mesh draws at `d`: the quantised canopy of the four vertices of the
+/// level's lattice around `d` (spacing `spacing_m` on the dominant face plane, the shape of the
+/// voxel grid), interpolated as the rasteriser does. `site` is held fixed so only the stand
+/// field moves; `filter_m` is the spacing the canopy is band limited for (0 unfiltered).
+fn drawn_canopy(
+    rules: &Rules,
+    site: &Site,
+    d: DVec3,
+    radius_m: f64,
+    spacing_m: f64,
+    filter_m: f64,
+) -> f64 {
+    let q = d * radius_m;
+    let a = q.abs().max_position();
+    let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+    let (u, v) = (q[b] / spacing_m, q[c] / spacing_m);
+    let (u0, v0) = (u.floor(), v.floor());
+    let (fu, fv) = (u - u0, v - v0);
+    let at = |du: f64, dv: f64| {
+        let mut n = q;
+        n[b] = (u0 + du) * spacing_m;
+        n[c] = (v0 + dv) * spacing_m;
+        let mut s = *site;
+        s.p = n.normalize() * radius_m;
+        (rules.canopy(&s, filter_m) * f64::from(vx_core::mesh::MAX_CANOPY)).round()
+    };
+    let (c00, c10, c01, c11) = (at(0.0, 0.0), at(1.0, 0.0), at(0.0, 1.0), at(1.0, 1.0));
+    let bottom = c00 + (c10 - c00) * fu;
+    let top = c01 + (c11 - c01) * fu;
+    bottom + (top - bottom) * fv
+}
+
+/// Rule 6 for the far canopy (D59, D71) over a forest's mosaic of groves, clearings and edges
+/// at levels 0 to 8 (vertices 1 to 256 m apart; the terrain pass draws the canopy beyond 1 km,
+/// on levels 3 to 8 and coarser): every level draws the same mean cover as level 0 within half
+/// a canopy step, so nothing pops as a whole when a chunk changes level, and what a level draws
+/// at a place follows the mean of the full detail field over the level's filter footprint (four
+/// vertex spacings, the shortest wavelength the band limit keeps) within 2.5 steps on average
+/// and better than the unfiltered field from level 5 on, over 800 places in a 30 km square around
+/// a forest at the defaults. Unfiltered, the 50 to 400 m octaves of the grove and
+/// stand fields are point sampled 32 to 256 m apart, and each level draws different groves.
+#[test]
+fn the_far_canopy_is_continuous_across_levels() {
+    let s = sampler();
+    let rules = Rules::new(s, flora().params());
+    let mut memo = crate::ground::GroundMemo::new();
+    let base = forest();
+    let r = s.radius_m();
+    let site = rules.site(s, base * (r + s.height_m(base)), 0.0, Some(base), &mut memo);
+    let east = DVec3::Y.cross(base).normalize();
+    let north = base.cross(east);
+    let points: Vec<DVec3> = (0..800u64)
+        .map(|k| {
+            let h = splitmix64(k ^ 0xCA90);
+            let unit = |x: u64| (x & 0xFFFF) as f64 / 65_535.0 * 2.0 - 1.0;
+            (base + (east * unit(h) + north * unit(h >> 16)) * (15000.0 / r)).normalize()
+        })
+        .collect();
+    let max = f64::from(vx_core::mesh::MAX_CANOPY);
+    // The mean of the full detail field over a square of `width_m` around `d`.
+    let footprint = |d: DVec3, width_m: f64| {
+        let q = d * r;
+        let a = q.abs().max_position();
+        let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+        let n = 12;
+        let mut sum = 0.0;
+        for i in 0..n {
+            for j in 0..n {
+                let mut x = q;
+                x[b] += ((f64::from(i) + 0.5) / f64::from(n) - 0.5) * width_m;
+                x[c] += ((f64::from(j) + 0.5) / f64::from(n) - 0.5) * width_m;
+                let mut st = site;
+                st.p = x.normalize() * r;
+                sum += rules.canopy(&st, 0.0) * max;
+            }
+        }
+        sum / f64::from(n * n)
+    };
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let mut level0 = 0.0;
+    let mut covered = 0;
+    for level in 0..=8u8 {
+        let spacing = BASE_VOXEL_M * f64::from(1u32 << level);
+        let filtered: Vec<f64> = points
+            .iter()
+            .map(|&d| drawn_canopy(&rules, &site, d, r, spacing, spacing))
+            .collect();
+        let raw: Vec<f64> = points
+            .iter()
+            .map(|&d| drawn_canopy(&rules, &site, d, r, spacing, 0.0))
+            .collect();
+        let truth: Vec<f64> = points
+            .iter()
+            .map(|&d| footprint(d, 4.0 * spacing))
+            .collect();
+        let error = |v: &[f64]| {
+            let e: Vec<f64> = v.iter().zip(&truth).map(|(a, b)| (a - b).abs()).collect();
+            mean(&e)
+        };
+        let (m, e_filtered, e_raw) = (mean(&filtered), error(&filtered), error(&raw));
+        if level == 0 {
+            level0 = m;
+            covered = filtered.iter().filter(|&&c| c > 0.0).count();
+        }
+        eprintln!(
+            "level {level}: mean {m:.2} steps (level 0 {level0:.2}, unfiltered {:.2}), from the \
+             footprint mean {e_filtered:.2} steps filtered, {e_raw:.2} unfiltered",
+            mean(&raw)
+        );
+        assert!(
+            (m - level0).abs() < 0.5,
+            "level {level}: mean {m} against {level0}"
+        );
+        assert!(e_filtered < 2.5, "level {level}: {e_filtered}");
+        if level >= 5 {
+            assert!(
+                e_filtered < e_raw,
+                "level {level}: {e_filtered} against {e_raw}"
+            );
+        }
+    }
+    assert!(
+        covered > 50,
+        "{covered} of {} points under trees",
+        points.len()
+    );
 }

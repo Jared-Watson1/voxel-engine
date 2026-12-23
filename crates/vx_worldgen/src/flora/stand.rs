@@ -143,9 +143,108 @@ impl Cover {
     };
 }
 
+/// Standard deviation of [`value_noise`] and of [`fbm2`], measured over 400,000 samples.
+const VALUE_NOISE_SD: f64 = 0.369;
+const FBM2_SD: f64 = 0.275;
+/// Equal weight nodes of a unit normal distribution (the midpoint quantiles of eight bins,
+/// scaled to a unit variance): the band limited thresholds average over them.
+const NORMAL_NODES: [f64; 8] = [-1.663, -0.962, -0.530, -0.171, 0.171, 0.530, 0.962, 1.663];
+
+/// Weight of a noise octave of `wavelength_m` drawn from vertices `spacing_m` apart: 1 while
+/// the vertices resolve it, fading to 0 between a quarter and a half of the wavelength (as
+/// D49's octaves do), so a coarse level does not alias detail its vertices cannot carry.
+#[inline]
+fn octave_weight(wavelength_m: f64, spacing_m: f64) -> f64 {
+    1.0 - smoothstep(0.25 * wavelength_m, 0.5 * wavelength_m, spacing_m)
+}
+
+/// A noise field band limited for a vertex spacing: its value with the unresolved octaves
+/// faded to their mean, and the spread those octaves and the vertex footprint leave
+/// unresolved, both in the noise's units before the [`uniform`] map at `gain`.
+#[derive(Debug, Clone, Copy)]
+struct Banded {
+    n: f64,
+    sd: f64,
+    gain: f64,
+}
+
+impl Banded {
+    /// The band limited field from its value `n` with the octaves weighted, the variance the
+    /// weights took out (`removed`, so the expected cover keeps its mean), the field's own
+    /// standard deviation, and the vertex footprint over the shortest wavelength kept (the
+    /// field changes by about two standard deviations over a wavelength).
+    fn new(n: f64, removed: f64, field_sd: f64, footprint: f64, gain: f64) -> Self {
+        let footprint_sd = 2.0 * field_sd * footprint / 12f64.sqrt();
+        let sd = (field_sd * field_sd * removed + footprint_sd * footprint_sd)
+            .sqrt()
+            .min(field_sd);
+        Self { n, sd, gain }
+    }
+
+    /// `smoothstep(lo, hi, uniform(n, gain))`, averaged over a normal spread of the unresolved
+    /// detail where there is one: the expected value of the threshold over the detail the
+    /// vertex cannot carry, so a coarse level draws a partial cover where a finer one draws a
+    /// mosaic of covered and open ground. Bit identical to the unfiltered threshold without a
+    /// spread.
+    fn step(self, lo: f64, hi: f64) -> f64 {
+        if self.sd <= 0.0 {
+            return smoothstep(lo, hi, uniform(self.n, self.gain));
+        }
+        NORMAL_NODES
+            .iter()
+            .map(|z| smoothstep(lo, hi, uniform(self.n + self.sd * z, self.gain)))
+            .sum::<f64>()
+            / NORMAL_NODES.len() as f64
+    }
+}
+
+/// [`fbm2`] band limited for vertices `spacing_m` apart, read through [`uniform`] at
+/// [`UNIFORM_GAIN`].
+fn banded_fbm2(seed: u64, q: DVec3, wavelength_m: f64, spacing_m: f64) -> Banded {
+    if spacing_m <= 0.0 {
+        return Banded {
+            n: fbm2(seed, q, wavelength_m),
+            sd: 0.0,
+            gain: UNIFORM_GAIN,
+        };
+    }
+    let wa = octave_weight(wavelength_m, spacing_m);
+    let wb = octave_weight(0.5 * wavelength_m, spacing_m);
+    let a = if wa > 0.0 {
+        value_noise(seed, q / wavelength_m)
+    } else {
+        0.0
+    };
+    let b = if wb > 0.0 {
+        value_noise(
+            seed ^ 0x5bd1_e995,
+            q * (2.0 / wavelength_m) + DVec3::splat(17.3),
+        )
+    } else {
+        0.0
+    };
+    // The octaves hold 4/5 and 1/5 of the field's variance (amplitudes 2 and 1).
+    let removed = (4.0 * (1.0 - wa * wa) + (1.0 - wb * wb)) / 5.0;
+    let kept_m = if wb > 0.0 {
+        0.5 * wavelength_m
+    } else {
+        wavelength_m
+    };
+    Banded::new(
+        (a * wa * 2.0 + b * wb) / 3.0,
+        removed,
+        FBM2_SD,
+        spacing_m / kept_m,
+        UNIFORM_GAIN,
+    )
+}
+
 /// The cover of trees along the unit direction `dir` at `site`: the density the scatter accepts
-/// tree candidates against and the closed canopy the far terrain draws.
-pub(crate) fn cover_at(dir: DVec3, site: &Site, rules: &Rules) -> Cover {
+/// tree candidates against and the closed canopy the far terrain draws. `spacing_m` is the
+/// distance between the mesh vertices the far canopy is drawn from (0 for the scatter's full
+/// detail): the stand's groves, clearings and edges finer than the vertices can carry blend to
+/// their expected cover, so every level draws the same forests (rule 6).
+pub(crate) fn cover_at(dir: DVec3, site: &Site, rules: &Rules, spacing_m: f64) -> Cover {
     let params = rules.params();
     let cover = params.cover;
     match site.ground {
@@ -163,37 +262,71 @@ pub(crate) fn cover_at(dir: DVec3, site: &Site, rules: &Rules) -> Cover {
                     ..Cover::NONE
                 };
             }
-            let u = uniform(fbm2(seeds.stand, q, params.stand_scale_m), UNIFORM_GAIN);
+            let u = banded_fbm2(seeds.stand, q, params.stand_scale_m, spacing_m);
             let threshold = 1.0 - support * (1.0 - params.clearing_share);
-            let forest = smoothstep(threshold - EDGE_U, threshold + EDGE_U, u);
-            let interior = smoothstep(threshold + WOODLAND_U, threshold + CORE_U, u);
-            let grove = uniform(
-                fbm2(seeds.grove, q, GROVE_SCALE * params.stand_scale_m),
-                UNIFORM_GAIN,
+            let forest = u.step(threshold - EDGE_U, threshold + EDGE_U);
+            let interior = u.step(threshold + WOODLAND_U, threshold + CORE_U);
+            let grove = banded_fbm2(
+                seeds.grove,
+                q,
+                GROVE_SCALE * params.stand_scale_m,
+                spacing_m,
             );
-            let groves = smoothstep(0.6, 0.8, grove);
-            let d = uniform(
-                fbm2(seeds.disturbance, q, params.disturbance_scale_m),
-                UNIFORM_GAIN,
-            );
+            let groves = grove.step(0.6, 0.8);
+            let d = banded_fbm2(seeds.disturbance, q, params.disturbance_scale_m, spacing_m);
             let steep = smoothstep(0.45, 0.9, site.slope / rules.plant_slope());
             let slide = if steep > 0.0 {
-                let n = value_noise(seeds.slide, q / (SLIDE_SCALE * params.disturbance_scale_m));
-                steep * smoothstep(0.62, 0.75, uniform(n, 2.6))
+                let wavelength_m = SLIDE_SCALE * params.disturbance_scale_m;
+                let w = if spacing_m > 0.0 {
+                    octave_weight(wavelength_m, spacing_m)
+                } else {
+                    1.0
+                };
+                let n = if w > 0.0 {
+                    value_noise(seeds.slide, q / wavelength_m) * w
+                } else {
+                    0.0
+                };
+                let banded = if spacing_m > 0.0 {
+                    Banded::new(
+                        n,
+                        1.0 - w * w,
+                        VALUE_NOISE_SD,
+                        spacing_m / wavelength_m,
+                        2.6,
+                    )
+                } else {
+                    Banded {
+                        n,
+                        sd: 0.0,
+                        gain: 2.6,
+                    }
+                };
+                steep * banded.step(0.62, 0.75)
             } else {
                 0.0
             };
-            let recent =
-                smoothstep(1.0 - RECENT_SHARE - 0.01, 1.0 - RECENT_SHARE + 0.01, d).max(slide);
-            let young = smoothstep(1.0 - YOUNG_SHARE, 1.0 - RECENT_SHARE, d).max(slide);
-            let closed = interior.max(groves);
-            let canopy = forest * (OPEN_WOODLAND + (1.0 - OPEN_WOODLAND) * closed) * (1.0 - recent);
+            let recent = d
+                .step(1.0 - RECENT_SHARE - 0.01, 1.0 - RECENT_SHARE + 0.01)
+                .max(slide);
+            let young = d.step(1.0 - YOUNG_SHARE, 1.0 - RECENT_SHARE).max(slide);
+            // The canopy: open woodland across the forest, closed in its core and its groves.
+            // Band limited, the forest, its core and the groves are expected shares and the
+            // groves independent of the stand, so the core and the groves outside it add
+            // instead of taking the larger (the same where the shares are 0 or 1).
+            let canopy = if spacing_m > 0.0 {
+                let closed = interior + (forest - interior).max(0.0) * groves;
+                (OPEN_WOODLAND * forest + (1.0 - OPEN_WOODLAND) * closed) * (1.0 - recent)
+            } else {
+                let closed = interior.max(groves);
+                forest * (OPEN_WOODLAND + (1.0 - OPEN_WOODLAND) * closed) * (1.0 - recent)
+            };
             let lone = LONE
                 * smoothstep(0.02, 0.2, support)
                 * (1.0 - smoothstep(0.5, 0.9, support))
                 * (1.0 - forest);
-            let mantle = smoothstep(threshold - 0.12, threshold - EDGE_U, u)
-                * (1.0 - smoothstep(threshold, threshold + 2.0 * EDGE_U, u))
+            let mantle = u.step(threshold - 0.12, threshold - EDGE_U)
+                * (1.0 - u.step(threshold, threshold + 2.0 * EDGE_U))
                 * smoothstep(0.05, 0.3, support);
             Cover {
                 density: cover * (CLOSED * canopy + lone + savanna) * slope,
@@ -219,7 +352,7 @@ pub(crate) fn cover_at(dir: DVec3, site: &Site, rules: &Rules) -> Cover {
 /// mix and selector, the canopy and the edge. Pure (D5): the same for every chunk, level, thread
 /// and visit order.
 pub(crate) fn stand_at(dir: DVec3, site: &Site, rules: &Rules) -> Stand {
-    let c = cover_at(dir, site, rules);
+    let c = cover_at(dir, site, rules, 0.0);
     if c.density <= 0.0 && c.edge <= 0.0 && c.canopy <= 0.0 {
         return Stand::BARE;
     }
