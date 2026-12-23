@@ -248,6 +248,7 @@ fn viewpoint(
     let Some((_, stand, eye_h)) = best else {
         return String::new();
     };
+    let altitude_km = altitude_arg_km(eye_h, atlas.elevation_m(stand));
     let (lat, lon) = lat_lon(stand);
     let heading = heading_deg(stand, e.dir);
     let pitch = ((target_h - eye_h) / distance_m)
@@ -282,6 +283,12 @@ fn clear_sight(
     })
 }
 
+/// The `--altitude` argument for an eye `eye_h_m` above the sea level: the game measures it from
+/// the ground, which under an ocean is the sea floor.
+fn altitude_arg_km(eye_h_m: f64, ground_m: f64) -> f64 {
+    (eye_h_m - ground_m) / 1000.0
+}
+
 /// Distance of the far viewpoint: a share of the visibility, at least three footprints out, and
 /// never over the cap. A form wider than the cap is seen from its own flank, since the planet's
 /// curve and the air hide it from farther out.
@@ -293,6 +300,12 @@ fn far_distance_m(visibility_m: f64, footprint_m: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_viewpoint_over_the_sea_stays_above_the_water() {
+        assert!((altitude_arg_km(50.0, -3000.0) - 3.05).abs() < 1e-9);
+        assert!((altitude_arg_km(350.0, 300.0) - 0.05).abs() < 1e-9);
+    }
 
     #[test]
     fn far_view_of_a_form_wider_than_the_cap_stays_in_sight() {
