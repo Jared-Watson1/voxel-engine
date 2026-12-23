@@ -438,6 +438,12 @@ impl WallProfile {
         self.z[k - 1] + t * (self.z[k] - self.z[k - 1])
     }
 
+    /// Rise over run of the wall at height `z`.
+    pub(crate) fn slope_at(&self, z: f64) -> f64 {
+        let run = self.run_at(z + 0.5) - self.run_at(z - 0.5);
+        1.0 / run.max(1.0e-3)
+    }
+
     /// The height a wall reaches that starts at height `z0` and runs `r` metres away from its
     /// foot (`r` under 0 gives `z0`).
     pub(crate) fn climb(&self, z0: f64, r: f64) -> f64 {
@@ -448,7 +454,34 @@ impl WallProfile {
     }
 }
 
+/// Slope from which dry ground keeps no soil, so the strata of a soft band lie bare.
+const BARE_SLOPE: f64 = 0.35;
+/// Slope from which no climate keeps soil.
+const CLIFF_FACE_SLOPE: f64 = 0.9;
+/// Dryness (1 less the moisture) from which slopes lie bare.
+const BARE_DRYNESS: f64 = 0.45;
+
+/// The material of a wall at height `z` over the datum: bare rock (which the terrain pass
+/// colours by the band there) on every cliff, and in dry climates on the slopes of the soft bands
+/// too; `None` leaves benches and wet slopes to the ground of the climate. `slope` is the
+/// surface's, or 0 where the caller does not know it: then the profile's own.
+pub(crate) fn wall_material(
+    profile: &WallProfile,
+    z: f64,
+    slope: f64,
+    dryness: f64,
+) -> Option<vx_voxel::Material> {
+    let slope = if slope > 0.0 {
+        slope
+    } else {
+        profile.slope_at(z)
+    };
+    let bare = slope > CLIFF_FACE_SLOPE || (slope > BARE_SLOPE && dryness > BARE_DRYNESS);
+    bare.then_some(vx_voxel::Material::ROCK)
+}
+
 /// The band at height `z` above the datum.
+#[cfg(test)]
 pub(crate) fn band_at(bands: &[Band], z: f64) -> Option<Band> {
     let mut out = None;
     segments(bands, z - 1.0e-3, z, |_, _, k, _| out = Some(bands[k]));

@@ -33,7 +33,7 @@
 //! [`LandmarkParams::values`]: 0 the caprock top plane at the centre (metres above the sea
 //! level), 1 the height over the plain, 2 the block size (metres), 3 the retreat at the centre
 //! (metres), 4 its gradient across the field (metres per metre), 5 the direction of that
-//! gradient (radians from east), 6 the warp of the blocks (share of the block size), 7 and 8 the
+//! gradient (0 to 4 around the diamond from east through north), 6 the warp of the blocks (share of the block size), 7 and 8 the
 //! top plane's east and north gradients, 9 the crenulation of the cliffs (metres), 10 its
 //! wavelength (metres, from the joint spacing), 11 to 15 a bit stream
 //! ([`super::profile::BitWriter`]): the pillar flag, the block resistance jitter, the wall
@@ -53,8 +53,8 @@ use crate::seed::splitmix64;
 use crate::simplex::open_simplex_2s_3d;
 
 use super::profile::{
-    Band, BitReader, BitWriter, WallProfile, WallStyle, band_at, dequantise, hash_unit,
-    layered_column, quantise, read_bands, smooth01, write_bands, write_box_filtered,
+    Band, BitReader, BitWriter, WallProfile, WallStyle, dequantise, hash_unit, layered_column,
+    quantise, read_bands, smooth01, wall_material, write_bands, write_box_filtered,
 };
 use super::{
     AtlasView, ElevationGrid, Landmark, LandmarkKind, LandmarkParams, LandmarkSite, MaterialQuery,
@@ -197,14 +197,20 @@ fn build_form(lm: &Landmark) -> Form {
     // negative; the bench share is solved from the plain up, so the table starts there.
     let profile = WallProfile::new(&b.bands, &style, -height - 400.0, 50.0);
     let run_total = profile.run_at(0.0) - profile.run_at(-height);
-    let angle = f64::from(v[5]);
+    // The direction on the diamond |x| + |y| = 1, normalised (no trigonometry, D13).
+    let turn = f64::from(v[5]);
+    let (x, y) = if turn < 2.0 {
+        (1.0 - turn, 1.0 - (turn - 1.0).abs())
+    } else {
+        (turn - 3.0, (turn - 3.0).abs() - 1.0)
+    };
     Form {
         top0: f64::from(v[0]),
         height,
         block: f64::from(v[2]).max(10.0),
         retreat0: f64::from(v[3]),
         retreat_gradient: f64::from(v[4]),
-        axis: DVec2::new(angle.cos(), angle.sin()),
+        axis: DVec2::new(x, y).normalize_or(DVec2::X),
         warp: f64::from(v[6]),
         ge: f64::from(v[7]),
         gn: f64::from(v[8]),
@@ -588,7 +594,7 @@ impl Recipe for Mesa {
                 (0.0, 0.0)
             };
             let (ge, gn) = (ge.clamp(-0.02, 0.02), gn.clamp(-0.02, 0.02));
-            let angle = draw.range(0.0, std::f64::consts::TAU);
+            let turn = draw.range(0.0, 4.0);
             let mut values = [0.0f32; 16];
             values[0] = (e + height) as f32;
             values[1] = height as f32;
@@ -601,7 +607,7 @@ impl Recipe for Mesa {
             } else {
                 STAGE_SPREAD * 0.5 * block / field
             }) as f32;
-            values[5] = angle as f32;
+            values[5] = turn as f32;
             values[6] = if pillars { 0.25 } else { 0.18 } as f32;
             values[7] = ge as f32;
             values[8] = gn as f32;
@@ -683,17 +689,7 @@ impl Recipe for Mesa {
         if q.depth_m > 6.0 || edge > -1.0 || edge < -form.run_total - 50.0 || z > 1.0 {
             return None;
         }
-        let band = band_at(&form.bands, z)?;
-        let steep = q.slope == 0.0 || q.slope > 0.9;
-        if band.cliff_share() >= 0.5 && steep {
-            Some(Material::ROCK)
-        } else if q.slope > 0.35 && form.dryness > 0.45 {
-            Some(Material::GRAVEL)
-        } else if q.slope > 1.4 {
-            Some(Material::ROCK)
-        } else {
-            None
-        }
+        wall_material(&form.profile, z, q.slope, form.dryness)
     }
 }
 

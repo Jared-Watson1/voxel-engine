@@ -50,13 +50,14 @@ use glam::{DVec2, DVec3};
 use vx_core::PlanetParams;
 use vx_voxel::Material;
 
+use crate::atlas::hydrology::log10_det;
 use crate::geology::ProvinceKind;
 use crate::seed::splitmix64;
 use crate::simplex::open_simplex_2s_3d;
 
 use super::profile::{
-    Band, BitReader, BitWriter, WallProfile, WallStyle, band_at, dequantise, hash_unit,
-    layered_column, quantise, read_bands, smooth_min, smooth01, write_bands,
+    Band, BitReader, BitWriter, WallProfile, WallStyle, dequantise, hash_unit, layered_column,
+    quantise, read_bands, smooth_min, smooth01, wall_material, write_bands,
 };
 use super::{
     AtlasView, ElevationGrid, Landmark, LandmarkKind, LandmarkParams, LandmarkSite, MaterialQuery,
@@ -92,16 +93,21 @@ const DELTA_BITS: usize = 7;
 const GRADIENT_MAX: f64 = 0.02;
 /// Largest distance of a river level from the fitted plane a site keeps, metres.
 const PLANE_RESIDUAL_M: f64 = 40.0;
-/// Margin of the plateau inside the river's end knots and beyond the rim, metres.
-const END_MARGIN_M: f64 = 1500.0;
-const SIDE_MARGIN_M: f64 = 2500.0;
+/// Margin of the upwarp inside the river's end knots, and of its full height beyond the rim,
+/// metres.
+const END_MARGIN_M: f64 = 1200.0;
+const SIDE_MARGIN_M: f64 = 1000.0;
 /// Cliff height at the reference gravity, metres, and its range (see [`super::profile`]).
 const CLIFF_LIMIT_M: f64 = 250.0;
-/// How much steeper the plateau's outer escarpment climbs than the canyon's walls (a scarp
-/// facing open country sheds its debris freely and keeps fewer benches).
-const ESCARPMENT_STEEPNESS: f64 = 2.0;
+/// Share of the upwarp's half axes over which it stands at its full height; the land falls to
+/// the plain over the rest.
+const FLAT_SHARE: f64 = 0.45;
+/// How far the lobes of the upwarp's outline reach beyond its half axes (a share of them).
+const LOBE_REACH: f64 = 0.14;
 /// Subdivisions per spline span of the river polylines.
 const SPAN_PIECES: usize = 6;
+/// How far a surface point may lie under the wall and still count as wall, metres.
+const ON_WALL_M: f64 = 12.0;
 /// Width of the smooth minimum joining a side canyon to the main one, metres.
 const JOIN_M: f64 = 60.0;
 /// Factor on the configured depth that gravity may reach (D69).
@@ -122,9 +128,8 @@ struct Form {
     noise_share: f64,
     /// The main river's polyline, upstream first.
     main: Vec<DVec2>,
-    /// Chord axis of the plateau (unit, east and north) and its centre.
+    /// Chord axis of the upwarp (unit, east and north).
     axis: DVec2,
-    centre: DVec2,
     sides: Vec<Side>,
     profile: WallProfile,
     run_total: f64,
@@ -451,76 +456,79 @@ impl Canyon {
         })
     }
 
-    /// The canyon's surface at `at` above the sea level given the ground there, and the parts
-    /// the material term reads: `(height, distance outside the floor along the wall, inward
-    /// distance from the plateau's edge, height above the river plane)`.
-    fn evaluate(&self, f: &Form, at: &TermPoint) -> (f64, f64, f64, f64) {
-        let p = DVec2::new(at.east_m, at.north_m);
-        let plane = f.f0 + f.ge * p.x + f.gn * p.y;
-        let ground = at.ground_m;
-        let g0 = ground - plane;
+    /// The height of the canyon's walls at tangent plane position `p`, metres above the river
+    /// plane: 0 on the floor, climbing through the strata away from the river and its
+    /// tributaries without end (the upwarp cuts it off at the rim).
+    fn wall_m(&self, f: &Form, p: DVec2) -> f64 {
         // Wall noise on three scales, from the wall's own width (spurs and amphitheatres) to a
         // few tens of metres. It depends on the position only: a noise that read the height the
         // wall reaches would jump across each cliff, where that height changes faster than the
         // run.
         let l1 = (0.5 * f.run_total).max(700.0);
         let (l2, l3) = (260.0, 70.0);
-        let amp = (f.noise_share * f.run_total, 0.12 * l2, 0.1 * l3);
-        let wobbly = |z0: f64, r: f64, salt: f64| -> f64 {
+        let n = open_simplex_2s_3d(
+            f.noise_seed,
+            [p.x / l1, p.x / l2 + 13.1, p.x / l3 - 7.7, 0.0],
+            [p.y / l1, p.y / l2 - 3.3, p.y / l3 + 2.9, 0.0],
+            [0.0; 4],
+        );
+        let delta = f.noise_share * f.run_total * f64::from(n[0])
+            + 0.12 * l2 * f64::from(n[1])
+            + 0.1 * l3 * f64::from(n[2]);
+        let climb = |z0: f64, r: f64| {
             if r <= 0.0 {
-                return z0;
+                z0
+            } else {
+                f.profile
+                    .climb(z0, (r + delta * smooth01(r / 300.0)).max(0.0))
             }
-            let w = salt;
-            let n = open_simplex_2s_3d(
-                f.noise_seed,
-                [p.x / l1, p.x / l2 + 13.1, p.x / l3 - 7.7, 0.0],
-                [p.y / l1, p.y / l2 - 3.3, p.y / l3 + 2.9, 0.0],
-                [0.4 * w, w, 1.7 * w, 0.0],
-            );
-            let delta = amp.0 * f64::from(n[0]) + amp.1 * f64::from(n[1]) + amp.2 * f64::from(n[2]);
-            f.profile
-                .climb(z0, (r + delta * smooth01(r / 300.0)).max(0.0))
         };
         let (d_main, _) = nearest(&f.main, p);
-        let r_main = d_main - f.floor_half;
-        let mut wall = plane + wobbly(0.0, r_main, 0.0);
+        let mut wall = climb(0.0, d_main - f.floor_half);
         for s in &f.sides {
             let (d, arc) = nearest(&s.line, p);
-            let floor = arc * s.gradient;
-            let w = plane + wobbly(floor, d - s.floor_half, 0.0);
-            wall = smooth_min(wall, w, JOIN_M);
+            wall = smooth_min(wall, climb(arc * s.gradient, d - s.floor_half), JOIN_M);
         }
-        // The plateau: an ellipse along the chord with a lobed outline whose edge is an
-        // escarpment of the same strata.
+        wall
+    }
+
+    /// How far the upwarp lifts the land at tangent plane position `p`, metres: the full depth
+    /// over the middle, falling smoothly to 0 at a lobed outline.
+    fn lift_m(&self, f: &Form, p: DVec2) -> f64 {
+        let w = f.half_width.max(1.0);
+        let u = p.dot(f.axis) / f.half_length.max(1.0);
+        let v = p.perp_dot(f.axis) / w;
+        let rho = plateau_rho(u, v);
+        if rho >= 1.0 + LOBE_REACH {
+            return 0.0;
+        }
         let lobes = open_simplex_2s_3d(
             f.noise_seed ^ 0x5A5A,
-            [
-                p.x / (0.8 * f.half_width),
-                p.x / (0.3 * f.half_width),
-                0.0,
-                0.0,
-            ],
-            [
-                p.y / (0.8 * f.half_width),
-                p.y / (0.3 * f.half_width),
-                0.0,
-                0.0,
-            ],
+            [p.x / (0.8 * w), p.x / (0.3 * w), 0.0, 0.0],
+            [p.y / (0.8 * w), p.y / (0.3 * w), 0.0, 0.0],
             [0.0, 3.0, 0.0, 0.0],
         );
-        let q = p - f.centre;
-        let u = q.dot(f.axis) / f.half_length.max(1.0);
-        let v = q.perp_dot(f.axis) / f.half_width.max(1.0);
-        let rho = plateau_rho(u, v);
-        let inward = (1.0 - rho) * f.half_width
-            + f.half_width * (0.14 * f64::from(lobes[0]) + 0.06 * f64::from(lobes[1]));
-        let lift = if inward > 0.0 {
-            (plane + wobbly(g0, ESCARPMENT_STEEPNESS * inward, 5.3) - ground).clamp(0.0, f.depth)
-        } else {
-            0.0
-        };
-        let raise = (wall - ground).clamp(0.0, lift);
-        (ground + raise, r_main, inward, ground + raise - plane)
+        let lobe = LOBE_REACH * (0.7 * f64::from(lobes[0]) + 0.3 * f64::from(lobes[1]));
+        f.depth * smooth01((1.0 + lobe - rho) / (1.0 - FLAT_SHARE))
+    }
+
+    /// The canyon's surface at `at`, metres above the sea level: the ground lifted by the upwarp
+    /// where the canyon's walls stand higher than it, the walls elsewhere.
+    fn evaluate(&self, f: &Form, at: &TermPoint) -> f64 {
+        let p = DVec2::new(at.east_m, at.north_m);
+        let lift = self.lift_m(f, p);
+        if lift <= 0.0 {
+            return at.ground_m;
+        }
+        let wall = f.plane_m(p) + self.wall_m(f, p);
+        at.ground_m + (wall - at.ground_m).clamp(0.0, lift)
+    }
+}
+
+impl Form {
+    /// The river's level plane at `p`, metres above the sea level.
+    fn plane_m(&self, p: DVec2) -> f64 {
+        self.f0 + self.ge * p.x + self.gn * p.y
     }
 }
 
@@ -558,7 +566,6 @@ fn build_form(spec: &Spec, seed: u64) -> Form {
         noise_share: spec.noise_share,
         main,
         axis,
-        centre: DVec2::ZERO,
         sides,
         profile,
         run_total,
@@ -759,8 +766,8 @@ impl Recipe for Canyon {
             let up_share = (0.35 + 0.65 * (uplift / 0.6)).clamp(0.35, 1.0);
             let q_share = 0.45
                 + 0.55
-                    * ((q / MIN_DISCHARGE_M3_S).log10()
-                        / (FULL_DISCHARGE_M3_S / MIN_DISCHARGE_M3_S).log10())
+                    * (log10_det(q / MIN_DISCHARGE_M3_S)
+                        / log10_det(FULL_DISCHARGE_M3_S / MIN_DISCHARGE_M3_S))
                     .clamp(0.0, 1.0);
             let h = splitmix64(seed ^ (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let jitter = 0.85 + 0.3 * hash_unit(h);
@@ -784,13 +791,13 @@ impl Recipe for Canyon {
             let bands = formation_bands(col, depth / cycles);
             let hardness = col.mean_hardness();
             let mean_slope =
-                ((0.18 + 0.6 * hardness * hardness) * (0.65 + 0.7 * dryness)).clamp(0.08, 1.4);
+                ((0.3 + 0.7 * hardness * hardness) * (0.65 + 0.7 * dryness)).clamp(0.12, 1.4);
             let soft_slope = (stable * (0.7 + 0.35 * dryness)).clamp(0.2, 2.5);
             let cliff_slope = ((3.5 + 4.5 * dryness) * gravity_ratio.sqrt()).clamp(2.0, 14.0);
             let cliff_limit = (CLIFF_LIMIT_M * gravity_ratio).clamp(40.0, 1100.0);
             let w = river_width_m(params, q);
             let floor_half = river_floor_half_m(params, w).min(2000.0);
-            // The plateau: inside the river's end knots, beyond the rim by a margin.
+            // The upwarp: inside the river's end knots, beyond the rim by a margin.
             let first = knots[0];
             let last = knots[knots.len() - 1];
             let axis = (last - first).normalize_or(DVec2::X);
@@ -806,9 +813,7 @@ impl Recipe for Canyon {
             };
             let profile = WallProfile::new(&bands, &style, 0.0, depth + 1.0);
             let run = profile.run_at(depth);
-            let half_width =
-                (floor_half + run * (1.0 + 1.0 / ESCARPMENT_STEEPNESS) + SIDE_MARGIN_M)
-                    .min(12_700.0);
+            let half_width = ((floor_half + run + SIDE_MARGIN_M) / FLAT_SHARE).min(12_700.0);
             if half_length < 0.6 * half_width || half_length < 3000.0 {
                 continue;
             }
@@ -870,7 +875,7 @@ impl Recipe for Canyon {
                 bands,
                 half_length: half_length.min(25_500.0),
                 half_width,
-                noise_share: 0.06 + 0.18 * (1.0 - dryness),
+                noise_share: 0.14 + 0.16 * (1.0 - dryness),
                 knots,
                 centre,
                 sides: sides.into_iter().map(|s| (s.1, s.2, s.3, s.4)).collect(),
@@ -889,10 +894,11 @@ impl Recipe for Canyon {
                 continue;
             }
             let form = build_form(&stored, params_out.seed);
-            let extent = form.half_length.max(form.half_width)
-                + (form.profile.run_at(depth + 600.0) - form.profile.run_at(-200.0))
-                + 0.7 * form.noise_share * form.run_total
-                + 1000.0;
+            // The farthest point of the superellipse is its corner; the guard fade of the term
+            // starts at nine tenths of the footprint, outside the lobes.
+            let (hl, hw) = (form.half_length, form.half_width);
+            let corner = 0.5f64.sqrt().sqrt() * (hl * hl + hw * hw).sqrt();
+            let extent = corner.max(hl).max(hw) * (1.0 + LOBE_REACH) / 0.9 + 100.0;
             let score = kind_weight
                 * (depth / top).min(1.0)
                 * (0.6 + 0.4 * dryness)
@@ -930,9 +936,8 @@ impl Recipe for Canyon {
         if let Some(id) = grid.add_province(host.kind, column, lm.dir, form.f0, like) {
             for v in grid.nodes_within(lm.dir, lm.footprint_m) {
                 let p = local(radius, east, north, grid.dir(v));
-                let q = p - form.centre;
-                let u = q.dot(form.axis) / form.half_length.max(1.0);
-                let w = q.perp_dot(form.axis) / form.half_width.max(1.0);
+                let u = p.dot(form.axis) / form.half_length.max(1.0);
+                let w = p.perp_dot(form.axis) / form.half_width.max(1.0);
                 if plateau_rho(u, w) < 1.0 + 1.5 * spacing / form.half_width.max(1.0) {
                     grid.set_province(v, id);
                 }
@@ -945,7 +950,7 @@ impl Recipe for Canyon {
             return 0.0;
         }
         let form = self.form(lm);
-        let (h, _, _, _) = self.evaluate(&form, at);
+        let h = self.evaluate(&form, at);
         // A guard fade over the last tenth of the footprint keeps the term continuous where
         // the sampler stops asking (the plateau ends well inside it).
         let fade = 1.0 - smooth01((at.distance_m / lm.footprint_m - 0.9) / 0.1);
@@ -959,37 +964,16 @@ impl Recipe for Canyon {
     fn material_term(&self, lm: &Landmark, q: &MaterialQuery) -> Option<Material> {
         let form = self.form(lm);
         let p = DVec2::new(q.at.east_m, q.at.north_m);
-        let plane = form.f0 + form.ge * p.x + form.gn * p.y;
-        let z = q.at.ground_m - plane;
-        let (d_main, _) = nearest(&form.main, p);
-        let out_main = d_main - form.floor_half;
-        let q2 = p - form.centre;
-        let u = q2.dot(form.axis) / form.half_length.max(1.0);
-        let v = q2.perp_dot(form.axis) / form.half_width.max(1.0);
-        let rho = plateau_rho(u, v);
-        let inward = (1.0 - rho) * form.half_width;
-        let near_wall = (out_main > -20.0 && out_main < form.run_total * 1.3 + 400.0)
-            || (inward > -form.run_total && inward < form.run_total * 1.3 + 400.0);
-        if !near_wall || z < 3.0 || z > form.depth + 600.0 || q.depth_m > 6.0 {
+        let z = q.at.ground_m - form.plane_m(p);
+        // Only the walls: the floor, the rim's plateau and the upwarp's flanks keep the ground
+        // of their climate.
+        if q.depth_m > 6.0 || z < 3.0 || self.wall_m(&form, p) > z + ON_WALL_M {
             return None;
         }
-        let band = band_at(&form.bands, z)?;
-        let steep = q.slope == 0.0 || q.slope > 0.9;
-        if band.cliff_share() >= 0.5 && steep {
-            Some(Material::ROCK)
-        } else if q.slope > 0.35 && form.dryness > 0.45 {
-            Some(Material::GRAVEL)
-        } else if q.slope > 1.4 {
-            Some(Material::ROCK)
-        } else {
-            None
-        }
+        wall_material(&form.profile, z, q.slope, form.dryness)
     }
 }
 
-/// The least squares plane `l = f0 + ge x + gn y` through `points` and their values.
-/// Mean moisture of the land vertices within two rings of `v` that carry no river, or the
-/// moisture at `v` when there are none.
 /// The plateau's outline in units of its half axes: a superellipse of exponent 4, so the rim
 /// stays broad into the corners beside the river instead of tapering to a point where the
 /// canyon wall and the escarpment would meet in a stepped pyramid.
@@ -998,6 +982,8 @@ fn plateau_rho(u: f64, v: f64) -> f64 {
     (u2 * u2 + v2 * v2).sqrt().sqrt()
 }
 
+/// Mean moisture of the land vertices within two rings of `v` that carry no river, or the
+/// moisture at `v` when there are none.
 fn regional_moisture(view: &AtlasView<'_>, v: usize) -> f64 {
     let (mut sum, mut n) = (0.0, 0u32);
     let mut ring: Vec<u32> = view.neighbours(v).to_vec();
@@ -1023,6 +1009,7 @@ fn regional_moisture(view: &AtlasView<'_>, v: usize) -> f64 {
     }
 }
 
+/// The least squares plane `l = f0 + ge x + gn y` through `points` and their values.
 fn fit_plane(points: &[DVec2], values: &[f64]) -> Option<(f64, f64, f64)> {
     let n = points.len() as f64;
     if points.len() < 3 {
@@ -1064,7 +1051,8 @@ mod tests {
         let knots: Vec<DVec2> = (0..9)
             .map(|k| {
                 let x = (k as f64 - 4.0) * 1800.0;
-                DVec2::new(x, 400.0 * (x / 5000.0).sin())
+                let t = x / 5000.0;
+                DVec2::new(x, 400.0 * t * (1.0 - t * t / 6.0))
             })
             .collect();
         let shift = knots[4];
@@ -1087,7 +1075,7 @@ mod tests {
                 Band::quantised(20.0, 0.3),
             ],
             half_length: 5500.0,
-            half_width: 9500.0,
+            half_width: 12_000.0,
             noise_share: 0.1,
             centre: 4,
             sides: vec![(
@@ -1236,11 +1224,10 @@ mod tests {
             .find(|&d| {
                 let e = base.elevation_m(d);
                 (200.0..600.0).contains(&e)
-                    && (0..8).all(|k| {
+                    && (0..9).all(|k| {
                         let (east, north) = frame_at(d);
-                        let a = f64::from(k) * std::f64::consts::FRAC_PI_4;
-                        let q = (d * 600_000.0 + (east * a.cos() + north * a.sin()) * 9000.0)
-                            .normalize();
+                        let (x, y) = (f64::from(k % 3 - 1), f64::from(k / 3 - 1));
+                        let q = (d * 600_000.0 + (east * x + north * y) * 7000.0).normalize();
                         (base.elevation_m(q) - e).abs() < 120.0
                     })
             })
