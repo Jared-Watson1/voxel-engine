@@ -931,6 +931,47 @@ fn receiver_planes_keep_every_caster_of_the_served_receivers() {
     }
 }
 
+/// A middle cascade rendered on one frame serves the next (D37): the camera may have moved
+/// forward by up to [`RECEIVER_TRAVEL_MARGIN_M`] meanwhile, so a receiver at the split plus
+/// that travel ahead of the rendering camera, and the points towards the light from it, keep
+/// their casters.
+#[test]
+fn receiver_planes_cover_the_travel_until_the_layer_is_read() {
+    let split = 150.0;
+    let reach = split + RECEIVER_TRAVEL_MARGIN_M * 0.99;
+    // A light straight behind the camera is the tight case: the receivers' light depth grows
+    // with their distance ahead, so the prism's deepest plane is the pyramid's far cap.
+    for (yaw, tilt) in [
+        (0.0f32, 0.0),
+        (0.0, 0.02),
+        (0.7, 0.0),
+        (-1.9, 0.01),
+        (2.8, 0.05),
+    ] {
+        let forward = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
+        let light = -forward + Vec3::Y * tilt;
+        let (view_proj, light_view_proj) = receiver_setup(yaw, light, Vec3::new(0.0, 0.0, -80.0));
+        let planes = receiver_planes(view_proj, light_view_proj, split, 2048);
+        let right = forward.cross(Vec3::Y);
+        let l = light.normalize();
+        for j in -2..=2 {
+            let p = forward * reach + right * (j as f32 * 10.0);
+            for t in [0.0, 10.0, 100.0] {
+                let q = p + l * t;
+                assert!(inside(&planes, q), "yaw {yaw}: {p} + {t} towards the light");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_receiver_margin_covers_a_frame_at_the_stated_speed() {
+    // 3,000 km/h over one frame at 30 frames per second, twice the 13.9 m of a 60 fps frame.
+    let margin = RECEIVER_TRAVEL_MARGIN_M;
+    assert!((margin - 27.78).abs() < 0.01, "{margin}");
+    assert!(margin >= 3_000.0 / 3.6 / 60.0);
+}
+
 #[test]
 fn the_hull_is_counter_clockwise_without_inner_points() {
     let points = [

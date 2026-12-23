@@ -394,9 +394,22 @@ impl ShadowUniform {
 /// Widening of the receiver pyramid's half angles in radians: a middle cascade rendered on one
 /// frame is read on the next, when the camera may have turned (D37).
 const RECEIVER_TURN_MARGIN_RAD: f32 = 0.1;
-/// Metres the receiver pyramid's apex moves back behind the camera: the camera's travel between
-/// a middle cascade's render and its last read (6 m at 3,000 km/h and 60 frames per second).
-const RECEIVER_TRAVEL_MARGIN_M: f32 = 8.0;
+/// Frames a middle cascade's layer is read after the frame that renders it: cascades 1 and 2
+/// render on alternate frames (`vx_core::shadow::fit_cascades`), so a layer serves its own
+/// frame and the next one.
+const MIDDLE_CASCADE_REUSE_FRAMES: f32 = 1.0;
+/// Fastest camera the receiver pyramid's travel margin covers: 3,000 km/h, the top of a low
+/// flight where the near and middle cascades still hold terrain.
+const RECEIVER_MAX_SPEED_M_S: f32 = 3_000.0 / 3.6;
+/// Longest frame the travel margin covers (30 frames per second); a slower frame at full speed
+/// may drop casters of the farthest receivers of a middle cascade for one frame.
+const RECEIVER_MAX_FRAME_S: f32 = 1.0 / 30.0;
+/// Metres the receiver pyramid grows by at both ends, its apex behind the camera and its far
+/// cap beyond the split: the camera's travel between a middle cascade's render and its last
+/// read, 27.8 m at [`RECEIVER_MAX_SPEED_M_S`] over one [`RECEIVER_MAX_FRAME_S`] frame (13.9 m
+/// per frame at 60 frames per second).
+const RECEIVER_TRAVEL_MARGIN_M: f32 =
+    RECEIVER_MAX_SPEED_M_S * RECEIVER_MAX_FRAME_S * MIDDLE_CASCADE_REUSE_FRAMES;
 /// Texels the receivers' outline grows by in the map: the lookup's tent filter reaches 1.5
 /// texels and its normal offset a few more (`shadow_sample.wgsl`).
 const RECEIVER_FILTER_MARGIN_TEXELS: f32 = 8.0;
@@ -429,8 +442,10 @@ pub(crate) fn receiver_planes(
     let up = r1.truncate() / fy;
     let widen = |f: f32| ((1.0 / f).atan() + RECEIVER_TURN_MARGIN_RAD).tan();
     let (tx, ty) = (widen(fx), widen(fy));
+    // The apex moves back by the travel and the far cap forward by it, so the receivers of the
+    // frame that reads the layer next lie inside whichever way the camera moved.
     let apex = -forward * RECEIVER_TRAVEL_MARGIN_M;
-    let depth = split_far_m + RECEIVER_TRAVEL_MARGIN_M;
+    let depth = split_far_m + 2.0 * RECEIVER_TRAVEL_MARGIN_M;
     let mut points = vec![apex];
     for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
         points.push(apex + depth * (forward + sx * tx * right + sy * ty * up));
