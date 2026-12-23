@@ -869,6 +869,23 @@ mod tests {
             };
             cases.push((format!("gravity {g}"), p));
         }
+        // The ends of the age and activity ranges (rule 11), and the youngest, most active world.
+        let ages = PlanetParams::AGE_RANGE_GYR;
+        let activities = PlanetParams::TECTONIC_ACTIVITY_RANGE;
+        for (age_gyr, tectonic_activity) in [
+            (*ages.start(), 1.0),
+            (*ages.end(), 1.0),
+            (4.5, *activities.start()),
+            (4.5, *activities.end()),
+            (*ages.start(), *activities.end()),
+        ] {
+            let p = PlanetParams {
+                age_gyr,
+                tectonic_activity,
+                ..PlanetParams::default()
+            };
+            cases.push((format!("age {age_gyr} activity {tectonic_activity}"), p));
+        }
         let mut shapes = Vec::new();
         for (name, mut p) in cases {
             p.atlas.cells_per_face = 64;
@@ -911,6 +928,7 @@ mod tests {
         let shape = |name: &str| shapes.iter().find(|(n, _)| n == name).unwrap().1;
         // The old world is smoother than the young one.
         assert!(shape("light-dry-old").1 < shape("heavy-wet-young").1);
+        assert!(shape("age 10 activity 1").1 < shape("age 0.5 activity 1").1);
     }
 
     #[test]
