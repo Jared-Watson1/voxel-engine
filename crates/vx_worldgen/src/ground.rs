@@ -328,8 +328,17 @@ impl PlanetSampler {
         let t = &self.params().terrain;
         let mut shares = CoverShares::default();
         if t.patch_share > 0.0 {
-            (shares.rock, shares.soil, shares.gravel) =
-                self.exposure_shares(site.moisture, &relief(), noise());
+            let relief = relief();
+            // Rock and soil never fall as the noise rises and gravel does not read it, so where
+            // the noise at its top (1) bares neither rock nor soil, the shares at any noise are
+            // those: the noise is evaluated only on ground steep enough to bare (M4.8 perf, the
+            // shares unchanged).
+            let upper = self.exposure_shares(site.moisture, &relief, 1.0);
+            (shares.rock, shares.soil, shares.gravel) = if upper.0 == 0.0 && upper.1 == 0.0 {
+                upper
+            } else {
+                self.exposure_shares(site.moisture, &relief, noise())
+            };
         }
         if t.marsh_hand_m > 0.0 {
             let flat = smoothstep(MARSH_COS_NONE, MARSH_COS_FULL, normal_up);

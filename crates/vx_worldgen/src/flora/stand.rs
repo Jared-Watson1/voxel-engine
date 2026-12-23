@@ -245,6 +245,17 @@ fn banded_fbm2(seed: u64, q: DVec3, wavelength_m: f64, spacing_m: f64) -> Banded
 /// detail): the stand's groves, clearings and edges finer than the vertices can carry blend to
 /// their expected cover, so every level draws the same forests (rule 6).
 pub(crate) fn cover_at(dir: DVec3, site: &Site, rules: &Rules, spacing_m: f64) -> Cover {
+    cover_with(dir, site, rules, spacing_m, false)
+}
+
+/// The tree density of [`cover_at`] alone, the far canopy's input (M4.8 perf): the groves and the
+/// disturbance are not evaluated where the canopy they would scale is 0, which leaves the density
+/// unchanged; the other fields of the cover are not computed.
+pub(crate) fn density_at(dir: DVec3, site: &Site, rules: &Rules, spacing_m: f64) -> f64 {
+    cover_with(dir, site, rules, spacing_m, true).density
+}
+
+fn cover_with(dir: DVec3, site: &Site, rules: &Rules, spacing_m: f64, density_only: bool) -> Cover {
     let params = rules.params();
     let cover = params.cover;
     match site.ground {
@@ -266,13 +277,47 @@ pub(crate) fn cover_at(dir: DVec3, site: &Site, rules: &Rules, spacing_m: f64) -
             let threshold = 1.0 - support * (1.0 - params.clearing_share);
             let forest = u.step(threshold - EDGE_U, threshold + EDGE_U);
             let interior = u.step(threshold + WOODLAND_U, threshold + CORE_U);
-            let grove = banded_fbm2(
-                seeds.grove,
-                q,
-                GROVE_SCALE * params.stand_scale_m,
-                spacing_m,
-            );
-            let groves = grove.step(0.6, 0.8);
+            // The groves enter the canopy through `(forest - interior).max(0)` (band limited) or
+            // under `forest` (full detail), so a density alone needs them only where that is
+            // positive.
+            let grove_reaches = if spacing_m > 0.0 {
+                forest - interior > 0.0
+            } else {
+                forest > 0.0
+            };
+            let groves = if !density_only || grove_reaches {
+                banded_fbm2(
+                    seeds.grove,
+                    q,
+                    GROVE_SCALE * params.stand_scale_m,
+                    spacing_m,
+                )
+                .step(0.6, 0.8)
+            } else {
+                0.0
+            };
+            let lone = LONE
+                * smoothstep(0.02, 0.2, support)
+                * (1.0 - smoothstep(0.5, 0.9, support))
+                * (1.0 - forest);
+            // The canopy before the clearing: open woodland across the forest, closed in its core
+            // and its groves. Band limited, the forest, its core and the groves are expected
+            // shares and the groves independent of the stand, so the core and the groves outside
+            // it add instead of taking the larger (the same where the shares are 0 or 1). Where
+            // it is 0, the disturbance changes nothing of the density.
+            let standing = if spacing_m > 0.0 {
+                let closed = interior + (forest - interior).max(0.0) * groves;
+                OPEN_WOODLAND * forest + (1.0 - OPEN_WOODLAND) * closed
+            } else {
+                let closed = interior.max(groves);
+                forest * (OPEN_WOODLAND + (1.0 - OPEN_WOODLAND) * closed)
+            };
+            if density_only && standing == 0.0 {
+                return Cover {
+                    density: cover * (lone + savanna) * slope,
+                    ..Cover::NONE
+                };
+            }
             let d = banded_fbm2(seeds.disturbance, q, params.disturbance_scale_m, spacing_m);
             let steep = smoothstep(0.45, 0.9, site.slope / rules.plant_slope());
             let slide = if steep > 0.0 {
@@ -310,21 +355,7 @@ pub(crate) fn cover_at(dir: DVec3, site: &Site, rules: &Rules, spacing_m: f64) -
                 .step(1.0 - RECENT_SHARE - 0.01, 1.0 - RECENT_SHARE + 0.01)
                 .max(slide);
             let young = d.step(1.0 - YOUNG_SHARE, 1.0 - RECENT_SHARE).max(slide);
-            // The canopy: open woodland across the forest, closed in its core and its groves.
-            // Band limited, the forest, its core and the groves are expected shares and the
-            // groves independent of the stand, so the core and the groves outside it add
-            // instead of taking the larger (the same where the shares are 0 or 1).
-            let canopy = if spacing_m > 0.0 {
-                let closed = interior + (forest - interior).max(0.0) * groves;
-                (OPEN_WOODLAND * forest + (1.0 - OPEN_WOODLAND) * closed) * (1.0 - recent)
-            } else {
-                let closed = interior.max(groves);
-                forest * (OPEN_WOODLAND + (1.0 - OPEN_WOODLAND) * closed) * (1.0 - recent)
-            };
-            let lone = LONE
-                * smoothstep(0.02, 0.2, support)
-                * (1.0 - smoothstep(0.5, 0.9, support))
-                * (1.0 - forest);
+            let canopy = standing * (1.0 - recent);
             let mantle = u.step(threshold - 0.12, threshold - EDGE_U)
                 * (1.0 - u.step(threshold, threshold + 2.0 * EDGE_U))
                 * smoothstep(0.05, 0.3, support);

@@ -2043,6 +2043,77 @@ mod tests {
         )
     }
 
+    /// The cover skips the noise where its top bares nothing (M4.8 perf): the shares are the
+    /// exposure's at the actual noise everywhere, and both paths are taken.
+    #[test]
+    fn skipping_the_noise_leaves_the_cover_unchanged() {
+        let s = default_cover();
+        let t = &s.params().terrain;
+        let (mut skipped, mut read) = (0, 0);
+        for m in 0..=10 {
+            for k in 0..=40 {
+                for c in -4..=4 {
+                    for n in -10..=10 {
+                        let moisture = f64::from(m) / 10.0;
+                        let relief = ExposureInput {
+                            slope: 1.5 * t.rock_slope * f64::from(k) / 40.0,
+                            convexity: t.exposure_convexity_full * f64::from(c) / 3.0,
+                            ridge: f64::from(n) / 10.0,
+                        };
+                        let noise = f64::from(n) / 10.0;
+                        let asked = std::cell::Cell::new(false);
+                        let shares = s.cover_shares(
+                            &ground_site(moisture, moisture, 50.0),
+                            cos_of(relief.slope),
+                            || relief,
+                            || {
+                                asked.set(true);
+                                noise
+                            },
+                        );
+                        let direct = s.exposure_shares(moisture, &relief, noise);
+                        assert_eq!((shares.rock, shares.soil, shares.gravel), direct);
+                        if asked.get() {
+                            read += 1;
+                        } else {
+                            skipped += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            skipped > 1000 && read > 1000,
+            "{skipped} skipped, {read} read"
+        );
+    }
+
+    /// The crest grid's kept stencil never answers for another cell (M4.8 perf): a grid asked in
+    /// an order that revisits and changes cells reads the same shape as a fresh grid.
+    #[test]
+    fn the_kept_crest_stencil_answers_only_for_its_cell() {
+        let s = default_cover();
+        for level in [0u8, 3, 7] {
+            let level = s.crest_level(level);
+            let mut kept = s.crest_grid(level);
+            for k in 0..300u64 {
+                let near = direction(k / 6);
+                // Runs within a cell, steps to other cells and faces, and back.
+                let p = match k % 6 {
+                    0 | 1 | 4 => near,
+                    2 => (near + DVec3::splat(2.0e-4)).normalize(),
+                    3 => -near,
+                    _ => (near + DVec3::splat(1.0e-6)).normalize(),
+                } * s.radius_m();
+                assert_eq!(
+                    s.crest_at(&mut kept, p),
+                    s.crest_at(&mut s.crest_grid(level), p),
+                    "{level} {k}"
+                );
+            }
+        }
+    }
+
     /// The exposure (D58, D63, M4.8): none on gentle slopes whatever the shape and the noise;
     /// more with the slope and on crests than on planar slopes and in hollows; less on moister
     /// ground, with the rock of steep crests kept in every climate; scree in the hollows of steep
