@@ -331,6 +331,17 @@ pub struct AtlasParams {
     /// (Uluru stands 348 m, Spitzkoppe about 700 m over its plain). Range
     /// [`AtlasParams::MONOLITH_HEIGHT_RANGE_M`].
     pub monolith_height_m: f64,
+    /// Height of the tallest volcanic edifice above its base at the reference gravity, metres
+    /// (D68, D69): a hotspot shield reaches it, arc cones about half; gravity scales it like the
+    /// relief, and the summit stays under the level shell limit. Design default 5,500 (Mauna Loa
+    /// rises about 9 km from the sea floor and 4.2 km above the sea; continental shields and
+    /// arc cones stand 1.5 to 4 km over their base). Range
+    /// [`AtlasParams::VOLCANO_HEIGHT_RANGE_M`].
+    pub volcano_height_m: f64,
+    /// Factor on the impact flux that makes craters (D68): the number of craters a surface
+    /// collects per Gyr before erosion removes them. Design default 1.0. Range
+    /// [`AtlasParams::CRATER_FLUX_RANGE`].
+    pub crater_flux: f64,
 }
 
 /// Atmosphere of one planet for the Hillaire sky (D8, D25), given as zenith optical depths and
@@ -897,6 +908,8 @@ impl Default for AtlasParams {
             province_spacing_km: 200.0,
             landmark_density: 1.0,
             monolith_height_m: 450.0,
+            volcano_height_m: 5500.0,
+            crater_flux: 1.0,
         }
     }
 }
@@ -932,6 +945,10 @@ impl AtlasParams {
     pub const LANDMARK_DENSITY_RANGE: RangeInclusive<f64> = 0.0..=4.0;
     /// Supported range of `monolith_height_m`.
     pub const MONOLITH_HEIGHT_RANGE_M: RangeInclusive<f64> = 50.0..=2000.0;
+    /// Supported range of `volcano_height_m`.
+    pub const VOLCANO_HEIGHT_RANGE_M: RangeInclusive<f64> = 500.0..=15000.0;
+    /// Supported range of `crater_flux`.
+    pub const CRATER_FLUX_RANGE: RangeInclusive<f64> = 0.0..=10.0;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1021,6 +1038,16 @@ impl AtlasParams {
             "atlas.monolith_height_m",
             self.monolith_height_m,
             &Self::MONOLITH_HEIGHT_RANGE_M,
+        )?;
+        check(
+            "atlas.volcano_height_m",
+            self.volcano_height_m,
+            &Self::VOLCANO_HEIGHT_RANGE_M,
+        )?;
+        check(
+            "atlas.crater_flux",
+            self.crater_flux,
+            &Self::CRATER_FLUX_RANGE,
         )
     }
 }
@@ -1568,6 +1595,10 @@ impl PlanetParams {
         a.monolith_height_m = clamp(
             a.monolith_height_m * height,
             &AtlasParams::MONOLITH_HEIGHT_RANGE_M,
+        );
+        a.volcano_height_m = clamp(
+            a.volcano_height_m * height,
+            &AtlasParams::VOLCANO_HEIGHT_RANGE_M,
         );
         let t = &mut out.terrain;
         t.river_width_cap_m = clamp(
@@ -2861,6 +2892,8 @@ mod tests {
             ),
             ("landmark_density", AtlasParams::LANDMARK_DENSITY_RANGE),
             ("monolith_height_m", AtlasParams::MONOLITH_HEIGHT_RANGE_M),
+            ("volcano_height_m", AtlasParams::VOLCANO_HEIGHT_RANGE_M),
+            ("crater_flux", AtlasParams::CRATER_FLUX_RANGE),
         ] {
             for v in [*range.start(), *range.end()] {
                 planet(&format!("(atlas: ({field}: {v:?}))"))

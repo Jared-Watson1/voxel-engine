@@ -22,6 +22,8 @@ mod file;
 pub(crate) mod graph;
 pub(crate) mod hydrology;
 mod pipeline;
+#[cfg(test)]
+pub(crate) use pipeline::effective_params;
 pub(crate) mod placeholder;
 pub(crate) mod plates;
 pub(crate) mod pyramid;
@@ -54,8 +56,10 @@ pub(crate) const CATMULL_ROM_OVERSHOOT_F64: f64 = pyramid::CATMULL_ROM_OVERSHOOT
 /// the discharge (D53); the erodibility follows the precipitation. Version 6: the geology layer
 /// (D67): the tectonic fields kept, provinces with rock columns, volcano, crater and ice lists,
 /// and the landmarks (D68) written into the elevation before the drainage (pre hydrology) or
-/// after the hydrology.
-pub const ATLAS_VERSION: u32 = 6;
+/// after the hydrology. Version 7: volcanoes and craters (R2): the crater list follows the impact
+/// flux and erosion, pits filled inside landmarks join the landmark channel, and crater and caldera
+/// lakes stand at their water balance.
+pub const ATLAS_VERSION: u32 = 7;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
 /// the cache file.

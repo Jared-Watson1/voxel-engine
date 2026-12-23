@@ -170,6 +170,28 @@ impl PlanetSampler {
         None
     }
 
+    /// The material of a solid sample: a landmark's where one gives it, except where the
+    /// terrain's own rule lays snow or ice (a recipe's rock and ash take the climate's snow
+    /// cap), else the terrain's.
+    #[inline]
+    pub(super) fn landmark_or_terrain_material(
+        &self,
+        lv: &Level,
+        e: &Evaluated,
+        p: DVec3,
+        depth_m: f64,
+        in_sdf: bool,
+        memo: &mut super::ClimateMemo,
+    ) -> Material {
+        match self.landmark_material(lv, e, p, depth_m, in_sdf) {
+            Some(m) => match self.material(lv, e, p, depth_m, memo) {
+                cold @ (Material::SNOW | Material::ICE) => cold,
+                _ => m,
+            },
+            None => self.material(lv, e, p, depth_m, memo),
+        }
+    }
+
     /// Whether a landmark makes the surface at body fixed `p` bare rock or scree (its material
     /// term at the surface): the vegetation's scatter and far canopy skip such ground (D59).
     pub(crate) fn landmark_bare_at(&self, p: DVec3) -> bool {
@@ -201,7 +223,7 @@ impl PlanetSampler {
             };
             matches!(
                 recipe.material_term(lm, &q),
-                Some(Material::ROCK | Material::GRAVEL | Material::RED_ROCK)
+                Some(Material::ROCK | Material::GRAVEL | Material::RED_ROCK | Material::BASALT)
             )
         })
     }
@@ -340,9 +362,10 @@ mod tests {
                 plain_s.grid_height_m(0, away).to_bits()
             );
         }
-        // Bare rock on the dome, the terrain's own material well off it.
+        // Bare rock on the dome (or the climate's snow over it, which takes the recipe's rock).
         let p = dir * (600_000.0 + top - 0.5);
-        assert_eq!(s.sample(p, 0).1, Material::ROCK);
+        let m = s.sample(p, 0).1;
+        assert!(matches!(m, Material::ROCK | Material::SNOW), "{m:?}");
     }
 
     /// The surface pyramid widens inside the footprint and nowhere else.

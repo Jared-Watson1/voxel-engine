@@ -54,7 +54,10 @@
 //!
 //! The monolith ([`monolith`]) is the worked example.
 
+pub mod crater;
+pub(crate) mod lakes;
 pub mod monolith;
+pub mod volcano;
 
 use std::collections::BTreeSet;
 
@@ -147,6 +150,8 @@ impl LandmarkKind {
     pub fn recipe(self) -> Option<&'static dyn Recipe> {
         match self {
             Self::Monolith => Some(&monolith::Monolith),
+            Self::Volcano => Some(&volcano::Volcano),
+            Self::Crater => Some(&crater::Crater),
             _ => None,
         }
     }
@@ -699,6 +704,42 @@ pub(crate) fn run_stage(
     fresh
 }
 
+/// Drops the leading points of every river whose atlas vertex lies on fresh lava that carries no
+/// streams ([`volcano::sheds_no_streams`]), and the rivers left with fewer than two points. The
+/// vertex lists stay parallel to the points.
+pub(crate) fn trim_permeable_heads(
+    rivers: &mut Vec<crate::atlas::River>,
+    vertices: &mut Vec<Vec<u32>>,
+    graph: &SphereGraph,
+    placed: &[Landmark],
+) {
+    let lava: Vec<&Landmark> = placed
+        .iter()
+        .filter(|l| l.kind == LandmarkKind::Volcano)
+        .collect();
+    if lava.is_empty() {
+        return;
+    }
+    let permeable = |dir: DVec3| {
+        lava.iter()
+            .any(|l| volcano::sheds_no_streams(l, dir, graph.radius_m))
+    };
+    let mut kept_rivers = Vec::with_capacity(rivers.len());
+    let mut kept_vertices = Vec::with_capacity(vertices.len());
+    for (mut river, mut ids) in rivers.drain(..).zip(vertices.drain(..)) {
+        let skip = river.points.iter().take_while(|p| permeable(p.dir)).count();
+        if river.points.len() - skip < 2 {
+            continue;
+        }
+        river.points.drain(..skip);
+        ids.drain(..skip);
+        kept_rivers.push(river);
+        kept_vertices.push(ids);
+    }
+    *rivers = kept_rivers;
+    *vertices = kept_vertices;
+}
+
 /// Writes `landmarks` through `grid` in order.
 pub(crate) fn write_stage(grid: &mut ElevationGrid<'_>, landmarks: &[Landmark]) {
     for lm in landmarks {
@@ -821,16 +862,46 @@ impl LandmarkTable {
     }
 }
 
+/// Share of the atmosphere's top the level shells must stay inside.
+const SHELL_TOP_SHARE: f64 = 0.5;
+/// The shells without landmarks: about this many reliefs plus `SHELL_BASE_M` (measured over the
+/// presets and the ends of the gravity range at 64 cells: 1.6 to 2.0 reliefs plus 4 km).
+const SHELL_PER_RELIEF: f64 = 1.8;
+const SHELL_BASE_M: f64 = 4_000.0;
+/// How far the shells grow per metre of a landmark's height range: the Catmull-Rom overshoot
+/// of the reach grid and of the pyramid stencil, then the coarse mips' widening.
+const SHELL_PER_RANGE: f64 = 3.2;
+
+/// The most height range (largest rise plus largest sink of the height term) one large
+/// landmark may span on a planet, so the level shells, which widen with it (`reach_grid`), stay
+/// inside half the atmosphere's top. `params` are the effective ones of the atlas pipeline
+/// (D69). Generous on Earth like and light worlds; on a very light world under a thin default
+/// atmosphere it is a few hundred metres to a few kilometres.
+pub(crate) fn height_range_budget_m(params: &PlanetParams) -> f64 {
+    let top = params.atmosphere.top_m(params.radius_m());
+    ((SHELL_TOP_SHARE * top - SHELL_PER_RELIEF * params.atlas.relief_m - SHELL_BASE_M)
+        / SHELL_PER_RANGE)
+        .max(0.0)
+}
+
 /// The per node bound the landmarks add to the surface range pyramid's reach (D68: the bounds
-/// widen only inside footprints): over every node within a landmark's footprint plus the index
-/// margin, the larger of its height term's magnitude bounds plus the interpolant of what it
-/// wrote (at most that bound with the Catmull-Rom overshoot), plus its signed distance term's
-/// extent above or below the form.
+/// widen only inside footprints), over every node within a landmark's footprint plus the index
+/// margin. The sampler's node value is the interpolant of the elevation less the interpolant of
+/// what the landmarks wrote (the elevation without them) plus the height terms: it exceeds the
+/// stencil of stored elevations by at most the largest rise a term adds plus the largest sink
+/// the landmarks wrote, and falls below it by at most the largest sink plus the largest rise,
+/// each with the Catmull-Rom overshoot. Footprints never overlap (`run_stage`), so the largest
+/// rise and the largest sink over the landmarks near a node bound it, where a sum would widen
+/// every node in two index margins. Plus the signed distance term's extent above or below the
+/// form.
 pub(crate) fn reach_grid(table: &LandmarkTable, cells: u32, radius_m: f64) -> FaceGrids {
     let mut reach = FaceGrids::new(cells, 0.0);
     if table.is_empty() {
         return reach;
     }
+    let mut rise = FaceGrids::new(cells, 0.0);
+    let mut sink = FaceGrids::new(cells, 0.0);
+    let mut sdf_extent = FaceGrids::new(cells, 0.0);
     let n = cells as i32;
     let cell_rad = std::f64::consts::FRAC_PI_2 * 1.5 / f64::from(cells.max(1));
     for lm in &table.landmarks {
@@ -838,12 +909,9 @@ pub(crate) fn reach_grid(table: &LandmarkTable, cells: u32, radius_m: f64) -> Fa
             continue;
         };
         let (lo, hi) = recipe.height_bounds_m(lm);
-        let term = lo.abs().max(hi.abs());
         let sdf = recipe
             .sdf_bounds(lm)
             .map_or(0.0, |b| (b.centre.z.abs() + b.radius_m).max(0.0));
-        let value =
-            (term * (1.0 + 2.0 * crate::atlas::CATMULL_ROM_OVERSHOOT_F64) + term + sdf) as f32;
         let limit = lm.footprint_m / radius_m + INDEX_MARGIN_CELLS * cell_rad;
         for face in 0..6u8 {
             for j in -1..=n + 1 {
@@ -851,11 +919,17 @@ pub(crate) fn reach_grid(table: &LandmarkTable, cells: u32, radius_m: f64) -> Fa
                     let d = node_direction(face, n, i, j);
                     if (d - lm.dir).length() <= limit {
                         let k = reach.index(face, i, j);
-                        reach.data[k] += value;
+                        rise.data[k] = rise.data[k].max(hi.max(0.0) as f32);
+                        sink.data[k] = sink.data[k].max((-lo).max(0.0) as f32);
+                        sdf_extent.data[k] = sdf_extent.data[k].max(sdf as f32);
                     }
                 }
             }
         }
+    }
+    let widen = 1.0 + 2.0 * crate::atlas::CATMULL_ROM_OVERSHOOT_F64 as f32;
+    for (k, r) in reach.data.iter_mut().enumerate() {
+        *r = (rise.data[k] + sink.data[k]) * widen + sdf_extent.data[k];
     }
     reach
 }
@@ -1085,12 +1159,19 @@ mod tests {
             ..PlanetParams::default()
         };
         let atlas = crate::PlanetAtlas::build(1, &params, 4, &crate::AtlasProgress::default());
-        let lms = atlas.landmarks().landmarks();
+        let all = atlas.landmarks().landmarks();
+        for (k, l) in all.iter().enumerate() {
+            assert_eq!(l.id as usize, k);
+        }
+        let lms: Vec<Landmark> = all
+            .iter()
+            .filter(|l| l.kind == LandmarkKind::Monolith)
+            .copied()
+            .collect();
         assert!(!lms.is_empty(), "no monolith at seed 1");
         assert!(lms.len() <= monolith::Monolith.max_count(&params));
-        for (k, a) in lms.iter().enumerate() {
-            assert_eq!(a.id as usize, k);
-            for b in &lms[k + 1..] {
+        for (k, a) in all.iter().enumerate() {
+            for b in &all[k + 1..] {
                 let gap = (a.dir - b.dir).length() * params.radius_m();
                 assert!(gap > a.footprint_m + b.footprint_m);
             }
@@ -1100,5 +1181,70 @@ mod tests {
         let bare = crate::PlanetAtlas::build(1, &none, 4, &crate::AtlasProgress::default());
         assert!(bare.landmarks().is_empty());
         assert!(bare.geology.landmark_m.data.iter().all(|&x| x == 0.0));
+    }
+}
+
+/// Prints height profiles through the volcanoes and craters of seed 1 on the presets named in
+/// `$VX_PROFILE_PRESETS` (default `default`), for tuning by eye: `cargo test --release -p
+/// vx_worldgen print_landmark_profiles -- --ignored --nocapture`. Uses the atlas cache.
+#[cfg(test)]
+mod profile {
+    use std::sync::Arc;
+
+    use glam::DVec3;
+    use vx_core::PlanetParams;
+
+    use super::LandmarkKind;
+    use crate::{AtlasProgress, PlanetAtlas, PlanetSampler};
+
+    #[test]
+    #[ignore = "a tuning aid: prints profiles, asserts nothing"]
+    fn print_landmark_profiles() {
+        let presets = std::env::var("VX_PROFILE_PRESETS").unwrap_or_else(|_| "default".into());
+        for name in presets.split(',') {
+            let params = PlanetParams::load_preset(name).expect("a preset");
+            let (atlas, _) = PlanetAtlas::load_or_build(
+                PlanetAtlas::default_cache_dir().as_deref(),
+                1,
+                &params,
+                7,
+                &AtlasProgress::default(),
+            );
+            let atlas = Arc::new(atlas);
+            let s = PlanetSampler::new(1, &params, 1.0, Arc::clone(&atlas));
+            let r = params.radius_m();
+            let mut shown = [0usize; 3];
+            for lm in atlas.landmarks().landmarks() {
+                let slot = match lm.kind {
+                    LandmarkKind::Volcano => (lm.params.values[0] as usize).min(1),
+                    LandmarkKind::Crater => 2,
+                    _ => continue,
+                };
+                if shown[slot] >= 3 {
+                    continue;
+                }
+                shown[slot] += 1;
+                let (east, _) = lm.frame();
+                let water = |d: DVec3| {
+                    s.water_level_m(d)
+                        .map_or(String::new(), |w| format!(" water {w:.0}"))
+                };
+                println!(
+                    "{name} {:?} {} at base {:.0}, footprint {:.0} m, values {:?}",
+                    lm.kind, lm.id, lm.base_m, lm.footprint_m, &lm.params.values
+                );
+                let n = 24;
+                for k in -n..=n {
+                    let x = lm.footprint_m * 1.1 * f64::from(k) / f64::from(n);
+                    let d = (lm.dir * r + east * x).normalize();
+                    println!(
+                        "  {x:>9.0} m: {:>8.0} m (atlas {:>8.0}){}",
+                        s.height_m(d),
+                        atlas.elevation_m(d),
+                        water(d)
+                    );
+                }
+            }
+        }
     }
 }
