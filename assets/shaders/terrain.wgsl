@@ -376,12 +376,13 @@ const CANOPY_HEIGHT_COLD_M: f32 = 17.0;
 const CANOPY_HEIGHT_TEMPERATE_M: f32 = 22.0;
 const CANOPY_HEIGHT_DRY_M: f32 = 9.0;
 // Crown cell (the variation period over it is whole: 3,000 cells), the bump's height over its
-// cell, and the albedo of a gap and of a lit crown top against the canopy colour.
+// cell, and the albedo of a gap and of a lit crown top against the canopy colour, which is their
+// mean, so the canopy keeps its brightness where the crowns fade.
 const CROWN_M: f32 = 10.0;
 const CROWN_CELLS: i32 = 3000;
 const CROWN_BUMP: f32 = 0.9;
-const CROWN_GAP: f32 = 0.5;
-const CROWN_TOP: f32 = 1.15;
+const CROWN_GAP: f32 = 0.6;
+const CROWN_TOP: f32 = 1.35;
 
 // The lift in metres of a vertex with canopy cover `cover`, ground moisture `m` and warmth `w`
 // at `distance_m` from the camera.
@@ -436,12 +437,13 @@ const GROUND_WARMTH_SHIFT: u32 = 30u;
 // vx_core::mesh::CANOPY_SHIFT: the far canopy cover in bits 20 to 23 of word 3 (D59).
 const CANOPY_SHIFT: u32 = 20u;
 
-// Far canopy (D59, D63): forest seen from beyond the trees' range, linear albedo. Closed conifer
-// stands read darkest and bluish, broadleaf a mid green, dry warm woodland olive. Tuning without
-// a measured source; the roughness of a leaf canopy and its openness (deep gaps between crowns).
-const CANOPY_COLD: vec3<f32> = vec3<f32>(0.016, 0.030, 0.020);
-const CANOPY_TEMPERATE: vec3<f32> = vec3<f32>(0.030, 0.058, 0.018);
-const CANOPY_DRY: vec3<f32> = vec3<f32>(0.052, 0.058, 0.024);
+// Far canopy (D59, D63): forest seen from beyond the trees' range, linear albedo: the mean leaf
+// colour of the conifer, broadleaf and acacia models (vx_worldgen flora palettes) times 0.6 for
+// the shade the crowns cast on each other, so a stand keeps its colour where the impostors give
+// way (M4.8 V). `vx_worldgen::surface_map` repeats the values. Tuning without a measured source; the roughness of a leaf canopy and its openness (deep gaps between crowns).
+const CANOPY_COLD: vec3<f32> = vec3<f32>(0.020, 0.051, 0.019);
+const CANOPY_TEMPERATE: vec3<f32> = vec3<f32>(0.047, 0.112, 0.019);
+const CANOPY_DRY: vec3<f32> = vec3<f32>(0.063, 0.092, 0.020);
 const CANOPY_ROUGHNESS: f32 = 0.9;
 const CANOPY_OPENNESS: f32 = 0.55;
 
@@ -755,6 +757,10 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
     );
     if lift > 0.0 {
         out.clip = frame.view_proj * vec4<f32>(relative_m + out.rock.xyz * lift, 1.0);
+        // The lifted edge of a stand is crowns down to its foot: the canopy covers the slope the
+        // lift draws, which would show as a pale bank of the ground's own material otherwise.
+        let grown = smoothstep(canopy_relief.from_m, canopy_relief.full_m, distance_m);
+        out.weight12_tint.w = max(out.weight12_tint.w, grown * smoothstep(0.05, 0.4, canopy));
     }
     // END V
     return out;
@@ -1038,9 +1044,13 @@ fn fs_main(in: VertexOut) -> GBuffer {
         normal = tilt_by_height(normal, relief_dpx, relief_dpy, lift_dx, lift_dy);
         let crown_weight = canopy * in.canopy_relief.y;
         if crown_weight > 0.0 {
+            // Seen at a slant a stand shows the sides of its crowns that face the viewer, not its
+            // level top: the mean normal leans halfway to the view, as the impostors' does.
+            let relative_m = in.rock.xyz * (rock_column.datum_radius_m - in.rock.w) + frame.planet.xyz;
+            normal = normalize(normal - crown_weight * normalize(relative_m));
             let footprint = max(length(relief_dpx), length(relief_dpy));
             let detail = 1.0 - smoothstep(0.3 * CROWN_M, 1.5 * CROWN_M, footprint);
-            var gaps = 0.88;
+            var gaps = 1.0;
             if detail > 0.0 {
                 // Crowns as the bumps of a value noise of the crown cell; the gradient by forward
                 // differences along two directions in the surface's plane.
@@ -1056,8 +1066,8 @@ fn fs_main(in: VertexOut) -> GBuffer {
                 gaps = mix(gaps, mix(CROWN_GAP, CROWN_TOP, top), detail);
                 openness = mix(openness, mix(openness, 0.25 + 0.75 * top, crown_weight), detail);
             }
-            // Past the crowns' resolution the gaps' share remains as a darker canopy.
-            rgb = rgb * mix(1.0, gaps, crown_weight);
+            // The surface map's canopy colour is the mean already.
+            rgb = rgb * mix(1.0, gaps, crown_weight * (1.0 - map_weight));
         }
     }
     // END V

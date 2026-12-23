@@ -45,7 +45,7 @@ use crate::textures::MaterialTextureSet;
 
 /// Version of the bake's rules; part of [`surface_map_key`], so a cached map from older rules is
 /// never loaded.
-pub const SURFACE_MAP_VERSION: u32 = 1;
+pub const SURFACE_MAP_VERSION: u32 = 2;
 
 /// Design default of the texels per face edge: 460 m texels at the 600 km default, 16.8 MB on
 /// the GPU as BC1 with mips (the renderer's `SurfaceMap`).
@@ -685,9 +685,9 @@ const SOIL_COLD: [f32; 3] = [0.94, 0.97, 1.04];
 const SOIL_HOT: [f32; 3] = [1.1, 0.95, 0.86];
 const WET_FROM: f32 = 0.93;
 const WET_ALBEDO: f32 = 0.8;
-const CANOPY_COLD: [f32; 3] = [0.016, 0.030, 0.020];
-const CANOPY_TEMPERATE: [f32; 3] = [0.030, 0.058, 0.018];
-const CANOPY_DRY: [f32; 3] = [0.052, 0.058, 0.024];
+const CANOPY_COLD: [f32; 3] = [0.020, 0.051, 0.019];
+const CANOPY_TEMPERATE: [f32; 3] = [0.047, 0.112, 0.019];
+const CANOPY_DRY: [f32; 3] = [0.063, 0.092, 0.020];
 
 fn moisture_stops(row: &[[f32; 3]; 4], m: f32) -> [f32; 3] {
     let t = mix3(row[0], row[1], smoothstep(0.1, 0.3, m));
@@ -850,6 +850,28 @@ mod tests {
         stamp(&mut cover, 64, d, 2.0, 1.0);
         assert_eq!(cover[texel_index(64, 4, 33, 33)], 1.0);
         assert_eq!(cover[texel_index(64, 4, 40, 32)], 0.0);
+    }
+
+    /// The far canopy keeps its colour where the terrain pass hands over to the map (M4.8 V).
+    #[test]
+    fn the_canopy_colours_are_the_terrain_shaders() {
+        let wgsl = include_str!("../../../assets/shaders/terrain.wgsl");
+        for (name, colour) in [
+            ("CANOPY_COLD", CANOPY_COLD),
+            ("CANOPY_TEMPERATE", CANOPY_TEMPERATE),
+            ("CANOPY_DRY", CANOPY_DRY),
+        ] {
+            let start = format!("const {name}: vec3<f32> = vec3<f32>(");
+            let rest = wgsl.split(start.as_str()).nth(1).expect("constant");
+            let values: Vec<f32> = rest
+                .split(')')
+                .next()
+                .expect("closing bracket")
+                .split(',')
+                .map(|v| v.trim().parse().expect("number"))
+                .collect();
+            assert_eq!(values, colour, "{name}");
+        }
     }
 
     #[test]

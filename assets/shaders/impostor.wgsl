@@ -78,6 +78,15 @@ const FRAMES: u32 = 8u;
 const EXTENT: f32 = 1.05;
 // GGX roughness of a crown seen from afar: mostly leaf (0.72) with bark (0.9).
 const ROUGHNESS: f32 = 0.78;
+// Shade of a stand's crowns on each other beyond the shadow cascades, as a factor on the albedo
+// at a crown's foot and at its top, and the shares of the impostor range over which it grows. The
+// mean over a crown is about the 0.6 of the far canopy's colour (`CANOPY_COLD` in terrain.wgsl),
+// so a forest keeps its brightness where the terrain's canopy takes over. Tuning without a
+// measured source.
+const STAND_SHADE_FOOT: f32 = 0.35;
+const STAND_SHADE_TOP: f32 = 0.95;
+const STAND_SHADE_FROM: f32 = 0.3;
+const STAND_SHADE_FULL: f32 = 0.75;
 
 // ---------------------------------------------------------------------------------------------
 // Shared
@@ -162,8 +171,10 @@ struct DrawOut {
     @location(5) @interpolate(flat) east: vec3<f32>,
     @location(6) @interpolate(flat) up: vec3<f32>,
     // x: the share of the pixels drawn (the thinning's and the range's fades). y: the progress
-    // through the crossfade band from the model. z: the extent in metres. w: the colour jitter.
+    // through the crossfade band from the model. z: unused. w: the colour jitter.
     @location(7) @interpolate(flat) fade: vec4<f32>,
+    // The stand's shade on the albedo.
+    @location(8) shade: f32,
 };
 
 const CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
@@ -228,6 +239,7 @@ fn impostor_corner(instance: u32, vertex: u32, light: vec3<f32>) -> DrawOut {
         grid = array<vec2<f32>, 3>(cell + vec2<f32>(1.0), cell + vec2<f32>(0.0, 1.0), cell + vec2<f32>(1.0, 0.0));
         out.weights = vec3<f32>(t.x + t.y - 1.0, 1.0 - t.x, 1.0 - t.y);
     }
+    // Along a parallel light the push below moves no texture coordinate.
     let ray = select(normalize(p), -light, shadow);
     var uv: array<vec2<f32>, 3>;
     for (var k = 0u; k < 3u; k++) {
@@ -252,7 +264,6 @@ fn impostor_corner(instance: u32, vertex: u32, light: vec3<f32>) -> DrawOut {
     );
     out.east = east;
     out.up = up;
-    out.position_m = p;
     // Thinning: a tree fades out over the last share of the kept share before its roll passes
     // it, so it never pops; the range: the impostors fade out at its end, where the canopy
     // relief of the terrain has taken over.
@@ -261,7 +272,13 @@ fn impostor_corner(instance: u32, vertex: u32, light: vec3<f32>) -> DrawOut {
     let range = 1.0 - smoothstep((1.0 - impostor_params.band.w) * impostor_params.band.z, impostor_params.band.z, d);
     let band = smoothstep(impostor_params.band.x, impostor_params.band.y, d);
     let tint = (inst.packed >> 16u) & 0xffu;
-    out.fade = vec4<f32>(thin * range, select(band, 1.0, shadow), extent, f32(tint >> 6u) / 3.0 - 0.5);
+    out.fade = vec4<f32>(thin * range, select(band, 1.0, shadow), 0.0, f32(tint >> 6u) / 3.0 - 0.5);
+    let height = clamp(0.5 + dot(p - centre, up) / max(2.0 * half_height, 1.0e-3), 0.0, 1.0);
+    let far = smoothstep(STAND_SHADE_FROM, STAND_SHADE_FULL, d / max(impostor_params.band.z, 1.0));
+    out.shade = mix(1.0, mix(STAND_SHADE_FOOT, STAND_SHADE_TOP, height), far);
+    // The caster stands behind the crown as the light sees it: at the crown's centre it would cut
+    // the camera facing quad of its own tree, and half of every crown would lie in shade.
+    out.position_m = select(p, p - light * (across + half_height * sin_up), shadow);
     out.clip = vec4<f32>(p, 1.0);
     return out;
 }
@@ -355,7 +372,7 @@ fn fs_main(in: DrawOut) -> GBuffer {
     let north = cross(in.east, in.up);
     let normal = normalize(in.east * n.x + in.up * n.y + north * n.z);
     let jitter = in.fade.w;
-    let albedo = a.rgb / max(a.a, 1.0e-4)
+    let albedo = a.rgb / max(a.a, 1.0e-4) * in.shade
         * vec3<f32>(1.0 + 0.08 * jitter, 1.0 + 0.04 * jitter, 1.0 - 0.06 * jitter);
     var out: GBuffer;
     out.albedo = vec4<f32>(albedo, ROUGHNESS);
