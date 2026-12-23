@@ -42,8 +42,6 @@ use crate::hydro::{LakeRecord, WaterMix, WaterOptics};
 
 pub(crate) use graph::{SphereGraph, par_chunks};
 pub(crate) use pyramid::{FaceGrids, RiverCells, river_cells};
-/// `CATMULL_ROM_OVERSHOOT` as f64.
-pub(crate) const CATMULL_ROM_OVERSHOOT_F64: f64 = pyramid::CATMULL_ROM_OVERSHOOT as f64;
 
 /// Bumped whenever the pipeline changes what it writes, so cached files of an older pipeline are
 /// rebuilt (D31). The test `the_version_is_pinned_to_the_output` fails on any change of the output
@@ -54,8 +52,9 @@ pub(crate) const CATMULL_ROM_OVERSHOOT_F64: f64 = pyramid::CATMULL_ROM_OVERSHOOT
 /// the discharge (D53); the erodibility follows the precipitation. Version 6: the geology layer
 /// (D67): the tectonic fields kept, provinces with rock columns, volcano, crater and ice lists,
 /// and the landmarks (D68) written into the elevation before the drainage (pre hydrology) or
-/// after the hydrology.
-pub const ATLAS_VERSION: u32 = 6;
+/// after the hydrology. Version 7: the glacial and karst recipes (post hydrology), their tarns,
+/// cenotes and fjords in the water level channel, river levels following lowered floors.
+pub const ATLAS_VERSION: u32 = 7;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
 /// the cache file.
@@ -874,6 +873,33 @@ impl PlanetAtlas {
             if let Some(d) = deepest {
                 let k = usize::from(face) * side * side + j as usize * side + i as usize;
                 out[k] = out[k].min(-d);
+            }
+        }
+        // A landmark's tarn or cenote holds its water in its own basin: its node takes the
+        // body's allowance, so the water does not spread over the lower ground of the cells
+        // around it (a trough below a cirque's lip, D56). The dry nodes around it take the
+        // negative allowance that brings the blend to zero at the body's reach; their height above
+        // the level (a headwall) would dry the middle of the basin.
+        let spacing_m = self.radius_m * std::f64::consts::FRAC_PI_2 / f64::from(self.cells);
+        for lm in self.geology.landmarks.landmarks() {
+            let Some(recipe) = lm.kind.recipe() else {
+                continue;
+            };
+            for body in recipe.water_bodies(lm, self.radius_m) {
+                let (face, x, y) = locate(body.dir);
+                let (i, j) = self.elevation.nearest_node(x, y);
+                let k = usize::from(face) * side * side + j as usize * side + i as usize;
+                out[k] = body.allowance_m as f32;
+                let share = (body.reach_m / spacing_m).clamp(0.05, 1.0);
+                let outside = -(body.allowance_m * (1.0 - share) / share) as f32;
+                for nj in (j as i32 - 1).max(0)..=(j as i32 + 1).min(n) {
+                    for ni in (i as i32 - 1).max(0)..=(i as i32 + 1).min(n) {
+                        if wet(face, ni, nj).is_none() {
+                            let k = usize::from(face) * side * side + nj as usize * side;
+                            out[k + ni as usize] = outside;
+                        }
+                    }
+                }
             }
         }
         out

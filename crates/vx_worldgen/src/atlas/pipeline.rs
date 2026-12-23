@@ -237,6 +237,7 @@ fn build(
             &tectonics,
             &fields.hardness,
             None,
+            None,
             params,
             seed,
         );
@@ -260,7 +261,8 @@ fn build(
     progress.set(AtlasStage::Climate, 0);
     let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
     let mut elevation = graph.to_face_grids(&to_f32(&surface.elevation), 0.0, threads);
-    let water_level = graph.to_face_grids(&water_levels(&surface), PlanetAtlas::NO_WATER, threads);
+    let mut vertex_water = water_levels(&surface);
+    let mut water_level = graph.to_face_grids(&vertex_water, PlanetAtlas::NO_WATER, threads);
     let climate = {
         profiling::scope!("atlas climate");
         super::climate::Climate::compute(&elevation, &water_level, &rivers, params, seed)
@@ -293,11 +295,13 @@ fn build(
         // form into the stored elevation (D68); the climate and biomes are not recomputed.
         let moisture = graph.vertex_values(&climate.moisture);
         geo.elevation = std::mem::take(&mut surface.elevation);
+        let before: Vec<f64> = geo.contribution.clone();
         let written = geo.stage(
             RecipeStage::PostHydrology,
             &graph,
             &tectonics,
             &fields.hardness,
+            Some(&mut vertex_water),
             Some(ViewHydro {
                 log_area: &h.log_area,
                 discharge: &h.discharge,
@@ -312,6 +316,21 @@ fn build(
         surface.elevation = std::mem::take(&mut geo.elevation);
         if written {
             elevation = graph.to_face_grids(&to_f32(&surface.elevation), 0.0, threads);
+            water_level = graph.to_face_grids(&vertex_water, PlanetAtlas::NO_WATER, threads);
+            // A river through a form that lowered its valley (a glacial trough, a karst plain)
+            // follows the new floor: each point's level moves by what the stage wrote at its
+            // vertex, then stays non increasing downstream (D52, D68).
+            for (river, ids) in rivers.iter_mut().zip(&river_vertices) {
+                let mut last = f32::MAX;
+                for (point, &v) in river.points.iter_mut().zip(ids) {
+                    let dh = geo.contribution[v as usize] - before[v as usize];
+                    if dh != 0.0 {
+                        point.level_m = (f64::from(point.level_m) + dh) as f32;
+                    }
+                    point.level_m = point.level_m.min(last);
+                    last = point.level_m;
+                }
+            }
         }
         let mut river_mix = Vec::new();
         let mut river_offsets = vec![0u32];
@@ -443,6 +462,7 @@ impl BuildGeology {
         graph: &SphereGraph,
         tectonics: &VertexTectonics,
         hardness: &[f64],
+        water: Option<&mut [f32]>,
         hydro: Option<ViewHydro<'_>>,
         params: &PlanetParams,
         seed: u64,
@@ -467,6 +487,7 @@ impl BuildGeology {
             province: &mut self.province,
             provinces: &mut self.provinces,
             seed: derive_seed64(seed, STREAM_PROVINCES ^ 0x1A7 ^ stage as u64),
+            water,
         };
         landmark::write_stage(&mut grid, &fresh);
         !fresh.is_empty()
@@ -651,6 +672,7 @@ mod tests {
             (4, 0x700d_e561_eeb7_94b1, 0x8b30_4943_d92a_c06b),
             (5, 0xe478_2c90_ee65_cd0e, 0x44f6_9f17_ee53_e79b),
             (6, 0x1acc_209d_4cb8_c30b, 0x1b28_efb4_30a0_4a1f),
+            (7, 0x377d_c2a8_80ff_24fc, 0x1b28_efb4_30a0_4a1f),
         ];
         let built = fingerprint(&shared().0);
         let placeholder = fingerprint(&PlanetAtlas::placeholder(1, &params(64)));

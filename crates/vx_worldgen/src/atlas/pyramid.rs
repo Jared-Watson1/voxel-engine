@@ -654,12 +654,15 @@ impl BoundsPyramid {
     /// river listed for the cell (`carve_depth_m` below the interpolant, or down to
     /// `carve_floor_m`, whichever is lower), widened by the noise reach of the stencil on both
     /// sides; then the max and min over 2 x 2 blocks down to one cell per face. The carve slices
-    /// hold one value per cell and may be empty.
+    /// hold one value per cell and may be empty. `landmark_m`, when given, holds per node the
+    /// most the landmarks lower (first grid) and raise (second) the ground there: the low bound
+    /// drops and the high bound rises by the largest of each over the stencil (D68).
     pub(crate) fn build(
         elevation: &FaceGrids,
         noise_reach_m: &FaceGrids,
         carve_depth_m: &[f32],
         carve_floor_m: &[f32],
+        landmark_m: Option<(&FaceGrids, &FaceGrids)>,
     ) -> Self {
         let n = elevation.cells as i32;
         let mut lo = Vec::with_capacity(6 * (n * n) as usize);
@@ -686,8 +689,13 @@ impl BoundsPyramid {
                     {
                         low = (low - depth).min(floor);
                     }
-                    lo.push(low - reach);
-                    hi.push(e_hi + overshoot + reach);
+                    let (mut down, mut up) = (0.0f32, 0.0f32);
+                    if let Some((d, u)) = landmark_m {
+                        down = d.stencil(face, i, j).iter().copied().fold(0.0, f32::max);
+                        up = u.stencil(face, i, j).iter().copied().fold(0.0, f32::max);
+                    }
+                    lo.push(low - reach - down);
+                    hi.push(e_hi + overshoot + reach + up);
                     cell += 1;
                 }
             }
@@ -883,7 +891,7 @@ mod tests {
             }
         }
         let zero = FaceGrids::new(n, 0.0);
-        let pyramid = BoundsPyramid::build(&g, &zero, &[], &[]);
+        let pyramid = BoundsPyramid::build(&g, &zero, &[], &[], None);
         assert_eq!(pyramid.levels.len(), 5);
         for face in 0..6u8 {
             for k in 0..500 {
