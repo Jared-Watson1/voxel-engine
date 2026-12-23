@@ -77,6 +77,17 @@ impl TectonicsView {
     }
 }
 
+/// `params` with the atlas inputs the planet's physics sets (D69): the relief after the gravity
+/// ([`PlanetParams::effective_relief_m`]) and the erosion strength after the age
+/// ([`PlanetParams::effective_erosion_strength`]). Both are the configured values bit for bit at
+/// the reference gravity and age, so the default world is unchanged.
+pub(crate) fn effective_params(params: &PlanetParams) -> PlanetParams {
+    let mut out = *params;
+    out.atlas.relief_m = params.effective_relief_m();
+    out.atlas.erosion_strength = params.effective_erosion_strength();
+    out
+}
+
 fn build(
     seed: u64,
     params: &PlanetParams,
@@ -84,6 +95,10 @@ fn build(
     progress: &AtlasProgress,
 ) -> (PlanetAtlas, AtlasReport) {
     profiling::scope!("atlas build");
+    // The cache key hashes the configured parameters, not the effective ones.
+    let key = super::file::cache_key(seed, params);
+    let effective = effective_params(params);
+    let params = &effective;
     let start = Instant::now();
     let mut stage_ms: Vec<(AtlasStage, f64)> = Vec::new();
     let mut lap = Instant::now();
@@ -155,6 +170,7 @@ fn build(
                 steps: params.atlas.erosion_steps,
                 strength: params.atlas.erosion_strength,
                 relief_m: relief,
+                uplift_scale: params.tectonic_activity,
                 precipitation_share: params.atlas.precipitation_erosion,
             },
             threads,
@@ -175,7 +191,16 @@ fn build(
         let surface = drainage::finalise(&graph, eroded, params, seed, threads);
         progress.set(AtlasStage::Drainage, 50);
         let (rivers, river_vertices) = rivers::trace(&graph, &surface, params);
-        let roughness = drainage::roughness(&graph, &surface, &fields.hardness, params, threads);
+        let mut roughness =
+            drainage::roughness(&graph, &surface, &fields.hardness, params, threads);
+        // Old worlds are smoother and young ones rougher (D69); exactly 1 at the reference age,
+        // where the channel is left untouched. The power is deterministic (D5).
+        let power = params.roughness_exponent();
+        if power != 1.0 {
+            for r in &mut roughness {
+                *r = hydrology::pow_det(*r, power).clamp(0.0, 1.0);
+            }
+        }
         (surface, rivers, river_vertices, roughness)
     };
     end_stage(AtlasStage::Drainage, &mut lap);
@@ -264,7 +289,7 @@ fn build(
     end_stage(AtlasStage::Hydrology, &mut lap);
 
     progress.set(AtlasStage::Finishing, 0);
-    let atlas = {
+    let mut atlas = {
         profiling::scope!("atlas finish");
         let roughness = graph.to_face_grids(&to_f32(&roughness), 0.0, threads);
         let hardness = graph.to_face_grids(&to_f32(&fields.hardness), 0.0, threads);
@@ -287,6 +312,7 @@ fn build(
             hydro,
         )
     };
+    atlas.key = key;
     end_stage(AtlasStage::Finishing, &mut lap);
     progress.set(AtlasStage::Done, 100);
     let total_ms = start.elapsed().as_secs_f64() * 1.0e3;
@@ -317,7 +343,7 @@ fn water_levels(surface: &Surface) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
 
     use super::*;
     use crate::atlas::ATLAS_VERSION;
@@ -593,6 +619,7 @@ mod tests {
             steps: p.atlas.erosion_steps,
             strength: p.atlas.erosion_strength,
             relief_m: p.atlas.relief_m,
+            uplift_scale: 1.0,
             precipitation_share: p.atlas.precipitation_erosion,
         };
         erosion::erode(
@@ -668,6 +695,7 @@ mod tests {
             steps: 48,
             strength: p.atlas.erosion_strength,
             relief_m: p.atlas.relief_m,
+            uplift_scale: 1.0,
             precipitation_share: share,
         };
         erosion::erode(
@@ -802,6 +830,87 @@ mod tests {
             println!("radius {radius_km} km: {stats:?}");
             assert!((stats.land_fraction - 0.38).abs() < 0.02);
         }
+    }
+
+    /// Mean land elevation over the relief and mean land roughness of an atlas.
+    fn land_shape(atlas: &PlanetAtlas) -> (f64, f64) {
+        let elevation = atlas.elevation.interior();
+        let roughness = atlas.roughness.interior();
+        let (mut e, mut r, mut n) = (0.0f64, 0.0f64, 0usize);
+        for (&h, &x) in elevation.iter().zip(&roughness) {
+            if h > 0.0 {
+                e += f64::from(h);
+                r += f64::from(x);
+                n += 1;
+            }
+        }
+        let n = n.max(1) as f64;
+        let top = elevation.iter().copied().fold(0.0f32, f32::max).max(1.0);
+        (e / n / f64::from(top), r / n)
+    }
+
+    /// Each planet preset, and gravity at both ends of its range (D69): the atlas builds with
+    /// its land fraction, its highest land at the effective relief, and that land inside the
+    /// shell of every octree level, which stays under the top of the atmosphere.
+    #[test]
+    fn presets_build_and_respect_the_shells() {
+        let mut cases: Vec<(String, PlanetParams)> =
+            ["default", "light-dry-old", "heavy-wet-young"]
+                .iter()
+                .map(|name| (name.to_string(), PlanetParams::load_preset(name).unwrap()))
+                .collect();
+        for g in [
+            *PlanetParams::SURFACE_GRAVITY_RANGE_M_S2.start(),
+            *PlanetParams::SURFACE_GRAVITY_RANGE_M_S2.end(),
+        ] {
+            let p = PlanetParams {
+                surface_gravity_m_s2: g,
+                ..PlanetParams::default()
+            };
+            cases.push((format!("gravity {g}"), p));
+        }
+        let mut shapes = Vec::new();
+        for (name, mut p) in cases {
+            p.atlas.cells_per_face = 64;
+            p.atlas.erosion_steps = 24;
+            let atlas = Arc::new(PlanetAtlas::build(5, &p, 2, &AtlasProgress::default()));
+            let stats = atlas.stats();
+            let relief = p.effective_relief_m();
+            let shape = land_shape(&atlas);
+            println!("{name}: relief {relief:.0} m, shape {shape:?}, {stats:?}");
+            shapes.push((name.clone(), shape));
+            let target = 1.0 - p.atlas.ocean_fraction;
+            assert!(
+                (stats.land_fraction - target).abs() < 0.02,
+                "{name}: {stats:?}"
+            );
+            assert!(
+                (stats.max_elevation_m - relief).abs() < 1.0,
+                "{name}: {} vs {relief}",
+                stats.max_elevation_m
+            );
+            assert!(relief <= PlanetParams::RELIEF_SHELL_SHARE * p.radius_m());
+            let sampler = crate::PlanetSampler::new(5, &p, 1.0, Arc::clone(&atlas));
+            let radius = p.radius_m();
+            let (lo, hi) = atlas.global_bounds_m();
+            for level in 0..14u8 {
+                let (inner, outer) = sampler.shell_at_m(level);
+                assert!(
+                    inner < radius + f64::from(lo) && radius + f64::from(hi) < outer,
+                    "{name}: level {level} shell {inner}..{outer} misses {lo}..{hi}"
+                );
+            }
+            let (_, outer) = sampler.shell_m();
+            let top = p.atmosphere.top_m(radius);
+            assert!(
+                outer - radius < 0.5 * top,
+                "{name}: shell {} m against an atmosphere top of {top} m",
+                outer - radius
+            );
+        }
+        let shape = |name: &str| shapes.iter().find(|(n, _)| n == name).unwrap().1;
+        // The old world is smoother than the young one.
+        assert!(shape("light-dry-old").1 < shape("heavy-wet-young").1);
     }
 
     #[test]

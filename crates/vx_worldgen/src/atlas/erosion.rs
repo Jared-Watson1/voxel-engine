@@ -248,6 +248,9 @@ pub(crate) struct ErosionSettings {
     pub(crate) strength: f64,
     /// Metres the reference uplift rate raises over the erosion time.
     pub(crate) relief_m: f64,
+    /// Factor on every uplift rate, the planet's `tectonic_activity` (D69); 1 leaves the solve
+    /// unchanged bit for bit.
+    pub(crate) uplift_scale: f64,
     /// Share of the erodibility that follows the precipitation (`precipitation_erosion`).
     pub(crate) precipitation_share: f64,
 }
@@ -270,7 +273,7 @@ pub(crate) fn erode(
     let count = graph.len();
     let per_time = |u: &[f64]| -> Vec<f64> {
         u.iter()
-            .map(|u| u.max(0.0) * settings.relief_m / EROSION_TIME)
+            .map(|u| u.max(0.0) * settings.relief_m * settings.uplift_scale / EROSION_TIME)
             .collect()
     };
     let rate = per_time(&fields.uplift);

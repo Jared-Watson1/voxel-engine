@@ -92,6 +92,10 @@ pub(crate) fn cache_key(seed: u64, params: &PlanetParams) -> AtlasKey {
     };
     let f = |x: f64| x.to_bits();
     mix(f(params.radius_km));
+    // The planet's physics enters the relief, the erosion and the uplift (D69).
+    mix(f(params.surface_gravity_m_s2));
+    mix(f(params.age_gyr));
+    mix(f(params.tectonic_activity));
     let a = &params.atlas;
     mix(u64::from(a.cells_per_face));
     mix(u64::from(a.plate_count));
@@ -876,6 +880,33 @@ mod tests {
         let mut r = p;
         r.atmosphere.mie_asymmetry = 0.5;
         assert_eq!(a, cache_key(1, &r), "the atmosphere is not an atlas input");
+    }
+
+    #[test]
+    fn cache_key_changes_with_gravity_age_and_activity() {
+        let p = PlanetParams::default();
+        let a = cache_key(1, &p);
+        let edits: [fn(&mut PlanetParams); 3] = [
+            |q| q.surface_gravity_m_s2 = 3.7,
+            |q| q.age_gyr = 8.0,
+            |q| q.tectonic_activity = 1.8,
+        ];
+        for edit in edits {
+            let mut q = p;
+            edit(&mut q);
+            assert_ne!(a, cache_key(1, &q));
+        }
+    }
+
+    #[test]
+    fn an_atlas_built_on_another_planet_keeps_the_key_of_its_configured_parameters() {
+        let mut p = params(64);
+        p.surface_gravity_m_s2 = 3.7;
+        p.age_gyr = 8.0;
+        p.atlas.erosion_steps = 8;
+        let built = PlanetAtlas::build(5, &p, 2, &AtlasProgress::default());
+        assert_eq!(built.key(), cache_key(5, &p));
+        assert_eq!(PlanetAtlas::placeholder(5, &p).key(), cache_key(5, &p));
     }
 
     #[test]

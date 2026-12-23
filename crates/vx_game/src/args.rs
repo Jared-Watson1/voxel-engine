@@ -13,6 +13,9 @@ pub struct Args {
     pub lod_levels: Option<u32>,
     /// Planet radius override for this run (the 50 km parameter run of D11).
     pub radius_km: Option<f64>,
+    /// Planet preset from `assets/config/planets/<name>.ron` that replaces the planet block of
+    /// `system.ron` for this run (D69); `--radius-km` applies on top of it.
+    pub planet: Option<String>,
     pub seed: Option<u64>,
     pub workers: Option<usize>,
     pub vsync: bool,
@@ -122,7 +125,9 @@ OPTIONS:
     --radius-km <km>        override the planet radius from assets/config/system.ron (the river
                             area threshold scales with the surface, the relief, ocean depth and
                             shape noise with the square root of the radius)
-    --seed <n>              override the world seed for this run
+    --planet <name>         a planet preset from assets/config/planets/ (default, light-dry-old,
+                            heavy-wet-young) in place of the planet block of system.ron
+    --seed <n>             override the world seed for this run
     --workers <n>           worker threads for the job system (default: cores minus one)
     --no-vsync              present without waiting for vertical blank (uncapped frame rate)
     --size <WxH>            window size in physical pixels (default 1920x1080)
@@ -220,6 +225,7 @@ impl Args {
             lod_radius_chunks: None,
             lod_levels: None,
             radius_km: None,
+            planet: None,
             seed: None,
             workers: None,
             vsync: true,
@@ -270,6 +276,7 @@ impl Args {
                 "--lod-radius" => args.lod_radius_chunks = Some(value()?.parse()?),
                 "--lod-levels" => args.lod_levels = Some(value()?.parse()?),
                 "--radius-km" => args.radius_km = Some(value()?.parse()?),
+                "--planet" => args.planet = Some(value()?),
                 "--descent" => args.descent = true,
                 "--descent-top" => args.descent_top_km = value()?.parse()?,
                 "--descent-climb" => args.descent_climb_s = value()?.parse()?,
@@ -359,7 +366,8 @@ mod tests {
              --flight-km 2 --flight-speed 50 --edit-test --lod-radius 6 --seed 7 --workers 3 \
              --brush-radius 6 --no-overlay --radius-km 50 --lod-levels 10 --descent \
              --descent-top 80 --descent-climb 20 --time-of-day 0.25 --warp 60 --exposure -1 \
-             --pitch -30 --heading 45 --walk --no-hud --atlas-dir /tmp/atlas --no-atlas-cache",
+             --pitch -30 --heading 45 --walk --no-hud --atlas-dir /tmp/atlas --no-atlas-cache \
+             --planet light-dry-old",
         )
         .unwrap()
         .unwrap();
@@ -376,6 +384,7 @@ mod tests {
         assert_eq!(a.lod_radius_chunks, Some(6.0));
         assert_eq!(a.lod_levels, Some(10));
         assert_eq!(a.radius_km, Some(50.0));
+        assert_eq!(a.planet.as_deref(), Some("light-dry-old"));
         assert!(a.descent);
         assert_eq!((a.descent_top_km, a.descent_climb_s), (80.0, 20.0));
         assert_eq!(a.time_of_day, Some(0.25));

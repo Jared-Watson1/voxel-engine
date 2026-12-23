@@ -12,9 +12,10 @@ use vx_core::PlanetParams;
 use vx_worldgen::{AtlasProgress, Flora, FloraSite, PlanetAtlas, PlanetSampler, Species};
 
 const USAGE: &str = "\
-USAGE: vx_tools scenic [--radius-km <km>] [--seed <n>] [--cells <n>] [--count <n>] [--shore]
-                       [--flora] [--confluences] [--falls] [--latitude <deg> --longitude <deg>]
-                       [--placeholder]
+USAGE: vx_tools scenic [--planet <name>] [--radius-km <km>] [--seed <n>] [--cells <n>]
+                       [--count <n>] [--shore] [--flora] [--confluences] [--falls]
+                       [--latitude <deg> --longitude <deg>]
+                       [--placeholder] [--atlas-dir <dir>]
 
 Prints the best river valley viewpoints (a wide river with the highest ground within 15 km) as
 game flags: the camera stands on the valley side facing the river. --shore lists coast
@@ -22,7 +23,8 @@ viewpoints facing the sea. --flora lists places by their vegetation (D59): broad
 conifer forest, the conifers at the tree line, grassland and dry land. --confluences lists
 places where a river joins another, --falls the steepest reaches (D52), both as a view from
 300 m up looking down at the place. With a start position,
-the distance to the nearest river point.";
+the distance to the nearest river point. --planet reads a preset from assets/config/planets/
+(D69) in place of the design default planet.";
 
 /// Ring over which the relief around a river point is measured.
 const RING_M: f64 = 15_000.0;
@@ -35,6 +37,8 @@ const SHORE_MAX_M: f64 = 70.0;
 
 struct Options {
     radius_km: Option<f64>,
+    planet: Option<String>,
+    atlas_dir: Option<std::path::PathBuf>,
     seed: u64,
     cells: Option<u32>,
     count: usize,
@@ -49,6 +53,8 @@ struct Options {
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut options = Options {
         radius_km: None,
+        planet: None,
+        atlas_dir: None,
         seed: 1,
         cells: None,
         count: 8,
@@ -92,6 +98,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         let number = || value.parse::<f64>().map_err(|e| format!("{flag}: {e}"));
         match flag.as_str() {
             "--radius-km" => options.radius_km = Some(number()?),
+            "--planet" => options.planet = Some(value.clone()),
+            "--atlas-dir" => options.atlas_dir = Some(value.clone().into()),
             "--seed" => options.seed = number()? as u64,
             "--cells" => options.cells = Some(number()? as u32),
             "--count" => options.count = number()? as usize,
@@ -104,7 +112,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         options.start = Some((a, b));
     }
 
-    let mut planet = PlanetParams::default();
+    let mut planet = match &options.planet {
+        Some(name) => PlanetParams::load_preset(name).map_err(|e| format!("planet {name}: {e}"))?,
+        None => PlanetParams::default(),
+    };
     if let Some(r) = options.radius_km {
         planet = planet.with_radius_km(r);
     }
@@ -115,7 +126,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let atlas = if options.placeholder {
         PlanetAtlas::placeholder(options.seed, &planet)
     } else {
-        let dir = PlanetAtlas::default_cache_dir();
+        let dir = options
+            .atlas_dir
+            .clone()
+            .or_else(PlanetAtlas::default_cache_dir);
         PlanetAtlas::load_or_build(
             dir.as_deref(),
             options.seed,

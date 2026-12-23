@@ -40,6 +40,8 @@ const CHANNELS: [&str; 20] = [
 
 struct Options {
     radius_km: Option<f64>,
+    /// Planet preset from `assets/config/planets/` (D69) in place of the design default.
+    planet: Option<String>,
     seed: u64,
     cells: Option<u32>,
     precipitation_erosion: Option<f64>,
@@ -54,7 +56,10 @@ struct Options {
 
 pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
     let options = parse(args)?;
-    let mut planet = PlanetParams::default();
+    let mut planet = match &options.planet {
+        Some(name) => PlanetParams::load_preset(name).map_err(|e| format!("planet {name}: {e}"))?,
+        None => PlanetParams::default(),
+    };
     if let Some(r) = options.radius_km {
         planet = planet.with_radius_km(r);
     }
@@ -325,6 +330,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut o = Options {
         radius_km: None,
+        planet: None,
         seed: 1,
         cells: None,
         precipitation_erosion: None,
@@ -353,6 +359,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         let bad = |e: String| format!("bad value for {flag}: {e}");
         match flag.as_str() {
             "--radius-km" => o.radius_km = Some(value.parse().map_err(|e| bad(format!("{e}")))?),
+            "--planet" => o.planet = Some(value),
             "--precipitation-erosion" => {
                 o.precipitation_erosion = Some(value.parse().map_err(|e| bad(format!("{e}")))?)
             }

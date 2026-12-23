@@ -21,6 +21,10 @@ const STREAM_PLACEHOLDER: u64 = 0x30;
 pub(crate) const MIN_MIP_CELLS: u32 = 8;
 
 pub(crate) fn build(seed: u64, params: &PlanetParams) -> PlanetAtlas {
+    // The key hashes the configured parameters; the shape follows the effective relief (D69).
+    let key = super::file::cache_key(seed, params);
+    let effective = super::pipeline::effective_params(params);
+    let params = &effective;
     let n = params.atlas.cells_per_face.max(2);
     let radius_m = params.radius_m();
     let atlas = &params.atlas;
@@ -113,7 +117,7 @@ pub(crate) fn build(seed: u64, params: &PlanetParams) -> PlanetAtlas {
     let climate = Climate::compute(&elevation, &water_level, &[], params, seed);
     let biome = biomes::classify(&elevation, &climate.temperature, &climate.moisture, params);
 
-    finish(
+    let mut atlas = finish(
         seed,
         params,
         radius_m,
@@ -132,7 +136,9 @@ pub(crate) fn build(seed: u64, params: &PlanetParams) -> PlanetAtlas {
             hydro.precipitation = climate.precipitation.clone();
             hydro
         },
-    )
+    );
+    atlas.key = key;
+    atlas
 }
 
 /// The reach of the shape and detail noise above and below a node of roughness `roughness`: the

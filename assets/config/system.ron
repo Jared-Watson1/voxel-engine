@@ -16,6 +16,12 @@
             surface_gravity_m_s2: 9.81,
             rotation_period_s: 3600.0,
             axial_tilt_deg: 15.0,
+            // Surface age in Gyr (0.5 to 10) and tectonic activity relative to Earth (0.2 to 2):
+            // the atlas erosion and roughness, and the uplift rates (D69). Gravity scales the
+            // atlas relief as 9.81 / g. `--planet <name>` replaces this block with a preset from
+            // assets/config/planets/.
+            age_gyr: 4.5,
+            tectonic_activity: 1.0,
             // Terrain below the atlas scale (D32): shape noise scaled by the atlas roughness,
             // beaches, soil layers, river channels and valleys.
             terrain: (

@@ -24,6 +24,9 @@ pub enum ConfigError {
     #[error("parsing world config: {0}")]
     /// The RON text is malformed or does not match the fields.
     Parse(#[from] ron::error::SpannedError),
+    #[error("planet preset name {0:?} must be letters, digits, '-' or '_'")]
+    /// A planet preset name that is not a plain file stem (D69).
+    PresetName(String),
     #[error("{field} = {value} must be a power of two")]
     /// A value that must be a power of two is not.
     NotPowerOfTwo {
@@ -232,6 +235,18 @@ pub struct PlanetParams {
     /// Angle between the rotation axis and the orbit normal. Design default 15 degrees.
     /// Range [`PlanetParams::AXIAL_TILT_RANGE_DEG`].
     pub axial_tilt_deg: f64,
+    /// Age of the surface in billions of years (D69): an old world has had longer to wear its
+    /// ranges down, so the atlas erosion strength is multiplied by
+    /// `(age_gyr / 4.5)^AGE_EROSION_EXPONENT` and the roughness channel is raised to the power
+    /// `(age_gyr / 4.5)^AGE_ROUGHNESS_EXPONENT` (see [`PlanetParams::effective_erosion_strength`]
+    /// and [`PlanetParams::roughness_exponent`]). Design default 4.5 (Earth), which leaves both
+    /// untouched. Range [`PlanetParams::AGE_RANGE_GYR`].
+    pub age_gyr: f64,
+    /// Tectonic activity relative to Earth (D69): a factor on the plate uplift rates of the
+    /// atlas erosion solve, so an active world keeps the raw uplift's young, sharp forms against
+    /// the erosion and a quiet one is worn to the drainage network's shape. Design default 1.0,
+    /// which leaves the solve untouched. Range [`PlanetParams::TECTONIC_ACTIVITY_RANGE`].
+    pub tectonic_activity: f64,
     /// Terrain shape and materials below the atlas scale; heights are radial, relative to the sea
     /// level at the mean radius.
     pub terrain: TerrainParams,
@@ -832,6 +847,8 @@ impl Default for PlanetParams {
             surface_gravity_m_s2: 9.81,
             rotation_period_s: 3600.0,
             axial_tilt_deg: 15.0,
+            age_gyr: 4.5,
+            tectonic_activity: 1.0,
             terrain: TerrainParams::default(),
             atlas: AtlasParams::default(),
             atmosphere: AtmosphereParams::default(),
@@ -1422,6 +1439,48 @@ impl PlanetParams {
     pub const ROTATION_PERIOD_RANGE_S: RangeInclusive<f64> = 60.0..=1.0e8;
     /// Supported range of `axial_tilt_deg`.
     pub const AXIAL_TILT_RANGE_DEG: RangeInclusive<f64> = 0.0..=180.0;
+    /// Supported range of `age_gyr`.
+    pub const AGE_RANGE_GYR: RangeInclusive<f64> = 0.5..=10.0;
+    /// Supported range of `tectonic_activity`.
+    pub const TECTONIC_ACTIVITY_RANGE: RangeInclusive<f64> = 0.2..=2.0;
+    /// Gravity at which the configured `atlas.relief_m` holds unscaled, m/s^2 (the design default
+    /// of `surface_gravity_m_s2`).
+    pub const REFERENCE_GRAVITY_M_S2: f64 = 9.81;
+    /// Surface age at which the atlas erosion and roughness hold unscaled, Gyr (Earth).
+    pub const REFERENCE_AGE_GYR: f64 = 4.5;
+    /// Exponent of the relief's dependence on gravity, `relief ~ (g_ref / g)^e` (D69). 1.0: the
+    /// height a range can stand to is set by the crust's strength against the weight of its
+    /// column (the stress at the base of a mountain of height `h` is `rho g h`) and by the
+    /// isostatic compensation of that weight, both of which put the limiting height at `1 / g`
+    /// (Weisskopf 1975, "Of atoms, mountains, and stars", Science 187; Olympus Mons at 0.38 g is
+    /// the usual illustration).
+    pub const GRAVITY_RELIEF_EXPONENT: f64 = 1.0;
+    /// Highest relief as a share of the radius the level shells are asked to hold (D69): gravity
+    /// never raises the relief above this share of the radius (12 km at the 600 km design
+    /// default, the top of [`AtlasParams::RELIEF_RANGE_M`]), so no preset needs a change to the
+    /// octree, the shells or the atmosphere depth. A configured `relief_m` above it is kept: the
+    /// cap limits only what gravity adds.
+    pub const RELIEF_SHELL_SHARE: f64 = 0.02;
+    /// Exponent of the erosion strength's dependence on age, `(age / 4.5)^e`. 0.5: erosion works
+    /// on a surface for its whole age, but the relief it removes falls as the relief falls, so
+    /// the worn state grows slower than the age.
+    pub const AGE_EROSION_EXPONENT: f64 = 0.5;
+    /// Exponent of the roughness power's dependence on age, `(age / 4.5)^e`: the roughness
+    /// channel (0 to 1) raised to a power over 1 is smoother on old worlds and under 1 rougher on
+    /// young ones.
+    pub const AGE_ROUGHNESS_EXPONENT: f64 = 0.5;
+    /// Steepest slope (rise over run) a bare rock face holds at the reference gravity: the
+    /// tangent of 40 degrees, the steep end of the angles of repose of coarse angular rock.
+    pub const STABLE_SLOPE_AT_REFERENCE: f64 = 0.839;
+    /// Exponent of the stable slope's dependence on gravity, `(g_ref / g)^e`. 0.5: the friction
+    /// angle of loose rock does not depend on gravity, while a cohesive face of height `h` holds
+    /// while `c / (rho g h)` exceeds a limit, so a face of a given height stands steeper on a
+    /// light world; the square root splits the two (a heuristic for the phase 2 recipes).
+    pub const STABLE_SLOPE_GRAVITY_EXPONENT: f64 = 0.5;
+    /// Range of [`PlanetParams::max_stable_slope`]: about 22 to 76 degrees.
+    pub const STABLE_SLOPE_RANGE: RangeInclusive<f64> = 0.4..=4.0;
+    /// Directory of the planet presets (D69) under the asset directory.
+    pub const PRESET_DIR: &'static str = "config/planets";
 
     /// Mean radius in metres.
     pub fn radius_m(&self) -> f64 {
@@ -1524,6 +1583,108 @@ impl PlanetParams {
         out
     }
 
+    /// The relief the atlas scales its highest land to (D69): `atlas.relief_m` times
+    /// `(REFERENCE_GRAVITY_M_S2 / surface_gravity_m_s2)^GRAVITY_RELIEF_EXPONENT`, clamped to
+    /// [`AtlasParams::RELIEF_RANGE_M`] and, for what gravity adds, to the level shell limit
+    /// `RELIEF_SHELL_SHARE` times the radius. At the reference gravity it is `atlas.relief_m`
+    /// exactly (4,000 at the defaults).
+    pub fn effective_relief_m(&self) -> f64 {
+        let relief = self.atlas.relief_m;
+        if self.surface_gravity_m_s2 == Self::REFERENCE_GRAVITY_M_S2 {
+            return relief;
+        }
+        let scaled = relief
+            * exact_power(
+                Self::REFERENCE_GRAVITY_M_S2 / self.surface_gravity_m_s2,
+                Self::GRAVITY_RELIEF_EXPONENT,
+            );
+        let range = &AtlasParams::RELIEF_RANGE_M;
+        let shell_limit = (Self::RELIEF_SHELL_SHARE * self.radius_m()).max(relief);
+        scaled.clamp(*range.start(), *range.end()).min(shell_limit)
+    }
+
+    /// The atlas erosion strength after the surface age (D69): `atlas.erosion_strength` times
+    /// `(age_gyr / REFERENCE_AGE_GYR)^AGE_EROSION_EXPONENT`, clamped to
+    /// [`AtlasParams::UNIT_RANGE`]. At the reference age it is `atlas.erosion_strength` exactly.
+    pub fn effective_erosion_strength(&self) -> f64 {
+        let strength = self.atlas.erosion_strength;
+        if self.age_gyr == Self::REFERENCE_AGE_GYR {
+            return strength;
+        }
+        let factor = exact_power(
+            self.age_gyr / Self::REFERENCE_AGE_GYR,
+            Self::AGE_EROSION_EXPONENT,
+        );
+        let range = &AtlasParams::UNIT_RANGE;
+        (strength * factor).clamp(*range.start(), *range.end())
+    }
+
+    /// The power the atlas raises its roughness channel (0 to 1) to (D69):
+    /// `(age_gyr / REFERENCE_AGE_GYR)^AGE_ROUGHNESS_EXPONENT`, over 1 on old worlds (smoother),
+    /// under 1 on young ones, exactly 1 at the reference age.
+    pub fn roughness_exponent(&self) -> f64 {
+        if self.age_gyr == Self::REFERENCE_AGE_GYR {
+            return 1.0;
+        }
+        exact_power(
+            self.age_gyr / Self::REFERENCE_AGE_GYR,
+            Self::AGE_ROUGHNESS_EXPONENT,
+        )
+    }
+
+    /// Steepest slope (rise over run) bare rock holds on this planet (D69), for the landform
+    /// recipes: `STABLE_SLOPE_AT_REFERENCE` times
+    /// `(REFERENCE_GRAVITY_M_S2 / surface_gravity_m_s2)^STABLE_SLOPE_GRAVITY_EXPONENT`, clamped
+    /// to [`PlanetParams::STABLE_SLOPE_RANGE`].
+    pub fn max_stable_slope(&self) -> f64 {
+        let factor = exact_power(
+            Self::REFERENCE_GRAVITY_M_S2 / self.surface_gravity_m_s2,
+            Self::STABLE_SLOPE_GRAVITY_EXPONENT,
+        );
+        let range = &Self::STABLE_SLOPE_RANGE;
+        (Self::STABLE_SLOPE_AT_REFERENCE * factor).clamp(*range.start(), *range.end())
+    }
+
+    /// Parses planet parameters from RON text (a preset in `assets/config/planets/`, or the
+    /// `params` block of `system.ron`) and validates them. Missing fields take the design
+    /// default.
+    pub fn from_ron_str(text: &str) -> Result<Self, ConfigError> {
+        let params: Self = ron::from_str(text)?;
+        params.validate()?;
+        Ok(params)
+    }
+
+    /// Reads the preset `name` from `<assets_dir>/config/planets/<name>.ron` and validates it
+    /// (D69). Blocking I/O: call from a worker, never the main thread (D9). A name other than
+    /// letters, digits, `-` and `_` is rejected, so a preset never reads outside its directory.
+    pub fn load_preset_from(assets_dir: &Path, name: &str) -> Result<Self, ConfigError> {
+        let plain = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !plain {
+            return Err(ConfigError::PresetName(name.to_string()));
+        }
+        let path = assets_dir
+            .join(Self::PRESET_DIR)
+            .join(format!("{name}.ron"));
+        let text = std::fs::read_to_string(&path).map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Self::from_ron_str(&text)
+    }
+
+    /// [`PlanetParams::load_preset_from`] in the asset directory `$VX_ASSETS`, or the
+    /// repository's `assets/` when it is unset. Blocking I/O (D9).
+    pub fn load_preset(name: &str) -> Result<Self, ConfigError> {
+        let assets = std::env::var_os("VX_ASSETS").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets"),
+            std::path::PathBuf::from,
+        );
+        Self::load_preset_from(&assets, name)
+    }
+
     /// Checks the planet fields and then the terrain, atlas, flora and atmosphere parameters.
     pub fn validate(&self) -> Result<(), ConfigError> {
         check("planet.radius_km", self.radius_km, &Self::RADIUS_RANGE_KM)?;
@@ -1541,6 +1702,12 @@ impl PlanetParams {
             "planet.axial_tilt_deg",
             self.axial_tilt_deg,
             &Self::AXIAL_TILT_RANGE_DEG,
+        )?;
+        check("planet.age_gyr", self.age_gyr, &Self::AGE_RANGE_GYR)?;
+        check(
+            "planet.tectonic_activity",
+            self.tectonic_activity,
+            &Self::TECTONIC_ACTIVITY_RANGE,
         )?;
         self.terrain.validate()?;
         self.atlas.validate()?;
@@ -1727,6 +1894,20 @@ impl AtmosphereParams {
 const CHANNEL_WAVELENGTHS_UM: [f64; 3] = [0.68, 0.55, 0.44];
 /// Universal gas constant, J/(mol K).
 const GAS_CONSTANT_J_MOL_K: f64 = 8.314_462_618;
+
+/// `x^e` for the exponents of the planet's physics (D69), exact on every platform so the atlas
+/// inputs are too (D5): 1 is the identity and 1/2 the correctly rounded square root. Another
+/// exponent falls back on `powf`, whose last bit may differ between libm versions, so the
+/// exponent constants stay 1 or 1/2 (a test holds them there).
+fn exact_power(x: f64, e: f64) -> f64 {
+    if e == 1.0 {
+        x
+    } else if e == 0.5 {
+        x.sqrt()
+    } else {
+        x.powf(e)
+    }
+}
 /// Avogadro's number, 1/mol.
 const AVOGADRO_PER_MOL: f64 = 6.022_140_76e23;
 /// Molecules per square metre in one Dobson unit.
@@ -2676,6 +2857,265 @@ mod tests {
         assert!(matches!(
             planet("(terrain: (height: 1.0))"),
             Err(ConfigError::Parse(_))
+        ));
+    }
+
+    /// The planet presets shipped in `assets/config/planets/` (D69).
+    const PRESETS: [&str; 3] = ["default", "light-dry-old", "heavy-wet-young"];
+
+    /// The physical atmosphere each preset's `atmosphere` block was derived from with
+    /// [`AtmosphereParams::from_physical`] at its radius (the default keeps the art directed
+    /// defaults, which are Earth's inputs).
+    fn preset_physical(name: &str) -> PhysicalAtmosphere {
+        match name {
+            // Thin, cold and dusty: a tenth of Earth's pressure on a light world.
+            "light-dry-old" => PhysicalAtmosphere {
+                surface_pressure_pa: 10_130.0,
+                gravity_m_s2: 3.7,
+                temperature_k: 240.0,
+                molar_mass_kg_mol: 0.034,
+                aerosol_optical_depth: 0.5,
+                ozone_column_du: 0.0,
+            },
+            // Thick, warm and humid: about 2.5 times Earth's pressure on a heavy world.
+            "heavy-wet-young" => PhysicalAtmosphere {
+                surface_pressure_pa: 253_000.0,
+                gravity_m_s2: 14.0,
+                temperature_k: 300.0,
+                molar_mass_kg_mol: 0.028_964_4,
+                aerosol_optical_depth: 0.4,
+                ozone_column_du: 300.0,
+            },
+            _ => PhysicalAtmosphere::default(),
+        }
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 2.0e-3 * b.abs().max(1.0e-6)
+    }
+
+    #[test]
+    #[ignore = "prints the atmosphere blocks of the presets"]
+    fn print_preset_atmospheres() {
+        for name in PRESETS {
+            let a = AtmosphereParams::from_physical(&preset_physical(name), 600_000.0);
+            println!("{name}: {a:?}");
+        }
+    }
+
+    #[test]
+    fn effective_relief_is_the_relief_at_earth_gravity() {
+        let p = PlanetParams::default();
+        assert_eq!(p.surface_gravity_m_s2, PlanetParams::REFERENCE_GRAVITY_M_S2);
+        assert_eq!(p.effective_relief_m().to_bits(), 4000.0f64.to_bits());
+        assert_eq!(
+            p.effective_erosion_strength().to_bits(),
+            p.atlas.erosion_strength.to_bits()
+        );
+        assert_eq!(p.roughness_exponent(), 1.0);
+        // Every radius of the parameter runs keeps its relief at the reference gravity.
+        for radius_km in [1.0, 10.0, 50.0, 6371.0] {
+            let q = p.with_radius_km(radius_km);
+            assert_eq!(q.effective_relief_m().to_bits(), q.atlas.relief_m.to_bits());
+        }
+    }
+
+    #[test]
+    fn effective_relief_scales_inversely_with_gravity_and_is_capped() {
+        let p = PlanetParams::default();
+        let at = |g: f64| {
+            PlanetParams {
+                surface_gravity_m_s2: g,
+                ..p
+            }
+            .effective_relief_m()
+        };
+        assert!((at(3.7) - 4000.0 * 9.81 / 3.7).abs() < 1.0e-9);
+        assert!((at(14.0) - 4000.0 * 9.81 / 14.0).abs() < 1.0e-9);
+        assert!((at(2.0 * 9.81) - 2000.0).abs() < 1.0e-9);
+        // The light end is capped by the relief range and the level shell limit (12 km at
+        // 600 km); the heavy end stays inside the range.
+        let light = at(*PlanetParams::SURFACE_GRAVITY_RANGE_M_S2.start());
+        assert_eq!(light, *AtlasParams::RELIEF_RANGE_M.end());
+        assert!(light <= PlanetParams::RELIEF_SHELL_SHARE * p.radius_m());
+        let heavy = at(*PlanetParams::SURFACE_GRAVITY_RANGE_M_S2.end());
+        assert!((heavy - 4000.0 * 9.81 / 30.0).abs() < 1.0e-9);
+        assert!(AtlasParams::RELIEF_RANGE_M.contains(&heavy));
+        // On a small planet the shell limit binds before the range.
+        let small = PlanetParams {
+            surface_gravity_m_s2: 1.0,
+            ..p.with_radius_km(100.0)
+        };
+        assert!(small.atlas.relief_m < PlanetParams::RELIEF_SHELL_SHARE * small.radius_m());
+        assert_eq!(
+            small.effective_relief_m(),
+            PlanetParams::RELIEF_SHELL_SHARE * small.radius_m()
+        );
+        // A relief configured over the shell limit is kept, and gravity never takes the relief
+        // under the range.
+        let mut tall = p.with_radius_km(10.0);
+        tall.atlas.relief_m = 4000.0;
+        tall.surface_gravity_m_s2 = 1.0;
+        assert_eq!(tall.effective_relief_m(), 4000.0);
+        tall.atlas.relief_m = 100.0;
+        tall.surface_gravity_m_s2 = 30.0;
+        assert_eq!(tall.effective_relief_m(), 100.0);
+        let mut last = f64::INFINITY;
+        for k in 0..=60 {
+            let g = 0.1 + f64::from(k) * 0.49;
+            let r = at(g);
+            assert!(r <= last && r.is_finite(), "{g}: {r}");
+            last = r;
+        }
+    }
+
+    #[test]
+    fn age_and_activity_ranges_and_their_atlas_inputs() {
+        let p = PlanetParams::default();
+        for age in [
+            *PlanetParams::AGE_RANGE_GYR.start(),
+            *PlanetParams::AGE_RANGE_GYR.end(),
+        ] {
+            let q = PlanetParams { age_gyr: age, ..p };
+            q.validate().unwrap();
+            assert!(AtlasParams::UNIT_RANGE.contains(&q.effective_erosion_strength()));
+            assert!(q.roughness_exponent() > 0.0);
+        }
+        let old = PlanetParams { age_gyr: 8.0, ..p };
+        let young = PlanetParams { age_gyr: 1.5, ..p };
+        assert!(old.effective_erosion_strength() > p.atlas.erosion_strength);
+        assert!(young.effective_erosion_strength() < p.atlas.erosion_strength);
+        assert!(old.roughness_exponent() > 1.0 && young.roughness_exponent() < 1.0);
+        for activity in [
+            *PlanetParams::TECTONIC_ACTIVITY_RANGE.start(),
+            *PlanetParams::TECTONIC_ACTIVITY_RANGE.end(),
+        ] {
+            PlanetParams {
+                tectonic_activity: activity,
+                ..p
+            }
+            .validate()
+            .unwrap();
+        }
+        for bad in [
+            PlanetParams { age_gyr: 0.1, ..p },
+            PlanetParams { age_gyr: 12.0, ..p },
+            PlanetParams {
+                tectonic_activity: 0.1,
+                ..p
+            },
+            PlanetParams {
+                tectonic_activity: 2.5,
+                ..p
+            },
+        ] {
+            assert!(matches!(
+                bad.validate(),
+                Err(ConfigError::OutOfRange { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn the_physics_exponents_are_exact_on_every_platform() {
+        for e in [
+            PlanetParams::GRAVITY_RELIEF_EXPONENT,
+            PlanetParams::AGE_EROSION_EXPONENT,
+            PlanetParams::AGE_ROUGHNESS_EXPONENT,
+            PlanetParams::STABLE_SLOPE_GRAVITY_EXPONENT,
+        ] {
+            assert!(e == 1.0 || e == 0.5, "{e} would fall back on powf");
+        }
+        assert_eq!(exact_power(2.65, 1.0), 2.65);
+        assert_eq!(exact_power(4.0, 0.5), 2.0);
+    }
+
+    #[test]
+    fn the_stable_slope_steepens_on_light_worlds() {
+        let p = PlanetParams::default();
+        assert!((p.max_stable_slope() - PlanetParams::STABLE_SLOPE_AT_REFERENCE).abs() < 1e-12);
+        let mut last = f64::INFINITY;
+        for g in [0.1, 1.0, 3.7, 9.81, 14.0, 30.0] {
+            let s = PlanetParams {
+                surface_gravity_m_s2: g,
+                ..p
+            }
+            .max_stable_slope();
+            assert!(PlanetParams::STABLE_SLOPE_RANGE.contains(&s));
+            assert!(s <= last, "{g}: {s}");
+            last = s;
+        }
+    }
+
+    #[test]
+    fn presets_parse_and_validate() {
+        for name in PRESETS {
+            let p = PlanetParams::load_preset(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+            p.validate().unwrap();
+            assert_eq!(p.radius_km, 600.0, "{name}");
+            // The atmosphere follows its physical inputs (D44), the profile shapes aside.
+            let physical = AtmosphereParams::from_physical(&preset_physical(name), p.radius_m());
+            let a = p.atmosphere;
+            // The height keeps the default's compression of Earth's physical height (0.1 of the
+            // radius against 12.5 scale heights), so the presets compare with the default look.
+            let earth =
+                AtmosphereParams::from_physical(&PhysicalAtmosphere::default(), p.radius_m());
+            let compression = AtmosphereParams::default().height_fraction / earth.height_fraction;
+            assert!(
+                close(a.height_fraction, physical.height_fraction * compression),
+                "{name}: {} vs {}",
+                a.height_fraction,
+                physical.height_fraction * compression
+            );
+            for c in 0..3 {
+                assert!(
+                    close(
+                        a.rayleigh_optical_depth[c],
+                        physical.rayleigh_optical_depth[c]
+                    ),
+                    "{name}: {a:?} vs {physical:?}"
+                );
+                assert!(
+                    close(a.ozone_optical_depth[c], physical.ozone_optical_depth[c]),
+                    "{name}"
+                );
+            }
+            let aerosol = a.mie_scattering_optical_depth + a.mie_absorption_optical_depth;
+            let expected =
+                physical.mie_scattering_optical_depth + physical.mie_absorption_optical_depth;
+            assert!(close(aerosol, expected), "{name}");
+            // The tallest land stays well under the top of the atmosphere.
+            assert!(
+                p.effective_relief_m() < 0.25 * a.top_m(p.radius_m()),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            PlanetParams::load_preset("default").unwrap(),
+            PlanetParams::default(),
+            "the default preset is the design default world"
+        );
+        let light = PlanetParams::load_preset("light-dry-old").unwrap();
+        let heavy = PlanetParams::load_preset("heavy-wet-young").unwrap();
+        assert!(light.effective_relief_m() > 10_000.0);
+        assert!(heavy.effective_relief_m() < 3_000.0);
+        assert!(light.atlas.ocean_fraction < heavy.atlas.ocean_fraction);
+        assert!(light.atlas.precipitation_m < heavy.atlas.precipitation_m);
+        assert!(light.age_gyr > heavy.age_gyr);
+        assert!(light.tectonic_activity < heavy.tectonic_activity);
+    }
+
+    #[test]
+    fn preset_names_stay_inside_the_preset_directory() {
+        for name in ["", "../world", "a/b", "x.ron", "a b"] {
+            assert!(matches!(
+                PlanetParams::load_preset(name),
+                Err(ConfigError::PresetName(_))
+            ));
+        }
+        assert!(matches!(
+            PlanetParams::load_preset("no-such-planet"),
+            Err(ConfigError::Io { .. })
         ));
     }
 }

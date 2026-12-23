@@ -1,0 +1,44 @@
+// A light, dry, old world (D69): gravity 3.7 m/s^2 (Mars), so the ranges stand 9.81 / 3.7 times
+// as tall as the default's (10.6 km), a quarter of the surface under shallow seas, little rain,
+// worn by eight billion years and little uplift, under a thin, cold, dusty sky. A preset is a
+// PlanetParams (crates/vx_core/src/config.rs) and replaces the planet block of system.ron for the
+// run; missing fields take the design default.
+(
+    radius_km: 600.0,
+    surface_gravity_m_s2: 3.7,
+    rotation_period_s: 3600.0,
+    axial_tilt_deg: 25.0,
+    age_gyr: 8.0,
+    tectonic_activity: 0.4,
+    atlas: (
+        ocean_fraction: 0.25,
+        relief_m: 4000.0,
+        ocean_depth_m: 1500.0,
+        erosion_strength: 0.5,
+        equator_temperature_c: 24.0,
+        pole_temperature_c: -20.0,
+        // The dry adiabatic lapse rate g / c_p scales with gravity: 6.5 x 3.7 / 9.81.
+        lapse_rate_c_per_km: 2.45,
+        moisture_range_km: 300.0,
+        precipitation_m: 0.4,
+    ),
+    // AtmosphereParams::from_physical of a surface pressure of 10,130 Pa (a tenth of Earth's),
+    // gravity 3.7, a 240 K column, molar mass 0.034 kg/mol (nitrogen with carbon dioxide), an
+    // aerosol optical depth of 0.5 and no ozone, at 600 km; the top at 0.569 of the physical
+    // 12.5 scale heights, the default's compression. A light world holds a deep column for its
+    // pressure (p / g): at 0.3 of Earth's pressure the Rayleigh depth would be 0.8 of Earth's
+    // and the sky blue to mauve; at a tenth it is 0.23 and the dust colours the sky. The dust
+    // is lofted high (a scale height of 0.06 of the top, 6.8 km), scatters less forward and
+    // acts less on blue than on red: a butterscotch to pink sky.
+    atmosphere: (
+        height_fraction: 0.18806,
+        rayleigh_optical_depth: (0.010474, 0.024492, 0.059774),
+        mie_scattering_optical_depth: 0.454545,
+        mie_absorption_optical_depth: 0.045455,
+        mie_scale_height_fraction: 0.06,
+        mie_asymmetry: 0.6,
+        ozone_optical_depth: (0.0, 0.0, 0.0),
+        ground_albedo: (0.35, 0.26, 0.2),
+        mie_tint: (1.0, 0.72, 0.42),
+    ),
+)

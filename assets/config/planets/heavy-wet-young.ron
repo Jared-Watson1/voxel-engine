@@ -1,0 +1,42 @@
+// A heavy, wet, young world (D69): gravity 14 m/s^2, so the ranges stand 9.81 / 14 of the
+// default's height (2.8 km) but young, sharp and still rising, seven tenths of the surface under
+// the sea, heavy rain far inland, under a thick, warm, humid sky with a short sight distance. A
+// preset is a PlanetParams (crates/vx_core/src/config.rs) and replaces the planet block of
+// system.ron for the run; missing fields take the design default.
+(
+    radius_km: 600.0,
+    surface_gravity_m_s2: 14.0,
+    rotation_period_s: 3600.0,
+    axial_tilt_deg: 10.0,
+    age_gyr: 1.5,
+    tectonic_activity: 1.8,
+    atlas: (
+        ocean_fraction: 0.7,
+        relief_m: 4000.0,
+        ocean_depth_m: 3500.0,
+        erosion_strength: 0.5,
+        equator_temperature_c: 30.0,
+        pole_temperature_c: -2.0,
+        // Saturated air: under the dry 6.5 x 14 / 9.81 = 9.3 by the latent heat of the rain.
+        lapse_rate_c_per_km: 7.5,
+        moisture_range_km: 1500.0,
+        precipitation_m: 8.0,
+    ),
+    // AtmosphereParams::from_physical of a surface pressure of 253,000 Pa (2.5 times Earth's),
+    // gravity 14, a 300 K column, Earth's molar mass, an aerosol optical depth of 0.4 and
+    // Earth's ozone, at 600 km; the top at 0.569 of the physical 12.5 scale heights, the
+    // default's compression. The humid haze sits low (a scale height of 0.03 of the top, 1.3 km)
+    // and scatters green a little more than red and blue: a pale green white sky, and about
+    // 11 km of sight at the ground.
+    atmosphere: (
+        height_fraction: 0.072928,
+        rayleigh_optical_depth: (0.081155, 0.189769, 0.463142),
+        mie_scattering_optical_depth: 0.363636,
+        mie_absorption_optical_depth: 0.036364,
+        mie_scale_height_fraction: 0.03,
+        mie_asymmetry: 0.8,
+        ozone_optical_depth: (0.00975, 0.0282, 0.00128),
+        ground_albedo: (0.25, 0.3, 0.25),
+        mie_tint: (0.85, 1.0, 0.9),
+    ),
+)

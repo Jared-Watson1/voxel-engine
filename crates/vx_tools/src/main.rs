@@ -22,8 +22,8 @@ USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [
                             [--runs <n>] [--chunks <n>] [--threads <n>] [--faces] [--rivers]
                             [--atlas-cells <n>] [--placeholder] [--cold-only] [--no-blend]
                             [--borders]
-       vx_tools scenic [--radius-km <km>] [--seed <n>] [--count <n>] [--latitude <deg> --longitude <deg>]
-       vx_tools atlas [--radius-km <km>] [--seed <n>] [--cells <n>] [--precipitation-erosion <0..1>] [--threads <n>] [--out <dir>]
+       vx_tools scenic [--planet <name>] [--radius-km <km>] [--seed <n>] [--count <n>] [--latitude <deg> --longitude <deg>]
+       vx_tools atlas [--planet <name>] [--radius-km <km>] [--seed <n>] [--cells <n>] [--precipitation-erosion <0..1>] [--threads <n>] [--out <dir>]
                       [--channel <name|all>] [--no-cache] [--placeholder]
                       [--view <lon>,<lat>,<width degrees>]
 

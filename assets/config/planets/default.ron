@@ -1,0 +1,34 @@
+// The design default world (D30, D69): an Earth like planet of 600 km. `--planet default` gives
+// the world of system.ron bit for bit. A preset is a PlanetParams (crates/vx_core/src/config.rs)
+// and replaces the planet block of system.ron for the run; missing fields take the design
+// default. Gravity scales the atlas relief (PlanetParams::effective_relief_m), the age the
+// erosion and roughness, the activity the uplift.
+(
+    radius_km: 600.0,
+    surface_gravity_m_s2: 9.81,
+    rotation_period_s: 3600.0,
+    axial_tilt_deg: 15.0,
+    age_gyr: 4.5,
+    tectonic_activity: 1.0,
+    atlas: (
+        ocean_fraction: 0.62,
+        relief_m: 4000.0,
+        erosion_strength: 0.5,
+        equator_temperature_c: 30.0,
+        pole_temperature_c: -15.0,
+        lapse_rate_c_per_km: 6.5,
+        moisture_range_km: 800.0,
+        precipitation_m: 3.0,
+    ),
+    // Earth's physical atmosphere (AtmosphereParams::from_physical of the default
+    // PhysicalAtmosphere) with the art directed haze and a top at 0.1 of the radius.
+    atmosphere: (
+        height_fraction: 0.1,
+        rayleigh_optical_depth: (0.0464, 0.1085, 0.2648),
+        mie_scattering_optical_depth: 0.02,
+        mie_absorption_optical_depth: 0.002,
+        mie_scale_height_fraction: 0.012,
+        ozone_optical_depth: (0.00975, 0.0282, 0.00128),
+        mie_tint: (1.0, 1.0, 1.0),
+    ),
+)

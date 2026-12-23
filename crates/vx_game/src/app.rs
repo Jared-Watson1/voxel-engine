@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use glam::{DVec3, Vec3};
 use vx_core::{
-    BudgetMonitor, BudgetUse, Budgets, FileWatcher, JobSystem, Projection, QualityPreset,
-    WorldConfig, WorldPos,
+    BudgetMonitor, BudgetUse, Budgets, FileWatcher, JobSystem, PlanetParams, Projection,
+    QualityPreset, WorldConfig, WorldPos,
 };
 use vx_render::{
     EguiFrame, FrameInput, FrameStatus, GpuTimings, MaterialTextures, PlanetView,
@@ -1326,7 +1326,8 @@ impl Running {
                 let parsed = if event.path == self.world_path {
                     parse_config(&contents, args, self.automatic_quality).map(|_| ())
                 } else {
-                    parse_system(&contents, args).map(|_| ())
+                    // The preset is read and applied again on the startup thread.
+                    parse_system(&contents, args, None).map(|_| ())
                 };
                 match parsed {
                     Ok(()) => {
@@ -1663,6 +1664,17 @@ impl Running {
             voxel_size_m: config.map(|c| c.voxel_size_m),
             lod: config.map(|c| (c.lod_levels, c.lod_radius_chunks)),
             planet_radius_km: self.world.as_ref().map(|w| w.planet().radius_km),
+            planet: self.world.as_ref().map(|w| {
+                let p = w.planet();
+                format!(
+                    "{}, gravity {} m/s^2, relief {:.0} m, age {} Gyr, activity {}",
+                    args.planet.as_deref().unwrap_or("system.ron"),
+                    p.surface_gravity_m_s2,
+                    p.effective_relief_m(),
+                    p.age_gyr,
+                    p.tectonic_activity
+                )
+            }),
             seed: config.map(|c| c.seed),
             time: self.sky.as_ref().map_or_else(String::new, |sky| {
                 format!(
@@ -2035,6 +2047,23 @@ impl Running {
             info.device_type,
         );
         println!("{line}");
+        // The planet's physical character (D69): the preset and what it sets.
+        if let Some(p) = planet {
+            println!(
+                "BENCH-PLANET planet={} radius_km={} gravity_m_s2={} relief_m={:.0} age_gyr={} \
+                 tectonic_activity={} ocean_fraction={} precipitation_m={} \
+                 atmosphere_top_km={:.1}",
+                args.planet.as_deref().unwrap_or("system"),
+                p.radius_km,
+                p.surface_gravity_m_s2,
+                p.effective_relief_m(),
+                p.age_gyr,
+                p.tectonic_activity,
+                p.atlas.ocean_fraction,
+                p.atlas.precipitation_m,
+                p.atmosphere.top_m(p.radius_m()) / 1000.0
+            );
+        }
         println!("{}", self.shadow_bench.report());
         let vegetation = self.renderer.vegetation_stats();
         println!(
@@ -2113,7 +2142,26 @@ fn spawn_startup(
                         .map_err(|e| format!("reading {}: {e}", path.display()))
                 };
                 let config = parse_config(&read(&world_path)?, &args, automatic_quality)?;
-                let system = parse_system(&read(&system_path)?, &args)?;
+                let preset = args
+                    .planet
+                    .as_deref()
+                    .map(|name| {
+                        PlanetParams::load_preset_from(&args.assets_dir, name)
+                            .map_err(|e| format!("planet preset {name}: {e}"))
+                    })
+                    .transpose()?;
+                let system = parse_system(&read(&system_path)?, &args, preset.as_ref())?;
+                if let Some(name) = &args.planet {
+                    let p = &system.planet.params;
+                    tracing::info!(
+                        "planet preset {name}: gravity {} m/s^2, relief {:.0} m, age {} Gyr, \
+                         activity {}",
+                        p.surface_gravity_m_s2,
+                        p.effective_relief_m(),
+                        p.age_gyr,
+                        p.tectonic_activity
+                    );
+                }
                 stages.mark("config");
                 let generated = material_textures(config.seed, MATERIAL_TEXTURE_SIZE);
                 let textures = MaterialTextures {
@@ -2296,9 +2344,18 @@ fn parse_config(text: &str, args: &Args, automatic: QualityPreset) -> Result<Wor
     Ok(config)
 }
 
-/// Parses the system config text and applies the planet radius override, validating the result.
-fn parse_system(text: &str, args: &Args) -> Result<SystemConfig, String> {
+/// Parses the system config text, puts the planet preset in place of its planet block (D69) and
+/// applies the planet radius override, validating the result (the moon's clearance of the
+/// preset's atmosphere and its Hill sphere included).
+fn parse_system(
+    text: &str,
+    args: &Args,
+    preset: Option<&PlanetParams>,
+) -> Result<SystemConfig, String> {
     let mut system = SystemConfig::from_ron_str(text).map_err(|e| e.to_string())?;
+    if let Some(preset) = preset {
+        system.planet.params = *preset;
+    }
     if let Some(r) = args.radius_km {
         system.planet.params = system.planet.params.with_radius_km(r);
     }

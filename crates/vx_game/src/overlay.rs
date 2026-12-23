@@ -17,6 +17,8 @@ pub struct OverlayData {
     pub voxel_size_m: Option<f64>,
     pub lod: Option<(u32, f64)>,
     pub planet_radius_km: Option<f64>,
+    /// The planet preset and its physical character (D69), once the world is loaded.
+    pub planet: Option<String>,
     pub seed: Option<u64>,
     /// Local solar time, warp and simulation time.
     pub time: String,
@@ -102,6 +104,9 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                         _ => "loading".into(),
                     },
                 );
+                if let Some(planet) = &d.planet {
+                    row(ui, "planet", planet.clone());
+                }
                 row(
                     ui,
                     "time",

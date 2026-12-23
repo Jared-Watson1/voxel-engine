@@ -491,6 +491,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn every_planet_preset_validates_with_the_default_star_and_moon() {
+        for name in ["default", "light-dry-old", "heavy-wet-young"] {
+            let mut config = SystemConfig::default();
+            config.planet.params = PlanetParams::load_preset(name).unwrap();
+            // The moon clears the atmosphere and stays inside the Hill sphere (D69).
+            config.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+            let system = StarSystem::new(config);
+            assert!(system.config().moon.is_some(), "{name}");
+        }
+    }
+
     fn system_with(edit: impl FnOnce(&mut SystemConfig)) -> StarSystem {
         let mut config = SystemConfig::default();
         edit(&mut config);
