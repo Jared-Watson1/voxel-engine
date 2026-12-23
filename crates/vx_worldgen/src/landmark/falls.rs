@@ -1237,8 +1237,12 @@ mod tests {
             let start = last.a + last.x + 2.0 * last.pool_r + 2.0 * s.wall_width;
             for k in 0..8 {
                 let a = start + (s.gorge - start).max(0.0) * f64::from(k) / 8.0;
+                // The head of the gorge is a semicircle, so near the lip of a wide gorge the
+                // floor is narrower than the half width.
+                let back = (s.half_width - a).max(0.0);
+                let floor_half = (s.half_width * s.half_width - back * back).max(0.0).sqrt();
                 for c in [-0.7, 0.7] {
-                    let ground = sampler.height_m(dir(a, c * s.half_width));
+                    let ground = sampler.height_m(dir(a, c * floor_half));
                     let level = s.river(a).0;
                     assert!(
                         (ground - level).abs() < 4.0,

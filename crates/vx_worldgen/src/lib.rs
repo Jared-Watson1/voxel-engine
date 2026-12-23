@@ -159,6 +159,20 @@ mod tests {
         // Reference values for the arc length from the rim of a polar cap. The test computes the
         // expectation in the test only; the generation path never calls them.
         Allowed {
+            file: "landmark/glacial.rs",
+            call: "sin",
+            count: 1,
+            after: "fn the_bar_closes_the_tarn_down_valley",
+            reason: "test only ring of probe points",
+        },
+        Allowed {
+            file: "landmark/glacial.rs",
+            call: "cos",
+            count: 1,
+            after: "fn the_bar_closes_the_tarn_down_valley",
+            reason: "test only ring of probe points",
+        },
+        Allowed {
             file: "atlas/climate.rs",
             call: "asin",
             count: 1,
