@@ -283,11 +283,11 @@ fn clear_sight(
 }
 
 /// Distance of the far viewpoint: a share of the visibility, at least three footprints out, and
-/// never so near that a form wider than the usual cap is seen only from its own flank.
+/// never over the cap. A form wider than the cap is seen from its own flank, since the planet's
+/// curve and the air hide it from farther out.
 fn far_distance_m(visibility_m: f64, footprint_m: f64) -> f64 {
-    let most_m = FAR_MAX_M.max(1.2 * footprint_m);
-    let least_m = FAR_MIN_M.max(3.0 * footprint_m).min(most_m);
-    (visibility_m * FAR_SHARE).clamp(least_m, most_m)
+    let least_m = FAR_MIN_M.max(3.0 * footprint_m).min(FAR_MAX_M);
+    (visibility_m * FAR_SHARE).clamp(least_m, FAR_MAX_M)
 }
 
 #[cfg(test)]
@@ -295,9 +295,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn far_view_of_a_form_wider_than_the_cap_stands_outside_it() {
+    fn far_view_of_a_form_wider_than_the_cap_stays_in_sight() {
         let d = far_distance_m(73_600.0, 93_800.0);
-        assert!(d > 93_800.0 && d.is_finite(), "{d}");
+        assert!((FAR_MIN_M..=FAR_MAX_M).contains(&d), "{d}");
         let small = far_distance_m(73_600.0, 500.0);
         assert!((FAR_MIN_M..=FAR_MAX_M).contains(&small), "{small}");
     }
