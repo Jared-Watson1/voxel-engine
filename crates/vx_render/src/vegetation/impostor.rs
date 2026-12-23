@@ -656,7 +656,7 @@ pub(crate) fn build_draw(
             buffers: &[],
         },
         primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
             cull_mode: None,
             ..Default::default()
         },
@@ -699,7 +699,7 @@ pub(crate) fn build_draw(
             buffers: &[],
         },
         primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
+            topology: wgpu::PrimitiveTopology::TriangleStrip,
             cull_mode: None,
             unclipped_depth: unclipped,
             ..Default::default()

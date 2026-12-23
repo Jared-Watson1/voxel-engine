@@ -373,9 +373,9 @@ fn prefix(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
         args[slot] = a;
         used += n;
     }
-    // Vertex count, instance count, first vertex, first instance.
+    // Vertex count (a strip of four), instance count, first vertex, first instance.
     var q: Args;
-    q.index_count = 6u;
+    q.index_count = 4u;
     q.instance_count =
         min(atomicLoad(&counters[2u * params.counter_stride + view]), views[view].impostor.y);
     q.first_index = 0u;

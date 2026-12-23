@@ -3,8 +3,8 @@
 // (a hemi-octahedral map after Ryan Brucks' octahedral impostors, 2018): premultiplied albedo
 // and coverage in a layer of one array, the model space normal and the depth along the view in
 // the same layer of the other. Beyond the models' range each tree is one camera facing quad
-// that blends the three views nearest the direction it is seen from, reprojected onto each
-// view's plane, and writes the G-buffer as the models do (albedo with the GGX roughness in
+// that shows the view nearest the direction it is seen from (dithered between the nearest three
+// close to a switch), reprojected onto the view's plane, and writes the G-buffer as the models do (albedo with the GGX roughness in
 // alpha, the normal with the cavity in w, D39) at the depth of the crown's centre, so the
 // lighting, the ambient occlusion and the aerial perspective treat it as geometry. The shadow entry points draw the
 // same quad facing the light into the cascades, cut by the coverage of the view from the light.
@@ -177,13 +177,12 @@ struct DrawOut {
     @location(8) shade: f32,
 };
 
-const CORNERS: array<vec2<f32>, 6> = array<vec2<f32>, 6>(
+// The corners as a triangle strip.
+const CORNERS: array<vec2<f32>, 4> = array<vec2<f32>, 4>(
     vec2<f32>(-1.0, -1.0),
     vec2<f32>(1.0, -1.0),
-    vec2<f32>(1.0, 1.0),
-    vec2<f32>(-1.0, -1.0),
-    vec2<f32>(1.0, 1.0),
     vec2<f32>(-1.0, 1.0),
+    vec2<f32>(1.0, 1.0),
 );
 
 // The quad corner `vertex` of impostor `instance` of the drawn view's region: facing the camera
@@ -320,24 +319,22 @@ fn atlas_level(in: DrawOut) -> f32 {
     return max(log2(max(d, 1.0e-6)), 0.0);
 }
 
-// The coverage of the three views blended by their weights, and their premultiplied albedo.
-fn sample_albedo(in: DrawOut, level: f32) -> vec4<f32> {
-    let layer = in.frames.w;
-    let w = in.weights;
-    return textureSampleLevel(atlas_albedo, atlas_sampler, tile(in.uv01.xy, in.frames.x), layer, level) * w.x
-        + textureSampleLevel(atlas_albedo, atlas_sampler, tile(in.uv01.zw, in.frames.y), layer, level) * w.y
-        + textureSampleLevel(atlas_albedo, atlas_sampler, tile(in.uv2, in.frames.z), layer, level) * w.z;
-}
-
-// The views' normals and depths blended as `sample_albedo` blends the albedo (coverage weighted,
-// from premultiplied texels), unpremultiplied by the coverage `cover`.
-fn sample_normal(in: DrawOut, level: f32, cover: f32) -> vec4<f32> {
-    let layer = in.frames.w;
-    let w = in.weights;
-    let n = textureSampleLevel(atlas_normal, atlas_sampler, tile(in.uv01.xy, in.frames.x), layer, level) * w.x
-        + textureSampleLevel(atlas_normal, atlas_sampler, tile(in.uv01.zw, in.frames.y), layer, level) * w.y
-        + textureSampleLevel(atlas_normal, atlas_sampler, tile(in.uv2, in.frames.z), layer, level) * w.z;
-    return n / max(cover, 1.0e-4) * 2.0 - 1.0;
+// One of the three views as tile coordinates (xy) and frame index (z), picked for the pixel from
+// `roll` (0 to 1). The blend's weights to the fourth power are the probabilities, so a crown is
+// drawn from its nearest view alone except close to a switch, where the dither crossfades the
+// two. Blending all three costs three times the texture reads over a forest's overdraw, and
+// ghosts the silhouettes of views 13 degrees apart.
+fn picked_view(in: DrawOut, roll: f32) -> vec3<f32> {
+    let w2 = in.weights * in.weights;
+    let w = w2 * w2;
+    let r = roll * (w.x + w.y + w.z);
+    if r < w.x {
+        return vec3<f32>(in.uv01.xy, f32(in.frames.x));
+    }
+    if r < w.x + w.y {
+        return vec3<f32>(in.uv01.zw, f32(in.frames.y));
+    }
+    return vec3<f32>(in.uv2, f32(in.frames.z));
 }
 
 // Interleaved gradient noise (Jimenez 2014) of the pixel, 0 to 1: the crossfade's dither, the
@@ -360,7 +357,9 @@ fn fs_main(in: DrawOut) -> GBuffer {
     }
     // Coverage and the fades as a dithered share of the pixels, so the filtered coverage of the
     // coarse atlas levels does not shrink a far crown and a fading tree never pops.
-    let a = sample_albedo(in, level);
+    let pick = picked_view(in, crossfade_noise(in.clip.xy + vec2<f32>(17.0, 43.0)));
+    let uv = tile(pick.xy, u32(pick.z));
+    let a = textureSampleLevel(atlas_albedo, atlas_sampler, uv, in.frames.w, level);
     let threshold = fract(crossfade_noise(in.clip.xy + vec2<f32>(5.0, 3.0)) + 0.381966);
     if a.a * in.fade.x <= mix(0.15, 0.85, threshold) {
         discard;
@@ -368,7 +367,9 @@ fn fs_main(in: DrawOut) -> GBuffer {
     // The quad stands at the crown's centre and keeps its own depth: a depth written per pixel
     // would turn off the early depth test for every impostor pixel (measured with the cheaper
     // terrain crowns: 2 ms off the terrain pass at walk height, under load).
-    let n = sample_normal(in, level, a.a).xyz;
+    // Premultiplied by the coverage, as the albedo is.
+    let texel = textureSampleLevel(atlas_normal, atlas_sampler, uv, in.frames.w, level);
+    let n = texel.xyz / max(a.a, 1.0e-4) * 2.0 - 1.0;
     let north = cross(in.east, in.up);
     let normal = normalize(in.east * n.x + in.up * n.y + north * n.z);
     let jitter = in.fade.w;

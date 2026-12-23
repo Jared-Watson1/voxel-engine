@@ -734,21 +734,19 @@ fn secondary_position_voxels(
 }
 // END vertex decoding and secondary position
 
-// Eight interpolators, the scalars packed into the spare w of the vec3 ones: the pass draws
-// millions of small triangles, and on the Radeon 860M each further interpolator cost about
-// 0.4 ms of it in the walk (M4.8 perf: ten, with the ground level code flat on its own, cost
-// 1 ms over the eight of M4.7).
+// Seven interpolators: the pass draws millions of small triangles, and on the Radeon 860M each
+// further one costs 0.2 to 0.4 ms of it in the walk. What is the chunk local position plus a
+// constant of the chunk (the triplanar position, the variation's phase, the direction from the
+// planet centre) is therefore sent once and rebuilt per pixel in `surface_point`.
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
     // xyz: the vertex normal. w: the coarse octave of the variation at the vertex, interpolated
     // across the triangle, in chunks of voxels up to `VARIATION_VERTEX_VOXEL_M`;
     // `VARIATION_PER_PIXEL` in coarser chunks, where the fragment stage evaluates the octave (D49).
     @location(0) normal_coarse: vec4<f32>,
-    // xyz: the displaced chunk local position plus the chunk's texture phase, periodic in the tile
-    // length and independent of the camera and the render origin. w: the chunk's ground level code
-    // for the G-buffer normal's length (`vx_render::GROUND_LEVEL_BIAS`), the same at the three
-    // vertices of a triangle (one chunk), so rounding the interpolated value restores it.
-    @location(1) triplanar_level: vec4<f32>,
+    // xyz: the displaced chunk local position in metres, without the canopy lift. w: the canopy
+    // lift in metres (M4.8 V).
+    @location(1) local_lift: vec4<f32>,
     // One weight per material id (0 to 12), so interpolation across a triangle blends
     // materials, never slots: a slot that is empty on one vertex and soil on another would
     // otherwise interpolate a weight onto whichever id the provoking vertex holds. The free ids
@@ -762,21 +760,49 @@ struct VertexOut {
     // vertex's ground tint (D58, word 3 bits 24 to 31). w: the far canopy cover 0 to 1 (D59, bits
     // 20 to 23) faded in by the camera distance; the fourth component of the same interpolator.
     @location(5) weight12_tint: vec4<f32>,
-    // Position modulo the variation period: the chunk's packed phase plus the chunk local
-    // position, so the pattern is the same whatever the render origin (D49).
-    @location(6) world_phase_m: vec3<f32>,
-    // xyz: the direction from the planet centre. w: the depth below the rock column's datum,
-    // metres (M4.8, `rock_tint`).
-    @location(7) rock: vec4<f32>,
-    // BEGIN S (M4.8)
-    // The chunk's `lod_fade_state`.
-    @location(8) @interpolate(flat) lod_fade: u32,
-    // END S
-    // BEGIN V (M4.8)
-    // x: the canopy lift in metres. y: the weight of the crown detail by camera distance.
-    @location(10) canopy_relief: vec2<f32>,
-    // END V
+    // The chunk's slot in the table.
+    @location(6) @interpolate(flat) slot: u32,
 };
+
+// What a pixel derives from the chunk local position and its chunk's table entry.
+struct SurfacePoint {
+    // The position plus the chunk's texture phase, periodic in the tile length and independent
+    // of the camera and the render origin.
+    triplanar_m: vec3<f32>,
+    // Position modulo the variation period, so the pattern is the same whatever the render origin
+    // (D49).
+    world_phase_m: vec3<f32>,
+    // The position relative to the camera, and its unit direction from the planet centre.
+    relative_m: vec3<f32>,
+    up: vec3<f32>,
+    // Depth below the rock column's datum, metres (M4.8, `rock_tint`).
+    depth_m: f32,
+};
+
+// Three 21 bit fractions of the variation period: x in pad0, y in pad1, z split across the high
+// bits of both (vx_render::pack_variation_phase).
+fn variation_phase_m(chunk: ChunkEntry) -> vec3<f32> {
+    let units = vec3<f32>(
+        f32(chunk.pad0 & 0x1fffffu),
+        f32(chunk.pad1 & 0x1fffffu),
+        f32((chunk.pad0 >> 21u) | ((chunk.pad1 >> 21u) << 11u)),
+    );
+    return units * VARIATION_PHASE_UNIT_M;
+}
+
+fn surface_point(local_m: vec3<f32>, chunk: ChunkEntry) -> SurfacePoint {
+    var out: SurfacePoint;
+    out.triplanar_m = local_m + chunk.texture_phase_m;
+    out.world_phase_m = local_m + variation_phase_m(chunk);
+    out.relative_m = local_m + (chunk.offset_m - frame.camera_offset_m.xyz);
+    // f32 at the planet's radius: about 0.06 m of rounding in the depth, under the bands' soft
+    // edge.
+    let from_centre = out.relative_m - frame.planet.xyz;
+    let r = max(length(from_centre), 1.0);
+    out.up = from_centre / r;
+    out.depth_m = rock_column.datum_radius_m - r;
+    return out;
+}
 
 // `vx_render::GROUND_LEVEL_BIAS`: the G-buffer normal is the unit normal times one plus the level
 // code of the chunk's voxel, `round(log2(voxel_size_m)) + GROUND_LEVEL_BIAS` in 1 to 31, which
@@ -811,27 +837,11 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
 
     var out: VertexOut;
     out.clip = frame.view_proj * vec4<f32>(relative_m, 1.0);
-    let level_code = clamp(round(log2(chunk.voxel_size_m)) + GROUND_LEVEL_BIAS, 1.0, 31.0);
-    out.triplanar_level = vec4<f32>(local_m + chunk.texture_phase_m, level_code);
-    // f32 at the planet's radius: about 0.06 m of rounding in the depth, under the bands' soft
-    // edge.
-    let from_centre = relative_m - frame.planet.xyz;
-    let r = length(from_centre);
-    out.rock = vec4<f32>(from_centre / max(r, 1.0), rock_column.datum_radius_m - r);
-    // Three 21 bit fractions of the variation period: x in pad0, y in pad1, z split across the
-    // high bits of both (vx_render::pack_variation_phase).
-    let phase_units = vec3<f32>(
-        f32(chunk.pad0 & 0x1fffffu),
-        f32(chunk.pad1 & 0x1fffffu),
-        f32((chunk.pad0 >> 21u) | ((chunk.pad1 >> 21u) << 11u)),
-    );
-    out.world_phase_m = local_m + phase_units * VARIATION_PHASE_UNIT_M;
-    // BEGIN S (M4.8)
-    out.lod_fade = lod_fade_state(chunk.flags, frame.fade_clock);
-    // END S
+    out.slot = v.w & 0xffffu;
     var coarse = VARIATION_PER_PIXEL;
     if chunk.voxel_size_m <= VARIATION_VERTEX_VOXEL_M {
-        coarse = value_noise(out.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
+        let phase_m = local_m + variation_phase_m(chunk);
+        coarse = value_noise(phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
     }
     out.normal_coarse = vec4<f32>(normal, coarse);
     var w = array<f32, 13>();
@@ -852,12 +862,10 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VertexOut {
     // BEGIN V (M4.8)
     let distance_m = length(relative_m);
     let lift = canopy_lift(canopy, out.weight12_tint.y, out.weight12_tint.z, distance_m);
-    out.canopy_relief = vec2<f32>(
-        lift,
-        smoothstep(canopy_relief.crown_from_m, canopy_relief.full_m, distance_m),
-    );
+    out.local_lift = vec4<f32>(local_m, lift);
     if lift > 0.0 {
-        out.clip = frame.view_proj * vec4<f32>(relative_m + out.rock.xyz * lift, 1.0);
+        let up = normalize(relative_m - frame.planet.xyz);
+        out.clip = frame.view_proj * vec4<f32>(relative_m + up * lift, 1.0);
         // The lifted edge of a stand is crowns down to its foot: the canopy covers the slope the
         // lift draws, which would show as a pale bank of the ground's own material otherwise.
         let grown = smoothstep(canopy_relief.from_m, canopy_relief.full_m, distance_m);
@@ -1011,7 +1019,7 @@ fn fs_main(in: VertexOut) -> GBuffer {
 
 @fragment
 fn fs_fade(in: VertexOut) -> GBuffer {
-    if !lod_fade_keeps(in.clip.xy, in.lod_fade) {
+    if !lod_fade_keeps(in.clip.xy, lod_fade_state(chunks[in.slot].flags, frame.fade_clock)) {
         discard;
     }
     return terrain_gbuffer(in);
@@ -1019,11 +1027,13 @@ fn fs_fade(in: VertexOut) -> GBuffer {
 // END S
 
 fn terrain_gbuffer(in: VertexOut) -> GBuffer {
+    let chunk = chunks[in.slot];
+    let at = surface_point(in.local_lift.xyz, chunk);
     let n = normalize(in.normal_coarse.xyz);
     var blend = pow(abs(n), vec3<f32>(TRIPLANAR_SHARPNESS));
     blend = blend / (blend.x + blend.y + blend.z);
 
-    let p = in.triplanar_level.xyz / frame.camera_offset_m.w;
+    let p = at.triplanar_m / frame.camera_offset_m.w;
     let dx = dpdx(p);
     let dy = dpdy(p);
     // BEGIN A (M4.8)
@@ -1058,17 +1068,17 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
         let fade_fine = 1.0 - smoothstep(0.25 * VARIATION_FINE_M, VARIATION_FINE_M, footprint_m);
         s = in.normal_coarse.w;
         if s > 1.5 {
-            s = value_noise(in.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
+            s = value_noise(at.world_phase_m / VARIATION_COARSE_M, VARIATION_COARSE_CELLS);
         }
         s *= fade_coarse;
         if fade_fine > 0.0 {
-            m = value_noise_plane(in.world_phase_m / VARIATION_FINE_M, n, VARIATION_FINE_CELLS) * fade_fine;
+            m = value_noise_plane(at.world_phase_m / VARIATION_FINE_M, n, VARIATION_FINE_CELLS) * fade_fine;
         }
         // Near the camera only: the patches of a meadow a few metres across (M4.8). Only the
         // palette reads it, which only grass 3, dry grass 9 and tundra 10 take.
         let fade_near = 1.0 - smoothstep(0.25 * PALETTE_NEAR_M, PALETTE_NEAR_M, footprint_m);
         if fade_near > 0.0 && in.weights0.w + in.weights2.y + in.weights2.z > 0.0 {
-            near = value_noise_plane(in.world_phase_m / PALETTE_NEAR_M, n, PALETTE_NEAR_CELLS) * fade_near;
+            near = value_noise_plane(at.world_phase_m / PALETTE_NEAR_M, n, PALETTE_NEAR_CELLS) * fade_near;
         }
     }
     if total > 0.0 && map_weight < 1.0 {
@@ -1084,13 +1094,13 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
         // Once per pixel where rock, gravel or red rock is drawn: the rock column (M4.8).
         var rock = MEAN_ROCK;
         if rock_column.enabled != 0u && (in.weights0.y + in.weights1.w + in.weights2.w) > 0.0 {
-            let dir = normalize(in.rock.xyz);
+            let dir = at.up;
             let steep = length(cross(n, dir));
             let bands = BAND_CONTRAST * smoothstep(BAND_SLOPE_FROM, BAND_SLOPE_FULL, steep);
             // The bands only where a slope shows them (M4.8 perf: the mean alone elsewhere).
             rock = rock_mean(dir);
             if bands > 0.0 {
-                rock = mix(rock, rock_tint(dir, in.rock.w), bands);
+                rock = mix(rock, rock_tint(dir, at.depth_m), bands);
             }
         }
         for (var i = 0u; i <= MAX_WEIGHTED_ID; i++) {
@@ -1127,7 +1137,7 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
     }
     // BEGIN A (M4.8)
     if map_weight > 0.0 {
-        let map_albedo = surface_map_albedo(normalize(in.rock.xyz), dx, dy);
+        let map_albedo = surface_map_albedo(at.up, dx, dy);
         rgb = mix(rgb, map_albedo, map_weight);
         roughness = mix(roughness, SURFACE_MAP_ROUGHNESS, map_weight);
         openness = mix(openness, SURFACE_MAP_OPENNESS, map_weight);
@@ -1146,8 +1156,8 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
         let h = albedo.a;
         let dhdx = dpdx(h);
         let dhdy = dpdy(h);
-        let px = dpdx(in.triplanar_level.xyz);
-        let py = dpdy(in.triplanar_level.xyz);
+        let px = dpdx(in.local_lift.xyz);
+        let py = dpdy(in.local_lift.xyz);
         let lx = length(px);
         let ly = length(py);
         if lx > 1.0e-6 && ly > 1.0e-6 {
@@ -1158,26 +1168,27 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
 
     // BEGIN V (M4.8)
     // Derivatives in uniform control flow, used only where the canopy is.
-    let relief_dpx = dpdx(in.world_phase_m);
-    let relief_dpy = dpdy(in.world_phase_m);
-    let lift_dx = dpdx(in.canopy_relief.x);
-    let lift_dy = dpdy(in.canopy_relief.x);
+    let relief_dpx = dpdx(in.local_lift.xyz);
+    let relief_dpy = dpdy(in.local_lift.xyz);
+    let lift_dx = dpdx(in.local_lift.w);
+    let lift_dy = dpdy(in.local_lift.w);
     if canopy > 0.0 && canopy_relief.scale > 0.0 {
         // The lifted shell's own slope: forest edges stand as lit or shaded walls.
         normal = tilt_by_height(normal, relief_dpx, relief_dpy, lift_dx, lift_dy);
-        let crown_weight = canopy * in.canopy_relief.y;
+        // The crown detail by the camera distance.
+        let crown_weight = canopy
+            * smoothstep(canopy_relief.crown_from_m, canopy_relief.full_m, length(at.relative_m));
         if crown_weight > 0.0 {
             // Seen at a slant a stand shows the sides of its crowns that face the viewer, not its
             // level top: the mean normal leans halfway to the view, as the impostors' does.
-            let relative_m = in.rock.xyz * (rock_column.datum_radius_m - in.rock.w) + frame.planet.xyz;
-            normal = normalize(normal - crown_weight * normalize(relative_m));
+            normal = normalize(normal - crown_weight * normalize(at.relative_m));
             let footprint = max(length(relief_dpx), length(relief_dpy));
             let detail = 1.0 - smoothstep(0.3 * CROWN_M, 1.5 * CROWN_M, footprint);
             var gaps = 1.0;
             if detail > 0.0 {
                 // Crowns as the bumps of a value noise of the crown cell; the gradient by forward
                 // differences along two directions in the surface's plane.
-                let x = in.world_phase_m / CROWN_M;
+                let x = at.world_phase_m / CROWN_M;
                 let h = value_noise(x, CROWN_CELLS);
                 let e = 0.25;
                 let t1 = normalize(cross(n, select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.x) > 0.7)));
@@ -1196,6 +1207,7 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
     // END V
     var out: GBuffer;
     out.albedo = vec4<f32>(rgb, roughness);
-    out.normal = vec4<f32>(normal * (1.0 + round(in.triplanar_level.w)), 1.0 - openness);
+    let level_code = clamp(round(log2(chunk.voxel_size_m)) + GROUND_LEVEL_BIAS, 1.0, 31.0);
+    out.normal = vec4<f32>(normal * (1.0 + level_code), 1.0 - openness);
     return out;
 }

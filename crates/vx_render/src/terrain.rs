@@ -257,8 +257,8 @@ impl TerrainPass {
                     },
                     count: None,
                 },
-                read_only_storage(1),
-                read_only_storage(2),
+                read_only_storage(1, wgpu::ShaderStages::VERTEX),
+                read_only_storage(2, wgpu::ShaderStages::VERTEX_FRAGMENT),
             ],
         });
         let materials = MaterialArray::new(device, queue);
@@ -717,10 +717,10 @@ fn dirty_runs(dirty: &mut Vec<u16>, gap: usize) -> Vec<std::ops::Range<usize>> {
     runs
 }
 
-fn read_only_storage(binding: u32) -> wgpu::BindGroupLayoutEntry {
+fn read_only_storage(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::VERTEX,
+        visibility,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Storage { read_only: true },
             has_dynamic_offset: false,

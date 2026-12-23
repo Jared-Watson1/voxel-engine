@@ -1949,8 +1949,8 @@ impl FramePasses {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.terrain.draw(&mut pass);
             self.vegetation.draw_main(&mut pass);
+            self.terrain.draw(&mut pass);
         }
         self.terrain.encode_readback(encoder);
         self.vegetation.encode_readback(encoder);
