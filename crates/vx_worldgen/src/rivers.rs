@@ -1158,7 +1158,8 @@ pub struct RiverTile {
     /// Corridor vertices, three per cross section (left, centre, right looking downstream),
     /// indexed by `indices`.
     pub vertices: Vec<RiverVertex>,
-    /// Counter clockwise triangles (seen from above), four per corridor piece.
+    /// Counter clockwise triangles (seen from above), four per corridor piece, fewer where a
+    /// bend's inner edge folds back.
     pub indices: Vec<u32>,
 }
 
@@ -1607,10 +1608,19 @@ fn build_tile(pieces: &[Piece], up: DVec3, radius_m: f64) -> RiverTile {
             _ => push(&piece.from, &mut vertices),
         };
         let end = push(&piece.to, &mut vertices);
-        // Sections hold (left, centre, right); left is +side.
+        // Sections hold (left, centre, right); left is +side. The river pass culls back faces
+        // (`vx_render::river`), so every triangle must face up: a half piece that is not convex
+        // (a short inner edge in a bend) takes its other diagonal, and one whose inner edge
+        // folds back over the previous piece (a bend tighter than the section's curvature
+        // allows for) keeps only its upward triangle, the rest lying over that piece.
         for side in 0..2 {
             let (a0, b0, a1, b1) = (start + side, start + side + 1, end + side, end + side + 1);
-            indices.extend_from_slice(&[a0, b0, b1, a0, b1, a1]);
+            let up = |t: [u32; 3]| faces_up(origin_m, &vertices, t);
+            let diagonals = [[[a0, b0, b1], [a0, b1, a1]], [[a0, b0, a1], [b0, b1, a1]]];
+            match diagonals.iter().find(|pair| pair.iter().all(|&t| up(t))) {
+                Some(pair) => indices.extend(pair.iter().flatten()),
+                None => indices.extend(diagonals[0].iter().filter(|&&t| up(t)).flatten()),
+            }
         }
         last = Some((piece.river, (piece.to.point, piece.to.order), end));
     }
@@ -1622,6 +1632,14 @@ fn build_tile(pieces: &[Piece], up: DVec3, radius_m: f64) -> RiverTile {
         vertices,
         indices,
     }
+}
+
+/// Whether the triangle `t` of `vertices` (relative to `origin_m`, as the GPU reads them) winds
+/// counter clockwise seen from above: its normal along the outward radial at its centroid.
+fn faces_up(origin_m: DVec3, vertices: &[RiverVertex], t: [u32; 3]) -> bool {
+    let [a, b, c] = t.map(|i| DVec3::from_array(vertices[i as usize].position_m.map(f64::from)));
+    let up = (origin_m + (a + b + c) / 3.0).normalize_or(DVec3::ZERO);
+    (b - a).cross(c - a).dot(up) > 0.0
 }
 
 /// Unit direction of the point `(u, v)` (in nodes, ghosts excluded) of `face` on a grid of

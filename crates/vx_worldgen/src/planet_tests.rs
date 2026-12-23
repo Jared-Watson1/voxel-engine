@@ -1394,6 +1394,78 @@ fn corridor_tiles_built_one_at_a_time_equal_the_full_build() {
     assert!(RiverCorridors::new(plain, 8).tiles().is_empty());
 }
 
+/// Triangles of `tile` and those wound counter clockwise seen from above: the normal
+/// `(b - a) x (c - a)` points along the outward radial at the triangle's centroid.
+fn counter_clockwise_triangles(tile: &RiverTile) -> (usize, usize) {
+    let at = |i: u32| DVec3::from_array(tile.vertices[i as usize].position_m.map(f64::from));
+    let mut ccw = 0;
+    for t in tile.indices.chunks_exact(3) {
+        let (a, b, c) = (at(t[0]), at(t[1]), at(t[2]));
+        let up = (tile.origin_m + (a + b + c) / 3.0).normalize();
+        ccw += usize::from((b - a).cross(c - a).dot(up) > 0.0);
+    }
+    (tile.indices.len() / 3, ccw)
+}
+
+/// The river pass culls back faces (`vx_render::river`, front face counter clockwise), so a
+/// corridor wound the other way would vanish from above (M4.8 W, D52): every triangle of the
+/// test river's corridor tiles, built one at a time as the game does, faces up.
+#[test]
+fn corridor_triangles_wind_counter_clockwise_seen_from_above() {
+    let corridors = RiverCorridors::new(Arc::new(river_sampler()), 8);
+    let (mut triangles, mut ccw) = (0, 0);
+    for index in 0..corridors.tiles().len() {
+        let (t, c) = counter_clockwise_triangles(&corridors.build(index));
+        triangles += t;
+        ccw += c;
+    }
+    assert!(triangles > 100, "{triangles}");
+    assert_eq!(
+        ccw,
+        triangles,
+        "{} of {triangles} wound clockwise",
+        triangles - ccw
+    );
+}
+
+/// The same on the real seed 1 planet at the defaults: the eight tiles with the most river
+/// segments (confluences, the widest rivers). Loads the cached atlas (builds it once otherwise).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "loads the 600 km atlas: release only")]
+fn real_atlas_corridor_triangles_wind_counter_clockwise_seen_from_above() {
+    let params = PlanetParams::default();
+    let (atlas, _) = PlanetAtlas::load_or_build(
+        PlanetAtlas::default_cache_dir().as_deref(),
+        SEED,
+        &params,
+        4,
+        &crate::atlas::AtlasProgress::default(),
+    );
+    let sampler = Arc::new(PlanetSampler::new(
+        SEED,
+        &params,
+        BASE_VOXEL_M,
+        Arc::new(atlas),
+    ));
+    let corridors = RiverCorridors::new(sampler, 8);
+    let mut order: Vec<usize> = (0..corridors.tiles().len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(corridors.tiles()[i].segment_count()));
+    let (mut triangles, mut ccw) = (0, 0);
+    for &index in order.iter().take(8) {
+        let (t, c) = counter_clockwise_triangles(&corridors.build(index));
+        triangles += t;
+        ccw += c;
+    }
+    println!("{ccw} of {triangles} triangles counter clockwise");
+    assert!(triangles > 1000, "{triangles}");
+    assert_eq!(
+        ccw,
+        triangles,
+        "{} of {triangles} wound clockwise",
+        triangles - ccw
+    );
+}
+
 /// The same on the real seed 1 planet (every river, the cube edges): run with `--ignored
 /// --nocapture` in release; builds the corridors twice.
 #[test]
