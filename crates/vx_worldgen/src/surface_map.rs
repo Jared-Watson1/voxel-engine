@@ -396,6 +396,14 @@ impl<'a> Baker<'a> {
             materials = [(material, 0.0); 9];
             materials[0].1 = 1.0;
         }
+        // A landmark's own surface (lava, scree, bare rock) takes the ground's place, under the
+        // climate's snow, as in the sample path (D68).
+        if !matches!(material, Material::SNOW | Material::ICE)
+            && let Some(m) = s.landmark_surface_material(p, slope)
+        {
+            materials = [(m, 0.0); 9];
+            materials[0].1 = 1.0;
+        }
         let coverable = |m: Material| {
             matches!(
                 m,

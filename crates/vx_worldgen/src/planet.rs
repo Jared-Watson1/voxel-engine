@@ -1477,8 +1477,7 @@ impl PlanetSampler {
         let depth_m = Self::depth_m(&lv, distance_m);
         (
             distance_m,
-            self.landmark_material(&lv, &e, p, depth_m, in_sdf)
-                .unwrap_or_else(|| self.material(&lv, &e, p, depth_m, &mut memo)),
+            self.landmark_or_terrain_material(&lv, &e, p, depth_m, in_sdf, &mut memo),
         )
     }
 
@@ -3365,8 +3364,7 @@ impl PlanetSampler {
         let distance = Voxel::quantise_distance(distance_m * lv.inv_voxel);
         let material = if distance < 0 {
             let depth_m = Self::depth_m(lv, distance_m);
-            self.landmark_material(lv, e, p, depth_m, in_sdf)
-                .unwrap_or_else(|| self.material(lv, e, p, depth_m, memo))
+            self.landmark_or_terrain_material(lv, e, p, depth_m, in_sdf, memo)
         } else {
             Material::AIR
         };

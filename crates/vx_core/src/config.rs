@@ -347,6 +347,17 @@ pub struct AtlasParams {
     /// relief (D69). Design default 350 (the buttes of Monument Valley stand about 300 m, the
     /// tallest Wulingyuan pillars about 350 m). Range [`AtlasParams::MESA_HEIGHT_RANGE_M`].
     pub mesa_height_m: f64,
+    /// Height of the tallest volcanic edifice above its base at the reference gravity, metres
+    /// (D68, D69): a hotspot shield reaches it, arc cones about half; gravity scales it like the
+    /// relief, and the summit stays under the level shell limit. Design default 5,500 (Mauna Loa
+    /// rises about 9 km from the sea floor and 4.2 km above the sea; continental shields and
+    /// arc cones stand 1.5 to 4 km over their base). Range
+    /// [`AtlasParams::VOLCANO_HEIGHT_RANGE_M`].
+    pub volcano_height_m: f64,
+    /// Factor on the impact flux that makes craters (D68): the number of craters a surface
+    /// collects per Gyr before erosion removes them. Design default 1.0. Range
+    /// [`AtlasParams::CRATER_FLUX_RANGE`].
+    pub crater_flux: f64,
 }
 
 /// Atmosphere of one planet for the Hillaire sky (D8, D25), given as zenith optical depths and
@@ -916,6 +927,8 @@ impl Default for AtlasParams {
             arch_span_m: 90.0,
             canyon_depth_m: 1500.0,
             mesa_height_m: 350.0,
+            volcano_height_m: 5500.0,
+            crater_flux: 1.0,
         }
     }
 }
@@ -957,6 +970,10 @@ impl AtlasParams {
     pub const CANYON_DEPTH_RANGE_M: RangeInclusive<f64> = 100.0..=4000.0;
     /// Supported range of `mesa_height_m`.
     pub const MESA_HEIGHT_RANGE_M: RangeInclusive<f64> = 30.0..=1500.0;
+    /// Supported range of `volcano_height_m`.
+    pub const VOLCANO_HEIGHT_RANGE_M: RangeInclusive<f64> = 500.0..=15000.0;
+    /// Supported range of `crater_flux`.
+    pub const CRATER_FLUX_RANGE: RangeInclusive<f64> = 0.0..=10.0;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1061,6 +1078,16 @@ impl AtlasParams {
             "atlas.mesa_height_m",
             self.mesa_height_m,
             &Self::MESA_HEIGHT_RANGE_M,
+        )?;
+        check(
+            "atlas.volcano_height_m",
+            self.volcano_height_m,
+            &Self::VOLCANO_HEIGHT_RANGE_M,
+        )?;
+        check(
+            "atlas.crater_flux",
+            self.crater_flux,
+            &Self::CRATER_FLUX_RANGE,
         )
     }
 }
@@ -1614,6 +1641,10 @@ impl PlanetParams {
             &AtlasParams::CANYON_DEPTH_RANGE_M,
         );
         a.mesa_height_m = clamp(a.mesa_height_m * height, &AtlasParams::MESA_HEIGHT_RANGE_M);
+        a.volcano_height_m = clamp(
+            a.volcano_height_m * height,
+            &AtlasParams::VOLCANO_HEIGHT_RANGE_M,
+        );
         let t = &mut out.terrain;
         t.river_width_cap_m = clamp(
             t.river_width_cap_m * ratio,
@@ -2909,6 +2940,8 @@ mod tests {
             ("arch_span_m", AtlasParams::ARCH_SPAN_RANGE_M),
             ("canyon_depth_m", AtlasParams::CANYON_DEPTH_RANGE_M),
             ("mesa_height_m", AtlasParams::MESA_HEIGHT_RANGE_M),
+            ("volcano_height_m", AtlasParams::VOLCANO_HEIGHT_RANGE_M),
+            ("crater_flux", AtlasParams::CRATER_FLUX_RANGE),
         ] {
             for v in [*range.start(), *range.end()] {
                 planet(&format!("(atlas: ({field}: {v:?}))"))

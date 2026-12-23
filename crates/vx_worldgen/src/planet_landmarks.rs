@@ -214,39 +214,66 @@ impl PlanetSampler {
         None
     }
 
+    /// The material of a solid sample: a landmark's where one gives it, except where the
+    /// terrain's own rule lays snow or ice (a recipe's rock and ash take the climate's snow
+    /// cap), else the terrain's.
+    #[inline]
+    pub(super) fn landmark_or_terrain_material(
+        &self,
+        lv: &Level,
+        e: &Evaluated,
+        p: DVec3,
+        depth_m: f64,
+        in_sdf: bool,
+        memo: &mut super::ClimateMemo,
+    ) -> Material {
+        match self.landmark_material(lv, e, p, depth_m, in_sdf) {
+            Some(m) => match self.material(lv, e, p, depth_m, memo) {
+                cold @ (Material::SNOW | Material::ICE) => cold,
+                _ => m,
+            },
+            None => self.material(lv, e, p, depth_m, memo),
+        }
+    }
+
     /// Whether a landmark makes the surface at body fixed `p` bare rock or scree (its material
     /// term at the surface): the vegetation's scatter and far canopy skip such ground (D59).
     pub(crate) fn landmark_bare_at(&self, p: DVec3) -> bool {
+        matches!(
+            self.landmark_surface_material(p, 0.0),
+            Some(Material::ROCK | Material::GRAVEL | Material::RED_ROCK | Material::BASALT)
+        )
+    }
+
+    /// The material a landmark gives the surface at body fixed `p` with slope `slope` (rise over
+    /// run), `None` for the terrain's own: what [`Self::landmark_material`] answers at depth
+    /// zero, for the callers without a level (the vegetation and the planet surface map).
+    pub(crate) fn landmark_surface_material(&self, p: DVec3, slope: f64) -> Option<Material> {
         let table = self.atlas.landmarks();
         if table.is_empty() {
-            return false;
+            return None;
         }
         let point = self.atlas_point_at(p);
         let ids = table.near_cell(point.face, point.i, point.j);
         if ids.is_empty() {
-            return false;
+            return None;
         }
         let unit = p.normalize();
         let ground_m = p.length() - self.radius_m;
-        ids.iter().any(|&id| {
+        ids.iter().find_map(|&id| {
             let lm = &table.landmarks[id as usize];
-            let Some(recipe) = lm.kind.recipe() else {
-                return false;
-            };
+            let recipe = lm.kind.recipe()?;
             let at = lm.term_point(unit, self.radius_m, ground_m);
             if at.distance_m >= lm.footprint_m || unit.dot(lm.dir) <= 0.0 {
-                return false;
+                return None;
             }
             let q = MaterialQuery {
                 at,
                 depth_m: 0.0,
-                slope: 0.0,
+                slope,
                 in_sdf: false,
             };
-            matches!(
-                recipe.material_term(lm, &q),
-                Some(Material::ROCK | Material::GRAVEL | Material::RED_ROCK)
-            )
+            recipe.material_term(lm, &q)
         })
     }
 
@@ -384,9 +411,10 @@ mod tests {
                 plain_s.grid_height_m(0, away).to_bits()
             );
         }
-        // Bare rock on the dome, the terrain's own material well off it.
+        // Bare rock on the dome (or the climate's snow over it, which takes the recipe's rock).
         let p = dir * (600_000.0 + top - 0.5);
-        assert_eq!(s.sample(p, 0).1, Material::ROCK);
+        let m = s.sample(p, 0).1;
+        assert!(matches!(m, Material::ROCK | Material::SNOW), "{m:?}");
     }
 
     /// The surface pyramid widens inside the footprint and nowhere else.

@@ -7,7 +7,8 @@
 //! arc volcanoes stand 50 to 100 km apart behind the trench; craters follow a cumulative size
 //! distribution `N(>D) ~ D^-2`, a thick atmosphere screens the small impactors and erosion
 //! removes the old ones, so a light, dry, old world with thin air keeps many; crater size for a
-//! given impact falls slowly with gravity (`g^-0.2`, pi scaling).
+//! given impact falls slowly with gravity (`g^-0.2`, pi scaling); erosion erases a crater in a
+//! time that grows with its diameter and falls with the rain and the air (`crater_wear`).
 
 use glam::DVec3;
 use vx_core::PlanetParams;
@@ -42,20 +43,48 @@ pub(crate) const TRACK_POINTS: usize = 6;
 const TRACK_TURN_PER_STEP: f64 = 0.05;
 /// Hotspot age range, millions of years.
 const HOTSPOT_AGE_MYR: (f64, f64) = (5.0, 90.0);
-/// Craters per Gyr of surface age on a 600 km planet with no atmosphere.
-const CRATERS_PER_GYR: f64 = 8.0;
-/// Atmospheric screening: craters scale by `1 / (1 + k tau / tau_earth)` with `tau` the green
-/// Rayleigh optical depth, so Earth's air keeps a fifth of them.
-const CRATER_SCREENING: f64 = 4.0;
+/// Craters of at least [`CRATER_MIN_DIAMETER_M`] a 600 km planet collects per Gyr at a
+/// `crater_flux` of 1, before erosion removes any. Lunar maria collect a few times more
+/// (Neukum, Ivanov and Hartmann 2001); the value is kept low so that the surviving craters are
+/// the large, readable ones a planet's landmarks draw from.
+const CRATERS_PER_GYR: f64 = 600.0;
 /// Earth's green Rayleigh optical depth (the default of `AtmosphereParams`).
 const EARTH_RAYLEIGH_GREEN: f64 = 0.1085;
-/// Smallest crater diameter listed and the largest as a share of the radius, metres.
+/// Smallest crater diameter listed under no air and the largest as a share of the radius,
+/// metres; a thick atmosphere breaks up the small impactors, so the smallest listed diameter
+/// grows with the square root of the Rayleigh column over Earth's.
 const CRATER_MIN_DIAMETER_M: f64 = 1_500.0;
-const CRATER_MAX_DIAMETER_SHARE: f64 = 0.25;
+const CRATER_MAX_DIAMETER_SHARE: f64 = 0.2;
 /// Most craters listed whatever the age.
 const CRATER_MAX: usize = 400;
 /// Exponent of crater size on gravity (pi scaling of the transient crater, about `g^-0.2`).
 const CRATER_GRAVITY_EXPONENT: f64 = 0.2;
+/// Time erosion takes to erase a crater one kilometre across on an Earth like world, Myr; the
+/// time grows with the diameter (the depth grows with it). Calibrated on Earth's craters:
+/// Meteor Crater (1.2 km, 50 kyr) fresh, the Ries (24 km, 15 Myr) a clear ring, Manicouagan
+/// (about 100 km, 214 Myr) a worn ring lake, Vredefort (about 300 km, 2 Gyr) only its roots.
+const ERASE_MYR_PER_KM: f64 = 5.0;
+/// Least and most surface wear rate over Earth's (see [`surface_wear_rate`]).
+const WEAR_RATE_RANGE: (f64, f64) = (0.003, 6.0);
+/// Wear above which a crater is no longer listed.
+const CRATER_MAX_WEAR: f64 = 0.9;
+
+/// How fast the surface of a planet with `params` wears its landforms down, over Earth's: the
+/// rain over the default's (`atlas.precipitation_m` over 3 m) times the air column (the green
+/// Rayleigh depth over Earth's; wind and frost need air, and rain needs a column that holds
+/// water). A thin dry sky keeps craters and cones sharp for billions of years (Mars), a thick wet
+/// one erases them in millions (Earth's tropics).
+pub(crate) fn surface_wear_rate(params: &PlanetParams) -> f64 {
+    let water = params.atlas.precipitation_m / 3.0;
+    let air = params.atmosphere.rayleigh_optical_depth[1] / EARTH_RAYLEIGH_GREEN;
+    (water * air).clamp(WEAR_RATE_RANGE.0, WEAR_RATE_RANGE.1)
+}
+
+/// Wear of a crater `diameter_m` across that formed `age_myr` ago: 0 fresh, 1 erased.
+pub(crate) fn crater_wear(diameter_m: f64, age_myr: f64, params: &PlanetParams) -> f64 {
+    let erase = ERASE_MYR_PER_KM * (diameter_m * 1.0e-3) / surface_wear_rate(params);
+    (age_myr / erase.max(1.0e-6)).clamp(0.0, 1.0)
+}
 
 /// The kind of a volcano, from its tectonic setting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -261,27 +290,32 @@ pub(crate) fn events(
         });
     }
 
-    // Craters: the count grows with the surface age and the area and falls with the air.
-    let tau = params.atmosphere.rayleigh_optical_depth[1] / EARTH_RAYLEIGH_GREEN;
-    let air = 1.0 / (1.0 + CRATER_SCREENING * tau.max(0.0));
-    let count =
-        ((CRATERS_PER_GYR * params.age_gyr * scale * scale * air).round() as usize).min(CRATER_MAX);
+    // Craters: the impacts over the surface age on a power law of sizes, kept while erosion
+    // has not erased them (D68): many on old, dry, thin aired worlds, few and worn on wet ones.
+    let tau = (params.atmosphere.rayleigh_optical_depth[1] / EARTH_RAYLEIGH_GREEN).max(0.0);
+    let impacts = (CRATERS_PER_GYR * params.atlas.crater_flux * params.age_gyr * scale * scale)
+        .round() as usize;
     let gravity = pow_det(
         PlanetParams::REFERENCE_GRAVITY_M_S2 / params.surface_gravity_m_s2,
         CRATER_GRAVITY_EXPONENT,
     );
+    let min_d = CRATER_MIN_DIAMETER_M * tau.max(1.0).sqrt() * gravity;
     let max_d = CRATER_MAX_DIAMETER_SHARE * graph.radius_m;
-    let mut craters = Vec::with_capacity(count);
-    for _ in 0..count {
+    let mut craters = Vec::new();
+    for _ in 0..impacts {
         let dir = draw.direction();
-        // Cumulative N(>D) ~ D^-2: D = D_min / sqrt(u).
+        // Cumulative N(>D) ~ D^-2 (the slope of the lunar production function between 1 and
+        // 100 km, Neukum et al. 2001): D = D_min / sqrt(u).
         let u = draw.range(1.0e-4, 1.0);
-        let d = (CRATER_MIN_DIAMETER_M / u.sqrt() * gravity).min(max_d);
-        craters.push(Crater {
-            dir,
-            diameter_m: d as f32,
-            age_myr: (draw.unit() * params.age_gyr * 1000.0) as f32,
-        });
+        let d = (min_d / u.sqrt()).min(max_d);
+        let age = draw.unit() * params.age_gyr * 1000.0;
+        if craters.len() < CRATER_MAX && crater_wear(d, age, params) < CRATER_MAX_WEAR {
+            craters.push(Crater {
+                dir,
+                diameter_m: d as f32,
+                age_myr: age as f32,
+            });
+        }
     }
     Events {
         volcanoes,

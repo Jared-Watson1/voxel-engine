@@ -240,9 +240,27 @@ fn build(
             params,
             seed,
         );
-        let surface = drainage::drain(&graph, std::mem::take(&mut geo.elevation), threads);
+        let formed = std::mem::take(&mut geo.elevation);
+        let before: Vec<f64> = if geo.placed.is_empty() {
+            Vec::new()
+        } else {
+            formed.clone()
+        };
+        let surface = drainage::drain(&graph, formed, threads);
+        // A pit the drainage fills inside a landmark (a bowl smaller than two atlas cells) is
+        // filled in the atlas only: the fill joins the landmark channel, so the near levels,
+        // which replace that channel with the recipe's own term, keep the bowl (D68).
+        for (v, b) in before.iter().enumerate() {
+            let raise = surface.elevation[v] - b;
+            if raise > 0.0 && geo.contribution[v] != 0.0 {
+                geo.contribution[v] += raise;
+            }
+        }
         progress.set(AtlasStage::Drainage, 50);
-        let (rivers, river_vertices) = rivers::trace(&graph, &surface, params);
+        let (mut rivers, mut river_vertices) = rivers::trace(&graph, &surface, params);
+        // Fresh lava carries no streams: river heads on young shields and lava fields start at
+        // the edge of the fresh flows (D68).
+        landmark::trim_permeable_heads(&mut rivers, &mut river_vertices, &graph, &geo.placed);
         let mut roughness =
             drainage::roughness(&graph, &surface, &fields.hardness, params, threads);
         // Old worlds are smoother and young ones rougher (D69); exactly 1 at the reference age,
@@ -260,7 +278,8 @@ fn build(
     progress.set(AtlasStage::Climate, 0);
     let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
     let mut elevation = graph.to_face_grids(&to_f32(&surface.elevation), 0.0, threads);
-    let water_level = graph.to_face_grids(&water_levels(&surface), PlanetAtlas::NO_WATER, threads);
+    let mut water_level =
+        graph.to_face_grids(&water_levels(&surface), PlanetAtlas::NO_WATER, threads);
     let climate = {
         profiling::scope!("atlas climate");
         super::climate::Climate::compute(&elevation, &water_level, &rivers, params, seed)
@@ -281,7 +300,7 @@ fn build(
         profiling::scope!("atlas hydrology");
         let precipitation_m = graph.vertex_values(&climate.precipitation);
         let temperature_c = graph.vertex_values(&climate.temperature);
-        let h = hydrology::compute(&hydrology::Inputs {
+        let mut h = hydrology::compute(&hydrology::Inputs {
             graph: &graph,
             surface: &surface,
             precipitation_m: &precipitation_m,
@@ -289,6 +308,35 @@ fn build(
             threshold_m2: rivers::threshold_m2(&graph, params),
             params,
         });
+        // Crater and caldera lakes stand at their water balance (D56, D68); the climate saw
+        // them full, a small difference.
+        let dry = landmark::lakes::balance(
+            &graph,
+            &surface.lake,
+            &surface.elevation,
+            &temperature_c,
+            &mut h.lakes,
+            &geo.placed,
+        );
+        if h.lakes
+            .iter()
+            .zip(&surface.lake_level_m)
+            .any(|(l, &full)| l.level_m != full as f32)
+        {
+            let levels: Vec<f32> = (0..graph.len())
+                .map(|v| {
+                    let l = surface.lake[v];
+                    if surface.sea[v] {
+                        0.0
+                    } else if l == NONE || dry[l as usize] {
+                        PlanetAtlas::NO_WATER
+                    } else {
+                        h.lakes[l as usize].level_m
+                    }
+                })
+                .collect();
+            water_level = graph.to_face_grids(&levels, PlanetAtlas::NO_WATER, threads);
+        }
         // The post hydrology landmarks read the drainage and the climate and write their large
         // form into the stored elevation (D68); the climate and biomes are not recomputed.
         let moisture = graph.vertex_values(&climate.moisture);

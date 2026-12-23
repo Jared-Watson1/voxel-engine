@@ -219,13 +219,20 @@ pub(crate) fn intrusion_recipe(family: RockFamily) -> ColumnRecipe {
     const SANDSTONE: &[(RockFamily, f64)] = &[(RockFamily::Sandstone, 1.0)];
     const RED: &[(RockFamily, f64)] = &[(RockFamily::RedSandstone, 1.0)];
     const BASALT: &[(RockFamily, f64)] = &[(RockFamily::Basalt, 1.0)];
+    // A stratovolcano is its name: lava flows between beds of ash.
+    const ANDESITE: &[(RockFamily, f64)] = &[
+        (RockFamily::Andesite, 3.0),
+        (RockFamily::Tuff, 1.5),
+        (RockFamily::Basalt, 0.5),
+    ];
     const CONGLOMERATE: &[(RockFamily, f64)] = &[(RockFamily::Conglomerate, 1.0)];
     let families = match family {
         RockFamily::Gneiss => GNEISS,
         RockFamily::Quartzite => QUARTZITE,
         RockFamily::Sandstone => SANDSTONE,
         RockFamily::RedSandstone => RED,
-        RockFamily::Basalt | RockFamily::Andesite => BASALT,
+        RockFamily::Basalt => BASALT,
+        RockFamily::Andesite => ANDESITE,
         RockFamily::Conglomerate => CONGLOMERATE,
         _ => GRANITE,
     };
