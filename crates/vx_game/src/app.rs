@@ -172,6 +172,9 @@ struct Startup {
     /// (D57), built on the startup thread after this result is sent, so the planet appears
     /// without waiting for them (34 s on one thread for the seed 1 planet).
     rivers: Receiver<RiverWater>,
+    /// The planet surface map (M4.8 A), loaded or baked on the startup thread after the
+    /// corridors; nothing arrives with `--no-surface-map`.
+    surface_map: Receiver<vx_render::SurfaceMap>,
     /// `--river-walk`: the river beside the spawn, whose bank `spawn_dir` stands on.
     river_walk: Option<RiverWalk>,
     /// The vegetation's models and scatter rules (D59), and the models packed for the GPU.
@@ -289,6 +292,8 @@ struct Running {
     /// The river corridors and water looks of the current world while the startup thread still
     /// builds them.
     pending_rivers: Option<Receiver<RiverWater>>,
+    /// The surface map until it arrives from the startup thread (M4.8 A).
+    pending_surface_map: Option<Receiver<vx_render::SurfaceMap>>,
     /// Progress of the atlas build on the startup thread, for the HUD.
     atlas_progress: Arc<AtlasProgress>,
     atlas_report: Option<AtlasReport>,
@@ -558,6 +563,7 @@ impl Running {
             &system_path,
             startup_tx.clone(),
             Arc::clone(&atlas_progress),
+            renderer.supports_bc(),
         );
         let (capture_tx, capture_rx) = channel();
 
@@ -589,6 +595,7 @@ impl Running {
             startup_tx,
             startup_rx,
             pending_rivers: None,
+            pending_surface_map: None,
             atlas_progress,
             atlas_report: None,
             atlas_stats: None,
@@ -1498,6 +1505,7 @@ impl Running {
                             &self.system_path,
                             self.startup_tx.clone(),
                             Arc::clone(&self.atlas_progress),
+                            self.renderer.supports_bc(),
                         );
                     }
                     Err(e) => {
@@ -1523,6 +1531,19 @@ impl Running {
     }
 
     fn poll_startup(&mut self, args: &Args) {
+        if let Some(rx) = &self.pending_surface_map {
+            match rx.try_recv() {
+                Ok(map) => {
+                    self.renderer.set_surface_map(&map);
+                    self.pending_surface_map = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    tracing::error!("the surface map was not built");
+                    self.pending_surface_map = None;
+                }
+            }
+        }
         if let Some(rx) = &self.pending_rivers {
             match rx.try_recv() {
                 Ok((corridors, looks)) => {
@@ -1680,6 +1701,7 @@ impl Running {
             water_map,
             spawn_dir,
             rivers,
+            surface_map,
             river_walk,
             flora,
             discovery,
@@ -1740,6 +1762,7 @@ impl Running {
         }
         self.rivers = RiverSet::default();
         self.pending_rivers = Some(rivers);
+        self.pending_surface_map = (!args.no_surface_map).then_some(surface_map);
         self.river_walk = river_walk;
         let mut state = DiscoveryState::new(discovery);
         state.show_list = args.landmark_list;
@@ -1955,6 +1978,7 @@ impl Running {
             Automation::WaitingForWorld => {
                 let settled = self.world.as_ref().is_some_and(World::is_settled)
                     && self.pending_rivers.is_none()
+                    && self.pending_surface_map.is_none()
                     && self.rivers.is_complete();
                 // The corridors follow the world on the startup thread (over a minute under load),
                 // so the settle timeout counts once they are in.
@@ -2272,6 +2296,12 @@ impl Running {
             stats.as_ref().map_or(0.0, |s| s.scatter_ms_max),
             stats.as_ref().map_or(0, |s| s.instance_upload_failures),
         );
+        println!(
+            "BENCH-SURFACE-MAP no_surface_map={} gpu_surface_map_mb={:.1} budget_mb={:.1}",
+            args.no_surface_map,
+            memory.surface_map_bytes as f64 / 1.0e6,
+            Budgets::GPU_SURFACE_MAP_BYTES as f64 / 1.0e6,
+        );
     }
 }
 
@@ -2316,6 +2346,7 @@ fn spawn_startup(
     system_path: &std::path::Path,
     tx: Sender<Result<Startup, String>>,
     progress: Arc<AtlasProgress>,
+    bc: bool,
 ) {
     let args = args.clone();
     let world_path = world_path.to_path_buf();
@@ -2353,6 +2384,7 @@ fn spawn_startup(
                 }
                 stages.mark("config");
                 let generated = material_textures(config.seed, MATERIAL_TEXTURE_SIZE);
+                let layer_means = vx_worldgen::material_layer_means(&generated);
                 let textures = MaterialTextures {
                     size: generated.size,
                     layers: generated.layers,
@@ -2420,7 +2452,9 @@ fn spawn_startup(
                 stages.mark("discovery");
                 tracing::info!("startup stages: {}", stages.report());
                 let (tiles_tx, tiles_rx) = channel();
-                let rivers = (Arc::clone(&sampler), tiles_tx);
+                let (map_tx, map_rx) = channel();
+                let map_job = (!args.no_surface_map).then_some((layer_means, cache_dir, map_tx));
+                let rivers = (Arc::clone(&sampler), tiles_tx, map_job);
                 let startup = Startup {
                     config,
                     system,
@@ -2434,6 +2468,7 @@ fn spawn_startup(
                     water_map,
                     spawn_dir,
                     rivers: tiles_rx,
+                    surface_map: map_rx,
                     river_walk,
                     flora,
                     vegetation_models,
@@ -2444,7 +2479,7 @@ fn spawn_startup(
             })();
             // A closed receiver means the app is shutting down.
             match result {
-                Ok((startup, (sampler, tiles_tx))) => {
+                Ok((startup, (sampler, tiles_tx, map_job))) => {
                     if tx.send(Ok(startup)).is_err() {
                         return;
                     }
@@ -2467,6 +2502,17 @@ fn spawn_startup(
                         begin.elapsed().as_secs_f64() * 1.0e3 - indexed_ms
                     );
                     let _ = tiles_tx.send((Arc::new(corridors), Arc::new(looks)));
+                    if let Some((layer_means, cache_dir, map_tx)) = map_job {
+                        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+                        let map = crate::surface_map::load_or_bake(
+                            &sampler,
+                            layer_means,
+                            cache_dir.as_deref(),
+                            bc,
+                            threads,
+                        );
+                        let _ = map_tx.send(map);
+                    }
                 }
                 Err(e) => {
                     let _ = tx.send(Err(e));

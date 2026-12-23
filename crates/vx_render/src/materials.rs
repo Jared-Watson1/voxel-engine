@@ -7,6 +7,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::surface_map::{SurfaceMap, SurfaceMapUniform};
 use crate::{
     MAX_ROCK_BANDS, MaterialTextures, PreparedMaterialTextures, RockPalette, RockProvinces,
     TERRAIN_MATERIAL_IDS,
@@ -252,6 +253,8 @@ pub(crate) struct MaterialArray {
     provinces: ProvinceResources,
     /// The albedo array bound at binding 0.
     albedo: wgpu::TextureView,
+    /// The planet surface map at bindings 6 to 8 (M4.8 A).
+    surface: SurfaceMapGpu,
     /// The contents last written to `uniform`.
     data: MaterialUniform,
     bytes: usize,
@@ -327,6 +330,35 @@ impl MaterialArray {
                         },
                         count: None,
                     },
+                    // The planet surface map (M4.8 A).
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                size_of::<SurfaceMapUniform>() as u64,
+                            ),
+                        },
+                        count: None,
+                    },
                 ],
             });
         // Anisotropy needs linear filters on all three axes; four samples is enough for terrain
@@ -363,8 +395,9 @@ impl MaterialArray {
         });
         queue.write_buffer(&rock, 0, bytemuck::bytes_of(&RockUniform::zeroed()));
         let provinces = ProvinceResources::placeholder(device, queue);
+        let surface = SurfaceMapGpu::new(device, queue);
         let bind_group = make_bind_group(
-            device, &layout, &view, &sampler, &uniform, &rock, &provinces,
+            device, &layout, &view, &sampler, &uniform, &rock, &provinces, &surface,
         );
         Self {
             layout,
@@ -374,6 +407,7 @@ impl MaterialArray {
             rock,
             rock_data: RockUniform::zeroed(),
             provinces,
+            surface,
             albedo: view,
             data,
             bytes,
@@ -405,6 +439,7 @@ impl MaterialArray {
             &self.uniform,
             &self.rock,
             &self.provinces,
+            &self.surface,
         );
         self.albedo = view;
         self.bytes = bytes;
@@ -479,8 +514,34 @@ impl MaterialArray {
             &self.uniform,
             &self.rock,
             &self.provinces,
+            &self.surface,
         );
         Ok(())
+    }
+
+    /// Replaces the planet surface map (M4.8 A) and enables it.
+    pub(crate) fn set_surface_map(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map: &SurfaceMap,
+    ) {
+        self.surface.set(device, queue, map);
+        self.bind_group = make_bind_group(
+            device,
+            &self.layout,
+            &self.albedo,
+            &self.sampler,
+            &self.uniform,
+            &self.rock,
+            &self.provinces,
+            &self.surface,
+        );
+    }
+
+    /// GPU bytes of the surface map's levels, 0 before one is set.
+    pub(crate) fn surface_map_bytes(&self) -> usize {
+        self.surface.bytes
     }
 
     pub(crate) fn layout(&self) -> &wgpu::BindGroupLayout {
@@ -582,6 +643,7 @@ fn validate_shape(textures: &MaterialTextures) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -590,6 +652,7 @@ fn make_bind_group(
     uniform: &wgpu::Buffer,
     rock: &wgpu::Buffer,
     provinces: &ProvinceResources,
+    surface: &SurfaceMapGpu,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("terrain materials"),
@@ -619,8 +682,76 @@ fn make_bind_group(
                 binding: 5,
                 resource: provinces.columns.as_entire_binding(),
             },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&surface.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::Sampler(&surface.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: surface.uniform.as_entire_binding(),
+            },
         ],
     })
+}
+
+/// The surface map's texture, sampler and uniform (M4.8 A).
+struct SurfaceMapGpu {
+    view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+    uniform: wgpu::Buffer,
+    /// GPU bytes of the levels of a set map, 0 for the placeholder.
+    bytes: usize,
+}
+
+impl SurfaceMapGpu {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let placeholder = crate::surface_map::placeholder();
+        let (_, view) = crate::surface_map::upload(device, queue, &placeholder);
+        // Clamped at the face edges: the texel grids of neighbouring faces meet there, half a
+        // texel past the last centre on each side.
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("surface map"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("surface map params"),
+            size: size_of::<SurfaceMapUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &uniform,
+            0,
+            bytemuck::bytes_of(&SurfaceMapUniform::new(1.0, false)),
+        );
+        Self {
+            view,
+            sampler,
+            uniform,
+            bytes: 0,
+        }
+    }
+
+    fn set(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, map: &SurfaceMap) {
+        let (_, view) = crate::surface_map::upload(device, queue, map);
+        self.view = view;
+        self.bytes = map.bytes();
+        queue.write_buffer(
+            &self.uniform,
+            0,
+            bytemuck::bytes_of(&SurfaceMapUniform::new(map.texel_m, true)),
+        );
+    }
 }
 
 /// Creates the sRGB array with a full mip chain and writes every level. Returns the view and the

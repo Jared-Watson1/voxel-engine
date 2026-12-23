@@ -55,6 +55,7 @@ mod river;
 mod river_coverage;
 mod shadow;
 mod stars;
+mod surface_map;
 mod terrain;
 mod timing;
 mod upscale;
@@ -84,6 +85,9 @@ pub use shadow::{
     ShadowLight, ShadowMaps, ShadowView,
 };
 pub use stars::{NightView, PreparedStarCatalogue, StarRecord};
+pub use surface_map::{
+    SURFACE_MAP_FROM_FOOTPRINT_M, SURFACE_MAP_FULL_FOOTPRINT_M, SurfaceMap, SurfaceMapFormat,
+};
 pub use terrain::FrameUniform;
 pub use vegetation::{
     INSTANCE_POOL_INSTANCES, InstanceHandle, InstancePlacement, PreparedVegetationModels,
@@ -669,6 +673,9 @@ pub struct GpuMemory {
     /// the visible lists, counters and draw arguments, against [`Budgets::GPU_VEGETATION_BYTES`];
     /// not a frame resource.
     pub vegetation_bytes: usize,
+    /// The planet surface map's levels (M4.8 A), against [`Budgets::GPU_SURFACE_MAP_BYTES`]; not
+    /// a frame resource. 0 until a map is set.
+    pub surface_map_bytes: usize,
 }
 
 impl GpuMemory {
@@ -919,8 +926,11 @@ impl Renderer {
         // Timestamps at pass boundaries are all Apple GPUs offer; requested when present so the
         // overlay can show GPU time per pass (engineering rule 4). Unclipped depth keeps shadow
         // casters in front of a cascade's near plane (D37); without it the cascades pancake.
+        // BC compression holds the planet surface map in a quarter of the bytes (M4.8 A).
         let required_features = adapter.features()
-            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::DEPTH_CLIP_CONTROL);
+            & (wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::DEPTH_CLIP_CONTROL
+                | wgpu::Features::TEXTURE_COMPRESSION_BC);
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("vx device"),
@@ -1246,6 +1256,33 @@ impl Renderer {
         {
             tracing::warn!("rock provinces not set: {e}");
         }
+    }
+
+    /// Whether the device samples BC compressed textures: a [`SurfaceMap`] for it should then be
+    /// [`SurfaceMapFormat::Bc1`], else [`SurfaceMap::to_rgba8_half`] of it (M4.8 A).
+    pub fn supports_bc(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    }
+
+    /// Uploads the planet surface map the far terrain samples (M4.8 A) and enables it. A BC1
+    /// map on a device without BC compression is skipped with a warning.
+    pub fn set_surface_map(&mut self, map: &SurfaceMap) {
+        if map.format == SurfaceMapFormat::Bc1 && !self.supports_bc() {
+            tracing::warn!("a BC1 surface map on a device without BC compression; not uploaded");
+            return;
+        }
+        if map.bytes() > Budgets::GPU_SURFACE_MAP_BYTES {
+            tracing::warn!(
+                "surface map of {} bytes exceeds the {} byte budget",
+                map.bytes(),
+                Budgets::GPU_SURFACE_MAP_BYTES
+            );
+        }
+        self.passes
+            .terrain
+            .set_surface_map(&self.device, &self.queue, map);
     }
 
     /// Terrain pool occupancy and the GPU bytes of the pools and material textures.
@@ -1676,6 +1713,7 @@ impl FramePasses {
             lut_bytes: atmosphere::lut_bytes(),
             cull_bytes: self.terrain.cull_bytes(),
             vegetation_bytes: self.vegetation.bytes(),
+            surface_map_bytes: self.terrain.surface_map_bytes(),
         }
     }
 
@@ -2353,6 +2391,7 @@ mod tests {
             lut_bytes: atmosphere::lut_bytes(),
             cull_bytes: cull::CullPass::bytes() + terrain::table_bytes(cull::MAX_SLOTS),
             vegetation_bytes: 0,
+            surface_map_bytes: 0,
         }
     }
 

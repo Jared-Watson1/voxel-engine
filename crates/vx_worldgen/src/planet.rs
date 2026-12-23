@@ -2239,6 +2239,42 @@ impl PlanetSampler {
         }
     }
 
+    /// The height of `grid`'s Catmull-Rom surface along `dir` (any nonzero length) and the
+    /// erosion filter's ridge value there (D54), bilinear over the cell's four nodes: what a
+    /// vertex of the grid's level stands on, for the planet surface map (M4.8 A).
+    pub(crate) fn grid_surface_at(&self, grid: &mut CrestGrid, dir: DVec3) -> (f64, f64) {
+        let at = self.locate(&grid.lv, dir);
+        let (nodes, ridge) = grid.stencil(self, at.face, at.i, at.j);
+        let (s, t) = (at.s, at.t);
+        let ridge = (1.0 - s) * (1.0 - t) * f64::from(ridge[0])
+            + s * (1.0 - t) * f64::from(ridge[1])
+            + (1.0 - s) * t * f64::from(ridge[2])
+            + s * t * f64::from(ridge[3]);
+        (Patch::new(nodes, s, t).h, ridge)
+    }
+
+    /// The surface layer (D34) of a surface at body fixed `p`, `h_m` above the mean radius with
+    /// slope `slope` (rise over run), by the rule the sample path applies, without a river code:
+    /// for the planet surface map (M4.8 A).
+    pub(crate) fn surface_material_of(
+        &self,
+        grid: &CrestGrid,
+        p: DVec3,
+        h_m: f64,
+        slope: f64,
+        memo: &mut ClimateMemo,
+    ) -> Material {
+        let e = Evaluated {
+            h_m,
+            slope_sq: slope * slope,
+            base_m: 0.0,
+            point: self.atlas_point_at(p),
+            detail_scale: 1.0,
+            river: RiverCode::NONE,
+        };
+        self.surface_material(&grid.lv, &e, p, memo)
+    }
+
     /// The level of the node grid the ground cover of a level `level` vertex reads its river
     /// samples from (D58): `RIVER_GRID_LEVEL_STEP` levels coarser, so a chunk asks the river
     /// function at a few dozen nodes; `None` over `RIVER_HOOK_MAX_LEVEL`, where a bank strip is

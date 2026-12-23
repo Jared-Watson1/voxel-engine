@@ -348,6 +348,54 @@ pub(crate) fn cover_at(dir: DVec3, site: &Site, rules: &Rules, spacing_m: f64) -
     }
 }
 
+/// Steps over the stand value in [`far_canopy_mean_at`].
+const MEAN_STEPS: usize = 16;
+/// Mean of the grove term `smoothstep(0.6, 0.8, g)` over a uniform `g`.
+const GROVE_MEAN: f64 = 0.3;
+
+/// The far canopy cover (the scatter's `Rules::canopy`, D59) along the unit direction `dir` at
+/// `site`, averaged over the stand noise and the groves (both at or under the stand scale, which
+/// a texel of the planet surface map spans): the stand value is nearly uniform, so its mean is a
+/// sum over equal steps of it. The disturbance field (`FloraParams::disturbance_scale_m`) stays
+/// explicit. For the planet surface map (M4.8 A); pure like [`cover_at`].
+pub(crate) fn far_canopy_mean_at(dir: DVec3, site: &Site, rules: &Rules) -> f64 {
+    let params = rules.params();
+    let slope = rules.slope_factor(site.slope);
+    let cover = match site.ground {
+        Ground::Grass(_) => {
+            let support = rules.forest_support(site);
+            let savanna = rules.savanna(site, support);
+            if support <= 0.0 {
+                savanna
+            } else {
+                let q = dir * rules.radius_m();
+                let seeds = rules.stand_seeds();
+                let threshold = 1.0 - support * (1.0 - params.clearing_share);
+                let d = uniform(
+                    fbm2(seeds.disturbance, q, params.disturbance_scale_m),
+                    UNIFORM_GAIN,
+                );
+                let recent = smoothstep(1.0 - RECENT_SHARE - 0.01, 1.0 - RECENT_SHARE + 0.01, d);
+                let lone_climate =
+                    LONE * smoothstep(0.02, 0.2, support) * (1.0 - smoothstep(0.5, 0.9, support));
+                let (mut canopy, mut lone) = (0.0, 0.0);
+                for k in 0..MEAN_STEPS {
+                    let u = (k as f64 + 0.5) / MEAN_STEPS as f64;
+                    let forest = smoothstep(threshold - EDGE_U, threshold + EDGE_U, u);
+                    let interior = smoothstep(threshold + WOODLAND_U, threshold + CORE_U, u);
+                    let closed = interior + (1.0 - interior) * GROVE_MEAN;
+                    canopy += forest * (OPEN_WOODLAND + (1.0 - OPEN_WOODLAND) * closed);
+                    lone += lone_climate * (1.0 - forest);
+                }
+                let n = MEAN_STEPS as f64;
+                CLOSED * canopy / n * (1.0 - recent) + lone / n + savanna
+            }
+        }
+        _ => 0.0,
+    };
+    (cover * slope / CLOSED).clamp(0.0, 1.0)
+}
+
 /// The stand along the unit direction `dir` at `site`: the tree density, the age, the species
 /// mix and selector, the canopy and the edge. Pure (D5): the same for every chunk, level, thread
 /// and visit order.

@@ -21,6 +21,7 @@ mod rivers;
 mod shadows;
 mod sky;
 mod stats;
+mod surface_map;
 mod vegetation;
 mod water_looks;
 mod world;

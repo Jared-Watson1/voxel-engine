@@ -94,6 +94,9 @@ pub struct Args {
     /// Draw without the vegetation (D59): its cull and its draws in the G-buffer and the
     /// cascades are skipped (the scatter still runs), the A/B of `Budgets::VEGETATION_MS`.
     pub no_vegetation: bool,
+    /// Draw without the planet surface map (M4.8 A): it is neither loaded nor baked and the far
+    /// terrain keeps the per vertex materials, the A/B of its cost and look.
+    pub no_surface_map: bool,
     /// `--quality`: the preset for this run, over the one in `world.ron` and the automatic
     /// choice (M4.7).
     pub quality: Option<QualityPreset>,
@@ -174,6 +177,8 @@ OPTIONS:
                             water's share of the lighting pass)
     --no-vegetation         draw without the plants and rocks (the A/B that measures their
                             share of the G-buffer and shadow passes)
+    --no-surface-map        draw the far terrain without the planet surface map (neither loaded
+                            nor baked; the A/B of its cost and look)
     --quality <preset>      low, medium, high or ultra (default: quality in world.ron, else
                             medium on an integrated GPU and high otherwise); fields written in
                             world.ron still override the preset
@@ -268,6 +273,7 @@ impl Args {
             no_bloom: false,
             no_water: false,
             no_vegetation: false,
+            no_surface_map: false,
             quality: None,
             render_scale: None,
             dynamic_resolution: false,
@@ -327,6 +333,7 @@ impl Args {
                 "--no-bloom" => args.no_bloom = true,
                 "--no-water" => args.no_water = true,
                 "--no-vegetation" => args.no_vegetation = true,
+                "--no-surface-map" => args.no_surface_map = true,
                 "--quality" => {
                     let v = value()?;
                     args.quality = Some(QualityPreset::from_name(&v).with_context(|| {
@@ -416,10 +423,12 @@ mod tests {
     fn parses_the_m4_attribution_flags() {
         let none = parse("").unwrap().unwrap();
         assert!(!(none.no_shadows || none.no_ao || none.no_bloom || none.no_water));
-        let all = parse("--no-shadows --no-ao --no-bloom --no-water --no-vegetation")
-            .unwrap()
-            .unwrap();
+        let all =
+            parse("--no-shadows --no-ao --no-bloom --no-water --no-vegetation --no-surface-map")
+                .unwrap()
+                .unwrap();
         assert!(all.no_shadows && all.no_ao && all.no_bloom && all.no_water && all.no_vegetation);
+        assert!(all.no_surface_map && !none.no_surface_map);
         assert!(!none.no_vegetation);
         assert!(!all.automated());
     }

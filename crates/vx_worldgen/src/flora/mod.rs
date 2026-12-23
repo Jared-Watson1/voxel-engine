@@ -16,6 +16,8 @@ pub(crate) mod scatter;
 mod species;
 mod stand;
 
+pub(crate) use stand::far_canopy_mean_at;
+
 use glam::DVec3;
 use vx_core::{FloraParams, PackedInstance};
 use vx_voxel::{Brush, Chunk};

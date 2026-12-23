@@ -96,6 +96,10 @@ impl Budgets {
     /// needs 253.8 MB, still inside. Terrain pools and textures stay under
     /// [`Budgets::GPU_TERRAIN_BYTES`].
     pub const GPU_FRAME_RESOURCES_BYTES: usize = 256_000_000;
+    /// The planet surface map the far terrain samples (M4.8 A): 16.8 MB at the default 2048
+    /// texels per face as BC1 with mips, 33.6 MB as the RGBA8 fallback one level down; a 4096
+    /// texel BC1 map (67.1 MB) does not fit.
+    pub const GPU_SURFACE_MAP_BYTES: usize = 64 * 1024 * 1024;
     /// Mesh bytes copied to the GPU per frame; the upload stage stops for the frame once reached.
     pub const UPLOAD_BYTES_PER_FRAME: usize = 4_000_000;
     /// Terrain triangles on screen after culling.

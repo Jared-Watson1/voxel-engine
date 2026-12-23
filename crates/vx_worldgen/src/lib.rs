@@ -25,6 +25,7 @@ pub mod rivers;
 mod rock;
 mod seed;
 mod simplex;
+pub mod surface_map;
 mod textures;
 
 pub use atlas::{
@@ -44,6 +45,10 @@ pub use rivers::{
     CorridorTile, RiverCorridors, RiverTile, RiverVertex, river_tiles, valley_levels_over_channel,
 };
 pub use rock::{MAX_ROCK_BANDS, RockBand, RockColumn, RockFamily};
+pub use surface_map::{
+    SURFACE_MAP_SIZE, SURFACE_MAP_SIZE_RANGE, SURFACE_MAP_VERSION, SurfaceMapImage,
+    SurfaceMapInputs, SurfaceMapTimes, bake_surface_map, material_layer_means, surface_map_key,
+};
 pub use textures::{MaterialTextureSet, material_roughness, material_textures};
 
 #[cfg(test)]

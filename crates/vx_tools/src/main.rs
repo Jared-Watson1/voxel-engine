@@ -5,6 +5,7 @@
 mod atlas_view;
 mod landmarks;
 mod scenic;
+mod surface_map_view;
 
 use std::time::Instant;
 
@@ -29,6 +30,8 @@ USAGE: vx_tools bench-chunk [--radius-km <km>] [--voxel-size <m>] [--seed <n>] [
        vx_tools atlas [--planet <name>] [--radius-km <km>] [--seed <n>] [--cells <n>] [--precipitation-erosion <0..1>] [--threads <n>] [--out <dir>]
                       [--channel <name|all>] [--no-cache] [--placeholder]
                       [--view <lon>,<lat>,<width degrees>]
+       vx_tools surface-map [--planet <name>] [--seed <n>] [--size <texels>] [--threads <n>] [--out <dir>]
+                            [--atlas-dir <dir>] [--view <lon>,<lat>,<width degrees>] [--width <px>]
 
 Generates and meshes surface chunks of the default planet on one thread and prints, per level
 (0, 3 and 6 unless --level picks one) and per height cache state (cold: the cache is cleared before
@@ -95,6 +98,17 @@ fn main() {
     }
     if command == "landmarks" {
         if let Err(e) = landmarks::run(args) {
+            eprintln!(
+                "{e}
+
+{USAGE}"
+            );
+            std::process::exit(2);
+        }
+        return;
+    }
+    if command == "surface-map" {
+        if let Err(e) = surface_map_view::run(args) {
             eprintln!("{e}\n\n{USAGE}");
             std::process::exit(2);
         }

@@ -452,6 +452,20 @@ impl TerrainPass {
         self.materials.set_rock_provinces(device, queue, provinces)
     }
 
+    pub(crate) fn set_surface_map(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map: &crate::SurfaceMap,
+    ) {
+        profiling::scope!("terrain upload surface map");
+        self.materials.set_surface_map(device, queue, map);
+    }
+
+    pub(crate) fn surface_map_bytes(&self) -> usize {
+        self.materials.surface_map_bytes()
+    }
+
     pub(crate) fn set_material_textures(
         &mut self,
         device: &wgpu::Device,

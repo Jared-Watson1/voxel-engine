@@ -285,6 +285,70 @@ fn rock_layer_tint(id: u32, rock: vec3<f32>) -> vec3<f32> {
 }
 // END rock column
 
+// BEGIN A (M4.8)
+// The planet surface map (vx_render::SurfaceMap, baked by vx_worldgen::surface_map): six faces of
+// the albedo the per vertex materials converge to over hundreds of metres, with the forests,
+// rivers, rock and snow of the whole planet, blended in by the pixel's ground footprint so the
+// far terrain reads from 10 to 100 km and from orbit, while near views keep the per vertex
+// materials. Matches `SurfaceMapUniform` in `crates/vx_render/src/surface_map.rs` (engineering
+// rule 9).
+struct SurfaceMapParams {
+    // x: footprint (metres per pixel) from which the map blends in. y: footprint at which it is
+    // full. z: ground length of a texel of the first level, metres. w: 1 with a map, 0 without.
+    band: vec4<f32>,
+};
+
+@group(1) @binding(6) var surface_map: texture_2d_array<f32>;
+@group(1) @binding(7) var surface_map_sampler: sampler;
+@group(1) @binding(8) var<uniform> surface_map_params: SurfaceMapParams;
+
+// GGX roughness and openness of the map's ground: about the mean of grass, dry grass, soil and
+// canopy (vx_worldgen::material_roughness, D39). Tuning without a measured source.
+const SURFACE_MAP_ROUGHNESS: f32 = 0.86;
+const SURFACE_MAP_OPENNESS: f32 = 0.8;
+
+// The map's share at a pixel whose material coordinate (metres over the tile length) has the
+// screen derivatives `dx` and `dy`: the smaller of the two footprints, so a grazing view of
+// near ground keeps its per vertex materials.
+fn surface_map_weight(dx: vec3<f32>, dy: vec3<f32>) -> f32 {
+    let band = surface_map_params.band;
+    if band.w == 0.0 {
+        return 0.0;
+    }
+    let footprint = min(length(dx), length(dy)) * frame.camera_offset_m.w;
+    return smoothstep(band.x, band.y, footprint);
+}
+
+// The map's albedo (linear) along the body fixed direction `dir`, through the cube sphere mapping
+// of D21 (`level_texel` in water.wgsl, `surface_map_texel_of` in vx_worldgen): texel centres at
+// (i + 0.5) / size of the grid coordinate. The level of detail follows the geometric mean of the
+// two footprints, computed from world lengths, so face edges, where the texture coordinates jump,
+// pick no wrong level.
+fn surface_map_albedo(dir: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>) -> vec3<f32> {
+    let a = abs(dir);
+    var face = 0;
+    var major = a.x;
+    var minor = vec2<f32>(dir.y, dir.z);
+    if a.x >= a.y && a.x >= a.z {
+        face = select(0, 1, dir.x < 0.0);
+    } else if a.y >= a.z {
+        face = select(2, 3, dir.y < 0.0);
+        major = a.y;
+        minor = vec2<f32>(dir.z, dir.x);
+    } else {
+        face = select(4, 5, dir.z < 0.0);
+        major = a.z;
+        minor = vec2<f32>(dir.x, dir.y);
+    }
+    let x = minor / max(major, 1.0e-30);
+    let uv = (5.0 * x / (4.0 + abs(x)) + 1.0) * 0.5;
+    let tile = frame.camera_offset_m.w;
+    let footprint = sqrt(length(dx) * length(dy)) * tile;
+    let lod = max(log2(footprint / surface_map_params.band.z), 0.0);
+    return textureSampleLevel(surface_map, surface_map_sampler, uv, face, lod).rgb;
+}
+// END A
+
 const TRIPLANAR_SHARPNESS: f32 = 4.0;
 const CHUNK_MASK_SHIFT: u32 = 8u;
 // Highest material id with a weight varying: vx_render::TERRAIN_MATERIAL_IDS minus one. Ids 13 to
@@ -762,6 +826,9 @@ fn fs_main(in: VertexOut) -> GBuffer {
     let p = in.triplanar_m / frame.camera_offset_m.w;
     let dx = dpdx(p);
     let dy = dpdy(p);
+    // BEGIN A (M4.8)
+    let map_weight = surface_map_weight(dx, dy);
+    // END A
     var weights = array<vec4<f32>, 4>(
         in.weights0,
         in.weights1,
@@ -803,7 +870,7 @@ fn fs_main(in: VertexOut) -> GBuffer {
             near = value_noise_plane(in.world_phase_m / PALETTE_NEAR_M, n, PALETTE_NEAR_CELLS) * fade_near;
         }
     }
-    if total > 0.0 {
+    if total > 0.0 && map_weight < 1.0 {
         // Once per pixel: the palette is shared by the three grass layers. Its moisture is moved
         // by the variation from at most the last stop (0.8, beyond which the palette is flat), so
         // wet meadows show greener and paler patches too. Id 12 is mud.
@@ -834,7 +901,7 @@ fn fs_main(in: VertexOut) -> GBuffer {
                 ground += f32((GROUND_MASK >> i) & 1u) * share;
             }
         }
-    } else {
+    } else if map_weight < 1.0 {
         // A vertex without materials renders layer 0, the debug colour.
         albedo = triplanar(0u, p, dx, dy, blend);
         roughness = roughness_of(0u);
@@ -853,6 +920,15 @@ fn fs_main(in: VertexOut) -> GBuffer {
         openness = mix(openness, CANOPY_OPENNESS, canopy);
         ground = max(ground, canopy);
     }
+    // BEGIN A (M4.8)
+    if map_weight > 0.0 {
+        let map_albedo = surface_map_albedo(normalize(in.rock.xyz), dx, dy);
+        rgb = mix(rgb, map_albedo, map_weight);
+        roughness = mix(roughness, SURFACE_MAP_ROUGHNESS, map_weight);
+        openness = mix(openness, SURFACE_MAP_OPENNESS, map_weight);
+        ground = mix(ground, 1.0, map_weight);
+    }
+    // END A
     if materials.variation > 0.0 && ground > 0.0 {
         let v = 1.0 + materials.variation * (0.7 * s + 0.3 * m);
         let tint = vec3<f32>(1.0 + 0.5 * materials.variation * s, 1.0, 1.0 - 0.5 * materials.variation * s);
