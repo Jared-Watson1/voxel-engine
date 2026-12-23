@@ -289,8 +289,8 @@ struct Running {
     /// The sun's shadow cascades between frames (D37).
     shadows: Shadows,
     shadow_bench: ShadowBench,
-    /// The preset chosen from the adapter, used when neither `world.ron` nor `--quality` names
-    /// one (M4.7).
+    /// The preset used when neither `world.ron` nor `--quality` names one (M4.7): High for an
+    /// automated run, else the adapter's ([`Args::fallback_quality`]).
     automatic_quality: QualityPreset,
     /// Dynamic resolution, when `display.dynamic_resolution` is on (M4.7).
     dynamic_resolution: Option<DynamicResolution>,
@@ -459,9 +459,10 @@ impl Running {
         )?;
         renderer.set_ao_enabled(!args.no_ao);
         renderer.set_vegetation_enabled(!args.no_vegetation);
-        let automatic_quality = QualityPreset::for_adapter(renderer.info().adapter_kind);
+        let (automatic_quality, reason) = args.fallback_quality(renderer.info().adapter_kind);
         tracing::info!(
-            "automatic quality preset {automatic_quality} for the {} adapter {}",
+            "quality preset {automatic_quality} unless --quality or world.ron names one: {reason} \
+             (the {} adapter {})",
             renderer.info().device_type,
             renderer.info().adapter
         );
