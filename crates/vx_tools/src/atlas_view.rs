@@ -865,6 +865,37 @@ fn print_geology(atlas: &PlanetAtlas, discovery: &Discovery) {
         );
         if l.kind == vx_worldgen::LandmarkKind::Arch {
             print_arch_view(l, atlas.radius_m());
+        } else if l.kind == vx_worldgen::LandmarkKind::Glacial {
+            let v = &l.params.values;
+            let r = atlas.radius_m();
+            let at = |k: usize| {
+                lat_lon(vx_worldgen::landmark::local_dir(
+                    l,
+                    f64::from(v[k]),
+                    f64::from(v[k + 1]),
+                    r,
+                ))
+            };
+            let (hla, hlo) = at(0);
+            let (mla, mlo) = at(6);
+            let (length, fjord) = vx_worldgen::landmark::glacial::Glacial::summary(l);
+            println!(
+                "      cirque --latitude {hla:.4} --longitude {hlo:.4} level {:.0} m tarn {:.0} m; mouth --latitude {mla:.4} --longitude {mlo:.4} floor {:.0} m; length {:.1} km{}; half width {:.0} m, wall {:.0} m, {:.1} C",
+                v[8],
+                v[13],
+                v[9],
+                length / 1000.0,
+                if fjord { ", fjord" } else { "" },
+                v[10],
+                v[11],
+                v[14]
+            );
+        } else if l.kind == vx_worldgen::LandmarkKind::Karst {
+            let v = &l.params.values;
+            println!(
+                "      wet {:.2}, plain {:.0} m, radius {:.0} m, hills {:.0} m every {:.0} m (radius {:.0} m), towers {:.2}, cones {:.2}, dolines {:.2} r {:.0} m, cenote r {:.0} m",
+                v[0], v[1], v[2], v[4], v[3], v[5], v[6], v[7], v[8], v[9], v[13]
+            );
         }
     }
 }

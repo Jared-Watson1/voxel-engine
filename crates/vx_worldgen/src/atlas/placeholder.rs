@@ -302,18 +302,34 @@ pub(crate) fn finish_with_geology(
         let land: Vec<bool> = elevation.data.iter().map(|&e| e > 0.0).collect();
         Geology::uniform(n, radius_m, &land, seed)
     });
-    // The landmarks widen the bounds inside their footprints only (D68).
-    let widen = crate::landmark::reach_grid(&geology.landmarks, n, radius_m);
-    for (r, w) in reach.data.iter_mut().zip(&widen.data) {
-        *r += *w;
-    }
+    // The landmarks widen the bounds inside their footprints only (D68): the pyramid is built
+    // over the ground without what they wrote (the sampler's near height is the interpolant of
+    // that ground plus the height terms), lowered and raised by each term's own bounds.
+    let landmarks = (!geology.landmarks.is_empty())
+        .then(|| crate::landmark::reach_grid(&geology.landmarks, n, radius_m));
+    let ground = match &landmarks {
+        Some(_) => {
+            let mut g = elevation.clone();
+            for (e, w) in g.data.iter_mut().zip(&geology.landmark_m.data) {
+                *e -= *w;
+            }
+            g
+        }
+        None => elevation.clone(),
+    };
     let cells = river_cells(&rivers, t.valley_width_factor, radius_m, n);
     let (carve_depth, carve_floor): (&[f32], &[f32]) = if cells.offsets.is_empty() {
         (&[], &[])
     } else {
         (&cells.depth_m, &cells.floor_m)
     };
-    let bounds = BoundsPyramid::build(&elevation, &reach, carve_depth, carve_floor);
+    let bounds = BoundsPyramid::build(
+        &ground,
+        &reach,
+        carve_depth,
+        carve_floor,
+        landmarks.as_ref().map(|(d, u)| (d, u)),
+    );
     let water_level_layers = water_level.interior();
 
     PlanetAtlas {

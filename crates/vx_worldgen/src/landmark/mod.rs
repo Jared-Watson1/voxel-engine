@@ -64,6 +64,8 @@
 pub mod arch;
 pub mod canyon;
 pub mod crater;
+pub mod glacial;
+pub mod karst;
 pub(crate) mod lakes;
 pub mod mesa;
 pub mod monolith;
@@ -162,6 +164,8 @@ impl LandmarkKind {
         match self {
             Self::Canyon => Some(&canyon::Canyon),
             Self::Mesa => Some(&mesa::Mesa),
+            Self::Glacial => Some(&glacial::Glacial),
+            Self::Karst => Some(&karst::Karst),
             Self::Monolith => Some(&monolith::Monolith),
             Self::Arch => Some(&arch::Arch),
             Self::Volcano => Some(&volcano::Volcano),
@@ -329,6 +333,25 @@ pub struct MaterialQuery {
     pub in_sdf: bool,
 }
 
+/// A small body of standing water a landmark holds (a cirque tarn, a cenote), centred on an atlas
+/// node: the build writes `level_m` into the water level channel at that node and the water depth
+/// map takes `allowance_m` there in place of the generic allowance, so the water fills the
+/// landmark's basin and not every hollow under the level within the node's cells (D56).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LandmarkWater {
+    /// Unit direction of the body's centre: an atlas node's direction, so the build and the
+    /// runtime pick the same node.
+    pub dir: DVec3,
+    /// Water surface, metres above the sea level.
+    pub level_m: f64,
+    /// Deepest the water may lie under its level at the node, metres; above the basin's depth, as
+    /// the allowance falls towards the nodes around it.
+    pub allowance_m: f64,
+    /// Distance from the centre where the allowance reaches zero, metres: past the body's shore
+    /// and short of the next lower ground.
+    pub reach_m: f64,
+}
+
 /// A landform recipe (D68). See the module documentation for how to add one.
 pub trait Recipe: Sync {
     /// The kind this recipe builds.
@@ -392,6 +415,29 @@ pub trait Recipe: Sync {
     fn material_term(&self, _landmark: &Landmark, _query: &MaterialQuery) -> Option<Material> {
         None
     }
+
+    /// Standing water bodies the form holds, each centred on an atlas node of a planet of mean
+    /// radius `radius_m` (none by default). A pure function of the landmark.
+    fn water_bodies(&self, _landmark: &Landmark, _radius_m: f64) -> Vec<LandmarkWater> {
+        Vec::new()
+    }
+}
+
+/// The unit direction of the point `east_m`, `north_m` of `landmark`'s tangent frame (the inverse
+/// of the projection in [`Landmark::term_point`]).
+pub fn local_dir(landmark: &Landmark, east_m: f64, north_m: f64, radius_m: f64) -> DVec3 {
+    let (east, north) = landmark.frame();
+    let x = east_m / radius_m;
+    let y = north_m / radius_m;
+    let up = (1.0 - x * x - y * y).max(0.0).sqrt();
+    (landmark.dir * up + east * x + north * y).normalize()
+}
+
+/// The direction of the atlas node nearest to `dir` on a grid of `cells` cells per face edge.
+pub(crate) fn snap_to_node(dir: DVec3, cells: u32) -> DVec3 {
+    let (face, x, y) = crate::atlas::locate(dir);
+    let (i, j) = crate::atlas::pyramid::nearest_node_of(cells, x, y);
+    node_direction(face, cells as i32, i, j)
 }
 
 /// The default [`Recipe::write_elevation`]: the height term sampled at the footprint's nodes.
@@ -471,6 +517,11 @@ impl AtlasView<'_> {
     /// Unit direction of vertex `v`.
     pub fn dir(&self, v: usize) -> DVec3 {
         self.graph.dirs[v]
+    }
+
+    /// Atlas cells per face edge.
+    pub fn cells(&self) -> u32 {
+        self.graph.cells
     }
 
     /// The vertex nearest to `dir`.
@@ -625,6 +676,9 @@ pub struct ElevationGrid<'a> {
     pub(crate) province: &'a mut [u8],
     pub(crate) provinces: &'a mut Vec<Province>,
     pub(crate) seed: u64,
+    /// The per vertex water level (metres, [`crate::PlanetAtlas::NO_WATER`] where dry) in the post
+    /// hydrology stage, `None` before the drainage computes it.
+    pub(crate) water: Option<&'a mut [f32]>,
 }
 
 impl ElevationGrid<'_> {
@@ -681,6 +735,30 @@ impl ElevationGrid<'_> {
     /// The elevation of `v` without what landmarks wrote, metres above the sea level.
     pub fn ground_m(&self, v: u32) -> f64 {
         self.elevation[v as usize] - self.contribution[v as usize]
+    }
+
+    /// The elevation of `v` with what landmarks wrote so far, metres above the sea level.
+    pub fn elevation_m(&self, v: u32) -> f64 {
+        self.elevation[v as usize]
+    }
+
+    /// Sets the water level of `v` (metres above the sea level); ignored before the drainage
+    /// (the pre hydrology stage), whose fill computes the water itself.
+    pub fn set_water_level_m(&mut self, v: u32, level_m: f64) {
+        if let Some(w) = self.water.as_deref_mut() {
+            w[v as usize] = level_m as f32;
+        }
+    }
+
+    /// Sets the water level at the atlas node nearest to `dir` (the vertex of that node).
+    pub fn set_water_level_at(&mut self, dir: DVec3, level_m: f64) {
+        let cells = self.graph.cells;
+        let (face, x, y) = crate::atlas::locate(dir);
+        let (i, j) = crate::atlas::pyramid::nearest_node_of(cells, x, y);
+        let side = cells as usize + 1;
+        let node = usize::from(face) * side * side + j as usize * side + i as usize;
+        let v = self.graph.face_vertex[node];
+        self.set_water_level_m(v, level_m);
     }
 
     /// Adds `metres` to the elevation of `v` (and to the landmark channel the sampler
@@ -871,6 +949,9 @@ pub(crate) fn write_stage(grid: &mut ElevationGrid<'_>, landmarks: &[Landmark]) 
     for lm in landmarks {
         if let Some(recipe) = lm.kind.recipe() {
             recipe.write_elevation(grid, lm);
+            for body in recipe.water_bodies(lm, grid.radius_m()) {
+                grid.set_water_level_at(body.dir, body.level_m);
+            }
         }
     }
 }
@@ -1010,24 +1091,25 @@ pub(crate) fn height_range_budget_m(params: &PlanetParams) -> f64 {
         .max(0.0)
 }
 
-/// The per node bound the landmarks add to the surface range pyramid's reach (D68: the bounds
-/// widen only inside footprints), over every node within a landmark's footprint plus the index
-/// margin. The sampler's node value is the interpolant of the elevation less the interpolant of
-/// what the landmarks wrote (the elevation without them) plus the height terms: it exceeds the
-/// stencil of stored elevations by at most the largest rise a term adds plus the largest sink
-/// the landmarks wrote, and falls below it by at most the largest sink plus the largest rise,
-/// each with the Catmull-Rom overshoot. Footprints never overlap (`run_stage`), so the largest
-/// rise and the largest sink over the landmarks near a node bound it, where a sum would widen
-/// every node in two index margins. Plus the signed distance term's extent above or below the
-/// form.
-pub(crate) fn reach_grid(table: &LandmarkTable, cells: u32, radius_m: f64) -> FaceGrids {
-    let mut reach = FaceGrids::new(cells, 0.0);
+/// The per node bounds the landmarks add to the surface range pyramid (D68: the bounds widen
+/// only inside footprints), as two grids: how far below and how far above the ground without
+/// the landmarks (the elevation less the landmark channel) the surface may lie. Over every node
+/// within a landmark's footprint plus the index margin: the lowest and highest of its height
+/// term, plus its signed distance term's extent above or below the form on both sides. The
+/// pyramid is built over that ground, whose Catmull-Rom interpolant plus the height terms is
+/// the sampler's near height exactly, so the bounds hold without a margin for the interpolant
+/// of what the landmarks wrote; the far levels' elevation (ground plus the written terms at the
+/// nodes) lies inside them too.
+pub(crate) fn reach_grid(
+    table: &LandmarkTable,
+    cells: u32,
+    radius_m: f64,
+) -> (FaceGrids, FaceGrids) {
+    let mut down = FaceGrids::new(cells, 0.0);
+    let mut up = FaceGrids::new(cells, 0.0);
     if table.is_empty() {
-        return reach;
+        return (down, up);
     }
-    let mut rise = FaceGrids::new(cells, 0.0);
-    let mut sink = FaceGrids::new(cells, 0.0);
-    let mut sdf_extent = FaceGrids::new(cells, 0.0);
     let n = cells as i32;
     let cell_rad = std::f64::consts::FRAC_PI_2 * 1.5 / f64::from(cells.max(1));
     for lm in &table.landmarks {
@@ -1038,26 +1120,23 @@ pub(crate) fn reach_grid(table: &LandmarkTable, cells: u32, radius_m: f64) -> Fa
         let sdf = recipe
             .sdf_bounds(lm)
             .map_or(0.0, |b| (b.centre.z.abs() + b.radius_m).max(0.0));
+        let below = (lo.min(0.0).abs() + sdf) as f32;
+        let above = (hi.max(0.0) + sdf) as f32;
         let limit = lm.footprint_m / radius_m + INDEX_MARGIN_CELLS * cell_rad;
         for face in 0..6u8 {
             for j in -1..=n + 1 {
                 for i in -1..=n + 1 {
                     let d = node_direction(face, n, i, j);
                     if (d - lm.dir).length() <= limit {
-                        let k = reach.index(face, i, j);
-                        rise.data[k] = rise.data[k].max(hi.max(0.0) as f32);
-                        sink.data[k] = sink.data[k].max((-lo).max(0.0) as f32);
-                        sdf_extent.data[k] = sdf_extent.data[k].max(sdf as f32);
+                        let k = down.index(face, i, j);
+                        down.data[k] = down.data[k].max(below);
+                        up.data[k] = up.data[k].max(above);
                     }
                 }
             }
         }
     }
-    let widen = 1.0 + 2.0 * crate::atlas::CATMULL_ROM_OVERSHOOT_F64 as f32;
-    for (k, r) in reach.data.iter_mut().enumerate() {
-        *r = (rise.data[k] + sink.data[k]) * widen + sdf_extent.data[k];
-    }
-    reach
+    (down, up)
 }
 
 /// A placeholder atlas with `sites` written into it as the pipeline writes landmarks (the height
@@ -1237,6 +1316,7 @@ mod tests {
                 province: &mut vec![0; graph.len()],
                 provinces: &mut Vec::new(),
                 seed: 0,
+                water: None,
             };
             g.nodes_within(centre, 0.4 * radius_m)
         };
@@ -1251,6 +1331,7 @@ mod tests {
                 province: &mut vec![0; graph.len()],
                 provinces: &mut Vec::new(),
                 seed: 0,
+                water: None,
             };
             for v in g.nodes_within(centre, radius_m) {
                 let r = (g.dir(v) - centre).length() * 600_000.0 / radius_m;
