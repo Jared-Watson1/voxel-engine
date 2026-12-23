@@ -127,6 +127,23 @@ fn rock_palette(column: &RockColumn) -> vx_render::RockPalette {
         warp_wavelength_m: column.warp_wavelength_m as f32,
         warp_axis: column.warp_axis.as_vec3().to_array(),
         edge_m: column.edge_m as f32,
+        dip: column.dip as f32,
+        dip_axis: column.dip_axis.as_vec3().to_array(),
+    }
+}
+
+/// The renderer's form of the atlas's provinces and their columns (D67): copies of the
+/// province grid and the columns, made on the startup thread (rule 3).
+fn rock_provinces(atlas: &PlanetAtlas) -> vx_render::RockProvinces {
+    vx_render::RockProvinces {
+        cells: atlas.cells_per_face(),
+        ids: atlas.province_layers(),
+        columns: atlas
+            .provinces()
+            .iter()
+            .map(|p| rock_palette(&p.rock_column))
+            .collect(),
+        radius_m: atlas.radius_m() as f32,
     }
 }
 
@@ -141,6 +158,8 @@ struct Startup {
     atlas: Arc<PlanetAtlas>,
     atlas_report: AtlasReport,
     atlas_stats: AtlasStats,
+    /// The provinces the terrain pass colours rock by (D67).
+    rock_provinces: vx_render::RockProvinces,
     /// Everything else derived from the atlas is built on the startup thread too, so the world
     /// swap does no heavy work on the main thread (rule 3): the sampler (its constructor walks
     /// every river), the GPU water map, the spawn direction (a ring search when the start is at
@@ -1424,11 +1443,14 @@ impl Running {
                         startup.atlas.cells_per_face()
                     );
                     self.renderer.set_material_textures(&startup.textures);
+                    // The province columns per pixel (D67); the planet stub column of phase 0
+                    // stays the fallback inside the renderer.
                     self.renderer
                         .set_rock_palette(&rock_palette(&RockColumn::for_planet(
                             startup.config.seed,
                             startup.system.planet.params.radius_m(),
                         )));
+                    self.renderer.set_rock_provinces(&startup.rock_provinces);
                     self.renderer.set_star_catalogue(&startup.stars);
                     self.renderer
                         .set_vegetation_models(&startup.vegetation_models);
@@ -2230,6 +2252,7 @@ fn spawn_startup(
                 let atlas = Arc::new(atlas);
                 let params = system.planet.params;
                 let atlas_stats = atlas.stats();
+                let rock_provinces = rock_provinces(&atlas);
                 let sampler = Arc::new(PlanetSampler::new(
                     config.seed,
                     &params,
@@ -2273,6 +2296,7 @@ fn spawn_startup(
                     atlas,
                     atlas_report,
                     atlas_stats,
+                    rock_provinces,
                     sampler,
                     water_map,
                     spawn_dir,

@@ -940,6 +940,10 @@ impl Scatter<'_> {
         if self.edits.iter().any(|b| b.signed_distance_m(s.p) < 1.0) {
             return None;
         }
+        // Bare rock and scree of a landmark stay bare (D68).
+        if self.sampler.landmark_bare_at(s.p) {
+            return None;
+        }
         let clearance = if layer == Layer::Tree {
             2.0 * RIVER_CLEARANCE_M
         } else {

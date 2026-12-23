@@ -222,6 +222,8 @@ pub struct PlanetSampler {
     river_falls: Vec<Vec<bool>>,
     /// Bound on every height a valley's band bridges: the shape noise and the atlas relief.
     bridged_max_m: f64,
+    /// Landmarks with a signed distance term (D68), in id order.
+    sdf_landmarks: Vec<u32>,
 }
 
 /// River constants of one level.
@@ -1147,6 +1149,7 @@ impl PlanetSampler {
             base_voxel_size_m,
             bridged_max_m,
         );
+        let atlas_for_sdf = Arc::clone(&atlas);
         Self {
             seed,
             params: *params,
@@ -1174,6 +1177,7 @@ impl PlanetSampler {
             river_phases,
             river_falls,
             bridged_max_m,
+            sdf_landmarks: Self::sdf_landmark_ids(&atlas_for_sdf),
         }
     }
 
@@ -1410,6 +1414,7 @@ impl PlanetSampler {
             &[hydro; LANES],
         );
         let noise = noise[0];
+        let elevation = self.landmark_elevation(&lv, face, gx, gy, unit, elevation, noise);
         if !lv.rivers.carves {
             return elevation + noise;
         }
@@ -1445,9 +1450,12 @@ impl PlanetSampler {
         } else {
             e.base_m
         };
+        let (distance_m, in_sdf) = self.landmark_sdf(&lv, &e.point, p, distance_m);
+        let depth_m = Self::depth_m(&lv, distance_m);
         (
             distance_m,
-            self.material(&lv, &e, p, Self::depth_m(&lv, distance_m), &mut memo),
+            self.landmark_material(&lv, &e, p, depth_m, in_sdf)
+                .unwrap_or_else(|| self.material(&lv, &e, p, depth_m, &mut memo)),
         )
     }
 
@@ -2576,6 +2584,9 @@ impl PlanetSampler {
             for l in (0..LANES).filter(|&l| valid[row + l]) {
                 let k = row + l;
                 noise[k] = heights[l];
+                let (face, gx, gy) = places[k];
+                elevation[k] =
+                    self.landmark_elevation(lv, face, gx, gy, dirs[k], elevation[k], noise[k]);
                 tile.heights[k] = elevation[k] + noise[k];
                 tile.ridge[k] = ridge[l];
             }
@@ -3186,18 +3197,29 @@ impl PlanetSampler {
                         self.window_stencil(lv, &mut windows, &mut carve, face, i, j)
                     };
                     let (r_min, r_max) = radial_range(b_lo, b_hi);
-                    let uniform = if r_min >= t.air_m {
+                    // A brick that meets a landmark's signed distance term takes the exact path
+                    // (D68): the shortcuts read the height bounds only.
+                    let exact = self.box_meets_landmark_sdf(lv, b_lo, b_hi);
+                    let uniform = if exact {
+                        None
+                    } else if r_min >= t.air_m {
                         Some(Voxel::AIR)
                     } else if r_max <= t.rock_m {
                         Some(Voxel::solid(Material::ROCK))
                     } else {
                         None
                     };
-                    let air_sq = t.air_m * t.air_m;
-                    let rock_sq = if t.rock_m > 0.0 {
-                        t.rock_m * t.rock_m
+                    let (air_sq, rock_sq) = if exact {
+                        (f64::MAX, -1.0)
                     } else {
-                        -1.0
+                        (
+                            t.air_m * t.air_m,
+                            if t.rock_m > 0.0 {
+                                t.rock_m * t.rock_m
+                            } else {
+                                -1.0
+                            },
+                        )
                     };
                     for (z, &pz) in zs.iter().enumerate().take(z1).skip(z0) {
                         for (y, &py) in ys.iter().enumerate().take(y1).skip(y0) {
@@ -3218,6 +3240,7 @@ impl PlanetSampler {
                                         lv,
                                         p,
                                         t.slope_factor_min,
+                                        exact,
                                         &mut stencil,
                                         &mut memo,
                                     ) {
@@ -3278,9 +3301,12 @@ impl PlanetSampler {
         distance_m: f64,
         memo: &mut ClimateMemo,
     ) -> Voxel {
+        let (distance_m, in_sdf) = self.landmark_sdf(lv, &e.point, p, distance_m);
         let distance = Voxel::quantise_distance(distance_m * lv.inv_voxel);
         let material = if distance < 0 {
-            self.material(lv, e, p, Self::depth_m(lv, distance_m), memo)
+            let depth_m = Self::depth_m(lv, distance_m);
+            self.landmark_material(lv, e, p, depth_m, in_sdf)
+                .unwrap_or_else(|| self.material(lv, e, p, depth_m, memo))
         } else {
             Material::AIR
         };
@@ -3289,13 +3315,15 @@ impl PlanetSampler {
 
     /// The quantised sample at `p`, equal to quantising [`PlanetSampler::sample`], or the
     /// evaluated sample when the detail noise still has to be added (the caller batches those);
-    /// skips the detail noise where its amplitude cannot reach the band.
+    /// skips the detail noise where its amplitude cannot reach the band, unless `exact` (a
+    /// sample a landmark's signed distance term may reach, D68).
     #[inline(always)]
     fn sample_voxel(
         &self,
         lv: &Level,
         p: DVec3,
         slope_factor_min: f64,
+        exact: bool,
         stencil: &mut impl FnMut(CubeFace, i32, i32) -> NodeStencil,
         memo: &mut ClimateMemo,
     ) -> Sampled {
@@ -3306,13 +3334,14 @@ impl PlanetSampler {
         // The slope factor lies in `slope_factor_min` to 1, so where the height alone puts the
         // sample beyond the band (and deep enough for rock) the slope cannot change the result.
         let above_m = (r_sq.sqrt() - self.radius_m) - patch.h;
-        if above_m * slope_factor_min - lv.detail_amplitude_m > lv.skip_m {
+        if !exact && above_m * slope_factor_min - lv.detail_amplitude_m > lv.skip_m {
             return Sampled::Done(Voxel::AIR);
         }
         // Saturated inside and deep enough for rock whatever the slope and the detail: the depth
         // below the true surface is at least `-above * slope_factor_min - detail amplitude`.
         let rock_below_m = self.rock_depth_m + lv.material_shift_m + lv.detail_amplitude_m;
-        if above_m * slope_factor_min + lv.detail_amplitude_m < -lv.skip_m
+        if !exact
+            && above_m * slope_factor_min + lv.detail_amplitude_m < -lv.skip_m
             && -above_m * slope_factor_min >= rock_below_m
         {
             return Sampled::Done(Voxel::solid(Material::ROCK));
@@ -3321,11 +3350,11 @@ impl PlanetSampler {
         if lv.detail {
             e.detail_scale = self.detail_scale(&e, memo);
             let amplitude = lv.detail_amplitude_m * e.detail_scale;
-            if e.base_m - amplitude > lv.skip_m {
+            if !exact && e.base_m - amplitude > lv.skip_m {
                 return Sampled::Done(Voxel::AIR);
             }
             let rock_below_m = self.rock_depth_m + lv.material_shift_m + amplitude;
-            if e.base_m + amplitude < -lv.skip_m && -e.base_m >= rock_below_m {
+            if !exact && e.base_m + amplitude < -lv.skip_m && -e.base_m >= rock_below_m {
                 return Sampled::Done(Voxel::solid(Material::ROCK));
             }
             // Within the layer depths the detail noise decides the layer, saturated or not.
@@ -4117,6 +4146,8 @@ fn river_level(
 
 #[path = "planet_flora.rs"]
 pub(crate) mod flora_surface;
+#[path = "planet_landmarks.rs"]
+mod landmarks;
 
 #[cfg(test)]
 #[path = "planet_tests.rs"]

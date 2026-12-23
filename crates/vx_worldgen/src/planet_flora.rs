@@ -72,6 +72,7 @@ impl PlanetSampler {
         let mut scale = [0.0; LANES];
         let mut weights = [crate::height::ShapeWeights::SMOOTH; LANES];
         let mut cells = [(0u8, 0i32, 0i32); LANES];
+        let mut places = [(0u8, 0.0f64, 0.0f64); LANES];
         let mut hydro = [NodeHydro::NONE; LANES];
         let n0 = f64::from(self.atlas.cells_per_face());
         for (l, d) in dirs.iter().enumerate() {
@@ -86,6 +87,7 @@ impl PlanetSampler {
                 hydro[l] = self.atlas_hydro(face, gx, gy, &mut memo.stencil);
             }
             cells[l] = (face, atlas_cell(gx, n0).0, atlas_cell(gy, n0).0);
+            places[l] = (face, gx, gy);
         }
         // The octaves level 0 keeps (all of them at the defaults; at the ends of the wavelength
         // and octave ranges level 0 drops the ones under two node spacings).
@@ -93,6 +95,9 @@ impl PlanetSampler {
             self.shaped_lanes(*dirs, lv.octaves, lv.filter_octaves, scale, weights, &hydro);
         let mut out = [0.0; LANES];
         for l in 0..LANES {
+            let (face, gx, gy) = places[l];
+            elevation[l] =
+                self.landmark_elevation(&lv, face, gx, gy, dirs[l], elevation[l], noise[l]);
             out[l] = elevation[l] + noise[l];
         }
         if !lv.rivers.carves {

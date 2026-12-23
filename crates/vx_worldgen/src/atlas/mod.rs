@@ -16,15 +16,15 @@
 
 mod biomes;
 mod climate;
-mod drainage;
+pub(crate) mod drainage;
 mod erosion;
 mod file;
-mod graph;
-mod hydrology;
+pub(crate) mod graph;
+pub(crate) mod hydrology;
 mod pipeline;
-mod placeholder;
-mod plates;
-mod pyramid;
+pub(crate) mod placeholder;
+pub(crate) mod plates;
+pub(crate) mod pyramid;
 mod rivers;
 
 use std::io::{Read, Write};
@@ -40,7 +40,10 @@ use crate::cubemap::{
 };
 use crate::hydro::{LakeRecord, WaterMix, WaterOptics};
 
+pub(crate) use graph::{SphereGraph, par_chunks};
 pub(crate) use pyramid::{FaceGrids, RiverCells, river_cells};
+/// `CATMULL_ROM_OVERSHOOT` as f64.
+pub(crate) const CATMULL_ROM_OVERSHOOT_F64: f64 = pyramid::CATMULL_ROM_OVERSHOOT as f64;
 
 /// Bumped whenever the pipeline changes what it writes, so cached files of an older pipeline are
 /// rebuilt (D31). The test `the_version_is_pinned_to_the_output` fails on any change of the output
@@ -48,8 +51,11 @@ pub(crate) use pyramid::{FaceGrids, RiverCells, river_cells};
 /// the shared cube edge nodes. Version 4: river widths are capped at `river_width_cap_m` and the
 /// depth stops growing with them. Version 5: the hydrology is kept (D51): precipitation, discharge,
 /// flow direction, slope, HAND, Strahler order, lake table, water mix; river width and depth follow
-/// the discharge (D53); the erodibility follows the precipitation.
-pub const ATLAS_VERSION: u32 = 5;
+/// the discharge (D53); the erodibility follows the precipitation. Version 6: the geology layer
+/// (D67): the tectonic fields kept, provinces with rock columns, volcano, crater and ice lists,
+/// and the landmarks (D68) written into the elevation before the drainage (pre hydrology) or
+/// after the hydrology.
+pub const ATLAS_VERSION: u32 = 6;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
 /// the cache file.
@@ -450,6 +456,8 @@ pub struct PlanetAtlas {
     pub(crate) hydro: HydroData,
     /// Water levels for the GPU: six faces of `(cells + 1)^2` nodes without the ghost ring.
     pub(crate) water_level_layers: Vec<f32>,
+    /// Tectonic fields, provinces, events and landmarks (D67, D68).
+    pub(crate) geology: crate::geology::Geology,
 }
 
 impl PlanetAtlas {
@@ -730,6 +738,53 @@ impl PlanetAtlas {
         let from = self.river_cell_offsets[cell] as usize;
         let to = self.river_cell_offsets[cell + 1] as usize;
         &self.river_cell_segments[from..to]
+    }
+
+    /// The geology layer (D67): tectonic fields, provinces, events and landmarks.
+    pub fn geology(&self) -> &crate::geology::Geology {
+        &self.geology
+    }
+
+    /// The tectonic fields the build kept (D67).
+    pub fn tectonic_fields(&self) -> &crate::geology::TectonicFields {
+        &self.geology.tectonics
+    }
+
+    /// Every province, indexed by [`crate::geology::Province::id`] (at most
+    /// [`crate::geology::MAX_PROVINCES`]).
+    pub fn provinces(&self) -> &[crate::geology::Province] {
+        &self.geology.provinces
+    }
+
+    /// The province of the node nearest to `dir`.
+    pub fn province_at(&self, dir: DVec3) -> &crate::geology::Province {
+        self.geology.province_at(dir)
+    }
+
+    /// Volcanoes, craters and ice caps (D67).
+    pub fn events(&self) -> &crate::geology::Events {
+        &self.geology.events
+    }
+
+    /// The placed landmarks and their spatial index (D68).
+    pub fn landmarks(&self) -> &crate::landmark::LandmarkTable {
+        &self.geology.landmarks
+    }
+
+    /// Six face grids of `(cells + 1)^2` province ids without the ghost ring, in the layout of
+    /// [`PlanetAtlas::water_level_layers`]: the GPU province texture the terrain pass reads the
+    /// rock column through (D67). A copy.
+    pub fn province_layers(&self) -> Vec<u8> {
+        let n = self.cells as i32;
+        let mut out = Vec::with_capacity(6 * ((n + 1) * (n + 1)) as usize);
+        for face in 0..6u8 {
+            for j in 0..=n {
+                for i in 0..=n {
+                    out.push(self.geology.province[self.elevation.index(face, i, j)]);
+                }
+            }
+        }
+        out
     }
 
     /// Six face grids of `(cells + 1)^2` water levels without the ghost ring, face major, for the

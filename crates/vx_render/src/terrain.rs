@@ -443,6 +443,15 @@ impl TerrainPass {
         self.materials.set_rock_palette(queue, palette);
     }
 
+    pub(crate) fn set_rock_provinces(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        provinces: &crate::RockProvinces,
+    ) -> Result<(), String> {
+        self.materials.set_rock_provinces(device, queue, provinces)
+    }
+
     pub(crate) fn set_material_textures(
         &mut self,
         device: &wgpu::Device,

@@ -8,7 +8,8 @@
 use bytemuck::{Pod, Zeroable};
 
 use crate::{
-    MAX_ROCK_BANDS, MaterialTextures, PreparedMaterialTextures, RockPalette, TERRAIN_MATERIAL_IDS,
+    MAX_ROCK_BANDS, MaterialTextures, PreparedMaterialTextures, RockPalette, RockProvinces,
+    TERRAIN_MATERIAL_IDS,
 };
 
 /// Matches `struct Materials` in `assets/shaders/terrain.wgsl` (engineering rule 9): the GGX
@@ -63,11 +64,137 @@ pub(crate) struct RockUniform {
     pub edge_m: f32,
     /// 0 until a palette is set: the shader then leaves the rock's texture colour.
     pub enabled: u32,
-    pub pad0: u32,
+    /// Cells per face edge of the province texture, 0 until provinces are set (D67): the shader
+    /// then colours by this uniform's column alone.
+    pub province_cells: u32,
     pub pad1: u32,
 }
 
 const _: () = assert!(size_of::<RockUniform>() == 144);
+
+/// Matches `struct ProvinceColumn` in `assets/shaders/terrain.wgsl` (engineering rule 9): one
+/// province's rock column (D67) in the storage buffer the province texture indexes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub(crate) struct ProvinceColumnGpu {
+    /// xyz: linear colour. w: depth of the band's top within the cycle, metres.
+    pub bands: [[f32; 4]; MAX_ROCK_BANDS],
+    /// xyz: unit fold axis. w: fold wavelength, metres.
+    pub warp_axis: [f32; 4],
+    /// xyz: unit dip axis. w: dip (rise over run).
+    pub dip: [f32; 4],
+    pub cycle_m: f32,
+    pub count: u32,
+    /// The province's datum over the mean radius, metres: depths count from here.
+    pub datum_m: f32,
+    pub warp_m: f32,
+    pub edge_m: f32,
+    /// Radius the fold and the dip are measured at, metres.
+    pub datum_radius_m: f32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+
+const _: () = assert!(size_of::<ProvinceColumnGpu>() == 160);
+
+impl ProvinceColumnGpu {
+    /// The column of `palette` with its datum `datum_m` over the mean radius `radius_m`.
+    pub(crate) fn new(palette: &RockPalette, radius_m: f32) -> Self {
+        let u = RockUniform::new(palette);
+        Self {
+            bands: u.bands,
+            warp_axis: u.warp_axis,
+            dip: [
+                palette.dip_axis[0],
+                palette.dip_axis[1],
+                palette.dip_axis[2],
+                palette.dip,
+            ],
+            cycle_m: u.cycle_m.max(1.0e-3),
+            count: u.count.max(1),
+            datum_m: palette.datum_radius_m - radius_m,
+            warp_m: u.warp_m,
+            edge_m: u.edge_m,
+            datum_radius_m: palette.datum_radius_m,
+            pad0: 0,
+            pad1: 0,
+        }
+    }
+}
+
+/// The province texture and the column buffer (D67): a placeholder of one texel and one column
+/// until provinces are set.
+struct ProvinceResources {
+    view: wgpu::TextureView,
+    columns: wgpu::Buffer,
+    bytes: usize,
+}
+
+impl ProvinceResources {
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cells: u32,
+        ids: &[u8],
+        columns: &[ProvinceColumnGpu],
+    ) -> Self {
+        let side = cells + 1;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("terrain rock provinces"),
+            size: wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 6,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            ids,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(side),
+                rows_per_image: Some(side),
+            },
+            wgpu::Extent3d {
+                width: side,
+                height: side,
+                depth_or_array_layers: 6,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("terrain rock province columns"),
+            size: (size_of::<ProvinceColumnGpu>() * columns.len().max(1)) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&buffer, 0, bytemuck::cast_slice(columns));
+        Self {
+            view,
+            columns: buffer,
+            bytes: ids.len() + std::mem::size_of_val(columns),
+        }
+    }
+
+    fn placeholder(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        // One cell per face: 2 x 2 texels per layer, all province 0.
+        Self::new(device, queue, 1, &[0u8; 24], &[ProvinceColumnGpu::zeroed()])
+    }
+}
 
 impl RockUniform {
     /// The uniform of `palette`, its bands capped at [`MAX_ROCK_BANDS`]; disabled when no band
@@ -119,6 +246,12 @@ pub(crate) struct MaterialArray {
     uniform: wgpu::Buffer,
     /// [`RockUniform`] at binding 3.
     rock: wgpu::Buffer,
+    /// The contents last written to `rock`.
+    rock_data: RockUniform,
+    /// The province texture (binding 4) and column buffer (binding 5).
+    provinces: ProvinceResources,
+    /// The albedo array bound at binding 0.
+    albedo: wgpu::TextureView,
     /// The contents last written to `uniform`.
     data: MaterialUniform,
     bytes: usize,
@@ -172,6 +305,28 @@ impl MaterialArray {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(
+                                size_of::<ProvinceColumnGpu>() as u64
+                            ),
+                        },
+                        count: None,
+                    },
                 ],
             });
         // Anisotropy needs linear filters on all three axes; four samples is enough for terrain
@@ -207,13 +362,19 @@ impl MaterialArray {
             mapped_at_creation: false,
         });
         queue.write_buffer(&rock, 0, bytemuck::bytes_of(&RockUniform::zeroed()));
-        let bind_group = make_bind_group(device, &layout, &view, &sampler, &uniform, &rock);
+        let provinces = ProvinceResources::placeholder(device, queue);
+        let bind_group = make_bind_group(
+            device, &layout, &view, &sampler, &uniform, &rock, &provinces,
+        );
         Self {
             layout,
             bind_group,
             sampler,
             uniform,
             rock,
+            rock_data: RockUniform::zeroed(),
+            provinces,
+            albedo: view,
             data,
             bytes,
         }
@@ -243,7 +404,9 @@ impl MaterialArray {
             &self.sampler,
             &self.uniform,
             &self.rock,
+            &self.provinces,
         );
+        self.albedo = view;
         self.bytes = bytes;
         Ok(())
     }
@@ -264,13 +427,60 @@ impl MaterialArray {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
     }
 
-    /// Sets the rock column of `rock_tint` (M4.8).
+    /// Sets the rock column of `rock_tint` (M4.8); provinces set before stay in use.
     pub(crate) fn set_rock_palette(&mut self, queue: &wgpu::Queue, palette: &RockPalette) {
-        queue.write_buffer(
+        let cells = self.rock_data.province_cells;
+        self.rock_data = RockUniform::new(palette);
+        self.rock_data.province_cells = cells;
+        queue.write_buffer(&self.rock, 0, bytemuck::bytes_of(&self.rock_data));
+    }
+
+    /// Sets the province texture and columns (D67): the terrain pass then colours rock by the
+    /// province under each pixel. Provinces without bands leave the rock's texture colour.
+    pub(crate) fn set_rock_provinces(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        provinces: &RockProvinces,
+    ) -> Result<(), String> {
+        let side = provinces.cells as usize + 1;
+        if provinces.cells == 0 || provinces.ids.len() != 6 * side * side {
+            return Err(format!(
+                "province ids: {} for {} cells",
+                provinces.ids.len(),
+                provinces.cells
+            ));
+        }
+        if provinces.columns.is_empty() || provinces.columns.len() > 256 {
+            return Err(format!("{} province columns", provinces.columns.len()));
+        }
+        let max = device.limits().max_texture_dimension_2d;
+        if side as u32 > max {
+            return Err(format!("province texture side {side} over {max}"));
+        }
+        let columns: Vec<ProvinceColumnGpu> = provinces
+            .columns
+            .iter()
+            .map(|p| ProvinceColumnGpu::new(p, provinces.radius_m))
+            .collect();
+        // Ids past the columns read column 0.
+        let last = columns.len() as u8 - 1;
+        let ids: Vec<u8> = provinces.ids.iter().map(|&i| i.min(last)).collect();
+        self.provinces = ProvinceResources::new(device, queue, provinces.cells, &ids, &columns);
+        self.rock_data.province_cells = provinces.cells;
+        self.rock_data.datum_radius_m = provinces.radius_m;
+        self.rock_data.enabled = 1;
+        queue.write_buffer(&self.rock, 0, bytemuck::bytes_of(&self.rock_data));
+        self.bind_group = make_bind_group(
+            device,
+            &self.layout,
+            &self.albedo,
+            &self.sampler,
+            &self.uniform,
             &self.rock,
-            0,
-            bytemuck::bytes_of(&RockUniform::new(palette)),
+            &self.provinces,
         );
+        Ok(())
     }
 
     pub(crate) fn layout(&self) -> &wgpu::BindGroupLayout {
@@ -281,9 +491,10 @@ impl MaterialArray {
         &self.bind_group
     }
 
-    /// Bytes of every level of every layer and of the roughness and rock uniforms.
+    /// Bytes of every level of every layer, of the roughness and rock uniforms and of the
+    /// province texture and columns.
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes + size_of::<MaterialUniform>() + size_of::<RockUniform>()
+        self.bytes + size_of::<MaterialUniform>() + size_of::<RockUniform>() + self.provinces.bytes
     }
 }
 
@@ -378,6 +589,7 @@ fn make_bind_group(
     sampler: &wgpu::Sampler,
     uniform: &wgpu::Buffer,
     rock: &wgpu::Buffer,
+    provinces: &ProvinceResources,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("terrain materials"),
@@ -398,6 +610,14 @@ fn make_bind_group(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: rock.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&provinces.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: provinces.columns.as_entire_binding(),
             },
         ],
     })
@@ -691,18 +911,45 @@ mod tests {
                 std::mem::offset_of!(RockUniform, warp_m) as u32,
                 std::mem::offset_of!(RockUniform, edge_m) as u32,
                 std::mem::offset_of!(RockUniform, enabled) as u32,
-                std::mem::offset_of!(RockUniform, pad0) as u32,
+                std::mem::offset_of!(RockUniform, province_cells) as u32,
                 std::mem::offset_of!(RockUniform, pad1) as u32,
             ]
         );
-        let u = RockUniform::new(&RockPalette {
+        let (size, offsets) = crate::atmosphere::tests::wgsl_struct_layout(
+            crate::terrain::TERRAIN_WGSL,
+            "ProvinceColumn",
+        );
+        assert_eq!(size as usize, size_of::<ProvinceColumnGpu>());
+        assert_eq!(
+            offsets,
+            [
+                std::mem::offset_of!(ProvinceColumnGpu, bands) as u32,
+                std::mem::offset_of!(ProvinceColumnGpu, warp_axis) as u32,
+                std::mem::offset_of!(ProvinceColumnGpu, dip) as u32,
+                std::mem::offset_of!(ProvinceColumnGpu, cycle_m) as u32,
+                std::mem::offset_of!(ProvinceColumnGpu, count) as u32,
+                std::mem::offset_of!(ProvinceColumnGpu, datum_m) as u32,
+                std::mem::offset_of!(ProvinceColumnGpu, warp_m) as u32,
+                std::mem::offset_of!(ProvinceColumnGpu, edge_m) as u32,
+                std::mem::offset_of!(ProvinceColumnGpu, datum_radius_m) as u32,
+                std::mem::offset_of!(ProvinceColumnGpu, pad0) as u32,
+                std::mem::offset_of!(ProvinceColumnGpu, pad1) as u32,
+            ]
+        );
+        let palette = RockPalette {
             bands: vec![([0.1, 0.2, 0.3], 5.0), ([0.4, 0.5, 0.6], 7.0)],
             datum_radius_m: 600_000.0,
             warp_m: 10.0,
             warp_wavelength_m: 2000.0,
             warp_axis: [0.0, 1.0, 0.0],
             edge_m: 0.5,
-        });
+            dip: 0.1,
+            dip_axis: [1.0, 0.0, 0.0],
+        };
+        let c = ProvinceColumnGpu::new(&palette, 599_900.0);
+        assert_eq!(c.datum_m, 100.0);
+        assert_eq!(c.dip, [1.0, 0.0, 0.0, 0.1]);
+        let u = RockUniform::new(&palette);
         assert_eq!(u.count, 2);
         assert_eq!(u.cycle_m, 12.0);
         assert_eq!(u.bands[1], [0.4, 0.5, 0.6, 5.0]);

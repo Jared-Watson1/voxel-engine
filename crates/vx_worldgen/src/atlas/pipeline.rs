@@ -7,7 +7,7 @@ use std::time::Instant;
 use glam::DVec3;
 use vx_core::PlanetParams;
 
-#[cfg(test)]
+use super::Biome;
 use super::FaceGrids;
 use super::climate::ClimateGrid;
 use super::drainage::{self, Surface, quantile_level};
@@ -17,6 +17,11 @@ use super::placeholder;
 use super::{
     AtlasProgress, AtlasReport, AtlasStage, HydroData, PlanetAtlas, hydrology, plates, rivers,
 };
+use crate::geology::{self, Events, Geology, Province, TectonicFields, VertexTectonics};
+use crate::landmark::{
+    self, AtlasView, ElevationGrid, Landmark, LandmarkTable, RecipeStage, ViewHydro,
+};
+use crate::seed::{STREAM_PROVINCES, derive_seed64};
 
 impl PlanetAtlas {
     /// [`PlanetAtlas::build`] with the wall time of every stage.
@@ -123,6 +128,30 @@ fn build(
         profiling::scope!("atlas uplift");
         plates::crust_and_uplift(&graph, &plates, seed, params, threads)
     };
+    // The tectonic fields the geology keeps (D67).
+    let tectonics = {
+        let poles: Vec<(DVec3, f64)> = plates
+            .pole
+            .iter()
+            .zip(&plates.rate)
+            .map(|(&p, &r)| (p, r))
+            .collect();
+        let hotspots =
+            geology::events::hotspots(&graph, &fields.hotspots, &plates.plate, &poles, seed);
+        VertexTectonics {
+            plate: plates.plate.clone(),
+            continental: plates
+                .plate
+                .iter()
+                .map(|&p| plates.continental[usize::from(p)])
+                .collect(),
+            class: fields.nearest_class.clone(),
+            distance_m: fields.boundary_distance_m.clone(),
+            uplift: fields.uplift.iter().map(|&u| u as f32).collect(),
+            hotspots,
+            reach_m: fields.reach_m as f32,
+        }
+    };
     drop(plates);
     end_stage(AtlasStage::Uplift, &mut lap);
 
@@ -182,13 +211,36 @@ fn build(
     end_stage(AtlasStage::Erosion, &mut lap);
 
     progress.set(AtlasStage::Drainage, 0);
-    let (surface, rivers, river_vertices, roughness) = {
+    let (surface, rivers, river_vertices, roughness, mut geo) = {
         profiling::scope!("atlas drainage");
         let mut eroded = eroded;
         for (h, s) in eroded.iter_mut().zip(&fields.subsidence_m) {
             *h -= s;
         }
-        let surface = drainage::finalise(&graph, eroded, params, seed, threads);
+        let shaped = drainage::shape(&graph, eroded, params, seed, threads);
+        // Provinces and events on the shaped surface, then the pre hydrology landmarks written
+        // into it before the drainage, so rivers route around them (D67, D68).
+        let (province, provinces) =
+            geology::assign_provinces(&graph, &tectonics, &shaped, params, seed, threads);
+        let events = geology::events::events(&graph, &tectonics, &shaped, params, seed);
+        let mut geo = BuildGeology {
+            elevation: shaped,
+            contribution: vec![0.0; graph.len()],
+            province,
+            provinces,
+            events,
+            placed: Vec::new(),
+        };
+        geo.stage(
+            RecipeStage::PreHydrology,
+            &graph,
+            &tectonics,
+            &fields.hardness,
+            None,
+            params,
+            seed,
+        );
+        let surface = drainage::drain(&graph, std::mem::take(&mut geo.elevation), threads);
         progress.set(AtlasStage::Drainage, 50);
         let (rivers, river_vertices) = rivers::trace(&graph, &surface, params);
         let mut roughness =
@@ -201,13 +253,13 @@ fn build(
                 *r = hydrology::pow_det(*r, power).clamp(0.0, 1.0);
             }
         }
-        (surface, rivers, river_vertices, roughness)
+        (surface, rivers, river_vertices, roughness, geo)
     };
     end_stage(AtlasStage::Drainage, &mut lap);
 
     progress.set(AtlasStage::Climate, 0);
     let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
-    let elevation = graph.to_face_grids(&to_f32(&surface.elevation), 0.0, threads);
+    let mut elevation = graph.to_face_grids(&to_f32(&surface.elevation), 0.0, threads);
     let water_level = graph.to_face_grids(&water_levels(&surface), PlanetAtlas::NO_WATER, threads);
     let climate = {
         profiling::scope!("atlas climate");
@@ -224,6 +276,7 @@ fn build(
 
     progress.set(AtlasStage::Hydrology, 0);
     let mut rivers = rivers;
+    let mut surface = surface;
     let hydro = {
         profiling::scope!("atlas hydrology");
         let precipitation_m = graph.vertex_values(&climate.precipitation);
@@ -236,6 +289,30 @@ fn build(
             threshold_m2: rivers::threshold_m2(&graph, params),
             params,
         });
+        // The post hydrology landmarks read the drainage and the climate and write their large
+        // form into the stored elevation (D68); the climate and biomes are not recomputed.
+        let moisture = graph.vertex_values(&climate.moisture);
+        geo.elevation = std::mem::take(&mut surface.elevation);
+        let written = geo.stage(
+            RecipeStage::PostHydrology,
+            &graph,
+            &tectonics,
+            &fields.hardness,
+            Some(ViewHydro {
+                log_area: &h.log_area,
+                discharge: &h.discharge,
+                strahler: &h.strahler,
+                lake: &h.lake_id,
+                temperature_c: &temperature_c,
+                moisture: &moisture,
+            }),
+            params,
+            seed,
+        );
+        surface.elevation = std::mem::take(&mut geo.elevation);
+        if written {
+            elevation = graph.to_face_grids(&to_f32(&surface.elevation), 0.0, threads);
+        }
         let mut river_mix = Vec::new();
         let mut river_offsets = vec![0u32];
         for (river, ids) in rivers.iter_mut().zip(&river_vertices) {
@@ -293,23 +370,43 @@ fn build(
         profiling::scope!("atlas finish");
         let roughness = graph.to_face_grids(&to_f32(&roughness), 0.0, threads);
         let hardness = graph.to_face_grids(&to_f32(&fields.hardness), 0.0, threads);
+        let ice: Vec<bool> = graph
+            .vertex_values(&FaceGrids {
+                cells,
+                data: biome.iter().map(|&b| f32::from(b)).collect(),
+            })
+            .iter()
+            .map(|&b| b as u8 == Biome::Ice as u8)
+            .collect();
+        geo.events.ice = geology::events::ice_caps(&graph.dirs, &graph.area_m2, &ice);
+        let geology = Geology {
+            tectonics: TectonicFields::from_vertices(&graph, &tectonics, threads),
+            province: geology::byte_grid(&graph, &geo.province, threads),
+            provinces: geo.provinces,
+            events: geo.events,
+            landmarks: LandmarkTable::new(geo.placed, cells, radius_m),
+            landmark_m: geology::scalar_grid(&graph, &to_f32(&geo.contribution), threads),
+        };
         drop(surface);
         drop(graph);
-        placeholder::finish(
+        placeholder::finish_with_geology(
             seed,
             params,
             radius_m,
             cells,
-            elevation,
-            water_level,
-            roughness,
-            hardness,
-            climate.temperature,
-            climate.moisture,
-            climate.coast_distance,
+            [
+                elevation,
+                water_level,
+                roughness,
+                hardness,
+                climate.temperature,
+                climate.moisture,
+                climate.coast_distance,
+            ],
             biome,
             rivers,
             hydro,
+            Some(geology),
         )
     };
     atlas.key = key;
@@ -324,6 +421,56 @@ fn build(
             stage_ms,
         },
     )
+}
+
+/// The geology while the atlas builds: the per vertex elevation the recipes write into, what
+/// they wrote, the provinces (recipes add intrusions) and the placed landmarks.
+struct BuildGeology {
+    elevation: Vec<f64>,
+    contribution: Vec<f64>,
+    province: Vec<u8>,
+    provinces: Vec<Province>,
+    events: Events,
+    placed: Vec<Landmark>,
+}
+
+impl BuildGeology {
+    /// Places and writes the landmarks of `stage`; whether any was placed.
+    #[allow(clippy::too_many_arguments)]
+    fn stage(
+        &mut self,
+        stage: RecipeStage,
+        graph: &SphereGraph,
+        tectonics: &VertexTectonics,
+        hardness: &[f64],
+        hydro: Option<ViewHydro<'_>>,
+        params: &PlanetParams,
+        seed: u64,
+    ) -> bool {
+        let fresh = {
+            let view = AtlasView {
+                graph,
+                elevation_m: &self.elevation,
+                tectonics,
+                province: &self.province,
+                provinces: &self.provinces,
+                hardness,
+                events: &self.events,
+                hydro,
+            };
+            landmark::run_stage(stage, &view, params, seed, &mut self.placed)
+        };
+        let mut grid = ElevationGrid {
+            graph,
+            elevation: &mut self.elevation,
+            contribution: &mut self.contribution,
+            province: &mut self.province,
+            provinces: &mut self.provinces,
+            seed: derive_seed64(seed, STREAM_PROVINCES ^ 0x1A7 ^ stage as u64),
+        };
+        landmark::write_stage(&mut grid, &fresh);
+        !fresh.is_empty()
+    }
 }
 
 /// The water level per vertex: 0 on the sea, the lake level on lakes, none elsewhere.
@@ -456,6 +603,27 @@ mod tests {
         for &w in &atlas.water_level_layers {
             mix(u64::from(w.to_bits()));
         }
+        let geo = &atlas.geology;
+        for g in [
+            &geo.landmark_m,
+            &geo.tectonics.distance,
+            &geo.tectonics.uplift,
+        ] {
+            grid(g, &mut mix);
+        }
+        for bytes in [
+            &geo.province,
+            &geo.tectonics.plate,
+            &geo.tectonics.continental,
+            &geo.tectonics.class,
+        ] {
+            for &b in bytes.iter() {
+                mix(u64::from(b));
+            }
+        }
+        for w in geo.encode_records() {
+            mix(u64::from(w));
+        }
         h
     }
 
@@ -482,6 +650,7 @@ mod tests {
             (3, 0x204a_6f12_e27f_18bf, 0x8b30_4943_d92a_c06b),
             (4, 0x700d_e561_eeb7_94b1, 0x8b30_4943_d92a_c06b),
             (5, 0xe478_2c90_ee65_cd0e, 0x44f6_9f17_ee53_e79b),
+            (6, 0x1acc_209d_4cb8_c30b, 0x1b28_efb4_30a0_4a1f),
         ];
         let built = fingerprint(&shared().0);
         let placeholder = fingerprint(&PlanetAtlas::placeholder(1, &params(64)));
@@ -494,6 +663,91 @@ mod tests {
             Some(&(ATLAS_VERSION, built, placeholder)),
             "the atlas output changed: bump ATLAS_VERSION and pin the new fingerprints"
         );
+    }
+
+    /// The provinces tile the planet, several settings appear, neighbouring provinces carry
+    /// different columns and every kept channel is in range (D67).
+    #[test]
+    fn provinces_cover_the_land_and_columns_vary() {
+        let (atlas, _) = shared();
+        let geo = &atlas.geology;
+        let provinces = &geo.provinces;
+        assert!(provinces.len() >= 8, "{} provinces", provinces.len());
+        assert!(provinces.len() <= crate::geology::MAX_PROVINCES);
+        for (k, p) in provinces.iter().enumerate() {
+            assert_eq!(usize::from(p.id), k);
+            assert!(p.rock_column.bands.len() >= 2);
+            assert!(p.age_myr >= 0.0 && f64::from(p.age_myr) <= 4500.0);
+        }
+        assert!(
+            geo.province
+                .iter()
+                .all(|&p| usize::from(p) < provinces.len())
+        );
+        let mut kinds: Vec<_> = provinces.iter().map(|p| p.kind).collect();
+        kinds.sort();
+        kinds.dedup();
+        assert!(kinds.len() >= 4, "{kinds:?}");
+        let n = atlas.cells as i32;
+        let (mut pairs, mut differ) = (0, 0);
+        for face in 0..6u8 {
+            for j in 0..n {
+                for i in 0..n {
+                    let a = geo.province[atlas.elevation.index(face, i, j)];
+                    let b = geo.province[atlas.elevation.index(face, i + 1, j)];
+                    if a != b {
+                        pairs += 1;
+                        let (ca, cb) = (
+                            &provinces[usize::from(a)].rock_column,
+                            &provinces[usize::from(b)].rock_column,
+                        );
+                        if ca.bands != cb.bands {
+                            differ += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            pairs > 0 && differ == pairs,
+            "{differ} of {pairs} borders differ"
+        );
+        assert!(geo.tectonics.class.iter().all(|&c| c <= 3));
+        assert!(geo.tectonics.distance.data.iter().all(|d| d.is_finite()));
+        assert!(!geo.tectonics.hotspots.is_empty());
+        assert!(!geo.events.volcanoes.is_empty());
+    }
+
+    /// The kept plate ids agree with the tectonic stage the viewer rebuilds.
+    #[test]
+    fn tectonic_fields_match_the_viewer_rebuild() {
+        let (atlas, _) = shared();
+        let view = PlanetAtlas::tectonics(1, &params(128), 3);
+        let fields = atlas.tectonic_fields();
+        let (mut same, mut total) = (0, 0);
+        for k in 0..4000u64 {
+            let h = splitmix64(k);
+            let u = |x: u64| (x >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0;
+            let d = DVec3::new(u(h), u(splitmix64(h)), u(splitmix64(h ^ 1))).normalize_or(DVec3::Y);
+            total += 1;
+            let s = fields.sample(d);
+            if s.plate == view.plate_at(d) {
+                same += 1;
+            }
+            assert_eq!(s.continental, view.is_continental(s.plate));
+        }
+        assert!(same * 100 >= total * 98, "{same} of {total}");
+    }
+
+    /// The geology survives the cache file.
+    #[test]
+    fn the_geology_survives_a_round_trip() {
+        let (atlas, _) = shared();
+        let mut bytes = Vec::new();
+        atlas.write_to(&mut bytes).unwrap();
+        let back = PlanetAtlas::read_from(&mut bytes.as_slice(), atlas.key()).unwrap();
+        assert!(back.geology == atlas.geology);
+        assert!(back == *atlas);
     }
 
     #[test]

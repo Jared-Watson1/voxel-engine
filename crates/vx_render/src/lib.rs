@@ -216,6 +216,26 @@ pub struct RockPalette {
     pub warp_axis: [f32; 3],
     /// Half width of the soft edge between bands, metres.
     pub edge_m: f32,
+    /// Dip of the strata as a slope (rise over run) along `dip_axis` (D67); 0 for flat beds.
+    /// Read for provinces ([`RockProvinces`]); the single palette ignores it.
+    pub dip: f32,
+    /// Unit dip axis in the body fixed frame.
+    pub dip_axis: [f32; 3],
+}
+
+/// The geological provinces the terrain pass colours rock by (D67; `vx_worldgen`'s province
+/// channel and rock columns): a province id per atlas node and a column per id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RockProvinces {
+    /// Cells per face edge of the atlas grid.
+    pub cells: u32,
+    /// Six face grids of `(cells + 1)^2` province ids without the ghost ring, face major, in the
+    /// layout of the water level map.
+    pub ids: Vec<u8>,
+    /// The column of each id (at most 256), its `datum_radius_m` the province's datum radius.
+    pub columns: Vec<RockPalette>,
+    /// Planet mean radius, metres.
+    pub radius_m: f32,
 }
 
 /// Material layers with their mip chains, ready for [`Renderer::set_material_textures`].
@@ -1214,6 +1234,18 @@ impl Renderer {
     /// Sets the rock column of the terrain pass's `rock_tint` (M4.8).
     pub fn set_rock_palette(&mut self, palette: &RockPalette) {
         self.passes.terrain.set_rock_palette(&self.queue, palette);
+    }
+
+    /// Sets the provinces the terrain pass colours rock by, per pixel (D67). On provinces the
+    /// device cannot hold, logs and keeps the previous ones.
+    pub fn set_rock_provinces(&mut self, provinces: &RockProvinces) {
+        if let Err(e) = self
+            .passes
+            .terrain
+            .set_rock_provinces(&self.device, &self.queue, provinces)
+        {
+            tracing::warn!("rock provinces not set: {e}");
+        }
     }
 
     /// Terrain pool occupancy and the GPU bytes of the pools and material textures.

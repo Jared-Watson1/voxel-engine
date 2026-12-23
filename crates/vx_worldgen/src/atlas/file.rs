@@ -83,6 +83,15 @@ const ID_LAKES: u32 = 146;
 const ID_LAKE_DIRS: u32 = 147;
 const ID_RIVER_DISCHARGE: u32 = 148;
 const ID_RIVER_MIX: u32 = 149;
+/// Geology (atlas version 6, D67, D68): byte grids, scalar grids and the record words.
+const ID_PROVINCE: u32 = 150;
+const ID_PLATE: u32 = 151;
+const ID_CONTINENTAL: u32 = 152;
+const ID_BOUNDARY_CLASS: u32 = 153;
+const ID_BOUNDARY_DISTANCE: u32 = 154;
+const ID_UPLIFT: u32 = 155;
+const ID_LANDMARK_M: u32 = 156;
+const ID_GEOLOGY: u32 = 157;
 
 /// Hashes the seed, the version and the bit patterns of every parameter the atlas reads.
 pub(crate) fn cache_key(seed: u64, params: &PlanetParams) -> AtlasKey {
@@ -112,6 +121,9 @@ pub(crate) fn cache_key(seed: u64, params: &PlanetParams) -> AtlasKey {
     mix(f(a.snow_temperature_c));
     mix(f(a.precipitation_m));
     mix(f(a.precipitation_erosion));
+    mix(f(a.province_spacing_km));
+    mix(f(a.landmark_density));
+    mix(f(a.monolith_height_m));
     let t = &params.terrain;
     mix(f(t.relief_noise_m));
     mix(f(t.plains_roughness));
@@ -376,6 +388,15 @@ pub(crate) fn write_to(atlas: &PlanetAtlas, writer: &mut impl Write) -> io::Resu
     blobs.push(owned_blob(ID_RIVER_DISCHARGE, &river_discharge));
     let river_mix: Vec<u32> = hy.river_mix.iter().map(|m| pack_mix(*m)).collect();
     blobs.push(owned_blob(ID_RIVER_MIX, &river_mix));
+    let geo = &atlas.geology;
+    blobs.push(blob(ID_PROVINCE, &geo.province));
+    blobs.push(blob(ID_PLATE, &geo.tectonics.plate));
+    blobs.push(blob(ID_CONTINENTAL, &geo.tectonics.continental));
+    blobs.push(blob(ID_BOUNDARY_CLASS, &geo.tectonics.class));
+    blobs.push(blob(ID_BOUNDARY_DISTANCE, &geo.tectonics.distance.data));
+    blobs.push(blob(ID_UPLIFT, &geo.tectonics.uplift.data));
+    blobs.push(blob(ID_LANDMARK_M, &geo.landmark_m.data));
+    blobs.push(owned_blob(ID_GEOLOGY, &geo.encode_records()));
 
     let mut header = Vec::with_capacity(HEADER_BYTES + ENTRY_BYTES * blobs.len());
     header.extend_from_slice(&MAGIC);
@@ -439,8 +460,12 @@ fn expected(id: u32, cells: u32, mips: &[u32], bounds: &[u32]) -> Option<(u32, O
     match id {
         ID_ELEVATION | ID_WATER_LEVEL | ID_ROUGHNESS | ID_HARDNESS | ID_TEMPERATURE
         | ID_MOISTURE | ID_COAST_DISTANCE | ID_LOG_AREA | ID_FLOW_X | ID_FLOW_Y | ID_FLOW_Z
-        | ID_SLOPE | ID_HAND | ID_PRECIPITATION | ID_DISCHARGE | ID_LAKE_ID => Some((4, grid)),
-        ID_BIOME | ID_STRAHLER => Some((1, grid)),
+        | ID_SLOPE | ID_HAND | ID_PRECIPITATION | ID_DISCHARGE | ID_LAKE_ID
+        | ID_BOUNDARY_DISTANCE | ID_UPLIFT | ID_LANDMARK_M => Some((4, grid)),
+        ID_BIOME | ID_STRAHLER | ID_PROVINCE | ID_PLATE | ID_CONTINENTAL | ID_BOUNDARY_CLASS => {
+            Some((1, grid))
+        }
+        ID_GEOLOGY => Some((4, None)),
         ID_LAKES => Some((32, None)),
         ID_LAKE_DIRS => Some((8, None)),
         ID_RIVER_DISCHARGE | ID_RIVER_MIX => Some((4, None)),
@@ -551,8 +576,12 @@ pub(crate) fn read_from(reader: &mut impl Read, expected_key: AtlasKey) -> io::R
             (ID_CELL_SEGMENTS, _) => Loaded::Pairs(read_pod(&mut r, count)?),
             (ID_RIVER_DIRS | ID_LAKE_DIRS, _) => Loaded::F64(read_pod(&mut r, count)?),
             (ID_LAKES, _) => Loaded::Lakes(read_pod(&mut r, count)?),
-            (ID_BIOME | ID_STRAHLER, _) => Loaded::U8(read_pod(&mut r, count)?),
-            (ID_RIVER_OFFSETS | ID_CELL_OFFSETS | ID_LAKE_ID | ID_RIVER_MIX, _) => {
+            (
+                ID_BIOME | ID_STRAHLER | ID_PROVINCE | ID_PLATE | ID_CONTINENTAL
+                | ID_BOUNDARY_CLASS,
+                _,
+            ) => Loaded::U8(read_pod(&mut r, count)?),
+            (ID_RIVER_OFFSETS | ID_CELL_OFFSETS | ID_LAKE_ID | ID_RIVER_MIX | ID_GEOLOGY, _) => {
                 Loaded::U32(read_pod(&mut r, count)?)
             }
             _ => Loaded::F32(read_pod(&mut r, count)?),
@@ -651,7 +680,32 @@ pub(crate) fn read_from(reader: &mut impl Read, expected_key: AtlasKey) -> io::R
     }
 
     let hydro = read_hydro(&mut loaded, cells, lakes, &river_offsets)?;
+    let mut take_u8 = |id: u32| match loaded.remove(&id) {
+        Some(Loaded::U8(v)) => Ok(v),
+        _ => Err(missing(id)),
+    };
+    let province = take_u8(ID_PROVINCE)?;
+    let plate = take_u8(ID_PLATE)?;
+    let continental = take_u8(ID_CONTINENTAL)?;
+    let class = take_u8(ID_BOUNDARY_CLASS)?;
+    let tectonics = crate::geology::TectonicFields {
+        cells,
+        plate,
+        continental,
+        class,
+        distance: take_grid(&mut loaded, ID_BOUNDARY_DISTANCE, cells)?,
+        uplift: take_grid(&mut loaded, ID_UPLIFT, cells)?,
+        hotspots: Vec::new(),
+    };
+    let landmark_m = take_grid(&mut loaded, ID_LANDMARK_M, cells)?;
+    let Some(Loaded::U32(words)) = loaded.remove(&ID_GEOLOGY) else {
+        return Err(missing(ID_GEOLOGY));
+    };
+    let geology =
+        crate::geology::Geology::decode(&words, radius_m, tectonics, province, landmark_m)
+            .ok_or_else(|| invalid("atlas file with malformed geology"))?;
     Ok(PlanetAtlas {
+        geology,
         key,
         radius_m,
         cells,

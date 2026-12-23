@@ -43,13 +43,28 @@ pub(crate) fn quantile_level(values: &[f64], fraction: f64) -> f64 {
     *nth
 }
 
+#[cfg(test)]
 pub(crate) fn finalise(
+    graph: &SphereGraph,
+    h: Vec<f64>,
+    params: &PlanetParams,
+    seed: u64,
+    threads: usize,
+) -> Surface {
+    let h = shape(graph, h, params, seed, threads);
+    drain(graph, h, threads)
+}
+
+/// The first half of [`finalise`]: the sea level, the land scaled to `relief_m`, the scour pits
+/// and the sea floor depth, in final metres. The pre hydrology landmarks (D68) are written
+/// between the two halves.
+pub(crate) fn shape(
     graph: &SphereGraph,
     mut h: Vec<f64>,
     params: &PlanetParams,
     seed: u64,
     threads: usize,
-) -> Surface {
+) -> Vec<f64> {
     let atlas = &params.atlas;
 
     let sea_level = quantile_level(&h, atlas.ocean_fraction);
@@ -76,7 +91,12 @@ pub(crate) fn finalise(
             *x *= s;
         }
     }
+    h
+}
 
+/// The second half of [`finalise`]: the filled surface, the lakes and the drainage network.
+pub(crate) fn drain(graph: &SphereGraph, mut h: Vec<f64>, threads: usize) -> Surface {
+    let sea: Vec<bool> = h.iter().map(|&x| x <= 0.0).collect();
     let fill = priority_flood(graph, &h, &sea);
     let (lake, lake_level_m) = lakes(graph, &mut h, &fill, &sea);
     let network = network(graph, &fill, &sea, threads);

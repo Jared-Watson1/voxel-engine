@@ -9,13 +9,14 @@ use std::time::Instant;
 use glam::DVec3;
 use vx_core::PlanetParams;
 use vx_worldgen::{
-    AtlasProgress, AtlasReport, AtlasSample, AtlasStage, Biome, HydroSample, PlanetAtlas,
+    AtlasProgress, AtlasReport, AtlasSample, AtlasStage, Biome, HydroSample, LandmarkKind,
+    PlanetAtlas, ProvinceKind,
 };
 
 const WIDTH: usize = 2048;
 const HEIGHT: usize = 1024;
 
-const CHANNELS: [&str; 20] = [
+const CHANNELS: [&str; 22] = [
     "elevation",
     "rivers",
     "water",
@@ -36,6 +37,8 @@ const CHANNELS: [&str; 20] = [
     "slope",
     "strahler",
     "lakes",
+    "provinces",
+    "landmarks",
 ];
 
 struct Options {
@@ -260,6 +263,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             t.continental_share()
         );
     }
+    print_geology(&atlas);
     for channel in &wanted {
         let image = match *channel {
             "elevation" => elevation_image(&samples, &planet, &view),
@@ -303,6 +307,12 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
                     continue;
                 };
                 hydro_image(channel, &samples, hy, &view)
+            }
+            "provinces" => province_image(&atlas, &view),
+            "landmarks" => {
+                let mut image = elevation_image(&samples, &planet, &view);
+                draw_landmarks(&mut image, &atlas, &view);
+                image
             }
             "plates" | "boundaries" | "uplift" => {
                 let Some(t) = &tectonics else {
@@ -786,6 +796,138 @@ fn tectonic_image(
         }
     }
     image
+}
+
+/// Latitude and longitude in degrees of a body fixed direction, as the game's flags take them.
+fn lat_lon(d: DVec3) -> (f64, f64) {
+    let d = d.normalize();
+    (
+        d.y.clamp(-1.0, 1.0).asin().to_degrees(),
+        (-d.z).atan2(d.x).to_degrees(),
+    )
+}
+
+/// Province and landmark counts, the provinces per kind and every landmark with its position.
+fn print_geology(atlas: &PlanetAtlas) {
+    let provinces = atlas.provinces();
+    let mut per_kind = [0usize; ProvinceKind::COUNT];
+    for p in provinces {
+        per_kind[p.kind as usize] += 1;
+    }
+    let kinds: Vec<String> = ProvinceKind::ALL
+        .iter()
+        .filter(|k| per_kind[**k as usize] > 0)
+        .map(|k| format!("{} {}", per_kind[*k as usize], k.name()))
+        .collect();
+    println!("  {} provinces: {}", provinces.len(), kinds.join(", "));
+    for p in provinces.iter().take(6) {
+        let families: Vec<&str> = p
+            .rock_column
+            .bands
+            .iter()
+            .map(|b| b.family.name())
+            .collect();
+        let (lat, lon) = lat_lon(p.centre);
+        println!(
+            "    province {} {} at {lat:.2} {lon:.2}, {:.0} Myr, datum {:.0} m, dip {:.3}: {}",
+            p.id,
+            p.kind.name(),
+            p.age_myr,
+            p.datum_m,
+            p.rock_column.dip,
+            families.join(" / ")
+        );
+    }
+    let ev = atlas.events();
+    println!(
+        "  events: {} volcanoes, {} craters, {} ice caps",
+        ev.volcanoes.len(),
+        ev.craters.len(),
+        ev.ice.len()
+    );
+    let landmarks = atlas.landmarks().landmarks();
+    println!("  {} landmarks", landmarks.len());
+    for l in landmarks {
+        let (lat, lon) = lat_lon(l.dir);
+        println!(
+            "    landmark {} {} at --latitude {lat:.4} --longitude {lon:.4}: footprint {:.0} m, base {:.0} m, height {:.0} m, score {:.2}",
+            l.id,
+            l.kind.name(),
+            l.footprint_m,
+            l.base_m,
+            l.params.values[0],
+            l.score
+        );
+    }
+}
+
+/// Provinces: a hue per province from its id over a base per kind, the rock column's top band
+/// blended in, borders dark.
+fn province_image(atlas: &PlanetAtlas, view: &View) -> Image {
+    let provinces = atlas.provinces();
+    let mut ids = vec![0u8; WIDTH * HEIGHT];
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            ids[y * WIDTH + x] = atlas.province_at(view.dir(x as f64, y as f64)).id;
+        }
+    }
+    let mut image = vec![[0u8; 3]; WIDTH * HEIGHT];
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let id = ids[y * WIDTH + x];
+            let p = &provinces[usize::from(id)];
+            let base = match p.kind {
+                ProvinceKind::OceanFloor => [30, 50, 110],
+                ProvinceKind::Shield => [200, 120, 110],
+                ProvinceKind::Platform => [215, 190, 120],
+                ProvinceKind::Basin => [140, 170, 110],
+                ProvinceKind::Orogen => [150, 100, 170],
+                ProvinceKind::Arc => [220, 90, 50],
+                ProvinceKind::Rift => [90, 170, 170],
+                ProvinceKind::VolcanicPlateau => [80, 80, 80],
+                ProvinceKind::Intrusion => [255, 40, 200],
+            };
+            let rock = p.rock_column.bands.first().map_or([0.0; 3], |b| b.colour);
+            let rock = rock.map(|c| (c.clamp(0.0, 1.0).sqrt() * 255.0) as u8);
+            let h = u32::from(id).wrapping_mul(2_654_435_761) >> 24;
+            let mut c = lerp3(base, rock, 0.3);
+            c = lerp3(c, [h as u8, h as u8, h as u8], 0.15);
+            let border = (x + 1 < WIDTH && ids[y * WIDTH + x + 1] != id)
+                || (y + 1 < HEIGHT && ids[(y + 1) * WIDTH + x] != id);
+            image[y * WIDTH + x] = if border { [20, 20, 20] } else { c };
+        }
+    }
+    image
+}
+
+/// Landmark footprints as circles over the elevation, coloured by kind, with a cross at the
+/// centre.
+fn draw_landmarks(image: &mut Image, atlas: &PlanetAtlas, view: &View) {
+    let radius_m = atlas.radius_m();
+    for l in atlas.landmarks().landmarks() {
+        let colour = match l.kind {
+            LandmarkKind::Monolith => [255, 40, 40],
+            _ => [255, 255, 255],
+        };
+        let (cx, cy) = view.pixel(l.dir);
+        let r_px = (l.footprint_m / radius_m).to_degrees() / view.deg_per_px;
+        let r_px = r_px.max(4.0);
+        let steps = (r_px * 8.0).ceil().max(32.0) as usize;
+        for k in 0..steps {
+            let a = k as f64 / steps as f64 * std::f64::consts::TAU;
+            let (px, py) = (cx + r_px * a.cos(), cy + r_px * a.sin());
+            if px >= 0.0 && py >= 0.0 && (px as usize) < WIDTH && (py as usize) < HEIGHT {
+                image[py as usize * WIDTH + px as usize] = colour;
+            }
+        }
+        for d in -6i64..=6 {
+            for (px, py) in [(cx as i64 + d, cy as i64), (cx as i64, cy as i64 + d)] {
+                if px >= 0 && py >= 0 && (px as usize) < WIDTH && (py as usize) < HEIGHT {
+                    image[py as usize * WIDTH + px as usize] = colour;
+                }
+            }
+        }
+    }
 }
 
 fn write_png(path: &Path, image: &Image) -> Result<(), String> {

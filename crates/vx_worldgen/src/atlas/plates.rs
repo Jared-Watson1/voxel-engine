@@ -504,6 +504,15 @@ pub(crate) struct CrustFields {
     pub(crate) hardness: Vec<f64>,
     /// Boundary class of boundary vertices (`BOUNDARY_*`).
     pub(crate) boundary: Vec<u8>,
+    /// Boundary class (`BOUNDARY_*`) of every vertex's nearest boundary vertex on its own plate,
+    /// `BOUNDARY_NONE` beyond the reach (D67).
+    pub(crate) nearest_class: Vec<u8>,
+    /// Distance along the plate to the nearest boundary vertex in metres, `reach_m` beyond it.
+    pub(crate) boundary_distance_m: Vec<f32>,
+    /// The farthest any boundary kernel reaches, metres.
+    pub(crate) reach_m: f64,
+    /// Unit directions of the hotspots, in seed order.
+    pub(crate) hotspots: Vec<DVec3>,
 }
 
 pub(crate) fn crust_and_uplift(
@@ -548,7 +557,8 @@ pub(crate) fn crust_and_uplift(
             BOUNDARY_NONE,
             0.0f64,
             0.0f64,
-            0.0f64
+            0.0f64,
+            BOUNDARY_NONE,
         );
         graph.len()
     ];
@@ -585,6 +595,7 @@ pub(crate) fn crust_and_uplift(
                 let mut subsidence = 0.0;
                 let mut uplift = interior;
                 let mut kind = BOUNDARY_NONE;
+                let mut nearest_kind = BOUNDARY_NONE;
                 let src = nearest[v];
                 if src != NONE {
                     let s = src as usize;
@@ -643,15 +654,16 @@ pub(crate) fn crust_and_uplift(
                     if continental {
                         uplift += U_TRANSFORM * shear * bump(dm / w(W_TRANSFORM_M));
                     }
+                    let c = boundary.convergence[s];
+                    nearest_kind = if c >= div && c >= 0.5 * shear && c > 0.05 {
+                        BOUNDARY_CONVERGENT
+                    } else if div >= 0.5 * shear && div > 0.05 {
+                        BOUNDARY_DIVERGENT
+                    } else {
+                        BOUNDARY_TRANSFORM
+                    };
                     if s == v {
-                        let c = boundary.convergence[s];
-                        kind = if c >= div && c >= 0.5 * shear && c > 0.05 {
-                            BOUNDARY_CONVERGENT
-                        } else if div >= 0.5 * shear && div > 0.05 {
-                            BOUNDARY_DIVERGENT
-                        } else {
-                            BOUNDARY_TRANSFORM
-                        };
+                        kind = nearest_kind;
                     }
                 }
                 for h in &hotspots {
@@ -674,6 +686,7 @@ pub(crate) fn crust_and_uplift(
                     fine_noise[l] * fine_m,
                     interior,
                     subsidence,
+                    nearest_kind,
                 );
             }
         });
@@ -682,6 +695,12 @@ pub(crate) fn crust_and_uplift(
     let mut uplift: Vec<f64> = fields.iter().map(|f| f.1).collect();
     let hardness: Vec<f64> = fields.iter().map(|f| f.2).collect();
     let boundary: Vec<u8> = fields.iter().map(|f| f.3).collect();
+    let nearest_class: Vec<u8> = fields.iter().map(|f| f.7).collect();
+    let reach_m = MAX_REACH_M * scale;
+    let boundary_distance_m: Vec<f32> = dist
+        .iter()
+        .map(|&d| if d.is_finite() { d.min(reach_m) } else { reach_m } as f32)
+        .collect();
     let mut interior: Vec<f64> = fields.iter().map(|f| f.5).collect();
     let mut subsidence_m: Vec<f64> = fields.iter().map(|f| f.6).collect();
     // The nearest boundary switches along lines inside a plate; smoothing hides them. The passes
@@ -706,6 +725,10 @@ pub(crate) fn crust_and_uplift(
         subsidence_m,
         hardness,
         boundary,
+        nearest_class,
+        boundary_distance_m,
+        reach_m,
+        hotspots,
     }
 }
 

@@ -13,6 +13,7 @@ use super::pyramid::{
     BoundsPyramid, CATMULL_ROM_OVERSHOOT, FaceGrids, NodeIdentity, fill_ghosts_nearest, river_cells,
 };
 use super::{HydroData, PlanetAtlas, River, node_direction};
+use crate::geology::Geology;
 
 /// Seed stream of the placeholder's continent noise (the real pipeline has its own streams).
 const STREAM_PLACEHOLDER: u64 = 0x30;
@@ -164,17 +165,62 @@ pub(crate) fn finish(
     params: &PlanetParams,
     radius_m: f64,
     n: u32,
-    mut elevation: FaceGrids,
-    mut water_level: FaceGrids,
-    mut roughness: FaceGrids,
-    mut hardness: FaceGrids,
-    mut temperature: FaceGrids,
-    mut moisture: FaceGrids,
-    mut coast: FaceGrids,
+    elevation: FaceGrids,
+    water_level: FaceGrids,
+    roughness: FaceGrids,
+    hardness: FaceGrids,
+    temperature: FaceGrids,
+    moisture: FaceGrids,
+    coast: FaceGrids,
+    biome: Vec<u8>,
+    rivers: Vec<River>,
+    hydro: HydroData,
+) -> PlanetAtlas {
+    finish_with_geology(
+        seed,
+        params,
+        radius_m,
+        n,
+        [
+            elevation,
+            water_level,
+            roughness,
+            hardness,
+            temperature,
+            moisture,
+            coast,
+        ],
+        biome,
+        rivers,
+        hydro,
+        None,
+    )
+}
+
+/// [`finish`] with the geology of the pipeline (D67); `None` gives the uniform geology of the
+/// placeholder. The seven grids are elevation, water level, roughness, hardness, temperature,
+/// moisture and coast distance.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_with_geology(
+    seed: u64,
+    params: &PlanetParams,
+    radius_m: f64,
+    n: u32,
+    grids: [FaceGrids; 7],
     mut biome: Vec<u8>,
     rivers: Vec<River>,
     mut hydro: HydroData,
+    geology: Option<Geology>,
 ) -> PlanetAtlas {
+    let [
+        mut elevation,
+        mut water_level,
+        mut roughness,
+        mut hardness,
+        mut temperature,
+        mut moisture,
+        mut coast,
+    ] = grids;
     assert_eq!(biome.len(), elevation.data.len(), "biome channel size");
     let identity = NodeIdentity::new(n);
     for g in [
@@ -252,6 +298,15 @@ pub(crate) fn finish(
     for (r, rough) in reach.data.iter_mut().zip(&roughness.data) {
         *r = noise_reach_m(t, *rough);
     }
+    let geology = geology.unwrap_or_else(|| {
+        let land: Vec<bool> = elevation.data.iter().map(|&e| e > 0.0).collect();
+        Geology::uniform(n, radius_m, &land, seed)
+    });
+    // The landmarks widen the bounds inside their footprints only (D68).
+    let widen = crate::landmark::reach_grid(&geology.landmarks, n, radius_m);
+    for (r, w) in reach.data.iter_mut().zip(&widen.data) {
+        *r += *w;
+    }
     let cells = river_cells(&rivers, t.valley_width_factor, radius_m, n);
     let (carve_depth, carve_floor): (&[f32], &[f32]) = if cells.offsets.is_empty() {
         (&[], &[])
@@ -281,6 +336,7 @@ pub(crate) fn finish(
         lakes: hydro.lakes.len(),
         hydro,
         water_level_layers,
+        geology,
     }
 }
 

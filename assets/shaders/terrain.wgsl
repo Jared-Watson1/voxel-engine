@@ -78,9 +78,12 @@ struct Materials {
 @group(1) @binding(2) var<uniform> materials: Materials;
 
 // BEGIN rock column (M4.8)
-// The planet's rock column (vx_render::RockPalette, vx_worldgen::RockColumn): bands from a datum
-// down, repeating every `cycle_m`, folded along one axis. Matches `RockUniform` in
-// `crates/vx_render/src/materials.rs` (engineering rule 9).
+// The rock columns (vx_render::RockPalette, vx_worldgen::RockColumn): bands from a datum down,
+// repeating every `cycle_m`, folded along one axis and dipping along another. Until provinces are
+// set one column covers the planet (`rock_column`, the phase 0 stub); with them (D67) the column
+// of the province under each pixel, read from the province texture and the column buffer.
+// Matches `RockUniform` and `ProvinceColumnGpu` in `crates/vx_render/src/materials.rs`
+// (engineering rule 9).
 struct RockColumn {
     // rgb: linear colour. w: depth of the band's top within the cycle, metres.
     bands: array<vec4<f32>, 6>,
@@ -91,13 +94,35 @@ struct RockColumn {
     datum_radius_m: f32,
     warp_m: f32,
     edge_m: f32,
-    // 0 until a palette is set: rock keeps its texture's colour.
+    // 0 until a palette or provinces are set: rock keeps its texture's colour.
     enabled: u32,
+    // Cells per face edge of the province texture, 0 without provinces.
+    province_cells: u32,
+    pad1: u32,
+};
+
+// One province's column (D67).
+struct ProvinceColumn {
+    bands: array<vec4<f32>, 6>,
+    warp_axis: vec4<f32>,
+    // xyz: unit dip axis. w: dip, rise over run.
+    dip: vec4<f32>,
+    cycle_m: f32,
+    count: u32,
+    // The province's datum over the mean radius, metres.
+    datum_m: f32,
+    warp_m: f32,
+    edge_m: f32,
+    // Radius the fold and the dip are measured at, metres.
+    datum_radius_m: f32,
     pad0: u32,
     pad1: u32,
 };
 
 @group(1) @binding(3) var<uniform> rock_column: RockColumn;
+// Province id per atlas node: six layers of (cells + 1)^2 texels.
+@group(1) @binding(4) var rock_provinces: texture_2d_array<u32>;
+@group(1) @binding(5) var<storage, read> province_columns: array<ProvinceColumn>;
 
 // Linear means of the rock, red rock and gravel layers (vx_worldgen::textures, base plus half the
 // tint): the layer's albedo is multiplied by the target colour over its mean.
@@ -116,45 +141,133 @@ const BAND_CONTRAST: f32 = 0.6;
 const BAND_SLOPE_FROM: f32 = 0.45;
 const BAND_SLOPE_FULL: f32 = 0.85;
 
-// The thickness weighted mean colour of the rock column.
-fn rock_mean() -> vec3<f32> {
-    var sum = vec3<f32>(0.0);
-    for (var i = 0u; i < rock_column.count; i++) {
-        let bottom = select(rock_column.cycle_m, rock_column.bands[min(i + 1u, 5u)].w, i + 1u < rock_column.count);
-        sum += rock_column.bands[i].rgb * (bottom - rock_column.bands[i].w);
-    }
-    return sum / max(rock_column.cycle_m, 1.0e-3);
-}
-
-// The rock colour (linear) at unit body fixed direction `dir` and `depth_below_surface_m` below
-// the surface: the seam of the geology layer (D67). The body is the M4.8 phase 0 stub: the
-// seeded bands of the planet below a datum at the mean radius (the caller passes minus the
-// height above it), folded by up to `warp_m` along one axis with a smooth triangle wave of the
-// distance along it. Phase 1 replaces only this body with the province's rock column looked up
-// by `dir` and the depth below the original surface. Mirrored by `RockColumn::tint` in
+// The band colour at depth `d` (metres below the datum after the fold and the dip) of a column
+// given by its bands, count, cycle and soft edge. Mirrored by `RockColumn::tint` in
 // `crates/vx_worldgen/src/rock.rs`.
-fn rock_tint(dir: vec3<f32>, depth_below_surface_m: f32) -> vec3<f32> {
-    let n = rock_column.count;
-    let u = dot(dir, rock_column.warp_axis.xyz) * (rock_column.datum_radius_m / rock_column.warp_axis.w);
-    let tri = abs(fract(u) * 2.0 - 1.0);
-    let fold = tri * tri * (3.0 - 2.0 * tri) * 2.0 - 1.0;
-    let d = depth_below_surface_m + rock_column.warp_m * fold;
-    let cycle = rock_column.cycle_m;
+fn band_colour(bands: array<vec4<f32>, 6>, n: u32, cycle: f32, e: f32, d: f32) -> vec3<f32> {
     let x = d - floor(d / cycle) * cycle;
     var k = n - 1u;
     for (var i = 1u; i < n; i++) {
-        if x < rock_column.bands[i].w {
+        if x < bands[i].w {
             k = i - 1u;
             break;
         }
     }
-    let top = rock_column.bands[k].w;
-    let bottom = select(cycle, rock_column.bands[min(k + 1u, 5u)].w, k + 1u < n);
-    let previous = rock_column.bands[(k + n - 1u) % n].rgb;
-    let following = rock_column.bands[(k + 1u) % n].rgb;
-    let e = rock_column.edge_m;
-    let c = mix(previous, rock_column.bands[k].rgb, smoothstep(-e, e, x - top));
+    let top = bands[k].w;
+    let bottom = select(cycle, bands[min(k + 1u, 5u)].w, k + 1u < n);
+    let previous = bands[(k + n - 1u) % n].rgb;
+    let following = bands[(k + 1u) % n].rgb;
+    let c = mix(previous, bands[k].rgb, smoothstep(-e, e, x - top));
     return mix(c, following, smoothstep(-e, e, x - bottom));
+}
+
+// The thickness weighted mean colour of a column.
+fn bands_mean(bands: array<vec4<f32>, 6>, n: u32, cycle: f32) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var i = 0u; i < n; i++) {
+        let bottom = select(cycle, bands[min(i + 1u, 5u)].w, i + 1u < n);
+        sum += bands[i].rgb * (bottom - bands[i].w);
+    }
+    return sum / max(cycle, 1.0e-3);
+}
+
+// The smooth triangle wave of the fold along `axis` at radius `radius_m`, -1 to 1.
+fn fold_wave(dir: vec3<f32>, axis: vec4<f32>, radius_m: f32) -> f32 {
+    let u = dot(dir, axis.xyz) * (radius_m / axis.w);
+    let tri = abs(fract(u) * 2.0 - 1.0);
+    return tri * tri * (3.0 - 2.0 * tri) * 2.0 - 1.0;
+}
+
+// Province column `id`: its colour at `depth_m` below the mean radius (`mean` false) or its
+// mean colour (`mean` true).
+fn province_colour(id: u32, dir: vec3<f32>, depth_m: f32, mean: bool) -> vec3<f32> {
+    let c = province_columns[id];
+    if mean {
+        return bands_mean(c.bands, c.count, c.cycle_m);
+    }
+    let tilt = c.dip.w * c.datum_radius_m * dot(dir, c.dip.xyz);
+    let d = depth_m + c.datum_m + c.warp_m * fold_wave(dir, c.warp_axis, c.datum_radius_m) + tilt;
+    return band_colour(c.bands, c.count, c.cycle_m, c.edge_m, d);
+}
+
+// The cube sphere mapping of D21 as `level_texel` in water.wgsl: node coordinates (0 to
+// `cells`) and the face of direction `p`.
+fn province_texel(p: vec3<f32>, cells: f32) -> vec3<f32> {
+    let a = abs(p);
+    var face = 0.0;
+    var major = a.x;
+    var minor = vec2<f32>(p.y, p.z);
+    if a.x >= a.y && a.x >= a.z {
+        face = select(0.0, 1.0, p.x < 0.0);
+    } else if a.y >= a.z {
+        face = select(2.0, 3.0, p.y < 0.0);
+        major = a.y;
+        minor = vec2<f32>(p.z, p.x);
+    } else {
+        face = select(4.0, 5.0, p.z < 0.0);
+        major = a.z;
+        minor = vec2<f32>(p.x, p.y);
+    }
+    let x = minor / max(major, 1.0e-30);
+    let grid = 5.0 * x / (4.0 + abs(x));
+    return vec3<f32>((grid + 1.0) * (0.5 * cells), face);
+}
+
+// The provinces' colour at `dir`: the bilinear blend over the four nodes around it, each distinct
+// province evaluated once, so borders soften over one atlas cell.
+fn provinces_colour(dir: vec3<f32>, depth_m: f32, mean: bool) -> vec3<f32> {
+    let cells = rock_column.province_cells;
+    let t = province_texel(dir, f32(cells));
+    let base = floor(t.xy);
+    let f = t.xy - base;
+    let layer = i32(t.z);
+    let hi = i32(cells);
+    let i0 = clamp(vec2<i32>(base), vec2<i32>(0), vec2<i32>(hi));
+    let i1 = min(i0 + vec2<i32>(1), vec2<i32>(hi));
+    var ids = array<u32, 4>(
+        textureLoad(rock_provinces, i0, layer, 0).r,
+        textureLoad(rock_provinces, vec2<i32>(i1.x, i0.y), layer, 0).r,
+        textureLoad(rock_provinces, vec2<i32>(i0.x, i1.y), layer, 0).r,
+        textureLoad(rock_provinces, i1, layer, 0).r,
+    );
+    var ws = array<f32, 4>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
+    var c = vec3<f32>(0.0);
+    for (var k = 0u; k < 4u; k++) {
+        var w = ws[k];
+        if w <= 0.0 {
+            continue;
+        }
+        for (var m = k + 1u; m < 4u; m++) {
+            if ids[m] == ids[k] {
+                w += ws[m];
+                ws[m] = 0.0;
+            }
+        }
+        c += w * province_colour(ids[k], dir, depth_m, mean);
+    }
+    return c;
+}
+
+// The mean colour of the rock at unit body fixed direction `dir`: the province's column, or the
+// planet's single column without provinces.
+fn rock_mean(dir: vec3<f32>) -> vec3<f32> {
+    if rock_column.province_cells != 0u {
+        return provinces_colour(dir, 0.0, true);
+    }
+    return bands_mean(rock_column.bands, rock_column.count, rock_column.cycle_m);
+}
+
+// The rock colour (linear) at unit body fixed direction `dir` and `depth_below_surface_m` below
+// the mean radius (the caller passes minus the height above it): the seam of the geology layer
+// (D67). With provinces, the column of the province under the pixel below its own datum, dipped
+// and folded; without, the planet's single column folded by up to `warp_m` along one axis.
+fn rock_tint(dir: vec3<f32>, depth_below_surface_m: f32) -> vec3<f32> {
+    if rock_column.province_cells != 0u {
+        return provinces_colour(dir, depth_below_surface_m, false);
+    }
+    let d = depth_below_surface_m
+        + rock_column.warp_m * fold_wave(dir, rock_column.warp_axis, rock_column.datum_radius_m);
+    return band_colour(rock_column.bands, rock_column.count, rock_column.cycle_m, rock_column.edge_m, d);
 }
 
 // The albedo multiplier of the rock layers given the column colour `rock`: rock 1, gravel 7 and
@@ -706,7 +819,7 @@ fn fs_main(in: VertexOut) -> GBuffer {
             let dir = normalize(in.rock.xyz);
             let steep = length(cross(n, dir));
             let bands = BAND_CONTRAST * smoothstep(BAND_SLOPE_FROM, BAND_SLOPE_FULL, steep);
-            rock = mix(rock_mean(), rock_tint(dir, in.rock.w), bands);
+            rock = mix(rock_mean(dir), rock_tint(dir, in.rock.w), bands);
         }
         for (var i = 0u; i <= MAX_WEIGHTED_ID; i++) {
             let weight = weights[i / 4u][i % 4u];

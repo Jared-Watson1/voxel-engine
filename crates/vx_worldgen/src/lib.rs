@@ -13,9 +13,11 @@ mod cache;
 mod cubemap;
 mod erosion_filter;
 pub mod flora;
+pub mod geology;
 mod ground;
 mod height;
 pub mod hydro;
+pub mod landmark;
 mod planet;
 mod river_curve;
 pub mod rivers;
@@ -31,13 +33,15 @@ pub use atlas::{
 pub use blend::mesh_surface_chunk;
 pub use cache::HeightCacheStats;
 pub use flora::{Flora, FloraModel, FloraSite, Layer, ModelMesh, ScatterStats, Species};
+pub use geology::{Geology, Province, ProvinceKind};
 pub use ground::GroundMemo;
 pub use hydro::{LakeRecord, LakeType, ReachClass, RiverSample, WaterMix, WaterOptics};
+pub use landmark::{Landmark, LandmarkKind, LandmarkTable, Recipe, RecipeStage};
 pub use planet::{ChunkClass, PlanetSampler};
 pub use rivers::{
     CorridorTile, RiverCorridors, RiverTile, RiverVertex, river_tiles, valley_levels_over_channel,
 };
-pub use rock::{MAX_ROCK_BANDS, RockBand, RockColumn};
+pub use rock::{MAX_ROCK_BANDS, RockBand, RockColumn, RockFamily};
 pub use textures::{MaterialTextureSet, material_roughness, material_textures};
 
 #[cfg(test)]

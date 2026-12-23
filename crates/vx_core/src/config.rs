@@ -317,6 +317,20 @@ pub struct AtlasParams {
     /// dry ranges stay steep (Braun and Willett 2013). 0 reproduces the uniform rain of
     /// version 4. Design default 0.6. Range [`AtlasParams::UNIT_RANGE`].
     pub precipitation_erosion: f64,
+    /// Mean spacing of the geological provinces (D67): each plate splits into provinces about
+    /// this far apart, each with its own rock column. Design default 200 km at the 600 km
+    /// radius (about 110 provinces; Earth's geological provinces span a few hundred kilometres),
+    /// at most 255 provinces whatever the spacing. Range [`AtlasParams::PROVINCE_SPACING_RANGE_KM`].
+    pub province_spacing_km: f64,
+    /// Factor on the number of landmarks every recipe places (D68): 1 places each recipe's own
+    /// planet count, 0 places none. Design default 1.0. Range
+    /// [`AtlasParams::LANDMARK_DENSITY_RANGE`].
+    pub landmark_density: f64,
+    /// Height of the tallest monolith (an inselberg or bornhardt, D68) at the reference gravity,
+    /// metres above the plain; gravity scales it like the relief (D69). Design default 450
+    /// (Uluru stands 348 m, Spitzkoppe about 700 m over its plain). Range
+    /// [`AtlasParams::MONOLITH_HEIGHT_RANGE_M`].
+    pub monolith_height_m: f64,
 }
 
 /// Atmosphere of one planet for the Hillaire sky (D8, D25), given as zenith optical depths and
@@ -880,6 +894,9 @@ impl Default for AtlasParams {
             snow_temperature_c: -6.0,
             precipitation_m: 3.0,
             precipitation_erosion: 0.6,
+            province_spacing_km: 200.0,
+            landmark_density: 1.0,
+            monolith_height_m: 450.0,
         }
     }
 }
@@ -909,6 +926,12 @@ impl AtlasParams {
     pub const LAPSE_RATE_RANGE_C_PER_KM: RangeInclusive<f64> = 0.0..=20.0;
     /// Supported range of `moisture_range_km`.
     pub const MOISTURE_RANGE_RANGE_KM: RangeInclusive<f64> = 1.0..=1.0e5;
+    /// Supported range of `province_spacing_km`.
+    pub const PROVINCE_SPACING_RANGE_KM: RangeInclusive<f64> = 20.0..=3000.0;
+    /// Supported range of `landmark_density`.
+    pub const LANDMARK_DENSITY_RANGE: RangeInclusive<f64> = 0.0..=4.0;
+    /// Supported range of `monolith_height_m`.
+    pub const MONOLITH_HEIGHT_RANGE_M: RangeInclusive<f64> = 50.0..=2000.0;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -983,6 +1006,21 @@ impl AtlasParams {
             "atlas.precipitation_erosion",
             self.precipitation_erosion,
             &Self::UNIT_RANGE,
+        )?;
+        check(
+            "atlas.province_spacing_km",
+            self.province_spacing_km,
+            &Self::PROVINCE_SPACING_RANGE_KM,
+        )?;
+        check(
+            "atlas.landmark_density",
+            self.landmark_density,
+            &Self::LANDMARK_DENSITY_RANGE,
+        )?;
+        check(
+            "atlas.monolith_height_m",
+            self.monolith_height_m,
+            &Self::MONOLITH_HEIGHT_RANGE_M,
         )
     }
 }
@@ -1522,6 +1560,14 @@ impl PlanetParams {
         a.moisture_range_km = clamp(
             a.moisture_range_km * ratio,
             &AtlasParams::MOISTURE_RANGE_RANGE_KM,
+        );
+        a.province_spacing_km = clamp(
+            a.province_spacing_km * ratio,
+            &AtlasParams::PROVINCE_SPACING_RANGE_KM,
+        );
+        a.monolith_height_m = clamp(
+            a.monolith_height_m * height,
+            &AtlasParams::MONOLITH_HEIGHT_RANGE_M,
         );
         let t = &mut out.terrain;
         t.river_width_cap_m = clamp(
@@ -2809,6 +2855,12 @@ mod tests {
             ("snow_temperature_c", AtlasParams::TEMPERATURE_RANGE_C),
             ("precipitation_m", AtlasParams::PRECIPITATION_RANGE_M),
             ("precipitation_erosion", AtlasParams::UNIT_RANGE),
+            (
+                "province_spacing_km",
+                AtlasParams::PROVINCE_SPACING_RANGE_KM,
+            ),
+            ("landmark_density", AtlasParams::LANDMARK_DENSITY_RANGE),
+            ("monolith_height_m", AtlasParams::MONOLITH_HEIGHT_RANGE_M),
         ] {
             for v in [*range.start(), *range.end()] {
                 planet(&format!("(atlas: ({field}: {v:?}))"))

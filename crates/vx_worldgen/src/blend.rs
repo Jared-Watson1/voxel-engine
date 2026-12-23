@@ -700,19 +700,24 @@ impl PlanetSampler {
             } else {
                 f64::MAX
             };
-            let canopy = flora.canopy(
-                &flora.site_from(SiteInputs {
-                    p,
-                    slope,
-                    altitude_m,
-                    temperature_c,
-                    lift_c,
-                    climate_moisture: site.moisture,
-                    moisture,
-                    water_m: water,
-                }),
-                spacings_m[fine],
-            );
+            // Bare rock of a landmark grows no canopy (D68).
+            let canopy = if self.landmark_bare_at(p) {
+                0.0
+            } else {
+                flora.canopy(
+                    &flora.site_from(SiteInputs {
+                        p,
+                        slope,
+                        altitude_m,
+                        temperature_c,
+                        lift_c,
+                        climate_moisture: site.moisture,
+                        moisture,
+                        water_m: water,
+                    }),
+                    spacings_m[fine],
+                )
+            };
             *v = v
                 .with_ground_tint(quantise_moisture(moisture), warmth_class(temperature_c))
                 .with_canopy((canopy * f64::from(MAX_CANOPY)).round() as u8);

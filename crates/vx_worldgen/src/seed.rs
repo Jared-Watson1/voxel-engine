@@ -21,6 +21,12 @@ pub(crate) const STREAM_SCATTER: u64 = 0x61;
 pub(crate) const STREAM_STAND: u64 = 0x68;
 /// The rock column stub's bands and fold (M4.8).
 pub(crate) const STREAM_ROCK: u64 = 0x70;
+/// Province centres, warp and kinds (D67).
+pub(crate) const STREAM_PROVINCES: u64 = 0x80;
+/// Hotspot ages, volcanoes and craters (D67).
+pub(crate) const STREAM_EVENTS: u64 = 0x83;
+/// Landmark candidates, one stream per kind derived from here (D68).
+pub(crate) const STREAM_LANDMARKS: u64 = 0x84;
 
 /// splitmix64 finaliser (Steele, Lea and Flood, "Fast splittable pseudorandom number generators",
 /// 2014). Wrapping integer arithmetic only.
