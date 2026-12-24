@@ -58,6 +58,8 @@ const MARGIN_SLACK_M: f64 = 0.05;
 /// Height in metres above a river's water below which nothing grows in its channel or on the
 /// lowest bank.
 const RIVER_CLEARANCE_M: f64 = 0.6;
+/// Cell of the noise the grass clumps follow (D74); a whole number of them fills the noise's period.
+const CLUMP_CELL_M: f64 = 5.0;
 
 /// A placed plant or rock before packing: its place on the level 0 surface and its look.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -431,6 +433,13 @@ impl Rules {
         let density = density_at(site.p.normalize_or(DVec3::Y), site, self, spacing_m);
         (density / (CLOSED * cover)).clamp(0.0, 1.0)
     }
+}
+
+/// Share of the ground plants kept at `place`: grass grows in clumps a few metres across with
+/// thinner sward between them (D74). The mean, 0.8, is the terrain pass's `CLUMP_MEAN`.
+fn clump(drift_seed: u32, place: [f64; 3]) -> f64 {
+    let noise = drift_noise(drift_seed.rotate_left(16), place, CLUMP_CELL_M);
+    0.35 + 0.65 * smoothstep(-0.4, 0.1, noise)
 }
 
 /// Cells per face edge of a layer's grid.
@@ -991,10 +1000,10 @@ impl Scatter<'_> {
             && let Some(river) = self.sampler.river_at(c.dir)
         {
             // Behind its banks a valley's floor can lie under the river's level and still be dry
-            // land: the grass and shrubs there keep clear of the channel alone, as the ground's
-            // own cover does, so no bare plain ends at a contour of the water's height (D74).
+            // land: the grass and flowers there keep clear of the channel alone, as the ground's
+            // own cover does, so a flood plain is an open meadow, not a bare lawn (D74).
             let above_m = site.altitude_m - river.surface_m;
-            let above_m = if matches!(layer, Layer::Shrub | Layer::Ground) {
+            let above_m = if layer == Layer::Ground {
                 above_m.max(-river.depth_m)
             } else {
                 above_m
@@ -1040,16 +1049,19 @@ impl Scatter<'_> {
                     Ground::Grass(k) => usize::from(k),
                     _ => 0,
                 };
-                // Flowers in drifts of one colour, in mild meadows, where the terrain pass
+                // Flowers in drifts of one colour with a few between them, in mild meadows, where the terrain pass
                 // tints the ground with them beyond the plants (D74).
                 let place = site.p.to_array();
-                let clump = drift_noise(flora.drift_seed(), place, DRIFT_CELL_M);
+                if nth(c.hash, 10) >= clump(flora.drift_seed(), place) {
+                    return None;
+                }
+                let drift = drift_noise(flora.drift_seed(), place, DRIFT_CELL_M);
                 let meadow = smoothstep(4.0, 9.0, site.temperature_c)
                     * (1.0 - smoothstep(24.0, 28.0, site.temperature_c))
                     * smoothstep(0.3, 0.45, site.moisture)
-                    * (1.0 - smoothstep(0.85, 0.95, site.moisture))
+                    * (1.0 - smoothstep(0.92, 1.0, site.moisture))
                     * f64::from(u8::from(kind != 2));
-                if nth(c.hash, 6) < 0.35 * meadow * smoothstep(0.25, 0.6, clump) {
+                if nth(c.hash, 6) < meadow * (0.05 + 0.55 * smoothstep(0.1, 0.45, drift)) {
                     // A few of the next colour mix in where two drifts meet.
                     let hue = drift_noise(!flora.drift_seed(), place, DRIFT_COLOUR_CELL_M)
                         + 0.12 * (nth(c.hash, 9) - 0.5);

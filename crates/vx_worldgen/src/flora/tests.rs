@@ -404,6 +404,7 @@ fn nothing_grows_under_water_on_snow_ice_beach_or_steep_rock() {
 fn tree_density_rises_with_moisture_and_falls_above_the_tree_line() {
     let rules = Rules::new(sampler(), flora().params());
     let site = |t: f64, m: f64, growing: f64| Site {
+        mud: false,
         p: DVec3::Y,
         slope: 0.05,
         altitude_m: 100.0,
