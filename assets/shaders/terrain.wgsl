@@ -70,6 +70,14 @@ struct Materials {
     // out to the end of their range.
     canopy_from_m: f32,
     canopy_full_m: f32,
+    // The look of the ground plants and the shrubs where the drawn ones thin out (D74,
+    // `PlantLook` in `crates/vx_render/src/materials.rs`): x the distance within which every one
+    // is drawn, y their range, z candidates per square metre; `ground_plants.w` the slope at
+    // which plants stop growing.
+    ground_plants: vec4<f32>,
+    shrubs: vec4<f32>,
+    // Seed of the flower drifts.
+    drift_seed: u32,
 };
 
 // RGB: albedo. A: openness, 1 on open surface and lower in the small scale hollows the
@@ -1004,6 +1012,130 @@ fn value_noise_plane(x: vec3<f32>, n: vec3<f32>, cells: i32) -> f32 {
     return mix(q, p, 0.5 + 0.5 * lead / VARIATION_PLANE_BAND);
 }
 
+// BEGIN ground plants (D74)
+// Where the drawn grass, flowers and shrubs thin out the ground carries on their look: the share
+// of it they cover, their colour and, while a pixel resolves it, their grain, from the density
+// the scatter accepts against (`Rules::ground_density` and `shrub_density` in
+// `vx_worldgen::flora::scatter`) on the same grass materials, so bare ground stays bare. The
+// flower drifts are the scatter's own (`vx_core::flora::drift_noise`).
+
+// vx_core::flora::GROUND_KEEP_END and the square of GROUND_GROWTH_MAX.
+const GROUND_KEEP_END: f32 = 0.55;
+const GROUND_COVER_HELD: f32 = 2.25;
+// Mean linear colours of the tufts of grass, dry grass and tundra, of the shrubs' leaves and of
+// the four petals (the palettes of `vx_worldgen::flora::species`, the upper parts weighted).
+const TUFT_GRASS: vec3<f32> = vec3<f32>(0.082, 0.237, 0.025);
+const TUFT_DRY: vec3<f32> = vec3<f32>(0.365, 0.301, 0.075);
+const TUFT_TUNDRA: vec3<f32> = vec3<f32>(0.181, 0.209, 0.103);
+const SHRUB_LEAF: vec3<f32> = vec3<f32>(0.041, 0.113, 0.023);
+const PETAL_WHITE: vec3<f32> = vec3<f32>(0.838, 0.807, 0.701);
+const PETAL_YELLOW: vec3<f32> = vec3<f32>(0.838, 0.552, 0.040);
+const PETAL_PURPLE: vec3<f32> = vec3<f32>(0.296, 0.107, 0.491);
+const PETAL_RED: vec3<f32> = vec3<f32>(0.604, 0.040, 0.034);
+// Square metres one tuft and one shrub hide seen from above, and per unit of the view's tangent
+// from the side.
+const TUFT_COVER: vec2<f32> = vec2<f32>(0.6, 0.45);
+const SHRUB_COVER: vec2<f32> = vec2<f32>(2.0, 1.4);
+// Most of the ground the plants hide at a grazing view.
+const PLANT_COVER_MAX: f32 = 0.85;
+// Cells of the grain: at most a tuft or a shrub in each, drawn in squares of the model's voxel;
+// the tufts from two grids turned against each other, so no rows show.
+const TUFT_CELL_M: f32 = 1.9;
+const SHRUB_CELL_M: f32 = 4.0;
+const GRAIN_VOXEL_M: f32 = 0.25;
+// The drifts' cells and the colour noise's steps: vx_core::flora::DRIFT_CELL_M,
+// DRIFT_COLOUR_CELL_M and DRIFT_COLOUR_STEPS.
+const DRIFT_CELL_M: f32 = 12.0;
+const DRIFT_CELLS: i32 = 2500;
+const DRIFT_COLOUR_CELL_M: f32 = 40.0;
+const DRIFT_COLOUR_CELLS: i32 = 750;
+const DRIFT_COLOUR_STEP: f32 = 0.22;
+// Share of a drift's middle its flowers tint seen from afar, more than their petals cover, so a
+// drift reads from the air.
+const DRIFT_TINT: f32 = 0.3;
+// Largest share of the ground plants that flower, in the middle of a drift (the scatter's).
+const DRIFT_FLOWERS: f32 = 0.35;
+
+// The share of the plants' cover the drawn ones lack at distance `d`: one minus
+// vx_core::flora::ground_cover_drawn of ground_keep.
+fn plants_missing(d: f32, full_m: f32, range_m: f32) -> f32 {
+    if d >= range_m {
+        return 1.0;
+    }
+    let keep = full_m / max(d, full_m) * (1.0 - smoothstep(GROUND_KEEP_END * range_m, range_m, d));
+    return 1.0 - min(keep * GROUND_COVER_HELD, 1.0);
+}
+
+fn hash_bits(c: vec3<u32>, seed: u32) -> u32 {
+    var h = c.x * 0x8da6b343u ^ c.y * 0xd8163841u ^ c.z * 0xcb1ab31fu ^ seed;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    return h ^ (h >> 16u);
+}
+
+fn drift_corner(c: vec3<i32>, seed: u32) -> f32 {
+    return f32(hash_bits(vec3<u32>(c), seed) >> 8u) / 8388608.0 - 1.0;
+}
+
+// vx_core::flora::drift_noise at `x` in cells, `cells` of them per period.
+fn drift_noise(x: vec3<f32>, seed: u32, cells: i32) -> f32 {
+    let base = floor(x);
+    let f = x - base;
+    let u = f * f * (3.0 - 2.0 * f);
+    let i = vec3<i32>(base);
+    let p = vec3<i32>(wrap_cell(i.x, cells), wrap_cell(i.y, cells), wrap_cell(i.z, cells));
+    let q = vec3<i32>(next_cell(p.x, cells), next_cell(p.y, cells), next_cell(p.z, cells));
+    let a = mix(drift_corner(p, seed), drift_corner(vec3<i32>(q.x, p.y, p.z), seed), u.x);
+    let b = mix(drift_corner(vec3<i32>(p.x, q.y, p.z), seed), drift_corner(vec3<i32>(q.x, q.y, p.z), seed), u.x);
+    let c = mix(drift_corner(vec3<i32>(p.x, p.y, q.z), seed), drift_corner(vec3<i32>(q.x, p.y, q.z), seed), u.x);
+    let d = mix(drift_corner(vec3<i32>(p.x, q.y, q.z), seed), drift_corner(q, seed), u.x);
+    return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
+}
+
+// The petal colour of the drift at colour noise `v`, blended over the span in which the scatter
+// mixes two colours.
+fn petal_colour(v: f32) -> vec3<f32> {
+    let e = 0.06;
+    var c = mix(PETAL_WHITE, PETAL_YELLOW, smoothstep(-DRIFT_COLOUR_STEP - e, -DRIFT_COLOUR_STEP + e, v));
+    c = mix(c, PETAL_PURPLE, smoothstep(-e, e, v));
+    return mix(c, PETAL_RED, smoothstep(DRIFT_COLOUR_STEP - e, DRIFT_COLOUR_STEP + e, v));
+}
+
+// Tint of the grass tufts by moisture `m` and warmth `w`: `grass_tint` of vegetation.wgsl.
+fn tuft_tint(m: f32, w: f32) -> vec3<f32> {
+    var t = mix(vec3<f32>(1.5, 1.0, 0.75), vec3<f32>(1.0), smoothstep(0.1, 0.5, m));
+    t = mix(t, vec3<f32>(0.6, 0.78, 0.8), smoothstep(0.5, 1.0, m));
+    return t * mix(vec3<f32>(0.94, 0.98, 1.06), vec3<f32>(1.06, 1.0, 0.9), w);
+}
+
+// The grain at plane position `at_m`: xy the place on the plant of its cell from its centre,
+// -1 to 1, z a roll of the plant, 0 to 1, and w 1 on a plant, 0 beside it. A cell holds a plant
+// of a radius in `radius_m` with probability `density`. One hash: a plant never leaves its cell.
+fn plant_grain(at_m: vec2<f32>, cell_m: f32, radius_m: vec2<f32>, density: f32, salt: u32) -> vec4<f32> {
+    let q = at_m / cell_m;
+    let base = floor(q);
+    let h = hash_bits(vec3<u32>(vec2<u32>(vec2<i32>(base)), salt), 0x5bd1e995u);
+    let r = mix(radius_m.x, radius_m.y, f32((h >> 24u) & 0xffu) / 255.0);
+    let place = vec2<f32>(f32(h & 0xffu), f32((h >> 8u) & 0xffu)) / 255.0;
+    let centre = r + place * (cell_m - 2.0 * r);
+    let e = (floor(((q - base) * cell_m - centre) / GRAIN_VOXEL_M) + 0.5) * GRAIN_VOXEL_M;
+    let inside = max(abs(e.x), abs(e.y)) < r && min(abs(e.x), abs(e.y)) < 0.65 * r;
+    let roll = f32((h >> 16u) & 0xffu) / 256.0;
+    return vec4<f32>(e / r, fract(roll * 37.0), select(0.0, 1.0, inside && roll < density));
+}
+
+// The direction in space of the plane vector `v` of axis `axis` (`plane_uv`).
+fn plane_vector(v: vec2<f32>, axis: u32) -> vec3<f32> {
+    if axis == 0u {
+        return vec3<f32>(0.0, v.y, v.x);
+    }
+    if axis == 1u {
+        return vec3<f32>(v.x, 0.0, v.y);
+    }
+    return vec3<f32>(v, 0.0);
+}
+// END ground plants
+
 fn roughness_of(id: u32) -> f32 {
     return materials.roughness[id / 4u][id % 4u];
 }
@@ -1035,6 +1167,12 @@ fn fs_fade(in: VertexOut) -> GBuffer {
 }
 // END S
 
+// Metres of ground under a pixel over which the textures fade to their mean colour, and the mip
+// levels they are moved by at the end: a texel of the last level is the whole tile.
+const TILE_FADE_FROM_M: f32 = 0.03;
+const TILE_FADE_FULL_M: f32 = 0.2;
+const TILE_FADE_LEVELS: f32 = 5.0;
+
 fn terrain_gbuffer(in: VertexOut) -> GBuffer {
     let chunk = chunks[in.slot];
     let at = surface_point(in.local_lift.xyz, chunk);
@@ -1045,6 +1183,13 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
     let p = at.triplanar_m / frame.camera_offset_m.w;
     let dx = dpdx(p);
     let dy = dpdy(p);
+    // The textures repeat every few metres, which drew a weave over ground seen from the air and
+    // over ice and salt (D74): from `TILE_FADE_FROM_M` of ground under a pixel they turn to
+    // coarser levels, down to their mean colour.
+    let tile_footprint_m = sqrt(length(dx) * length(dy)) * frame.camera_offset_m.w;
+    let coarser = exp2(TILE_FADE_LEVELS * smoothstep(TILE_FADE_FROM_M, TILE_FADE_FULL_M, tile_footprint_m));
+    let tdx = dx * coarser;
+    let tdy = dy * coarser;
     // BEGIN A (M4.8)
     let map_weight = surface_map_weight(dx, dy);
     // END A
@@ -1120,14 +1265,14 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
                 if rock_column.enabled != 0u {
                     tint *= rock_layer_tint(i, rock);
                 }
-                albedo += triplanar(i, p, dx, dy, blend) * vec4<f32>(tint, 1.0) * share;
+                albedo += triplanar(i, p, tdx, tdy, blend) * vec4<f32>(tint, 1.0) * share;
                 roughness += roughness_of(i) * share;
                 ground += f32((GROUND_MASK >> i) & 1u) * share;
             }
         }
     } else if map_weight < 1.0 {
         // A vertex without materials renders layer 0, the debug colour.
-        albedo = triplanar(0u, p, dx, dy, blend);
+        albedo = triplanar(0u, p, tdx, tdy, blend);
         roughness = roughness_of(0u);
     }
 
@@ -1144,6 +1289,93 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
         openness = mix(openness, CANOPY_OPENNESS, canopy);
         ground = max(ground, canopy);
     }
+    // BEGIN ground plants (D74)
+    let grass_weight = in.weights0.w + in.weights2.y + in.weights2.z;
+    var plant_lean = 0.0;
+    // Turns the normal to the sides of the grain's plants, so the sun lights them as bodies.
+    var plant_side = vec3<f32>(0.0);
+    if materials.ground_plants.z > 0.0 && grass_weight > 0.0 && map_weight < 1.0 && canopy < 1.0 {
+        let d = length(at.relative_m);
+        let tufts_missing = plants_missing(d, materials.ground_plants.x, materials.ground_plants.y);
+        let shrubs_missing = plants_missing(d, materials.shrubs.x, materials.shrubs.y);
+        if tufts_missing + shrubs_missing > 0.0 {
+            let share = vec3<f32>(in.weights0.w, in.weights2.y, in.weights2.z) / grass_weight;
+            let level = max(dot(n, at.up), 0.05);
+            let slope = sqrt(max(1.0 - level * level, 0.0)) / level;
+            let grows = (1.0 - smoothstep(0.55 * materials.ground_plants.w, materials.ground_plants.w, slope))
+                * (1.0 - canopy) * (1.0 - map_weight) * grass_weight / total;
+            // The tangent of the view from the surface normal: the plants hide more of the ground
+            // the flatter it is seen.
+            let facing = clamp(-dot(n, at.relative_m) / d, 0.02, 1.0);
+            let slant = sqrt(1.0 - facing * facing) / facing;
+            let axis = select(select(2u, 1u, abs(n.y) >= abs(n.z)), 0u, abs(n.x) >= max(abs(n.y), abs(n.z)));
+            let plane_m = plane_uv(at.world_phase_m, axis);
+
+            let tuft_density = dot(share, vec3<f32>(0.85, 0.7, 0.45));
+            let tufts_per_m2 = tuft_density * materials.ground_plants.z;
+            let tufts = PLANT_COVER_MAX * (1.0 - exp(-tufts_per_m2 * (TUFT_COVER.x + TUFT_COVER.y * slant)));
+            var tuft = TUFT_GRASS * share.x + TUFT_DRY * share.y + TUFT_TUNDRA * share.z;
+            tuft *= tuft_tint(moisture, warmth);
+            // The grain stands out of the mean cover while a pixel resolves it.
+            let tuft_detail = 1.0 - smoothstep(0.2, 0.7, tile_footprint_m);
+            var cover = tufts;
+            var flowers = 0.0;
+            var petals = vec3<f32>(0.0);
+            // The meadow factor of the scatter, the temperature from the warmth class.
+            let meadow = smoothstep(0.1, 0.33, warmth) * (1.0 - 0.8 * smoothstep(0.7, 1.0, warmth))
+                * smoothstep(0.3, 0.45, moisture) * (1.0 - smoothstep(0.85, 0.95, moisture)) * (1.0 - share.z);
+            if meadow > 0.0 && tufts_missing > 0.0 {
+                let drift = drift_noise(at.world_phase_m / DRIFT_CELL_M, materials.drift_seed, DRIFT_CELLS);
+                flowers = meadow * smoothstep(0.25, 0.6, drift) * (1.0 - smoothstep(3.0, 12.0, tile_footprint_m));
+                // Broken up by the patches of the meadow, so no drift is an even stain.
+                flowers *= clamp(0.6 + 0.8 * near + 0.4 * m, 0.15, 1.0);
+                if flowers > 0.0 {
+                    petals = petal_colour(drift_noise(at.world_phase_m / DRIFT_COLOUR_CELL_M, ~materials.drift_seed, DRIFT_COLOUR_CELLS));
+                }
+            }
+            var bloom = flowers * DRIFT_TINT;
+            if tuft_detail > 0.0 && tufts_missing > 0.0 {
+                let per_cell = 0.5 * tufts_per_m2 * TUFT_CELL_M * TUFT_CELL_M;
+                let turned_m = vec2<f32>(0.8 * plane_m.x - 0.6 * plane_m.y, 0.6 * plane_m.x + 0.8 * plane_m.y);
+                var grain = plant_grain(plane_m, TUFT_CELL_M, vec2<f32>(0.3, 0.55), per_cell, axis);
+                if grain.w == 0.0 {
+                    grain = plant_grain(turned_m, TUFT_CELL_M, vec2<f32>(0.3, 0.55), per_cell, axis + 8u);
+                    grain = vec4<f32>(0.8 * grain.x + 0.6 * grain.y, 0.8 * grain.y - 0.6 * grain.x, grain.zw);
+                }
+                // Out of the mean cover: the plants themselves whole, the ground between them
+                // partly bare.
+                cover = mix(cover, mix(0.5 * cover, 1.0, grain.w), tuft_detail);
+                tuft *= mix(1.0, 0.8 + 0.4 * grain.z, tuft_detail * grain.w);
+                let flower = grain.w * step(grain.z, flowers * DRIFT_FLOWERS);
+                bloom = mix(bloom, mix(0.4 * bloom, 0.9, flower), tuft_detail);
+                plant_side = plane_vector(grain.xy, axis) * (0.5 * grain.w * tuft_detail * tufts_missing * grows);
+            }
+            let tuft_share = cover * tufts_missing * grows;
+            rgb = mix(rgb, tuft, tuft_share);
+            rgb = mix(rgb, petals, bloom * tufts_missing * grows);
+
+            // Shrubs as the scatter's density without the forest's mantle.
+            let shrub_density = (0.1 + 0.32 * smoothstep(0.2, 0.65, moisture)) * smoothstep(0.0, 0.33, warmth);
+            let shrubs = PLANT_COVER_MAX
+                * (1.0 - exp(-shrub_density * materials.shrubs.z * (SHRUB_COVER.x + SHRUB_COVER.y * slant)));
+            var shrub_cover = shrubs;
+            let shrub_detail = 1.0 - smoothstep(0.5, 2.0, tile_footprint_m);
+            var leaf = SHRUB_LEAF;
+            if shrub_detail > 0.0 && shrubs_missing > 0.0 {
+                let grain = plant_grain(plane_m, SHRUB_CELL_M, vec2<f32>(0.6, 1.2),
+                    shrub_density * materials.shrubs.z * SHRUB_CELL_M * SHRUB_CELL_M, axis + 4u);
+                shrub_cover = mix(shrubs, mix(0.3 * shrubs, 1.0, grain.w), shrub_detail);
+                leaf *= mix(1.0, 0.8 + 0.6 * grain.z, shrub_detail);
+                plant_side = mix(plant_side, 0.8 * plane_vector(grain.xy, axis),
+                    grain.w * shrub_detail * shrubs_missing * grows);
+            }
+            let shrub_share = shrub_cover * shrubs_missing * grows;
+            rgb = mix(rgb, leaf, shrub_share);
+            plant_lean = max(tuft_share, shrub_share);
+            openness = mix(openness, 0.75, plant_lean);
+        }
+    }
+    // END ground plants
     // BEGIN A (M4.8)
     if map_weight > 0.0 {
         let map_albedo = surface_map_albedo(at.up, dx, dy);
@@ -1176,6 +1408,11 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
             let bump = dhdx * (px / lx) + dhdy * (py / ly);
             normal = normalize(n - materials.detail_normal * seen * bump);
         }
+    }
+
+    // Plants seen at a slant show their sides that face the viewer, as the far canopy (D74).
+    if plant_lean > 0.0 {
+        normal = normalize(normal + plant_side - 0.4 * plant_lean * normalize(at.relative_m));
     }
 
     // BEGIN V (M4.8)

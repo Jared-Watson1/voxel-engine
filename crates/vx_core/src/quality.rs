@@ -39,6 +39,14 @@ pub struct QualitySettings {
     pub shadow_map_size: u32,
     /// [`LightingParams::vegetation_range_m`].
     pub vegetation_range_m: f64,
+    /// [`LightingParams::ground_plant_range_m`].
+    pub ground_plant_range_m: f64,
+    /// [`LightingParams::ground_plant_full_m`].
+    pub ground_plant_full_m: f64,
+    /// [`LightingParams::shrub_range_m`].
+    pub shrub_range_m: f64,
+    /// [`LightingParams::shrub_full_m`].
+    pub shrub_full_m: f64,
     /// [`LightingParams::vegetation_shadow_cascades`].
     pub vegetation_shadow_cascades: u32,
     /// [`LightingParams::half_res_ambient`].
@@ -93,6 +101,10 @@ impl QualityPreset {
             shadow_cascades: lighting.shadow_cascades,
             shadow_map_size: lighting.shadow_map_size,
             vegetation_range_m: lighting.vegetation_range_m,
+            ground_plant_range_m: lighting.ground_plant_range_m,
+            ground_plant_full_m: lighting.ground_plant_full_m,
+            shrub_range_m: lighting.shrub_range_m,
+            shrub_full_m: lighting.shrub_full_m,
             vegetation_shadow_cascades: lighting.vegetation_shadow_cascades,
             half_res_ambient: lighting.half_res_ambient,
             ambient_occlusion: lighting.ambient_occlusion,
@@ -106,6 +118,10 @@ impl QualityPreset {
                 shadow_cascades: 2,
                 shadow_map_size: 1024,
                 vegetation_range_m: 300.0,
+                ground_plant_range_m: 120.0,
+                ground_plant_full_m: 15.0,
+                shrub_range_m: 160.0,
+                shrub_full_m: 30.0,
                 vegetation_shadow_cascades: 1,
                 ambient_occlusion: false,
                 bloom_intensity: 0.0,
@@ -117,6 +133,10 @@ impl QualityPreset {
                 lod_radius_chunks: 3.0,
                 shadow_map_size: 1024,
                 vegetation_range_m: 600.0,
+                ground_plant_range_m: 190.0,
+                ground_plant_full_m: 30.0,
+                shrub_range_m: 190.0,
+                shrub_full_m: 60.0,
                 vegetation_shadow_cascades: 1,
                 ..high
             },
@@ -124,6 +144,10 @@ impl QualityPreset {
             Self::Ultra => QualitySettings {
                 lod_radius_chunks: 6.0,
                 vegetation_range_m: 2000.0,
+                ground_plant_range_m: 380.0,
+                ground_plant_full_m: 80.0,
+                shrub_range_m: 380.0,
+                shrub_full_m: 160.0,
                 half_res_ambient: false,
                 ..high
             },
@@ -225,6 +249,10 @@ struct WrittenLighting {
     shadow_cascades: Written,
     shadow_map_size: Written,
     vegetation_range_m: Written,
+    ground_plant_range_m: Written,
+    ground_plant_full_m: Written,
+    shrub_range_m: Written,
+    shrub_full_m: Written,
     vegetation_shadow_cascades: Written,
     half_res_ambient: Written,
     ambient_occlusion: Written,
@@ -277,6 +305,18 @@ impl QualitySettings {
             &mut l.vegetation_range_m,
             self.vegetation_range_m,
         );
+        set(
+            wl.ground_plant_range_m,
+            &mut l.ground_plant_range_m,
+            self.ground_plant_range_m,
+        );
+        set(
+            wl.ground_plant_full_m,
+            &mut l.ground_plant_full_m,
+            self.ground_plant_full_m,
+        );
+        set(wl.shrub_range_m, &mut l.shrub_range_m, self.shrub_range_m);
+        set(wl.shrub_full_m, &mut l.shrub_full_m, self.shrub_full_m);
         set(
             wl.bloom_intensity,
             &mut l.bloom_intensity,
@@ -339,6 +379,10 @@ mod tests {
         assert_eq!(high.shadow_cascades, l.shadow_cascades);
         assert_eq!(high.shadow_map_size, l.shadow_map_size);
         assert_eq!(high.vegetation_range_m, l.vegetation_range_m);
+        assert_eq!(high.ground_plant_range_m, l.ground_plant_range_m);
+        assert_eq!(high.ground_plant_full_m, l.ground_plant_full_m);
+        assert_eq!(high.shrub_range_m, l.shrub_range_m);
+        assert_eq!(high.shrub_full_m, l.shrub_full_m);
         assert_eq!(
             high.vegetation_shadow_cascades,
             l.vegetation_shadow_cascades
@@ -372,6 +416,10 @@ mod tests {
             assert!(lo.shadow_cascades <= hi.shadow_cascades);
             assert!(lo.shadow_map_size <= hi.shadow_map_size);
             assert!(lo.vegetation_range_m <= hi.vegetation_range_m);
+            assert!(lo.ground_plant_range_m <= hi.ground_plant_range_m);
+            assert!(lo.ground_plant_full_m <= hi.ground_plant_full_m);
+            assert!(lo.shrub_range_m <= hi.shrub_range_m);
+            assert!(lo.shrub_full_m <= hi.shrub_full_m);
             assert!(lo.vegetation_shadow_cascades <= hi.vegetation_shadow_cascades);
             assert!(lo.bloom_intensity <= hi.bloom_intensity);
         }
@@ -393,6 +441,10 @@ mod tests {
                 shadow_cascades: l.shadow_cascades,
                 shadow_map_size: l.shadow_map_size,
                 vegetation_range_m: l.vegetation_range_m,
+                ground_plant_range_m: l.ground_plant_range_m,
+                ground_plant_full_m: l.ground_plant_full_m,
+                shrub_range_m: l.shrub_range_m,
+                shrub_full_m: l.shrub_full_m,
                 vegetation_shadow_cascades: l.vegetation_shadow_cascades,
                 half_res_ambient: l.half_res_ambient,
                 ambient_occlusion: l.ambient_occlusion,

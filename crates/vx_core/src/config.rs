@@ -187,12 +187,26 @@ pub struct LightingParams {
     /// per pixel reference (`--full-res-lighting`).
     pub half_res_ambient: bool,
     /// Distance from the camera within which trees are drawn (D59); boulders are drawn to half
-    /// of it, shrubs to 0.15 and ground plants to 0.04 of it, each further limited to the
-    /// distance within which the octree keeps the levels that scatter its layer
-    /// ([`FloraParams::max_levels`]). Beyond, forest ground takes the canopy tint of the terrain
-    /// pass. 0 draws no vegetation. Design default 1,000. Range
-    /// [`LightingParams::VEGETATION_RANGE_M`].
+    /// of it, each further limited to the distance within which the octree keeps the levels that
+    /// scatter its layer ([`FloraParams::max_levels`]). Beyond, forest ground takes the canopy
+    /// tint of the terrain pass. 0 draws no vegetation, ground plants and shrubs included. Design
+    /// default 1,000. Range [`LightingParams::VEGETATION_RANGE_M`].
     pub vegetation_range_m: f64,
+    /// Distance from the camera by which the last grass tufts and flowers have thinned out (D74),
+    /// limited like `vegetation_range_m` to the octree's coverage of their level; the terrain
+    /// pass draws their colour and grain where they thin. Design default 250. Range
+    /// [`LightingParams::GROUND_PLANT_RANGE_M`].
+    pub ground_plant_range_m: f64,
+    /// Distance from the camera within which every grass tuft and flower is drawn; from here
+    /// they thin and the kept ones grow (D74, `vx_core::flora::ground_keep`). Design default 45.
+    /// Range [`LightingParams::GROUND_PLANT_FULL_RANGE_M`].
+    pub ground_plant_full_m: f64,
+    /// As `ground_plant_range_m`, for the shrubs. Design default 250. Range
+    /// [`LightingParams::GROUND_PLANT_RANGE_M`].
+    pub shrub_range_m: f64,
+    /// As `ground_plant_full_m`, for the shrubs. Design default 90. Range
+    /// [`LightingParams::GROUND_PLANT_FULL_RANGE_M`].
+    pub shrub_full_m: f64,
     /// Distance from the camera at which a tree, shrub or boulder model switches from full
     /// detail to its first coarser level (twice the voxel), half of it for grass and flowers
     /// (whose voxel is half); each further level starts at twice the distance of the one
@@ -765,6 +779,10 @@ impl Default for LightingParams {
             detail_normal_strength: 0.5,
             half_res_ambient: true,
             vegetation_range_m: 1000.0,
+            ground_plant_range_m: 250.0,
+            ground_plant_full_m: 45.0,
+            shrub_range_m: 250.0,
+            shrub_full_m: 90.0,
             vegetation_lod_m: 30.0,
             vegetation_shadow_cascades: 2,
             impostor_range_m: 3000.0,
@@ -811,6 +829,10 @@ impl LightingParams {
     pub const DETAIL_NORMAL_RANGE: RangeInclusive<f64> = 0.0..=2.0;
     /// Supported range of `vegetation_range_m`.
     pub const VEGETATION_RANGE_M: RangeInclusive<f64> = 0.0..=5000.0;
+    /// Supported range of `ground_plant_range_m` and `shrub_range_m`.
+    pub const GROUND_PLANT_RANGE_M: RangeInclusive<f64> = 0.0..=1000.0;
+    /// Supported range of `ground_plant_full_m` and `shrub_full_m`.
+    pub const GROUND_PLANT_FULL_RANGE_M: RangeInclusive<f64> = 5.0..=500.0;
     /// Supported range of `vegetation_lod_m`.
     pub const VEGETATION_LOD_RANGE_M: RangeInclusive<f64> = 5.0..=500.0;
     /// Supported range of `impostor_range_m`.
@@ -936,6 +958,30 @@ impl LightingParams {
             self.vegetation_range_m,
             &Self::VEGETATION_RANGE_M,
         )?;
+        for (name, value, range) in [
+            (
+                "lighting.ground_plant_range_m",
+                self.ground_plant_range_m,
+                &Self::GROUND_PLANT_RANGE_M,
+            ),
+            (
+                "lighting.ground_plant_full_m",
+                self.ground_plant_full_m,
+                &Self::GROUND_PLANT_FULL_RANGE_M,
+            ),
+            (
+                "lighting.shrub_range_m",
+                self.shrub_range_m,
+                &Self::GROUND_PLANT_RANGE_M,
+            ),
+            (
+                "lighting.shrub_full_m",
+                self.shrub_full_m,
+                &Self::GROUND_PLANT_FULL_RANGE_M,
+            ),
+        ] {
+            check(name, value, range)?;
+        }
         check(
             "lighting.vegetation_lod_m",
             self.vegetation_lod_m,
@@ -2711,6 +2757,13 @@ mod tests {
         for (field, range) in [
             ("vegetation_range_m", LightingParams::VEGETATION_RANGE_M),
             ("vegetation_lod_m", LightingParams::VEGETATION_LOD_RANGE_M),
+            ("ground_plant_range_m", LightingParams::GROUND_PLANT_RANGE_M),
+            (
+                "ground_plant_full_m",
+                LightingParams::GROUND_PLANT_FULL_RANGE_M,
+            ),
+            ("shrub_range_m", LightingParams::GROUND_PLANT_RANGE_M),
+            ("shrub_full_m", LightingParams::GROUND_PLANT_FULL_RANGE_M),
             ("impostor_range_m", LightingParams::IMPOSTOR_RANGE_M),
             ("impostor_from_m", LightingParams::IMPOSTOR_FROM_RANGE_M),
             ("canopy_relief", LightingParams::CANOPY_RELIEF_RANGE),

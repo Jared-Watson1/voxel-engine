@@ -2,13 +2,16 @@
 //! the draw distances of each layer from the lighting configuration, held within the distance
 //! the octree keeps the levels that scatter the layer.
 
-use vx_core::{FloraParams, LightingParams, WorldConfig};
+use vx_core::flora::ground_drawn_at_most;
+use vx_core::{LightingParams, PlanetParams, WorldConfig};
 use vx_render::{PreparedVegetationModels, VegetationLod, VegetationModel, VegetationParams};
 use vx_worldgen::Flora;
 
-/// Each layer's share of `LightingParams::vegetation_range_m`: trees, boulders, shrubs, ground
-/// plants (the documented fractions).
-const RANGE_SHARES: [f64; 4] = [1.0, 0.5, 0.15, 0.04];
+/// The boulders' share of `LightingParams::vegetation_range_m`.
+const BOULDER_SHARE: f64 = 0.5;
+/// Largest share of the main view's list the ground plants and shrubs may take together with the
+/// whole circle around the camera in view (D74); the rest stays for the trees and boulders.
+const GROUND_LIST_SHARE: f64 = 0.7;
 /// The end of a tree's crossfade from its model to its impostor over its start
 /// (`LightingParams::impostor_from_m`).
 const IMPOSTOR_BAND: f64 = 1.4;
@@ -47,12 +50,29 @@ pub fn coverage_m(config: &WorldConfig, level: u32) -> f64 {
 pub fn params(
     config: &WorldConfig,
     lighting: &LightingParams,
-    flora: &FloraParams,
+    planet: &PlanetParams,
 ) -> VegetationParams {
-    let mut range_m: [f32; 4] = std::array::from_fn(|l| {
-        let wanted = RANGE_SHARES[l] * lighting.vegetation_range_m;
-        wanted.min(coverage_m(config, flora.max_levels[l])) as f32
-    });
+    let flora = &planet.flora;
+    let on = lighting.vegetation_range_m > 0.0;
+    let wanted = [
+        lighting.vegetation_range_m,
+        BOULDER_SHARE * lighting.vegetation_range_m,
+        if on { lighting.shrub_range_m } else { 0.0 },
+        if on {
+            lighting.ground_plant_range_m
+        } else {
+            0.0
+        },
+    ];
+    let mut range_m: [f32; 4] =
+        std::array::from_fn(|l| wanted[l].min(coverage_m(config, flora.max_levels[l])) as f32);
+    let per_m2 =
+        |layer: usize| flora.cover.min(1.0) / (flora.spacing_m[layer] * flora.spacing_m[layer]);
+    let (shrub_full_m, ground_full_m) = full_distances_m(
+        [per_m2(2), per_m2(3)],
+        [lighting.shrub_full_m, lighting.ground_plant_full_m],
+        [f64::from(range_m[2]), f64::from(range_m[3])],
+    );
     // Trees beyond their models are impostors (M4.8 V), to the impostor range within the
     // distance the octree keeps the far trees' levels.
     let far_level = flora.far_tree_level.max(flora.max_levels[0]);
@@ -72,23 +92,48 @@ pub fn params(
         impostor_from_m: lighting.impostor_from_m as f32,
         impostor_to_m: (lighting.impostor_from_m * IMPOSTOR_BAND) as f32,
         canopy_relief: lighting.canopy_relief as f32,
+        shrub_full_m: shrub_full_m as f32,
+        ground_full_m: ground_full_m as f32,
+        shrubs_per_m2: per_m2(2) as f32,
+        ground_per_m2: per_m2(3) as f32,
+        plant_slope: (flora.slope_share * planet.terrain.rock_slope) as f32,
+        drift_seed: vx_worldgen::flower_drift_seed(config.seed),
         ..VegetationParams::default()
     }
+}
+
+/// The distances within which every shrub and every ground plant is drawn, shortened together
+/// until the plants all around the camera fit their share of the visible list: a list that
+/// overflowed would drop whole models, a shorter distance only thins sooner (D74).
+fn full_distances_m(per_m2: [f64; 2], full_m: [f64; 2], range_m: [f64; 2]) -> (f64, f64) {
+    let room = GROUND_LIST_SHARE * f64::from(vx_render::MAIN_REGION);
+    let mut scale = 1.0;
+    let drawn = |scale: f64| -> f64 {
+        (0..2)
+            .map(|k| ground_drawn_at_most(per_m2[k], full_m[k] * scale, range_m[k]))
+            .sum()
+    };
+    while drawn(scale) > room {
+        scale *= 0.8;
+    }
+    (full_m[0] * scale, full_m[1] * scale)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vx_core::FloraParams;
 
     #[test]
     fn ranges_follow_the_shares_within_the_octree_coverage() {
         let config = WorldConfig::default();
         let lighting = LightingParams::default();
-        let flora = FloraParams::default();
+        let flora = PlanetParams::default();
         let p = params(&config, &lighting, &flora);
         // At the defaults: trees as impostors to 3,000 m (level 4 covers 4,096 m), boulders 500
-        // (level 1: 512), shrubs 150 and ground plants 40 (level 0: 256).
-        assert_eq!(p.range_m, [3000.0, 500.0, 150.0, 40.0]);
+        // (level 1: 512), shrubs and ground plants 250 (level 0: 256).
+        assert_eq!(p.range_m, [3000.0, 500.0, 250.0, 250.0]);
+        assert_eq!((p.shrub_full_m, p.ground_full_m), (90.0, 45.0));
         assert!(p.impostors);
         assert_eq!((p.impostor_from_m, p.impostor_to_m), (100.0, 140.0));
         assert_eq!(coverage_m(&config, 2), 1024.0);
@@ -99,15 +144,16 @@ mod tests {
         };
         let p = params(&config, &models_only, &flora);
         assert!(!p.impostors);
-        assert_eq!(p.range_m, [1000.0, 500.0, 150.0, 40.0]);
+        assert_eq!(p.range_m, [1000.0, 500.0, 250.0, 250.0]);
         let lighting = models_only;
         let far = LightingParams {
             vegetation_range_m: *LightingParams::VEGETATION_RANGE_M.end(),
+            ground_plant_range_m: *LightingParams::GROUND_PLANT_RANGE_M.end(),
             ..lighting
         };
         let p = params(&config, &far, &flora);
         assert_eq!(p.range_m[0], 1024.0);
-        assert_eq!(p.range_m[3], 200.0);
+        assert_eq!(p.range_m[3], 256.0);
         let none = LightingParams {
             vegetation_range_m: 0.0,
             ..lighting
@@ -123,6 +169,54 @@ mod tests {
             ..config
         };
         assert!(params(&tight, &lighting, &flora).range_m[0] < 1000.0);
+    }
+
+    /// At both ends of every range the ground plants fit the list the cull writes (D74).
+    #[test]
+    fn the_ground_plants_never_overflow_the_visible_list() {
+        let room = f64::from(vx_render::MAIN_REGION);
+        for quality in vx_core::QualityPreset::ALL {
+            let s = quality.settings();
+            for spacing in [
+                FloraParams::SPACING_RANGES_M.map(|r| *r.start()),
+                FloraParams::default().spacing_m,
+                FloraParams::SPACING_RANGES_M.map(|r| *r.end()),
+            ] {
+                for full in [
+                    *LightingParams::GROUND_PLANT_FULL_RANGE_M.start(),
+                    s.ground_plant_full_m,
+                    *LightingParams::GROUND_PLANT_FULL_RANGE_M.end(),
+                ] {
+                    let config = WorldConfig {
+                        lod_radius_chunks: *WorldConfig::LOD_RADIUS_RANGE_CHUNKS.end(),
+                        ..WorldConfig::default()
+                    };
+                    let lighting = LightingParams {
+                        ground_plant_range_m: *LightingParams::GROUND_PLANT_RANGE_M.end(),
+                        ground_plant_full_m: full,
+                        shrub_range_m: *LightingParams::GROUND_PLANT_RANGE_M.end(),
+                        shrub_full_m: full,
+                        ..LightingParams::default()
+                    };
+                    let mut planet = PlanetParams::default();
+                    planet.flora.spacing_m = spacing;
+                    planet.flora.cover = *FloraParams::COVER_RANGE.end();
+                    let p = params(&config, &lighting, &planet);
+                    let drawn: f64 = [
+                        (p.shrubs_per_m2, p.shrub_full_m, p.range_m[2]),
+                        (p.ground_per_m2, p.ground_full_m, p.range_m[3]),
+                    ]
+                    .iter()
+                    .map(|&(n, f, r)| ground_drawn_at_most(n.into(), f.into(), r.into()))
+                    .sum();
+                    assert!(
+                        drawn <= 0.71 * room,
+                        "{quality} {spacing:?} {full}: {drawn}"
+                    );
+                    assert!(p.ground_full_m > 0.0);
+                }
+            }
+        }
     }
 
     #[test]

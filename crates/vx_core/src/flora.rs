@@ -222,6 +222,88 @@ pub fn far_tree_keep(distance_m: f64, from_m: f64, keep_min: f64) -> f64 {
     }
 }
 
+/// Share of a ground plant's or shrub's draw distance from which the thinning also falls to zero,
+/// so the last plants go one by one (D74, [`ground_keep`]).
+pub const GROUND_KEEP_END: f64 = 0.55;
+/// Largest growth of a thinned ground plant or shrub (D74): beyond it the terrain pass draws the
+/// cover the drawn plants lack ([`ground_cover_drawn`]).
+pub const GROUND_GROWTH_MAX: f64 = 1.5;
+
+/// Share of the ground plants or shrubs kept at `distance_m` from the camera (D74): 1 up to
+/// `full_m`, then `full_m` over the distance, falling to 0 at `range_m`. Mirrored by
+/// `ground_keep` in `vegetation_cull.wgsl` and `terrain.wgsl`.
+pub fn ground_keep(distance_m: f64, full_m: f64, range_m: f64) -> f64 {
+    if distance_m >= range_m {
+        return 0.0;
+    }
+    let from = GROUND_KEEP_END * range_m;
+    let t = ((distance_m - from) / (range_m - from)).clamp(0.0, 1.0);
+    (full_m / distance_m.max(full_m)) * (1.0 - t * t * (3.0 - 2.0 * t))
+}
+
+/// Share of the plants' cover the kept ones still draw at a kept share of `keep`, grown by up to
+/// [`GROUND_GROWTH_MAX`]; the terrain pass draws the rest.
+pub fn ground_cover_drawn(keep: f64) -> f64 {
+    (keep * GROUND_GROWTH_MAX * GROUND_GROWTH_MAX).min(1.0)
+}
+
+/// Mean number of ground plants or shrubs drawn within `range_m` all around the camera on level
+/// ground with `per_m2` of them on each square metre, for the bound of the visible list (D74).
+pub fn ground_drawn_at_most(per_m2: f64, full_m: f64, range_m: f64) -> f64 {
+    const STEPS: u32 = 256;
+    let step = range_m / f64::from(STEPS);
+    (0..STEPS)
+        .map(|i| {
+            let d = (f64::from(i) + 0.5) * step;
+            std::f64::consts::TAU * d * step * per_m2 * ground_keep(d, full_m, range_m)
+        })
+        .sum()
+}
+
+/// Period in metres of the flower drifts' noise on every axis: the terrain pass knows a pixel's
+/// place modulo this (`vx_render::VARIATION_PERIOD_M`), so scatter and shader see the same drifts.
+pub const DRIFT_PERIOD_M: f64 = 30_000.0;
+/// Cell of the noise that places the flower drifts (D74).
+pub const DRIFT_CELL_M: f64 = 12.0;
+/// Cell of the noise that picks a drift's colour.
+pub const DRIFT_COLOUR_CELL_M: f64 = 40.0;
+/// Values of the colour noise between the four petal colours, about a quarter of the ground each.
+pub const DRIFT_COLOUR_STEPS: [f64; 3] = [-0.22, 0.0, 0.22];
+
+/// Smooth value noise in -1 to 1 at body fixed `p` metres with lattice cells of `cell_m` (a whole
+/// number per [`DRIFT_PERIOD_M`]), in the 32 bit hash of `terrain.wgsl`, which mirrors it as
+/// `drift_noise`.
+pub fn drift_noise(seed: u32, p: [f64; 3], cell_m: f64) -> f64 {
+    let cells = (DRIFT_PERIOD_M / cell_m).round() as i64;
+    let at = p.map(|v| v.rem_euclid(DRIFT_PERIOD_M) / cell_m);
+    let base = at.map(f64::floor);
+    let u: [f64; 3] = std::array::from_fn(|a| {
+        let f = at[a] - base[a];
+        f * f * (3.0 - 2.0 * f)
+    });
+    let corner = |dx: i64, dy: i64, dz: i64| {
+        let c = [dx, dy, dz];
+        let i: [u32; 3] = std::array::from_fn(|a| (base[a] as i64 + c[a]).rem_euclid(cells) as u32);
+        let mut h = i[0].wrapping_mul(0x8da6_b343)
+            ^ i[1].wrapping_mul(0xd816_3841)
+            ^ i[2].wrapping_mul(0xcb1a_b31f)
+            ^ seed;
+        h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+        h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
+        h ^= h >> 16;
+        f64::from(h >> 8) / 8_388_608.0 - 1.0
+    };
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    let plane = |dz: i64| {
+        lerp(
+            lerp(corner(0, 0, dz), corner(1, 0, dz), u[0]),
+            lerp(corner(0, 1, dz), corner(1, 1, dz), u[0]),
+            u[1],
+        )
+    };
+    lerp(plane(0), plane(1), u[2])
+}
+
 /// Distance from the camera within which every point lies in a drawn chunk of `level` or finer:
 /// a node of the next level splits within `lod_radius_chunks` of its own extent (D20).
 pub fn level_coverage_m(lod_radius_chunks: f64, voxel_m: f64, level: u32) -> f64 {
@@ -287,6 +369,48 @@ mod tests {
                 assert!(far_tree_keep(d, 300.0, 0.25) <= keep[level as usize] + 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn ground_plants_thin_to_nothing_without_a_step() {
+        for (full, range) in [(5.0, 100.0), (45.0, 250.0), (90.0, 250.0), (500.0, 120.0)] {
+            assert_eq!(ground_keep(0.0, full, range), 1.0);
+            assert_eq!(ground_keep(range, full, range), 0.0);
+            assert_eq!(ground_keep(range * 2.0, full, range), 0.0);
+            let mut last = 1.0;
+            for i in 1..=1000 {
+                let k = ground_keep(range * f64::from(i) / 1000.0, full, range);
+                assert!(k <= last + 1e-12 && last - k < 0.02, "{full} {range} {i}");
+                last = k;
+            }
+        }
+        assert_eq!(ground_keep(10.0, 40.0, 0.0), 0.0);
+        assert_eq!(ground_cover_drawn(1.0), 1.0);
+        assert_eq!(ground_cover_drawn(0.0), 0.0);
+        // Everything within the full distance: the disc's area.
+        let all = ground_drawn_at_most(1.0, 500.0, 100.0);
+        assert!(all < std::f64::consts::PI * 1.0e4 && all > 0.4 * std::f64::consts::PI * 1.0e4);
+        assert!(ground_drawn_at_most(1.0, 20.0, 100.0) < all);
+    }
+
+    #[test]
+    fn the_drift_noise_repeats_over_its_period_and_splits_the_colours_evenly() {
+        let mut bands = [0u32; 4];
+        for i in 0..20_000 {
+            let p = [f64::from(i) * 17.3, f64::from(i) * 5.1 - 9000.0, 333.0];
+            let v = drift_noise(7, p, DRIFT_COLOUR_CELL_M);
+            assert!((-1.0..=1.0).contains(&v));
+            let q = [p[0] + DRIFT_PERIOD_M, p[1] - DRIFT_PERIOD_M, p[2]];
+            assert!((v - drift_noise(7, q, DRIFT_COLOUR_CELL_M)).abs() < 1e-6);
+            bands[DRIFT_COLOUR_STEPS.iter().filter(|&&s| v > s).count()] += 1;
+        }
+        for b in bands {
+            assert!((3_000..7_500).contains(&b), "{bands:?}");
+        }
+        assert_ne!(
+            drift_noise(7, [5.0; 3], DRIFT_CELL_M),
+            drift_noise(8, [5.0; 3], DRIFT_CELL_M)
+        );
     }
 
     #[test]

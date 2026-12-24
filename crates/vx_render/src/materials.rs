@@ -27,9 +27,26 @@ pub(crate) struct MaterialUniform {
     /// is full: where the trees thin out and where they end.
     pub canopy_from_m: f32,
     pub canopy_full_m: f32,
+    /// The shrubs' and the ground plants' look on the terrain (D74).
+    pub plants: PlantLook,
 }
 
-const _: () = assert!(size_of::<MaterialUniform>() == 80);
+const _: () = assert!(size_of::<MaterialUniform>() == 128);
+
+/// Matches the plant fields of `struct Materials` in `terrain.wgsl` (D74): what the terrain pass
+/// draws of the shrubs and ground plants where the drawn ones thin out. All 0 draws nothing.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
+pub(crate) struct PlantLook {
+    /// x: distance within which every ground plant is drawn. y: their range. z: candidates per
+    /// square metre. w: slope at which plants stop growing.
+    pub ground: [f32; 4],
+    /// The same for the shrubs; w: 0.
+    pub shrub: [f32; 4],
+    /// Seed of the flower drifts.
+    pub drift_seed: u32,
+    pub pad: [u32; 3],
+}
 const _: () = assert!(TERRAIN_MATERIAL_IDS <= 16);
 
 impl MaterialUniform {
@@ -45,6 +62,7 @@ impl MaterialUniform {
             detail_normal: 0.0,
             canopy_from_m: CANOPY_OFF_M,
             canopy_full_m: 2.0 * CANOPY_OFF_M,
+            plants: PlantLook::default(),
         }
     }
 }
@@ -477,6 +495,7 @@ impl MaterialArray {
             detail_normal: self.data.detail_normal,
             canopy_from_m: self.data.canopy_from_m,
             canopy_full_m: self.data.canopy_full_m,
+            plants: self.data.plants,
             ..MaterialUniform::new(&textures.roughness)
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
@@ -509,6 +528,12 @@ impl MaterialArray {
     pub(crate) fn set_canopy_fade(&mut self, queue: &wgpu::Queue, from_m: f32, full_m: f32) {
         self.data.canopy_from_m = from_m.max(0.0);
         self.data.canopy_full_m = full_m.max(self.data.canopy_from_m + 1.0);
+        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
+    }
+
+    /// Sets the look of the shrubs and ground plants beyond the drawn ones (D74).
+    pub(crate) fn set_plant_look(&mut self, queue: &wgpu::Queue, look: PlantLook) {
+        self.data.plants = look;
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&self.data));
     }
 
@@ -1082,6 +1107,12 @@ mod tests {
                 std::mem::offset_of!(MaterialUniform, detail_normal) as u32,
                 std::mem::offset_of!(MaterialUniform, canopy_from_m) as u32,
                 std::mem::offset_of!(MaterialUniform, canopy_full_m) as u32,
+                (std::mem::offset_of!(MaterialUniform, plants)
+                    + std::mem::offset_of!(PlantLook, ground)) as u32,
+                (std::mem::offset_of!(MaterialUniform, plants)
+                    + std::mem::offset_of!(PlantLook, shrub)) as u32,
+                (std::mem::offset_of!(MaterialUniform, plants)
+                    + std::mem::offset_of!(PlantLook, drift_seed)) as u32,
             ]
         );
         let uniform = MaterialUniform::new(&[0.8, 0.9, 0.85, 0.7, 0.55, 0.15]);

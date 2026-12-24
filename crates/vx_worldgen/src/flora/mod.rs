@@ -82,7 +82,7 @@ pub struct Flora {
     models: Vec<FloraModel>,
     /// Index of the first model of each species.
     first: [u8; Species::COUNT],
-    clump_seed: u64,
+    drift_seed: u32,
     /// Share of the trees each level's chunks scatter (`vx_core::flora::level_keep`).
     level_keep: [f64; MAX_SCATTER_LEVEL + 1],
 }
@@ -123,7 +123,7 @@ impl Flora {
             params: *params,
             models,
             first,
-            clump_seed: derive_seed64(seed, STREAM_FLORA ^ 0xC1),
+            drift_seed: flower_drift_seed(seed),
             level_keep: level_keep(params, config.lod_radius_chunks, config.voxel_size_m),
         }
     }
@@ -159,8 +159,8 @@ impl Flora {
         self.first[species as usize] + (kind * variants + variant.min(variants - 1)) as u8
     }
 
-    pub(crate) fn clump_seed(&self) -> u64 {
-        self.clump_seed
+    pub(crate) fn drift_seed(&self) -> u32 {
+        self.drift_seed
     }
 
     /// The instances of `chunk` (its samples at its level with the edits applied; base voxel
@@ -241,6 +241,12 @@ impl Flora {
             altitude_m: site.altitude_m,
         }
     }
+}
+
+/// Seed of the flower drifts' noise ([`vx_core::flora::drift_noise`]) in the world of `seed`, for
+/// the scatter and the terrain pass (D74).
+pub fn flower_drift_seed(seed: u64) -> u32 {
+    derive_seed64(seed, STREAM_FLORA ^ 0xC1) as u32
 }
 
 fn model(
