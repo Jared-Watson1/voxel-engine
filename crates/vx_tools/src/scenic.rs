@@ -9,17 +9,18 @@ use std::sync::Arc;
 
 use glam::DVec3;
 use vx_core::PlanetParams;
-use vx_worldgen::{AtlasProgress, Flora, FloraSite, PlanetAtlas, PlanetSampler, Species};
+use vx_worldgen::{AtlasProgress, Flora, FloraSite, LakeType, PlanetAtlas, PlanetSampler, Species};
 
 const USAGE: &str = "\
 USAGE: vx_tools scenic [--planet <name>] [--radius-km <km>] [--seed <n>] [--cells <n>]
-                       [--count <n>] [--shore] [--flora] [--confluences] [--falls]
+                       [--count <n>] [--shore] [--lakes] [--flora] [--confluences] [--falls]
                        [--latitude <deg> --longitude <deg>]
                        [--placeholder] [--atlas-dir <dir>]
 
 Prints the best river valley viewpoints (a wide river with the highest ground within 15 km) as
 game flags: the camera stands on the valley side facing the river. --shore lists coast
-viewpoints facing the sea. --flora lists places by their vegetation (D59): broadleaf and
+viewpoints facing the sea. --lakes lists the largest lakes of every type (D56), each from its
+shore and from the air. --flora lists places by their vegetation (D59): broadleaf and
 conifer forest, the conifers at the tree line, grassland and dry land. --confluences lists
 places where a river joins another, --falls the steepest reaches (D52), both as a view from
 300 m up looking down at the place. With a start position,
@@ -44,6 +45,7 @@ struct Options {
     count: usize,
     start: Option<(f64, f64)>,
     shore: bool,
+    lakes: bool,
     flora: bool,
     confluences: bool,
     falls: bool,
@@ -60,6 +62,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         count: 8,
         start: None,
         shore: false,
+        lakes: false,
         flora: false,
         confluences: false,
         falls: false,
@@ -78,6 +81,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             }
             "--shore" => {
                 options.shore = true;
+                continue;
+            }
+            "--lakes" => {
+                options.lakes = true;
                 continue;
             }
             "--confluences" => {
@@ -164,6 +171,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         confluences(&atlas, radius_m, options.count);
     } else if options.falls {
         falls(&atlas, radius_m, options.count);
+    } else if options.lakes {
+        let sampler = PlanetSampler::new(options.seed, &planet, 1.0, Arc::new(atlas));
+        lakes(&sampler, radius_m, options.count);
     } else if options.shore {
         let sampler = PlanetSampler::new(options.seed, &planet, 1.0, Arc::new(atlas));
         shores(&sampler, radius_m, options.count);
@@ -308,6 +318,63 @@ fn shores(sampler: &PlanetSampler, radius_m: f64, count: usize) {
         shown += 1;
         if shown >= count {
             break;
+        }
+    }
+}
+
+/// Farthest shore a lake viewpoint looks for, and its step, metres.
+const LAKE_REACH_M: f64 = 40_000.0;
+const LAKE_STEP_M: f64 = 25.0;
+
+/// The largest lakes of every type (D56): the atlas temperature, the depth of the atlas bed under
+/// the level, and two sets of game flags, standing on the shore across the longest stretch of water
+/// from the lake's deepest node and from the air over that shore.
+fn lakes(sampler: &PlanetSampler, radius_m: f64, count: usize) {
+    let atlas = sampler.atlas();
+    let table = atlas.lake_table();
+    let mut deepest = vec![(f64::MIN, DVec3::Y); table.len()];
+    atlas.for_each_lake_node(|lake, dir| {
+        let depth = f64::from(table[lake as usize].level_m) - atlas.elevation_m(dir);
+        if depth > deepest[lake as usize].0 {
+            deepest[lake as usize] = (depth, dir);
+        }
+    });
+    for kind in LakeType::ALL {
+        let mut ids: Vec<usize> = (0..table.len())
+            .filter(|&id| table[id].kind == kind)
+            .collect();
+        ids.sort_by(|&a, &b| table[b].area_m2.total_cmp(&table[a].area_m2));
+        println!("{} ({}):", kind.name(), ids.len());
+        for &id in ids.iter().take(count) {
+            let level = f64::from(table[id].level_m);
+            let (depth, centre) = deepest[id];
+            let (east, north) = tangent_axes(centre);
+            let mut best: Option<(f64, DVec3)> = None;
+            for k in 0..16 {
+                let a = f64::from(k) / 16.0 * std::f64::consts::TAU;
+                let side = east * a.cos() + north * a.sin();
+                let mut m = 0.0;
+                while m < LAKE_REACH_M {
+                    let d = (centre + side * (m / radius_m)).normalize();
+                    if sampler.height_m(d) > level + 1.0 {
+                        break;
+                    }
+                    m += LAKE_STEP_M;
+                }
+                if m < LAKE_REACH_M && best.is_none_or(|b| m > b.0) {
+                    let stand = centre + side * ((m + LAKE_STEP_M) / radius_m);
+                    best = Some((m, stand.normalize()));
+                }
+            }
+            let (across, stand) = best.unwrap_or((0.0, centre));
+            let (lat, lon) = lat_lon(stand);
+            println!(
+                "  --latitude {lat:.4} --longitude {lon:.4} --heading {:.0}   {:.1} km^2 at {level:.0} m, {depth:.0} m deep, {:.1} C, water for {:.1} km",
+                heading_deg(stand, centre),
+                f64::from(table[id].area_m2) / 1.0e6,
+                atlas.sample(centre).temperature_c,
+                across / 1.0e3,
+            );
         }
     }
 }

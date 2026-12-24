@@ -28,14 +28,17 @@
 
 use std::collections::VecDeque;
 
+use glam::DVec3;
 use vx_core::PlanetParams;
 
 use super::drainage::{LAKE_MIN_DEPTH_M, LAKE_MIN_VERTICES, Surface};
 use super::erosion::assemble;
 use super::graph::{NONE, RadixHeap, SphereGraph, order_key};
 use super::hydrology::SECONDS_PER_YEAR;
+use super::plates::fbm4;
 use crate::hydro::LakeType;
 use crate::landmark::{Landmark, LandmarkKind, glacial, volcano};
+use crate::simplex::LANES;
 
 /// Open water evaporation in metres a year: `a + b T`, clamped.
 const EVAPORATION_M: (f64, f64) = (0.3, 0.05);
@@ -53,12 +56,22 @@ const MIN_DEPTH_M: f64 = 2.0;
 /// Fewest vertices of a lake whose own area against height curve is used.
 const RESOLVED_VERTICES: usize = 8;
 
+/// Heights this close belong to one level floor, metres.
+const LEVEL_FLOOR_M: f64 = 0.5;
+/// The outline of a salt flat on a level floor: periods of the noise over the floor's half width,
+/// its share of the distance from the centre and its seed (the place makes each floor differ).
+const LOBES: f64 = 2.5;
+const LOBE_SHARE: f64 = 0.8;
+const LOBE_SEED: i32 = 0x5A17;
+
 /// Annual mean temperature today up to which a valley held a glacier at the last glacial maximum:
 /// the middle of the range of the glacial landmarks' termini.
 const GLACIATED_C: f64 =
     glacial::LGM_COOLING_C + 0.5 * (glacial::TERMINUS_C.0 + glacial::TERMINUS_C.1);
 /// Mean height of the ground one vertex from the shore above a lake between valley walls, metres.
-const WALLS_M: f64 = 60.0;
+/// At 512 cells it is 9 m for half the cold lakes of the default planet and over 30 m for one in
+/// thirty (scoured lowland); on the light, old preset it is 36 m for half and 110 m for a tenth.
+const WALLS_M: f64 = 40.0;
 /// A finger lake covers at most this share of the square of its length (a rectangle of 1 to 3),
 /// on at least this many vertices.
 const FINGER_SHARE: f64 = 0.33;
@@ -670,7 +683,10 @@ fn solve(
                 .take_while(|&&v| h[v as usize] < node.level_m)
                 .count();
             if wet < LAKE_MIN_VERTICES || node.lake_area_m2 < playa_share * node.area_m2 {
-                return playa(graph, h, &vertices, lake.seepage_m, playa_share);
+                // On a level floor the water spreads into a film that dries out every year: the
+                // flat reaches as far as it does.
+                let spread = (node.lake_area_m2 / node.area_m2).max(playa_share);
+                return playa(graph, h, &vertices, lake.seepage_m, spread);
             }
             Pool {
                 lake: Lake {
@@ -688,24 +704,68 @@ fn solve(
 }
 
 /// The salt flat on the lowest `share` of a dry basin's `vertices` (sorted by height), at least
-/// as many as a lake has, level with the highest of them: what the last lake left behind.
+/// as many as a lake has, level with the highest of them: what the last lake left behind. Where
+/// the flat ends on a level floor, a crater's, the heights do not say which part of it: the flat
+/// is then a lobed patch around the floor's centre ([`floor_order`]).
 fn playa(graph: &SphereGraph, h: &[f64], vertices: &[u32], seepage_m: f64, share: f64) -> Pool {
     let total: f64 = vertices.iter().map(|&v| graph.area_m2[v as usize]).sum();
-    let mut area = 0.0;
-    let mut n = 0;
-    while n < vertices.len() && (n < LAKE_MIN_VERTICES || area < share * total) {
-        area += graph.area_m2[vertices[n] as usize];
-        n += 1;
+    let take = |vertices: &[u32]| {
+        let mut area = 0.0;
+        let mut n = 0;
+        while n < vertices.len() && (n < LAKE_MIN_VERTICES || area < share * total) {
+            area += graph.area_m2[vertices[n] as usize];
+            n += 1;
+        }
+        (n, area)
+    };
+    let (n, _) = take(vertices);
+    let level_m = h[vertices[n - 1] as usize];
+    let from = vertices.partition_point(|&v| h[v as usize] < level_m - LEVEL_FLOOR_M);
+    let to = vertices.partition_point(|&v| h[v as usize] <= level_m + LEVEL_FLOOR_M);
+    let mut vertices = vertices.to_vec();
+    if to > n {
+        floor_order(graph, &mut vertices[from..to]);
     }
+    let (n, area) = take(&vertices);
+    vertices.truncate(n);
+    let level_m = vertices
+        .iter()
+        .map(|&v| h[v as usize])
+        .fold(f64::MIN, f64::max);
+    // The rest of the solve takes the first vertex for the bottom.
+    vertices.sort_unstable_by(|&a, &b| h[a as usize].total_cmp(&h[b as usize]).then(a.cmp(&b)));
     Pool {
         lake: Lake {
-            level_m: h[vertices[n - 1] as usize],
+            level_m,
             area_m2: area,
             kind: LakeType::Playa,
             seepage_m,
         },
-        vertices: vertices[..n].to_vec(),
+        vertices,
         closed: true,
+    }
+}
+
+/// Sorts the vertices of a level floor by their distance from its centre, the distance stretched
+/// by a smooth noise a few times around the floor, so what is cut off it has a lobed outline.
+fn floor_order(graph: &SphereGraph, floor: &mut [u32]) {
+    let sum: DVec3 = floor.iter().map(|&v| graph.dirs[v as usize]).sum();
+    let centre = sum.normalize_or(DVec3::Y);
+    let extent = floor
+        .iter()
+        .map(|&v| (graph.dirs[v as usize] - centre).length())
+        .fold(1.0e-9, f64::max);
+    let mut keyed: Vec<(f64, u32)> = Vec::with_capacity(floor.len());
+    for group in floor.chunks(LANES) {
+        let dirs = std::array::from_fn(|l| graph.dirs[group[l.min(group.len() - 1)] as usize]);
+        let noise = fbm4(LOBE_SEED, &dirs, LOBES / extent, 3);
+        for (l, &v) in group.iter().enumerate() {
+            keyed.push(((dirs[l] - centre).length() * (1.0 + LOBE_SHARE * noise[l]), v));
+        }
+    }
+    keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    for (slot, (_, v)) in floor.iter_mut().zip(keyed) {
+        *slot = v;
     }
 }
 
@@ -950,6 +1010,62 @@ mod tests {
         assert!(seen.contains(&(1, LakeType::Terminal)));
     }
 
+    /// On a crater's level floor the heights do not order the vertices: a dry floor's salt flat is
+    /// one patch around the centre, not a slice cut by the vertex index, and no water level ends
+    /// inside the level part.
+    #[test]
+    fn a_level_floor_is_not_cut_by_the_vertex_index() {
+        let p = planet(|a| a.cells_per_face = 128);
+        let graph = SphereGraph::new(128, p.radius_m(), 3, 3);
+        let centre = DVec3::new(0.3, 1.0, 0.2).normalize();
+        let floor_m = 100.0;
+        let mut kinds = Vec::new();
+        for rain_m in [0.005, 0.05, 0.2, 0.5, 0.7, 0.9, 1.1, 1.3] {
+            let h: Vec<f64> = graph
+                .dirs
+                .iter()
+                .map(|&d| {
+                    let r = (d - centre).length() / 0.15;
+                    if r < 1.0 {
+                        floor_m
+                    } else if r < 1.4 {
+                        floor_m + 2000.0 * (r - 1.0)
+                    } else {
+                        (900.0 - 1400.0 * (d - centre).length()).max(-500.0)
+                    }
+                })
+                .collect();
+            let mut s = drain(&graph, h, 3);
+            let rain = vec![rain_m; graph.len()];
+            let warmth = vec![25.0; graph.len()];
+            let climate = Climate {
+                precipitation_m: &rain,
+                temperature_c: &warmth,
+                params: &p,
+            };
+            balance(&graph, &mut s, &climate, &[]);
+            assert_eq!(s.lakes.len(), 1, "{rain_m}");
+            kinds.push(s.lakes[0].kind);
+            let on: Vec<DVec3> = (0..graph.len())
+                .filter(|&v| s.lake[v] == 0)
+                .map(|v| graph.dirs[v])
+                .collect();
+            let whole = (0..graph.len())
+                .filter(|&v| (graph.dirs[v] - centre).length() < 0.15)
+                .count();
+            if s.lakes[0].kind == LakeType::Playa {
+                assert!(on.len() <= whole + 1);
+                let mean: DVec3 = on.iter().sum::<DVec3>() / on.len() as f64;
+                let off = (mean.normalize() - centre).length() / 0.15;
+                assert!(off < 0.2, "{rain_m}: the flat lies {off} off the centre");
+            } else {
+                assert!(on.len() >= whole, "{rain_m}: {} of {whole}", on.len());
+            }
+        }
+        assert_eq!(kinds[0], LakeType::Playa);
+        assert!(kinds.contains(&LakeType::Terminal), "{kinds:?}");
+    }
+
     /// The same small basin between walls: a tarn in the cold, a flood basin in the warmth or
     /// between low banks, a finger lake when it is long.
     #[test]
@@ -994,7 +1110,7 @@ mod tests {
         assert_eq!(kind(0.2, 1500.0, 0.0), LakeType::Finger);
         assert_eq!(kind(0.02, 1500.0, 0.0), LakeType::Tarn);
         assert_eq!(kind(0.2, 1500.0, 15.0), LakeType::FloodBasin);
-        assert_eq!(kind(0.2, 80.0, 0.0), LakeType::FloodBasin);
+        assert_eq!(kind(0.2, 50.0, 0.0), LakeType::FloodBasin);
     }
 
     /// The parameters at both ends of their ranges: no evaporation fills every basin, much of it
