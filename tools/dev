@@ -537,7 +537,10 @@ def cmd_bench(o):
     lines = [line for line in text.splitlines() if line.startswith("BENCH")]
     print("\n".join(lines) if lines else text[-2000:])
     say(f"log {log}")
-    if code:
+    if code and lines:
+        # On Wayland the clipboard thread of the window library can crash at exit.
+        say(f"the game measured, then exited with {code}")
+    elif code:
         raise Failed(f"the game exited with {code}")
 
 
