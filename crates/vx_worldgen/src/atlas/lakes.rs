@@ -35,7 +35,7 @@ use super::erosion::assemble;
 use super::graph::{NONE, RadixHeap, SphereGraph, order_key};
 use super::hydrology::SECONDS_PER_YEAR;
 use crate::hydro::LakeType;
-use crate::landmark::{Landmark, LandmarkKind, volcano};
+use crate::landmark::{Landmark, LandmarkKind, glacial, volcano};
 
 /// Open water evaporation in metres a year: `a + b T`, clamped.
 const EVAPORATION_M: (f64, f64) = (0.3, 0.05);
@@ -52,6 +52,19 @@ const FOOTPRINT_SHARE: f64 = 0.8;
 const MIN_DEPTH_M: f64 = 2.0;
 /// Fewest vertices of a lake whose own area against height curve is used.
 const RESOLVED_VERTICES: usize = 8;
+
+/// Annual mean temperature today up to which a valley held a glacier at the last glacial maximum:
+/// the middle of the range of the glacial landmarks' termini.
+const GLACIATED_C: f64 =
+    glacial::LGM_COOLING_C + 0.5 * (glacial::TERMINUS_C.0 + glacial::TERMINUS_C.1);
+/// Mean height of the ground one vertex from the shore above a lake between valley walls, metres.
+const WALLS_M: f64 = 60.0;
+/// A finger lake covers at most this share of the square of its length (a rectangle of 1 to 3),
+/// on at least this many vertices.
+const FINGER_SHARE: f64 = 0.33;
+const FINGER_VERTICES: usize = 4;
+/// Most vertices of a tarn: about 15 km^2 at the default spacing.
+const TARN_VERTICES: usize = 4;
 
 /// What the balance knows of one lake, by lake id.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -522,6 +535,63 @@ pub(crate) fn balance(
     }
     drop(water);
     rebuild(graph, surface, &members, closed);
+    settle_types(graph, surface, climate);
+}
+
+/// The types that follow from a lake's setting (D56) over those of the balance: a playa stays
+/// one, then a lake in a crater or caldera, then, where glaciers reached and walls stand around
+/// the shore, a long narrow lake (finger) or a small one (tarn).
+fn settle_types(graph: &SphereGraph, surface: &mut Surface, climate: &Climate<'_>) {
+    let mut members: Vec<Vec<u32>> = vec![Vec::new(); surface.lakes.len()];
+    for (v, &l) in surface.lake.iter().enumerate() {
+        if l != NONE {
+            members[l as usize].push(v as u32);
+        }
+    }
+    for (l, m) in members.iter().enumerate() {
+        let lake = &mut surface.lakes[l];
+        if lake.kind == LakeType::Playa {
+            continue;
+        }
+        if lake.seepage_m > 0.0 {
+            lake.kind = LakeType::Crater;
+            continue;
+        }
+        let warmth: f64 = m
+            .iter()
+            .map(|&v| f64::from(climate.temperature_c[v as usize]))
+            .sum();
+        if warmth > GLACIATED_C * m.len() as f64 {
+            continue;
+        }
+        let (mut rise, mut shore) = (0.0, 0u32);
+        for &v in m {
+            for &u in graph.neighbours_of(v as usize).0 {
+                if surface.lake[u as usize] != l as u32 {
+                    rise += surface.elevation[u as usize] - lake.level_m;
+                    shore += 1;
+                }
+            }
+        }
+        if rise < WALLS_M * f64::from(shore) {
+            continue;
+        }
+        // The length: from the vertex farthest from the first one to the farthest from that.
+        let farthest = |from: u32| {
+            let d = graph.dirs[from as usize];
+            m.iter()
+                .map(|&v| ((graph.dirs[v as usize] - d).length(), v))
+                .fold((0.0, from), |a, b| if b.0 > a.0 { b } else { a })
+        };
+        let area: f64 = m.iter().map(|&v| graph.area_m2[v as usize]).sum();
+        let spacing_m = (area / m.len() as f64).sqrt();
+        let length_m = farthest(farthest(m[0]).1).0 * graph.radius_m + spacing_m;
+        if m.len() >= FINGER_VERTICES && area <= FINGER_SHARE * length_m * length_m {
+            lake.kind = LakeType::Finger;
+        } else if m.len() <= TARN_VERTICES {
+            lake.kind = LakeType::Tarn;
+        }
+    }
 }
 
 /// The balance of one lake: what it passes on and, when it does not spill, the pools it leaves.
@@ -878,6 +948,53 @@ mod tests {
         assert_eq!(*seen.last().unwrap(), (1, LakeType::FloodBasin));
         assert!(seen.contains(&(2, LakeType::Terminal)));
         assert!(seen.contains(&(1, LakeType::Terminal)));
+    }
+
+    /// The same small basin between walls: a tarn in the cold, a flood basin in the warmth or
+    /// between low banks, a finger lake when it is long.
+    #[test]
+    fn the_setting_names_the_lake() {
+        let p = planet(|_| ());
+        let graph = SphereGraph::new(64, p.radius_m(), 3, 3);
+        let kind = |length: f64, walls_m: f64, warmth_c: f32| {
+            let h: Vec<f64> = graph
+                .dirs
+                .iter()
+                .map(|&d| {
+                    let island = 900.0 - 1400.0 * (d - glam::DVec3::Y).length();
+                    let (x, z) = (d.x / length, d.z / 0.03);
+                    let r = (x * x + z * z).sqrt();
+                    let rise = if r < 1.0 {
+                        0.0
+                    } else if d.x > 0.0 && d.z.abs() < 0.02 {
+                        // The way out.
+                        40.0
+                    } else {
+                        walls_m * (r - 1.0).min(1.0)
+                    };
+                    if d.y > 0.0 && r < 3.0 {
+                        250.0 + rise
+                    } else {
+                        island.clamp(-500.0, 200.0)
+                    }
+                })
+                .collect();
+            let mut s = drain(&graph, h, 3);
+            assert_eq!(s.lakes.len(), 1);
+            let rain = vec![3.0; graph.len()];
+            let warmth = vec![warmth_c; graph.len()];
+            let climate = Climate {
+                precipitation_m: &rain,
+                temperature_c: &warmth,
+                params: &p,
+            };
+            balance(&graph, &mut s, &climate, &[]);
+            s.lakes[0].kind
+        };
+        assert_eq!(kind(0.2, 1500.0, 0.0), LakeType::Finger);
+        assert_eq!(kind(0.02, 1500.0, 0.0), LakeType::Tarn);
+        assert_eq!(kind(0.2, 1500.0, 15.0), LakeType::FloodBasin);
+        assert_eq!(kind(0.2, 80.0, 0.0), LakeType::FloodBasin);
     }
 
     /// The parameters at both ends of their ranges: no evaporation fills every basin, much of it

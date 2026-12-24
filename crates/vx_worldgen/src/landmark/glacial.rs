@@ -77,7 +77,7 @@ const MAX_COUNT: f64 = 6.0;
 /// Least spacing between two glacial landmarks at 600 km, metres.
 const MIN_SPACING_M: f64 = 45_000.0;
 /// Cooling of the last glacial maximum against the present annual mean, C (Tierney 2020).
-const LGM_COOLING_C: f64 = 6.0;
+pub(crate) const LGM_COOLING_C: f64 = 6.0;
 /// Annual mean temperature at the equilibrium line, C (Ohmura 1992: about 700 m above the 0 C
 /// isotherm).
 const ELA_C: f64 = -4.5;
@@ -86,7 +86,7 @@ const ELA_C: f64 = -4.5;
 const COLDEST_HEAD_C: f64 = -22.0;
 /// Annual mean at the glacial maximum where a tongue ends, C: dry glaciers end near the
 /// equilibrium line plus 3 C, wet maritime ones reach 4 C warmer still.
-const TERMINUS_C: (f64, f64) = (-1.5, 2.5);
+pub(crate) const TERMINUS_C: (f64, f64) = (-1.5, 2.5);
 /// Least moisture at the head (0 to 1): dry cold ranges hold few glaciers.
 const MIN_MOISTURE: f64 = 0.2;
 /// Least drop from the head to the terminus as a share of the effective relief.

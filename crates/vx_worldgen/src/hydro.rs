@@ -77,16 +77,19 @@ pub enum LakeType {
     Tarn = 3,
     /// A finger lake in an overdeepened glacial valley (D62).
     Finger = 4,
+    /// A lake in an impact crater or a caldera.
+    Crater = 5,
 }
 
 impl LakeType {
     /// Every type in the order of its numeric value.
-    pub const ALL: [LakeType; 5] = [
+    pub const ALL: [LakeType; 6] = [
         Self::FloodBasin,
         Self::Terminal,
         Self::Playa,
         Self::Tarn,
         Self::Finger,
+        Self::Crater,
     ];
 
     /// Lower case name for the viewer and logs.
@@ -97,6 +100,7 @@ impl LakeType {
             Self::Playa => "salt flat",
             Self::Tarn => "tarn",
             Self::Finger => "finger",
+            Self::Crater => "crater",
         }
     }
 
