@@ -251,6 +251,11 @@ fn froxel_angle_rad(view_proj: glam::Mat4) -> f32 {
 
 /// Single scattering albedo of the haze of a planet without aerosols of its own.
 const HAZE_ALBEDO: f64 = 0.9;
+/// How much of the planet's `mie_tint` a haze takes on, in its single scattering albedo alone. Its
+/// grains are far larger than a wavelength and dim every colour alike; what colours a dust is the
+/// light it absorbs. A tinted extinction would filter its own colour out of the sunlight, and a
+/// thick red dust would leave a blue scene.
+const HAZE_TINT: f64 = 0.35;
 /// Change of the aerosols' extinction, as a share of it, after which the static LUTs follow a
 /// drifting haze (D60). The optical depth along any ray changes by at most this share, so the
 /// transmittance steps by well under one step of an 8 bit display.
@@ -270,10 +275,18 @@ fn haze_layer(haze_per_m: f64, params: &AtmosphereParams, radius_m: f64) -> (f64
     let own_height = params.mie_scale_height_fraction * height;
     let (scattering, absorption) = params.mie_per_m(radius_m);
     let share = haze_per_m / (haze_per_m + scattering + absorption).max(f64::MIN_POSITIVE);
-    let haze_height = HAZE_HEIGHT_M
-        .min(HAZE_HEIGHT_FRACTION * height)
-        .max(own_height);
+    let haze_height = HAZE_HEIGHT_M.min(HAZE_HEIGHT_FRACTION * height);
     (share, own_height + (haze_height - own_height) * share)
+}
+
+/// Single scattering albedo of the haze per channel, `albedo` in the channel the planet's aerosols
+/// scatter most.
+fn haze_albedo(albedo: f64, params: &AtmosphereParams) -> [f64; 3] {
+    let most = params.mie_tint.into_iter().fold(0.0, f64::max);
+    params.mie_tint.map(|tint| {
+        let tint = if most > 0.0 { tint / most } else { 1.0 };
+        albedo * (1.0 + HAZE_TINT * (tint - 1.0))
+    })
 }
 
 /// The haze at the mean radius that has the extinction `per_m` on ground `ground_m` above it, by
@@ -333,8 +346,9 @@ impl Coefficients {
     }
 
     /// These coefficients with `haze_per_m` of extinction at the mean radius added to the aerosols
-    /// (D60), scattered and absorbed in the planet's own proportions and tinted as its own; a
-    /// planet without aerosols takes [`HAZE_ALBEDO`]. 0 changes nothing.
+    /// (D60), the same in every channel, scattered and absorbed in the planet's own proportions
+    /// with its tint in the absorption ([`HAZE_TINT`]); a planet without aerosols takes
+    /// [`HAZE_ALBEDO`]. 0 changes nothing.
     pub(crate) fn with_haze(mut self, haze_per_m: f64, params: &AtmosphereParams) -> Self {
         if haze_per_m <= 0.0 {
             return self;
@@ -346,10 +360,10 @@ impl Coefficients {
         } else {
             HAZE_ALBEDO
         };
-        for c in 0..3 {
-            let added = haze_per_m * params.mie_tint[c];
-            self.mie_scattering_per_m[c] += added * albedo;
-            self.mie_absorption_per_m[c] += added * (1.0 - albedo);
+        let albedo = haze_albedo(albedo, params);
+        for (c, albedo) in albedo.into_iter().enumerate() {
+            self.mie_scattering_per_m[c] += haze_per_m * albedo;
+            self.mie_absorption_per_m[c] += haze_per_m * (1.0 - albedo);
         }
         let (share, height) = haze_layer(haze_per_m, params, self.bottom_m);
         self.inv_mie_height_per_m = 1.0 / height;
@@ -1687,9 +1701,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// The haze adds its extinction to the aerosols' in their own proportions, whatever they are.
+    /// The haze dims every channel alike and carries the planet's tint in its absorption.
     #[test]
-    fn haze_joins_the_planets_own_aerosols() {
+    fn haze_is_grey_and_absorbs_the_planets_tint() {
         let haze = 3.0e-4;
         for (params, albedo) in [
             (AtmosphereParams::default(), 0.02 / 0.022),
@@ -1702,6 +1716,13 @@ pub(crate) mod tests {
                 },
                 HAZE_ALBEDO,
             ),
+            (
+                AtmosphereParams {
+                    mie_tint: [0.0; 3],
+                    ..Default::default()
+                },
+                0.02 / 0.022,
+            ),
         ] {
             let clear = Coefficients::new(&params, 600_000.0);
             assert_eq!(clear.with_haze(0.0, &params), clear);
@@ -1709,11 +1730,37 @@ pub(crate) mod tests {
             for c in 0..3 {
                 let added =
                     hazy.extinction_per_m(600_000.0)[c] - clear.extinction_per_m(600_000.0)[c];
-                let want = haze * params.mie_tint[c];
-                assert!((added / want - 1.0).abs() < 1.0e-9);
+                assert!((added / haze - 1.0).abs() < 1.0e-9);
                 let scattered = hazy.mie_scattering_per_m[c] - clear.mie_scattering_per_m[c];
-                assert!((scattered / want / albedo - 1.0).abs() < 1.0e-9);
+                let tint = if params.mie_tint[0] > 0.0 {
+                    params.mie_tint[c]
+                } else {
+                    1.0
+                };
+                let want = haze * albedo * (1.0 - HAZE_TINT * (1.0 - tint));
+                assert!((scattered / want - 1.0).abs() < 1.0e-9);
             }
+        }
+    }
+
+    /// A dense haze leaves the sunlight of every preset the colour the planet's own air gives it:
+    /// tinted extinction let more than twice as much blue as red through the dusty preset's. Its layer adds its own column to the planet's, however high the planet's dust reaches.
+    #[test]
+    fn haze_does_not_turn_the_light_of_a_dusty_planet_blue() {
+        for preset in ["default", "light-dry-old", "heavy-wet-young"] {
+            let planet = vx_core::PlanetParams::load_preset(preset).unwrap();
+            let (params, radius_m) = (planet.atmosphere, planet.radius_m());
+            let haze = haze_at_datum(1.0e-3, 0.0, 1.4, &params, radius_m);
+            let clear = Coefficients::new(&params, radius_m);
+            let hazy = clear.with_haze(haze, &params);
+            let depth = |k: &Coefficients| k.optical_depth_to_top(k.bottom_m, 1.0, 4000);
+            let (own, both) = (depth(&clear), depth(&hazy));
+            let column = haze * HAZE_HEIGHT_M;
+            // One layer holds both, at the height that keeps the column of a grey dust: a channel
+            // the planet's own dust hardly dims loses somewhat more to it, never less.
+            let [r, g, b] = std::array::from_fn(|c| (both[c] - own[c]) / column);
+            assert!((r - 1.0).abs() < 0.05, "{preset}: {r}");
+            assert!(b > r - 0.05 && b < 1.5, "{preset}: {r} {g} {b}");
         }
     }
 

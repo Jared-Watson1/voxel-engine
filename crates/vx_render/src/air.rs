@@ -14,8 +14,8 @@ pub(crate) const AIR_WGSL: &str = include_str!("../../../assets/shaders/air.wgsl
 /// Base periods of the cloud pattern per `AirParams::cloud_scale_m`: the large shapes repeat after
 /// 40 of them (120 km at the defaults).
 const CLOUD_PERIOD_SCALES: f64 = 40.0;
-/// The cloud layer stays under this share of the atmosphere's height, so a small planet's clouds
-/// lie in its thin air.
+/// The cloud layer rises over the ground by at most this share of the atmosphere's height, so a
+/// small planet's clouds lie in its thin air and still over its high ground.
 const CLOUD_TOP_FRACTION: f64 = 0.25;
 /// Most scale heights by which the haze at high ground is raised to keep its visibility there: a
 /// plateau has the haze of the plain, a summit looks down on it.
@@ -24,6 +24,9 @@ const HAZE_LIFT_MAX: f64 = 1.4;
 /// middle grey, and the height above the deck by which they are.
 const DECK_TOP_BIAS_EV: f64 = 1.2;
 const DECK_TOP_M: f64 = 400.0;
+/// Sines of the sun's elevation between which a deck and a fog turn from the dark of the night to
+/// the bright grey of the day, whose exposure bias they take on.
+const VEIL_DAY_SINES: [f64; 2] = [-0.15, 0.05];
 /// Heights above the bottom of the fog between which the camera leaves it behind: from high above,
 /// the fog of the valley under the camera must not fill every valley to the horizon.
 const FOG_LEAVE_M: [f64; 2] = [1000.0, 4000.0];
@@ -161,6 +164,8 @@ pub struct AirPlace<'a> {
     pub height_above_ground_m: f64,
     /// Mean radius of the planet.
     pub radius_m: f64,
+    /// Sine of the sun's elevation at the camera.
+    pub sun_height: f64,
     /// The planet's atmosphere.
     pub atmosphere: &'a AtmosphereParams,
     /// Simulation time, which drives the wind.
@@ -170,8 +175,15 @@ pub struct AirPlace<'a> {
 }
 
 impl AirView {
-    /// The view of `air` from `place`.
+    /// The view of `air` from `place`: nothing on a planet whose atmosphere scatters no light,
+    /// which has no air to hold haze, fog or clouds.
     pub fn new(air: &Air, params: &AirParams, place: &AirPlace) -> Self {
+        let a = place.atmosphere;
+        if a.mie_scattering_optical_depth <= 0.0
+            && a.rayleigh_optical_depth.iter().all(|&tau| tau <= 0.0)
+        {
+            return Self::default();
+        }
         let local = params.local_share(place.height_above_ground_m);
         let altitude = place.camera_m.length() - place.radius_m;
         let atmosphere_m = place.atmosphere.height_fraction * place.radius_m;
@@ -189,11 +201,18 @@ impl AirView {
             let t = t.clamp(0.0, 1.0);
             1.0 - t * t * (3.0 - 2.0 * t)
         };
-        let cloud_altitude_m = air.cloud_base_m.min(CLOUD_TOP_FRACTION * atmosphere_m);
+        let cloud_altitude_m =
+            air.ground_m + (air.cloud_base_m - air.ground_m).min(CLOUD_TOP_FRACTION * atmosphere_m);
         let above_deck = {
             let t = ((altitude - cloud_altitude_m) / DECK_TOP_M).clamp(0.0, 1.0);
             air.overcast() * t * t * (3.0 - 2.0 * t)
         };
+        let night = {
+            let [from, to] = VEIL_DAY_SINES;
+            let t = ((place.sun_height - from) / (to - from)).clamp(0.0, 1.0);
+            1.0 - t * t * (3.0 - 2.0 * t)
+        };
+        let bias_ev = air.exposure_bias_ev - night * air.veil_bias_ev(params);
         // The pattern lives on the sphere of the mean radius; the layer's own radius only scales
         // it, so a rising layer keeps its clouds.
         let turn = (params.cloud_wind_m_s * place.time_s / place.radius_m)
@@ -220,9 +239,7 @@ impl AirView {
             cloud_turn: [c as f32, s as f32],
             cloud_periods_per_m: periods_per_m as f32,
             white_balance: air.white_balance().map(|g| 1.0 + (g - 1.0) * local),
-            exposure_bias_ev: (air.exposure_bias_ev
-                + (DECK_TOP_BIAS_EV - air.exposure_bias_ev) * above_deck)
-                * local,
+            exposure_bias_ev: (bias_ev + (DECK_TOP_BIAS_EV - bias_ev) * above_deck) * local,
         }
     }
 }
@@ -268,6 +285,7 @@ mod tests {
                 camera_m: DVec3::X * (planet.radius_m() + SITE.ground_m + height_m),
                 height_above_ground_m: height_m,
                 radius_m: planet.radius_m(),
+                sun_height: 0.5,
                 atmosphere: &planet.atmosphere,
                 time_s,
                 seed,
@@ -381,12 +399,98 @@ mod tests {
                 camera_m: DVec3::X * planet.radius_m(),
                 height_above_ground_m: 2.0,
                 radius_m: planet.radius_m(),
+                sun_height: 0.5,
                 atmosphere: &planet.atmosphere,
                 time_s: 0.0,
                 seed: 1,
             },
         );
-        assert_eq!(v.cloud_altitude_m, 250.0);
+        assert_eq!(v.cloud_altitude_m, SITE.ground_m + 250.0);
+    }
+
+    /// Whoever stands on the high ground of the smallest planet has the deck overhead, not around
+    /// or under them.
+    #[test]
+    fn a_deck_lies_over_the_high_ground_of_a_small_planet() {
+        let planet = PlanetParams {
+            radius_km: *PlanetParams::RADIUS_RANGE_KM.start(),
+            ..Default::default()
+        };
+        let params = AirParams::default();
+        for ground_m in [0.0, 516.0, 3000.0] {
+            let air = Air::forced(Weather::Overcast, &AirSite { ground_m, ..SITE }, &params);
+            let place = AirPlace {
+                camera_m: DVec3::X * (planet.radius_m() + ground_m + 2.0),
+                height_above_ground_m: 2.0,
+                radius_m: planet.radius_m(),
+                sun_height: 0.5,
+                atmosphere: &planet.atmosphere,
+                time_s: 0.0,
+                seed: 1,
+            };
+            let v = AirView::new(&air, &params, &place);
+            let room = 0.25 * planet.atmosphere.height_fraction * planet.radius_m();
+            let over_ground_m = v.cloud_altitude_m - ground_m;
+            assert!(over_ground_m <= room + 1.0e-6, "{over_ground_m} of {room}");
+            assert!(over_ground_m >= room.min(params.cloud_height_m) - 1.0e-6);
+            assert!((v.exposure_bias_ev - air.exposure_bias_ev).abs() < 1.0e-9);
+        }
+    }
+
+    /// Without anything that scatters light there is no weather either, whatever is forced.
+    #[test]
+    fn a_planet_without_air_has_no_weather() {
+        let mut planet = PlanetParams::default();
+        let params = AirParams::default();
+        planet.atmosphere.rayleigh_optical_depth = [0.0; 3];
+        planet.atmosphere.mie_scattering_optical_depth = 0.0;
+        planet.atmosphere.mie_absorption_optical_depth = 0.0;
+        planet.atmosphere.ozone_optical_depth = [0.0; 3];
+        for weather in Weather::ALL {
+            let v = AirView::new(
+                &Air::forced(weather, &SITE, &params),
+                &params,
+                &AirPlace {
+                    camera_m: DVec3::X * planet.radius_m(),
+                    height_above_ground_m: 2.0,
+                    radius_m: planet.radius_m(),
+                    sun_height: 0.5,
+                    atmosphere: &planet.atmosphere,
+                    time_s: 0.0,
+                    seed: 1,
+                },
+            );
+            assert_eq!(v, AirView::default());
+        }
+    }
+
+    /// A deck and a fog brighten the picture by day alone: nights keep the exposure of clear air.
+    #[test]
+    fn the_bias_of_a_grey_day_ends_with_the_day() {
+        let (planet, params) = (PlanetParams::default(), AirParams::default());
+        let bias = |weather, sun_height| {
+            let place = AirPlace {
+                camera_m: DVec3::X * (planet.radius_m() + SITE.ground_m + 2.0),
+                height_above_ground_m: 2.0,
+                radius_m: planet.radius_m(),
+                sun_height,
+                atmosphere: &planet.atmosphere,
+                time_s: 0.0,
+                seed: 1,
+            };
+            AirView::new(&Air::forced(weather, &SITE, &params), &params, &place).exposure_bias_ev
+        };
+        let deck = bias(Weather::Overcast, 0.5);
+        assert!((deck - params.overcast_bias_ev).abs() < 1.0e-9, "{deck}");
+        assert!(bias(Weather::Fog, 0.12) > params.fog_bias_ev);
+        assert!(bias(Weather::Overcast, -0.3).abs() < 1.0e-9);
+        assert!(bias(Weather::Clear, 0.5) == 0.0);
+        let mut last = 0.0;
+        for i in 0..=100 {
+            let now = bias(Weather::Overcast, -0.2 + 0.003 * f64::from(i));
+            assert!((-1.0e-9..0.05).contains(&(now - last)), "{last} to {now}");
+            last = now;
+        }
     }
 
     /// Runs `body`, which fills `out[i]` from `rays[i]`, after the atmosphere's, the shadows' and

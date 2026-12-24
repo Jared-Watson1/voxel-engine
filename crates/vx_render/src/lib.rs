@@ -942,6 +942,7 @@ impl Renderer {
                 budget: Budgets::GPU_TERRAIN_BYTES,
             });
         }
+        clouds::CloudPattern::warm();
         let size = window.inner_size();
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
