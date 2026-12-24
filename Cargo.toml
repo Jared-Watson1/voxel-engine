@@ -59,5 +59,14 @@ opt-level = 3
 debug = 1
 lto = "thin"
 
+# Tests and iteration (`tools/dev`): a rebuild costs a third of `release`, the tests run as fast.
+# Benchmarks stay on `release`.
+[profile.fast]
+inherits = "release"
+debug = "line-tables-only"
+lto = false
+incremental = true
+codegen-units = 256
+
 [profile.dev.package."*"]
 opt-level = 2

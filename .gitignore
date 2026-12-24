@@ -22,3 +22,6 @@ target/
 
 # Agent worktrees
 .claude/worktrees/
+
+# Python
+__pycache__/

@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""The queue for heavy work: builds, tests, benchmarks and agent worktrees on one machine.
+
+tools/dev check                     lint and the quick tests of the changed crates and their dependents
+tools/dev gate [--force]            everything; a pass is remembered for the exact file contents
+tools/dev lint                      fmt and both clippy forms
+tools/dev test [--crate vx_core]    every test (repeat --crate to narrow it)
+tools/dev cargo <args>              any other cargo command, in the queue
+tools/dev bench <name> [--bin <path>] -- <game args>
+                                    build release, wait for a quiet machine, run the game at 1080p
+tools/dev slot claim <branch> [--base main] | release [slot-N] | list
+tools/dev times                     rewrite tools/slow-tests.txt, the tests that check leaves out
+
+At most two heavy jobs run at once and a benchmark runs alone. Python 3 standard library only.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+
+CI = bool(os.environ.get("CI"))
+CPUS = os.cpu_count() or 4
+JOBS = CPUS if CI else max(2, CPUS // 2)
+PERMITS = 2
+SLOTS = 3
+# Test executables run side by side, each with this many threads.
+TEST_BINARIES = 4
+TEST_THREADS = 4 if not CI else 2
+SLOW_TEST_S = 1.0
+MEMORY_MAX = os.environ.get("VX_DEV_MEMORY", "8G")
+CACHE = Path(os.environ.get("VX_DEV_CACHE", Path.home() / ".cache/voxel-engine"))
+STATE = CACHE / "dev"
+ATLAS_DIRS_KEPT = 6
+# The atlas is a function of these crates; its cache file key holds only a version and parameters.
+GENERATION_CRATES = ("vx_core", "vx_voxel", "vx_worldgen")
+
+
+class Failed(Exception):
+    pass
+
+
+def say(text):
+    print(f"[dev] {text}", flush=True)
+
+
+def git(*args, cwd=None, env=None, check=True):
+    r = subprocess.run(["git", *args], cwd=cwd, env=env, text=True, capture_output=True)
+    if check and r.returncode:
+        raise Failed(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout.strip()
+
+
+def top():
+    return Path(git("rev-parse", "--show-toplevel"))
+
+
+def main_checkout():
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(common).parent
+
+
+# Locks. Children inherit the descriptors, so a lock lives as long as the job it covers even when
+# this process is killed first, and the kernel frees it when the last holder exits.
+
+HELD = []
+
+
+def open_lock(name):
+    STATE.mkdir(parents=True, exist_ok=True)
+    return os.open(STATE / f"{name}.lock", os.O_RDWR | os.O_CREAT, 0o644)
+
+
+def take(fd, mode, what):
+    try:
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
+    except BlockingIOError:
+        say(f"waiting for {what}")
+        fcntl.flock(fd, mode)
+
+
+@contextmanager
+def lock(name, mode, what):
+    fd = open_lock(name)
+    try:
+        take(fd, mode, what)
+        HELD.append(fd)
+        try:
+            yield
+        finally:
+            HELD.remove(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def heavy():
+    """A build or test job: shares the machine with other jobs, never with a benchmark."""
+    # A waiting benchmark holds the turnstile, so new jobs queue behind it.
+    with lock("turnstile", fcntl.LOCK_SH, "a benchmark"):
+        machine = lock("machine", fcntl.LOCK_SH, "a benchmark")
+        machine.__enter__()
+    try:
+        fds = [open_lock(f"permit-{i}") for i in range(PERMITS)]
+        got = None
+        told = False
+        try:
+            while got is None:
+                for fd in fds:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        got = fd
+                        break
+                    except BlockingIOError:
+                        pass
+                else:
+                    if not told:
+                        say(f"waiting: {PERMITS} heavy jobs already run")
+                        told = True
+                    time.sleep(0.3)
+            HELD.append(got)
+            try:
+                yield
+            finally:
+                HELD.remove(got)
+        finally:
+            for fd in fds:
+                os.close(fd)
+    finally:
+        machine.__exit__(None, None, None)
+
+
+@contextmanager
+def alone(what="running jobs"):
+    with lock("turnstile", fcntl.LOCK_EX, what), lock("machine", fcntl.LOCK_EX, what):
+        yield
+
+
+_scope = None
+
+
+def scope():
+    """The prefix that caps a job's memory, empty without a systemd user session."""
+    global _scope
+    if _scope is None:
+        prefix = [
+            "systemd-run", "--user", "--scope", "--quiet", "--collect",
+            "-p", f"MemoryMax={MEMORY_MAX}", "-p", "MemorySwapMax=1G", "-p", "OOMPolicy=kill",
+        ]
+        works = not CI and shutil.which("systemd-run") and subprocess.run(
+            [*prefix, "true"], capture_output=True).returncode == 0
+        _scope = prefix if works else []
+    return _scope
+
+
+def job_env(extra=None):
+    env = dict(os.environ, CARGO_BUILD_JOBS=str(JOBS), VX_ATLAS_DIR=str(atlas_dir(generation_key())))
+    env.update(extra or {})
+    return env
+
+
+def run(cmd, cwd=None, env=None, **kw):
+    return subprocess.run([*scope(), *map(str, cmd)], cwd=cwd, env=env or job_env(),
+                          pass_fds=tuple(HELD), **kw)
+
+
+def step(name, cmd, **kw):
+    start = time.monotonic()
+    code = run(cmd, **kw).returncode
+    say(f"{'ok  ' if code == 0 else 'FAIL'} {name} ({time.monotonic() - start:.0f} s)")
+    if code:
+        raise Failed(f"{name} failed (exit {code}){memory_hint(code)}")
+
+
+def memory_hint(code):
+    return f"; killed, perhaps by the {MEMORY_MAX} memory cap" if code in (-9, 137) else ""
+
+
+# What the working tree holds.
+
+
+def content_tree():
+    """The git tree hash of the files as they are now, staged or not."""
+    index = Path(git("rev-parse", "--path-format=absolute", "--git-path", "index"))
+    with tempfile.TemporaryDirectory() as d:
+        copy = Path(d) / "index"
+        if index.exists():
+            shutil.copy2(index, copy)
+        env = dict(os.environ, GIT_INDEX_FILE=str(copy))
+        git("add", "-A", cwd=top(), env=env)
+        return git("write-tree", env=env)
+
+
+def generation_key():
+    tree = content_tree()
+    parts = [git("rev-parse", "-q", "--verify", f"{tree}:crates/{c}", check=False)
+             for c in GENERATION_CRATES]
+    return hashlib.sha256("".join(parts).encode()).hexdigest()[:16]
+
+
+def atlas_dir(key):
+    root = CACHE / "atlas-dev"
+    path = root / key
+    path.mkdir(parents=True, exist_ok=True)
+    os.utime(path)
+    dirs = sorted((p for p in root.iterdir() if re.fullmatch(r"[0-9a-f]{16}", p.name)),
+                  key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in dirs[ATLAS_DIRS_KEPT:]:
+        shutil.rmtree(old, ignore_errors=True)
+    return path
+
+
+def base_commit():
+    for ref in ("main", "origin/main"):
+        found = git("merge-base", ref, "HEAD", check=False)
+        if found:
+            return found
+    return None
+
+
+def changed_files():
+    base = base_commit()
+    if base is None:
+        return None
+    files = git("diff", "--name-only", "--no-renames", base, cwd=top()).splitlines()
+    return files + git("ls-files", "--others", "--exclude-standard", cwd=top()).splitlines()
+
+
+def workspace():
+    """Each crate with the workspace crates it depends on."""
+    r = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                       cwd=top(), text=True, capture_output=True)
+    if r.returncode:
+        raise Failed(f"cargo metadata: {r.stderr.strip()}")
+    packages = json.loads(r.stdout)["packages"]
+    names = {p["name"] for p in packages}
+    return {p["name"]: {d["name"] for d in p["dependencies"]} & names for p in packages}
+
+
+def affected(files, crates):
+    """The crates a set of changed files can break: the changed ones and their dependents."""
+    if files is None:
+        return set(crates)
+    hit = set()
+    for f in files:
+        parts = f.split("/")
+        if f.endswith(".md"):
+            continue
+        if parts[0] == "crates" and len(parts) > 2:
+            hit.add(parts[1])
+        elif parts[0] == "assets":
+            hit.add("vx_render" if parts[1] == "shaders" else "vx_core")
+        elif f in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml") or parts[0] == ".cargo":
+            return set(crates)
+    hit &= set(crates)
+    while True:
+        more = {c for c, deps in crates.items() if deps & hit} - hit
+        if not more:
+            return hit
+        hit |= more
+
+
+# Lint and tests.
+
+
+def lint(profiled=True):
+    step("fmt", ["cargo", "fmt", "--all", "--check"], cwd=top())
+    clippy = ["cargo", "clippy", "-q", "--workspace", "--all-targets"]
+    step("clippy", [*clippy, "--", "-D", "warnings"], cwd=top())
+    if profiled:
+        step("clippy with the profiler",
+             [*clippy, "--features", "vx_game/profile", "--", "-D", "warnings"], cwd=top())
+
+
+def test_binaries():
+    """Builds every test. Always the whole workspace: `-p` selects other features and rebuilds."""
+    start = time.monotonic()
+    r = run(["cargo", "test", "-q", "--profile", "fast", "--workspace", "--no-run",
+             "--message-format", "json-render-diagnostics"],
+            cwd=top(), stdout=subprocess.PIPE, text=True)
+    say(f"{'ok  ' if r.returncode == 0 else 'FAIL'} test build ({time.monotonic() - start:.0f} s)")
+    if r.returncode:
+        raise Failed(f"the tests do not build{memory_hint(r.returncode)}")
+    found = []
+    for line in r.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        m = json.loads(line)
+        if m.get("reason") == "compiler-artifact" and m.get("executable") and m["profile"]["test"]:
+            home = Path(m["manifest_path"]).parent
+            found.append((home.name, m["target"]["name"], m["executable"], home))
+    if not found:
+        raise Failed("no test executables found")
+    return found
+
+
+def slow_tests():
+    path = top() / "tools/slow-tests.txt"
+    slow = {}
+    for line in path.read_text().splitlines() if path.exists() else []:
+        if line and not line.startswith("#"):
+            target, name = line.split()
+            slow.setdefault(target, []).append(name)
+    return slow
+
+
+def run_tests(crates=None, quick=False, require_gpu=False):
+    chosen = [b for b in test_binaries() if crates is None or b[0] in crates]
+    if not chosen:
+        raise Failed("no test executable matches")
+    slow = slow_tests() if quick else {}
+    env = job_env({"VX_REQUIRE_GPU": "1"} if require_gpu else None)
+    logs = top() / "target/dev-logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    scope()
+
+    def one(b):
+        crate, target, exe, home = b
+        args = [exe, f"--test-threads={TEST_THREADS}"]
+        if slow.get(target):
+            args.append("--exact")
+            for name in slow[target]:
+                args += ["--skip", name]
+        log = logs / f"{crate}-{target}.log"
+        start = time.monotonic()
+        with open(log, "w") as out:
+            code = run(args, cwd=home, env=env, stdout=out, stderr=subprocess.STDOUT).returncode
+        return target, code, log, time.monotonic() - start
+
+    bad = []
+    passed = 0
+    with ThreadPoolExecutor(TEST_BINARIES) as pool:
+        for target, code, log, took in pool.map(one, chosen):
+            text = log.read_text(errors="replace")
+            m = re.search(r"^test result: .*? (\d+) passed; (\d+) failed", text, re.M)
+            passed += int(m[1]) if m else 0
+            # A test process that ends without its summary did not pass, whatever its exit code.
+            if code or not m:
+                bad.append(target)
+                say(f"FAIL {target} (exit {code}{memory_hint(code)}), log {log}")
+                at = text.find("\nfailures:\n")
+                print(text[at:][:6000] if at >= 0 else text[-3000:], flush=True)
+            elif took > 5:
+                say(f"ok   {target} ({took:.0f} s)")
+    say(f"{passed} tests passed" + (f", failures in {', '.join(bad)}" if bad else ""))
+    if bad:
+        raise Failed("tests failed")
+
+
+def cmd_check(_):
+    crates = affected(changed_files(), workspace())
+    if not crates:
+        say("no crate changed against main, nothing to check")
+        return
+    say(f"checking {', '.join(sorted(crates))}")
+    with heavy():
+        lint(profiled=False)
+        run_tests(crates, quick=True)
+
+
+def cmd_gate(o):
+    gates = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")) / "vx-dev/gates"
+    with lock("gate", fcntl.LOCK_EX, "another gate"):
+        tree = content_tree()
+        stamp = gates / f"{tree}-{sys.platform}"
+        if stamp.exists() and not o.force:
+            say(f"these exact files passed the gate at {stamp.read_text().strip()}")
+            return
+        with heavy():
+            lint()
+            run_tests(require_gpu=True)
+            step("doc tests", ["cargo", "test", "-q", "--profile", "fast", "--workspace", "--doc"],
+                 cwd=top(), stdout=subprocess.DEVNULL)
+        if content_tree() != tree:
+            raise Failed("files changed during the gate, so this pass is not recorded: run it again")
+        gates.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(time.strftime("%Y-%m-%d %H:%M:%S\n"))
+    say(f"gate passed for tree {tree[:12]}")
+
+
+def cmd_lint(_):
+    with heavy():
+        lint()
+
+
+def cmd_test(o):
+    with heavy():
+        run_tests(set(o.crate) if o.crate else None, require_gpu=bool(os.environ.get("VX_REQUIRE_GPU")))
+
+
+def cmd_cargo(o):
+    with heavy():
+        code = run(["cargo", *o.args]).returncode
+    if code:
+        raise Failed(f"cargo exited with {code}{memory_hint(code)}")
+
+
+def cmd_times(_):
+    rows = []
+    with alone():
+        for _, target, exe, home in test_binaries():
+            r = run([exe, "--test-threads=4", "-Z", "unstable-options", "--report-time"], cwd=home,
+                    env=job_env({"RUSTC_BOOTSTRAP": "1"}), stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, text=True)
+            if r.returncode:
+                raise Failed(f"{target} fails, times not written")
+            for name, took in re.findall(r"^test (\S+) .*<([\d.]+)s>$", r.stdout, re.M):
+                if float(took) > SLOW_TEST_S:
+                    rows.append(f"{target} {name}")
+    head = "# Tests over 1 s, left out of `tools/dev check`. Written by `tools/dev times`.\n"
+    (top() / "tools/slow-tests.txt").write_text(head + "".join(f"{r}\n" for r in sorted(rows)))
+    say(f"{len(rows)} slow tests listed")
+
+
+# Benchmarks.
+
+
+def cmd_bench(o):
+    if not re.fullmatch(r"[\w.-]+", o.name):
+        raise Failed("a bench name holds letters, digits, dots, dashes and underscores")
+    args = o.args[1:] if o.args[:1] == ["--"] else o.args
+    if o.bin:
+        binary = Path(o.bin).resolve()
+        if not binary.is_file():
+            raise Failed(f"no binary at {binary}")
+        key = hashlib.sha256(binary.read_bytes()).hexdigest()[:16]
+    else:
+        with heavy():
+            step("release build", ["cargo", "build", "-q", "--release", "-p", "vx_game"], cwd=top())
+        binary = top() / "target/release/vx_game"
+        key = generation_key()
+    out = CACHE / "bench"
+    out.mkdir(parents=True, exist_ok=True)
+    log, done, script = (out / f"{o.name}{s}" for s in (".log", ".log.done", ".sh"))
+    if "--size" not in args:
+        args = ["--size", "1920x1080", *args]
+    env = {k: v for k, v in os.environ.items() if k.startswith("VX_")}
+    env["VX_ATLAS_DIR"] = str(atlas_dir(key))
+    exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
+    script.write_text(
+        f"#!/bin/sh\ncd {shlex.quote(os.getcwd())} || exit 1\n{exports}"
+        f"{shlex.join([str(binary), *args])} > {shlex.quote(str(log))} 2>&1\n"
+        f"echo $? > {shlex.quote(str(done))}\n")
+    with alone():
+        deadline = time.monotonic() + 180
+        while os.getloadavg()[0] >= 2.0 and time.monotonic() < deadline:
+            time.sleep(3)
+        load = os.getloadavg()[0]
+        log.unlink(missing_ok=True)
+        done.unlink(missing_ok=True)
+        if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+            # Hyprland starts the game itself, floating at 1080 physical lines on the 2x panel.
+            r = subprocess.run(
+                ["hyprctl", "dispatch",
+                 f"hl.dsp.exec_cmd([[sh {shlex.quote(str(script))}]], "
+                 "{float=true, size='960 540', move='100 100'})"],
+                capture_output=True, text=True)
+            if r.returncode:
+                raise Failed(f"hyprctl: {r.stdout}{r.stderr}")
+            limit = time.monotonic() + 1800
+            while not (done.exists() and done.read_text().strip()):
+                if time.monotonic() > limit:
+                    raise Failed(f"no result after 30 minutes; the game may still run, log {log}")
+                time.sleep(1)
+        else:
+            subprocess.run(["sh", str(script)], pass_fds=tuple(HELD))
+    code = int(done.read_text())
+    text = log.read_text(errors="replace")
+    say(f"load {load:.1f} at the start" + ("" if load < 2 else ", so the numbers are upper bounds"))
+    lines = [line for line in text.splitlines() if line.startswith("BENCH")]
+    print("\n".join(lines) if lines else text[-2000:])
+    say(f"log {log}")
+    if code:
+        raise Failed(f"the game exited with {code}")
+
+
+# Worktree slots.
+
+
+def slot_paths():
+    return [main_checkout() / f".claude/worktrees/slot-{i + 1}" for i in range(SLOTS)]
+
+
+def slot_state(path):
+    """(free, description)"""
+    if not path.exists():
+        return True, "not created yet"
+    branch = git("branch", "--show-current", cwd=path)
+    dirty = git("status", "--porcelain", cwd=path)
+    kept = git("branch", "-a", "--contains", "HEAD", "--format=%(refname)", cwd=path)
+    kept = [r for r in kept.splitlines() if r.startswith("refs/")]
+    if branch:
+        return False, f"{branch}{', uncommitted changes' if dirty else ''}"
+    if dirty or not kept:
+        return False, "no branch, but holds work that is on no branch"
+    return True, "free"
+
+
+def seed(path):
+    """Shares the main checkout's finished builds with a new slot, copy on write."""
+    source = main_checkout() / "target"
+    copy = ["cp", "-c", "-R", "-p"] if sys.platform == "darwin" else ["cp", "-a", "--reflink=always"]
+    for name in ("fast", "debug"):
+        if not (source / name).is_dir() or (path / "target" / name).exists():
+            continue
+        (path / "target").mkdir(exist_ok=True)
+        # Alone, because a build in progress would be copied half written.
+        with alone():
+            r = subprocess.run([*copy, str(source / name), str(path / "target" / name)],
+                               capture_output=True)
+        if r.returncode:
+            shutil.rmtree(path / "target" / name, ignore_errors=True)
+            say("this file system cannot share builds, the first build will be a full one")
+            return
+
+
+def cmd_slot(o):
+    paths = slot_paths()
+    with lock("slots", fcntl.LOCK_EX, "another slot command"):
+        if o.action == "list":
+            for p in paths:
+                print(f"{p.name}  {slot_state(p)[1]}  {p}")
+        elif o.action == "claim":
+            if not o.name:
+                raise Failed("slot claim needs a branch name")
+            free = sorted((p for p in paths if slot_state(p)[0]), key=lambda p: not p.exists())
+            if not free:
+                raise Failed("every slot is taken: " + "; ".join(
+                    f"{p.name} {slot_state(p)[1]}" for p in paths))
+            path = free[0]
+            if not path.exists():
+                git("worktree", "add", "--detach", str(path), o.base)
+                seed(path)
+            if git("rev-parse", "-q", "--verify", f"refs/heads/{o.name}", check=False):
+                git("switch", o.name, cwd=path)
+            else:
+                git("switch", "--no-track", "-c", o.name, o.base, cwd=path)
+            say(f"{path.name} is on {o.name}")
+            print(path)
+        else:
+            path = next((p for p in paths if p.name == o.name), None) if o.name else top()
+            if path not in paths or not path.exists():
+                raise Failed("not a slot: run it inside one or name it (slot-1)")
+            if git("status", "--porcelain", cwd=path):
+                raise Failed(f"{path.name} has uncommitted changes, commit them first")
+            git("switch", "--detach", cwd=path)
+            say(f"{path.name} is free, its branch and its builds are kept")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(required=True, metavar="command")
+    sub.add_parser("check").set_defaults(run=cmd_check)
+    s = sub.add_parser("gate")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(run=cmd_gate)
+    sub.add_parser("lint").set_defaults(run=cmd_lint)
+    s = sub.add_parser("test")
+    s.add_argument("--crate", action="append")
+    s.set_defaults(run=cmd_test)
+    s = sub.add_parser("cargo", add_help=False)
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s.set_defaults(run=cmd_cargo)
+    sub.add_parser("times").set_defaults(run=cmd_times)
+    s = sub.add_parser("bench")
+    s.add_argument("name")
+    s.add_argument("--bin")
+    s.add_argument("args", nargs=argparse.REMAINDER)
+    s.set_defaults(run=cmd_bench)
+    s = sub.add_parser("slot")
+    s.add_argument("action", choices=("claim", "release", "list"))
+    s.add_argument("name", nargs="?")
+    s.add_argument("--base", default="main")
+    s.set_defaults(run=cmd_slot)
+    # `cargo` takes everything after it, flags included, which argparse would claim for itself.
+    if sys.argv[1:2] == ["cargo"]:
+        o = argparse.Namespace(run=cmd_cargo, args=sys.argv[2:])
+    else:
+        o = p.parse_args()
+    try:
+        o.run(o)
+    except Failed as e:
+        say(f"error: {e}")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1374,7 +1374,18 @@ pub(crate) mod tests {
         }
     }
 
+    /// `None` when the machine has no adapter, unless `VX_REQUIRE_GPU` is set: the gate and CI set
+    /// it so that a missing driver fails the GPU tests instead of skipping them.
     pub(crate) fn headless_device(features: wgpu::Features) -> Option<(wgpu::Device, wgpu::Queue)> {
+        let device = try_headless_device(features);
+        assert!(
+            device.is_some() || std::env::var_os("VX_REQUIRE_GPU").is_none(),
+            "VX_REQUIRE_GPU is set and no GPU device is available"
+        );
+        device
+    }
+
+    fn try_headless_device(features: wgpu::Features) -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

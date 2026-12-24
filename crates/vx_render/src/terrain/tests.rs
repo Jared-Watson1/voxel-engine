@@ -4,22 +4,8 @@ use crate::{PlanetView, SunLight};
 use vx_core::mesh::{FLAG_TRANSITION_FULL_RES, decode_octahedral, secondary_position_voxels};
 use vx_core::{Projection, VertexAttributes};
 
-/// A device without a surface, or `None` when the machine has no adapter (CI).
 fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance =
-        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        compatible_surface: None,
-        ..Default::default()
-    }))
-    .ok()?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("vx_render test device"),
-        ..Default::default()
-    }))
-    .ok()?;
-    Some((device, queue))
+    crate::atmosphere::tests::headless_device(wgpu::Features::empty())
 }
 
 fn adapter_backend() -> String {

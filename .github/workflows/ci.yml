@@ -1,0 +1,51 @@
+# The full checks on every pushed branch, through the same tools/dev commands as on a laptop.
+# Benchmarks and screenshots stay local: a shared runner measures nothing useful.
+name: CI
+
+on:
+  push:
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 -m unittest tools/test_dev.py
+      - run: tools/dev lint
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # A missing driver fails the GPU tests instead of skipping them.
+      VX_REQUIRE_GPU: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Software Vulkan driver
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
+      - run: tools/dev test
+
+  # Generation is bit identical on every machine (D5, D13): the pinned checksums on another CPU.
+  determinism:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: tools/dev test --crate vx_core --crate vx_voxel --crate vx_worldgen --crate vx_universe
