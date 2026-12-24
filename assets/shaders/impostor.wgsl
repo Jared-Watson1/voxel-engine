@@ -357,7 +357,9 @@ fn fs_main(in: DrawOut) -> GBuffer {
     }
     // Coverage and the fades as a dithered share of the pixels, so the filtered coverage of the
     // coarse atlas levels does not shrink a far crown and a fading tree never pops.
-    let pick = picked_view(in, crossfade_noise(in.clip.xy + vec2<f32>(17.0, 43.0)));
+    // The mirrored pixel: at a mere offset the noise is the coverage's own plus a constant, and the
+    // views would share a fading crown unevenly.
+    let pick = picked_view(in, crossfade_noise(in.clip.yx));
     let uv = tile(pick.xy, u32(pick.z));
     let a = textureSampleLevel(atlas_albedo, atlas_sampler, uv, in.frames.w, level);
     let threshold = fract(crossfade_noise(in.clip.xy + vec2<f32>(5.0, 3.0)) + 0.381966);

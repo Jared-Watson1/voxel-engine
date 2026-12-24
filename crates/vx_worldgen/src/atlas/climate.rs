@@ -61,8 +61,10 @@ const LAKE_SOURCE: f32 = 0.7;
 /// one, so 0.5 left no deserts or grasslands at the defaults and 0.15 made a third of the land
 /// desert.
 const RIVER_SOURCE: f32 = 0.3;
-/// Bound of the moisture sweeps and the change under which they stop.
-const MAX_SWEEPS: usize = 64;
+/// Bound of the moisture sweeps and the change under which they stop. Where the wind parts between
+/// two belts each takes air from the other, and a sweep resolves one round trip: about 130 sweeps
+/// at the defaults, more with a longer `moisture_range_km`.
+const MAX_SWEEPS: usize = 512;
 const SWEEP_TOLERANCE: f32 = 1.0e-4;
 /// Nodes a land node takes its air from: four around each of three points.
 const TAPS: usize = 12;
@@ -150,7 +152,12 @@ impl ClimateGrid {
         let e = east(d);
         // Up cross east is north.
         let n = d.cross(e);
-        let poleward = if d.y >= 0.0 { 1.0 } else { -1.0 };
+        // The trades meet along a wandering line about the equator, not on it.
+        let poleward = if d.y + BELT_WANDER * wander >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
         e * sign + n * (MERIDIONAL_WIND * sign * poleward + WIND_WANDER * wander)
     }
 
@@ -789,6 +796,23 @@ mod tests {
         println!("curvature along the wind {rows:.4}, across it {cols:.4}, ratio {ratio:.1}");
         // 5.5 with the mixing and the turning, 151 without.
         assert!(ratio < 12.0, "moisture bands: ratio {ratio}");
+    }
+
+    /// The wind turns at the belts' wandering edges and nowhere along a parallel: over most
+    /// longitudes the meridional part keeps its sign across the equator itself.
+    #[test]
+    fn the_wind_does_not_flip_along_the_equator() {
+        let grid = ClimateGrid::new(32).with_winds(1);
+        let mut flips = 0;
+        for k in 0..360 {
+            // Around the square about the axis, 90 steps to a side.
+            let t = f64::from(k % 90) / 45.0 - 1.0;
+            let (x, z) = [(1.0, t), (-t, 1.0), (-1.0, -t), (t, -1.0)][k as usize / 90];
+            let at = |y: f64| grid.wind(DVec3::new(x, y, z).normalize());
+            flips += usize::from((at(1.0e-6) - at(-1.0e-6)).length() > 0.1);
+        }
+        println!("{flips} of 360 longitudes flip on the equator");
+        assert!(flips < 10);
     }
 
     #[test]

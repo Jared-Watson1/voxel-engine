@@ -139,6 +139,10 @@ const CINDER_CELL_M: f64 = 2_400.0;
 const CINDER_SHARE: f64 = 0.05;
 const CINDER_MAX_M: f64 = 190.0;
 const CINDER_ASPECT: f64 = 2.4;
+/// Most a cone's radius is over its height times the aspect.
+const CINDER_RADIUS_SPREAD: f64 = 1.25;
+/// Ranges (radii of the shield) between which cones stand.
+const CINDER_RANGE: std::ops::Range<f64> = 0.22..0.88;
 /// Chance of a cone in a cell on the rift zone's axis and far from it, and the zone's half width
 /// over the shield's radius (the cones of Mauna Kea and Kohala line their rift zones).
 const CINDER_ON_AXIS: f64 = 0.75;
@@ -462,8 +466,14 @@ impl Form {
         ground: f64,
         spacing_m: f64,
     ) -> f64 {
-        // A cone needs a few nodes across; the coarser levels and the atlas leave them out.
-        if !(0.18..0.92).contains(&r) || spacing_m > 90.0 {
+        // Away from the ring of cones by more than a cone's radius, or on a grid too coarse for the
+        // largest cone, there is nothing to look for.
+        let reach = CINDER_MAX_M * CINDER_ASPECT * CINDER_RADIUS_SPREAD;
+        let margin = reach / e.radius;
+        if r < CINDER_RANGE.start - margin
+            || r > CINDER_RANGE.end + margin
+            || spacing_m >= 0.5 * reach
+        {
             return ground;
         }
         let cell = (q / CINDER_CELL_M).floor();
@@ -483,10 +493,13 @@ impl Form {
                     continue;
                 }
                 let height = (CINDER_SHARE * e.height).min(CINDER_MAX_M) * draw.range(0.35, 1.0);
-                let radius = height * CINDER_ASPECT * draw.range(0.9, 1.25);
+                let radius = height * CINDER_ASPECT * draw.range(0.9, CINDER_RADIUS_SPREAD);
                 let t = (q - at).length() / radius;
-                let rel = at.length() / e.radius;
-                if t >= 1.0 || !(0.22..0.88).contains(&rel) {
+                // The centre's range in the elongated metric of `local`, as `r` is.
+                let rel = DVec2::new(at.dot(self.axis) / self.elongation, at.perp_dot(self.axis))
+                    .length()
+                    / e.radius;
+                if t >= 1.0 || !CINDER_RANGE.contains(&rel) {
                     continue;
                 }
                 // A straight flank to a rounded rim, and a bowl a third as deep as the cone inside.
@@ -1135,6 +1148,59 @@ mod tests {
                 assert!(centre < top - 0.5 * 0.06 * height, "{kind:?}: no caldera");
             }
         }
+    }
+
+    /// No cinder cone is cut off: along rays through the cones of elongated shields the surface has
+    /// no step steeper than a cone's own flank, and a cone fades over the grid spacings instead of
+    /// vanishing between two levels.
+    #[test]
+    fn cinder_cones_are_whole_on_elongated_shields_and_fade_with_the_grid() {
+        let (mut cones, mut worst, mut fading) = (0, 0.0f64, 0.0f64);
+        for seed in 0..60 {
+            let mut lm = landmark(VolcanoKind::Shield, 3800.0, 34_000.0, 0.0);
+            lm.params.values[12] = 0.0;
+            lm.params.values[14] = 1.35;
+            lm.params.seed = seed;
+            let f = Form::of(&lm);
+            let e = f.edifice(0);
+            for across in -4..=4 {
+                let cone = |x: f64, spacing: f64| {
+                    let p = f.axis * x + f.axis.perp() * (f64::from(across) * 300.0);
+                    let (q, _, r) = f.local(p, &e);
+                    f.cinder_cones(0, &e, q, r, 0.0, spacing)
+                };
+                let mut last = 0.0;
+                for k in 0..6000 {
+                    let h = cone(f64::from(k) * 5.0, 1.0);
+                    worst = worst.max((h - last).abs());
+                    cones += usize::from(h > 0.0 && last == 0.0);
+                    last = h;
+                    fading = fading.max(h - cone(f64::from(k) * 5.0, 91.0) - 0.6 * h);
+                }
+            }
+        }
+        println!("{cones} cones, worst step {worst:.1} m over 5 m, worst loss {fading:.1} m");
+        assert!(cones > 100);
+        assert!(worst < 5.0, "a cone is cut: {worst} m over 5 m");
+        // A cone that is large against the grid keeps its height just past the old hard limit.
+        let mut lm = landmark(VolcanoKind::Shield, 3800.0, 34_000.0, 0.0);
+        lm.params.values[12] = 0.0;
+        let f = Form::of(&lm);
+        let e = f.edifice(0);
+        let (mut below, mut above) = (0.0f64, 0.0f64);
+        for i in -120..120 {
+            for j in -120..120 {
+                let p = DVec2::new(f64::from(i), f64::from(j)) * 250.0;
+                let (q, _, r) = f.local(p, &e);
+                below += f.cinder_cones(0, &e, q, r, 0.0, 89.0);
+                above += f.cinder_cones(0, &e, q, r, 0.0, 91.0);
+            }
+        }
+        println!("sum at 89 m {below:.0}, at 91 m {above:.0}");
+        assert!(
+            below > 0.0 && above > 0.9 * below,
+            "{above} against {below}"
+        );
     }
 
     /// A shield's flank carries relief on a fine grid that a coarse grid leaves out, and ice cuts
