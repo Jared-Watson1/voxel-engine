@@ -13,6 +13,9 @@ use super::erosion::Network;
 use super::graph::{NONE, SphereGraph};
 use crate::hydro::{LakeRecord, LakeType, WaterMix};
 
+/// Largest algae weight of a lake, warm and still: a green tinge over the blue. Tuning without a
+/// source.
+const LAKE_ALGAE: f64 = 0.3;
 /// Height over the drainage added on a salt flat and the ground that drains straight to it, metres:
 /// several times the riparian height, so the climate alone waters it. Tuning without a source.
 const SALT_HAND_M: f32 = 60.0;
@@ -404,7 +407,7 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
             sediment: weight_u8(sediment),
             glacial: weight_u8(glacial),
             tannin: weight_u8(tannin),
-            algae: weight_u8(algae * (1.0 - sediment)),
+            algae: weight_u8(LAKE_ALGAE * algae * (1.0 - sediment)),
         });
         lakes.push(LakeRecord {
             level_m: lake.level_m as f32,

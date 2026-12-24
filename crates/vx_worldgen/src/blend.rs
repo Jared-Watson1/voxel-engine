@@ -785,6 +785,7 @@ impl PlanetSampler {
                 }
             },
             || self.exposure_noise(p),
+            || self.marsh_noise(p),
         )
     }
 
@@ -2078,6 +2079,7 @@ mod tests {
                 ridge: 0.0,
             },
             || noise,
+            || 1.0,
         )
     }
 
@@ -2108,6 +2110,7 @@ mod tests {
                                 asked.set(true);
                                 noise
                             },
+                            || 1.0,
                         );
                         let direct = s.exposure_shares(moisture, &relief, noise);
                         assert_eq!((shares.rock, shares.soil, shares.gravel), direct);
@@ -2291,6 +2294,7 @@ mod tests {
                     ridge: 0.0,
                 },
                 || 0.0,
+                || 1.0,
             )
             .mud
         };
@@ -2307,7 +2311,8 @@ mod tests {
                 &ground_site(0.9, 0.9, 0.5),
                 1.0,
                 || panic!("relief"),
-                || panic!("noise")
+                || panic!("noise"),
+                || panic!("pools")
             )
             .mud,
             0.0
@@ -2688,6 +2693,7 @@ mod tests {
                                     ridge: 0.0,
                                 },
                                 || s.exposure_noise(p),
+                                || s.marsh_noise(p),
                             );
                             let now = (shares.rock > 0.5, shares.soil > 0.5);
                             if let Some(l) = last {
@@ -3206,6 +3212,7 @@ mod tests {
                     ridge: c.ridge,
                 },
                 || s.exposure_noise(p),
+                || s.marsh_noise(p),
             );
             let bin = ((slope / 0.1) as usize).min(6);
             bins[bin] += 1;

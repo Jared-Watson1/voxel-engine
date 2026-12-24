@@ -338,7 +338,7 @@ fn the_normals_of_ice_are_level() {
             let w = v.words[1];
             let n =
                 vx_core::mesh::decode_octahedral([(w >> 16) as u8 as i8, (w >> 24) as u8 as i8]);
-            n.as_dvec3().dot(d).clamp(-1.0, 1.0).acos().to_degrees()
+            n.as_dvec3().cross(d).length().to_degrees()
         };
         let worst = |m: &vx_voxel::PackedMesh| m.vertices.iter().map(tilt).fold(0.0, f64::max);
         println!(

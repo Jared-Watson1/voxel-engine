@@ -99,6 +99,13 @@ const MARSH_WET_FROM: f64 = 0.5;
 const MARSH_WET_FULL: f64 = 0.7;
 /// Share of the grass weight that turns to mud at full marsh.
 const MARSH_MUD_SHARE: f64 = 0.6;
+/// Wavelength of the noise that opens the mud of a marsh in patches, metres, and its values where
+/// mud starts and is full: about a third of a marsh is mud, the rest wet grass. Without it the
+/// mud filled whole atlas cells along a river, whose height over the drainage is 0 at every
+/// corner, with the cells' straight edges.
+const MARSH_POOL_WAVELENGTH_M: f64 = 160.0;
+const MARSH_POOL_FROM: f64 = 0.05;
+const MARSH_POOL_FULL: f64 = 0.45;
 /// Ground moisture a full marsh is raised to.
 const MARSH_MOISTURE: f64 = 0.95;
 
@@ -316,7 +323,8 @@ impl PlanetSampler {
     /// beaches, snow). `normal_up` is the cosine between the vertex normal and the radial up (the
     /// marsh reads it); `relief` gives the smoothed slope, the convexity and the ridge value of
     /// the height grid the vertex reads and `noise` the broad noise in -1 to 1
-    /// ([`PlanetSampler::exposure_noise`]). Nothing here depends on the vertex's level, so the
+    /// ([`PlanetSampler::exposure_noise`]); `pools` the noise that opens a marsh in patches
+    /// ([`PlanetSampler::marsh_noise`]). Nothing here depends on the vertex's level, so the
     /// shares at a point agree across the levels that read the same height grid.
     pub(crate) fn cover_shares(
         &self,
@@ -324,6 +332,7 @@ impl PlanetSampler {
         normal_up: f64,
         relief: impl FnOnce() -> ExposureInput,
         noise: impl FnOnce() -> f64,
+        pools: impl FnOnce() -> f64,
     ) -> CoverShares {
         let t = &self.params().terrain;
         let mut shares = CoverShares::default();
@@ -345,7 +354,10 @@ impl PlanetSampler {
             let low = 1.0 - smoothstep(0.5 * t.marsh_hand_m, 1.5 * t.marsh_hand_m, site.hand_m);
             let wet = smoothstep(MARSH_WET_FROM, MARSH_WET_FULL, site.climate);
             let marsh = flat * low * wet;
-            shares.mud = MARSH_MUD_SHARE * marsh * (1.0 - shares.total()).max(0.0);
+            if marsh > 0.0 {
+                let open = smoothstep(MARSH_POOL_FROM, MARSH_POOL_FULL, pools());
+                shares.mud = MARSH_MUD_SHARE * marsh * open * (1.0 - shares.total()).max(0.0);
+            }
         }
         shares
     }
@@ -417,6 +429,12 @@ impl PlanetSampler {
     pub(crate) fn exposure_noise(&self, p: DVec3) -> f64 {
         let scale = self.params().terrain.patch_wavelength_m / EXPOSURE_NOISE_WAVELENGTH_M;
         self.patch_noise_lanes([p * scale + NOISE_OFFSET_M; 4])[0]
+    }
+
+    /// The noise of the mud patches of a marsh at body fixed `p`, in -1 to 1.
+    pub(crate) fn marsh_noise(&self, p: DVec3) -> f64 {
+        let scale = self.params().terrain.patch_wavelength_m / MARSH_POOL_WAVELENGTH_M;
+        self.patch_noise_lanes([p * scale - NOISE_OFFSET_M; 4])[0]
     }
 }
 

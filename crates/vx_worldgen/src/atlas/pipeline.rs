@@ -942,10 +942,11 @@ mod tests {
                     let id = h.lake_id[k];
                     if id != u32::MAX {
                         let level = atlas.water_level.get(face, i, j);
-                        if h.lakes[id as usize].kind == LakeType::Playa {
+                        let lake = &h.lakes[id as usize];
+                        if lake.kind == LakeType::Playa || atlas.lake_is_frozen(id) {
                             assert_eq!(level, PlanetAtlas::NO_WATER);
                         } else {
-                            assert!((level - h.lakes[id as usize].level_m).abs() < 1e-3);
+                            assert!((level - lake.level_m).abs() < 1e-3);
                         }
                         checked += 1;
                     }
