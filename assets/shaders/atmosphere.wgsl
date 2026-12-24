@@ -1257,6 +1257,9 @@ const FOG_FORWARD: f32 = 0.5;
 // Share of the fog's extinction that weakens the light on its way down: the forward lobe carries
 // most of the rest along (the delta scaling of Joseph et al. 1976, `1 - g^2` at g 0.75).
 const FOG_BEAM_LOSS: f32 = 0.44;
+// Share of the light around the fog in its even radiance: over the half of a single scattering, for
+// the light goes on between its droplets, which absorb next to none.
+const FOG_AROUND: f32 = 0.8;
 // The lowest sine of the light's elevation the way down through the fog is measured at.
 const FOG_MIN_SLOPE: f32 = 0.1;
 
@@ -1265,8 +1268,7 @@ fn luminance_of(c: vec3<f32>) -> f32 {
 }
 
 // The fog's light for a camera at radius `r` under unit `up`, `sky` the irradiance of the sky on
-// the horizontal: half the directions around the fog are sky and half the ground it lights, and
-// the light's beam scatters evenly and into the forward lobe.
+// the horizontal: the sky and the ground it lights surround the fog, and the light's beam scatters evenly and into the forward lobe.
 fn light_fog(up: vec3<f32>, r: f32, sky: vec3<f32>) -> FogLight {
     let mu_sun = dot(up, frame.sun_direction.xyz);
     let mu_second = dot(up, atmosphere_frame.second_light.xyz);
@@ -1278,7 +1280,7 @@ fn light_fog(up: vec3<f32>, r: f32, sky: vec3<f32>) -> FogLight {
     let above = fog.x * exp(-max(fog.z, 0.0) * fog.y) / max(fog.y, 1.0e-6);
     let beam = select(sun, second, by_second) * exp(-FOG_BEAM_LOSS * above / max(mu, FOG_MIN_SLOPE));
     var out: FogLight;
-    let around = 0.5 / PI * (sky + atmosphere.ground.rgb * (sky + beam * mu));
+    let around = FOG_AROUND / PI * (sky + atmosphere.ground.rgb * (sky + beam * mu));
     out.light = vec4<f32>(around + beam * ((1.0 - FOG_FORWARD) / (4.0 * PI)) + atmosphere_frame.night_radiance.rgb, 0.0);
     out.beam = vec4<f32>(beam * FOG_FORWARD, select(0.0, 1.0, by_second));
     return out;

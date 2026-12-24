@@ -113,10 +113,11 @@ fn cascade_visibility(i: u32, p: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
 // `distance` metres from the camera: 1 lit, 0 in shadow. The first cascade whose split holds
 // `distance` and whose map holds `p` answers; over the last tenth of its split it blends into
 // the next cascade that holds `p`, or into full light after the last. Outside every cascade,
-// and with shadows faded out above the ground, the light is not shadowed. One lookup site in a
+// and with shadows faded out above the ground, the light is not shadowed. The lighting calls it through
+// `sun_visibility` (air.wgsl), which adds the fog and the clouds. One lookup site in a
 // loop, so the four taps are compiled once: the loop runs once off the blend bands and twice
 // in them.
-fn sun_visibility(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
+fn cascade_sun_visibility(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
     let count = min(shadow.count, 4u);
     if count == 0u || shadow.fade <= 0.0 {
         return 1.0;

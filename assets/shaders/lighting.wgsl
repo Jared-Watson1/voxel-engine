@@ -423,16 +423,21 @@ fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial
     if rise < 0.01 {
         reflected = normalize(reflected + up * (0.01 - rise));
     }
-    let shapes = sky_shapes(n, reflected, up, sky);
-    radiance += m.albedo / PI * (e_horizontal * shapes.n + bounce) * occlusion;
+    var shapes = sky_shapes(n, reflected, up, sky);
+    // Under the fog its even light stands in for the sky (D60).
+    let veil = fog_veil(p);
+    let e_sky = mix(e_horizontal, fog_irradiance(), veil);
+    shapes.n = mix(shapes.n, vec3<f32>(0.5 + 0.5 * dot(n, up)), veil);
+    shapes.r = mix(shapes.r, vec3<f32>(0.5 + 0.5 * dot(reflected, up)), veil);
+    radiance += m.albedo / PI * (e_sky * shapes.n + bounce) * occlusion;
 
     // The sky the GGX lobe reflects: the mean sky radiance over the hemisphere around the
     // reflected ray (its irradiance over pi), sharpening to the sky view LUTs of both lights
     // along the ray for smooth surfaces seen from a low camera.
     if m.glossy {
         let n_v = max(dot(n, v), 1.0e-4);
-        var env = e_horizontal * shapes.r / PI;
-        let sharp = sky.sharp * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, m.roughness));
+        var env = e_sky * shapes.r / PI;
+        let sharp = sky.sharp * (1.0 - veil) * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, m.roughness));
         if sharp > 0.0 {
             let lut = sky_view_lights(sky_view_lut, sky.lut_camera, rotate_onto(reflected, up, sky.up), false) * frame.params.z;
             env = mix(env, lut, sharp);
@@ -509,14 +514,19 @@ fn ambient_terms(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, roughness: f32, cavit
     if rise < 0.01 {
         reflected = normalize(reflected + up * (0.01 - rise));
     }
-    let shapes = sky_shapes(n, reflected, up, sky);
+    var shapes = sky_shapes(n, reflected, up, sky);
+    // Under the fog its even light stands in for the sky (D60).
+    let veil = fog_veil(p);
+    let e_sky = mix(e_horizontal, fog_irradiance(), veil);
+    shapes.n = mix(shapes.n, vec3<f32>(0.5 + 0.5 * dot(n, up)), veil);
+    shapes.r = mix(shapes.r, vec3<f32>(0.5 + 0.5 * dot(reflected, up)), veil);
     var out: AmbientTerms;
-    out.diffuse = (e_horizontal * shapes.n + bounce) * ao;
+    out.diffuse = (e_sky * shapes.n + bounce) * ao;
 
     let occlusion = ao * (1.0 - cavity);
     let n_v = max(dot(n, v), 1.0e-4);
-    var env = e_horizontal * shapes.r / PI;
-    let sharp = sky.sharp * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, roughness));
+    var env = e_sky * shapes.r / PI;
+    let sharp = sky.sharp * (1.0 - veil) * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, roughness));
     if sharp > 0.0 {
         let lut = sky_view_lights(sky_view_lut, sky.lut_camera, rotate_onto(reflected, up, sky.up), false) * frame.params.z;
         env = mix(env, lut, sharp);
@@ -749,6 +759,8 @@ struct Upsampled {
     specular: vec3<f32>,
     luminance: vec3<f32>,
     transmittance: vec3<f32>,
+    // Whether any texel holds terrain; without one the caller computes the air itself.
+    found: bool,
 };
 
 // The low frequency terms at full resolution pixel `coord`, `distance` metres from the camera,
@@ -760,6 +772,7 @@ fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
     out.specular = vec3<f32>(0.0);
     out.luminance = vec3<f32>(0.0);
     out.transmittance = vec3<f32>(1.0);
+    out.found = true;
     let size = vec2<i32>(textureDimensions(ambient_tex));
     let last = size - 1;
     let base = min(coord >> vec2<u32>(1u), last);
@@ -788,7 +801,15 @@ fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
     var k: vec4<f32>;
     if best < UPSAMPLE_MIN_MATCH {
         // No tap matches (a thin feature, or only sky taps): the tap closest in distance.
-        let miss = select(vec4<f32>(1.0e30), abs(error), used);
+        // Sky taps hold no terms, so a pixel among them alone is not found.
+        let found = used & (vec4<f32>(t00.a, t10.a, t01.a, t11.a) > vec4<f32>(0.0));
+        if !any(found) {
+            out.found = false;
+            // The horizontal sky irradiance stands for the ambient of so thin a feature.
+            out.diffuse = vec3<f32>(sky_sh.coefficients[0].w, sky_sh.coefficients[1].w, sky_sh.coefficients[2].w);
+            return out;
+        }
+        let miss = select(vec4<f32>(1.0e30), abs(error), found);
         let nearest = min(min(miss.x, miss.y), min(miss.z, miss.w));
         k = select(vec4<f32>(0.0), vec4<f32>(1.0), miss == vec4<f32>(nearest));
         k = k / (k.x + k.y + k.z + k.w);
@@ -932,7 +953,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 let specular = up.specular;
                 split_air.luminance = up.luminance;
                 split_air.transmittance = up.transmittance;
-                have_air = true;
+                have_air = up.found;
                 let hemisphere = 0.5 + 0.5 * dot(normal, normalize(p));
                 colour = surface_direct(p, normal, -dir, m, sun_vis)
                     + m.albedo / PI * (1.0 - m.cavity) * diffuse

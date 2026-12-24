@@ -60,11 +60,59 @@ fn fog_depth(dir: vec3<f32>, distance: f32) -> f32 {
     return fog.x * path;
 }
 
+// Optical depth of the fog from height `h` above its bottom towards a light of zenith cosine `mu`
+// (`fog_tail` for a point off the view ray; a light under the horizon counts as on it).
+fn fog_towards_light(h: f32, mu: f32) -> f32 {
+    let fog = atmosphere_frame.fog;
+    let slope = max(mu, 0.0);
+    let bend = (1.0 - slope * slope) / length(frame.camera.xyz);
+    let q = 0.5 * slope * fog.y;
+    return fog.x * exp(-max(h, 0.0) * fog.y) / (q + sqrt(q * q + FOUR_OVER_PI * 0.5 * bend * fog.y));
+}
+
+// Height of the point `p` (relative to the planet centre) above the bottom of the fog.
+fn height_in_fog(p: vec3<f32>) -> f32 {
+    return atmosphere_frame.fog.z + length(p) - length(frame.camera.xyz);
+}
+
+// Share of the sky above `p` (relative to the planet centre) the fog over it hides, whose own light
+// replaces it in the ambient.
+fn fog_veil(p: vec3<f32>) -> f32 {
+    let fog = atmosphere_frame.fog;
+    if fog.x <= 0.0 {
+        return 0.0;
+    }
+    return 1.0 - exp(-fog.x * exp(-max(height_in_fog(p), 0.0) * fog.y) / fog.y);
+}
+
+// Unit direction of the light the shadows and the fog follow: the sun, or the moon at night.
+fn main_light() -> vec3<f32> {
+    return select(frame.sun_direction.xyz, atmosphere_frame.second_light.xyz, sky_sh.fog_beam.w > 0.5);
+}
+
+// Irradiance on the horizontal deep in the fog: its even light and the light its forward lobe
+// carries on, which `sun_visibility` takes off the direct light.
+fn fog_irradiance() -> vec3<f32> {
+    let mu = dot(main_light(), normalize(frame.camera.xyz));
+    return PI * sky_sh.fog_light.rgb + sky_sh.fog_beam.rgb * max(mu, FOG_MIN_SLOPE) / FOG_FORWARD;
+}
+
+// Visibility of the shadow light at camera relative `p` on a surface of unit normal `n`, `distance`
+// metres from the camera, behind the terrain and the fog: the hook of the lighting and the water.
+fn sun_visibility(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
+    var visibility = cascade_sun_visibility(p, n, distance);
+    if atmosphere_frame.fog.x > 0.0 {
+        let at = frame.camera.xyz + p;
+        let mu = dot(main_light(), at) / length(at);
+        visibility *= exp(-fog_towards_light(height_in_fog(at), mu));
+    }
+    return visibility;
+}
+
 // Radiance of the lit fog towards the camera along unit `dir`: the light scattered around in it and
 // the forward lobe about the sun, or the moon when it lights the fog.
 fn fog_radiance(dir: vec3<f32>) -> vec3<f32> {
-    let light = select(frame.sun_direction.xyz, atmosphere_frame.second_light.xyz, sky_sh.fog_beam.w > 0.5);
-    return sky_sh.fog_light.rgb + sky_sh.fog_beam.rgb * forward_lobe(dot(dir, light));
+    return sky_sh.fog_light.rgb + sky_sh.fog_beam.rgb * forward_lobe(dot(dir, main_light()));
 }
 
 // The Henyey-Greenstein phase function at `FORWARD_G`, per steradian.

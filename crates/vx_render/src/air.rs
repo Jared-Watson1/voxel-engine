@@ -281,8 +281,8 @@ mod tests {
         assert_eq!(v.cloud_altitude_m, 250.0);
     }
 
-    /// Runs `body`, which fills `out[i]` from `rays[i]`, after the atmosphere's and the air's
-    /// shaders with `frame`'s uniforms bound, and returns the output.
+    /// Runs `body`, which fills `out[i]` from `rays[i]`, after the atmosphere's, the shadows' and
+    /// the air's shaders with `frame`'s uniforms bound, and returns the output.
     fn run_kernel(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -294,6 +294,7 @@ mod tests {
         use wgpu::util::DeviceExt;
         let source = [
             ATMOSPHERE_WGSL,
+            crate::shadow::SHADOW_SAMPLE_WGSL,
             AIR_WGSL,
             "@group(2) @binding(6) var<storage, read> sky_sh: SkySh;
              @group(3) @binding(0) var<storage, read> rays: array<vec4<f32>>;
