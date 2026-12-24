@@ -34,7 +34,7 @@ fn fog_tail(mu: f32, t: f32) -> vec2<f32> {
 // Optical depth of the fog along unit `dir` to `distance`.
 fn fog_depth(dir: vec3<f32>, distance: f32) -> f32 {
     let fog = atmosphere_frame.fog;
-    if fog.x <= 0.0 {
+    if !WEATHER || fog.x <= 0.0 {
         return 0.0;
     }
     let mu = clamp(dot(dir, normalize(frame.camera.xyz)), -1.0, 1.0);
@@ -79,7 +79,7 @@ fn height_in_fog(p: vec3<f32>) -> f32 {
 // replaces it in the ambient.
 fn fog_veil(p: vec3<f32>) -> f32 {
     let fog = atmosphere_frame.fog;
-    if fog.x <= 0.0 {
+    if !WEATHER || fog.x <= 0.0 {
         return 0.0;
     }
     return 1.0 - exp(-fog.x * exp(-max(height_in_fog(p), 0.0) * fog.y) / fog.y);
@@ -105,7 +105,7 @@ fn sun_visibility_under_clouds(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32
     if visibility <= 0.0 {
         return 0.0;
     }
-    if atmosphere_frame.fog.x > 0.0 {
+    if WEATHER && atmosphere_frame.fog.x > 0.0 {
         let at = frame.camera.xyz + p;
         let mu = dot(main_light(), at) / length(at);
         visibility *= exp(-fog_towards_light(height_in_fog(at), mu));
@@ -245,6 +245,13 @@ fn deck_underside(c: f32) -> vec3<f32> {
     return deck_radiance(e, c);
 }
 
+// Distance along unit `dir` to the cloud layer, negative without one ahead.
+fn distance_to_clouds(dir: vec3<f32>) -> f32 {
+    let r = atmosphere_frame.cloud.x;
+    let shell = ray_sphere(frame.camera.xyz, dir, r);
+    return select(shell.y, shell.x, length(frame.camera.xyz) > r);
+}
+
 struct CloudHit {
     // Radiance towards the camera without the air in front.
     radiance: vec3<f32>,
@@ -252,7 +259,7 @@ struct CloudHit {
     distance: f32,
 };
 
-// The cloud layer along unit `dir` in front of a surface `limit` metres away, for a pixel of
+// The cloud layer along unit `dir` where it is nearer than `limit` metres, for a pixel of
 // `pixel_rad`.
 fn cloud_layer(dir: vec3<f32>, limit: f32, pixel_rad: f32) -> CloudHit {
     var out: CloudHit;
@@ -264,8 +271,7 @@ fn cloud_layer(dir: vec3<f32>, limit: f32, pixel_rad: f32) -> CloudHit {
         return out;
     }
     let camera = frame.camera.xyz;
-    let shell = ray_sphere(camera, dir, layer.x);
-    let t = select(shell.y, shell.x, length(camera) > layer.x);
+    let t = distance_to_clouds(dir);
     if t <= 0.0 || t >= limit {
         return out;
     }
@@ -285,7 +291,7 @@ fn cloud_layer(dir: vec3<f32>, limit: f32, pixel_rad: f32) -> CloudHit {
     n += CLOUD_WEIGHTS.w * (textureSampleLevel(cloud_pattern, cloud_sampler, q * CLOUD_PERIODS.w, max(fine, 0.0)).x - 0.5);
     let near = smoothstep(CLOUD_NEAR_M.x, CLOUD_NEAR_M.y, t);
     let rim = smoothstep(0.0, CLOUD_RIM, abs(c));
-    out.opacity = cloud_opacity(n) * layer.z * near * rim * clamp((limit - t) / CLOUD_CONTACT_M, 0.0, 1.0);
+    out.opacity = cloud_opacity(n) * layer.z * near * rim;
     if out.opacity <= 0.0 {
         return out;
     }

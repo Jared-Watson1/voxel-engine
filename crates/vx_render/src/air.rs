@@ -103,6 +103,17 @@ impl AirView {
 }
 
 impl AirView {
+    /// Whether there is any cloud or closed deck to draw.
+    pub(crate) fn draws_clouds(&self) -> bool {
+        self.overcast > 0.0
+            || (self.cloud_layer && self.cloud_cover > 0.0 && self.cloud_opacity > 0.0)
+    }
+
+    /// Whether there is any fog or closed deck, which the pipelines without `WEATHER` leave out.
+    pub(crate) fn has_weather(&self) -> bool {
+        self.fog_per_m > 0.0 || self.overcast > 0.0
+    }
+
     /// `AtmosphereFrame::cloud`, `cloud_origin` and `cloud_wind` on a planet of `radius_m`.
     pub(crate) fn cloud_uniform(&self, radius_m: f64) -> [[f32; 4]; 3] {
         let opacity = if self.cloud_layer {

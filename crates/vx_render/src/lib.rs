@@ -456,8 +456,9 @@ impl GpuTimings {
     /// Names of the passes that count against [`Budgets::SKY_AND_LIGHTING_MS`]: the four LUT
     /// passes (the static two only on frames after a parameter change), the second light's sky
     /// view and aerial perspective LUTs (only where the dominant light changes, D43), the sky SH
-    /// projection (D39) and the lighting pass.
-    pub const SKY_AND_LIGHTING_PASSES: [&'static str; 9] = [
+    /// projection (D39), the half resolution clouds (only while there are any, D60) and the lighting
+    /// passes.
+    pub const SKY_AND_LIGHTING_PASSES: [&'static str; 10] = [
         "transmittance lut",
         "multiple scattering lut",
         "sky view lut",
@@ -466,6 +467,7 @@ impl GpuTimings {
         "aerial perspective lut (second light)",
         "sky sh",
         "lighting ambient",
+        "clouds",
         "lighting",
     ];
     /// Names of the passes that count against [`Budgets::CULL_MS`]: the main view's cull and
@@ -1787,6 +1789,7 @@ impl FramePasses {
         self.air = *air;
         self.atmosphere.set_air(air);
         self.post.set_air(air);
+        self.lighting.set_air(air);
     }
 
     /// Recreates the screen sized targets for a new surface size.

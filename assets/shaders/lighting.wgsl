@@ -44,6 +44,8 @@
 // so the night's small values keep f16 precision. Bound to a 1 x 1 dummy while `fs_ambient`
 // itself renders into it.
 @group(2) @binding(7) var ambient_tex: texture_2d_array<f32>;
+// The half resolution clouds of `fs_clouds_half`, a 1 x 1 dummy while it renders them.
+@group(2) @binding(10) var cloud_tex: texture_2d<f32>;
 
 // Whether `fs_main` reads the low frequency terms from `ambient_tex` (the half resolution
 // lighting, true) or computes them per pixel (false, the image of the M4 lighting bit for bit).
@@ -999,21 +1001,72 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             out = through_fog(out, ray, FOG_SKY_M);
         }
     }
-    if !under {
-        // The clouds in front of it all, with the air and the fog between them and the camera.
-        let end = select(select(FOG_SKY_M, distance, surface), hit.t, wet);
-        let cloud = cloud_layer(ray, end, pixel_rad);
-        if cloud.opacity > 0.0 {
-            let air = air_path(uv, ray, cloud.distance, camera, camera_up, inside, lut_weight, atmosphere_radius_rad);
-            out = mix(out, cloud.radiance * air.transmittance + air.luminance, cloud.opacity);
-        }
-        let around = inside_deck();
-        out = mix(out, around.rgb, around.a);
-    }
     if under {
         out = under_water(out, ray, b, t_ground, water.air.z);
     }
     return vec4<f32>(min(out * exposure.pre, vec3<f32>(HDR_MAX)), 1.0);
+}
+
+// Half resolution pass: the cloud layer behind the pixel at the top left of each 2 x 2 quad, with
+// the air and the fog between it and the camera (D60): radiance times opacity, times
+// `exposure.pre`, and the opacity. The clouds are soft enough for it; what hides them is not, so
+// `fs_clouds` decides that per pixel, and texels hidden for every pixel that reads them stay empty.
+@fragment
+fn fs_clouds_half(in: VertexOut) -> @location(0) vec4<f32> {
+    let last = vec2<i32>(frame.params.xy) - 1;
+    let coord = min(vec2<i32>(in.clip.xy) * 2, last);
+    let uv = (vec2<f32>(coord) + 0.5) / frame.params.xy;
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let ray = normalize(unproject(ndc, 1.0));
+    let pixel_rad = length(fwidth(ray));
+    if camera_under_water() {
+        return vec4<f32>(0.0);
+    }
+    let cam = camera_setup();
+    // The farthest of the pixels that read this texel (reverse-Z).
+    var depth = 1.0;
+    for (var i = 0; i < 9; i++) {
+        let at = clamp(coord + vec2<i32>(i % 3 - 1, i / 3 - 1), vec2<i32>(0), last);
+        depth = min(depth, textureLoad(depth_tex, at, 0));
+    }
+    var end = FOG_SKY_M;
+    if depth > 0.0 {
+        end = length(unproject(ndc, depth));
+    } else {
+        // The ground fallback of `fs_main`.
+        let t_ground = ray_sphere_nearest(cam.camera, ray, view_ground_radius());
+        if t_ground >= 0.0 && length(cam.camera_raw) > view_ground_radius() {
+            end = t_ground;
+        }
+    }
+    let cloud = cloud_layer(ray, end, pixel_rad);
+    if cloud.opacity <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let air = air_path(uv, ray, cloud.distance, cam.camera, cam.camera_up, cam.inside, cam.lut_weight, cam.atmosphere_radius_rad);
+    let seen = (cloud.radiance * air.transmittance + air.luminance) * exposure.pre;
+    return vec4<f32>(min(seen, vec3<f32>(HDR_MAX)) * cloud.opacity, cloud.opacity);
+}
+
+// Blends `cloud_tex` over the lit image, less where the terrain pierces the layer, and the inside
+// of a closed deck over both. Drawn only while there are clouds.
+@fragment
+fn fs_clouds(in: VertexOut) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(in.clip.xy);
+    let texel = (vec2<f32>(coord) * 0.5 + 0.5) / vec2<f32>(textureDimensions(cloud_tex));
+    var out = textureSampleLevel(cloud_tex, lut_sampler, texel, 0.0);
+    let depth = textureLoad(depth_tex, coord, 0);
+    if out.a > 0.0 && depth > 0.0 {
+        let uv = in.clip.xy / frame.params.xy;
+        let pos = unproject(vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0), depth);
+        let distance = length(pos);
+        out *= clamp((distance - distance_to_clouds(pos / distance)) / CLOUD_CONTACT_M, 0.0, 1.0);
+    }
+    if !camera_under_water() {
+        let around = inside_deck();
+        out = out * (1.0 - around.a) + vec4<f32>(around.rgb * exposure.pre, 1.0) * around.a;
+    }
+    return out;
 }
 
 // The air along unit `ray` with no surface in front: the in-scattering with the lights'

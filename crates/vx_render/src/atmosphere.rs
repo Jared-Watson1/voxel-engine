@@ -584,7 +584,8 @@ pub(crate) struct AtmospherePass {
     out_sky_view_second: wgpu::BindGroup,
     out_aerial_second: wgpu::BindGroup,
     out_sky_sh: wgpu::BindGroup,
-    pipelines: LutPipelines,
+    /// Without fog and overcast, and with them (`WEATHER` in the shader).
+    pipelines: [LutPipelines; 2],
     /// [`SkySh`] for the lighting's group 2 binding 6.
     sky_sh: wgpu::Buffer,
     /// The frame's [`AtmosphereFrame`], as written by [`AtmospherePass::prepare_frame`].
@@ -827,54 +828,58 @@ fn layouts(device: &wgpu::Device) -> Layouts {
     }
 }
 
-/// Builds the LUT and sky SH pipelines from one atmosphere.wgsl source inside a validation scope.
+/// Builds the LUT and sky SH pipelines from one atmosphere.wgsl source inside a validation scope,
+/// without the fog and the closed deck and with them.
 fn lut_pipelines(
     device: &wgpu::Device,
     layouts: &Layouts,
     source: &str,
-) -> Result<LutPipelines, String> {
+) -> Result<[LutPipelines; 2], String> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("atmosphere.wgsl"),
         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
     });
-    let build_with = |label, layout, entry, zero_initialize_workgroup_memory| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            module: &module,
-            entry_point: Some(entry),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory,
-                ..Default::default()
-            },
-            cache: None,
-        })
-    };
-    let build = |label, layout, entry| build_with(label, layout, entry, true);
-    let pipelines = LutPipelines {
-        transmittance: build("transmittance lut", &layouts.transmittance, "transmittance"),
-        multi_scattering: build(
-            "multiple scattering lut",
-            &layouts.multi_scattering,
-            "multiple_scattering",
-        ),
-        sky_view: build("sky view lut", &layouts.sky_view, "sky_view"),
-        aerial: build(
-            "aerial perspective lut",
-            &layouts.aerial,
-            "aerial_perspective",
-        ),
-        sky_view_second: build(SKY_VIEW_SECOND_PASS, &layouts.sky_view, "sky_view_second"),
-        aerial_second: build(
-            AERIAL_SECOND_PASS,
-            &layouts.aerial,
-            "aerial_perspective_second",
-        ),
-        // Without the zero initialisation of workgroup memory (see `sh_row` in the shader).
-        sky_sh_rows: build_with("sky sh rows", &layouts.sky_sh, "project_sky_sh_rows", false),
-        sky_sh: build("sky sh", &layouts.sky_sh, "project_sky_sh"),
-    };
+    let pipelines = [0.0, 1.0].map(|weather| {
+        let constants = [("WEATHER", weather)];
+        let build_with = |label, layout, entry, zero_initialize_workgroup_memory| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    zero_initialize_workgroup_memory,
+                },
+                cache: None,
+            })
+        };
+        let build = |label, layout, entry| build_with(label, layout, entry, true);
+        LutPipelines {
+            transmittance: build("transmittance lut", &layouts.transmittance, "transmittance"),
+            multi_scattering: build(
+                "multiple scattering lut",
+                &layouts.multi_scattering,
+                "multiple_scattering",
+            ),
+            sky_view: build("sky view lut", &layouts.sky_view, "sky_view"),
+            aerial: build(
+                "aerial perspective lut",
+                &layouts.aerial,
+                "aerial_perspective",
+            ),
+            sky_view_second: build(SKY_VIEW_SECOND_PASS, &layouts.sky_view, "sky_view_second"),
+            aerial_second: build(
+                AERIAL_SECOND_PASS,
+                &layouts.aerial,
+                "aerial_perspective_second",
+            ),
+            // Without the zero initialisation of workgroup memory (see `sh_row` in the shader).
+            sky_sh_rows: build_with("sky sh rows", &layouts.sky_sh, "project_sky_sh_rows", false),
+            sky_sh: build("sky sh", &layouts.sky_sh, "project_sky_sh"),
+        }
+    });
     match pollster::block_on(scope.pop()) {
         None => Ok(pipelines),
         Some(error) => Err(error.to_string()),
@@ -1179,7 +1184,7 @@ impl AtmospherePass {
                 label: Some("transmittance lut"),
                 timestamp_writes: timer.compute_writes("transmittance lut"),
             });
-            pass.set_pipeline(&self.pipelines.transmittance);
+            pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].transmittance);
             pass.set_bind_group(0, &self.shared.transmittance, &[]);
             pass.set_bind_group(1, &self.out_transmittance, &[]);
             pass.dispatch_workgroups(groups(tw, 8), groups(th, 8), 1);
@@ -1190,7 +1195,9 @@ impl AtmospherePass {
                 label: Some("multiple scattering lut"),
                 timestamp_writes: timer.compute_writes("multiple scattering lut"),
             });
-            pass.set_pipeline(&self.pipelines.multi_scattering);
+            pass.set_pipeline(
+                &self.pipelines[usize::from(self.air.has_weather())].multi_scattering,
+            );
             pass.set_bind_group(0, &self.shared.multi_scattering, &[]);
             pass.set_bind_group(1, &self.out_multi_scattering, &[]);
             pass.dispatch_workgroups(MULTI_SCATTERING_SIZE, MULTI_SCATTERING_SIZE, 1);
@@ -1203,7 +1210,7 @@ impl AtmospherePass {
             label: Some("sky view lut"),
             timestamp_writes: timer.compute_writes("sky view lut"),
         });
-        pass.set_pipeline(&self.pipelines.sky_view);
+        pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].sky_view);
         pass.set_bind_group(0, &self.shared.full[0], &[]);
         pass.set_bind_group(1, &self.out_sky_view, &[]);
         pass.dispatch_workgroups(groups(sw, 8), groups(sh, 8), 1);
@@ -1213,7 +1220,7 @@ impl AtmospherePass {
             label: Some("aerial perspective lut"),
             timestamp_writes: timer.compute_writes("aerial perspective lut"),
         });
-        pass.set_pipeline(&self.pipelines.aerial);
+        pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].aerial);
         pass.set_bind_group(0, &self.shared.full[0], &[]);
         pass.set_bind_group(1, &self.out_aerial, &[]);
         pass.dispatch_workgroups(groups(AERIAL_SIZE, 8), groups(AERIAL_SIZE, 8), 1);
@@ -1225,7 +1232,7 @@ impl AtmospherePass {
                 label: Some(SKY_VIEW_SECOND_PASS),
                 timestamp_writes: timer.compute_writes(SKY_VIEW_SECOND_PASS),
             });
-            pass.set_pipeline(&self.pipelines.sky_view_second);
+            pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].sky_view_second);
             pass.set_bind_group(0, &self.shared.second_light, &[]);
             pass.set_bind_group(1, &self.out_sky_view_second, &[]);
             pass.dispatch_workgroups(groups(sw, 8), groups(sh, 8), 1);
@@ -1235,7 +1242,7 @@ impl AtmospherePass {
                 label: Some(AERIAL_SECOND_PASS),
                 timestamp_writes: timer.compute_writes(AERIAL_SECOND_PASS),
             });
-            pass.set_pipeline(&self.pipelines.aerial_second);
+            pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].aerial_second);
             pass.set_bind_group(0, &self.shared.second_light, &[]);
             pass.set_bind_group(1, &self.out_aerial_second, &[]);
             pass.dispatch_workgroups(groups(AERIAL_SIZE, 8), groups(AERIAL_SIZE, 8), 1);
@@ -1266,9 +1273,9 @@ impl AtmospherePass {
         pass.set_bind_group(1, &self.out_sky_sh, &[]);
         // One workgroup per LUT row, then one for the total; wgpu orders the second dispatch's
         // reads after the first's writes.
-        pass.set_pipeline(&self.pipelines.sky_sh_rows);
+        pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].sky_sh_rows);
         pass.dispatch_workgroups(SKY_VIEW_SIZE[1], 1, 1);
-        pass.set_pipeline(&self.pipelines.sky_sh);
+        pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].sky_sh);
         pass.dispatch_workgroups(1, 1, 1);
     }
 

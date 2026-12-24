@@ -310,6 +310,10 @@ fn multi_scattering(r: f32, mu_sun: f32) -> vec3<f32> {
     return textureSampleLevel(multi_scattering_lut, lut_sampler, multi_scattering_uv(r, mu_sun), 0.0).rgb;
 }
 
+// Whether the pipeline knows fog and closed decks. Air without either is drawn by pipelines that
+// leave their code out: in every step of a march its size alone slows each pixel.
+override WEATHER: bool = true;
+
 // Half the depth of the cloud layer, over which the light turns from that above to that below it.
 const DECK_HALF_M: f32 = 120.0;
 // Share of the light falling on a closed deck that leaves it downwards.
@@ -321,7 +325,7 @@ const DECK_AIR: f32 = 0.5;
 // How much of the sky over radius `r` a closed cloud deck hides, 0 to 1 (D60).
 fn deck_over(r: f32) -> f32 {
     let overcast = atmosphere_frame.cloud_wind.z;
-    if overcast <= 0.0 {
+    if !WEATHER || overcast <= 0.0 {
         return 0.0;
     }
     return overcast * (1.0 - smoothstep(-DECK_HALF_M, DECK_HALF_M, r - atmosphere_frame.cloud.x));
