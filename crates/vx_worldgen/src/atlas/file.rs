@@ -129,6 +129,9 @@ pub(crate) fn cache_key(seed: u64, params: &PlanetParams) -> AtlasKey {
     mix(f(a.mesa_height_m));
     mix(f(a.volcano_height_m));
     mix(f(a.crater_flux));
+    mix(f(a.lake_runoff_share));
+    mix(f(a.lake_evaporation));
+    mix(f(a.playa_share));
     let t = &params.terrain;
     mix(f(t.relief_noise_m));
     mix(f(t.plains_roughness));

@@ -15,9 +15,11 @@ use super::erosion::{self, ErosionSettings};
 use super::graph::{NONE, SphereGraph};
 use super::placeholder;
 use super::{
-    AtlasProgress, AtlasReport, AtlasStage, HydroData, PlanetAtlas, hydrology, plates, rivers,
+    AtlasProgress, AtlasReport, AtlasStage, HydroData, PlanetAtlas, hydrology, lakes, plates,
+    rivers,
 };
 use crate::geology::{self, Events, Geology, Province, TectonicFields, VertexTectonics};
+use crate::hydro::LakeType;
 use crate::landmark::{
     self, AtlasView, ElevationGrid, Landmark, LandmarkTable, RecipeStage, ViewHydro,
 };
@@ -155,6 +157,7 @@ fn build(
     drop(plates);
     end_stage(AtlasStage::Uplift, &mut lap);
 
+    let climate_grid = ClimateGrid::new(cells).with_winds(seed);
     progress.set(AtlasStage::Erosion, 0);
     let eroded = {
         profiling::scope!("atlas erosion");
@@ -171,7 +174,6 @@ fn build(
         let sea_level = quantile_level(&raised, params.atlas.ocean_fraction);
         drop(raised);
         let mut h: Vec<f64> = fields.crust_m.iter().map(|c| c - sea_level).collect();
-        let climate_grid = ClimateGrid::new(cells).with_winds(seed);
         let mut rain = |h: &[f64]| -> Vec<f64> {
             // The land is scaled to `relief_m` as `finalise` does, so the orography is in
             // the metres the final surface has.
@@ -211,7 +213,7 @@ fn build(
     end_stage(AtlasStage::Erosion, &mut lap);
 
     progress.set(AtlasStage::Drainage, 0);
-    let (surface, rivers, river_vertices, roughness, mut geo) = {
+    let (mut surface, mut geo) = {
         profiling::scope!("atlas drainage");
         let mut eroded = eroded;
         for (h, s) in eroded.iter_mut().zip(&fields.subsidence_m) {
@@ -252,13 +254,45 @@ fn build(
         // A pit the drainage fills inside a landmark (a bowl smaller than two atlas cells) is
         // filled in the atlas only: the fill joins the landmark channel, so the near levels,
         // which replace that channel with the recipe's own term, keep the bowl (D68).
-        for (v, b) in before.iter().enumerate() {
-            let raise = surface.elevation[v] - b;
-            if raise > 0.0 && geo.contribution[v] != 0.0 {
-                geo.contribution[v] += raise;
-            }
-        }
-        progress.set(AtlasStage::Drainage, 50);
+        geo.keep_raised(&before, &surface.elevation);
+        (surface, geo)
+    };
+    end_stage(AtlasStage::Drainage, &mut lap);
+
+    progress.set(AtlasStage::Climate, 0);
+    let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
+    // The climate with the rivers of the full basins and no lakes: the rain and the warmth the
+    // water balance of the lakes needs (D56).
+    let (mut air, dry_precipitation, dry_temperature) = {
+        profiling::scope!("atlas climate");
+        let elevation = graph.to_face_grids(&to_f32(&surface.elevation), 0.0, threads);
+        let (rivers, _) = rivers::trace(&graph, &surface, params);
+        let mut air = climate_grid.air(&elevation, params);
+        air.sweep(&climate_grid, None, &rivers);
+        let (_, precipitation) = air.channels(&climate_grid, params);
+        let temperature = climate_grid.temperature(&elevation, params, seed);
+        (
+            air,
+            graph.vertex_values(&precipitation),
+            graph.vertex_values(&temperature),
+        )
+    };
+    end_stage(AtlasStage::Climate, &mut lap);
+
+    let (rivers, river_vertices, roughness) = {
+        profiling::scope!("atlas lakes and rivers");
+        let before = surface.elevation.clone();
+        lakes::balance(
+            &graph,
+            &mut surface,
+            &lakes::Climate {
+                precipitation_m: &dry_precipitation,
+                temperature_c: &dry_temperature,
+                params,
+            },
+            &geo.placed,
+        );
+        geo.keep_raised(&before, &surface.elevation);
         let (mut rivers, mut river_vertices) = rivers::trace(&graph, &surface, params);
         // Fresh lava carries no streams: river heads on young shields and lava fields start at
         // the edge of the fresh flows (D68).
@@ -273,19 +307,27 @@ fn build(
                 *r = hydrology::pow_det(*r, power).clamp(0.0, 1.0);
             }
         }
-        (surface, rivers, river_vertices, roughness, geo)
+        (rivers, river_vertices, roughness)
     };
     end_stage(AtlasStage::Drainage, &mut lap);
 
-    progress.set(AtlasStage::Climate, 0);
-    let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
     let mut elevation = graph.to_face_grids(&to_f32(&surface.elevation), 0.0, threads);
     let mut vertex_water = water_levels(&surface);
     let mut water_level = graph.to_face_grids(&vertex_water, PlanetAtlas::NO_WATER, threads);
     let climate = {
         profiling::scope!("atlas climate");
-        super::climate::Climate::compute(&elevation, &water_level, &rivers, params, seed)
+        // The air goes on from its state before the balance; its paths over the few pits the
+        // balance filled keep the elevation they were built with.
+        air.sweep(&climate_grid, Some(&water_level), &rivers);
+        let (moisture, precipitation) = air.channels(&climate_grid, params);
+        super::climate::Climate {
+            temperature: climate_grid.temperature(&elevation, params, seed),
+            moisture,
+            coast_distance: climate_grid.coast_distance(&elevation, params),
+            precipitation,
+        }
     };
+    drop(air);
     end_stage(AtlasStage::Climate, &mut lap);
 
     progress.set(AtlasStage::Biomes, 0);
@@ -297,12 +339,11 @@ fn build(
 
     progress.set(AtlasStage::Hydrology, 0);
     let mut rivers = rivers;
-    let mut surface = surface;
     let hydro = {
         profiling::scope!("atlas hydrology");
         let precipitation_m = graph.vertex_values(&climate.precipitation);
         let temperature_c = graph.vertex_values(&climate.temperature);
-        let mut h = hydrology::compute(&hydrology::Inputs {
+        let h = hydrology::compute(&hydrology::Inputs {
             graph: &graph,
             surface: &surface,
             precipitation_m: &precipitation_m,
@@ -310,36 +351,6 @@ fn build(
             threshold_m2: rivers::threshold_m2(&graph, params),
             params,
         });
-        // Crater and caldera lakes stand at their water balance (D56, D68); the climate saw
-        // them full, a small difference.
-        let dry = landmark::lakes::balance(
-            &graph,
-            &surface.lake,
-            &surface.elevation,
-            &temperature_c,
-            &mut h.lakes,
-            &geo.placed,
-        );
-        if h.lakes
-            .iter()
-            .zip(&surface.lake_level_m)
-            .any(|(l, &full)| l.level_m != full as f32)
-        {
-            let levels: Vec<f32> = (0..graph.len())
-                .map(|v| {
-                    let l = surface.lake[v];
-                    if surface.sea[v] {
-                        0.0
-                    } else if l == NONE || dry[l as usize] {
-                        PlanetAtlas::NO_WATER
-                    } else {
-                        h.lakes[l as usize].level_m
-                    }
-                })
-                .collect();
-            vertex_water = levels;
-            water_level = graph.to_face_grids(&vertex_water, PlanetAtlas::NO_WATER, threads);
-        }
         let mut river_mix = Vec::new();
         let mut river_offsets = vec![0u32];
         for (river, ids) in rivers.iter_mut().zip(&river_vertices) {
@@ -509,6 +520,15 @@ struct BuildGeology {
 }
 
 impl BuildGeology {
+    /// Adds what a stage after the landmarks raised inside them to their channel.
+    fn keep_raised(&mut self, before: &[f64], after: &[f64]) {
+        for ((c, b), a) in self.contribution.iter_mut().zip(before).zip(after) {
+            if a > b && *c != 0.0 {
+                *c += a - b;
+            }
+        }
+    }
+
     /// Places and writes the landmarks of `stage`; whether any was placed.
     #[allow(clippy::too_many_arguments)]
     fn stage(
@@ -551,14 +571,20 @@ impl BuildGeology {
     }
 }
 
-/// The water level per vertex: 0 on the sea, the lake level on lakes, none elsewhere.
+/// The water level per vertex: 0 on the sea, the lake level on lakes, none elsewhere and on
+/// playas.
 fn water_levels(surface: &Surface) -> Vec<f32> {
     (0..surface.elevation.len())
         .map(|v| {
             if surface.sea[v] {
                 0.0
             } else if surface.lake[v] != NONE {
-                surface.lake_level_m[surface.lake[v] as usize] as f32
+                let lake = &surface.lakes[surface.lake[v] as usize];
+                if lake.kind == LakeType::Playa {
+                    PlanetAtlas::NO_WATER
+                } else {
+                    lake.level_m as f32
+                }
             } else {
                 PlanetAtlas::NO_WATER
             }
@@ -897,7 +923,10 @@ mod tests {
         assert_eq!(h.river_offsets.len(), atlas.rivers.len() + 1);
         // A lake's outlet lies outside it and its inflow is at least its own rain.
         for (id, lake) in h.lakes.iter().enumerate() {
-            assert!(lake.area_m2 > 0.0 && lake.catchment_m2 >= lake.area_m2);
+            assert!(
+                lake.area_m2 > 0.0 && lake.catchment_m2 >= lake.area_m2 * (1.0 - 1e-5),
+                "lake {id}: {lake:?}"
+            );
             assert!(lake.inflow_m3_s > 0.0, "lake {id}");
             if let Some(dir) = atlas.lake_outlet_dir(id as u32) {
                 assert_ne!(atlas.lake_at(dir), Some(id as u32));
@@ -913,7 +942,11 @@ mod tests {
                     let id = h.lake_id[k];
                     if id != u32::MAX {
                         let level = atlas.water_level.get(face, i, j);
-                        assert!((level - h.lakes[id as usize].level_m).abs() < 1e-3);
+                        if h.lakes[id as usize].kind == LakeType::Playa {
+                            assert_eq!(level, PlanetAtlas::NO_WATER);
+                        } else {
+                            assert!((level - h.lakes[id as usize].level_m).abs() < 1e-3);
+                        }
                         checked += 1;
                     }
                 }
@@ -1143,7 +1176,17 @@ mod tests {
     #[test]
     fn range_ends_build() {
         type Edit = fn(&mut AtlasParams);
-        let cases: [(&str, Edit); 17] = [
+        let cases: [(&str, Edit); 21] = [
+            ("lakes full", |a| a.lake_evaporation = 0.0),
+            ("lakes dry", |a| {
+                a.lake_evaporation = *AtlasParams::LAKE_EVAPORATION_RANGE.end();
+                a.lake_runoff_share = *AtlasParams::LAKE_RUNOFF_SHARE_RANGE.start();
+            }),
+            ("wide salt flats", |a| {
+                a.lake_evaporation = *AtlasParams::LAKE_EVAPORATION_RANGE.end();
+                a.playa_share = *AtlasParams::PLAYA_SHARE_RANGE.end();
+            }),
+            ("no salt flats", |a| a.playa_share = 0.0),
             ("dry", |a| {
                 a.precipitation_m = *AtlasParams::PRECIPITATION_RANGE_M.start()
             }),

@@ -80,16 +80,29 @@ pub enum LakeType {
 }
 
 impl LakeType {
+    /// Every type in the order of its numeric value.
+    pub const ALL: [LakeType; 5] = [
+        Self::FloodBasin,
+        Self::Terminal,
+        Self::Playa,
+        Self::Tarn,
+        Self::Finger,
+    ];
+
+    /// Lower case name for the viewer and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FloodBasin => "flood basin",
+            Self::Terminal => "terminal",
+            Self::Playa => "salt flat",
+            Self::Tarn => "tarn",
+            Self::Finger => "finger",
+        }
+    }
+
     /// The type stored as `index`, `None` for an unknown value.
     pub fn from_index(index: u8) -> Option<Self> {
-        Some(match index {
-            0 => Self::FloodBasin,
-            1 => Self::Terminal,
-            2 => Self::Playa,
-            3 => Self::Tarn,
-            4 => Self::Finger,
-            _ => return None,
-        })
+        Self::ALL.get(usize::from(index)).copied()
     }
 }
 
@@ -215,6 +228,15 @@ impl WaterMix {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lake_types_keep_their_values() {
+        for (index, kind) in LakeType::ALL.iter().enumerate() {
+            assert_eq!(*kind as usize, index);
+            assert_eq!(LakeType::from_index(index as u8), Some(*kind));
+        }
+        assert_eq!(LakeType::from_index(LakeType::ALL.len() as u8), None);
+    }
 
     #[test]
     fn a_water_mix_blends_continuously_between_the_presets() {

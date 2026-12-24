@@ -11,10 +11,11 @@ use vx_core::PlanetParams;
 
 use super::erosion::Network;
 use super::graph::{NONE, SphereGraph};
-use crate::hydro::{LakeRecord, LakeType, WaterMix};
+use crate::hydro::{LakeRecord, WaterMix};
 
 use super::climate::exp_neg;
 use super::drainage::Surface;
+use super::lakes;
 
 /// Seconds in a Julian year: precipitation in metres per year becomes a flow in m^3/s.
 pub(crate) const SECONDS_PER_YEAR: f64 = 31_557_600.0;
@@ -93,7 +94,7 @@ pub(crate) struct Hydrology {
     pub(crate) hand: Vec<f32>,
     /// Strahler order on the network of vertices at or over the river threshold, 0 elsewhere.
     pub(crate) strahler: Vec<u8>,
-    /// Discharge in m^3/s, 0 on the sea.
+    /// Discharge in m^3/s, 0 on the sea; at a lake's outlet before its own losses.
     pub(crate) discharge: Vec<f64>,
     /// Lake id per vertex, [`NONE`] off lakes.
     pub(crate) lake_id: Vec<u32>,
@@ -147,8 +148,53 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
             }
         })
         .collect();
+    // The vertex each lake passes its water on from: the last of its vertices the stack reaches
+    // from the sources, whose receiver lies outside it (the bottom of a lake without an outlet).
+    // A lake may touch two ways out at its level; like `lakes::balance`, all its water takes the
+    // one, so a lake has one outlet.
+    let climate = lakes::Climate {
+        precipitation_m,
+        temperature_c,
+        params,
+    };
+    let lake_count = surface.lakes.len();
+    let mut lake_loss = vec![0.0f64; lake_count];
+    for v in 0..count {
+        if let Some(lake) = surface.lakes.get(surface.lake[v] as usize) {
+            lake_loss[surface.lake[v] as usize] += climate.loss_m3_s(graph, v, lake.seepage_m);
+        }
+    }
+    let mut exit = vec![NONE; lake_count];
+    let mut lake_catchment = vec![0.0f64; lake_count];
+    let mut held = vec![0.0f64; lake_count];
+    for &v in net.stack.iter().rev() {
+        let (l, r) = (surface.lake[v as usize], net.receiver[v as usize]);
+        if l != NONE && (r == NONE || surface.lake[r as usize] != l) {
+            exit[l as usize] = v;
+        }
+    }
+    // The discharge: the rain accumulated down the receivers, less what each lake it passes
+    // loses (D56).
     let discharge = {
-        let mut q = accumulate(net, runoff.clone());
+        let mut q = runoff.clone();
+        for &v in net.stack.iter().rev() {
+            let v = v as usize;
+            let (l, r) = (surface.lake[v], net.receiver[v]);
+            let mut passed = q[v];
+            if l != NONE && (r == NONE || surface.lake[r as usize] != l) {
+                let l = l as usize;
+                lake_catchment[l] += net.area_m2[v];
+                if exit[l] != v as u32 {
+                    held[l] += passed;
+                    continue;
+                }
+                q[v] += held[l];
+                passed = (q[v] - lake_loss[l]).max(0.0);
+            }
+            if r != NONE {
+                q[r as usize] += passed;
+            }
+        }
         for (x, &sea) in q.iter_mut().zip(&surface.sea) {
             if sea {
                 *x = 0.0;
@@ -285,11 +331,8 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
         .collect();
 
     // The lake table.
-    let lake_count = surface.lake_level_m.len();
-    let mut area = vec![0.0f64; lake_count];
     let mut temp_sum = vec![0.0f64; lake_count];
     let mut members = vec![0u32; lake_count];
-    let mut exit: Vec<(u32, f64)> = vec![(NONE, -1.0); lake_count];
     #[allow(clippy::needless_range_loop)]
     for v in 0..count {
         let id = surface.lake[v];
@@ -297,13 +340,8 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
             continue;
         }
         let l = id as usize;
-        area[l] += graph.area_m2[v];
         temp_sum[l] += f64::from(temperature_c[v]);
         members[l] += 1;
-        let r = net.receiver[v];
-        if (r == NONE || surface.lake[r as usize] != id) && net.area_m2[v] > exit[l].1 {
-            exit[l] = (v as u32, net.area_m2[v]);
-        }
     }
     let mut first_node = vec![NONE; count];
     for (k, &v) in graph.face_vertex.iter().enumerate() {
@@ -314,10 +352,10 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
     let mut lakes = Vec::with_capacity(lake_count);
     let mut lake_outlet_dirs = Vec::with_capacity(lake_count);
     let mut lake_mix = Vec::with_capacity(lake_count);
-    for l in 0..lake_count {
-        let (member, _) = exit[l];
+    for (l, lake) in surface.lakes.iter().enumerate() {
+        let member = exit[l];
         let (inflow, catchment, outlet, dir, glacial, tannin, sediment_q) = if member == NONE {
-            (0.0, area[l], NONE, DVec3::ZERO, 0.0, 0.0, 0.0)
+            (0.0, lake.area_m2, NONE, DVec3::ZERO, 0.0, 0.0, 0.0)
         } else {
             let m = member as usize;
             let r = net.receiver[m];
@@ -328,7 +366,7 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
             };
             (
                 discharge[m],
-                net.area_m2[m],
+                lake_catchment[l],
                 outlet,
                 dir,
                 (2.0 * share(&glacial_sum, m)).min(1.0),
@@ -341,7 +379,7 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
         let sediment = 0.35 * sediment_of(sediment_q, 0.0);
         // Residence time of a lake taken as five metres deep, in days.
         let residence_days = if inflow > 0.0 {
-            area[l] * 5.0 / inflow / 86_400.0
+            lake.area_m2 * 5.0 / inflow / 86_400.0
         } else {
             1.0e4
         };
@@ -353,12 +391,12 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
             algae: weight_u8(algae * (1.0 - sediment)),
         });
         lakes.push(LakeRecord {
-            level_m: surface.lake_level_m[l] as f32,
-            area_m2: area[l] as f32,
+            level_m: lake.level_m as f32,
+            area_m2: lake.area_m2 as f32,
             outlet_vertex: outlet,
             inflow_m3_s: inflow as f32,
             catchment_m2: catchment as f32,
-            kind: LakeType::FloodBasin,
+            kind: lake.kind,
         });
         lake_outlet_dirs.push(dir);
     }

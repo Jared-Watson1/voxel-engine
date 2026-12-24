@@ -21,6 +21,7 @@ pub(crate) mod erosion;
 mod file;
 pub(crate) mod graph;
 pub(crate) mod hydrology;
+pub(crate) mod lakes;
 mod pipeline;
 #[cfg(test)]
 pub(crate) use pipeline::effective_params;
@@ -686,6 +687,22 @@ impl PlanetAtlas {
         let (i, j) = self.elevation.nearest_node(x, y);
         let id = self.hydro.lake_id[self.elevation.index(face, i, j)];
         (id != u32::MAX).then_some(id)
+    }
+
+    /// Calls `visit` with the lake id and the direction of every node of a lake or a salt flat, in
+    /// node order; the nodes the faces share come once per face.
+    pub fn for_each_lake_node(&self, mut visit: impl FnMut(u32, DVec3)) {
+        let n = self.cells as i32;
+        for face in 0..6u8 {
+            for j in 0..=n {
+                for i in 0..=n {
+                    let id = self.hydro.lake_id[self.elevation.index(face, i, j)];
+                    if id != u32::MAX {
+                        visit(id, node_direction(face, n, i, j));
+                    }
+                }
+            }
+        }
     }
 
     /// One record per lake (D56); `outlet_vertex` is the face major node index

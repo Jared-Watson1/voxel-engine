@@ -6,14 +6,16 @@ use vx_core::PlanetParams;
 
 use super::erosion::{Network, network, priority_flood};
 use super::graph::{NONE, SphereGraph, par_chunks};
+use super::lakes::Lake;
 use super::plates::{fbm4, for_lanes};
+use crate::hydro::LakeType;
 use crate::seed::derive_seed;
 use crate::simplex::LANES;
 
 /// A depression is a lake where its fill level stands at least this far over the floor.
-const LAKE_MIN_DEPTH_M: f64 = 1.0;
+pub(crate) const LAKE_MIN_DEPTH_M: f64 = 1.0;
 /// Lakes of fewer vertices are filled in (single cell pits are artefacts of the grid).
-const LAKE_MIN_VERTICES: usize = 2;
+pub(crate) const LAKE_MIN_VERTICES: usize = 2;
 const STREAM_SCOUR: u64 = 0x47;
 /// Depth of the glacial scour pits as a share of `relief_m`, the band of land elevations they
 /// cut into (a share of `relief_m`) and their base frequency per cell of the face edge.
@@ -29,8 +31,8 @@ pub(crate) struct Surface {
     pub(crate) fill: Vec<f64>,
     /// Lake id per vertex, `NONE` off lakes.
     pub(crate) lake: Vec<u32>,
-    /// Water level per lake id.
-    pub(crate) lake_level_m: Vec<f64>,
+    /// The lakes by id: full to the spill until the water balance (`lakes::balance`, D56).
+    pub(crate) lakes: Vec<Lake>,
     pub(crate) network: Network,
 }
 
@@ -94,18 +96,19 @@ pub(crate) fn shape(
     h
 }
 
-/// The second half of [`finalise`]: the filled surface, the lakes and the drainage network.
+/// The second half of [`finalise`]: the filled surface, the lakes at their spill and the drainage
+/// network.
 pub(crate) fn drain(graph: &SphereGraph, mut h: Vec<f64>, threads: usize) -> Surface {
     let sea: Vec<bool> = h.iter().map(|&x| x <= 0.0).collect();
     let fill = priority_flood(graph, &h, &sea);
-    let (lake, lake_level_m) = lakes(graph, &mut h, &fill, &sea);
+    let (lake, lakes) = lakes(graph, &mut h, &fill, &sea);
     let network = network(graph, &fill, &sea, threads);
     Surface {
         elevation: h,
         sea,
         fill,
         lake,
-        lake_level_m,
+        lakes,
         network,
     }
 }
@@ -141,13 +144,13 @@ fn scour(graph: &SphereGraph, h: &mut [f64], params: &PlanetParams, seed: u64, t
 /// Labels the lakes (connected vertices whose fill stands `LAKE_MIN_DEPTH_M` over the floor, at
 /// least `LAKE_MIN_VERTICES` of them) in increasing index order and fills every other depression
 /// to its fill level, so it is dry land.
-fn lakes(graph: &SphereGraph, h: &mut [f64], fill: &[f64], sea: &[bool]) -> (Vec<u32>, Vec<f64>) {
+fn lakes(graph: &SphereGraph, h: &mut [f64], fill: &[f64], sea: &[bool]) -> (Vec<u32>, Vec<Lake>) {
     let count = graph.len();
     let wet: Vec<bool> = (0..count)
         .map(|v| !sea[v] && fill[v] - h[v] >= LAKE_MIN_DEPTH_M)
         .collect();
     let mut lake = vec![NONE; count];
-    let mut levels = Vec::new();
+    let mut lakes: Vec<Lake> = Vec::new();
     let mut members: Vec<u32> = Vec::new();
     let mut work: Vec<u32> = Vec::new();
     let mut seen = vec![false; count];
@@ -168,13 +171,20 @@ fn lakes(graph: &SphereGraph, h: &mut [f64], fill: &[f64], sea: &[bool]) -> (Vec
             }
         }
         if members.len() >= LAKE_MIN_VERTICES {
-            let id = levels.len() as u32;
+            let id = lakes.len() as u32;
             let mut level = f64::MIN;
+            let mut area = 0.0;
             for &m in &members {
                 lake[m as usize] = id;
                 level = level.max(fill[m as usize]);
+                area += graph.area_m2[m as usize];
             }
-            levels.push(level);
+            lakes.push(Lake {
+                level_m: level,
+                area_m2: area,
+                kind: LakeType::FloodBasin,
+                seepage_m: 0.0,
+            });
         }
     }
     for v in 0..count {
@@ -182,7 +192,7 @@ fn lakes(graph: &SphereGraph, h: &mut [f64], fill: &[f64], sea: &[bool]) -> (Vec
             h[v] = fill[v];
         }
     }
-    (lake, levels)
+    (lake, lakes)
 }
 
 #[inline(always)]

@@ -9,7 +9,7 @@ use std::time::Instant;
 use glam::DVec3;
 use vx_core::PlanetParams;
 use vx_worldgen::{
-    AtlasProgress, AtlasReport, AtlasSample, AtlasStage, Biome, Discovery, HydroSample,
+    AtlasProgress, AtlasReport, AtlasSample, AtlasStage, Biome, Discovery, HydroSample, LakeType,
     LandmarkKind, PlanetAtlas, ProvinceKind,
 };
 
@@ -179,6 +179,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
         hy.lakes,
         hy.lake_area_km2
     );
+    print_lakes(&atlas);
     let mut land = land_elevations(&atlas);
     if !land.is_empty() {
         land.sort_by(f64::total_cmp);
@@ -636,6 +637,44 @@ fn ramp_temperature(c: f64) -> [u8; 3] {
         ],
         c,
     )
+}
+
+/// The lake table by type: how many, how large, and the largest with its place (D56).
+fn print_lakes(atlas: &PlanetAtlas) {
+    let table = atlas.lake_table();
+    for kind in LakeType::ALL {
+        let of_kind = || table.iter().enumerate().filter(|(_, l)| l.kind == kind);
+        let count = of_kind().count();
+        let Some((id, largest)) = of_kind().max_by(|a, b| a.1.area_m2.total_cmp(&b.1.area_m2))
+        else {
+            continue;
+        };
+        let area: f64 = of_kind().map(|(_, l)| f64::from(l.area_m2)).sum();
+        let (lat, lon) = lake_place(atlas, id as u32);
+        println!(
+            "  {:<12} {count:>5}, {:>7.0} km^2, largest {:.0} km^2 at {:.0} m, --latitude {lat:.4} --longitude {lon:.4}",
+            kind.name(),
+            area / 1.0e6,
+            largest.area_m2 / 1.0e6,
+            largest.level_m,
+        );
+    }
+}
+
+/// Latitude and longitude in degrees of the node of lake `id` deepest under its level.
+fn lake_place(atlas: &PlanetAtlas, id: u32) -> (f64, f64) {
+    let level = f64::from(atlas.lake_table()[id as usize].level_m);
+    let mut best = (f64::MIN, DVec3::Y);
+    atlas.for_each_lake_node(|lake, dir| {
+        if lake == id {
+            let depth = level - atlas.elevation_m(dir);
+            if depth > best.0 {
+                best = (depth, dir);
+            }
+        }
+    });
+    let d = best.1;
+    (d.y.asin().to_degrees(), (-d.z).atan2(d.x).to_degrees())
 }
 
 /// Hypsometric tints with the sea in blue, lakes in light blue and a hillshade from the pixel

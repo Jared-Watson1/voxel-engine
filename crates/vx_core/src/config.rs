@@ -386,6 +386,19 @@ pub struct AtlasParams {
     /// collects per Gyr before erosion removes them. Design default 1.0. Range
     /// [`AtlasParams::CRATER_FLUX_RANGE`].
     pub crater_flux: f64,
+    /// Share of the rain on a lake's catchment that reaches the lake, the rest evaporating on the
+    /// land (D56). Design default 0.5 (general hydrology: 0.6 and more in cold wet country, under
+    /// 0.1 in deserts; one value for the planet). Range [`AtlasParams::LAKE_RUNOFF_SHARE_RANGE`].
+    pub lake_runoff_share: f64,
+    /// Factor on the evaporation from open water in the water balance of the lakes (D56), which
+    /// rises with the temperature from 0.15 m a year in the cold to 2.5 m in hot deserts. 0 fills
+    /// every basin to its spill, over 1 suits a thin or windy atmosphere. Design default 1.0.
+    /// Range [`AtlasParams::LAKE_EVAPORATION_RANGE`].
+    pub lake_evaporation: f64,
+    /// Share of a closed basin's full lake under which the balance leaves no lake but a salt
+    /// flat, which covers this share of the basin (D56). Design default 0.12. Range
+    /// [`AtlasParams::PLAYA_SHARE_RANGE`].
+    pub playa_share: f64,
 }
 
 /// Atmosphere of one planet for the Hillaire sky (D8, D25), given as zenith optical depths and
@@ -983,6 +996,9 @@ impl Default for AtlasParams {
             mesa_height_m: 350.0,
             volcano_height_m: 5500.0,
             crater_flux: 1.0,
+            lake_runoff_share: 0.5,
+            lake_evaporation: 1.0,
+            playa_share: 0.12,
         }
     }
 }
@@ -1028,6 +1044,12 @@ impl AtlasParams {
     pub const VOLCANO_HEIGHT_RANGE_M: RangeInclusive<f64> = 500.0..=15000.0;
     /// Supported range of `crater_flux`.
     pub const CRATER_FLUX_RANGE: RangeInclusive<f64> = 0.0..=10.0;
+    /// Supported range of `lake_runoff_share`.
+    pub const LAKE_RUNOFF_SHARE_RANGE: RangeInclusive<f64> = 0.05..=1.0;
+    /// Supported range of `lake_evaporation`.
+    pub const LAKE_EVAPORATION_RANGE: RangeInclusive<f64> = 0.0..=5.0;
+    /// Supported range of `playa_share`.
+    pub const PLAYA_SHARE_RANGE: RangeInclusive<f64> = 0.0..=0.5;
 
     /// Checks every field against its supported range.
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -1142,6 +1164,21 @@ impl AtlasParams {
             "atlas.crater_flux",
             self.crater_flux,
             &Self::CRATER_FLUX_RANGE,
+        )?;
+        check(
+            "atlas.lake_runoff_share",
+            self.lake_runoff_share,
+            &Self::LAKE_RUNOFF_SHARE_RANGE,
+        )?;
+        check(
+            "atlas.lake_evaporation",
+            self.lake_evaporation,
+            &Self::LAKE_EVAPORATION_RANGE,
+        )?;
+        check(
+            "atlas.playa_share",
+            self.playa_share,
+            &Self::PLAYA_SHARE_RANGE,
         )
     }
 }
@@ -3048,6 +3085,9 @@ mod tests {
             ("mesa_height_m", AtlasParams::MESA_HEIGHT_RANGE_M),
             ("volcano_height_m", AtlasParams::VOLCANO_HEIGHT_RANGE_M),
             ("crater_flux", AtlasParams::CRATER_FLUX_RANGE),
+            ("lake_runoff_share", AtlasParams::LAKE_RUNOFF_SHARE_RANGE),
+            ("lake_evaporation", AtlasParams::LAKE_EVAPORATION_RANGE),
+            ("playa_share", AtlasParams::PLAYA_SHARE_RANGE),
         ] {
             for v in [*range.start(), *range.end()] {
                 planet(&format!("(atlas: ({field}: {v:?}))"))

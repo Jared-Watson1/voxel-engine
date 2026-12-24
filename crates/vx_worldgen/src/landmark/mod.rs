@@ -67,7 +67,6 @@ pub mod crater;
 pub mod falls;
 pub mod glacial;
 pub mod karst;
-pub(crate) mod lakes;
 pub mod mesa;
 pub mod monolith;
 pub(crate) mod profile;

@@ -80,7 +80,7 @@ pub(crate) fn trace(
             let end_level = if surface.sea[r] {
                 Some(0.0)
             } else if surface.lake[r] != NONE {
-                Some(surface.lake_level_m[surface.lake[r] as usize] as f32)
+                Some(surface.lakes[surface.lake[r] as usize].level_m as f32)
             } else if main_donor[r] != v as u32 {
                 Some(surface.fill[r] as f32)
             } else {

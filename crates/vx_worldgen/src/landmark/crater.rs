@@ -11,7 +11,7 @@
 //! scales with `1 / g`, so a light world keeps bowls where a heavy one has terraced craters.
 //! Rain, frost and wind then lower the rim, fill the floor and strip the ejecta; a wet crater
 //! below its rim holds a lake (the hydrology fills the depression and the water balance decides
-//! its level, see `landmark::lakes`).
+//! its level, see `atlas::lakes`).
 //!
 //! The crater list comes from the geology's events (`geology::events`): the count follows the
 //! surface age and the impact flux, sizes a power law `N(>D) ~ D^-2`, and erosion removes a

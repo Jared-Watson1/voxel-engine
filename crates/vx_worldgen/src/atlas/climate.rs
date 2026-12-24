@@ -285,6 +285,14 @@ impl ClimateGrid {
         rivers: &[River],
         params: &PlanetParams,
     ) -> (Vec<f32>, Vec<f32>) {
+        let mut air = self.air(elevation, params);
+        air.sweep(self, water_level, rivers);
+        air.result()
+    }
+
+    /// The air over `elevation` before any lake or river wets it: moist over the ocean, and for
+    /// each land node where its air comes from and what it loses on the way.
+    pub(crate) fn air(&self, elevation: &FaceGrids, params: &PlanetParams) -> Air {
         let n = self.n;
         let cells = n as u32;
         let radius_m = params.radius_m();
@@ -292,23 +300,9 @@ impl ClimateGrid {
         let count = elev.len();
 
         let mut vapour = vec![0.0f32; count];
-        let mut source = vec![0.0f32; count];
-        let lakes = water_level.map(|w| self.gather(w));
         for v in 0..count {
             if elev[v] <= 0.0 {
                 vapour[v] = 1.0;
-            } else if lakes.as_ref().is_some_and(|l| l[v] > NO_WATER_BELOW) {
-                source[v] = LAKE_SOURCE;
-            }
-        }
-        for river in rivers {
-            for point in &river.points {
-                let (face, x, y) = locate(point.dir);
-                let (i, j) = nearest_node_of(cells, x, y);
-                let v = self.ident.vertex[self.ident.slot(face, i, j)] as usize;
-                if elev[v] > 0.0 {
-                    source[v] = source[v].max(RIVER_SOURCE);
-                }
             }
         }
 
@@ -377,33 +371,13 @@ impl ClimateGrid {
             taps.tap.push(tap);
             taps.weight.push(weights.map(|w| w as f32));
             taps.keep.push(exp_neg(lift / OROGRAPHIC_SCALE_M) as f32);
-            taps.source.push(source[v]);
         }
-
-        for _ in 0..MAX_SWEEPS {
-            let mut change = 0.0f32;
-            for k in 0..taps.vertex.len() {
-                let up = taps.upwind(k, &vapour);
-                let value = (up * step_loss * taps.keep[k]).max(taps.source[k]);
-                let v = taps.vertex[k] as usize;
-                change = change.max((value - vapour[v]).abs());
-                vapour[v] = value;
-            }
-            if change < SWEEP_TOLERANCE {
-                break;
-            }
+        Air {
+            taps,
+            vapour,
+            source: Vec::new(),
+            step_loss,
         }
-
-        let mut moisture = vapour.clone();
-        let mut shares = vec![0.0f32; count];
-        for k in 0..taps.vertex.len() {
-            let carried = taps.upwind(k, &vapour) * step_loss;
-            let dropped = carried * (1.0 - taps.keep[k]);
-            let v = taps.vertex[k] as usize;
-            moisture[v] = (vapour[v] + RAIN_SHARE * dropped).clamp(0.0, 1.0);
-            shares[v] = dropped;
-        }
-        (moisture, shares)
     }
 
     /// Distance in metres from each land node to the nearest ocean node (the elevation at or
@@ -525,6 +499,92 @@ fn precipitation_of(moisture: &[f32], dropped: &[f32], max_m: f64) -> Vec<f32> {
         .collect()
 }
 
+/// The moisture of the air over the land and what carries it ([`ClimateGrid::air`]): one build
+/// takes the climate twice, before the water balance of the lakes with the rivers alone and after
+/// it with the lakes that stay (D56).
+pub(crate) struct Air {
+    taps: Taps,
+    vapour: Vec<f32>,
+    /// Moisture the lakes and rivers of the last sweep add, in sweep order.
+    source: Vec<f32>,
+    step_loss: f32,
+}
+
+impl Air {
+    /// Sweeps to rest with the given lakes and rivers as sources, from where the last call left
+    /// the air (the sweeps contract, so the start moves the result by the tolerance only).
+    pub(crate) fn sweep(
+        &mut self,
+        grid: &ClimateGrid,
+        water_level: Option<&FaceGrids>,
+        rivers: &[River],
+    ) {
+        let count = self.vapour.len();
+        let mut source = vec![0.0f32; count];
+        if let Some(lakes) = water_level {
+            for (s, level) in source.iter_mut().zip(grid.gather(lakes)) {
+                if level > NO_WATER_BELOW {
+                    *s = LAKE_SOURCE;
+                }
+            }
+        }
+        let cells = grid.n as u32;
+        for river in rivers {
+            for point in &river.points {
+                let (face, x, y) = locate(point.dir);
+                let (i, j) = nearest_node_of(cells, x, y);
+                let v = grid.ident.vertex[grid.ident.slot(face, i, j)] as usize;
+                source[v] = source[v].max(RIVER_SOURCE);
+            }
+        }
+        self.source.clear();
+        self.source
+            .extend(self.taps.vertex.iter().map(|&v| source[v as usize]));
+        // Only the land is swept, so the sources over the sea (its level is a water level too)
+        // have no effect.
+        let (taps, vapour) = (&self.taps, &mut self.vapour);
+        for _ in 0..MAX_SWEEPS {
+            let mut change = 0.0f32;
+            for k in 0..taps.vertex.len() {
+                let up = taps.upwind(k, vapour);
+                let v = taps.vertex[k] as usize;
+                let value = (up * self.step_loss * taps.keep[k]).max(self.source[k]);
+                change = change.max((value - vapour[v]).abs());
+                vapour[v] = value;
+            }
+            if change < SWEEP_TOLERANCE {
+                break;
+            }
+        }
+    }
+
+    /// Per vertex moisture and the share of the air's water dropped on the climb.
+    fn result(&self) -> (Vec<f32>, Vec<f32>) {
+        let taps = &self.taps;
+        let mut moisture = self.vapour.clone();
+        let mut shares = vec![0.0f32; self.vapour.len()];
+        for k in 0..taps.vertex.len() {
+            let carried = taps.upwind(k, &self.vapour) * self.step_loss;
+            let dropped = carried * (1.0 - taps.keep[k]);
+            let v = taps.vertex[k] as usize;
+            moisture[v] = (self.vapour[v] + RAIN_SHARE * dropped).clamp(0.0, 1.0);
+            shares[v] = dropped;
+        }
+        (moisture, shares)
+    }
+
+    /// The moisture and the annual precipitation in metres of the last sweep.
+    pub(crate) fn channels(
+        &self,
+        grid: &ClimateGrid,
+        params: &PlanetParams,
+    ) -> (FaceGrids, FaceGrids) {
+        let (m, d) = self.result();
+        let p = precipitation_of(&m, &d, params.atlas.precipitation_m);
+        (grid.scatter(&m), grid.scatter(&p))
+    }
+}
+
 /// The per land node data of the moisture sweeps, in sweep order.
 struct Taps {
     vertex: Vec<u32>,
@@ -532,7 +592,6 @@ struct Taps {
     weight: Vec<[f32; TAPS]>,
     /// Share of the moisture that stays in the air after the climb.
     keep: Vec<f32>,
-    source: Vec<f32>,
 }
 
 impl Taps {
@@ -542,7 +601,6 @@ impl Taps {
             tap: Vec::with_capacity(n),
             weight: Vec::with_capacity(n),
             keep: Vec::with_capacity(n),
-            source: Vec::with_capacity(n),
         }
     }
 

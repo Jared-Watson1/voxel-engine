@@ -40,7 +40,7 @@ const DIFFUSION_STEP_MAX: f64 = 0.5;
 
 /// The drainage network of a surface.
 pub(crate) struct Network {
-    /// Receiver per vertex (`NONE` on the sea).
+    /// Receiver per vertex (`NONE` on the sea and at the bottom of a lake without an outlet).
     pub(crate) receiver: Vec<u32>,
     pub(crate) receiver_distance_m: Vec<f64>,
     /// Land vertices, every receiver before its donors, basins in increasing outlet order.
@@ -165,7 +165,18 @@ pub(crate) fn network(graph: &SphereGraph, fill: &[f64], sea: &[bool], threads: 
     });
     let receiver: Vec<u32> = routes.iter().map(|r| r.0).collect();
     let receiver_distance_m: Vec<f64> = routes.iter().map(|r| r.1).collect();
+    assemble(graph, receiver, receiver_distance_m, sea)
+}
 
+/// The stack, areas and donor lists of a receiver graph without cycles. A land vertex without a
+/// receiver (the bottom of a lake without an outlet, D56) is an outlet like the sea.
+pub(crate) fn assemble(
+    graph: &SphereGraph,
+    receiver: Vec<u32>,
+    receiver_distance_m: Vec<f64>,
+    sea: &[bool],
+) -> Network {
+    let count = graph.len();
     let mut donor_offsets = vec![0u32; count + 1];
     for v in 0..count {
         if receiver[v] != NONE {
@@ -187,7 +198,8 @@ pub(crate) fn network(graph: &SphereGraph, fill: &[f64], sea: &[bool], threads: 
     let mut stack: Vec<u32> = Vec::with_capacity(donors.len());
     let mut work: Vec<u32> = Vec::new();
     for o in 0..count {
-        // Outlets: the sea, or a land vertex with nowhere to drain (a planet without sea).
+        // Outlets: the sea, or a land vertex with nowhere to drain (a planet without sea, the
+        // bottom of a closed lake).
         if receiver[o] != NONE {
             continue;
         }
