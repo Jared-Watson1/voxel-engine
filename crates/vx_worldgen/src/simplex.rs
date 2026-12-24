@@ -278,7 +278,7 @@ pub(crate) fn open_simplex_2s_3d(
     ys: [f64; LANES],
     zs: [f64; LANES],
 ) -> F {
-    let seed2 = seed + SECOND_LATTICE_SEED_OFFSET;
+    let seed2 = seed.wrapping_add(SECOND_LATTICE_SEED_OFFSET);
     let mut i = [0i32; LANES];
     let mut j = [0i32; LANES];
     let mut k = [0i32; LANES];
@@ -631,7 +631,7 @@ pub(crate) fn open_simplex_2s_3d_grad(
     ys: [f64; LANES],
     zs: [f64; LANES],
 ) -> (F, [F; 3]) {
-    let seed2 = seed + SECOND_LATTICE_SEED_OFFSET;
+    let seed2 = seed.wrapping_add(SECOND_LATTICE_SEED_OFFSET);
     let mut acc = Accum::new();
     for l in 0..LANES {
         let (x, y, z) = rotate(xs[l], ys[l], zs[l]);
