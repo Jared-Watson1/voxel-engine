@@ -16,6 +16,9 @@ use crate::hydro::{LakeRecord, LakeType, WaterMix};
 /// Largest algae weight of a lake, warm and still: a green tinge over the blue. Tuning without a
 /// source.
 const LAKE_ALGAE: f64 = 0.3;
+/// Largest tannin weight of a lake: amber shallows, not the black water of its small rivers, which
+/// light and time bleach in a lake. Tuning without a source.
+const LAKE_TANNIN: f64 = 0.3;
 /// Height over the drainage added on a salt flat and the ground that drains straight to it, metres:
 /// several times the riparian height, so the climate alone waters it. Tuning without a source.
 const SALT_HAND_M: f32 = 60.0;
@@ -406,7 +409,7 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
         lake_mix.push(WaterMix {
             sediment: weight_u8(sediment),
             glacial: weight_u8(glacial),
-            tannin: weight_u8(tannin),
+            tannin: weight_u8(LAKE_TANNIN * tannin),
             algae: weight_u8(LAKE_ALGAE * algae * (1.0 - sediment)),
         });
         lakes.push(LakeRecord {

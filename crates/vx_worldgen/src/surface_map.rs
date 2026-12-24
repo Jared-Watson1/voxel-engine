@@ -426,7 +426,7 @@ impl<'a> Baker<'a> {
                     ridge: t.ridge,
                 },
                 || s.exposure_noise(p),
-                || s.marsh_noise(p),
+                || s.marsh_open(p),
             )
         } else {
             Default::default()

@@ -785,7 +785,7 @@ impl PlanetSampler {
                 }
             },
             || self.exposure_noise(p),
-            || self.marsh_noise(p),
+            || self.marsh_open(p),
         )
     }
 
@@ -2693,7 +2693,7 @@ mod tests {
                                     ridge: 0.0,
                                 },
                                 || s.exposure_noise(p),
-                                || s.marsh_noise(p),
+                                || s.marsh_open(p),
                             );
                             let now = (shares.rock > 0.5, shares.soil > 0.5);
                             if let Some(l) = last {
@@ -3212,7 +3212,7 @@ mod tests {
                     ridge: c.ridge,
                 },
                 || s.exposure_noise(p),
-                || s.marsh_noise(p),
+                || s.marsh_open(p),
             );
             let bin = ((slope / 0.1) as usize).min(6);
             bins[bin] += 1;

@@ -174,6 +174,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     } else if options.lakes {
         let sampler = PlanetSampler::new(options.seed, &planet, 1.0, Arc::new(atlas));
         lakes(&sampler, radius_m, options.count);
+        marshes(&sampler, radius_m, options.count);
     } else if options.shore {
         let sampler = PlanetSampler::new(options.seed, &planet, 1.0, Arc::new(atlas));
         shores(&sampler, radius_m, options.count);
@@ -395,6 +396,60 @@ fn lakes(sampler: &PlanetSampler, radius_m: f64, count: usize) {
                 f64::from(table[id].area_m2) / 1.0e6,
                 atlas.sample(centre).temperature_c,
                 across / 1.0e3,
+            );
+        }
+    }
+}
+
+/// Marsh ground: level, wet and near the drainage at a place and all around it, the wettest first
+/// and at least [`SPACING_M`] apart, printed as game flags with the heading down the slope.
+fn marshes(sampler: &PlanetSampler, radius_m: f64, count: usize) {
+    const PROBE_M: f64 = 250.0;
+    let atlas = sampler.atlas();
+    let marsh_hand_m = sampler.params().terrain.marsh_hand_m;
+    let samples = 200_000;
+    let golden_angle = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
+    let mut found: Vec<(f64, DVec3, f64, f64)> = Vec::new();
+    for i in 0..samples {
+        let y = 1.0 - 2.0 * (i as f64 + 0.5) / samples as f64;
+        let ring = (1.0 - y * y).sqrt();
+        let a = golden_angle * i as f64;
+        let d = DVec3::new(ring * a.cos(), y, ring * a.sin());
+        let climate = atlas.sample(d);
+        let low = |d: DVec3| atlas.hydro_sample(d).hand_m < 0.5 * marsh_hand_m;
+        if climate.moisture < 0.75 || climate.temperature_c < 4.0 || !low(d) {
+            continue;
+        }
+        let here = sampler.height_m(d);
+        let (east, north) = tangent_axes(d);
+        let ring = [0.0f64, 1.0, 2.0, 3.0].map(|k| {
+            let a = k * std::f64::consts::FRAC_PI_2;
+            (d + (east * a.cos() + north * a.sin()) * (PROBE_M / radius_m)).normalize()
+        });
+        let heights = ring.map(|p| sampler.height_m(p));
+        let steepest = heights.iter().fold(0.0f64, |m, h| m.max((h - here).abs()));
+        if here < 2.0 || steepest > 8.0 || !ring.iter().all(|&p| low(p)) {
+            continue;
+        }
+        let lowest = (0..4).min_by(|&a, &b| heights[a].total_cmp(&heights[b]));
+        let heading = heading_deg(d, ring[lowest.unwrap_or(0)]);
+        found.push((climate.moisture, d, heading, climate.temperature_c));
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("marsh ({} of {samples} places):", found.len());
+    let mut kept: Vec<DVec3> = Vec::new();
+    for (moisture, d, heading, temperature_c) in found {
+        if kept.len() >= count {
+            break;
+        }
+        if kept
+            .iter()
+            .all(|k| (*k - d).length() * radius_m >= SPACING_M)
+        {
+            kept.push(d);
+            let (lat, lon) = lat_lon(d);
+            println!(
+                "  --latitude {lat:.4} --longitude {lon:.4} --heading {heading:.0}   moisture {moisture:.2}, {temperature_c:.1} C"
             );
         }
     }

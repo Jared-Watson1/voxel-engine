@@ -973,6 +973,10 @@ fn plane_uv(x: vec3<f32>, axis: u32) -> vec2<f32> {
 // two planes, so the pattern has no line where the dominant axis changes (rule 6).
 const VARIATION_PLANE_BAND: f32 = 0.1;
 
+// Metres of ground under a pixel up to which the cavity bends the normal, and from which not.
+const DETAIL_NORMAL_FULL_M: f32 = 0.1;
+const DETAIL_NORMAL_NONE_M: f32 = 0.4;
+
 // Smooth value noise in -1 to 1 on the plane of the dominant axis of the unit normal `n`, with
 // `cells` lattice cells per period: the fine octave of the variation, four lattice values
 // instead of eight. Where the two largest components of `n` are within `VARIATION_PLANE_BAND`
@@ -1166,8 +1170,11 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
         let lx = length(px);
         let ly = length(py);
         if lx > 1.0e-6 && ly > 1.0e-6 {
+            // The gradient between texels a pixel skips is noise: at a slant it drew dark and
+            // bright dashes over level ground, so the bump fades with the pixel's footprint.
+            let seen = 1.0 - smoothstep(DETAIL_NORMAL_FULL_M, DETAIL_NORMAL_NONE_M, max(lx, ly));
             let bump = dhdx * (px / lx) + dhdy * (py / ly);
-            normal = normalize(n - materials.detail_normal * bump);
+            normal = normalize(n - materials.detail_normal * seen * bump);
         }
     }
 

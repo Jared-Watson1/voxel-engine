@@ -100,12 +100,15 @@ const MARSH_WET_FULL: f64 = 0.7;
 /// Share of the grass weight that turns to mud at full marsh.
 const MARSH_MUD_SHARE: f64 = 0.6;
 /// Wavelength of the noise that opens the mud of a marsh in patches, metres, and its values where
-/// mud starts and is full: about a third of a marsh is mud, the rest wet grass. Without it the
+/// mud starts and is full: up to a quarter of a marsh shows mud, the rest is wet grass. Without it the
 /// mud filled whole atlas cells along a river, whose height over the drainage is 0 at every
 /// corner, with the cells' straight edges.
-const MARSH_POOL_WAVELENGTH_M: f64 = 160.0;
-const MARSH_POOL_FROM: f64 = 0.05;
-const MARSH_POOL_FULL: f64 = 0.45;
+const MARSH_POOL_WAVELENGTH_M: f64 = 60.0;
+const MARSH_POOL_FROM: f64 = 0.2;
+const MARSH_POOL_FULL: f64 = 1.0;
+/// Wavelength in metres and size in atlas cells of the displacement of the marsh's edge.
+const MARSH_WARP_WAVELENGTH_M: f64 = 420.0;
+const MARSH_WARP_CELLS: f64 = 0.5;
 /// Ground moisture a full marsh is raised to.
 const MARSH_MOISTURE: f64 = 0.95;
 
@@ -323,8 +326,8 @@ impl PlanetSampler {
     /// beaches, snow). `normal_up` is the cosine between the vertex normal and the radial up (the
     /// marsh reads it); `relief` gives the smoothed slope, the convexity and the ridge value of
     /// the height grid the vertex reads and `noise` the broad noise in -1 to 1
-    /// ([`PlanetSampler::exposure_noise`]); `pools` the noise that opens a marsh in patches
-    /// ([`PlanetSampler::marsh_noise`]). Nothing here depends on the vertex's level, so the
+    /// ([`PlanetSampler::exposure_noise`]); `pools` how open the mud of a marsh is
+    /// ([`PlanetSampler::marsh_open`]). Nothing here depends on the vertex's level, so the
     /// shares at a point agree across the levels that read the same height grid.
     pub(crate) fn cover_shares(
         &self,
@@ -351,11 +354,11 @@ impl PlanetSampler {
         }
         if t.marsh_hand_m > 0.0 {
             let flat = smoothstep(MARSH_COS_NONE, MARSH_COS_FULL, normal_up);
-            let low = 1.0 - smoothstep(0.5 * t.marsh_hand_m, 1.5 * t.marsh_hand_m, site.hand_m);
+            let low = 1.0 - smoothstep(4.0 * t.marsh_hand_m, 8.0 * t.marsh_hand_m, site.hand_m);
             let wet = smoothstep(MARSH_WET_FROM, MARSH_WET_FULL, site.climate);
             let marsh = flat * low * wet;
             if marsh > 0.0 {
-                let open = smoothstep(MARSH_POOL_FROM, MARSH_POOL_FULL, pools());
+                let open = pools();
                 shares.mud = MARSH_MUD_SHARE * marsh * open * (1.0 - shares.total()).max(0.0);
             }
         }
@@ -431,10 +434,29 @@ impl PlanetSampler {
         self.patch_noise_lanes([p * scale + NOISE_OFFSET_M; 4])[0]
     }
 
-    /// The noise of the mud patches of a marsh at body fixed `p`, in -1 to 1.
-    pub(crate) fn marsh_noise(&self, p: DVec3) -> f64 {
-        let scale = self.params().terrain.patch_wavelength_m / MARSH_POOL_WAVELENGTH_M;
-        self.patch_noise_lanes([p * scale - NOISE_OFFSET_M; 4])[0]
+    /// How open the mud of a marsh lies at body fixed `p`, 0 (wet grass) to 1: patches of a noise,
+    /// where the height over the drainage is low at a point the same noise displaces by a part of
+    /// an atlas cell. The displacement bends the borders of the cells, along which the height
+    /// jumps from 0 beside a river to tens of metres.
+    pub(crate) fn marsh_open(&self, p: DVec3) -> f64 {
+        let t = &self.params().terrain;
+        let pool = p * (t.patch_wavelength_m / MARSH_POOL_WAVELENGTH_M) - NOISE_OFFSET_M;
+        let warp = p * (t.patch_wavelength_m / MARSH_WARP_WAVELENGTH_M);
+        let [pool, x, y, z] = self.patch_noise_lanes([
+            pool,
+            warp + NOISE_OFFSET_M,
+            warp - 2.0 * NOISE_OFFSET_M,
+            warp + 3.0 * NOISE_OFFSET_M,
+        ]);
+        let open = smoothstep(MARSH_POOL_FROM, MARSH_POOL_FULL, pool);
+        if open == 0.0 {
+            return 0.0;
+        }
+        let cell_m = self.radius_m() * std::f64::consts::FRAC_PI_2
+            / f64::from(self.atlas().cells_per_face());
+        let q = p + DVec3::new(x, y, z) * (MARSH_WARP_CELLS * cell_m);
+        let hand_m = self.atlas().hydro_sample(q).hand_m;
+        open * (1.0 - smoothstep(0.5 * t.marsh_hand_m, 1.5 * t.marsh_hand_m, hand_m))
     }
 }
 
