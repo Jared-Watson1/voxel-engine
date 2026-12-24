@@ -26,6 +26,7 @@
 use crate::air::AIR_WGSL;
 use crate::ao::{AO_SAMPLE_WGSL, AoPass};
 use crate::atmosphere::{ATMOSPHERE_WGSL, AtmospherePass, sampled_entry};
+use crate::clouds::CloudPattern;
 use crate::shadow::{SHADOW_SAMPLE_WGSL, ShadowPass, ShadowUniform};
 use crate::stars::{NIGHT_WGSL, StarBuffer};
 use crate::timing::GpuTimer;
@@ -282,6 +283,9 @@ pub(crate) struct LightingPass {
     /// A 1 x 1 stand in for the ambient target at binding 7 while the half resolution pass
     /// renders into it.
     ambient_dummy: wgpu::TextureView,
+    /// The cloud layer's pattern and its repeating sampler (D60).
+    cloud_pattern: wgpu::TextureView,
+    cloud_sampler: wgpu::Sampler,
     /// Group 2 for the half resolution pass (the dummy at binding 7), with the generation.
     inputs_ambient: Option<(u64, wgpu::BindGroup)>,
     /// Group 2, with the targets generation it was built for.
@@ -291,7 +295,11 @@ pub(crate) struct LightingPass {
 }
 
 impl LightingPass {
-    pub(crate) fn new(device: &wgpu::Device, atmosphere: &AtmospherePass) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        atmosphere: &AtmospherePass,
+    ) -> Self {
         use wgpu::ShaderStages as S;
         use wgpu::TextureViewDimension as D;
         let inputs_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -311,6 +319,12 @@ impl LightingPass {
                         wgpu::TextureSampleType::Float { filterable: true },
                         D::D2Array,
                     ),
+                ),
+                sampled_entry(8, D::D3),
+                entry(
+                    9,
+                    S::FRAGMENT,
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 ),
             ],
         });
@@ -393,6 +407,8 @@ impl LightingPass {
             forbidden: false,
             ambient: None,
             ambient_dummy,
+            cloud_pattern: CloudPattern::get().texture(device, queue),
+            cloud_sampler: crate::clouds::sampler(device),
             inputs_ambient: None,
             inputs: None,
             lights: None,
@@ -513,6 +529,8 @@ impl LightingPass {
                             binding: 7,
                             resource: wgpu::BindingResource::TextureView(ambient_view),
                         },
+                        view(8, &self.cloud_pattern),
+                        sampler(9, &self.cloud_sampler),
                     ],
                 })
             };
@@ -907,6 +925,8 @@ fn brdf_probe(@builtin(local_invocation_index) thread: u32) {{
                 coefficients: *coefficients,
                 fog_light: [0.0; 4],
                 fog_beam: [0.0; 4],
+                cloud_light: [0.0; 4],
+                cloud_sky: [0.0; 4],
             };
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("lighting probe sky sh"),

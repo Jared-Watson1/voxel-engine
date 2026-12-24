@@ -1,4 +1,4 @@
-// The local air in front of the scene (D60): the height fog of the valleys. Part of the lighting
+// The local air in front of the scene (D60): the height fog of the valleys and the cloud layer. Part of the lighting
 // module after `shadow_sample.wgsl` (`crates/vx_render/src/lighting.rs`); reads the frame's air from
 // `atmosphere_frame` (group 0) and the light on it from `sky_sh` (`project_sky_sh`), so no pixel
 // looks up a LUT for it.
@@ -98,7 +98,7 @@ fn fog_irradiance() -> vec3<f32> {
 }
 
 // Visibility of the shadow light at camera relative `p` on a surface of unit normal `n`, `distance`
-// metres from the camera, behind the terrain and the fog: the hook of the lighting and the water.
+// metres from the camera, behind the terrain, the fog and the clouds: the hook of the lighting and the water.
 fn sun_visibility(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
     var visibility = cascade_sun_visibility(p, n, distance);
     if atmosphere_frame.fog.x > 0.0 {
@@ -106,7 +106,7 @@ fn sun_visibility(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
         let mu = dot(main_light(), at) / length(at);
         visibility *= exp(-fog_towards_light(height_in_fog(at), mu));
     }
-    return visibility;
+    return visibility * through_clouds(p);
 }
 
 // Radiance of the lit fog towards the camera along unit `dir`: the light scattered around in it and
@@ -129,4 +129,149 @@ fn through_fog(radiance: vec3<f32>, dir: vec3<f32>, distance: f32) -> vec3<f32> 
         return radiance;
     }
     return mix(fog_radiance(dir), radiance, exp(-depth));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cloud layer (D60): a sphere at `atmosphere_frame.cloud.x` whose noise over a threshold is
+// cloud. A flat layer, so its light is modelled from the noise as if it were the thickness.
+// ---------------------------------------------------------------------------------------------
+
+// The pattern of `crates/vx_render/src/clouds.rs`, a tiling volume.
+@group(2) @binding(8) var cloud_pattern: texture_3d<f32>;
+@group(2) @binding(9) var cloud_sampler: sampler;
+
+// The octaves of the clouds, checked against clouds.rs by its tests.
+const CLOUD_PERIODS: vec4<f32> = vec4<f32>(1.0, 7.0, 37.0, 151.0);
+const CLOUD_WEIGHTS: vec4<f32> = vec4<f32>(0.32, 0.42, 0.18, 0.08);
+const CLOUD_EDGE: f32 = 0.05;
+const CLOUD_TEXELS: f32 = 64.0;
+// Noise over the threshold at which a cloud is as thick as they come.
+const CLOUD_THICK: f32 = 0.2;
+// How far towards the light the noise is compared for the relief of the clouds, in metres.
+const CLOUD_RELIEF_M: f32 = 350.0;
+// Distances over which the layer appears in front of the camera and over which it dissolves in
+// front of the terrain that pierces it.
+const CLOUD_NEAR_M: vec2<f32> = vec2<f32>(100.0, 900.0);
+const CLOUD_CONTACT_M: f32 = 400.0;
+
+// The point `p` relative to the camera in the pattern, in base periods.
+fn cloud_coordinates(p: vec3<f32>) -> vec3<f32> {
+    let q = p * atmosphere_frame.cloud.w;
+    let c = atmosphere_frame.cloud_wind.x;
+    let s = atmosphere_frame.cloud_wind.y;
+    return atmosphere_frame.cloud_origin.xyz + vec3<f32>(c * q.x - s * q.z, q.y, s * q.x + c * q.z);
+}
+
+// The three large octaves at `q`, the smallest at its mean, for a footprint of `2^lod` texels of
+// the first.
+fn cloud_noise(q: vec3<f32>, lod: f32) -> f32 {
+    let l = vec3<f32>(lod) + log2(CLOUD_PERIODS.xyz);
+    let n = vec3<f32>(
+        textureSampleLevel(cloud_pattern, cloud_sampler, q, max(l.x, 0.0)).x,
+        textureSampleLevel(cloud_pattern, cloud_sampler, q * CLOUD_PERIODS.y, max(l.y, 0.0)).x,
+        textureSampleLevel(cloud_pattern, cloud_sampler, q * CLOUD_PERIODS.z, max(l.z, 0.0)).x,
+    );
+    return dot(n, CLOUD_WEIGHTS.xyz) + 0.5 * CLOUD_WEIGHTS.w;
+}
+
+// Opacity of the clouds where the noise is `n`.
+fn cloud_opacity(n: f32) -> f32 {
+    return smoothstep(0.0, CLOUD_EDGE, n - atmosphere_frame.cloud.y);
+}
+
+// Share of the shadow light that passes the clouds over camera relative `p`.
+fn through_clouds(p: vec3<f32>) -> f32 {
+    let everywhere = atmosphere_frame.cloud_wind.w;
+    let layer = atmosphere_frame.cloud;
+    if layer.z <= 0.0 && everywhere <= 0.0 {
+        return 1.0;
+    }
+    let at = frame.camera.xyz + p;
+    let under = 1.0 - smoothstep(-DECK_HALF_M, DECK_HALF_M, length(at) - layer.x);
+    if layer.z <= 0.0 || under <= 0.0 {
+        return 1.0 - everywhere * under;
+    }
+    let light = main_light();
+    let t = ray_sphere(at, light, layer.x).y;
+    let shade = cloud_opacity(cloud_noise(cloud_coordinates(p + max(t, 0.0) * light), 0.0));
+    return 1.0 - atmosphere_frame.cloud_origin.w * layer.z * under * shade;
+}
+
+// Radiance of the closed deck's underside at zenith cosine `c`, the light of the frame's lights.
+fn deck_underside(c: f32) -> vec3<f32> {
+    let e = DECK_TRANSMISSION * (sky_sh.cloud_light.rgb * sky_sh.cloud_light.w + sky_sh.cloud_sky.rgb);
+    return deck_radiance(e, c);
+}
+
+struct CloudHit {
+    // Radiance towards the camera without the air in front.
+    radiance: vec3<f32>,
+    opacity: f32,
+    distance: f32,
+};
+
+// The cloud layer along unit `dir` in front of a surface `limit` metres away, for a pixel of
+// `pixel_rad`.
+fn cloud_layer(dir: vec3<f32>, limit: f32, pixel_rad: f32) -> CloudHit {
+    var out: CloudHit;
+    out.radiance = vec3<f32>(0.0);
+    out.opacity = 0.0;
+    out.distance = 0.0;
+    let layer = atmosphere_frame.cloud;
+    if layer.z <= 0.0 {
+        return out;
+    }
+    let camera = frame.camera.xyz;
+    let shell = ray_sphere(camera, dir, layer.x);
+    let t = select(shell.y, shell.x, length(camera) > layer.x);
+    if t <= 0.0 || t >= limit {
+        return out;
+    }
+    out.distance = t;
+    let q = cloud_coordinates(t * dir);
+    let up = normalize(camera + t * dir);
+    let c = dot(dir, up);
+    // The footprint's mean width: the layer is seen at a slant.
+    let footprint = pixel_rad * t / sqrt(max(abs(c), 0.02));
+    let lod = log2(max(footprint * layer.w * CLOUD_TEXELS, 1.0e-6));
+    var n = cloud_noise(q, lod);
+    let fine = lod + log2(CLOUD_PERIODS.w);
+    n += CLOUD_WEIGHTS.w * (textureSampleLevel(cloud_pattern, cloud_sampler, q * CLOUD_PERIODS.w, max(fine, 0.0)).x - 0.5);
+    let near = smoothstep(CLOUD_NEAR_M.x, CLOUD_NEAR_M.y, t);
+    out.opacity = cloud_opacity(n) * layer.z * near * clamp((limit - t) / CLOUD_CONTACT_M, 0.0, 1.0);
+    if out.opacity <= 0.0 {
+        return out;
+    }
+    let thick = clamp((n - layer.y) / CLOUD_THICK, 0.0, 1.0);
+    let light = main_light();
+    let side = light - up * dot(light, up);
+    let towards = cloud_noise(cloud_coordinates(t * dir + side * CLOUD_RELIEF_M), lod);
+    let lit = clamp(0.5 + 5.0 * (n - towards), 0.0, 1.0);
+
+    let beam = sky_sh.cloud_light.rgb;
+    let slope = sky_sh.cloud_light.w;
+    let sky = sky_sh.cloud_sky.rgb;
+    // From above: a white, faintly shaded surface.
+    let top = (beam * slope * mix(0.45, 0.95, lit) + sky) * (0.8 / PI);
+    // From below: the light through it, less the thicker it is, the lit sides, the glow of thin
+    // edges about the light, and the light of the sky and the ground.
+    let ground = atmosphere.ground.rgb * (beam * slope + sky);
+    let through = mix(0.7, 0.28, thick) * mix(0.7, 1.15, lit);
+    let glow = forward_lobe(dot(dir, light)) * exp(-5.0 * thick);
+    let heap = (beam * (max(slope, 0.25) * through) + sky * 0.6 + ground * 0.5) / PI + beam * (0.35 * glow);
+    let deck = deck_underside(c) * mix(1.25, 0.8, thick) * mix(0.93, 1.07, lit);
+    let under = mix(heap, deck, atmosphere_frame.cloud_wind.z);
+    out.radiance = mix(top, under, 1.0 - smoothstep(-DECK_HALF_M, DECK_HALF_M, length(camera) - layer.x));
+    return out;
+}
+
+// How far the camera is inside a closed deck, 0 to 1, and the radiance around it there.
+fn inside_deck() -> vec4<f32> {
+    let overcast = atmosphere_frame.cloud_wind.z;
+    if overcast <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let h = (length(frame.camera.xyz) - atmosphere_frame.cloud.x) / DECK_HALF_M;
+    let around = (sky_sh.cloud_light.rgb * sky_sh.cloud_light.w + sky_sh.cloud_sky.rgb) * (0.5 / PI);
+    return vec4<f32>(around, overcast * exp(-h * h));
 }

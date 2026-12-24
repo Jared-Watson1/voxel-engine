@@ -103,7 +103,13 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VertexOut {
 }
 
 fn sky_irradiance(r: f32, mu_sun: f32) -> vec3<f32> {
-    return textureSampleLevel(irradiance_lut, lut_sampler, multi_scattering_uv(r, mu_sun), 0.0).rgb;
+    let clear = textureSampleLevel(irradiance_lut, lut_sampler, multi_scattering_uv(r, mu_sun), 0.0).rgb;
+    // Under a closed deck its grey light replaces the sky's (D60).
+    let deck = deck_over(r);
+    if deck <= 0.0 {
+        return clear;
+    }
+    return mix(clear, deck_irradiance(mu_sun), deck);
 }
 
 // Sky radiance per unit sun illuminance from the sun's sky view LUT (`sky_view_lookup` in
@@ -984,6 +990,17 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             out = through_fog(out, ray, FOG_SKY_M);
         }
     }
+    if !under {
+        // The clouds in front of it all, with the air and the fog between them and the camera.
+        let end = select(select(FOG_SKY_M, distance, surface), hit.t, wet);
+        let cloud = cloud_layer(ray, end, pixel_rad);
+        if cloud.opacity > 0.0 {
+            let air = air_path(uv, ray, cloud.distance, camera, camera_up, inside, lut_weight, atmosphere_radius_rad);
+            out = mix(out, cloud.radiance * air.transmittance + air.luminance, cloud.opacity);
+        }
+        let around = inside_deck();
+        out = mix(out, around.rgb, around.a);
+    }
     if under {
         out = under_water(out, ray, b, t_ground, water.air.z);
     }
@@ -1091,5 +1108,6 @@ fn sky_radiance(
     let lowest_m = length(camera + t_lowest * ray) - bottom_radius();
     let fade = 1.0 - smoothstep(0.5 * depth_m, depth_m, lowest_m);
     let glow = clamp(path / depth_m, 0.0, 1.0) * fade;
+    behind *= 1.0 - deck_over(length(camera));
     return sky + view_transmittance * behind + atmosphere_frame.night_radiance.rgb * glow;
 }

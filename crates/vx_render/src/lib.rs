@@ -41,6 +41,7 @@ mod air;
 mod ao;
 mod atmosphere;
 mod capture;
+mod clouds;
 mod cull;
 /// Sampled textures the lighting pass reaches in its fragment stage: 18 since the half
 /// resolution ambient target and the river attribute target (M4.6), over the WebGPU default of
@@ -1758,7 +1759,7 @@ impl FramePasses {
         let post = post::PostPass::new(device, scene_format);
         let mut atmosphere = atmosphere::AtmospherePass::new(device, queue);
         atmosphere.set_exposure_buffers(device, post.exposure_buffers());
-        let lighting = lighting::LightingPass::new(device, &atmosphere);
+        let lighting = lighting::LightingPass::new(device, queue, &atmosphere);
         let water = water::WaterPass::new(device, queue, &atmosphere, &lighting);
         let shadow = shadow::ShadowPass::new(device);
         let vegetation = vegetation::VegetationPass::new(device, shadow.unclipped());

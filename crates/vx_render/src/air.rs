@@ -5,6 +5,8 @@
 use glam::{DVec3, Vec3};
 use vx_core::{Air, AirParams, AtmosphereParams};
 
+use crate::clouds::CloudPattern;
+
 /// Built in copy of `assets/shaders/air.wgsl`, part of the lighting module.
 pub(crate) const AIR_WGSL: &str = include_str!("../../../assets/shaders/air.wgsl");
 
@@ -34,6 +36,9 @@ pub struct AirView {
     pub fog_height_m: f64,
     /// Share of the sky the clouds cover, 0 to 1.
     pub cloud_cover: f64,
+    /// Opacity of the cloud layer: it dissolves with the height above the ground, so that its
+    /// clouds never shrink under a climbing camera.
+    pub cloud_opacity: f64,
     /// How closed the cloud deck is, 0 to 1 (`Air::overcast`).
     pub overcast: f64,
     /// Altitude of the cloud layer above the mean radius.
@@ -62,6 +67,7 @@ impl Default for AirView {
             camera_above_fog_m: 0.0,
             fog_height_m: 40.0,
             cloud_cover: 0.0,
+            cloud_opacity: 0.0,
             overcast: 0.0,
             cloud_altitude_m: 1000.0,
             cloud_layer: false,
@@ -87,6 +93,45 @@ impl AirView {
             (1.0 / self.fog_height_m) as f32,
             self.camera_above_fog_m as f32,
             (FOG_FLAT_SHARE * (self.fog_height_m * camera_radius_m).sqrt()) as f32,
+        ]
+    }
+}
+
+impl AirView {
+    /// `AtmosphereFrame::cloud`, `cloud_origin` and `cloud_wind` on a planet of `radius_m`.
+    pub(crate) fn cloud_uniform(&self, radius_m: f64) -> [[f32; 4]; 3] {
+        let opacity = if self.cloud_layer {
+            self.cloud_opacity
+        } else {
+            0.0
+        };
+        // A closed deck lets no beam through at all.
+        let shadow = self.cloud_shadow + (1.0 - self.cloud_shadow) * self.overcast;
+        let everywhere = if self.cloud_layer {
+            0.0
+        } else {
+            shadow * self.cloud_cover * self.cloud_opacity
+        };
+        let threshold = if opacity > 0.0 {
+            CloudPattern::get().threshold(self.cloud_cover)
+        } else {
+            1.0
+        };
+        let [x, y, z] = self.cloud_origin.to_array();
+        [
+            [
+                (radius_m + self.cloud_altitude_m) as f32,
+                threshold as f32,
+                opacity as f32,
+                self.cloud_periods_per_m,
+            ],
+            [x, y, z, shadow as f32],
+            [
+                self.cloud_turn[0],
+                self.cloud_turn[1],
+                self.overcast as f32,
+                everywhere as f32,
+            ],
         ]
     }
 }
@@ -140,7 +185,8 @@ impl AirView {
             fog_per_m: air.fog_density_per_m(params) * local * leave,
             camera_above_fog_m: altitude - air.fog_base_m,
             fog_height_m: params.fog_height_m,
-            cloud_cover: air.cloud_cover * local,
+            cloud_cover: air.cloud_cover,
+            cloud_opacity: if air.cloud_cover > 0.0 { local } else { 0.0 },
             overcast: air.overcast() * local,
             cloud_altitude_m,
             cloud_layer: params.cloud_layer,
@@ -206,7 +252,9 @@ mod tests {
     #[test]
     fn clear_air_and_orbit_add_nothing() {
         let same = |v: AirView| {
-            assert_eq!((v.haze_per_m, v.fog_per_m, v.cloud_cover), (0.0, 0.0, 0.0));
+            assert_eq!((v.haze_per_m, v.fog_per_m, v.cloud_opacity), (0.0, 0.0, 0.0));
+            assert_eq!(v.cloud_uniform(600_000.0)[0][2], 0.0);
+            assert_eq!(v.cloud_uniform(600_000.0)[2][2..], [0.0, 0.0]);
             assert_eq!((v.overcast, v.exposure_bias_ev), (0.0, 0.0));
             assert_eq!(v.white_balance, [1.0; 3]);
         };

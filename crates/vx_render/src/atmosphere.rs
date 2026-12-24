@@ -97,9 +97,18 @@ pub(crate) struct AtmosphereFrame {
     /// the height over which it thins by a factor e. z: height of the camera above its bottom in
     /// metres. w: distance up to which a ray through it counts as straight.
     pub fog: [f32; 4],
+    /// The cloud layer (D60). x: its radius. y: the noise value its clouds begin at. z: its
+    /// opacity, 0 without a layer. w: pattern periods per metre.
+    pub cloud: [f32; 4],
+    /// xyz: the camera in the pattern in periods. w: share of the direct light a thick cloud
+    /// blocks.
+    pub cloud_origin: [f32; 4],
+    /// x, y: cosine and sine of the pattern's turn. z: how closed the deck is. w: share of the
+    /// direct light blocked everywhere when no layer is drawn.
+    pub cloud_wind: [f32; 4],
 }
 
-const _: () = assert!(size_of::<AtmosphereFrame>() == 64);
+const _: () = assert!(size_of::<AtmosphereFrame>() == 112);
 
 impl AtmosphereFrame {
     pub(crate) fn new(frame: &FrameInput, params: &AtmosphereParams, air: &AirView) -> Self {
@@ -116,11 +125,16 @@ impl AtmosphereFrame {
             }
             _ => ([0.0, 1.0, 0.0, 0.0], [0.0; 4]),
         };
+        let [cloud, cloud_origin, cloud_wind] =
+            air.cloud_uniform(f64::from(frame.planet.radius_m));
         Self {
             second_light,
             second_illuminance,
             night_radiance: [nr, ng, nb, 0.0],
             fog: air.fog_uniform(f64::from(frame.planet.centre_m.length())),
+            cloud,
+            cloud_origin,
+            cloud_wind,
         }
     }
 }
@@ -176,9 +190,13 @@ pub(crate) struct SkySh {
     pub fog_light: [f32; 4],
     /// rgb: factor of the fog's forward lobe about the light. w: 1 when that light is the second.
     pub fog_beam: [f32; 4],
+    /// rgb: illuminance of that light at the cloud layer. w: the softened sine of its elevation.
+    pub cloud_light: [f32; 4],
+    /// rgb: irradiance of the sky over the cloud layer. w: unused.
+    pub cloud_sky: [f32; 4],
 }
 
-const _: () = assert!(size_of::<SkySh>() == 176);
+const _: () = assert!(size_of::<SkySh>() == 208);
 
 impl ViewUniform {
     /// The view of `frame` on a `width` x `height` target, the sky ambient scaled by
@@ -1310,6 +1328,8 @@ pub(crate) mod tests {
                     std::mem::offset_of!(SkySh, coefficients),
                     std::mem::offset_of!(SkySh, fog_light),
                     std::mem::offset_of!(SkySh, fog_beam),
+                    std::mem::offset_of!(SkySh, cloud_light),
+                    std::mem::offset_of!(SkySh, cloud_sky),
                 ]
                 .map(|o| o as u32)
             );
@@ -1322,6 +1342,9 @@ pub(crate) mod tests {
                     std::mem::offset_of!(AtmosphereFrame, second_illuminance),
                     std::mem::offset_of!(AtmosphereFrame, night_radiance),
                     std::mem::offset_of!(AtmosphereFrame, fog),
+                    std::mem::offset_of!(AtmosphereFrame, cloud),
+                    std::mem::offset_of!(AtmosphereFrame, cloud_origin),
+                    std::mem::offset_of!(AtmosphereFrame, cloud_wind),
                 ]
                 .map(|o| o as u32)
             );
@@ -2169,7 +2192,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
             let post = PostPass::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
             let mut atmosphere = AtmospherePass::new(&device, &queue);
             atmosphere.set_exposure_buffers(&device, post.exposure_buffers());
-            let lighting = LightingPass::new(&device, &atmosphere);
+            let lighting = LightingPass::new(&device, &queue, &atmosphere);
             let water = WaterPass::new(&device, &queue, &atmosphere, &lighting);
             let shadow = ShadowPass::new(&device);
             let ao = AoPass::new(&device, &queue);
