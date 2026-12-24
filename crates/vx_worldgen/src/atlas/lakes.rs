@@ -760,7 +760,10 @@ fn floor_order(graph: &SphereGraph, floor: &mut [u32]) {
         let dirs = std::array::from_fn(|l| graph.dirs[group[l.min(group.len() - 1)] as usize]);
         let noise = fbm4(LOBE_SEED, &dirs, LOBES / extent, 3);
         for (l, &v) in group.iter().enumerate() {
-            keyed.push(((dirs[l] - centre).length() * (1.0 + LOBE_SHARE * noise[l]), v));
+            keyed.push((
+                (dirs[l] - centre).length() * (1.0 + LOBE_SHARE * noise[l]),
+                v,
+            ));
         }
     }
     keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
