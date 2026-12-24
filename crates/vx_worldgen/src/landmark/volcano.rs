@@ -1215,10 +1215,16 @@ mod tests {
             // none.
             let n = 720;
             let at = |k: usize| {
-                let a = std::f64::consts::TAU * k as f64 / f64::from(n);
-                f.shape(DVec2::new(a.cos(), a.sin()) * 20_000.0, spacing).0
+                // Around the square about the summit, drawn onto the ring.
+                let k = k % 720;
+                let t = (k % 180) as f64 / 90.0 - 1.0;
+                let p = [(1.0, t), (-t, 1.0), (-1.0, -t), (t, -1.0)][k / 180];
+                f.shape(DVec2::from(p).normalize() * 20_000.0, spacing).0
             };
-            let sum: f64 = (0..n as usize).map(|k| (at(k + 1) - at(k)).powi(2)).sum();
+            let sum: f64 = (0..n as usize)
+                .map(|k| at(k + 1) - at(k))
+                .map(|d| d * d)
+                .sum();
             (sum / f64::from(n)).sqrt()
         };
         let (fine, coarse, ice) = (
