@@ -399,6 +399,11 @@ pub struct AtlasParams {
     /// flat, which covers this share of the basin (D56). Design default 0.12. Range
     /// [`AtlasParams::PLAYA_SHARE_RANGE`].
     pub playa_share: f64,
+    /// Annual mean temperature under which a lake is frozen over: its surface is walkable ice at
+    /// the water level (D62). Design default -3 (the lakes of the tundra and the snow line). The
+    /// lower end of the range leaves every lake open. Range
+    /// [`AtlasParams::TEMPERATURE_RANGE_C`].
+    pub lake_ice_temperature_c: f64,
 }
 
 /// Atmosphere of one planet for the Hillaire sky (D8, D25), given as zenith optical depths and
@@ -484,6 +489,20 @@ pub struct TerrainParams {
     /// Gentle surfaces within this height above the local water level are sand (beaches).
     /// Design default 3.0. Range [`TerrainParams::BEACH_HEIGHT_RANGE_M`].
     pub beach_height_m: f64,
+    /// The same for lakes, which have little surf. Design default 0.8.
+    /// Range [`TerrainParams::BEACH_HEIGHT_RANGE_M`].
+    pub lake_beach_height_m: f64,
+    /// Share of the shape noise and the erosion filter kept on the bed of a lake and on a salt
+    /// flat, away from the shore (D56): the noise is made for land and would break a shallow lake
+    /// into puddles. Design default 0.1. Range [`TerrainParams::UNIT_RANGE`].
+    pub lake_bed_noise: f64,
+    /// Depth of the shelf along a lake's shore, over which the bed falls as the land above it
+    /// does (D56). Design default 1.5. Range [`TerrainParams::LAKE_SHELF_RANGE_M`].
+    pub lake_shelf_m: f64,
+    /// Depth the bed of a lake gains beyond the shelf (D56), at two and a half times the slope of
+    /// the ground. Design default 8.0; 0 leaves the bed as it is. Range
+    /// [`TerrainParams::LAKE_DROP_RANGE_M`].
+    pub lake_drop_m: f64,
     /// Thickness of the grass (or sand) layer at the surface; soil lies beneath it. Design default
     /// 1.5. Range [`TerrainParams::SOIL_DEPTH_RANGE_M`].
     pub grass_depth_m: f64,
@@ -999,6 +1018,7 @@ impl Default for AtlasParams {
             lake_runoff_share: 0.5,
             lake_evaporation: 1.0,
             playa_share: 0.12,
+            lake_ice_temperature_c: -3.0,
         }
     }
 }
@@ -1022,7 +1042,8 @@ impl AtlasParams {
     pub const UNIT_RANGE: RangeInclusive<f64> = 0.0..=1.0;
     /// Supported range of `river_area_km2`.
     pub const RIVER_AREA_RANGE_KM2: RangeInclusive<f64> = 1.0e-4..=1.0e6;
-    /// Supported range of `equator_temperature_c`, `pole_temperature_c` and `snow_temperature_c`.
+    /// Supported range of `equator_temperature_c`, `pole_temperature_c`, `snow_temperature_c` and
+    /// `lake_ice_temperature_c`.
     pub const TEMPERATURE_RANGE_C: RangeInclusive<f64> = -150.0..=100.0;
     /// Supported range of `lapse_rate_c_per_km`.
     pub const LAPSE_RATE_RANGE_C_PER_KM: RangeInclusive<f64> = 0.0..=20.0;
@@ -1179,6 +1200,11 @@ impl AtlasParams {
             "atlas.playa_share",
             self.playa_share,
             &Self::PLAYA_SHARE_RANGE,
+        )?;
+        check(
+            "atlas.lake_ice_temperature_c",
+            self.lake_ice_temperature_c,
+            &Self::TEMPERATURE_RANGE_C,
         )
     }
 }
@@ -1218,6 +1244,10 @@ impl Default for TerrainParams {
             detail_amplitude_m: 3.0,
             detail_wavelength_m: 40.0,
             beach_height_m: 3.0,
+            lake_beach_height_m: 0.8,
+            lake_bed_noise: 0.1,
+            lake_shelf_m: 1.5,
+            lake_drop_m: 8.0,
             grass_depth_m: 1.5,
             soil_depth_m: 4.0,
             rock_slope: 0.6,
@@ -1281,8 +1311,12 @@ impl TerrainParams {
     pub const DETAIL_AMPLITUDE_RANGE_M: RangeInclusive<f64> = 0.0..=64.0;
     /// Supported range of `detail_wavelength_m`.
     pub const DETAIL_WAVELENGTH_RANGE_M: RangeInclusive<f64> = 1.0..=1000.0;
-    /// Supported range of `beach_height_m`.
+    /// Supported range of `beach_height_m` and `lake_beach_height_m`.
     pub const BEACH_HEIGHT_RANGE_M: RangeInclusive<f64> = 0.0..=100.0;
+    /// Supported range of `lake_shelf_m`.
+    pub const LAKE_SHELF_RANGE_M: RangeInclusive<f64> = 0.0..=20.0;
+    /// Supported range of `lake_drop_m`.
+    pub const LAKE_DROP_RANGE_M: RangeInclusive<f64> = 0.0..=50.0;
     /// Supported range of `grass_depth_m` and `soil_depth_m`.
     pub const SOIL_DEPTH_RANGE_M: RangeInclusive<f64> = 0.0..=64.0;
     /// Supported range of `rock_slope`.
@@ -1406,6 +1440,26 @@ impl TerrainParams {
             "terrain.beach_height_m",
             self.beach_height_m,
             &Self::BEACH_HEIGHT_RANGE_M,
+        )?;
+        check(
+            "terrain.lake_beach_height_m",
+            self.lake_beach_height_m,
+            &Self::BEACH_HEIGHT_RANGE_M,
+        )?;
+        check(
+            "terrain.lake_bed_noise",
+            self.lake_bed_noise,
+            &Self::UNIT_RANGE,
+        )?;
+        check(
+            "terrain.lake_shelf_m",
+            self.lake_shelf_m,
+            &Self::LAKE_SHELF_RANGE_M,
+        )?;
+        check(
+            "terrain.lake_drop_m",
+            self.lake_drop_m,
+            &Self::LAKE_DROP_RANGE_M,
         )?;
         check(
             "terrain.grass_depth_m",
@@ -1782,6 +1836,7 @@ impl PlanetParams {
             t.wet_bank_height_m * height,
             &TerrainParams::WET_BANK_HEIGHT_RANGE_M,
         );
+        t.lake_drop_m = clamp(t.lake_drop_m * height, &TerrainParams::LAKE_DROP_RANGE_M);
         t.relief_noise_m = clamp(t.relief_noise_m * height, &TerrainParams::AMPLITUDE_RANGE_M);
         t.wavelength_m = clamp(t.wavelength_m * height, &TerrainParams::WAVELENGTH_RANGE_M);
         // The erosion filter follows the shape noise (D54): depth and spacing both with the
@@ -3002,6 +3057,10 @@ mod tests {
                 TerrainParams::DETAIL_WAVELENGTH_RANGE_M,
             ),
             ("beach_height_m", TerrainParams::BEACH_HEIGHT_RANGE_M),
+            ("lake_beach_height_m", TerrainParams::BEACH_HEIGHT_RANGE_M),
+            ("lake_bed_noise", TerrainParams::UNIT_RANGE),
+            ("lake_shelf_m", TerrainParams::LAKE_SHELF_RANGE_M),
+            ("lake_drop_m", TerrainParams::LAKE_DROP_RANGE_M),
             ("grass_depth_m", TerrainParams::SOIL_DEPTH_RANGE_M),
             ("soil_depth_m", TerrainParams::SOIL_DEPTH_RANGE_M),
             ("rock_slope", TerrainParams::ROCK_SLOPE_RANGE),
@@ -3088,6 +3147,7 @@ mod tests {
             ("lake_runoff_share", AtlasParams::LAKE_RUNOFF_SHARE_RANGE),
             ("lake_evaporation", AtlasParams::LAKE_EVAPORATION_RANGE),
             ("playa_share", AtlasParams::PLAYA_SHARE_RANGE),
+            ("lake_ice_temperature_c", AtlasParams::TEMPERATURE_RANGE_C),
         ] {
             for v in [*range.start(), *range.end()] {
                 planet(&format!("(atlas: ({field}: {v:?}))"))

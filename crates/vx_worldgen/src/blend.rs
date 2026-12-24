@@ -45,7 +45,7 @@ use glam::DVec3;
 use vx_core::CHUNK_SIZE;
 use vx_core::mesh::{
     FLAG_TRANSITION_FULL_RES, MAX_CANOPY, MAX_GROUND_MOISTURE, MAX_MATERIAL_WEIGHT,
-    POSITION_UNITS_PER_VOXEL, decode_octahedral,
+    POSITION_UNITS_PER_VOXEL, decode_octahedral, encode_octahedral,
 };
 use vx_voxel::{Chunk, ChunkKey, Material, PackedMesh, SampleBlock, mesh_chunk_lod};
 
@@ -60,6 +60,15 @@ use crate::planet::{
 };
 use crate::seed::splitmix64;
 use crate::{Biome, PlanetSampler};
+
+/// Cosine between a normal and the radial up over which the ground counts as level (3 degrees).
+const LEVEL_NORMAL_UP: f64 = 0.9986;
+
+/// The radial up as the high half of a vertex's word 1.
+fn level_normal_bits(up: DVec3) -> u32 {
+    let [x, y] = encode_octahedral(up.as_vec3());
+    u32::from(x as u8) << 16 | u32::from(y as u8) << 24
+}
 
 /// Meshes `chunk` with its transition slabs exactly as [`vx_voxel::mesh_chunk_lod`] does, then
 /// blends the biome and snow line borders of its vertices (D45). The one mesh call of every
@@ -102,8 +111,9 @@ struct Rules {
     snow_c: f64,
     lapse_c_per_m: f64,
     beach_m: f64,
-    /// Sand closer than this above standing water is taken as a beach and never rewritten: the
-    /// beach height plus the detail amplitude, by which a vertex's radial height can differ from
+    lake_beach_m: f64,
+    /// Sand closer than the beach height and this above standing water is taken as a beach and
+    /// never rewritten: the detail amplitude, by which a vertex's radial height can differ from
     /// the grid surface the samples decided the beach on. The same at every level.
     sand_guard_m: f64,
     moderate_slope_sq: f64,
@@ -142,7 +152,8 @@ impl Rules {
             snow_c,
             lapse_c_per_m: sampler.lapse_c_per_m(),
             beach_m: terrain.beach_height_m,
-            sand_guard_m: terrain.beach_height_m + terrain.detail_amplitude_m,
+            lake_beach_m: terrain.lake_beach_height_m,
+            sand_guard_m: terrain.detail_amplitude_m,
             moderate_slope_sq: sampler.moderate_slope_sq(),
             band_c: terrain.biome_band_c,
             band_moisture: terrain.biome_band_moisture,
@@ -192,6 +203,16 @@ impl Rules {
         }
         self.active = kept;
         kept > 0
+    }
+
+    /// The beach height over standing water at `level_m`, the sea's (level 0) or a lake's.
+    #[inline(always)]
+    fn beach_m(&self, level_m: f64) -> f64 {
+        if level_m == 0.0 {
+            self.beach_m
+        } else {
+            self.lake_beach_m
+        }
     }
 
     /// The surface material the sampler's land rule gives at a site (the slope test aside).
@@ -616,8 +637,10 @@ impl PlanetSampler {
                 temperature_c,
                 lift_c,
                 moisture: climate.moisture(),
-                beach: water.is_some_and(|level| altitude_m < level + rules.beach_m),
-                sand_free: water.is_none_or(|level| altitude_m >= level + rules.sand_guard_m),
+                beach: water.is_some_and(|level| altitude_m < level + rules.beach_m(level)),
+                sand_free: water.is_none_or(|level| {
+                    altitude_m >= level + rules.beach_m(level) + rules.sand_guard_m
+                }),
             };
             let normal = decode_octahedral([(w1 >> 16) as u8 as i8, (w1 >> 24) as u8 as i8]);
             let normal_up =
@@ -633,8 +656,11 @@ impl PlanetSampler {
                     .iter()
                     .any(|&(m, w)| w > 0 && RIVER_BED.has(Material(m)))
                 && self.river_bed_at(levels[fine], p);
+            // Ice and salt keep their material: no border of the climate runs over them.
+            let lake_floor = self.lake_floor_material(&climate, p, altitude_m).is_some();
             let mut word = w2;
             if !skip_borders
+                && !lake_floor
                 && !on_bed
                 && CANDIDATES.has(Material((w2 & 0xF) as u8))
                 && (w2 >> 16) & 0xF != 0
@@ -645,6 +671,11 @@ impl PlanetSampler {
                 {
                     word = blended;
                 }
+            }
+            // The surface of ice and salt is level, but the quantised distances ripple the normals
+            // of nearly level ground, which shows on so smooth a surface; an edited one keeps its.
+            if lake_floor && normal_up > LEVEL_NORMAL_UP {
+                v.words[1] = (w1 & 0xFFFF) | level_normal_bits(p / r);
             }
             // The river function interpolated from a coarser node grid: a few dozen river
             // samples a chunk, most of them skipped by the valley box test, none at the coarse
@@ -675,6 +706,7 @@ impl PlanetSampler {
             });
             if COVER_BASE.has(dominant)
                 && !on_bed
+                && !lake_floor
                 && (word >> 16) & 0xF != 0
                 && !site.beach
                 && !frozen_or_sandy
@@ -714,6 +746,7 @@ impl PlanetSampler {
                         climate_moisture: site.moisture,
                         moisture,
                         water_m: water,
+                        lake_floor,
                     }),
                     spacings_m[fine],
                 )
@@ -771,8 +804,10 @@ impl PlanetSampler {
             temperature_c: climate.sea_level_c() - lift_c,
             lift_c,
             moisture: climate.moisture(),
-            beach: water.is_some_and(|level| altitude_m < level + rules.beach_m),
-            sand_free: water.is_none_or(|level| altitude_m >= level + rules.sand_guard_m),
+            beach: water.is_some_and(|level| altitude_m < level + rules.beach_m(level)),
+            sand_free: water.is_none_or(|level| {
+                altitude_m >= level + rules.beach_m(level) + rules.sand_guard_m
+            }),
         })
     }
 

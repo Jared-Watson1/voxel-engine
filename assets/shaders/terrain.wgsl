@@ -623,6 +623,8 @@ fn ground_palette(m: f32, w: f32, marsh: f32) -> vec3<f32> {
     return mix(c, MARSH_SEDGE, smoothstep(MARSH_TONE_FROM, MARSH_TONE_FULL, marsh));
 }
 
+const SALT_TINT: vec3<f32> = vec3<f32>(0.93, 0.86, 0.76);
+
 // The albedo multiplier of material `id` given the pixel's palette colour, moisture `m` and
 // warmth `w`. Only the ground materials change: grass 3, dry grass 9 and tundra 10 take the
 // palette, soil 2 its own dry to wet ramp.
@@ -636,6 +638,9 @@ fn ground_tint(id: u32, palette: vec3<f32>, m: f32, w: f32) -> vec3<f32> {
     } else if id == 2u {
         let warmth = select(mix(SOIL_COLD, vec3<f32>(1.0), w * 2.0), mix(vec3<f32>(1.0), SOIL_HOT, w * 2.0 - 1.0), w > 0.5);
         return mix(SOIL_DRY, SOIL_WET, smoothstep(0.1, 0.9, m)) * warmth / MEAN_SOIL;
+    } else if id == 5u {
+        // Snow in the warm is the salt of a dry lake (D56, `vx_worldgen::planet::lakes`).
+        return mix(vec3<f32>(1.0), SALT_TINT, smoothstep(0.1, 0.4, w));
     }
     return vec3<f32>(1.0);
 }

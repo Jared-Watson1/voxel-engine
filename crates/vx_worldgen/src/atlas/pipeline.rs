@@ -571,8 +571,8 @@ impl BuildGeology {
     }
 }
 
-/// The water level per vertex: 0 on the sea, the lake level on lakes, none elsewhere and on
-/// playas.
+/// The water level per vertex: 0 on the sea, the lake level on open lakes, none elsewhere, on
+/// playas and on frozen lakes, whose surface is ground.
 fn water_levels(surface: &Surface) -> Vec<f32> {
     (0..surface.elevation.len())
         .map(|v| {
@@ -580,7 +580,7 @@ fn water_levels(surface: &Surface) -> Vec<f32> {
                 0.0
             } else if surface.lake[v] != NONE {
                 let lake = &surface.lakes[surface.lake[v] as usize];
-                if lake.kind == LakeType::Playa {
+                if lake.kind == LakeType::Playa || lake.frozen {
                     PlanetAtlas::NO_WATER
                 } else {
                     lake.level_m as f32

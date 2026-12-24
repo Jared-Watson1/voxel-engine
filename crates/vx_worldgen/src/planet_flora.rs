@@ -70,6 +70,7 @@ impl PlanetSampler {
         let lv = self.level(0);
         let mut elevation = [0.0; LANES];
         let mut scale = [0.0; LANES];
+        let mut lakes = [super::LakeNode::NONE; LANES];
         let mut weights = [crate::height::ShapeWeights::SMOOTH; LANES];
         let mut cells = [(0u8, 0i32, 0i32); LANES];
         let mut places = [(0u8, 0.0f64, 0.0f64); LANES];
@@ -81,7 +82,8 @@ impl PlanetSampler {
             let gy = grid_from_gnomonic(y, map_inv_denominator(y));
             let (e, s, w) = self.atlas_base(&lv, face, gx, gy, &mut memo.stencil);
             elevation[l] = e;
-            scale[l] = s;
+            lakes[l] = self.lake_node(face, gx, gy, &mut memo.stencil);
+            scale[l] = s * self.lake_noise_share(&lakes[l]);
             weights[l] = w;
             if self.filter.is_active() {
                 hydro[l] = self.atlas_hydro(face, gx, gy, &mut memo.stencil);
@@ -91,13 +93,14 @@ impl PlanetSampler {
         }
         // The octaves level 0 keeps (all of them at the defaults; at the ends of the wavelength
         // and octave ranges level 0 drops the ones under two node spacings).
-        let (noise, ridge) =
+        let (mut noise, ridge) =
             self.shaped_lanes(*dirs, lv.octaves, lv.filter_octaves, scale, weights, &hydro);
         let mut out = [0.0; LANES];
         for l in 0..LANES {
             let (face, gx, gy) = places[l];
             elevation[l] =
                 self.landmark_elevation(&lv, face, gx, gy, dirs[l], elevation[l], noise[l]);
+            (elevation[l], noise[l]) = self.lake_bed(&lakes[l], elevation[l], noise[l]);
             out[l] = elevation[l] + noise[l];
         }
         if !lv.rivers.carves {

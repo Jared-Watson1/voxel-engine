@@ -91,6 +91,8 @@ pub(crate) struct Lake {
     pub(crate) kind: LakeType,
     /// Metres a year the basin's floor swallows over the lake's surface.
     pub(crate) seepage_m: f64,
+    /// Whether the lake is frozen over (D62), by its mean temperature.
+    pub(crate) frozen: bool,
 }
 
 /// The climate the balance reads, per vertex, and the planet's parameters.
@@ -566,14 +568,15 @@ fn settle_types(graph: &SphereGraph, surface: &mut Surface, climate: &Climate<'_
         if lake.kind == LakeType::Playa {
             continue;
         }
-        if lake.seepage_m > 0.0 {
-            lake.kind = LakeType::Crater;
-            continue;
-        }
         let warmth: f64 = m
             .iter()
             .map(|&v| f64::from(climate.temperature_c[v as usize]))
             .sum();
+        lake.frozen = warmth < climate.params.atlas.lake_ice_temperature_c * m.len() as f64;
+        if lake.seepage_m > 0.0 {
+            lake.kind = LakeType::Crater;
+            continue;
+        }
         if warmth > GLACIATED_C * m.len() as f64 {
             continue;
         }
@@ -740,6 +743,7 @@ fn playa(graph: &SphereGraph, h: &[f64], vertices: &[u32], seepage_m: f64, share
             area_m2: area,
             kind: LakeType::Playa,
             seepage_m,
+            frozen: false,
         },
         vertices,
         closed: true,

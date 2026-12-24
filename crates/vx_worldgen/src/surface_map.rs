@@ -254,7 +254,6 @@ struct Baker<'a> {
     radius_m: f64,
     lapse_c_per_m: f64,
     snow_c: f64,
-    beach_m: f64,
 }
 
 /// A worker's caches.
@@ -289,7 +288,6 @@ impl<'a> Baker<'a> {
             radius_m,
             lapse_c_per_m: params.atlas.lapse_rate_c_per_km * 1.0e-3,
             snow_c: params.atlas.snow_temperature_c,
-            beach_m: params.terrain.beach_height_m,
         }
     }
 
@@ -374,12 +372,13 @@ impl<'a> Baker<'a> {
             None,
             &mut w.ground,
         );
-        let beach = water.is_some_and(|level| t.h_m < level + self.beach_m);
+        let beach = water.is_some_and(|level| t.h_m < level + s.beach_height_m(level));
+        let lake_floor = s.lake_floor_material(&climate, p, t.h_m).is_some();
         // The land rule of the sample path (snow, then the biome table) at a 3 by 3 grid of
         // climate offsets of a band either way: the biome and snow line borders blend over about
         // a band to each side, as the mesh blend's ramps do (D45), instead of stepping on the
         // texel grid.
-        let land = slope <= s.rock_slope() && !beach;
+        let land = slope <= s.rock_slope() && !beach && !lake_floor;
         let moderate = slope > s.moderate_slope();
         let mut materials = [(material, 1.0f32); 9];
         if land {
@@ -486,6 +485,7 @@ impl<'a> Baker<'a> {
             climate_moisture: climate.moisture(),
             moisture,
             water_m: water,
+            lake_floor,
         });
         let canopy = far_canopy_mean_at(t.dir, &site, &self.flora) as f32;
         let leaf = canopy_albedo(moisture as f32, warmth);
@@ -685,6 +685,7 @@ const PALETTE: [[[f32; 3]; 4]; 4] = [
         [0.0423, 0.1384, 0.0194],
     ],
 ];
+const SALT_TINT: [f32; 3] = [0.93, 0.86, 0.76];
 const MARSH_SEDGE: [f32; 3] = [0.2874, 0.2307, 0.0802];
 const MARSH_TONE_FROM: f32 = 0.08;
 const MARSH_TONE_FULL: f32 = 0.4;
@@ -727,6 +728,7 @@ fn ground_tint(m: Material, palette: [f32; 3], moisture: f32, w: f32) -> [f32; 3
         Material::GRASS => over(palette, MEAN_GRASS),
         Material::DRY_GRASS => over(palette, MEAN_DRY_GRASS),
         Material::TUNDRA => over(palette, MEAN_TUNDRA),
+        Material::SNOW => mix3([1.0; 3], SALT_TINT, smoothstep(0.1, 0.4, w)),
         Material::SOIL => {
             let warmth = if w > 0.5 {
                 mix3([1.0; 3], SOIL_HOT, w * 2.0 - 1.0)

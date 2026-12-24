@@ -38,10 +38,10 @@ use glam::DVec3;
 use vx_core::PlanetParams;
 
 use crate::cubemap::{
-    CubeFace, face_of, gnomonic_from_grid, grid_from_gnomonic, map_inv_denominator,
+    CubeFace, face_of, gnomonic_from_grid, gnomonic_on, grid_from_gnomonic, map_inv_denominator,
     node_direction_from, node_grid_coordinate,
 };
-use crate::hydro::{LakeRecord, WaterMix, WaterOptics};
+use crate::hydro::{LakeRecord, LakeType, WaterMix, WaterOptics};
 
 pub(crate) use graph::{SphereGraph, par_chunks};
 pub(crate) use pyramid::{FaceGrids, RiverCells, river_cells};
@@ -252,6 +252,46 @@ impl Biome {
             Self::Tropical => "tropical",
             Self::Alpine => "alpine",
         }
+    }
+}
+
+/// The surface of a lake of the atlas (D56, D62).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LakeGround {
+    /// Open water.
+    Water,
+    /// Frozen over: ground at the water level.
+    Ice,
+    /// A playa.
+    Salt,
+    /// Dry ground beside open water or ice, with the level of the lake.
+    Shore,
+}
+
+/// A [`LakeGround`] with the lake it belongs to: the ground in the top two bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LakeCode(u32);
+
+impl LakeCode {
+    const NONE: Self = Self(u32::MAX);
+
+    fn new(ground: LakeGround, lake: u32) -> Self {
+        debug_assert!(lake < (1 << 30) - 1);
+        Self((ground as u32) << 30 | lake)
+    }
+
+    #[inline(always)]
+    pub(crate) fn lake(self) -> Option<(LakeGround, usize)> {
+        if self == Self::NONE {
+            return None;
+        }
+        let ground = match self.0 >> 30 {
+            0 => LakeGround::Water,
+            1 => LakeGround::Ice,
+            2 => LakeGround::Salt,
+            _ => LakeGround::Shore,
+        };
+        Some((ground, (self.0 & ((1 << 30) - 1)) as usize))
     }
 }
 
@@ -703,6 +743,110 @@ impl PlanetAtlas {
                 }
             }
         }
+    }
+
+    /// What stands at every node (D56, D62), laid out as the channels and empty without lakes:
+    /// water, ice, salt or shore with the lake it belongs to. A lake without standing water in
+    /// the level channel is frozen; the shore is the dry corners of the cells that hold water or
+    /// ice. Alike on the nodes the faces share.
+    pub(crate) fn lake_nodes(&self) -> Vec<LakeCode> {
+        let hydro = &self.hydro;
+        if hydro.lakes.is_empty() {
+            return Vec::new();
+        }
+        let mut codes: Vec<LakeCode> = hydro
+            .lake_id
+            .iter()
+            .zip(&self.water_level.data)
+            .map(|(&id, &water)| {
+                hydro.lakes.get(id as usize).map_or(LakeCode::NONE, |lake| {
+                    LakeCode::new(
+                        if lake.kind == LakeType::Playa {
+                            LakeGround::Salt
+                        } else if water > Self::NO_WATER * 0.5 {
+                            LakeGround::Water
+                        } else {
+                            LakeGround::Ice
+                        },
+                        id,
+                    )
+                })
+            })
+            .collect();
+        let n = self.cells as i32;
+        let level = |c: LakeCode| c.lake().map_or(f32::MIN, |(_, id)| hydro.lakes[id].level_m);
+        for face in 0..6u8 {
+            for j in 0..n {
+                for i in 0..n {
+                    let corners = [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)]
+                        .map(|(i, j)| (i, j, self.elevation.index(face, i, j)));
+                    let Some(id) = corners
+                        .iter()
+                        .filter_map(|c| codes[c.2].lake())
+                        .filter(|l| matches!(l.0, LakeGround::Water | LakeGround::Ice))
+                        .map(|l| l.1)
+                        .max_by(|&a, &b| {
+                            let l = &hydro.lakes;
+                            l[a].level_m.total_cmp(&l[b].level_m).then(a.cmp(&b))
+                        })
+                    else {
+                        continue;
+                    };
+                    let shore = LakeCode::new(LakeGround::Shore, id as u32);
+                    let mut mark = |k: usize| {
+                        let was = codes[k];
+                        let dry = was.lake().is_none_or(|l| l.0 == LakeGround::Shore);
+                        if dry
+                            && (level(shore), shore.0)
+                                > (level(was), if was == LakeCode::NONE { 0 } else { was.0 })
+                        {
+                            codes[k] = shore;
+                        }
+                    };
+                    for (i, j, k) in corners {
+                        mark(k);
+                        if i != 0 && i != n && j != 0 && j != n {
+                            continue;
+                        }
+                        let d = node_direction(face, n, i, j);
+                        for other in (0..6u8).filter(|&f| f != face) {
+                            let Some((x, y)) = gnomonic_on(other, d) else {
+                                continue;
+                            };
+                            if x.abs() > 1.0 + 1e-9 || y.abs() > 1.0 + 1e-9 {
+                                continue;
+                            }
+                            let (i, j) = pyramid::nearest_node_of(self.cells, x, y);
+                            mark(self.elevation.index(other, i, j));
+                        }
+                    }
+                }
+            }
+        }
+        codes
+    }
+
+    /// The most the sampler moves a node on a lake: `drop_m` down on an open one, to the level on
+    /// a frozen one or a salt flat. 0 without lakes.
+    pub(crate) fn lake_reach_m(&self, drop_m: f64) -> f64 {
+        self.hydro
+            .lake_id
+            .iter()
+            .zip(&self.elevation.data)
+            .filter_map(|(&id, &e)| Some(self.hydro.lakes.get(id as usize)?.level_m - e))
+            .fold(0.0, |a: f64, d| a.max(f64::from(d.abs()) + 1.0).max(drop_m))
+    }
+
+    /// Whether lake `id` is frozen over (D62), from its first node.
+    pub fn lake_is_frozen(&self, id: u32) -> bool {
+        self.hydro
+            .lake_id
+            .iter()
+            .position(|&l| l == id)
+            .is_some_and(|k| {
+                self.hydro.lakes[id as usize].kind != LakeType::Playa
+                    && self.water_level.data[k] <= Self::NO_WATER * 0.5
+            })
     }
 
     /// One record per lake (D56); `outlet_vertex` is the face major node index

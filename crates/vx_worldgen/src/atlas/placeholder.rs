@@ -298,6 +298,17 @@ pub(crate) fn finish_with_geology(
     for (r, rough) in reach.data.iter_mut().zip(&roughness.data) {
         *r = noise_reach_m(t, *rough);
     }
+    // The sampler deepens the bed of a lake and raises a frozen or dry one to its level (D56).
+    for ((r, &id), &e) in reach
+        .data
+        .iter_mut()
+        .zip(&hydro.lake_id)
+        .zip(&elevation.data)
+    {
+        if let Some(lake) = hydro.lakes.get(id as usize) {
+            *r += (t.lake_drop_m as f32).max((lake.level_m - e).abs()) * 1.001 + 1.0;
+        }
+    }
     let geology = geology.unwrap_or_else(|| {
         let land: Vec<bool> = elevation.data.iter().map(|&e| e > 0.0).collect();
         Geology::uniform(n, radius_m, &land, seed)

@@ -8,8 +8,8 @@ use vx_voxel::{
 };
 
 use crate::atlas::{
-    AtlasChannel, Biome, PlanetAtlas, River, RiverCells, RiverPoint, RiverSegment, grid_u, locate,
-    river_cells,
+    AtlasChannel, Biome, LakeCode, PlanetAtlas, River, RiverCells, RiverPoint, RiverSegment,
+    grid_u, locate, river_cells,
 };
 use crate::cache::{
     DEFAULT_CAPACITY_TILES, HeightCacheStats, TILE, TILE_NODES, Tile, TileCache, TileKey,
@@ -227,6 +227,10 @@ pub struct PlanetSampler {
     /// the octree's shell test, which asks it of every segment listed near a key (D52).
     river_falls: Vec<Vec<bool>>,
     /// Bound on every height a valley's band bridges: the shape noise and the atlas relief.
+    /// The most the lakes move the ground of a node off the atlas and its noise (D56).
+    lake_reach_m: f64,
+    /// `PlanetAtlas::lake_nodes`.
+    lake_nodes: Vec<LakeCode>,
     bridged_max_m: f64,
     /// Landmarks with a signed distance term (D68), in id order.
     sdf_landmarks: Vec<u32>,
@@ -544,6 +548,10 @@ struct ClimateCell {
     detail_scale: [f64; 4],
     /// The highest standing water level of the four corners (the shore of a cell with water).
     water_m: f64,
+    /// The level of a frozen lake of the cell, `f64::MIN` without one (D62).
+    ice_m: f64,
+    /// 1 at the corners on a salt flat (D56), 0 elsewhere.
+    salt: [f64; 4],
 }
 
 /// The climate of one atlas cell with the bilinear weights of a point in it.
@@ -571,6 +579,18 @@ impl Climate {
     #[inline(always)]
     pub(crate) fn water_m(&self) -> Option<f64> {
         (self.cell.water_m > NO_WATER_BELOW_M).then_some(self.cell.water_m)
+    }
+
+    /// The level of a frozen lake in the cell (D62).
+    #[inline(always)]
+    pub(crate) fn ice_m(&self) -> Option<f64> {
+        (self.cell.ice_m > NO_WATER_BELOW_M).then_some(self.cell.ice_m)
+    }
+
+    /// The share of the ground that is a salt flat, bilinear, 0 to 1 (D56).
+    #[inline(always)]
+    pub(crate) fn salt(&self) -> f64 {
+        dot4(&self.weights, &self.cell.salt)
     }
 }
 
@@ -615,6 +635,8 @@ impl ClimateMemo {
             moisture: [0.0; 4],
             detail_scale: [0.0; 4],
             water_m: f64::MIN,
+            ice_m: f64::MIN,
+            salt: [0.0; 4],
         };
         Self {
             mask: side as i32 - 1,
@@ -1163,6 +1185,7 @@ impl PlanetSampler {
             base_voxel_size_m,
             bridged_max_m,
         );
+        let lake_reach_m = atlas.lake_reach_m(terrain.lake_drop_m);
         let atlas_for_sdf = Arc::clone(&atlas);
         Self {
             seed,
@@ -1191,6 +1214,8 @@ impl PlanetSampler {
             river_phases,
             river_falls,
             bridged_max_m,
+            lake_reach_m,
+            lake_nodes: atlas_for_sdf.lake_nodes(),
             sdf_landmarks: Self::sdf_landmark_ids(&atlas_for_sdf),
             falls: FallsIndex::of(&atlas_for_sdf),
         }
@@ -1437,6 +1462,8 @@ impl PlanetSampler {
         let gy = grid_from_gnomonic(y, map_inv_denominator(y));
         let mut memo = StencilMemo::new();
         let (elevation, scale, weights) = self.atlas_base(&lv, face, gx, gy, &mut memo);
+        let lake = self.lake_node(face, gx, gy, &mut memo);
+        let scale = scale * self.lake_noise_share(&lake);
         let hydro = if self.filter.is_active() {
             self.atlas_hydro(face, gx, gy, &mut memo)
         } else {
@@ -1452,6 +1479,7 @@ impl PlanetSampler {
         );
         let noise = noise[0];
         let elevation = self.landmark_elevation(&lv, face, gx, gy, unit, elevation, noise);
+        let (elevation, noise) = self.lake_bed(&lake, elevation, noise);
         if !lv.rivers.carves {
             return elevation + noise;
         }
@@ -1668,7 +1696,10 @@ impl PlanetSampler {
         if lv.mip == 0 {
             return (lo - filter, hi + filter);
         }
-        let widen = COARSE_MIP_OVERSHOOT * (hi - lo) + self.params.terrain.relief_noise_m + filter;
+        let widen = COARSE_MIP_OVERSHOOT * (hi - lo)
+            + self.params.terrain.relief_noise_m
+            + filter
+            + self.lake_reach_m;
         (lo - widen, hi + widen)
     }
 
@@ -1725,7 +1756,8 @@ impl PlanetSampler {
         let (lo, hi) = (f64::from(lo), f64::from(hi));
         let reach = CATMULL_ROM_OVERSHOOT * (hi - lo)
             + self.params.terrain.relief_noise_m
-            + self.filter.reach_m();
+            + self.filter.reach_m()
+            + self.lake_reach_m;
         Some((lo - reach, hi + reach))
     }
 
@@ -1953,6 +1985,7 @@ impl PlanetSampler {
         let water = read(AtlasChannel::WaterLevel);
         let plains = self.params.terrain.plains_roughness;
         let corner = |k: usize| CORNERS[k];
+        let lakes = LakeCell::read(&self.atlas, &self.lake_nodes, face, i, j);
         ClimateCell {
             face,
             i,
@@ -1969,6 +2002,8 @@ impl PlanetSampler {
                 .iter()
                 .map(|&c| f64::from(water[c]))
                 .fold(f64::MIN, f64::max),
+            ice_m: lakes.ice_m(),
+            salt: lakes.salt(),
         }
     }
 
@@ -2050,7 +2085,7 @@ impl PlanetSampler {
         &self,
         _lv: &Level,
         e: &Evaluated,
-        _p: DVec3,
+        p: DVec3,
         memo: &mut ClimateMemo,
     ) -> Material {
         let t = &self.params.terrain;
@@ -2081,6 +2116,9 @@ impl PlanetSampler {
         if steep {
             return Material::ROCK;
         }
+        if let Some(floor) = self.lake_floor_material(&climate, p, h) {
+            return floor;
+        }
         let lift_c = self.lapse_c_per_m * h.max(0.0);
         let temperature = sea_level_c - lift_c;
         if let Some(bed) = e.river.material(temperature < snow_c) {
@@ -2090,7 +2128,7 @@ impl PlanetSampler {
             return Material::SNOW;
         }
         if let Some(level) = water
-            && h < level + t.beach_height_m
+            && h < level + self.beach_height_m(level)
         {
             return Material::SAND;
         }
@@ -2613,6 +2651,7 @@ impl PlanetSampler {
         let mut scale = [0.0; TILE_NODES];
         let mut shapes = [ShapeWeights::SMOOTH; TILE_NODES];
         let mut hydro = [NodeHydro::NONE; TILE_NODES];
+        let mut lakes = [LakeNode::NONE; TILE_NODES];
         let mut memo = StencilMemo::new();
         let interior = 0..=lv.cells;
         for k in (0..TILE_NODES).filter(|&k| valid[k]) {
@@ -2636,6 +2675,8 @@ impl PlanetSampler {
             };
             let (face, gx, gy) = places[k];
             (elevation[k], scale[k], shapes[k]) = self.atlas_base(lv, face, gx, gy, &mut memo);
+            lakes[k] = self.lake_node(face, gx, gy, &mut memo);
+            scale[k] *= self.lake_noise_share(&lakes[k]);
             if lv.filter_octaves > 0 {
                 hydro[k] = self.atlas_hydro(face, gx, gy, &mut memo);
             }
@@ -2664,6 +2705,7 @@ impl PlanetSampler {
                 let (face, gx, gy) = places[k];
                 elevation[k] =
                     self.landmark_elevation(lv, face, gx, gy, dirs[k], elevation[k], noise[k]);
+                (elevation[k], noise[k]) = self.lake_bed(&lakes[k], elevation[k], noise[k]);
                 tile.heights[k] = elevation[k] + noise[k];
                 tile.ridge[k] = ridge[l];
             }
@@ -3953,6 +3995,8 @@ struct StencilMemo {
     hydro: [[f32; 16]; 6],
     /// Every HAND node of the stencil is 0 (the sea, a lake bed, a river vertex's surroundings).
     drainage: bool,
+    lake_key: (CubeFace, i32, i32),
+    lake: LakeCell,
 }
 
 impl StencilMemo {
@@ -3969,7 +4013,25 @@ impl StencilMemo {
             hydro_key: (u8::MAX, 0, 0),
             hydro: [[0.0; 16]; 6],
             drainage: false,
+            lake_key: (u8::MAX, 0, 0),
+            lake: LakeCell::NONE,
         }
+    }
+
+    #[inline(always)]
+    fn lake(
+        &mut self,
+        atlas: &PlanetAtlas,
+        codes: &[LakeCode],
+        face: CubeFace,
+        i: i32,
+        j: i32,
+    ) -> &LakeCell {
+        if self.lake_key != (face, i, j) {
+            self.lake = LakeCell::read(atlas, codes, face, i, j);
+            self.lake_key = (face, i, j);
+        }
+        &self.lake
     }
 
     /// The hydrology stencils of cell `(i, j)` and whether the cell lies on the drainage (every
@@ -4254,8 +4316,12 @@ fn river_level(
 
 #[path = "planet_flora.rs"]
 pub(crate) mod flora_surface;
+#[path = "planet_lakes.rs"]
+mod lakes;
 #[path = "planet_landmarks.rs"]
 mod landmarks;
+
+use lakes::{LakeCell, LakeNode};
 
 #[cfg(test)]
 #[path = "planet_tests.rs"]

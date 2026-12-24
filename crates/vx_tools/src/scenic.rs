@@ -333,21 +333,36 @@ fn lakes(sampler: &PlanetSampler, radius_m: f64, count: usize) {
     let atlas = sampler.atlas();
     let table = atlas.lake_table();
     let mut deepest = vec![(f64::MIN, DVec3::Y); table.len()];
+    let mut middle = vec![DVec3::ZERO; table.len()];
     atlas.for_each_lake_node(|lake, dir| {
         let depth = f64::from(table[lake as usize].level_m) - atlas.elevation_m(dir);
         if depth > deepest[lake as usize].0 {
             deepest[lake as usize] = (depth, dir);
         }
+        middle[lake as usize] += dir;
     });
-    for kind in LakeType::ALL {
+    let frozen: Vec<bool> = (0..table.len())
+        .map(|id| atlas.lake_is_frozen(id as u32))
+        .collect();
+    let groups = LakeType::ALL
+        .map(|kind| (kind.name(), Some(kind)))
+        .into_iter()
+        .chain([("frozen", None)]);
+    for (name, kind) in groups {
         let mut ids: Vec<usize> = (0..table.len())
-            .filter(|&id| table[id].kind == kind)
+            .filter(|&id| kind.map_or(frozen[id], |k| table[id].kind == k && !frozen[id]))
             .collect();
         ids.sort_by(|&a, &b| table[b].area_m2.total_cmp(&table[a].area_m2));
-        println!("{} ({}):", kind.name(), ids.len());
+        println!("{name} ({}):", ids.len());
         for &id in ids.iter().take(count) {
             let level = f64::from(table[id].level_m);
+            let salt = table[id].kind == LakeType::Playa;
             let (depth, centre) = deepest[id];
+            let centre = if salt {
+                middle[id].normalize_or(centre)
+            } else {
+                centre
+            };
             let (east, north) = tangent_axes(centre);
             let mut best: Option<(f64, DVec3)> = None;
             for k in 0..16 {
@@ -356,7 +371,13 @@ fn lakes(sampler: &PlanetSampler, radius_m: f64, count: usize) {
                 let mut m = 0.0;
                 while m < LAKE_REACH_M {
                     let d = (centre + side * (m / radius_m)).normalize();
-                    if sampler.height_m(d) > level + 1.0 {
+                    // A salt flat lies on a floor as level as itself.
+                    let ashore = if salt {
+                        atlas.lake_at(d) != Some(id as u32)
+                    } else {
+                        sampler.height_m(d) > level + 1.0
+                    };
+                    if ashore {
                         break;
                     }
                     m += LAKE_STEP_M;

@@ -184,6 +184,7 @@ fn lakes(graph: &SphereGraph, h: &mut [f64], fill: &[f64], sea: &[bool]) -> (Vec
                 area_m2: area,
                 kind: LakeType::FloodBasin,
                 seepage_m: 0.0,
+                frozen: false,
             });
         }
     }

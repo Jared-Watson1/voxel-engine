@@ -115,6 +115,8 @@ pub(crate) struct SiteInputs {
     pub(crate) climate_moisture: f64,
     pub(crate) moisture: f64,
     pub(crate) water_m: Option<f64>,
+    /// The ground is a frozen lake or a salt flat (D56, D62), where nothing grows.
+    pub(crate) lake_floor: bool,
 }
 
 /// Share by which the erosion filter's spurs thin the forest and its gullies thicken it (D59).
@@ -131,6 +133,7 @@ pub(crate) struct Rules {
     lapse_c_per_m: f64,
     snow_c: f64,
     beach_m: f64,
+    lake_beach_m: f64,
     rock_slope: f64,
     moderate_slope: f64,
     plant_slope: f64,
@@ -146,6 +149,7 @@ impl Rules {
             lapse_c_per_m: planet.atlas.lapse_rate_c_per_km * 1.0e-3,
             snow_c: planet.atlas.snow_temperature_c,
             beach_m: planet.terrain.beach_height_m,
+            lake_beach_m: planet.terrain.lake_beach_height_m,
             rock_slope: planet.terrain.rock_slope,
             moderate_slope: sampler.moderate_slope(),
             plant_slope: params.slope_share * planet.terrain.rock_slope,
@@ -199,6 +203,9 @@ impl Rules {
             climate_moisture,
             moisture,
             water_m: climate.water_m(),
+            lake_floor: sampler
+                .lake_floor_material(&climate, p, altitude_m)
+                .is_some(),
         })
     }
 
@@ -214,6 +221,7 @@ impl Rules {
             climate_moisture,
             moisture,
             water_m,
+            lake_floor,
         } = inputs;
         let up = p / p.length();
         let ground = if let Some(level) = water_m
@@ -222,9 +230,17 @@ impl Rules {
             Ground::Water
         } else if slope > self.rock_slope {
             Ground::Rock
-        } else if temperature_c < self.snow_c {
+        } else if lake_floor || temperature_c < self.snow_c {
             Ground::Snow
-        } else if water_m.is_some_and(|level| altitude_m < level + self.beach_m) {
+        } else if water_m.is_some_and(|level| {
+            altitude_m
+                < level
+                    + if level == 0.0 {
+                        self.beach_m
+                    } else {
+                        self.lake_beach_m
+                    }
+        }) {
             Ground::Beach
         } else {
             // The sampler's surface layer (D34): alpine ground is gravel on moderate slopes and
