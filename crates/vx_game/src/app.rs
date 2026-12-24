@@ -1817,13 +1817,15 @@ impl Running {
         let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);
         world.set_flora(flora);
         if !self.camera_placed {
-            // The configured heading belongs to the configured place seen from the ground (D73).
-            let requested = args.latitude_deg.is_some()
-                || args.longitude_deg.is_some()
-                || args.altitude_km.is_some();
-            let heading_deg = args
-                .heading_deg
-                .or(system.start.filter(|_| !requested).map(|s| s.heading_deg));
+            // The configured heading belongs to the configured place seen from the ground (D73);
+            // a start that moved to another continent faces the sun.
+            let kept = system.start.filter(|s| {
+                args.altitude_km.is_none()
+                    && args.latitude_deg.is_none()
+                    && args.longitude_deg.is_none()
+                    && direction_at(s.latitude_deg, s.longitude_deg).dot(spawn_dir) > 1.0 - 1.0e-12
+            });
+            let heading_deg = args.heading_deg.or(kept.map(|s| s.heading_deg));
             self.place_camera(&mut world, spawn_dir, heading_deg);
         }
         self.air.reset();
@@ -2671,6 +2673,13 @@ fn spawn_startup(
     }
 }
 
+/// The direction of a latitude and longitude. Body fixed axes: +Y north, +X the prime meridian,
+/// east towards -Z (vx_universe).
+fn direction_at(latitude_deg: f64, longitude_deg: f64) -> DVec3 {
+    let (lat, lon) = (latitude_deg.to_radians(), longitude_deg.to_radians());
+    DVec3::new(lat.cos() * lon.cos(), lat.sin(), -lat.cos() * lon.sin()).normalize()
+}
+
 /// The direction the game starts over. A requested latitude and longitude moves to the nearest
 /// dry atlas land above the beach (D32) when the true ground there is under the sea or a lake.
 /// Without a request it is the configured start place, moved to the nearest continent when it is
@@ -2679,18 +2688,13 @@ fn spawn_startup(
 fn spawn_direction(args: &Args, start: Option<StartPlace>, sampler: &PlanetSampler) -> DVec3 {
     let requested = args.latitude_deg.is_some() || args.longitude_deg.is_some();
     let start = start.filter(|_| !requested);
-    // Body fixed axes: +Y north, +X the prime meridian, east towards -Z (vx_universe).
-    let lat = start
-        .map(|s| s.latitude_deg)
-        .or(args.latitude_deg)
-        .unwrap_or(START_LATITUDE_DEG)
-        .to_radians();
-    let lon = start
-        .map(|s| s.longitude_deg)
-        .or(args.longitude_deg)
-        .unwrap_or(0.0)
-        .to_radians();
-    let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), -lat.cos() * lon.sin()).normalize();
+    let dir = match start {
+        Some(s) => direction_at(s.latitude_deg, s.longitude_deg),
+        None => direction_at(
+            args.latitude_deg.unwrap_or(START_LATITUDE_DEG),
+            args.longitude_deg.unwrap_or(0.0),
+        ),
+    };
     if args.altitude_km.is_some() {
         return dir;
     }
