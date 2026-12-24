@@ -3,11 +3,14 @@
 //! view from beside its footprint and a far view from where it first reads against the sky.
 //! Ends with a BENCH-LANDMARKS line of the counts per kind.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::DVec3;
 use vx_core::PlanetParams;
-use vx_worldgen::{AtlasProgress, Discovery, DiscoveryEntry, LandmarkKind, PlanetAtlas};
+use vx_worldgen::{
+    AtlasProgress, Discovery, DiscoveryEntry, LandmarkKind, PlanetAtlas, PlanetSampler,
+};
 
 use crate::scenic::{heading_deg, lat_lon};
 
@@ -112,6 +115,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
         )
         .0
     };
+    // The ground the game measures `--altitude` from: the atlas alone is off by the terrain's
+    // noise, over 50 m on a steep sea floor, which put viewpoints under the water.
+    let atlas = Arc::new(atlas);
+    let sampler = PlanetSampler::new(o.seed, &planet, 1.0, Arc::clone(&atlas));
     let begin = Instant::now();
     let discovery = Discovery::new(&atlas, &planet, o.seed);
     let discovery_ms = begin.elapsed().as_secs_f64() * 1.0e3;
@@ -162,10 +169,17 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             r.kind_count,
             r.compounds,
         );
-        let near = viewpoint(&atlas, e, radius_m, near_distance_m(e), NEAR_ALTITUDE_KM);
+        let near = viewpoint(
+            &atlas,
+            &sampler,
+            e,
+            radius_m,
+            near_distance_m(e),
+            NEAR_ALTITUDE_KM,
+        );
         let far_m = far_distance_m(r.visibility_m, e.footprint_m);
         let far_alt_km = (r.rise_m * 0.002).max(FAR_MIN_ALTITUDE_KM);
-        let far = viewpoint(&atlas, e, radius_m, far_m, far_alt_km);
+        let far = viewpoint(&atlas, &sampler, e, radius_m, far_m, far_alt_km);
         let shot = e.name.to_lowercase().replace(' ', "-");
         println!(
             "      near: cargo run --release -p vx_game --{planet_flag}{seed_flag} {near} --no-overlay --screenshot {shot}-near.png"
@@ -215,6 +229,7 @@ fn near_distance_m(e: &DiscoveryEntry) -> f64 {
 /// centre of the view.
 fn viewpoint(
     atlas: &PlanetAtlas,
+    sampler: &PlanetSampler,
     e: &DiscoveryEntry,
     radius_m: f64,
     distance_m: f64,
@@ -245,10 +260,12 @@ fn viewpoint(
             best = Some((key, stand, eye_h));
         }
     }
-    let Some((_, stand, eye_h)) = best else {
+    let Some((_, stand, _)) = best else {
         return String::new();
     };
-    let altitude_km = altitude_arg_km(eye_h, atlas.elevation_m(stand));
+    let ground = sampler.height_m(stand);
+    let eye_h = ground.max(0.0) + altitude_km * 1000.0;
+    let altitude_km = altitude_arg_km(eye_h, ground);
     let (lat, lon) = lat_lon(stand);
     let heading = heading_deg(stand, e.dir);
     let pitch = ((target_h - eye_h) / distance_m)
