@@ -1418,3 +1418,126 @@ fn crossfade_sides_cover_every_pixel_exactly_once() {
         "a finished crossfade is all incoming"
     );
 }
+
+/// The terrain's `drift_noise` against `vx_core::flora::drift_noise`, which places the real
+/// flowers (D74): the same value to the f32 precision of a position, across the period's seam.
+#[test]
+fn the_flower_drifts_of_the_terrain_are_the_scatters() {
+    use vx_core::flora::{DRIFT_CELL_M, DRIFT_COLOUR_CELL_M, DRIFT_PERIOD_M, drift_noise};
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no GPU adapter available, skipping the drift parity test");
+        return;
+    };
+    let cut = |from: &str, to: &str| {
+        let begin = TERRAIN_WGSL.find(from).expect(from);
+        let len = TERRAIN_WGSL[begin..].find(to).expect(to);
+        &TERRAIN_WGSL[begin..begin + len]
+    };
+    let kernel = r#"
+@group(0) @binding(0) var<storage, read> cases: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> results: array<vec2<f32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < arrayLength(&cases) {
+        let p = cases[id.x].xyz;
+        results[id.x] = vec2<f32>(
+            drift_noise(p / DRIFT_CELL_M, 0x9e3779b9u, DRIFT_CELLS),
+            drift_noise(p / DRIFT_COLOUR_CELL_M, ~0x9e3779b9u, DRIFT_COLOUR_CELLS),
+        );
+    }
+}
+"#;
+    let source = [
+        cut("const DRIFT_CELL_M", "// Share of a drift's middle"),
+        cut("fn wrap_cell", "// Smooth value noise in -1 to 1 with"),
+        cut("fn hash_bits", "// The petal colour"),
+        kernel,
+    ]
+    .join("\n");
+    let cases: Vec<[f32; 4]> = (0..4096u32)
+        .map(|i| {
+            let along = |k: u32| {
+                let u = f64::from(i.wrapping_mul(k).wrapping_add(k) >> 8) / f64::from(1u32 << 24);
+                // Every fourth case lies within a cell of the seam.
+                let m = if i % 4 == 0 {
+                    u * 12.0
+                } else {
+                    u * DRIFT_PERIOD_M
+                };
+                (if i % 8 == 0 { DRIFT_PERIOD_M - m } else { m }) as f32
+            };
+            [
+                along(0x9e37_79b1),
+                along(0x85eb_ca77),
+                along(0xc2b2_ae3d),
+                0.0,
+            ]
+        })
+        .collect();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("drift parity"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("drift parity"),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let buffer = |size: usize, usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("drift parity"),
+            size: size as u64,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let input = buffer(
+        size_of_val(cases.as_slice()),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    );
+    queue.write_buffer(&input, 0, bytemuck::cast_slice(&cases));
+    let bytes = cases.len() * size_of::<[f32; 2]>();
+    let output = buffer(
+        bytes,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let copy = readback_buffer(&device, bytes as u64);
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("drift parity"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: input.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: output.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups((cases.len() as u32).div_ceil(64), 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &copy, 0, bytes as u64);
+    queue.submit([encoder.finish()]);
+    let results: Vec<[f32; 2]> = bytemuck::cast_slice(&read_buffer(&device, &copy)).to_vec();
+    for (case, got) in cases.iter().zip(&results) {
+        let p = [case[0], case[1], case[2]].map(f64::from);
+        let want = [
+            drift_noise(0x9e37_79b9, p, DRIFT_CELL_M),
+            drift_noise(!0x9e37_79b9, p, DRIFT_COLOUR_CELL_M),
+        ];
+        for (g, w) in got.iter().zip(want) {
+            assert!((f64::from(*g) - w).abs() < 2.0e-3, "{p:?}: {g} against {w}");
+        }
+    }
+}
