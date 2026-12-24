@@ -117,6 +117,7 @@ cargo run --release -p vx_game -- --walk-test                   walk, sprint and
 cargo run --release -p vx_game -- --river-walk --latitude -2.7956 --longitude 36.0534   the walk test along the bank of the nearest river, downstream, for 30 s (river_walk_* in the BENCH line)
 cargo run --release -p vx_game -- --walk --pitch -20 --no-overlay --screenshot out.png   a screenshot standing on the ground with the HUD (also --no-hud)
 cargo run --release -p vx_game -- --time-of-day 0.27 --altitude 8   start at a local solar time, optionally high above the terrain (also --latitude, --longitude)
+cargo run --release -p vx_game -- --weather fog                  hold the local air at clear, haze, fog or overcast (default: from the climate and the hour, D60)
 cargo run --release -p vx_game -- --no-vsync --warp 60 --exposure 1  uncapped, time warp, exposure (also --seed, --workers, --lod-radius)
 cargo run --release -p vx_game -- --screenshot out.png          save a PNG after the world settles and exit (add --no-overlay)
 cargo run --release -p vx_game -- --altitude 1500 --screenshot orbit.png   the planet from orbit (continents, ice caps)

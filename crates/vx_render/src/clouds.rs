@@ -15,6 +15,10 @@ const CELLS: [usize; 2] = [8, 16];
 const OCTAVES: [(f64, f64); 4] = [(1.0, 0.32), (7.0, 0.42), (37.0, 0.18), (151.0, 0.08)];
 /// Noise range over which a cloud's edge turns opaque, `CLOUD_EDGE` in `air.wgsl`.
 const EDGE: f64 = 0.05;
+/// Bounds of the pattern's values, by which the shader skips the small octaves; `CLOUD_RANGE` in
+/// `air.wgsl`.
+#[cfg(test)]
+const RANGE: [f64; 2] = [0.06, 0.92];
 /// Covers from which the threshold moves on past the table, so that no hole is left at 1 and no
 /// wisp at 0.
 const CLOSING: f64 = 0.85;
@@ -257,8 +261,17 @@ mod tests {
             format!("CLOUD_WEIGHTS: vec4<f32> = vec4<f32>({});", list(|o| o.1)),
             format!("CLOUD_EDGE: f32 = {EDGE:?};"),
             format!("CLOUD_TEXELS: f32 = {SIZE}.0;"),
+            format!(
+                "CLOUD_RANGE: vec2<f32> = vec2<f32>({:?}, {:?});",
+                RANGE[0], RANGE[1]
+            ),
         ] {
             assert!(source.contains(&line), "{line}");
+        }
+        let texels = &CloudPattern::get().mips[0];
+        for (share, value) in [texels.iter().min(), texels.iter().max()].iter().zip(RANGE) {
+            let got = f64::from(*share.expect("texels")) / 255.0;
+            assert!((got - value).abs() < 0.02, "{got} for {value}");
         }
         assert!((OCTAVES.iter().map(|o| o.1).sum::<f64>() - 1.0).abs() < 1.0e-12);
     }

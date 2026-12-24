@@ -39,7 +39,8 @@
 // of Rgba16Float, each texel standing for the top left pixel of its 2 x 2 quad as the AO target
 // does: 0 the sky ambient (rgb, under the AO, per unit albedo over pi) and the texel's distance
 // from the camera in metres (a), 1 the specular sky ambient (rgb) and the aerial perspective's
-// grey transmittance (a), 2 its in-scattering; rgb of layers 0 to 2 are pre-exposed (times `exposure.pre`)
+// grey transmittance (a), 2 its in-scattering (rgb) and the share of the shadow light the clouds
+// let through (a, D60); rgb of layers 0 to 2 are pre-exposed (times `exposure.pre`)
 // so the night's small values keep f16 precision. Bound to a 1 x 1 dummy while `fs_ambient`
 // itself renders into it.
 @group(2) @binding(7) var ambient_tex: texture_2d_array<f32>;
@@ -747,7 +748,7 @@ fn fs_ambient(in: VertexOut) -> AmbientOut {
     // Inside the atmosphere the froxels' transmittance is grey; the mean stands for it.
     let transmittance = dot(low.air.transmittance, vec3<f32>(1.0 / 3.0));
     out.layer1 = vec4<f32>(low.ambient.specular * pre, transmittance);
-    out.layer2 = vec4<f32>(low.air.luminance * pre, 0.0);
+    out.layer2 = vec4<f32>(low.air.luminance * pre, through_clouds(pos));
     return out;
 }
 
@@ -765,6 +766,8 @@ struct Upsampled {
     specular: vec3<f32>,
     luminance: vec3<f32>,
     transmittance: vec3<f32>,
+    // Share of the shadow light that passes the clouds.
+    clouds: f32,
     // Whether any texel holds terrain; without one the caller computes the air itself.
     found: bool,
 };
@@ -778,6 +781,7 @@ fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
     out.specular = vec3<f32>(0.0);
     out.luminance = vec3<f32>(0.0);
     out.transmittance = vec3<f32>(1.0);
+    out.clouds = 1.0 - atmosphere_frame.cloud_wind.w;
     out.found = true;
     let size = vec2<i32>(textureDimensions(ambient_tex));
     let last = size - 1;
@@ -797,7 +801,9 @@ fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
         let uv = (vec2<f32>(coord) * 0.5 + 0.5) / vec2<f32>(size);
         out.diffuse = (t00.rgb * w.x + t10.rgb * w.y + t01.rgb * w.z + t11.rgb * w.w) * inv_pre;
         out.specular = textureSampleLevel(ambient_tex, lut_sampler, uv, 1, 0.0).rgb * inv_pre;
-        out.luminance = textureSampleLevel(ambient_tex, lut_sampler, uv, 2, 0.0).rgb * inv_pre;
+        let air = textureSampleLevel(ambient_tex, lut_sampler, uv, 2, 0.0);
+        out.luminance = air.rgb * inv_pre;
+        out.clouds = air.a;
         out.transmittance = vec3<f32>(textureSampleLevel(ambient_tex, lut_sampler, uv, 1, 0.0).a);
         return out;
     }
@@ -827,7 +833,9 @@ fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
     let p10 = vec2<i32>(far.x, base.y);
     let p01 = vec2<i32>(base.x, far.y);
     out.specular = (textureLoad(ambient_tex, base, 1, 0).rgb * k.x + textureLoad(ambient_tex, p10, 1, 0).rgb * k.y + textureLoad(ambient_tex, p01, 1, 0).rgb * k.z + textureLoad(ambient_tex, far, 1, 0).rgb * k.w) * inv_pre;
-    out.luminance = (textureLoad(ambient_tex, base, 2, 0).rgb * k.x + textureLoad(ambient_tex, p10, 2, 0).rgb * k.y + textureLoad(ambient_tex, p01, 2, 0).rgb * k.z + textureLoad(ambient_tex, far, 2, 0).rgb * k.w) * inv_pre;
+    let air = textureLoad(ambient_tex, base, 2, 0) * k.x + textureLoad(ambient_tex, p10, 2, 0) * k.y + textureLoad(ambient_tex, p01, 2, 0) * k.z + textureLoad(ambient_tex, far, 2, 0) * k.w;
+    out.luminance = air.rgb * inv_pre;
+    out.clouds = air.a;
     out.transmittance = vec3<f32>(textureLoad(ambient_tex, base, 1, 0).a * k.x + textureLoad(ambient_tex, p10, 1, 0).a * k.y + textureLoad(ambient_tex, p01, 1, 0).a * k.z + textureLoad(ambient_tex, far, 1, 0).a * k.w);
     return out;
 }
@@ -951,10 +959,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 m.albedo *= mix(1.0, WET_ALBEDO, w);
                 m.roughness = mix(m.roughness, WET_ROUGHNESS, w);
             }
-            let sun_vis = sun_visibility(pos, normal, distance);
             if SPLIT_LIGHTING {
                 let p = camera_raw + pos;
                 let up = upsample_low_frequency(coord, distance);
+                let sun_vis = sun_visibility_under_clouds(pos, normal, distance) * up.clouds;
                 let diffuse = up.diffuse * relief_weight(normal, p);
                 let specular = up.specular;
                 split_air.luminance = up.luminance;
@@ -966,6 +974,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                     + select(vec3<f32>(0.0), specular, m.glossy)
                     + m.albedo * atmosphere_frame.night_radiance.rgb * hemisphere;
             } else {
+                let sun_vis = sun_visibility(pos, normal, distance);
                 let ao = ao_at(coord, distance, normal);
                 colour = surface_radiance(camera_raw + pos, normal, -dir, m, sun_vis, ao, sky);
             }

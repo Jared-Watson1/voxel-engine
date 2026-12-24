@@ -98,13 +98,26 @@ fn fog_irradiance() -> vec3<f32> {
 }
 
 // Visibility of the shadow light at camera relative `p` on a surface of unit normal `n`, `distance`
-// metres from the camera, behind the terrain, the fog and the clouds: the hook of the lighting and the water.
-fn sun_visibility(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
+// metres from the camera, behind the terrain and the fog but not the clouds, whose shadow the
+// terrain takes from the half resolution lighting.
+fn sun_visibility_under_clouds(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
     var visibility = cascade_sun_visibility(p, n, distance);
+    if visibility <= 0.0 {
+        return 0.0;
+    }
     if atmosphere_frame.fog.x > 0.0 {
         let at = frame.camera.xyz + p;
         let mu = dot(main_light(), at) / length(at);
         visibility *= exp(-fog_towards_light(height_in_fog(at), mu));
+    }
+    return visibility;
+}
+
+// `sun_visibility_under_clouds` behind the clouds too: the hook of the lighting and the water.
+fn sun_visibility(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
+    let visibility = sun_visibility_under_clouds(p, n, distance);
+    if visibility <= 0.0 {
+        return 0.0;
     }
     return visibility * through_clouds(p);
 }
@@ -145,6 +158,8 @@ const CLOUD_PERIODS: vec4<f32> = vec4<f32>(1.0, 7.0, 37.0, 151.0);
 const CLOUD_WEIGHTS: vec4<f32> = vec4<f32>(0.32, 0.42, 0.18, 0.08);
 const CLOUD_EDGE: f32 = 0.05;
 const CLOUD_TEXELS: f32 = 64.0;
+// The smallest and largest value the pattern takes.
+const CLOUD_RANGE: vec2<f32> = vec2<f32>(0.06, 0.92);
 // Noise over the threshold at which a cloud is as thick as they come.
 const CLOUD_THICK: f32 = 0.16;
 // How far towards the light the noise is compared for the relief of the clouds, in metres.
@@ -164,16 +179,33 @@ fn cloud_coordinates(p: vec3<f32>) -> vec3<f32> {
     return atmosphere_frame.cloud_origin.xyz + vec3<f32>(c * q.x - s * q.z, q.y, s * q.x + c * q.z);
 }
 
+// The two large octaves at `q` for a footprint of `2^lod` texels of the first.
+fn cloud_shape(q: vec3<f32>, lod: f32) -> f32 {
+    let l = vec2<f32>(lod) + log2(CLOUD_PERIODS.xy);
+    return textureSampleLevel(cloud_pattern, cloud_sampler, q, max(l.x, 0.0)).x * CLOUD_WEIGHTS.x
+        + textureSampleLevel(cloud_pattern, cloud_sampler, q * CLOUD_PERIODS.y, max(l.y, 0.0)).x * CLOUD_WEIGHTS.y;
+}
+
+// Whether no value of the small octaves makes a cloud where the large ones are `shape`.
+fn cloudless(shape: f32) -> bool {
+    return shape + (CLOUD_WEIGHTS.z + CLOUD_WEIGHTS.w) * CLOUD_RANGE.y <= atmosphere_frame.cloud.y;
+}
+
+// Whether the clouds are opaque whatever the small octaves are there.
+fn clouded(shape: f32) -> bool {
+    return shape + (CLOUD_WEIGHTS.z + CLOUD_WEIGHTS.w) * CLOUD_RANGE.x >= atmosphere_frame.cloud.y + CLOUD_EDGE;
+}
+
 // The three large octaves at `q`, the smallest at its mean, for a footprint of `2^lod` texels of
 // the first.
 fn cloud_noise(q: vec3<f32>, lod: f32) -> f32 {
-    let l = vec3<f32>(lod) + log2(CLOUD_PERIODS.xyz);
-    let n = vec3<f32>(
-        textureSampleLevel(cloud_pattern, cloud_sampler, q, max(l.x, 0.0)).x,
-        textureSampleLevel(cloud_pattern, cloud_sampler, q * CLOUD_PERIODS.y, max(l.y, 0.0)).x,
-        textureSampleLevel(cloud_pattern, cloud_sampler, q * CLOUD_PERIODS.z, max(l.z, 0.0)).x,
-    );
-    return dot(n, CLOUD_WEIGHTS.xyz) + 0.5 * CLOUD_WEIGHTS.w;
+    return cloud_shape(q, lod) + cloud_detail(q, lod);
+}
+
+// What `cloud_noise` adds to `cloud_shape`.
+fn cloud_detail(q: vec3<f32>, lod: f32) -> f32 {
+    let l = max(lod + log2(CLOUD_PERIODS.z), 0.0);
+    return textureSampleLevel(cloud_pattern, cloud_sampler, q * CLOUD_PERIODS.z, l).x * CLOUD_WEIGHTS.z + 0.5 * CLOUD_WEIGHTS.w;
 }
 
 // Opacity of the clouds where the noise is `n`.
@@ -195,7 +227,15 @@ fn through_clouds(p: vec3<f32>) -> f32 {
     }
     let light = main_light();
     let t = ray_sphere(at, light, layer.x).y;
-    let shade = cloud_opacity(cloud_noise(cloud_coordinates(p + max(t, 0.0) * light), 0.0));
+    let q = cloud_coordinates(p + max(t, 0.0) * light);
+    let shape = cloud_shape(q, 0.0);
+    if cloudless(shape) {
+        return 1.0;
+    }
+    var shade = 1.0;
+    if !clouded(shape) {
+        shade = cloud_opacity(shape + cloud_detail(q, 0.0));
+    }
     return 1.0 - atmosphere_frame.cloud_origin.w * layer.z * under * shade;
 }
 
@@ -236,7 +276,11 @@ fn cloud_layer(dir: vec3<f32>, limit: f32, pixel_rad: f32) -> CloudHit {
     // The footprint's mean width: the layer is seen at a slant.
     let footprint = pixel_rad * t / sqrt(max(abs(c), 0.02));
     let lod = log2(max(footprint * layer.w * CLOUD_TEXELS, 1.0e-6));
-    var n = cloud_noise(q, lod);
+    let shape = cloud_shape(q, lod);
+    if cloudless(shape) {
+        return out;
+    }
+    var n = shape + cloud_detail(q, lod);
     let fine = lod + log2(CLOUD_PERIODS.w);
     n += CLOUD_WEIGHTS.w * (textureSampleLevel(cloud_pattern, cloud_sampler, q * CLOUD_PERIODS.w, max(fine, 0.0)).x - 0.5);
     let near = smoothstep(CLOUD_NEAR_M.x, CLOUD_NEAR_M.y, t);
