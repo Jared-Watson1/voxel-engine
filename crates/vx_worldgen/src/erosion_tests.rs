@@ -576,8 +576,9 @@ fn golden_erosion_checksum_at_the_defaults() {
     assert_eq!(h, GOLDEN_EROSION_CHECKSUM, "the erosion filter changed");
 }
 
-/// Pinned by M4.6 workstream E with the filter of D54.
-const GOLDEN_EROSION_CHECKSUM: u64 = 0x097a_4496_ab08_c566;
+/// Pinned by M4.6 workstream E with the filter of D54. Re-pinned 2026-12-23 (M4.8 close): the winds of atlas version 9 move
+/// the climate moisture.
+const GOLDEN_EROSION_CHECKSUM: u64 = 0x4dcd_caa6_082f_a5a0;
 
 /// The level gap per level with and without the filter, the measured worst difference of
 /// neighbouring levels on land, the share of land the filter reaches and its moves, on the

@@ -545,6 +545,7 @@ const GOLDEN_RIVER_CHECKSUM: u64 = 0x65ee_c44f_2d5e_9db3;
 /// Re-pinned 2026-11-09 by M4.5 (D48, D49, D50): ridged and terraced shapes by the atlas
 /// hardness, roughness and moisture with the domain warp at 300 m; the detail noise scaled by
 /// the slope with strata and patches; the river character.
+/// Re-pinned 2026-12-23 (M4.8 close): the winds of atlas version 9 move the climate moisture.
 #[test]
 fn golden_checksum_at_the_defaults() {
     let s = sampler();
@@ -561,7 +562,7 @@ fn golden_checksum_at_the_defaults() {
     );
 }
 
-const GOLDEN_CHECKSUM: u64 = 0xd006_115a_ac72_3c68;
+const GOLDEN_CHECKSUM: u64 = 0x0f67_e258_fbd8_b0ea;
 
 /// Walks a radial line away from the surface in steps of half a chunk until three keys in a row
 /// are classified `class`, checking every such key's fill is uniform; returns the keys visited.
@@ -3334,7 +3335,8 @@ fn the_water_level_is_monotone_along_every_real_river() {
     );
     let shape = RiverShape::new(SEED, &params);
     let (mut rivers, mut samples) = (0, 0);
-    for river in atlas.rivers().iter().step_by(23) {
+    let (mut rises, mut jumps) = (Vec::new(), Vec::new());
+    for river in atlas.rivers() {
         let phases = crate::rivers::river_phases(&river.points, &shape);
         let mut last = f64::MAX;
         #[allow(clippy::needless_range_loop)]
@@ -3343,14 +3345,22 @@ fn the_water_level_is_monotone_along_every_real_river() {
                 crate::rivers::centreline_at_phase(&river.points, from, phases[from], &shape);
             for k in 0..=line.pieces * 3 {
                 let level = line.profile_at(k as f64 / (line.pieces * 3) as f64).level_m;
-                assert!(level <= last + 1e-6, "river level rises: {last} to {level}");
+                if level > last + 1e-6 {
+                    rises.push((from, k, last, level));
+                }
+                // The join of two segments at a vertex holds its level.
+                if k == 0 && from > 0 && last - level > 0.05 {
+                    jumps.push((from, last, level));
+                }
                 last = level;
                 samples += 1;
             }
         }
         rivers += 1;
     }
-    println!("monotone over {rivers} rivers, {samples} samples");
+    println!("{rivers} rivers, {samples} samples");
+    assert!(rises.is_empty(), "river levels rise: {rises:?}");
+    assert!(jumps.is_empty(), "river levels jump at a vertex: {jumps:?}");
 }
 
 fn river_sampler_height(s: &PlanetSampler, dir: DVec3) -> f64 {

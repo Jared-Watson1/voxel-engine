@@ -1434,8 +1434,9 @@ mod tests {
     /// Re-pinned 2026-12-22 by M4.8 workstream F (D71): the far canopy follows the stand field
     /// (forests, clearings, groves and disturbance patches instead of the climate's even
     /// density), so the border chunk moves to `0x907a_0aba_467a_f431`.
-    const BORDER_CHECKSUM: u64 = 0x907a_0aba_467a_f431;
-    const PLAIN_CHECKSUM: u64 = 0xc97f_627c_2515_42c4;
+    /// Re-pinned 2026-12-23 (M4.8 close): the winds of atlas version 9 move the climate moisture.
+    const BORDER_CHECKSUM: u64 = 0x1fe3_61b6_e721_9222;
+    const PLAIN_CHECKSUM: u64 = 0xa0c2_c433_4e8d_bd26;
 
     #[test]
     fn the_early_out_never_skips_a_vertex_the_full_pass_changes() {

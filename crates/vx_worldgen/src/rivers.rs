@@ -81,8 +81,10 @@ const FALL_SILLS: f64 = 4.0;
 /// level rises against the smooth curve by the fade's share of the flat run's rise (`FALL_SHARE`
 /// of the slope) plus the fade's growth (up to 1.5 / `STEP_FADE` per unit of the spline
 /// parameter) times the step's reach above the curve (under half of `FALL_SHARE` of a period's
-/// drop); with twelve periods to the segment the sum stays under 0.92 of the smooth fall.
-const MIN_FALLS: f64 = 12.0;
+/// drop), and the fall weight's own change with the slope adds to it. Twelve periods left rises of a
+/// few centimetres on one river of the 10,813 of seed 1; fourteen leave none, and more
+/// only cost corridor vertices (sixteen fill over half of the river pool).
+const MIN_FALLS: f64 = 14.0;
 /// Share of a fall's drop shaped as the step (the rest stays smooth between the falls).
 const FALL_SHARE: f64 = 0.85;
 /// Where in its period a fall's riser starts and its share of the period: a near vertical drop
@@ -470,8 +472,11 @@ impl Centreline {
             let f = s - s.floor();
             let riser =
                 FALL_FLAT * f + (1.0 - FALL_FLAT) * smoothstep((f - FALL_RISER_START) / FALL_RISER);
-            let drop_m = slope * self.fall_period_m;
-            level -= FALL_SHARE * fall * fade * drop_m * (riser - f - FALL_MEAN);
+            // The curve read ahead or behind by the step, not the curve less the local slope times
+            // the step: the slope changes fast near a steep segment's ends, and that change lifted
+            // the level by centimetres downstream.
+            let ahead = FALL_SHARE * fall * fade * (riser - f - FALL_MEAN) / self.fall_count;
+            level += self.level.at((u + ahead).clamp(0.0, 1.0)).0 - z;
             let t = (f - PLUNGE_START).rem_euclid(1.0) / PLUNGE_LENGTH;
             if t < 1.0 {
                 pool = fall * fade * 16.0 * t * t * (1.0 - t) * (1.0 - t);

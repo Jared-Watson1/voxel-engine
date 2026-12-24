@@ -376,7 +376,13 @@ impl Recipe for Crater {
             let rays = ((0.3 - wear) / 0.3).clamp(0.0, 1.0) * draw.range(0.6, 1.0);
             let reach = EJECTA_REACH * (1.0 - 0.35 * wear);
             let v0 = view.vertex_near(c.dir);
-            let land = view.elevation_m(v0) > 0.0;
+            let ground = view.elevation_m(v0);
+            // The sea takes the blow of a small impact, and its young crust keeps no old scar: a
+            // crater whose rim stays under the water is no landmark.
+            if ground + rim * (1.0 - 0.85 * wear) <= 0.0 {
+                continue;
+            }
+            let land = ground > 0.0;
             let size = (d / largest).sqrt();
             let score = size * (1.0 - 0.7 * wear) * if land { 1.0 } else { 0.35 };
             let mut values = [0.0f32; 16];

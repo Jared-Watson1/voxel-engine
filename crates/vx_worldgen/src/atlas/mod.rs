@@ -63,8 +63,10 @@ pub(crate) use pyramid::{FaceGrids, RiverCells, river_cells};
 /// water level channel, and river levels following lowered floors.
 /// Version 7 also gives the post hydrology recipes the final river widths, for the falls and
 /// sea cliff landmarks.
-/// Version 8: the phase 2 recipes together.
-pub const ATLAS_VERSION: u32 = 8;
+/// Version 8: the phase 2 recipes together. Version 9: moisture carried by winds with a
+/// meridional part, a slow turning and mixing across them (D61's banding); shields with lava relief,
+/// cinder cones and ice carving; no craters whose rims stay under the sea.
+pub const ATLAS_VERSION: u32 = 9;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
 /// the cache file.

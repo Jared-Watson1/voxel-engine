@@ -49,7 +49,8 @@
 //! the chain, breach or rift axis as a unit vector in the east and north frame, 9 the spacing
 //! of a chain (m; for a fissure its length, for a cone the breach length over the radius, 0
 //! none), 10 the dissection time scale (Myr: dissection is `age / (age + scale)`), 11 the rock
-//! family, 12 the cone profile exponent (a multiple of 0.5), 13 the basal escarpment drop over
+//! family, 12 the cone profile exponent (a multiple of 0.5; for a shield the ice's carving, 0 none
+//! to 1), 13 the basal escarpment drop over
 //! the flank height there (0 none), 14 the elongation along the axis, 15 the foot level of the
 //! edifice relative to the sea level (m: the mean ground around its foot, so an ocean shield
 //! rises from the sea floor; absolute because a landmark's base is read after earlier recipes
@@ -120,6 +121,29 @@ const CALDERA_OVER_DISSECTION: f64 = 12.0;
 const BLANKET_M: f64 = 8.0;
 /// Gully depth at full dissection over the height.
 const GULLY_DEPTH: f64 = 0.1;
+/// Dissection of a shield under ice at full carving: outlet glaciers cut a shield within a glacial
+/// cycle or two, whatever its age (the ice capped shields of Iceland).
+const ICE_DISSECTION: f64 = 0.35;
+/// Degrees Celsius under the snow temperature, at half the shield's height, at which the ice's
+/// carving is full.
+const ICE_FULL_C: f64 = 8.0;
+/// Relief of the lava on a flank: per octave the wavelength across the slope in metres and the
+/// amplitude over the height. Flows, their levees and the gullies between them; three times as
+/// long downslope as across.
+const FLANK_OCTAVES: [(f64, f64); 3] = [(2_600.0, 0.009), (1_000.0, 0.004), (420.0, 0.0018)];
+const FLANK_STRETCH: f64 = 3.0;
+/// Cinder cones: one at most per cell of this many metres, the most a cone rises over the
+/// shield's height and in metres, and its radius over its height (scoria rests at about 30
+/// degrees, and wears to less).
+const CINDER_CELL_M: f64 = 2_400.0;
+const CINDER_SHARE: f64 = 0.05;
+const CINDER_MAX_M: f64 = 190.0;
+const CINDER_ASPECT: f64 = 2.4;
+/// Chance of a cone in a cell on the rift zone's axis and far from it, and the zone's half width
+/// over the shield's radius (the cones of Mauna Kea and Kohala line their rift zones).
+const CINDER_ON_AXIS: f64 = 0.75;
+const CINDER_OFF_AXIS: f64 = 0.06;
+const CINDER_ZONE: f64 = 0.12;
 /// Height of fresh flow lobes over the height (shields).
 const LOBE_HEIGHT: f64 = 0.012;
 
@@ -181,6 +205,7 @@ struct Form {
     scarp: f64,
     elongation: f64,
     breach: f64,
+    ice: f64,
     lava: f64,
     foot: f64,
     seed: u64,
@@ -211,6 +236,11 @@ impl Form {
             scarp: f64::from(v[13]),
             elongation: f64::from(v[14]).max(1.0),
             breach: if cone { f64::from(v[9]) } else { 0.0 },
+            ice: if kind == VolcanoKind::Shield {
+                f64::from(v[12]).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             lava: if fissure { f64::from(v[4]) } else { 0.0 },
             foot: f64::from(v[15]),
             seed: lm.params.seed,
@@ -314,7 +344,8 @@ impl Form {
     }
 
     /// Height of edifice `k` above the base at `p` (metres), and its relative height (0 to 1).
-    fn edifice_height(&self, k: usize, p: DVec2) -> (f64, f64) {
+    /// `spacing_m` is the grid the form is sampled on: details it cannot hold are left out.
+    fn edifice_height(&self, k: usize, p: DVec2, spacing_m: f64) -> (f64, f64) {
         let e = self.edifice(k);
         let (q, unit, r) = self.local(p, &e);
         if r >= 1.0 {
@@ -332,14 +363,19 @@ impl Form {
             h += fresh * LOBE_HEIGHT * e.height * n[1] * 4.0 * r * (1.0 - r);
         }
         // Radial gullies, deepest on the middle flanks, deeper with age.
-        if e.dissection > 0.02 {
+        let carved = e.dissection.max(ICE_DISSECTION * self.ice);
+        if carved > 0.02 {
             let cut = |x: f64, width: f64| {
                 let v = (1.0 - x.abs() / width).max(0.0);
                 0.5 * v * (1.0 + v)
             };
             let envelope = (4.0 * r * (1.0 - r)).clamp(0.0, 1.0);
             let valleys = cut(n[0], 0.5) + 0.3 * cut(n[3], 0.4);
-            h -= e.dissection * GULLY_DEPTH * e.height * envelope * valleys;
+            h -= carved * GULLY_DEPTH * e.height * envelope * valleys;
+        }
+        if self.kind == VolcanoKind::Shield {
+            h += self.flank_relief(k, &e, unit, r, spacing_m);
+            h = h.max(self.cinder_cones(k, &e, q, r, h, spacing_m));
         }
         // The summit caldera or crater, flat floored, on edifices still fresh enough to keep it.
         // A collapse caldera, kilometres wide, outlasts the gullies' time scale many times.
@@ -378,6 +414,91 @@ impl Form {
             }
         }
         (h, (h / e.height).clamp(0.0, 1.0))
+    }
+
+    /// The relief of the lava on a shield's flank at range `r` (radii) along `unit`, metres: a band limited
+    /// noise in azimuth and range, long downslope, fading at the foot and the summit.
+    fn flank_relief(&self, k: usize, e: &Edifice, unit: DVec2, r: f64, spacing_m: f64) -> f64 {
+        let envelope = smoothstep(0.03, 0.15, r) * (1.0 - smoothstep(0.85, 1.0, r));
+        if envelope <= 0.0 {
+            return 0.0;
+        }
+        let seed = (splitmix64(self.seed ^ 0xF1A4 ^ k as u64) & 0x7fff_ffff) as i32;
+        // Azimuth as a point of a ring half way down the flank, so a wave is its length across
+        // there, narrower above and wider below, and never tears; the range runs up the ring's axis.
+        let spread = 2.0 * r;
+        let radial = r * e.radius;
+        let mut out = 0.0;
+        for (octave, (wavelength, amplitude)) in FLANK_OCTAVES.into_iter().enumerate() {
+            // Whole where the grid has five nodes to the wave, gone at two and a half.
+            let across = wavelength * spread;
+            let keep = 1.0 - smoothstep(0.2 * across, 0.4 * across, spacing_m);
+            if keep <= 0.0 {
+                continue;
+            }
+            let s = unit * (0.5 * e.radius / wavelength);
+            let n = f64::from(
+                open_simplex_2s_3d(
+                    seed.wrapping_add(octave as i32),
+                    [s.x; 4],
+                    [s.y; 4],
+                    [radial / (wavelength * FLANK_STRETCH); 4],
+                )[0],
+            );
+            // Rounded ridges with creases between them, as flows lie side by side.
+            out += keep * amplitude * spread.min(1.0) * (1.0 - 2.0 * n.abs());
+        }
+        out * envelope * e.height
+    }
+
+    /// The top of the cinder cone at `q` over the edifice whose surface there is `ground`, or
+    /// `ground` where none stands: hashed cells, denser along the rift zone.
+    fn cinder_cones(
+        &self,
+        k: usize,
+        e: &Edifice,
+        q: DVec2,
+        r: f64,
+        ground: f64,
+        spacing_m: f64,
+    ) -> f64 {
+        // A cone needs a few nodes across; the coarser levels and the atlas leave them out.
+        if !(0.18..0.92).contains(&r) || spacing_m > 90.0 {
+            return ground;
+        }
+        let cell = (q / CINDER_CELL_M).floor();
+        let mut top = ground;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let c = cell + DVec2::new(f64::from(dx), f64::from(dy));
+                let key = (c.x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (c.y as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+                let mut draw = Draw(splitmix64(self.seed ^ 0xC1DE ^ (k as u64) << 40 ^ key));
+                let at =
+                    (c + DVec2::new(draw.range(0.2, 0.8), draw.range(0.2, 0.8))) * CINDER_CELL_M;
+                let zone = at.perp_dot(self.axis).abs() / (CINDER_ZONE * e.radius);
+                let on = 1.0 - smoothstep(0.4, 1.0, zone);
+                let chance = CINDER_OFF_AXIS + (CINDER_ON_AXIS - CINDER_OFF_AXIS) * on;
+                if draw.unit() >= chance {
+                    continue;
+                }
+                let height = (CINDER_SHARE * e.height).min(CINDER_MAX_M) * draw.range(0.35, 1.0);
+                let radius = height * CINDER_ASPECT * draw.range(0.9, 1.25);
+                let t = (q - at).length() / radius;
+                let rel = at.length() / e.radius;
+                if t >= 1.0 || !(0.22..0.88).contains(&rel) {
+                    continue;
+                }
+                // A straight flank to a rounded rim, and a bowl a third as deep as the cone inside.
+                let flank = 1.0 - t;
+                let bowl = 0.62 + 1.6 * t * t;
+                let shape = flank.min(bowl).min(0.8) / 0.8;
+                // Whole on fine grids, gone where the grid has under two nodes to the radius.
+                let keep = 1.0 - smoothstep(0.25 * radius, 0.5 * radius, spacing_m);
+                top = top.max(ground + height * shape * keep);
+            }
+        }
+        top
     }
 
     /// A fissure's height above the ground (metres): a lava field with lobate fronts, a spatter
@@ -430,7 +551,7 @@ impl Form {
     /// The form's height above its foot, its relative height, and how far inside the edifices
     /// the point lies (1 within 0.6 radii, 0 at the foot), and the dissection of the edifice
     /// that stands highest there.
-    fn shape(&self, p: DVec2) -> (f64, f64, f64, f64) {
+    fn shape(&self, p: DVec2, spacing_m: f64) -> (f64, f64, f64, f64) {
         if self.kind == VolcanoKind::Fissure {
             let (h, rel) = self.fissure_height(p);
             return (h, rel, 0.0, dissection(self.age, self.scale));
@@ -438,7 +559,7 @@ impl Form {
         let mut best = (0.0f64, 0.0f64, dissection(self.age, self.scale));
         let mut core = 0.0f64;
         for k in 0..self.count {
-            let (h, rel) = self.edifice_height(k, p);
+            let (h, rel) = self.edifice_height(k, p, spacing_m);
             let e = self.edifice(k);
             if h > best.0 {
                 best = (h, rel, e.dissection);
@@ -622,6 +743,17 @@ impl Recipe for Volcano {
             } else {
                 0.0
             };
+            // Ice carves the shields whose upper half lies under the snow line, near the poles or
+            // high enough anywhere.
+            let ice = {
+                let a = &params.atlas;
+                let cos2 = 1.0 - h.dir.y * h.dir.y;
+                let sea =
+                    a.pole_temperature_c + (a.equator_temperature_c - a.pole_temperature_c) * cos2;
+                let half = (foot.max(0.0) + 0.5 * height) * 1.0e-3;
+                let below = a.snow_temperature_c - (sea - a.lapse_rate_c_per_km * half);
+                (below / ICE_FULL_C).clamp(0.0, 1.0)
+            };
             let mut values = [0.0f32; 16];
             values[0] = f32::from(VolcanoKind::Shield as u8);
             values[1] = height as f32;
@@ -635,7 +767,7 @@ impl Recipe for Volcano {
             values[9] = spacing as f32;
             values[10] = (SHIELD_DISSECTION_MYR / wear) as f32;
             values[11] = f32::from(RockFamily::Basalt as u8);
-            values[12] = 2.0;
+            values[12] = ice as f32;
             values[13] = scarp as f32;
             values[14] = draw.range(1.0, 1.35) as f32;
             values[15] = foot as f32;
@@ -654,6 +786,7 @@ impl Recipe for Volcano {
                 scarp,
                 elongation: f64::from(values[14]),
                 breach: 0.0,
+                ice: 0.0,
                 lava: 0.0,
                 foot: 0.0,
                 seed: 0,
@@ -815,7 +948,7 @@ impl Recipe for Volcano {
         }
         let f = Form::of(lm);
         let p = DVec2::new(at.east_m, at.north_m);
-        let (h, _, inside, _) = f.shape(p);
+        let (h, _, inside, _) = f.shape(p, at.spacing_m);
         let t = (at.distance_m / lm.footprint_m - 0.92) / 0.08;
         let fade = 1.0 - smoothstep(0.0, 1.0, t);
         let (lo, hi) = self.height_bounds_m(lm);
@@ -853,7 +986,7 @@ impl Recipe for Volcano {
         }
         let f = Form::of(lm);
         let p = DVec2::new(q.at.east_m, q.at.north_m);
-        let (h, rel, _, d) = f.shape(p);
+        let (h, rel, _, d) = f.shape(p, q.at.spacing_m);
         if h <= 0.5 {
             return None;
         }
@@ -1002,6 +1135,34 @@ mod tests {
                 assert!(centre < top - 0.5 * 0.06 * height, "{kind:?}: no caldera");
             }
         }
+    }
+
+    /// A shield's flank carries relief on a fine grid that a coarse grid leaves out, and ice cuts
+    /// it far deeper than the lava alone.
+    #[test]
+    fn a_shields_flank_has_relief_and_ice_carves_it() {
+        let roughness = |ice: f32, spacing: f64| {
+            let mut lm = landmark(VolcanoKind::Shield, 3000.0, 40_000.0, 0.0);
+            lm.params.values[12] = ice;
+            let f = Form::of(&lm);
+            // The mean square step round a ring at half the radius, where a cone of revolution has
+            // none.
+            let n = 720;
+            let at = |k: usize| {
+                let a = std::f64::consts::TAU * k as f64 / f64::from(n);
+                f.shape(DVec2::new(a.cos(), a.sin()) * 20_000.0, spacing).0
+            };
+            let sum: f64 = (0..n as usize).map(|k| (at(k + 1) - at(k)).powi(2)).sum();
+            (sum / f64::from(n)).sqrt()
+        };
+        let (fine, coarse, ice) = (
+            roughness(0.0, 8.0),
+            roughness(0.0, 4_000.0),
+            roughness(1.0, 8.0),
+        );
+        println!("rms step: lava {fine:.2} m, coarse grid {coarse:.2} m, ice {ice:.2} m");
+        assert!(fine > 2.0 && fine > 3.0 * coarse, "{fine} against {coarse}");
+        assert!(ice > 1.5 * fine, "{ice} against {fine}");
     }
 
     /// The same shield is taller and gentler on a light world: the height grows with `1 / g`

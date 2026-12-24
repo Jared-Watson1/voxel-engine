@@ -33,6 +33,23 @@ const TEMPERATURE_NOISE_OCTAVES: [(f64, f64); 2] = [(6.0, 0.65), (15.0, 0.35)];
 const EASTERLY_LIMIT_SIN_LAT: f64 = 0.5;
 /// Sine of 60 degrees.
 const WESTERLY_LIMIT_SIN_LAT: f64 = 0.866_025_403_784_438_6;
+/// Meridional part of the prevailing wind over its zonal part: the trades and the polar easterlies
+/// blow towards the equator and the westerlies towards the poles, so the air parts at 30 degrees
+/// (the dry subtropics) and meets at 60, as in the three cell circulation.
+const MERIDIONAL_WIND: f64 = 0.3;
+/// Amplitude of the slow turning of the wind over its zonal part and its frequency on the unit
+/// sphere (a wavelength of about 1,200 km at 600 km), so moisture never runs along a parallel for
+/// a whole continent.
+const WIND_WANDER: f64 = 0.45;
+const WIND_WANDER_FREQUENCY: f64 = 3.0;
+/// How far the wander moves the belts' edges, in sines of the latitude (about 5 degrees at 30), so
+/// no belt ends along a parallel.
+const BELT_WANDER: f64 = 0.08;
+/// Share of a node's air taken from the two points one cell to the left and right of the point
+/// upwind: eddies mix the air across the wind, so the shadow of a single ridge node or the plume of
+/// a lake widens and fades downwind instead of drawing a row of cells across the land (the hard
+/// east to west bands of moisture seen before).
+const CROSSWIND_SHARE: f64 = 0.5;
 /// Metres of elevation gained along the wind over which the air loses a factor of e of its
 /// moisture (the rain shadow).
 const OROGRAPHIC_SCALE_M: f64 = 1000.0;
@@ -47,6 +64,8 @@ const RIVER_SOURCE: f32 = 0.3;
 /// Bound of the moisture sweeps and the change under which they stop.
 const MAX_SWEEPS: usize = 64;
 const SWEEP_TOLERANCE: f32 = 1.0e-4;
+/// Nodes a land node takes its air from: four around each of three points.
+const TAPS: usize = 12;
 /// Water level channel values under this are the no water marker.
 const NO_WATER_BELOW: f32 = -1.0e30;
 /// Edge lengths of the coast distance search are rounded to this fraction of the mean node
@@ -76,7 +95,7 @@ impl Climate {
         params: &PlanetParams,
         seed: u64,
     ) -> Self {
-        let grid = ClimateGrid::new(elevation.cells);
+        let grid = ClimateGrid::new(elevation.cells).with_winds(seed);
         let (moisture, precipitation) =
             grid.moisture_and_precipitation(elevation, water_level, rivers, params);
         Self {
@@ -92,6 +111,8 @@ impl Climate {
 pub(crate) struct ClimateGrid {
     n: i32,
     ident: NodeIdentity,
+    /// Seed of the winds' wander.
+    wind_seed: i32,
     /// Gnomonic coordinate of grid line `i`.
     gnomonic: Vec<f64>,
 }
@@ -102,10 +123,35 @@ impl ClimateGrid {
         Self {
             n,
             ident: NodeIdentity::new(cells),
+            wind_seed: 0,
             gnomonic: (0..=n)
                 .map(|i| gnomonic_from_grid(node_grid_coordinate(i, n)))
                 .collect(),
         }
+    }
+
+    /// The grid with the winds of the planet of `seed`.
+    pub(crate) fn with_winds(mut self, seed: u64) -> Self {
+        self.wind_seed = derive_seed(seed, STREAM_CLIMATE) ^ 0x57_1D;
+        self
+    }
+
+    /// The seeded wander of the winds at `d`, about -1 to 1.
+    fn wander(&self, d: DVec3) -> f64 {
+        let q = d * WIND_WANDER_FREQUENCY;
+        f64::from(open_simplex_2s_3d(self.wind_seed, [q.x; 4], [q.y; 4], [q.z; 4])[0])
+    }
+
+    /// The direction the wind blows towards at `d`, a tangent about one long: zonal by the belt,
+    /// with the belt's meridional part and the seeded wander.
+    fn wind(&self, d: DVec3) -> DVec3 {
+        let wander = self.wander(d);
+        let sign = wind_sign(d.y + BELT_WANDER * wander);
+        let e = east(d);
+        // Up cross east is north.
+        let n = d.cross(e);
+        let poleward = if d.y >= 0.0 { 1.0 } else { -1.0 };
+        e * sign + n * (MERIDIONAL_WIND * sign * poleward + WIND_WANDER * wander)
     }
 
     #[inline(always)]
@@ -179,7 +225,8 @@ impl ClimateGrid {
 
     /// Moisture by upwind advection along the prevailing winds. Ocean nodes hold 1 and lake and
     /// river nodes feed the air; over land each node takes the moisture one cell step upwind
-    /// (interpolated between the four nodes around that point), lost by a factor of e over
+    /// (interpolated between the nodes around that point and the points beside it,
+    /// [`CROSSWIND_SHARE`]; the winds are [`Self::wind`]'s), lost by a factor of e over
     /// `moisture_range_km` and by a factor of e per [`OROGRAPHIC_SCALE_M`] of elevation gained
     /// along the wind. Gauss-Seidel sweeps in the order of the wind (so one sweep carries a
     /// chain across a continent) repeat until the change is under [`SWEEP_TOLERANCE`] or
@@ -266,7 +313,7 @@ impl ClimateGrid {
                 continue;
             }
             let d = self.dir_of_vertex(v);
-            let westerly = wind_sign(d.y) > 0.0;
+            let westerly = wind_sign(d.y + BELT_WANDER * self.wander(d)) > 0.0;
             let q = (pseudo_longitude(d) * (1.0 / 4.0) * 16_777_216.0) as u32;
             let q = q.min(16_777_215);
             order.push((
@@ -284,28 +331,39 @@ impl ClimateGrid {
         for &(_, _, v) in &order {
             let v = v as usize;
             let d = self.dir_of_vertex(v);
-            let wind = east(d) * wind_sign(d.y);
-            let upwind = (d - wind * step_angle).normalize();
-            let (face, x, y) = locate(upwind);
-            let u = grid_u(x, cells);
-            let w = grid_u(y, cells);
-            let i0 = (u.floor() as i32).clamp(0, n - 1);
-            let j0 = (w.floor() as i32).clamp(0, n - 1);
-            let fu = (u - f64::from(i0)).clamp(0.0, 1.0);
-            let fv = (w - f64::from(j0)).clamp(0.0, 1.0);
-            let nodes = [(i0, j0), (i0 + 1, j0), (i0, j0 + 1), (i0 + 1, j0 + 1)];
-            let weights = [
-                (1.0 - fu) * (1.0 - fv),
-                fu * (1.0 - fv),
-                (1.0 - fu) * fv,
-                fu * fv,
-            ];
-            let mut tap = [0u32; 4];
+            let wind = self.wind(d).normalize();
+            let across = d.cross(wind);
+            let mut tap = [0u32; TAPS];
+            let mut weights = [0.0f64; TAPS];
             let mut up_elevation = 0.0f64;
-            for k in 0..4 {
-                let t = self.ident.vertex[self.ident.slot(face, nodes[k].0, nodes[k].1)];
-                tap[k] = t;
-                up_elevation += weights[k] * f64::from(elev[t as usize].max(0.0));
+            let sides = [
+                (0.0, 1.0 - CROSSWIND_SHARE),
+                (-1.0, 0.5 * CROSSWIND_SHARE),
+                (1.0, 0.5 * CROSSWIND_SHARE),
+            ];
+            for (side, (offset, share)) in sides.into_iter().enumerate() {
+                let upwind = (d + (across * offset - wind) * step_angle).normalize();
+                let (face, x, y) = locate(upwind);
+                let u = grid_u(x, cells);
+                let w = grid_u(y, cells);
+                let i0 = (u.floor() as i32).clamp(0, n - 1);
+                let j0 = (w.floor() as i32).clamp(0, n - 1);
+                let fu = (u - f64::from(i0)).clamp(0.0, 1.0);
+                let fv = (w - f64::from(j0)).clamp(0.0, 1.0);
+                let nodes = [(i0, j0), (i0 + 1, j0), (i0, j0 + 1), (i0 + 1, j0 + 1)];
+                let bilinear = [
+                    (1.0 - fu) * (1.0 - fv),
+                    fu * (1.0 - fv),
+                    (1.0 - fu) * fv,
+                    fu * fv,
+                ];
+                for k in 0..4 {
+                    let t = self.ident.vertex[self.ident.slot(face, nodes[k].0, nodes[k].1)];
+                    let weight = share * bilinear[k];
+                    tap[4 * side + k] = t;
+                    weights[4 * side + k] = weight;
+                    up_elevation += weight * f64::from(elev[t as usize].max(0.0));
+                }
             }
             let lift = (f64::from(elev[v].max(0.0)) - up_elevation).max(0.0);
             taps.vertex.push(v as u32);
@@ -463,8 +521,8 @@ fn precipitation_of(moisture: &[f32], dropped: &[f32], max_m: f64) -> Vec<f32> {
 /// The per land node data of the moisture sweeps, in sweep order.
 struct Taps {
     vertex: Vec<u32>,
-    tap: Vec<[u32; 4]>,
-    weight: Vec<[f32; 4]>,
+    tap: Vec<[u32; TAPS]>,
+    weight: Vec<[f32; TAPS]>,
     /// Share of the moisture that stays in the air after the climb.
     keep: Vec<f32>,
     source: Vec<f32>,
@@ -483,11 +541,10 @@ impl Taps {
 
     #[inline(always)]
     fn upwind(&self, k: usize, vapour: &[f32]) -> f32 {
-        let (t, w) = (&self.tap[k], &self.weight[k]);
-        w[0] * vapour[t[0] as usize]
-            + w[1] * vapour[t[1] as usize]
-            + w[2] * vapour[t[2] as usize]
-            + w[3] * vapour[t[3] as usize]
+        self.tap[k]
+            .iter()
+            .zip(&self.weight[k])
+            .fold(0.0, |sum, (&t, &w)| sum + w * vapour[t as usize])
     }
 }
 
@@ -697,6 +754,41 @@ mod tests {
             assert!(v < last);
             last = v;
         }
+    }
+
+    /// Moisture inland carries no ruler straight edges along a parallel: with a coast on one side
+    /// of a rough continent, the curvature of the moisture across the wind stays within an order of
+    /// that along it. Without
+    /// the mixing and the turning of the wind each row kept its own coast's value.
+    #[test]
+    fn moisture_makes_no_bands_along_the_wind() {
+        let n = 96;
+        let p = params(n);
+        let grid = ClimateGrid::new(n).with_winds(1);
+        // Land over most of the +X face, its coast jagged from row to row.
+        let land = field(n, |d| {
+            let saw = |f: f64| 2.0 * (d.y * f - (d.y * f).floor()) - 1.0;
+            let jag = 0.06 * saw(14.0) + 0.05 * saw(34.0);
+            if d.x > 0.55 && d.z.abs() < 0.6 + jag {
+                200.0
+            } else {
+                -500.0
+            }
+        });
+        let none = field(n, |_| PlanetAtlas::NO_WATER);
+        let m = grid.moisture(&land, &none, &[], &p);
+        let (mut rows, mut cols) = (0.0f64, 0.0f64);
+        for j in 34..62 {
+            for i in 34..62 {
+                let at = |i, j| f64::from(m.get(0, i, j));
+                rows += (at(i, j + 1) - 2.0 * at(i, j) + at(i, j - 1)).abs();
+                cols += (at(i + 1, j) - 2.0 * at(i, j) + at(i - 1, j)).abs();
+            }
+        }
+        let ratio = rows.max(cols) / rows.min(cols).max(1e-9);
+        println!("curvature along the wind {rows:.4}, across it {cols:.4}, ratio {ratio:.1}");
+        // 5.5 with the mixing and the turning, 151 without.
+        assert!(ratio < 12.0, "moisture bands: ratio {ratio}");
     }
 
     #[test]

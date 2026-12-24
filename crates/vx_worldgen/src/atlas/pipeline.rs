@@ -171,7 +171,7 @@ fn build(
         let sea_level = quantile_level(&raised, params.atlas.ocean_fraction);
         drop(raised);
         let mut h: Vec<f64> = fields.crust_m.iter().map(|c| c - sea_level).collect();
-        let climate_grid = ClimateGrid::new(cells);
+        let climate_grid = ClimateGrid::new(cells).with_winds(seed);
         let mut rain = |h: &[f64]| -> Vec<f64> {
             // The land is scaled to `relief_m` as `finalise` does, so the orography is in
             // the metres the final surface has.
@@ -593,6 +593,31 @@ mod tests {
         })
     }
 
+    /// No crater landmark lies wholly under the sea: some of its rim or its peak stands over it.
+    #[test]
+    fn every_crater_landmark_stands_over_the_sea() {
+        let atlas = &shared().0;
+        let mut craters = 0;
+        for l in atlas.landmarks().landmarks() {
+            if l.kind != crate::LandmarkKind::Crater {
+                continue;
+            }
+            craters += 1;
+            let (east, north) = l.frame();
+            let mut top = f64::MIN;
+            for i in -12..=12 {
+                for j in -12..=12 {
+                    let (x, y) = (f64::from(i) / 12.0, f64::from(j) / 12.0);
+                    let q = l.dir * atlas.radius_m() + (east * x + north * y) * l.footprint_m;
+                    top = top.max(atlas.elevation_m(q.normalize()));
+                }
+            }
+            assert!(top > 0.0, "crater {} tops out at {top:.0} m", l.id);
+        }
+        println!("{craters} craters");
+        assert!(craters > 0);
+    }
+
     /// A hash of every bit the atlas holds: channels, biomes, mips, bounds, rivers and lists.
     fn fingerprint(atlas: &PlanetAtlas) -> u64 {
         let mut h = 0u64;
@@ -731,6 +756,7 @@ mod tests {
             (6, 0x1acc_209d_4cb8_c30b, 0x1b28_efb4_30a0_4a1f),
             (7, 0xb3e9_062a_7f74_9bce, 0x1b28_efb4_30a0_4a1f),
             (8, 0x7d73_8028_9733_187d, 0x1b28_efb4_30a0_4a1f),
+            (9, 0x69a1_42e2_565e_cef7, 0x8654_0d32_ae50_0d49),
         ];
         let built = fingerprint(&shared().0);
         let placeholder = fingerprint(&PlanetAtlas::placeholder(1, &params(64)));

@@ -46,8 +46,9 @@ const HOTSPOT_AGE_MYR: (f64, f64) = (5.0, 90.0);
 /// Craters of at least [`CRATER_MIN_DIAMETER_M`] a 600 km planet collects per Gyr at a
 /// `crater_flux` of 1, before erosion removes any. Lunar maria collect a few times more
 /// (Neukum, Ivanov and Hartmann 2001); the value is kept low so that the surviving craters are
-/// the large, readable ones a planet's landmarks draw from.
-const CRATERS_PER_GYR: f64 = 600.0;
+/// the large, readable ones a planet's landmarks draw from (doubled when the craters under the sea
+/// stopped counting as landmarks).
+const CRATERS_PER_GYR: f64 = 1_200.0;
 /// Earth's green Rayleigh optical depth (the default of `AtmosphereParams`).
 const EARTH_RAYLEIGH_GREEN: f64 = 0.1085;
 /// Smallest crater diameter listed under no air and the largest as a share of the radius,
