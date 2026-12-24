@@ -155,4 +155,109 @@ mod tests {
         }
         assert!((50..200).contains(&wet), "{wet}");
     }
+
+    /// A survey for tuning: the weather the climate gives over the land of a real planet by the
+    /// hour, foggy valleys beside high ground, the air of some places and the cost of one sample.
+    /// `VX_AIR_SEED`, `VX_AIR_RADIUS_KM` and `VX_AIR_AT` (`lat,lon;lat,lon`) choose what.
+    #[test]
+    #[ignore = "a survey that loads a full atlas and prints"]
+    fn survey_the_weather_of_a_planet() {
+        use vx_worldgen::AtlasProgress;
+        let var = |name: &str, default: &str| std::env::var(name).unwrap_or(default.into());
+        let seed = var("VX_AIR_SEED", "12").parse().expect("a seed");
+        let planet = PlanetParams {
+            radius_km: var("VX_AIR_RADIUS_KM", "300").parse().expect("a radius"),
+            ..Default::default()
+        };
+        let dir = PlanetAtlas::default_cache_dir();
+        let (atlas, _) =
+            PlanetAtlas::load_or_build(dir.as_deref(), seed, &planet, 4, &AtlasProgress::default());
+        let p = vx_core::AirParams::default();
+        let at = |lat: f64, lon: f64| {
+            let (lat, lon) = (lat.to_radians(), lon.to_radians());
+            DVec3::new(lat.cos() * lon.cos(), lat.sin(), -lat.cos() * lon.sin())
+        };
+        for pair in var("VX_AIR_AT", "34.1277,84.7024").split(';') {
+            let (lat, lon) = pair.split_once(',').expect("lat,lon");
+            let dir = at(lat.parse().expect("lat"), lon.parse().expect("lon"));
+            for hour in [6.0, 7.2, 9.0, 12.0, 18.0] {
+                let s = site(&atlas, dir, hour / 24.0);
+                println!("{pair} at {hour}: {s:?} {:?}", Air::at(&s, &p));
+            }
+        }
+        let n = 40_000;
+        let points: Vec<DVec3> = (0..n)
+            .map(|i| {
+                let y = 1.0 - 2.0 * (f64::from(i) + 0.5) / f64::from(n);
+                let a = f64::from(i) * 2.399_963_229_728_653;
+                let r = (1.0 - y * y).sqrt();
+                DVec3::new(r * a.cos(), y, r * a.sin())
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let mut sum = 0.0;
+        for dir in &points {
+            sum += Air::at(&site(&atlas, *dir, 0.27), &p).fog;
+        }
+        let us = start.elapsed().as_secs_f64() * 1.0e6 / f64::from(n);
+        println!("AIR-SAMPLE us={us:.2} mean_fog={:.3}", sum / f64::from(n));
+        for hour in [6.0, 7.2, 9.0, 12.0, 15.0, 18.0, 0.0] {
+            let (mut land, mut fog, mut haze, mut cover, mut deck) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for dir in &points {
+                let s = site(&atlas, *dir, hour / 24.0);
+                if atlas.sample(*dir).water_level_m > atlas.sample(*dir).elevation_m {
+                    continue;
+                }
+                let air = Air::at(&s, &p);
+                land += 1.0;
+                fog += f64::from(u8::from(air.fog > 0.5));
+                haze += f64::from(u8::from(air.visibility_km < 20.0));
+                cover += air.cloud_cover;
+                deck += f64::from(u8::from(air.overcast() > 0.5));
+            }
+            println!(
+                "hour {hour}: land {land}, fog {:.3}, haze {:.3}, mean cover {:.3}, deck {:.3}",
+                fog / land,
+                haze / land,
+                cover / land,
+                deck / land
+            );
+        }
+        // Foggy low land by the relief within 8 km.
+        let step = 8000.0 / planet.radius_m();
+        let mut found: Vec<(f64, DVec3, f64)> = points
+            .iter()
+            .filter_map(|dir| {
+                let s = site(&atlas, *dir, 0.27);
+                let fog = Air::at(&s, &p).fog;
+                if fog < 0.8 || atlas.sample(*dir).water_level_m > atlas.sample(*dir).elevation_m {
+                    return None;
+                }
+                let (e, f) = dir.any_orthonormal_pair();
+                (0..16)
+                    .map(|k| {
+                        let (s, c) = (f64::from(k) * std::f64::consts::TAU / 16.0).sin_cos();
+                        let q = (*dir + (e * c + f * s) * step).normalize();
+                        (atlas.sample(q).elevation_m, q)
+                    })
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(top, q)| {
+                        let up = *dir;
+                        let to = (q - up * q.dot(up)).normalize();
+                        let north = (DVec3::Y - up * up.y).normalize();
+                        let east = north.cross(up);
+                        let heading = to.dot(east).atan2(to.dot(north)).to_degrees();
+                        (top - s.ground_m, up, heading.rem_euclid(360.0))
+                    })
+            })
+            .collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (rise, d, heading) in found.iter().take(15) {
+            println!(
+                "fog --latitude {:.4} --longitude {:.4} --heading {heading:.0}, peak {rise:.0} m over it",
+                d.y.asin().to_degrees(),
+                (-d.z).atan2(d.x).to_degrees()
+            );
+        }
+    }
 }

@@ -5,6 +5,7 @@
 use glam::{DVec3, Vec3};
 use vx_core::{Air, AirParams, AtmosphereParams};
 
+use crate::atmosphere::haze_at_datum;
 use crate::clouds::CloudPattern;
 
 /// Built in copy of `assets/shaders/air.wgsl`, part of the lighting module.
@@ -19,6 +20,10 @@ const CLOUD_TOP_FRACTION: f64 = 0.25;
 /// Most scale heights by which the haze at high ground is raised to keep its visibility there: a
 /// plateau has the haze of the plain, a summit looks down on it.
 const HAZE_LIFT_MAX: f64 = 1.4;
+/// Stops added to the exposure over a closed cloud deck, whose sunlit top would be metered as a
+/// middle grey, and the height above the deck by which they are.
+const DECK_TOP_BIAS_EV: f64 = 1.2;
+const DECK_TOP_M: f64 = 400.0;
 /// Heights above the bottom of the fog between which the camera leaves it behind: from high above,
 /// the fog of the valley under the camera must not fill every valley to the horizon.
 const FOG_LEAVE_M: [f64; 2] = [1000.0, 4000.0];
@@ -159,9 +164,14 @@ impl AirView {
         let local = params.local_share(place.height_above_ground_m);
         let altitude = place.camera_m.length() - place.radius_m;
         let atmosphere_m = place.atmosphere.height_fraction * place.radius_m;
-        let mie_height = place.atmosphere.mie_scale_height_fraction * atmosphere_m;
         let ground = altitude - place.height_above_ground_m;
-        let lift = (ground / mie_height).clamp(0.0, HAZE_LIFT_MAX).exp();
+        let haze_per_m = haze_at_datum(
+            air.haze_per_m(params),
+            ground,
+            HAZE_LIFT_MAX,
+            place.atmosphere,
+            place.radius_m,
+        );
         let leave = {
             let t =
                 (altitude - air.fog_base_m - FOG_LEAVE_M[0]) / (FOG_LEAVE_M[1] - FOG_LEAVE_M[0]);
@@ -169,6 +179,10 @@ impl AirView {
             1.0 - t * t * (3.0 - 2.0 * t)
         };
         let cloud_altitude_m = air.cloud_base_m.min(CLOUD_TOP_FRACTION * atmosphere_m);
+        let above_deck = {
+            let t = ((altitude - cloud_altitude_m) / DECK_TOP_M).clamp(0.0, 1.0);
+            air.overcast() * t * t * (3.0 - 2.0 * t)
+        };
         // The pattern lives on the sphere of the mean radius; the layer's own radius only scales
         // it, so a rising layer keeps its clouds.
         let turn = (params.cloud_wind_m_s * place.time_s / place.radius_m)
@@ -181,7 +195,7 @@ impl AirView {
         let turned = DVec3::new(c * p.x - s * p.z, p.y, s * p.x + c * p.z);
         let origin = turned + seed_offset(place.seed);
         Self {
-            haze_per_m: air.haze_per_m(params) * lift * local,
+            haze_per_m: haze_per_m * local,
             fog_per_m: air.fog_density_per_m(params) * local * leave,
             camera_above_fog_m: altitude - air.fog_base_m,
             fog_height_m: params.fog_height_m,
@@ -195,7 +209,9 @@ impl AirView {
             cloud_turn: [c as f32, s as f32],
             cloud_periods_per_m: periods_per_m as f32,
             white_balance: air.white_balance().map(|g| 1.0 + (g - 1.0) * local),
-            exposure_bias_ev: air.exposure_bias_ev * local,
+            exposure_bias_ev: (air.exposure_bias_ev
+                + (DECK_TOP_BIAS_EV - air.exposure_bias_ev) * above_deck)
+                * local,
         }
     }
 }
@@ -219,7 +235,7 @@ mod tests {
 
     use crate::atmosphere::lookup_tests::read_buffer;
     use crate::atmosphere::tests::headless_device;
-    use crate::atmosphere::{ATMOSPHERE_WGSL, AtmosphereFrame, ViewUniform};
+    use crate::atmosphere::{ATMOSPHERE_WGSL, AtmosphereFrame, Coefficients, ViewUniform};
 
     const SITE: AirSite = AirSite {
         temperature_c: 6.0,
@@ -252,7 +268,10 @@ mod tests {
     #[test]
     fn clear_air_and_orbit_add_nothing() {
         let same = |v: AirView| {
-            assert_eq!((v.haze_per_m, v.fog_per_m, v.cloud_opacity), (0.0, 0.0, 0.0));
+            assert_eq!(
+                (v.haze_per_m, v.fog_per_m, v.cloud_opacity),
+                (0.0, 0.0, 0.0)
+            );
             assert_eq!(v.cloud_uniform(600_000.0)[0][2], 0.0);
             assert_eq!(v.cloud_uniform(600_000.0)[2][2..], [0.0, 0.0]);
             assert_eq!((v.overcast, v.exposure_bias_ev), (0.0, 0.0));
@@ -268,8 +287,10 @@ mod tests {
     #[test]
     fn the_haze_keeps_its_visibility_on_high_ground() {
         let v = view(Weather::Haze, 2.0, 0.0, 1);
-        let mie_height = 720.0;
-        let at_ground = v.haze_per_m * (-SITE.ground_m / mie_height).exp();
+        let planet = PlanetParams::default();
+        let hazy = Coefficients::new(&planet.atmosphere, planet.radius_m())
+            .with_haze(v.haze_per_m, &planet.atmosphere);
+        let at_ground = v.haze_per_m * (-SITE.ground_m * hazy.inv_mie_height_per_m).exp();
         let want = vx_core::air::extinction_per_m(10.0) - vx_core::air::extinction_per_m(40.0);
         assert!(
             (at_ground / want - 1.0).abs() < 1.0e-3,

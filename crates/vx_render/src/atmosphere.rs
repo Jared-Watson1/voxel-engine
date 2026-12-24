@@ -125,8 +125,7 @@ impl AtmosphereFrame {
             }
             _ => ([0.0, 1.0, 0.0, 0.0], [0.0; 4]),
         };
-        let [cloud, cloud_origin, cloud_wind] =
-            air.cloud_uniform(f64::from(frame.planet.radius_m));
+        let [cloud, cloud_origin, cloud_wind] = air.cloud_uniform(f64::from(frame.planet.radius_m));
         Self {
             second_light,
             second_illuminance,
@@ -254,8 +253,45 @@ fn froxel_angle_rad(view_proj: glam::Mat4) -> f32 {
 const HAZE_ALBEDO: f64 = 0.9;
 /// Change of the aerosols' extinction, as a share of it, after which the static LUTs follow a
 /// drifting haze (D60). The optical depth along any ray changes by at most this share, so the
-/// transmittance steps by at most `0.01 / e = 0.4 %`, one step of an 8 bit display.
-const HAZE_STEP: f64 = 0.01;
+/// transmittance steps by well under one step of an 8 bit display.
+const HAZE_STEP: f64 = 0.006;
+/// Depth of the mixed layer a thick haze fills, whatever the planet's own aerosols do, and its
+/// largest share of the atmosphere on a small planet.
+const HAZE_HEIGHT_M: f64 = 800.0;
+const HAZE_HEIGHT_FRACTION: f64 = 0.04;
+/// Asymmetry of the light scattered by a thick haze: it is scattered more than once on its way, so
+/// it whitens the whole sky and not only the surroundings of the sun.
+const HAZE_ASYMMETRY: f64 = 0.55;
+
+/// Share of the haze in all aerosols, and the scale height of both together, for `haze_per_m` of
+/// extinction added at the mean radius of a planet of `radius_m`.
+fn haze_layer(haze_per_m: f64, params: &AtmosphereParams, radius_m: f64) -> (f64, f64) {
+    let height = params.top_m(radius_m);
+    let own_height = params.mie_scale_height_fraction * height;
+    let (scattering, absorption) = params.mie_per_m(radius_m);
+    let share = haze_per_m / (haze_per_m + scattering + absorption).max(f64::MIN_POSITIVE);
+    let haze_height = HAZE_HEIGHT_M
+        .min(HAZE_HEIGHT_FRACTION * height)
+        .max(own_height);
+    (share, own_height + (haze_height - own_height) * share)
+}
+
+/// The haze at the mean radius that has the extinction `per_m` on ground `ground_m` above it, by
+/// the scale height of its layer; ground over `max_heights` of them looks down on the haze.
+pub(crate) fn haze_at_datum(
+    per_m: f64,
+    ground_m: f64,
+    max_heights: f64,
+    params: &AtmosphereParams,
+    radius_m: f64,
+) -> f64 {
+    let mut haze = per_m;
+    for _ in 0..12 {
+        let (_, height) = haze_layer(haze, params, radius_m);
+        haze = per_m * (ground_m / height).clamp(0.0, max_heights).exp();
+    }
+    haze
+}
 
 /// Per metre coefficients and radii derived from [`AtmosphereParams`] and the planet radius, in
 /// f64. The single derivation behind the uniform and the CPU reference of the transmittance.
@@ -315,6 +351,9 @@ impl Coefficients {
             self.mie_scattering_per_m[c] += added * albedo;
             self.mie_absorption_per_m[c] += added * (1.0 - albedo);
         }
+        let (share, height) = haze_layer(haze_per_m, params, self.bottom_m);
+        self.inv_mie_height_per_m = 1.0 / height;
+        self.mie_asymmetry += (HAZE_ASYMMETRY.min(self.mie_asymmetry) - self.mie_asymmetry) * share;
         self
     }
 
@@ -1710,7 +1749,7 @@ pub(crate) mod tests {
             let lag = (haze - pass.drawn_haze_per_m).abs() / (own + haze);
             assert!(lag < 2.0 * HAZE_STEP, "{lag} at {i}");
         }
-        assert!((200..500).contains(&rebuilds), "{rebuilds} rebuilds");
+        assert!((200..800).contains(&rebuilds), "{rebuilds} rebuilds");
         for _ in 0..4 {
             step(&mut pass, 0.0);
         }

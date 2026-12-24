@@ -12,7 +12,7 @@
 
 struct Tonemap {
     // x: share of the bloom pyramid in the frame (`LightingParams::bloom_intensity`). yzw:
-    // reserved.
+    // gains of the local air's white balance, 1 in clear air (D60).
     params: vec4<f32>,
 };
 
@@ -92,5 +92,5 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (bitcast<u32>(scale) & 0x7f800000u) == 0x7f800000u || !(scale > 0.0) {
         scale = PI;
     }
-    return vec4<f32>(pbr_neutral(sanitise(frame * scale)), 1.0);
+    return vec4<f32>(pbr_neutral(sanitise(frame * scale * tonemap.params.yzw)), 1.0);
 }

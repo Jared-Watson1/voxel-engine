@@ -146,7 +146,7 @@ const CLOUD_WEIGHTS: vec4<f32> = vec4<f32>(0.32, 0.42, 0.18, 0.08);
 const CLOUD_EDGE: f32 = 0.05;
 const CLOUD_TEXELS: f32 = 64.0;
 // Noise over the threshold at which a cloud is as thick as they come.
-const CLOUD_THICK: f32 = 0.2;
+const CLOUD_THICK: f32 = 0.16;
 // How far towards the light the noise is compared for the relief of the clouds, in metres.
 const CLOUD_RELIEF_M: f32 = 350.0;
 // Distances over which the layer appears in front of the camera and over which it dissolves in
@@ -256,10 +256,10 @@ fn cloud_layer(dir: vec3<f32>, limit: f32, pixel_rad: f32) -> CloudHit {
     // From below: the light through it, less the thicker it is, the lit sides, the glow of thin
     // edges about the light, and the light of the sky and the ground.
     let ground = atmosphere.ground.rgb * (beam * slope + sky);
-    let through = mix(0.7, 0.28, thick) * mix(0.7, 1.15, lit);
+    let through = mix(0.9, 0.24, thick) * mix(0.65, 1.2, lit);
     let glow = forward_lobe(dot(dir, light)) * exp(-5.0 * thick);
     let heap = (beam * (max(slope, 0.25) * through) + sky * 0.6 + ground * 0.5) / PI + beam * (0.35 * glow);
-    let deck = deck_underside(c) * mix(1.25, 0.8, thick) * mix(0.93, 1.07, lit);
+    let deck = deck_underside(c) * mix(1.35, 0.72, thick) * mix(0.9, 1.1, lit);
     let under = mix(heap, deck, atmosphere_frame.cloud_wind.z);
     out.radiance = mix(top, under, 1.0 - smoothstep(-DECK_HALF_M, DECK_HALF_M, length(camera) - layer.x));
     return out;

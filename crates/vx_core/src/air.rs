@@ -75,6 +75,9 @@ pub struct AirParams {
     /// Exposure bias in the thickest fog in stops, so fog stays bright rather than mid grey.
     /// Design default 0.2. Range [`AirParams::BIAS_RANGE_EV`].
     pub fog_bias_ev: f64,
+    /// Exposure bias in the densest haze in stops, so a white sky does not darken the ground.
+    /// Design default 1.3. Range [`AirParams::BIAS_RANGE_EV`].
+    pub haze_bias_ev: f64,
     /// Time constant in seconds with which the air follows its target, in real time. Design
     /// default 20. Range [`AirParams::EASE_RANGE_S`].
     pub ease_s: f64,
@@ -103,6 +106,7 @@ impl Default for AirParams {
             overcast_coolness: 0.05,
             overcast_bias_ev: -0.3,
             fog_bias_ev: 0.2,
+            haze_bias_ev: 1.3,
             ease_s: 20.0,
             fade_m: [8000.0, 40_000.0],
         }
@@ -134,7 +138,7 @@ impl AirParams {
     pub const SHARE_RANGE: RangeInclusive<f64> = 0.0..=1.0;
     /// Supported range of `dry_warmth` and `overcast_coolness`.
     pub const BALANCE_RANGE: RangeInclusive<f64> = 0.0..=0.3;
-    /// Supported range of `overcast_bias_ev` and `fog_bias_ev`.
+    /// Supported range of `overcast_bias_ev`, `fog_bias_ev` and `haze_bias_ev`.
     pub const BIAS_RANGE_EV: RangeInclusive<f64> = -2.0..=2.0;
     /// Supported range of `ease_s`; 0 follows at once.
     pub const EASE_RANGE_S: RangeInclusive<f64> = 0.0..=300.0;
@@ -217,6 +221,11 @@ impl AirParams {
             (
                 "lighting.air.fog_bias_ev",
                 self.fog_bias_ev,
+                Self::BIAS_RANGE_EV,
+            ),
+            (
+                "lighting.air.haze_bias_ev",
+                self.haze_bias_ev,
                 Self::BIAS_RANGE_EV,
             ),
             ("lighting.air.ease_s", self.ease_s, Self::EASE_RANGE_S),
@@ -453,7 +462,9 @@ impl Air {
             cloud_base_m: site.ground_m
                 + params.cloud_height_m * (3.0 - 2.0 * site.moisture.clamp(0.0, 1.0)),
             warmth: params.dry_warmth * dusty - params.overcast_coolness * overcast.max(0.5 * fog),
-            exposure_bias_ev: params.overcast_bias_ev * overcast + params.fog_bias_ev * fog,
+            exposure_bias_ev: params.overcast_bias_ev * overcast
+                + params.fog_bias_ev * fog
+                + params.haze_bias_ev * haze * (1.0 - overcast),
         }
     }
 
@@ -843,6 +854,10 @@ mod tests {
             });
             all.push(AirParams {
                 fog_bias_ev: ends(AirParams::BIAS_RANGE_EV)[i],
+                ..d
+            });
+            all.push(AirParams {
+                haze_bias_ev: ends(AirParams::BIAS_RANGE_EV)[i],
                 ..d
             });
             all.push(AirParams {

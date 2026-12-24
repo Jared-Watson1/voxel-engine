@@ -91,8 +91,7 @@ impl CloudPattern {
                 let at = [i % half * 2, i / half % half * 2, i / (half * half) * 2];
                 let sum: u32 = (0..8)
                     .map(|c| {
-                        let (x, y, z) =
-                            (at[0] + (c & 1), at[1] + (c >> 1 & 1), at[2] + (c >> 2));
+                        let (x, y, z) = (at[0] + (c & 1), at[1] + (c >> 1 & 1), at[2] + (c >> 2));
                         u32::from(last[x + size * (y + size * z)])
                     })
                     .sum();

@@ -1786,6 +1786,7 @@ impl FramePasses {
     fn set_air(&mut self, air: &AirView) {
         self.air = *air;
         self.atmosphere.set_air(air);
+        self.post.set_air(air);
     }
 
     /// Recreates the screen sized targets for a new surface size.
