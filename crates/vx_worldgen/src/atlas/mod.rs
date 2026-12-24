@@ -66,8 +66,10 @@ pub(crate) use pyramid::{FaceGrids, RiverCells, river_cells};
 /// sea cliff landmarks.
 /// Version 8: the phase 2 recipes together. Version 9: moisture carried by winds with a
 /// meridional part, a slow turning and mixing across them (D61's banding); shields with lava relief,
-/// cinder cones and ice carving; no craters whose rims stay under the sea.
-pub const ATLAS_VERSION: u32 = 9;
+/// cinder cones and ice carving; no craters whose rims stay under the sea. Version 10: the water
+/// balance of every lake, lake types, salt flats and frozen lakes, rivers that end at the level of
+/// their lake (D56, D62).
+pub const ATLAS_VERSION: u32 = 10;
 
 /// A hash of the seed, [`ATLAS_VERSION`] and every planet parameter the atlas reads; the name of
 /// the cache file.
@@ -1109,14 +1111,38 @@ impl PlanetAtlas {
     /// Deterministic: a growing square ring search around the nearest node on the face of `dir`,
     /// then the other faces whose region can hold a closer node, scanned in face order.
     pub fn nearest_land(&self, dir: DVec3, above_m: f64) -> DVec3 {
+        self.nearest_dry_node(dir, above_m, |_, _, _| true)
+            .unwrap_or_else(|| dir.normalize())
+    }
+
+    /// [`PlanetAtlas::nearest_land`] on a continent, a connected landmass over 1 % of the surface
+    /// (as [`AtlasStats::continents`] counts them), so a start never lands on a remote island
+    /// (D73). `None` when the planet has no continent with such a node. Labels every landmass on
+    /// each call.
+    pub fn nearest_mainland(&self, dir: DVec3, above_m: f64) -> Option<DVec3> {
+        let land = Landmasses::new(self);
+        self.nearest_dry_node(dir, above_m, |face, i, j| land.is_continent(face, i, j))
+    }
+
+    /// The search of [`PlanetAtlas::nearest_land`] over the nodes `accept` takes; `None` when
+    /// none qualifies.
+    fn nearest_dry_node(
+        &self,
+        dir: DVec3,
+        above_m: f64,
+        accept: impl Fn(CubeFace, i32, i32) -> bool,
+    ) -> Option<DVec3> {
         let p = dir.normalize();
         let dry_marker = f64::from(Self::NO_WATER) * 0.5;
-        if self.elevation_m(p) > above_m && self.water_level_m(p) < dry_marker {
-            return p;
-        }
         let n = self.cells as i32;
         let (home, x, y) = locate(p);
         let (ci, cj) = self.elevation.nearest_node(x, y);
+        if self.elevation_m(p) > above_m
+            && self.water_level_m(p) < dry_marker
+            && accept(home, ci, cj)
+        {
+            return Some(p);
+        }
         // Nodes of a ring step are at least this fraction of the mean node spacing apart, with
         // margin for the sheared cells near the cube corners.
         const RING_STEP: f64 = 0.5;
@@ -1136,6 +1162,7 @@ impl PlanetAtlas {
         let visit = |best: &mut (f64, DVec3), face: CubeFace, i: i32, j: i32| {
             if f64::from(self.elevation.get(face, i, j)) <= above_m
                 || f64::from(self.water_level.get(face, i, j)) > dry_marker
+                || !accept(face, i, j)
             {
                 return;
             }
@@ -1187,7 +1214,7 @@ impl PlanetAtlas {
                 }
             }
         }
-        best.1
+        (best.0 < f64::MAX).then_some(best.1)
     }
 
     /// Summary statistics over the nodes, computed on each call.
@@ -1253,13 +1280,28 @@ impl PlanetAtlas {
         }
     }
 
-    /// Connected components of land nodes (four neighbours within a face, faces joined through
-    /// the shared edge vertices) over 1 % of the vertices, by a union find in vertex order.
+    /// Landmasses over 1 % of the vertices.
     fn count_continents(&self) -> usize {
-        let identity = pyramid::NodeIdentity::new(self.cells);
-        let n = self.cells as i32;
+        Landmasses::new(self).continents()
+    }
+}
+
+/// Connected components of land nodes (four neighbours within a face, faces joined through the
+/// shared edge vertices), by a union find in vertex order.
+struct Landmasses {
+    identity: pyramid::NodeIdentity,
+    /// The component of each vertex, by its lowest vertex.
+    root: Vec<u32>,
+    /// Land vertices of the component each root names, 0 elsewhere.
+    sizes: Vec<u32>,
+}
+
+impl Landmasses {
+    fn new(atlas: &PlanetAtlas) -> Self {
+        let identity = pyramid::NodeIdentity::new(atlas.cells);
+        let n = atlas.cells as i32;
         let total = identity.vertex_count();
-        let land = |slot: usize| self.elevation.data[identity.data_index(slot)] > 0.0;
+        let land = |slot: usize| atlas.elevation.data[identity.data_index(slot)] > 0.0;
         let mut parent: Vec<u32> = (0..total as u32).collect();
         fn find(parent: &mut [u32], mut v: u32) -> u32 {
             while parent[v as usize] != v {
@@ -1292,12 +1334,31 @@ impl PlanetAtlas {
         }
         let mut sizes = vec![0u32; total];
         for v in 0..total {
+            let root = find(&mut parent, v as u32);
+            parent[v] = root;
             if land(identity.rep[v] as usize) {
-                let root = find(&mut parent, v as u32);
                 sizes[root as usize] += 1;
             }
         }
-        sizes.iter().filter(|&&s| s as usize * 100 > total).count()
+        Self {
+            identity,
+            root: parent,
+            sizes,
+        }
+    }
+
+    fn is_large(&self, size: u32) -> bool {
+        size as usize * 100 > self.sizes.len()
+    }
+
+    fn continents(&self) -> usize {
+        self.sizes.iter().filter(|&&s| self.is_large(s)).count()
+    }
+
+    /// Whether the node lies on a landmass over 1 % of the vertices.
+    fn is_continent(&self, face: CubeFace, i: i32, j: i32) -> bool {
+        let vertex = self.identity.vertex[self.identity.slot(face, i, j)];
+        self.is_large(self.sizes[self.root[vertex as usize] as usize])
     }
 }
 

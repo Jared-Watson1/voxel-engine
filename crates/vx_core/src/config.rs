@@ -2696,11 +2696,16 @@ mod tests {
     }
 
     #[test]
-    fn shipped_world_ron_holds_the_design_defaults() {
+    fn shipped_world_ron_holds_the_design_defaults_of_the_shipped_planet() {
         let text = include_str!("../../../assets/config/world.ron");
+        // The seed and the levels of the 300 km planet of system.ron (D73).
         assert_eq!(
             WorldConfig::from_ron_str(text).unwrap(),
-            WorldConfig::default()
+            WorldConfig {
+                seed: 12,
+                lod_levels: 13,
+                ..WorldConfig::default()
+            }
         );
     }
 

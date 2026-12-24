@@ -1,5 +1,7 @@
 // Star system (D24) and the planet the voxel world belongs to (D11, D21, D25, D30, D31). Values
-// here are the design defaults; see SystemConfig in crates/vx_universe/src/system.rs, PlanetParams,
+// here are the design defaults, with the planet at 300 km instead of 600 (D73): the lengths below
+// that look odd are PlanetParams::with_radius_km(300) of the defaults, which a test holds them to,
+// so the tools give the same planet with `--radius-km 300 --seed 12`. See SystemConfig in crates/vx_universe/src/system.rs, PlanetParams,
 // TerrainParams and AtlasParams in crates/vx_core/src/config.rs for each supported range. Missing
 // fields take the design default. Axes: the system frame has +Y at the ecliptic north and the
 // ecliptic in the XZ plane; a body fixed frame has +Y at the north pole and +X through the prime
@@ -12,7 +14,7 @@
     ),
     planet: (
         params: (
-            radius_km: 600.0,
+            radius_km: 300.0,
             surface_gravity_m_s2: 9.81,
             rotation_period_s: 3600.0,
             axial_tilt_deg: 15.0,
@@ -25,8 +27,10 @@
             // Terrain below the atlas scale (D32): shape noise scaled by the atlas roughness,
             // beaches, soil layers, river channels and valleys.
             terrain: (
-                relief_noise_m: 500.0,
-                wavelength_m: 6000.0,
+                confluence_blend_m: 11.313708498984761,
+                lake_drop_m: 5.656854249492381,
+                relief_noise_m: 353.5533905932738,
+                wavelength_m: 4242.640687119286,
                 octaves: 8,
                 plains_roughness: 0.08,
                 detail_amplitude_m: 3.0,
@@ -38,9 +42,9 @@
                 // Hydraulic geometry (D53): width 4.0 Q^0.5 capped at 150 m, depth 0.3 Q^0.4
                 // capped at 25 m, Q in m^3/s.
                 river_width_coeff: 4.0,
-                river_width_cap_m: 150.0,
-                river_depth_coeff: 0.3,
-                river_depth_cap_m: 25.0,
+                river_width_cap_m: 75.0,
+                river_depth_coeff: 0.3567621345008163,
+                river_depth_cap_m: 17.67766952966369,
                 valley_width_factor: 8.0,
                 // Half widths of the biome and snow line border blend (D45): degrees Celsius of
                 // temperature and moisture units.
@@ -58,17 +62,17 @@
                 // Ground moisture (D58): the HAND at which the riparian wetness halves, the share
                 // of dryness it removes at the water, the moisture at which patches close under
                 // grass, the HAND under which wet flat ground is marsh (0 off).
-                riparian_height_m: 8.0,
+                riparian_height_m: 5.656854249492381,
                 riparian_gain: 0.85,
                 patch_moisture_close: 0.85,
-                marsh_hand_m: 3.0,
+                marsh_hand_m: 2.121320343559643,
                 // Exposure of soil, rock and gravel (D58, D63): the slope it starts from, the
                 // height grid spacing of the smoothed slope and convexity, the convexity of a
                 // fully exposed crest; banks under this height above a river are saturated.
                 exposure_slope_from: 0.2,
                 exposure_crest_m: 64.0,
                 exposure_convexity_full: 0.07,
-                wet_bank_height_m: 1.0,
+                wet_bank_height_m: 0.7071067811865476,
                 strata_m: 12.0,
                 // River character (D50): meanders, width variation with inverse depth, the
                 // floodplain share of the valley half width.
@@ -78,46 +82,51 @@
                 floodplain_share: 0.3,
                 // Reach classes and small streams (D52, D53): shortest meander wavelength,
                 // cascade and riffle slopes, braiding coefficient, sill spacing in widths.
-                meander_min_wavelength_m: 200.0,
+                meander_min_wavelength_m: 100.0,
                 cascade_slope: 0.04,
                 riffle_slope: 0.02,
                 braid_slope_coefficient: 0.0125,
                 cascade_step_widths: 5.0,
                 // Smallest carved channel depth in metres (D52).
-                river_min_depth_m: 0.6,
+                river_min_depth_m: 0.4242640687119285,
                 // Valley sides (D52): their slope, also the steepest slope at which the valley
                 // floor meets the natural ground, and the widest that band grows in metres.
                 valley_side_slope: 0.35,
-                valley_reach_max_m: 600.0,
+                valley_reach_max_m: 300.0,
                 // Bed and bank materials (D53, D57): the narrowest river in metres that braids,
                 // the bend asymmetry from which a meander has a sand point bar and a cut bank.
-                braid_min_width_m: 20.0,
+                braid_min_width_m: 10.0,
                 point_bar_bend: 0.3,
                 // Erosion filter (D54): depth scale and spacing of the coarsest gullies (each
                 // octave halves both), octaves (0 depth off), V sharpness of the gully bottoms,
                 // the slope of full depth, the HAND under which valley floors stay calm.
-                erosion_amplitude_m: 80.0,
-                erosion_wavelength_m: 1600.0,
+                erosion_amplitude_m: 56.568542494923804,
+                erosion_wavelength_m: 1131.370849898476,
                 erosion_octaves: 4,
                 erosion_sharpness: 0.5,
                 erosion_slope: 0.2,
-                erosion_floor_hand_m: 30.0,
+                erosion_floor_hand_m: 21.213203435596427,
             ),
             // The planet atlas (D31): plates, erosion, rivers, climate and biomes on a cube
             // sphere grid, cached under ~/.cache/voxel-engine/atlas.
             atlas: (
                 cells_per_face: 512,
+                volcano_height_m: 3889.087296526012,
+                mesa_height_m: 247.48737341529164,
+                canyon_depth_m: 1060.6601717798214,
+                monolith_height_m: 318.1980515339464,
+                province_spacing_km: 100.0,
                 plate_count: 12,
                 ocean_fraction: 0.62,
-                relief_m: 4000.0,
-                ocean_depth_m: 3000.0,
+                relief_m: 2828.42712474619,
+                ocean_depth_m: 2121.320343559643,
                 erosion_steps: 120,
                 erosion_strength: 0.5,
-                river_area_km2: 40.0,
+                river_area_km2: 10.0,
                 equator_temperature_c: 30.0,
                 pole_temperature_c: -15.0,
                 lapse_rate_c_per_km: 6.5,
-                moisture_range_km: 800.0,
+                moisture_range_km: 400.0,
                 snow_temperature_c: -6.0,
                 // Annual precipitation (m) at the wettest windward slopes, and the share of the
                 // erodibility that follows it (D51, D61).
@@ -183,4 +192,8 @@
         ),
     )),
     start_time_s: 0.0,
+    // Where the game starts without --latitude and --longitude (D73): a river valley inland on
+    // the large northern continent of seed 12. On another seed the start moves to the nearest
+    // continent when this place is at sea or on an island.
+    start: Some((latitude_deg: 34.1277, longitude_deg: 84.7024, heading_deg: 180.0)),
 )

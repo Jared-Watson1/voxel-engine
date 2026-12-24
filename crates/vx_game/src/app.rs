@@ -12,7 +12,7 @@ use vx_render::{
     EguiFrame, FrameInput, FrameStatus, GpuTimings, MaterialTextures, PlanetView,
     PreparedMaterialTextures, PreparedStarCatalogue, RenderSettings, Renderer, SHADER_FILES,
 };
-use vx_universe::SystemConfig;
+use vx_universe::{StartPlace, SystemConfig};
 use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
 use vx_worldgen::{
     AtlasProgress, AtlasReport, AtlasStage, AtlasStats, PlanetAtlas, PlanetSampler, RiverCorridors,
@@ -331,7 +331,6 @@ struct Running {
     start_time_of_day: Option<f64>,
     start_altitude_km: Option<f64>,
     start_pitch_deg: Option<f64>,
-    start_heading_deg: Option<f64>,
     /// `--river-walk`: the river the walk follows, from the startup thread.
     river_walk: Option<RiverWalk>,
     /// `--river-walk`: the last steering heading, refreshed every few frames.
@@ -663,7 +662,6 @@ impl Running {
             automatic_quality,
             dynamic_resolution: None,
             start_pitch_deg: args.pitch_deg,
-            start_heading_deg: args.heading_deg,
             river_walk: None,
             river_walk_heading: None,
             player: Player::new(
@@ -1812,7 +1810,14 @@ impl Running {
         let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);
         world.set_flora(flora);
         if !self.camera_placed {
-            self.place_camera(&mut world, spawn_dir);
+            // The configured heading belongs to the configured place seen from the ground (D73).
+            let requested = args.latitude_deg.is_some()
+                || args.longitude_deg.is_some()
+                || args.altitude_km.is_some();
+            let heading_deg = args
+                .heading_deg
+                .or(system.start.filter(|_| !requested).map(|s| s.heading_deg));
+            self.place_camera(&mut world, spawn_dir, heading_deg);
         }
         self.air.reset();
         self.rivers = RiverSet::default();
@@ -1828,8 +1833,8 @@ impl Running {
     }
 
     /// Stands on the surface at `dir` (from [`spawn_direction`]), at the requested local time,
-    /// facing the sun along the horizon (in the morning, the sunrise).
-    fn place_camera(&mut self, world: &mut World, dir: DVec3) {
+    /// facing `heading_deg`, or the sun along the horizon (in the morning, the sunrise).
+    fn place_camera(&mut self, world: &mut World, dir: DVec3, heading_deg: Option<f64>) {
         if let Some(sky) = &mut self.sky {
             let time_of_day = self.start_time_of_day.unwrap_or(START_TIME_OF_DAY);
             sky.set_local_time(dir, time_of_day);
@@ -1840,7 +1845,7 @@ impl Running {
             .sky
             .as_ref()
             .map_or(tangent_axes(dir).0, |s| s.snapshot().sun_direction);
-        let heading = match self.start_heading_deg {
+        let heading = match heading_deg {
             Some(deg) => {
                 let (east, north) = tangent_axes(dir);
                 let h = deg.to_radians();
@@ -2560,7 +2565,7 @@ fn spawn_startup(
                 stages.mark("sampler");
                 let water_map = crate::water_looks::water_level_map(&atlas);
                 stages.mark("water map");
-                let mut spawn_dir = spawn_direction(&args, &sampler);
+                let mut spawn_dir = spawn_direction(&args, system.start, &sampler);
                 let mut river_walk = None;
                 if args.river_walk {
                     match RiverWalk::start(&atlas, spawn_dir, sampler.radius_m()) {
@@ -2659,30 +2664,58 @@ fn spawn_startup(
     }
 }
 
-/// The direction the game starts over: the requested latitude and longitude, moved to the
-/// nearest dry atlas land above the beach (D32) when the true ground there is under the sea or a
-/// lake; the orbit view (`--altitude`) keeps the requested direction. Runs on the startup thread
-/// (the land search can visit every node of a face).
-fn spawn_direction(args: &Args, sampler: &PlanetSampler) -> DVec3 {
+/// The direction the game starts over. A requested latitude and longitude moves to the nearest
+/// dry atlas land above the beach (D32) when the true ground there is under the sea or a lake.
+/// Without a request it is the configured start place, moved to the nearest continent when it is
+/// at sea or on an island (D73). The orbit view (`--altitude`) keeps the direction. Runs on the
+/// startup thread (the land search can visit every node of a face).
+fn spawn_direction(args: &Args, start: Option<StartPlace>, sampler: &PlanetSampler) -> DVec3 {
+    let requested = args.latitude_deg.is_some() || args.longitude_deg.is_some();
+    let start = start.filter(|_| !requested);
     // Body fixed axes: +Y north, +X the prime meridian, east towards -Z (vx_universe).
-    let lat = args.latitude_deg.unwrap_or(START_LATITUDE_DEG).to_radians();
-    let lon = args.longitude_deg.unwrap_or(0.0).to_radians();
+    let lat = start
+        .map(|s| s.latitude_deg)
+        .or(args.latitude_deg)
+        .unwrap_or(START_LATITUDE_DEG)
+        .to_radians();
+    let lon = start
+        .map(|s| s.longitude_deg)
+        .or(args.longitude_deg)
+        .unwrap_or(0.0)
+        .to_radians();
     let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), -lat.cos() * lon.sin()).normalize();
     if args.altitude_km.is_some() {
         return dir;
     }
+    let above_m = sampler.params().terrain.beach_height_m + 1.0;
     let ground_m = sampler.height_m(dir);
     let flooded = sampler
         .water_level_m(dir)
         .is_some_and(|w| w > ground_m - 1.0);
-    if ground_m >= 1.0 && !flooded {
+    let dry = ground_m >= 1.0 && !flooded;
+    let atlas = sampler.atlas();
+    let mainland = (!requested)
+        .then(|| atlas.nearest_mainland(dir, above_m))
+        .flatten();
+    let land = match mainland {
+        Some(land) => land,
+        None if dry => return dir,
+        None => atlas.nearest_land(dir, above_m),
+    };
+    // The atlas node under a dry start can be a river or a shore: the start stays where it is
+    // when its continent begins within a cell or two.
+    let cell = std::f64::consts::FRAC_PI_2 / f64::from(sampler.params().atlas.cells_per_face);
+    if dry && (land - dir).length() < 2.0 * cell {
         return dir;
     }
-    let above_m = sampler.params().terrain.beach_height_m + 1.0;
-    let land = sampler.atlas().nearest_land(dir, above_m);
     if (land - dir).length() > 1.0e-9 {
         tracing::info!(
-            "start moved from the water to the nearest land, {:.1} km away",
+            "start moved to the nearest {}, {:.1} km away",
+            if mainland.is_some() {
+                "continent"
+            } else {
+                "land"
+            },
             (land - dir).length() * sampler.radius_m() / 1000.0
         );
     }

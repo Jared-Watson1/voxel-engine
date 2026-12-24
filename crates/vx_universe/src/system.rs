@@ -106,6 +106,48 @@ pub struct SystemConfig {
     pub moon: Option<MoonConfig>,
     /// Simulation time at startup, seconds since the epoch. Design default 0. Any finite value.
     pub start_time_s: f64,
+    /// Where a run without `--latitude` and `--longitude` starts (D73), moved to the nearest
+    /// continent when it is at sea or on an island. Design default none: 25 degrees north on the
+    /// prime meridian.
+    pub start: Option<StartPlace>,
+}
+
+/// A place on the planet to start at, and the direction to face (D73).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StartPlace {
+    /// -90 to 90.
+    pub latitude_deg: f64,
+    /// -360 to 360, east positive.
+    pub longitude_deg: f64,
+    /// Compass heading, -360 to 360.
+    pub heading_deg: f64,
+}
+
+impl StartPlace {
+    /// Supported range of `latitude_deg`.
+    pub const LATITUDE_RANGE_DEG: RangeInclusive<f64> = -90.0..=90.0;
+    /// Supported range of `longitude_deg` and `heading_deg`.
+    pub const ANGLE_RANGE_DEG: RangeInclusive<f64> = -360.0..=360.0;
+
+    /// Checks every field against its supported range.
+    pub fn validate(&self) -> Result<(), SystemError> {
+        check(
+            "start.latitude_deg",
+            self.latitude_deg,
+            &Self::LATITUDE_RANGE_DEG,
+        )?;
+        check(
+            "start.longitude_deg",
+            self.longitude_deg,
+            &Self::ANGLE_RANGE_DEG,
+        )?;
+        check(
+            "start.heading_deg",
+            self.heading_deg,
+            &Self::ANGLE_RANGE_DEG,
+        )
+    }
 }
 
 impl StarConfig {
@@ -227,6 +269,9 @@ impl SystemConfig {
     pub fn validate(&self) -> Result<(), SystemError> {
         self.star.validate()?;
         self.planet.params.validate()?;
+        if let Some(start) = &self.start {
+            start.validate()?;
+        }
         self.planet.orbit.validate("planet.orbit")?;
         check(
             "planet.prime_meridian_at_epoch_deg",
@@ -350,6 +395,7 @@ impl Default for SystemConfig {
             planet: PlanetConfig::default(),
             moon: Some(MoonConfig::default()),
             start_time_s: 0.0,
+            start: None,
         }
     }
 }
@@ -482,13 +528,33 @@ mod tests {
 
     const AU_M: f64 = 149_597_870_700.0;
 
+    /// The shipped world (D73) is the design default planet at 300 km, so `--radius-km 300`
+    /// gives the tools the same planet, with a start place of its own.
     #[test]
-    fn shipped_system_ron_holds_the_design_defaults() {
+    fn shipped_system_ron_is_the_design_default_at_300_km() {
         let text = include_str!("../../../assets/config/system.ron");
-        assert_eq!(
-            SystemConfig::from_ron_str(text).unwrap(),
-            SystemConfig::default()
-        );
+        let shipped = SystemConfig::from_ron_str(text).unwrap();
+        let mut expected = SystemConfig::default();
+        expected.planet.params = PlanetParams::default().with_radius_km(300.0);
+        expected.start = shipped.start;
+        assert_eq!(shipped, expected);
+        assert!(shipped.start.is_some());
+    }
+
+    #[test]
+    fn a_start_place_is_accepted_at_both_ends_and_rejected_beyond() {
+        for (lat, lon, heading, ok) in [
+            (-90.0, -360.0, -360.0, true),
+            (90.0, 360.0, 360.0, true),
+            (90.1, 0.0, 0.0, false),
+            (0.0, 361.0, 0.0, false),
+            (0.0, 0.0, -361.0, false),
+        ] {
+            let text = format!(
+                "(start: Some((latitude_deg: {lat:?}, longitude_deg: {lon:?}, heading_deg: {heading:?})))"
+            );
+            assert_eq!(SystemConfig::from_ron_str(&text).is_ok(), ok, "{text}");
+        }
     }
 
     #[test]

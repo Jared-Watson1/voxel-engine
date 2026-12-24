@@ -19,6 +19,6 @@ mod system;
 pub use clock::SimClock;
 pub use kepler::{OrbitElements, RotationState, solve_kepler};
 pub use system::{
-    MoonConfig, OrbitConfig, PlanetConfig, StarConfig, StarSystem, SystemConfig, SystemError,
-    SystemSnapshot,
+    MoonConfig, OrbitConfig, PlanetConfig, StarConfig, StarSystem, StartPlace, SystemConfig,
+    SystemError, SystemSnapshot,
 };

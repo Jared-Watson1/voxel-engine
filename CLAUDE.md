@@ -114,7 +114,7 @@ cargo run --release -p vx_game -- --descent --radius-km 50 --voxel-size 0.5 --lo
 cargo run --release -p vx_game -- --flight-km 2                 fly a 2 km square loop over the surface, print a BENCH line, exit
 cargo run --release -p vx_game -- --bench-seconds 30 --edit-test  measure standing still with scripted dig and place brushes
 cargo run --release -p vx_game -- --walk-test                   walk, sprint and jump along the view for 20 s, walk_m and walk_grounded_pct in the BENCH line
-cargo run --release -p vx_game -- --river-walk --latitude -2.7956 --longitude 36.0534   the walk test along the bank of the nearest river, downstream, for 30 s (river_walk_* in the BENCH line)
+cargo run --release -p vx_game -- --river-walk   the walk test along the bank of the nearest river, downstream, for 30 s (river_walk_* in the BENCH line)
 cargo run --release -p vx_game -- --walk --pitch -20 --no-overlay --screenshot out.png   a screenshot standing on the ground with the HUD (also --no-hud)
 cargo run --release -p vx_game -- --time-of-day 0.27 --altitude 8   start at a local solar time, optionally high above the terrain (also --latitude, --longitude)
 cargo run --release -p vx_game -- --weather fog                  hold the local air at clear, haze, fog or overcast (default: from the climate and the hour, D60)
@@ -125,11 +125,11 @@ cargo run --release -p vx_game -- --no-atlas-cache              build the planet
 cargo run --release -p vx_game -- --quality medium               a quality preset (low, medium, high, ultra); default: quality in world.ron, else high in automated runs, else medium on an integrated GPU, low on a software rasteriser, high otherwise
 cargo run --release -p vx_game -- --render-scale 0.75           render the scene at 0.75 of the window and upscale it (0.5 to 1.0; the HUD and overlay stay at full resolution)
 cargo run --release -p vx_game -- --dynamic-resolution --frame-time-target 8.3   adjust the render scale to hold a GPU time per frame
-cargo run --release -p vx_tools -- atlas --out /tmp/atlas       build or load the atlas, write channel PNGs, print a BENCH-ATLAS line
-cargo run --release -p vx_tools -- scenic                       river valley viewpoints as --latitude --longitude --heading flags (also --shore, and --flora for forests, the tree line, grassland and dry land)
+cargo run --release -p vx_tools -- atlas --radius-km 300 --seed 12 --out /tmp/atlas   build or load the atlas, write channel PNGs, print a BENCH-ATLAS line
+cargo run --release -p vx_tools -- scenic --radius-km 300 --seed 12   river valley viewpoints of the shipped world (D73) as --latitude --longitude --heading flags (also --shore, --lakes, and --flora for forests, the tree line, grassland and dry land)
 cargo run --release -p vx_game -- --no-vegetation --walk-test   without plants and rocks, the A/B of VEGETATION_MS
-cargo run --release -p vx_game -- --walk --no-overlay --latitude 43.245 --longitude -103.04 --heading 22 --screenshot valley.png   a chosen viewpoint (--pitch applies with --altitude too)
-cargo run --release -p vx_game -- --altitude 0.8 --pitch -40 --no-overlay --no-hud --latitude 43.245 --longitude -103.04 --heading 22 --screenshot valley-air.png   the meandering river from the air (M4.5); --altitude 3 --pitch -18 for the range behind it
+cargo run --release -p vx_game -- --walk --no-overlay --latitude -36.7498 --longitude 15.8557 --heading 68 --screenshot valley.png   a chosen viewpoint (--pitch applies with --altitude too)
+cargo run --release -p vx_game -- --altitude 0.12 --pitch -15 --no-overlay --no-hud --latitude 34.1277 --longitude 84.7024 --heading 180 --screenshot valley-air.png   the meandering river from the air (M4.5); --altitude 3 --pitch -18 for the range behind it
 cargo run --release -p vx_tools -- bench-chunk --level 3        generate, transition slabs and mesh per surface chunk, cold and warm cache (also --atlas-cells, --placeholder, --radius-km 10)
 tools/dev check                                                 lint and quick tests of what changed (iterating)
 tools/dev gate                                                  every check, remembered for the exact files

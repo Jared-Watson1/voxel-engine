@@ -5,11 +5,13 @@
     // Edge length of one level 0 voxel in metres; level L voxels are 2^L times larger.
     // Design default 1.0, supported 0.25 to 4.0.
     voxel_size_m: 1.0,
-    // World seed (D5): every generated value is a pure function of position and this seed.
-    seed: 1,
-    // Levels of the planet octree (D20); level 13 chunks are 262 km at 1 m voxels, about 150 roots
-    // around the 600 km planet (D30). 8 for the 10 km parameter run, 10 for 50 km. Supported 4 to 14.
-    lod_levels: 14,
+    // World seed (D5): every generated value is a pure function of position and this seed. 12 is
+    // the shipped world (D73); the design default is 1.
+    seed: 12,
+    // Levels of the planet octree (D20); level 12 chunks are 131 km at 1 m voxels, about 150 roots
+    // around the shipped 300 km planet (D73). 14, the design default, for 600 km, 8 for the 10 km
+    // parameter run, 10 for 50 km. Supported 4 to 14.
+    lod_levels: 13,
     // Quality preset (M4.7): Low, Medium, High or Ultra. Without this line (and without
     // --quality) the game chooses one from the GPU: Medium for an integrated GPU, High otherwise.
     // The preset sets the fields marked "preset" below; writing such a field here overrides the

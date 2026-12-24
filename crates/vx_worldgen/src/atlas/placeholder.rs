@@ -654,6 +654,40 @@ mod tests {
         assert!((fi - i).abs() == 2 || (fj - j).abs() == 2, "({fi}, {fj})");
     }
 
+    /// An island and a continent in an empty sea: the island is the nearest land of a point beside
+    /// it, the start goes on to the continent (D73). Without a continent there is none to find.
+    #[test]
+    fn nearest_mainland_passes_an_island_by() {
+        let p = params(64);
+        let mut atlas = PlanetAtlas::placeholder(4, &p);
+        for face in 0..6u8 {
+            for (i, j) in (0..=64).flat_map(|j| (0..=64).map(move |i| (i, j))) {
+                let island = face == 0 && (30..33).contains(&i) && (30..33).contains(&j);
+                let continent = face == 0 && (45..64).contains(&i) && (20..45).contains(&j);
+                let e = if island || continent { 100.0 } else { -100.0 };
+                atlas.elevation.set(face, i, j, e);
+                atlas.water_level.set(face, i, j, PlanetAtlas::NO_WATER);
+            }
+        }
+        let beside = node_direction(0, 64, 28, 31);
+        let node = |d: DVec3| {
+            let (f, x, y) = locate(d);
+            let (i, j) = atlas.elevation.nearest_node(x, y);
+            (f, i, j)
+        };
+        assert_eq!(node(atlas.nearest_land(beside, 3.0)), (0, 30, 31));
+        for from in [beside, node_direction(0, 64, 31, 31)] {
+            let (f, i, _) = node(atlas.nearest_mainland(from, 3.0).unwrap());
+            assert_eq!((f, i), (0, 45));
+        }
+        let inland = node_direction(0, 64, 55, 30);
+        assert_eq!(
+            atlas.nearest_mainland(inland, 3.0),
+            Some(inland.normalize())
+        );
+        assert_eq!(atlas.nearest_mainland(inland, 200.0), None);
+    }
+
     #[test]
     fn nearest_land_returns_land_and_the_direction_itself_on_land() {
         let p = params(64);

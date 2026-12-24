@@ -1,5 +1,5 @@
 // The design default world (D30, D69): an Earth like planet of 600 km. `--planet default` gives
-// the world of system.ron bit for bit. A preset is a PlanetParams (crates/vx_core/src/config.rs)
+// the design default planet, twice the radius of the shipped world of system.ron (D73). A preset is a PlanetParams (crates/vx_core/src/config.rs)
 // and replaces the planet block of system.ron for the run; missing fields take the design
 // default. Gravity scales the atlas relief (PlanetParams::effective_relief_m), the age the
 // erosion and roughness, the activity the uplift.
