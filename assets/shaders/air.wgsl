@@ -113,13 +113,14 @@ fn sun_visibility_under_clouds(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32
     return visibility;
 }
 
-// `sun_visibility_under_clouds` behind the clouds too: the hook of the lighting and the water.
+// Visibility of the shadow light on the water of this pixel. `fs_main` sets it before it shades the
+// water: the shadow, the fog and the clouds in the middle of that would take the whole pass from 80
+// registers to 96 (RDNA 3), which slows every pixel by a tenth.
+var<private> water_visibility: f32 = 1.0;
+
+// The hook of the water for the visibility of the shadow light on it.
 fn sun_visibility(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
-    let visibility = sun_visibility_under_clouds(p, n, distance);
-    if visibility <= 0.0 {
-        return 0.0;
-    }
-    return visibility * through_clouds(p);
+    return water_visibility;
 }
 
 // Radiance of the lit fog towards the camera along unit `dir`: the light scattered around in it and

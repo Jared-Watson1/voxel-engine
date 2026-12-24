@@ -923,6 +923,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     shade.surface = vec3<f32>(0.0);
     shade.through = vec3<f32>(1.0);
     if wet {
+        let at = hit.t * ray;
+        water_visibility = sun_visibility_under_clouds(at, normalize(camera_raw + at), hit.t) * through_clouds(at);
         shade = shade_water(coord, ray, hit, t_ground, h_ground);
         if hit.river && all(coord % vec2<i32>(COVERAGE_STRIDE) == vec2<i32>(0)) {
             atomicAdd(&river_coverage, 1u);
@@ -961,10 +963,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 m.albedo *= mix(1.0, WET_ALBEDO, w);
                 m.roughness = mix(m.roughness, WET_ROUGHNESS, w);
             }
+            // Before the upsample, whose results would stay in registers across the shadow lookups.
+            var sun_vis = sun_visibility_under_clouds(pos, normal, distance);
             if SPLIT_LIGHTING {
                 let p = camera_raw + pos;
                 let up = upsample_low_frequency(coord, distance);
-                let sun_vis = sun_visibility_under_clouds(pos, normal, distance) * up.clouds;
+                sun_vis *= up.clouds;
                 let diffuse = up.diffuse * relief_weight(normal, p);
                 let specular = up.specular;
                 split_air.luminance = up.luminance;
@@ -976,7 +980,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                     + select(vec3<f32>(0.0), specular, m.glossy)
                     + m.albedo * atmosphere_frame.night_radiance.rgb * hemisphere;
             } else {
-                let sun_vis = sun_visibility(pos, normal, distance);
+                sun_vis *= through_clouds(pos);
                 let ao = ao_at(coord, distance, normal);
                 colour = surface_radiance(camera_raw + pos, normal, -dir, m, sun_vis, ao, sky);
             }
