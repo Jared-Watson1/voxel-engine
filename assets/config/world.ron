@@ -73,6 +73,24 @@
         // vegetation_range_m: 1000.0,
         vegetation_lod_m: 30.0,
         // vegetation_shadow_cascades: 2,
+        // The local air (D60): what the climate at the camera makes of the visibility, the valley
+        // fog, the clouds and the grading. See AirParams in crates/vx_core/src/air.rs for every
+        // field and its supported range.
+        air: (
+            // Visibility in kilometres of clear, hazy, and muggy or dusty air, and at the bottom of
+            // the thickest valley fog.
+            clear_visibility_km: 40.0,
+            haze_visibility_km: 10.0,
+            dense_visibility_km: 4.0,
+            fog_visibility_km: 0.4,
+            fog_height_m: 40.0,
+            // Preset. Clouds as a layer with moving shadows; High true, Low false.
+            // cloud_layer: true,
+            // Factor on the cloud cover the climate gives, 0 to 4.
+            cloud_amount: 1.0,
+            // Seconds of real time over which the air follows a change of place or hour.
+            ease_s: 20.0,
+        ),
     ),
     // How the scene reaches the window (M4.7).
     display: (

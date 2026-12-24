@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::air::AirParams;
 use crate::quality::{DisplayParams, QualityPreset, WrittenFields};
 
 /// Voxels along each edge of a chunk. The one compile time scale constant (D11): a fixed size
@@ -222,6 +223,9 @@ pub struct LightingParams {
     /// visibility of 1, as `--no-ao` does. Design default true; `Low` turns it off
     /// ([`QualityPreset`]).
     pub ambient_occlusion: bool,
+    /// The local air (D60): visibility, valley fog, clouds and grading from the climate at the
+    /// camera.
+    pub air: AirParams,
 }
 
 /// Physical inputs of an atmosphere (D44), from which [`AtmosphereParams::from_physical`]
@@ -735,6 +739,7 @@ impl Default for LightingParams {
             impostor_from_m: 100.0,
             canopy_relief: 1.0,
             ambient_occlusion: true,
+            air: AirParams::default(),
         }
     }
 }
@@ -923,7 +928,8 @@ impl LightingParams {
             "lighting.vegetation_shadow_cascades",
             f64::from(self.vegetation_shadow_cascades),
             &u32_range(&Self::SHADOW_CASCADES_RANGE),
-        )
+        )?;
+        self.air.validate()
     }
 }
 
@@ -2480,7 +2486,11 @@ impl FloraParams {
     }
 }
 
-fn check(field: &'static str, value: f64, range: &RangeInclusive<f64>) -> Result<(), ConfigError> {
+pub(crate) fn check(
+    field: &'static str,
+    value: f64,
+    range: &RangeInclusive<f64>,
+) -> Result<(), ConfigError> {
     if value.is_finite() && range.contains(&value) {
         Ok(())
     } else {
@@ -2495,7 +2505,12 @@ fn check(field: &'static str, value: f64, range: &RangeInclusive<f64>) -> Result
 
 /// `hi` must exceed `lo` (`strict`) or at least equal it; reported as `hi` out of the range from
 /// `lo` up.
-fn check_order(field: &'static str, lo: f64, hi: f64, strict: bool) -> Result<(), ConfigError> {
+pub(crate) fn check_order(
+    field: &'static str,
+    lo: f64,
+    hi: f64,
+    strict: bool,
+) -> Result<(), ConfigError> {
     if hi > lo || (!strict && hi == lo) {
         Ok(())
     } else {
