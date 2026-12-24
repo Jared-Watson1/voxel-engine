@@ -24,6 +24,8 @@ pub struct OverlayData {
     pub time: String,
     /// The exposure mode and stops (`crate::exposure::Exposure::label`).
     pub exposure: String,
+    /// The local air (`crate::local_air::LocalAir::label`), once the world is loaded.
+    pub air: Option<String>,
     pub gpu_timings: Option<GpuTimings>,
     pub workers: usize,
     pub world: Option<WorldStats>,
@@ -112,6 +114,9 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                     "time",
                     format!("{}, {}", d.time, d.exposure),
                 );
+                if let Some(air) = &d.air {
+                    row(ui, "air", air.clone());
+                }
                 row(ui, "brush", d.brush.clone());
                 if let Some(p) = d.flight_progress {
                     row(ui, "flight", format!("{:.0} %", p * 100.0));

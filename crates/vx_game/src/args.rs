@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
-use vx_core::{AdapterKind, QualityPreset};
+use vx_core::{AdapterKind, QualityPreset, Weather};
 
 /// Command line options. Every scale value still comes from the config files; the overrides
 /// below replace single fields for one run and are validated against the same ranges.
@@ -51,6 +51,8 @@ pub struct Args {
     pub exposure_ev: Option<f32>,
     /// Run the automatic exposure in an automated run too.
     pub auto_exposure: bool,
+    /// `--weather`: hold this state of the local air whatever the climate and the hour (D60).
+    pub weather: Option<Weather>,
     /// Start this high above the terrain, looking down at the planet, instead of standing.
     pub altitude_km: Option<f64>,
     /// Start position in degrees (longitude east positive from the prime meridian).
@@ -168,6 +170,8 @@ OPTIONS:
                             automated runs); with --auto-exposure, the bias of the automatic one
     --auto-exposure         the automatic exposure in an automated run too (automated runs are
                             fixed so BENCH lines and screenshots are reproducible)
+    --weather <state>       hold the local air at clear, haze, fog or overcast (default: from the
+                            climate, the ground and the hour at the camera)
     --altitude <km>         start this high above the terrain looking down at the planet
     --latitude <deg>        start latitude (default 25)
     --longitude <deg>       start longitude, east positive (default 0)
@@ -280,6 +284,7 @@ impl Args {
             warp: None,
             exposure_ev: None,
             auto_exposure: false,
+            weather: None,
             altitude_km: None,
             latitude_deg: None,
             longitude_deg: None,
@@ -332,6 +337,12 @@ impl Args {
                 "--warp" => args.warp = Some(value()?.parse()?),
                 "--exposure" => args.exposure_ev = Some(value()?.parse()?),
                 "--auto-exposure" => args.auto_exposure = true,
+                "--weather" => {
+                    let v = value()?;
+                    args.weather = Some(Weather::from_name(&v).with_context(|| {
+                        format!("--weather expects clear, haze, fog or overcast, not {v}")
+                    })?);
+                }
                 "--altitude" => args.altitude_km = Some(value()?.parse()?),
                 "--latitude" => args.latitude_deg = Some(value()?.parse()?),
                 "--longitude" => args.longitude_deg = Some(value()?.parse()?),
@@ -489,6 +500,10 @@ mod tests {
         assert!(a.dynamic_resolution);
         assert_eq!(a.frame_time_target_ms, Some(8.3));
         assert!(parse("--quality epic").is_err());
+        assert!(a.weather.is_none());
+        let fog = parse("--weather Fog").unwrap().unwrap();
+        assert_eq!(fog.weather, Some(Weather::Fog));
+        assert!(parse("--weather rain").is_err() && parse("--weather").is_err());
         // The last --size wins (the bench script passes one before the run's own).
         let size = parse("--size 1920x1080 --size 2880x1920").unwrap().unwrap();
         assert_eq!((size.width, size.height), (2880, 1920));

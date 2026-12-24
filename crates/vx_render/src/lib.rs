@@ -37,6 +37,7 @@
 //! timestamp queries at its boundaries when the adapter has them ([`GpuTimings`], with the
 //! budget groups of D46); [`GpuMemory`] counts every GPU resource by budgeted group.
 
+mod air;
 mod ao;
 mod atmosphere;
 mod capture;
@@ -71,6 +72,7 @@ use vx_core::{
 };
 use winit::window::Window;
 
+pub use air::{AirPlace, AirView};
 pub use capture::CapturedImage;
 pub use cull::frustum_planes;
 pub use materials::CanopyRelief;
@@ -1230,6 +1232,12 @@ impl Renderer {
         self.passes.lighting.set_half_res(lighting.half_res_ambient);
     }
 
+    /// Takes the local air of the next frames (D60): the haze, the valley fog, the clouds and the
+    /// grading. [`AirView::default`], the planet's own atmosphere alone, until called.
+    pub fn set_air(&mut self, air: &AirView) {
+        self.passes.set_air(air);
+    }
+
     /// Takes the ambient occlusion fields of the lighting parameters (D40): `ao_radius_m` and
     /// `ao_fade_m`, validated by [`LightingParams::validate`]. [`LightingParams::default`] until
     /// called.
@@ -1729,6 +1737,8 @@ pub(crate) struct FramePasses {
     /// The render scale's upscale into the surface (M4.7); idle at a scale of 1.
     upscale: upscale::UpscalePass,
     timer: timing::GpuTimer,
+    /// The local air the passes draw (D60).
+    air: AirView,
     /// Frames encoded; its parity picks the exposure buffers (D41, [`post::Exposure`]), and it
     /// numbers the river coverage samples.
     frame: u64,
@@ -1765,8 +1775,14 @@ impl FramePasses {
             vegetation,
             upscale: upscale::UpscalePass::new(device, scene_format),
             timer: timing::GpuTimer::new(device, queue),
+            air: AirView::default(),
             frame: 0,
         }
+    }
+
+    /// Takes the local air of the next frames (D60).
+    fn set_air(&mut self, air: &AirView) {
+        self.air = *air;
     }
 
     /// Recreates the screen sized targets for a new surface size.

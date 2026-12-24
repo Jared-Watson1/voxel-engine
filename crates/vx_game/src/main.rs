@@ -10,6 +10,7 @@ mod edits;
 mod exposure;
 mod flight;
 mod hud;
+mod local_air;
 mod nav;
 mod overlay;
 mod player;
