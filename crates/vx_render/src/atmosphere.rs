@@ -93,12 +93,16 @@ pub(crate) struct AtmosphereFrame {
     /// airglow along the ray), the terrain and the water, which the exposure adapts to at night.
     /// w: unused.
     pub night_radiance: [f32; 4],
+    /// The height fog (D60). x: extinction per metre at its bottom, 0 without fog. y: inverse of
+    /// the height over which it thins by a factor e. z: height of the camera above its bottom in
+    /// metres. w: distance up to which a ray through it counts as straight.
+    pub fog: [f32; 4],
 }
 
-const _: () = assert!(size_of::<AtmosphereFrame>() == 48);
+const _: () = assert!(size_of::<AtmosphereFrame>() == 64);
 
 impl AtmosphereFrame {
-    pub(crate) fn new(frame: &FrameInput, params: &AtmosphereParams) -> Self {
+    pub(crate) fn new(frame: &FrameInput, params: &AtmosphereParams, air: &AirView) -> Self {
         let [nr, ng, nb] = params.night_radiance.map(|x| x as f32);
         let (second_light, second_illuminance) = match frame.moon {
             Some(moon) if moon.light_blend > 0.0 => {
@@ -116,6 +120,7 @@ impl AtmosphereFrame {
             second_light,
             second_illuminance,
             night_radiance: [nr, ng, nb, 0.0],
+            fog: air.fog_uniform(f64::from(frame.planet.centre_m.length())),
         }
     }
 }
@@ -165,11 +170,15 @@ const _: () = assert!(std::mem::offset_of!(ViewUniform, celestial) == 176);
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct SkySh {
-    /// rgb per coefficient, w unused.
+    /// rgb per coefficient; w as `project_sky_sh` documents it.
     pub coefficients: [[f32; 4]; 9],
+    /// rgb: radiance of the height fog from the light scattered around in it (D60). w: unused.
+    pub fog_light: [f32; 4],
+    /// rgb: factor of the fog's forward lobe about the light. w: 1 when that light is the second.
+    pub fog_beam: [f32; 4],
 }
 
-const _: () = assert!(size_of::<SkySh>() == 144);
+const _: () = assert!(size_of::<SkySh>() == 176);
 
 impl ViewUniform {
     /// The view of `frame` on a `width` x `height` target, the sky ambient scaled by
@@ -492,9 +501,9 @@ pub(crate) struct AtmospherePass {
     /// Set by [`AtmospherePass::set_params`]; a frame whose planet radius differs is then logged.
     explicit_radius: bool,
     warned_radius: bool,
-    /// Extinction per metre the frame's local air adds to the aerosols, and the one the uniform and
-    /// the static LUTs were last built with (D60).
-    haze_per_m: f64,
+    /// The local air of the frame (D60), and the haze the uniform and the static LUTs were last
+    /// built with.
+    air: AirView,
     drawn_haze_per_m: f64,
     /// Static LUTs still to recompute after a parameter change.
     dirty: StaticLuts,
@@ -929,9 +938,7 @@ impl AtmospherePass {
             .expect("the built in atmosphere shader must compile");
         let sky_sh = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sky sh"),
-            contents: bytemuck::bytes_of(&SkySh {
-                coefficients: [[0.0; 4]; 9],
-            }),
+            contents: bytemuck::bytes_of(&SkySh::zeroed()),
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -966,7 +973,7 @@ impl AtmospherePass {
             radius_m: 10_000.0,
             explicit_radius: false,
             warned_radius: false,
-            haze_per_m: 0.0,
+            air: AirView::default(),
             drawn_haze_per_m: 0.0,
             dirty: StaticLuts::Both,
             atmosphere_uniform,
@@ -1048,16 +1055,16 @@ impl AtmospherePass {
 
     /// Takes the local air of the next frames (D60).
     pub(crate) fn set_air(&mut self, air: &AirView) {
-        self.haze_per_m = air.haze_per_m;
+        self.air = *air;
     }
 
     /// Whether the haze has drifted [`HAZE_STEP`] away from the one drawn. Clear air is always
     /// drawn exactly.
     fn haze_moved(&self) -> bool {
         let (scattering, absorption) = self.params.mie_per_m(self.radius_m);
-        let moved = (self.haze_per_m - self.drawn_haze_per_m).abs();
+        let moved = (self.air.haze_per_m - self.drawn_haze_per_m).abs();
         moved > HAZE_STEP * (scattering + absorption + self.drawn_haze_per_m)
-            || (self.haze_per_m == 0.0 && moved > 0.0)
+            || (self.air.haze_per_m == 0.0 && moved > 0.0)
     }
 
     /// Writes the frame's uniforms. The frame's planet radius is the atmosphere's ground: when it
@@ -1089,13 +1096,13 @@ impl AtmospherePass {
             self.dirty = StaticLuts::Both;
         }
         if self.dirty == StaticLuts::Both {
-            self.drawn_haze_per_m = self.haze_per_m;
+            self.drawn_haze_per_m = self.air.haze_per_m;
             let uniform = self.coefficients().uniform();
             queue.write_buffer(&self.atmosphere_uniform, 0, bytemuck::bytes_of(&uniform));
         }
         let view = ViewUniform::new(frame, width, height, self.params.sky_ambient_scale as f32);
         queue.write_buffer(&self.view_uniform, 0, bytemuck::bytes_of(&view));
-        let sky_frame = AtmosphereFrame::new(frame, &self.params);
+        let sky_frame = AtmosphereFrame::new(frame, &self.params, &self.air);
         queue.write_buffer(
             &self.shared_inputs.sky_frame,
             0,
@@ -1226,7 +1233,7 @@ impl AtmospherePass {
 mod ring_tests;
 
 #[cfg(test)]
-mod lookup_tests;
+pub(crate) mod lookup_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1297,7 +1304,15 @@ pub(crate) mod tests {
             );
             let (size, offsets) = wgsl_struct_layout(source, "SkySh");
             assert_eq!(size as usize, size_of::<SkySh>());
-            assert_eq!(offsets, [std::mem::offset_of!(SkySh, coefficients) as u32]);
+            assert_eq!(
+                offsets,
+                [
+                    std::mem::offset_of!(SkySh, coefficients),
+                    std::mem::offset_of!(SkySh, fog_light),
+                    std::mem::offset_of!(SkySh, fog_beam),
+                ]
+                .map(|o| o as u32)
+            );
             let (size, offsets) = wgsl_struct_layout(source, "AtmosphereFrame");
             assert_eq!(size as usize, size_of::<AtmosphereFrame>());
             assert_eq!(
@@ -1306,6 +1321,7 @@ pub(crate) mod tests {
                     std::mem::offset_of!(AtmosphereFrame, second_light),
                     std::mem::offset_of!(AtmosphereFrame, second_illuminance),
                     std::mem::offset_of!(AtmosphereFrame, night_radiance),
+                    std::mem::offset_of!(AtmosphereFrame, fog),
                 ]
                 .map(|o| o as u32)
             );

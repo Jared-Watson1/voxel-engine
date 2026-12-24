@@ -14,8 +14,8 @@
 // centre relative to the camera (D4). Every LUT is radiance or irradiance per unit of its light's
 // illuminance above the atmosphere; the lookups at the end of the file apply the illuminance.
 //
-// The lighting module is this file followed by `shadow_sample.wgsl`, `ao_sample.wgsl`,
-// `night.wgsl`, `water.wgsl` and `lighting.wgsl` (`crates/vx_render/src/lighting.rs`), so the
+// The lighting module is this file followed by `shadow_sample.wgsl`, `air.wgsl`,
+// `ao_sample.wgsl`, `night.wgsl`, `water.wgsl` and `lighting.wgsl` (`crates/vx_render/src/lighting.rs`), so the
 // structs, bindings of group 0 and the LUT parameterisations below are shared by both modules and
 // cannot drift apart. Layouts match `AtmosphereUniform`, `ViewUniform`, `SkySh` and
 // `AtmosphereFrame` in `crates/vx_render/src/atmosphere.rs` and `Exposure` in
@@ -78,6 +78,11 @@ struct Exposure {
 // from the sky view LUT each frame (D39).
 struct SkySh {
     coefficients: array<vec4<f32>, 9>,
+    // rgb: radiance of the height fog from the light scattered around in it (D60, `light_fog`).
+    // w: unused.
+    fog_light: vec4<f32>,
+    // rgb: factor of the fog's forward lobe about the light. w: 1 when that is the second light.
+    fog_beam: vec4<f32>,
 };
 
 // Per frame terms of the atmosphere beyond `View` (D43, D44), mirrored by `AtmosphereFrame` in
@@ -94,6 +99,10 @@ struct AtmosphereFrame {
     // rgb: the night sky's radiance per unit sun illuminance (`AtmosphereParams::night_radiance`,
     // D41, D44): the night floor of the sky, the terrain and the water. w: unused.
     night_radiance: vec4<f32>,
+    // The height fog (D60). x: extinction per metre at its bottom, 0 without fog. y: inverse of the
+    // height over which it thins by a factor e. z: height of the camera above its bottom. w:
+    // distance up to which a ray through it counts as straight (`fog_depth` in air.wgsl).
+    fog: vec4<f32>,
 };
 
 const PI: f32 = 3.14159265358979;
@@ -1237,6 +1246,44 @@ fn project_sky_sh_rows(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     }
 }
 
+// Light on the height fog at the camera, the same for every pixel of the frame (D60).
+struct FogLight {
+    light: vec4<f32>,
+    beam: vec4<f32>,
+};
+
+// Share of the light the fog scatters into its forward lobe; the rest leaves evenly.
+const FOG_FORWARD: f32 = 0.5;
+// Share of the fog's extinction that weakens the light on its way down: the forward lobe carries
+// most of the rest along (the delta scaling of Joseph et al. 1976, `1 - g^2` at g 0.75).
+const FOG_BEAM_LOSS: f32 = 0.44;
+// The lowest sine of the light's elevation the way down through the fog is measured at.
+const FOG_MIN_SLOPE: f32 = 0.1;
+
+fn luminance_of(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// The fog's light for a camera at radius `r` under unit `up`, `sky` the irradiance of the sky on
+// the horizontal: half the directions around the fog are sky and half the ground it lights, and
+// the light's beam scatters evenly and into the forward lobe.
+fn light_fog(up: vec3<f32>, r: f32, sky: vec3<f32>) -> FogLight {
+    let mu_sun = dot(up, frame.sun_direction.xyz);
+    let mu_second = dot(up, atmosphere_frame.second_light.xyz);
+    let sun = frame.sun_illuminance.rgb * transmittance_to_top(r, mu_sun) * planet_shadow(r, mu_sun);
+    let second = atmosphere_frame.second_illuminance.rgb * second_light_weight() * transmittance_to_top(r, mu_second) * planet_shadow(r, mu_second);
+    let by_second = luminance_of(second) > luminance_of(sun);
+    let mu = max(select(mu_sun, mu_second, by_second), 0.0);
+    let fog = atmosphere_frame.fog;
+    let above = fog.x * exp(-max(fog.z, 0.0) * fog.y) / max(fog.y, 1.0e-6);
+    let beam = select(sun, second, by_second) * exp(-FOG_BEAM_LOSS * above / max(mu, FOG_MIN_SLOPE));
+    var out: FogLight;
+    let around = 0.5 / PI * (sky + atmosphere.ground.rgb * (sky + beam * mu));
+    out.light = vec4<f32>(around + beam * ((1.0 - FOG_FORWARD) / (4.0 * PI)) + atmosphere_frame.night_radiance.rgb, 0.0);
+    out.beam = vec4<f32>(beam * FOG_FORWARD, select(0.0, 1.0, by_second));
+    return out;
+}
+
 // Second dispatch: one thread per coefficient sums the rows and applies the clamped cosine's
 // band factors.
 @compute @workgroup_size(16, 1, 1)
@@ -1267,5 +1314,9 @@ fn project_sky_sh(@builtin(local_invocation_index) index: u32) {
         sky_sh_out.coefficients[1].w = horizontal.y;
         sky_sh_out.coefficients[2].w = horizontal.z;
         sky_sh_out.coefficients[3].w = 1.0;
+        let r = length(camera);
+        let fog = light_fog(camera / r, r, horizontal);
+        sky_sh_out.fog_light = fog.light;
+        sky_sh_out.fog_beam = fog.beam;
     }
 }

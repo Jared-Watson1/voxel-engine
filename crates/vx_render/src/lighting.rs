@@ -1,11 +1,12 @@
 //! The lighting pass (D25, D39, D42): one fullscreen pass that lights the G-buffer, shades the
 //! water over it, draws the sky and writes the HDR target once, pre-exposed (D41).
 //!
-//! The shader is one module assembled from six files in [`LIGHTING_MODULES`] order: the
-//! atmosphere (structs, group 0, LUT functions), the shadow lookup (D37), the AO lookup (D40),
+//! The shader is one module assembled from seven files in [`LIGHTING_MODULES`] order: the
+//! atmosphere (structs, group 0, LUT functions), the shadow lookup (D37), the local air
+//! (D60), the AO lookup (D40),
 //! the night sky (D43), the water (D33, D42) and the lighting itself, which calls the hooks the
 //! others own. Each workstream edits its own file; the water's wave pattern pipeline compiles the
-//! same module. A hot reload of any of the six rebuilds both pipelines ([`crate::FramePasses`]).
+//! same module. A hot reload of any of the seven rebuilds both pipelines ([`crate::FramePasses`]).
 //!
 //! Bind groups: 0 is the atmosphere's shared group (uniforms, LUT sampler, transmittance and
 //! multiple scattering LUTs, the exposure buffer); 2 the lighting inputs (irradiance, sky view
@@ -22,6 +23,7 @@
 //! the unit normal with the cavity (the share of the ambient light the surface's small scale
 //! hollows block) in w.
 
+use crate::air::AIR_WGSL;
 use crate::ao::{AO_SAMPLE_WGSL, AoPass};
 use crate::atmosphere::{ATMOSPHERE_WGSL, AtmospherePass, sampled_entry};
 use crate::shadow::{SHADOW_SAMPLE_WGSL, ShadowPass, ShadowUniform};
@@ -34,18 +36,19 @@ use crate::{FrameTargets, HDR_FORMAT};
 pub(crate) const LIGHTING_WGSL: &str = include_str!("../../../assets/shaders/lighting.wgsl");
 
 /// The files of the lighting module, in the order they are concatenated.
-pub(crate) const LIGHTING_MODULES: [&str; 6] = [
+pub(crate) const LIGHTING_MODULES: [&str; 7] = [
     "atmosphere.wgsl",
     "shadow_sample.wgsl",
+    "air.wgsl",
     "ao_sample.wgsl",
     "night.wgsl",
     "water.wgsl",
     "lighting.wgsl",
 ];
 
-/// The sources of the six files of [`LIGHTING_MODULES`].
+/// The sources of the seven files of [`LIGHTING_MODULES`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LightingSources([String; 6]);
+pub(crate) struct LightingSources([String; 7]);
 
 impl LightingSources {
     /// The built in copies.
@@ -54,6 +57,7 @@ impl LightingSources {
             [
                 ATMOSPHERE_WGSL,
                 SHADOW_SAMPLE_WGSL,
+                AIR_WGSL,
                 AO_SAMPLE_WGSL,
                 NIGHT_WGSL,
                 WATER_WGSL,
@@ -72,7 +76,7 @@ impl LightingSources {
         Some(out)
     }
 
-    /// The module source: the six files joined in order.
+    /// The module source: the seven files joined in order.
     pub(crate) fn assembled(&self) -> String {
         self.0.join("\n")
     }
@@ -681,12 +685,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_module_is_the_six_files_in_order() {
+    fn the_module_is_the_seven_files_in_order() {
         let sources = LightingSources::builtin();
         let module = sources.assembled();
         let starts: Vec<usize> = [
             ATMOSPHERE_WGSL,
             SHADOW_SAMPLE_WGSL,
+            AIR_WGSL,
             AO_SAMPLE_WGSL,
             NIGHT_WGSL,
             WATER_WGSL,
@@ -898,9 +903,14 @@ fn brdf_probe(@builtin(local_invocation_index) thread: u32) {{
             }],
         });
         let sh_group = sky_sh.map(|coefficients| {
+            let sky_sh = crate::atmosphere::SkySh {
+                coefficients: *coefficients,
+                fog_light: [0.0; 4],
+                fog_beam: [0.0; 4],
+            };
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("lighting probe sky sh"),
-                contents: bytemuck::cast_slice(coefficients),
+                contents: bytemuck::bytes_of(&sky_sh),
                 usage: wgpu::BufferUsages::STORAGE,
             });
             device.create_bind_group(&wgpu::BindGroupDescriptor {

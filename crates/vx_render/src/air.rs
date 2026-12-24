@@ -5,6 +5,9 @@
 use glam::{DVec3, Vec3};
 use vx_core::{Air, AirParams, AtmosphereParams};
 
+/// Built in copy of `assets/shaders/air.wgsl`, part of the lighting module.
+pub(crate) const AIR_WGSL: &str = include_str!("../../../assets/shaders/air.wgsl");
+
 /// Base periods of the cloud pattern per `AirParams::cloud_scale_m`: the large shapes repeat after
 /// 40 of them (120 km at the defaults).
 const CLOUD_PERIOD_SCALES: f64 = 40.0;
@@ -25,8 +28,8 @@ pub struct AirView {
     pub haze_per_m: f64,
     /// Extinction per metre of the height fog at its bottom, 0 without fog.
     pub fog_per_m: f64,
-    /// Altitude of the bottom of the fog above the mean radius.
-    pub fog_base_m: f64,
+    /// Height of the camera above the bottom of the fog.
+    pub camera_above_fog_m: f64,
     /// Height over which the fog thins by a factor e.
     pub fog_height_m: f64,
     /// Share of the sky the clouds cover, 0 to 1.
@@ -56,7 +59,7 @@ impl Default for AirView {
         Self {
             haze_per_m: 0.0,
             fog_per_m: 0.0,
-            fog_base_m: 0.0,
+            camera_above_fog_m: 0.0,
             fog_height_m: 40.0,
             cloud_cover: 0.0,
             overcast: 0.0,
@@ -69,6 +72,22 @@ impl Default for AirView {
             white_balance: [1.0; 3],
             exposure_bias_ev: 0.0,
         }
+    }
+}
+
+/// Share of the length over which the planet's curve matters, `sqrt(height radius)`, up to which a
+/// ray through the fog counts as straight (`fog_depth` in `air.wgsl`).
+const FOG_FLAT_SHARE: f64 = 0.5;
+
+impl AirView {
+    /// The fog of `AtmosphereFrame::fog` for a camera `camera_radius_m` from the planet centre.
+    pub(crate) fn fog_uniform(&self, camera_radius_m: f64) -> [f32; 4] {
+        [
+            self.fog_per_m as f32,
+            (1.0 / self.fog_height_m) as f32,
+            self.camera_above_fog_m as f32,
+            (FOG_FLAT_SHARE * (self.fog_height_m * camera_radius_m).sqrt()) as f32,
+        ]
     }
 }
 
@@ -119,7 +138,7 @@ impl AirView {
         Self {
             haze_per_m: air.haze_per_m(params) * lift * local,
             fog_per_m: air.fog_density_per_m(params) * local * leave,
-            fog_base_m: air.fog_base_m,
+            camera_above_fog_m: altitude - air.fog_base_m,
             fog_height_m: params.fog_height_m,
             cloud_cover: air.cloud_cover * local,
             overcast: air.overcast() * local,
@@ -149,7 +168,12 @@ fn seed_offset(seed: u64) -> DVec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytemuck::Zeroable;
     use vx_core::{AirSite, PlanetParams, Weather};
+
+    use crate::atmosphere::lookup_tests::read_buffer;
+    use crate::atmosphere::tests::headless_device;
+    use crate::atmosphere::{ATMOSPHERE_WGSL, AtmosphereFrame, ViewUniform};
 
     const SITE: AirSite = AirSite {
         temperature_c: 6.0,
@@ -207,7 +231,8 @@ mod tests {
 
     #[test]
     fn the_fog_stays_in_its_valley() {
-        assert!(view(Weather::Fog, 2.0, 0.0, 1).fog_per_m > 9.0e-3);
+        let v = view(Weather::Fog, 2.0, 0.0, 1);
+        assert!(v.fog_per_m > 9.0e-3 && (v.camera_above_fog_m - 2.0).abs() < 1.0e-6);
         assert_eq!(view(Weather::Fog, 5000.0, 0.0, 1).fog_per_m, 0.0);
     }
 
@@ -254,5 +279,161 @@ mod tests {
             },
         );
         assert_eq!(v.cloud_altitude_m, 250.0);
+    }
+
+    /// Runs `body`, which fills `out[i]` from `rays[i]`, after the atmosphere's and the air's
+    /// shaders with `frame`'s uniforms bound, and returns the output.
+    fn run_kernel(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &AtmosphereFrame,
+        camera_radius_m: f64,
+        rays: &[[f32; 4]],
+        body: &str,
+    ) -> Vec<[f32; 4]> {
+        use wgpu::util::DeviceExt;
+        let source = [
+            ATMOSPHERE_WGSL,
+            AIR_WGSL,
+            "@group(2) @binding(6) var<storage, read> sky_sh: SkySh;
+             @group(3) @binding(0) var<storage, read> rays: array<vec4<f32>>;
+             @group(3) @binding(1) var<storage, read_write> out: array<vec4<f32>>;
+             @compute @workgroup_size(1) fn kernel(@builtin(global_invocation_id) id: vec3<u32>) {
+                 let i = id.x;",
+            body,
+            "}",
+        ]
+        .join("\n");
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("air kernel"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("air kernel"),
+            layout: None,
+            module: &module,
+            entry_point: Some("kernel"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let buffer = |contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents,
+                usage,
+            })
+        };
+        let mut view = ViewUniform::zeroed();
+        view.camera[1] = camera_radius_m as f32;
+        let uniform = wgpu::BufferUsages::UNIFORM;
+        let storage = wgpu::BufferUsages::STORAGE;
+        let view = buffer(bytemuck::bytes_of(&view), uniform);
+        let frame = buffer(bytemuck::bytes_of(frame), uniform);
+        let input = buffer(bytemuck::cast_slice(rays), storage);
+        let output = buffer(
+            bytemuck::cast_slice(&vec![[0.0f32; 4]; rays.len()]),
+            storage | wgpu::BufferUsages::COPY_SRC,
+        );
+        let group = |index, entries: &[(u32, &wgpu::Buffer)]| {
+            let entries: Vec<_> = entries
+                .iter()
+                .map(|(binding, buffer)| wgpu::BindGroupEntry {
+                    binding: *binding,
+                    resource: buffer.as_entire_binding(),
+                })
+                .collect();
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(index),
+                entries: &entries,
+            })
+        };
+        let (shared, io) = (
+            group(0, &[(1, &view), (6, &frame)]),
+            group(3, &[(0, &input), (1, &output)]),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &shared, &[]);
+            pass.set_bind_group(3, &io, &[]);
+            pass.dispatch_workgroups(rays.len() as u32, 1, 1);
+        }
+        queue.submit([encoder.finish()]);
+        read_buffer(device, queue, &output)
+    }
+
+    /// The fog's analytic integral against a fine quadrature of the density along the same rays:
+    /// up, level, over the horizon and down onto the fog, from in it and above it, near and far.
+    /// Unbounded rays agree with the far end of long ones, so a distant shore meets the sky.
+    #[test]
+    fn the_fog_integral_matches_a_quadrature() {
+        let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+            eprintln!("no GPU adapter available, skipping the fog integral");
+            return;
+        };
+        for (radius_m, fog_height_m, camera_m) in [
+            (600_000.0, 40.0, 2.0),
+            (600_000.0, 40.0, 200.0),
+            (600_000.0, 5.0, 2.0),
+            (600_000.0, 500.0, 900.0),
+            (10_000.0, 40.0, 30.0),
+        ] {
+            let air = AirView {
+                fog_per_m: 1.0e-3,
+                fog_height_m,
+                camera_above_fog_m: camera_m,
+                ..Default::default()
+            };
+            let frame = AtmosphereFrame {
+                fog: air.fog_uniform(radius_m),
+                ..AtmosphereFrame::zeroed()
+            };
+            let mut rays = Vec::new();
+            for mu in [-0.8f64, -0.1, -0.02, -0.004, 0.0, 0.001, 0.02, 0.3, 1.0] {
+                for distance in [3.0f64, 300.0, 3000.0, 12_000.0, 1.0e6] {
+                    // Stops at the bottom of the fog, where there is ground.
+                    let bend = (1.0 - mu * mu) / radius_m;
+                    let disc = mu * mu - 2.0 * bend * camera_m;
+                    let ground = if mu < 0.0 && disc > 0.0 {
+                        2.0 * camera_m / (-mu + disc.sqrt())
+                    } else {
+                        f64::INFINITY
+                    };
+                    let t = distance.min(ground);
+                    let sin = (1.0 - mu * mu).sqrt();
+                    rays.push([sin as f32, mu as f32, 0.0, t as f32]);
+                }
+            }
+            let got = run_kernel(
+                &device,
+                &queue,
+                &frame,
+                radius_m,
+                &rays,
+                "out[i] = vec4<f32>(fog_depth(rays[i].xyz, rays[i].w), 0.0, 0.0, 0.0);",
+            );
+            for (ray, got) in rays.iter().zip(got) {
+                let (mu, t) = (f64::from(ray[1]), f64::from(ray[3]));
+                let end = t.min(60_000.0);
+                let n = 60_000;
+                let dt = end / f64::from(n);
+                let want: f64 = (0..n)
+                    .map(|i| {
+                        let s = (f64::from(i) + 0.5) * dt;
+                        let h = camera_m + s * mu + s * s * (1.0 - mu * mu) / (2.0 * radius_m);
+                        1.0e-3 * (-h.max(0.0) / fog_height_m).exp() * dt
+                    })
+                    .sum();
+                let got = f64::from(got[0]);
+                let error = ((-got).exp() - (-want).exp()).abs();
+                assert!(
+                    error < 0.02,
+                    "radius {radius_m} height {fog_height_m} camera {camera_m} mu {mu} t {t}: \
+                     {got} against {want}"
+                );
+            }
+        }
     }
 }

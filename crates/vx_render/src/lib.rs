@@ -765,16 +765,17 @@ pub const TERRAIN_MATERIAL_IDS: usize = 13;
 /// Lit scene radiance before tonemapping.
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Every shader file the renderer compiles, for hot reload through [`Renderer::reload_shader`].
-/// The six files of the lighting module (atmosphere, shadow_sample, ao_sample, night, water,
+/// The seven files of the lighting module (atmosphere, shadow_sample, air, ao_sample, night, water,
 /// lighting) rebuild the lighting and the water's wave pattern pipelines together (and the LUT
 /// pipelines for `atmosphere.wgsl`); `terrain.wgsl` rebuilds the terrain's and the shadow
 /// cascades', which copy its vertex section; every other file rebuilds the pipelines of its own
 /// pass.
-pub const SHADER_FILES: [&str; 18] = [
+pub const SHADER_FILES: [&str; 19] = [
     "terrain.wgsl",
     "terrain_cull.wgsl",
     "atmosphere.wgsl",
     "shadow_sample.wgsl",
+    "air.wgsl",
     "ao_sample.wgsl",
     "night.wgsl",
     "lighting.wgsl",

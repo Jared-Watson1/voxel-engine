@@ -1,6 +1,6 @@
 // Deferred lighting, the water and the sky (D25, D42). The last part of the lighting module,
-// which is `atmosphere.wgsl`, `shadow_sample.wgsl`, `ao_sample.wgsl`, `night.wgsl`, `water.wgsl`
-// and this file in that order (`crates/vx_render/src/lighting.rs`); it uses their structs,
+// which is `atmosphere.wgsl`, `shadow_sample.wgsl`, `air.wgsl`, `ao_sample.wgsl`, `night.wgsl`,
+// `water.wgsl` and this file in that order (`crates/vx_render/src/lighting.rs`); it uses their structs,
 // bindings and functions, and calls the hooks the appended modules own: `sun_visibility`
 // (shadows, D37), `ao_at` (ambient occlusion, D40), `star_radiance` and `moon_light` (the night,
 // D43), and the water's `find_water`, `shade_water` and `under_water` (D42). Writes radiance per
@@ -591,7 +591,21 @@ fn air_path(
 ) -> AirPath {
     // The froxels' radiance carries the lights' illuminance; their transmittance is per channel.
     let aerial = aerial_froxel(aerial_lut, uv, dir, distance, lut_weight);
-    return air_with_march(aerial, dir, distance, camera);
+    var air = air_with_march(aerial, dir, distance, camera);
+    // The fog of the valleys lies in front of all of it (D60); a camera under water has none.
+    let fog = select(fog_depth(dir, distance), 0.0, camera_under_water());
+    if fog > 0.0 {
+        let clear = exp(-fog);
+        air.luminance = mix(fog_radiance(dir), air.luminance, clear);
+        air.transmittance *= clear;
+    }
+    return air;
+}
+
+// Whether the camera is under the ocean's, a lake's or a river's level, which comes from the CPU
+// (`level_at` in water.rs), decided in f64.
+fn camera_under_water() -> bool {
+    return water.view.z > 0.5 && water.air.z > NO_WATER_BELOW && water.camera.w < water.air.z;
 }
 
 // The froxels' `aerial` composed with the per pixel march by its `march_weight`: the march
@@ -945,6 +959,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         out = (shade.surface + shade.through * colour) * air.transmittance + air.luminance;
     } else {
         out = sky_radiance(ray, sun, sin_sun, sun_aa, pixel_rad, camera, lut_camera, lut_weight);
+        if !under {
+            out = through_fog(out, ray, FOG_SKY_M);
+        }
     }
     if under {
         out = under_water(out, ray, b, t_ground, water.air.z);
