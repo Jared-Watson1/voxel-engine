@@ -19,7 +19,7 @@ sys.dont_write_bytecode = True
 dev = SourceFileLoader("dev", str(DEV)).load_module()
 
 CARGO = """#!{python}
-import json, os, sys, time
+import json, os, shutil, sys, time
 log = os.environ["FAKE_LOG"]
 with open(log, "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\\n")
@@ -34,6 +34,9 @@ elif "--no-run" in a:
         print(json.dumps({{"reason": "compiler-artifact", "executable": os.environ["FAKE_TEST"],
             "profile": {{"test": True}}, "target": {{"name": c}},
             "manifest_path": f"{{root}}/crates/{{c}}/Cargo.toml"}}))
+elif a[0] == "build":
+    os.makedirs("target/release", exist_ok=True)
+    shutil.copy(os.environ["FAKE_GAME"], "target/release/vx_game")
 elif a[0] == "hold":
     open(a[1], "w").close()
     time.sleep(float(a[2]))
@@ -41,10 +44,22 @@ elif a[0] == "hold":
 
 TEST = """#!/bin/sh
 echo "test $PWD $@ gpu=$VX_REQUIRE_GPU atlas=$VX_ATLAS_DIR" >> "$FAKE_LOG"
+cat /proc/self/cgroup >> "$FAKE_LOG" 2>/dev/null
 [ -n "$FAKE_TOUCH" ] && echo x >> "$FAKE_TOUCH"
 [ -n "$FAKE_SILENT" ] && exit 0
 echo "test result: ok. 3 passed; 0 failed; 0 ignored"
 exit ${FAKE_CODE:-0}
+"""
+
+
+GAME = """#!/bin/sh
+echo "BENCH from-$(basename $0) $@"
+sleep ${FAKE_GAME_S:-0}
+"""
+
+HYPRCTL = """#!/bin/sh
+s=$(echo "$2" | sed 's/.*\\[\\[sh \\(.*\\)\\]\\].*/\\1/')
+setsid sh "$s" 8>&- 9>&- >/dev/null 2>&1 &
 """
 
 
@@ -61,17 +76,21 @@ class DevTest(unittest.TestCase):
         (self.repo / "tools/slow-tests.txt").write_text("# head\nvx_core lod::slow\n")
         bin_dir = self.dir / "bin"
         bin_dir.mkdir()
-        for name, text in (("cargo", CARGO.format(python=sys.executable)), ("test", TEST)):
+        for name, text in (("cargo", CARGO.format(python=sys.executable)), ("test", TEST),
+                           ("ga", GAME), ("gb", GAME)):
             (bin_dir / name).write_text(text)
             (bin_dir / name).chmod(0o755)
         self.log = self.dir / "log"
         self.log.touch()
         self.env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}",
-                        VX_DEV_CACHE=str(self.dir / "cache"), FAKE_LOG=str(self.log),
+                        VX_DEV_CACHE=str(self.dir / "cache"), VX_DEV_QUIET_LOAD="99", FAKE_LOG=str(self.log),
                         FAKE_TEST=str(bin_dir / "test"), GIT_CONFIG_GLOBAL="/dev/null",
                         GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
                         GIT_COMMITTER_EMAIL="t@t")
-        self.env.pop("VX_REQUIRE_GPU", None)
+        for name in ("VX_REQUIRE_GPU", "VX_DEV_CAPPED", "CI", "HYPRLAND_INSTANCE_SIGNATURE"):
+            self.env.pop(name, None)
+        self.env["FAKE_GAME"] = str(bin_dir / "ga")
+        self.bin = bin_dir
         self.git("init", "-q", "-b", "main")
         self.git("add", "-A")
         self.git("commit", "-qm", "one")
@@ -104,7 +123,7 @@ class DevTest(unittest.TestCase):
                   "vx_universe": {"vx_core"}}
         self.assertEqual(dev.affected(["crates/vx_render/src/a.rs"], crates),
                          {"vx_render", "vx_game"})
-        self.assertEqual(dev.affected(["assets/shaders/a.wgsl"], crates), {"vx_render", "vx_game"})
+        self.assertEqual(dev.affected(["assets/shaders/a.wgsl"], crates), set(crates))
         self.assertEqual(dev.affected(["Cargo.lock"], crates), set(crates))
         self.assertEqual(dev.affected(["CLAUDE.md", "tools/dev"], crates), set())
         self.assertEqual(dev.affected(None, crates), set(crates))
@@ -159,6 +178,83 @@ class DevTest(unittest.TestCase):
         self.assertIn("waiting", self.dev("times"))
         self.assertGreater(time.monotonic() - start, 0.5)
 
+    def test_a_gate_tests_the_files_present_once_the_machine_is_free(self):
+        holds = [self.hold("a", 1.5), self.hold("b", 1.5)]
+        for _, flag in holds:
+            self.wait(flag)
+        file = self.repo / "crates/vx_core/lib.rs"
+        file.write_text("broken\n")
+        gate = subprocess.Popen([sys.executable, DEV, "gate"], cwd=self.repo, env=self.env,
+                                stdout=subprocess.PIPE, text=True)
+        time.sleep(0.7)
+        file.write_text("fixed\n")
+        self.assertIn("gate passed", gate.communicate()[0])
+        self.assertIn("passed the gate at", self.dev("gate"))
+        file.write_text("broken\n")
+        self.assertIn("6 tests passed", self.dev("gate"))
+
+    @unittest.skipUnless(shutil.which("systemd-run") and "CI" not in os.environ, "needs systemd")
+    def test_one_memory_cap_covers_the_whole_job(self):
+        self.dev("test")
+        scopes = {x for x in self.log.read_text().splitlines() if x.startswith("0::")}
+        self.assertEqual(len(scopes), 1)
+        self.assertIn(".scope", scopes.pop())
+
+    def test_names_git_quotes_and_unpushed_commits_on_main_are_checked(self):
+        (self.repo / "crates/vx_game/caf\u00e9.rs").write_text("b\n")
+        self.assertIn("checking vx_game", self.dev("check"))
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "two")
+        self.assertIn("checking vx_game", self.dev("check"))
+
+    def test_an_unknown_crate_is_an_error(self):
+        self.assertIn("vx_gmae", self.dev("test", "--crate", "vx_core", "--crate", "vx_gmae", code=1))
+
+    def test_benches_of_one_name_keep_their_own_numbers(self):
+        runs = [subprocess.Popen(
+            [sys.executable, DEV, "bench", "walk", "--bin", str(self.bin / g), "--", "--walk-test"],
+            cwd=self.repo, env=self.env, stdout=subprocess.PIPE, text=True) for g in ("ga", "gb")]
+        for g, p in zip(("ga", "gb"), runs):
+            out = p.communicate()[0]
+            self.assertIn(f"BENCH from-{g} --size 1920x1080 --walk-test", out)
+
+    def test_a_bench_builds_the_game_by_default(self):
+        self.assertIn("BENCH from-vx_game --size 640x360", self.dev(
+            "bench", "a", "--", "--size", "640x360"))
+
+    @unittest.skipUnless(shutil.which("flock"), "needs flock")
+    def test_a_game_that_outlives_its_bench_keeps_the_machine(self):
+        (self.bin / "hyprctl").write_text(HYPRCTL)
+        (self.bin / "hyprctl").chmod(0o755)
+        p = subprocess.Popen(
+            [sys.executable, DEV, "bench", "a", "--bin", str(self.bin / "ga")], cwd=self.repo,
+            env={**self.env, "HYPRLAND_INSTANCE_SIGNATURE": "x", "FAKE_GAME_S": "3"},
+            stdout=subprocess.DEVNULL)
+        end = time.monotonic() + 200
+        while not any(f.stat().st_size for f in (self.dir / "cache/bench").glob("*.log")):
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.05)
+        p.kill()
+        p.wait()
+        start = time.monotonic()
+        self.assertIn("waiting for a benchmark", self.dev("cargo", "other"))
+        self.assertGreater(time.monotonic() - start, 1)
+
+    def test_a_claimed_slot_stays_claimed_whatever_it_checks_out(self):
+        path = Path(self.dev("slot", "claim", "a").splitlines()[-1])
+        self.git("switch", "-q", "--detach", "main", cwd=path)
+        self.assertIn("claimed for a", self.dev("slot", "list"))
+        self.assertNotEqual(Path(self.dev("slot", "claim", "b").splitlines()[-1]), path)
+
+    def test_a_new_slot_is_newer_than_the_builds_it_was_given(self):
+        built = self.repo / "target/fast/built"
+        built.parent.mkdir(parents=True)
+        built.touch()
+        path = Path(self.dev("slot", "claim", "a").splitlines()[-1])
+        self.assertGreater((path / "crates/vx_core/lib.rs").stat().st_mtime_ns,
+                           built.stat().st_mtime_ns)
+
     def test_slots_are_reused_and_work_in_them_is_never_touched(self):
         (self.repo / "target/fast").mkdir(parents=True)
         (self.repo / "target/fast/built").touch()
@@ -178,7 +274,7 @@ class DevTest(unittest.TestCase):
         path = Path(self.dev("slot", "claim", "a").splitlines()[-1])
         self.git("switch", "-q", "--detach", cwd=path)
         self.git("commit", "-q", "--allow-empty", "-m", "loose", cwd=path)
-        self.assertIn("on no branch", self.dev("slot", "list"))
+        self.assertIn("on no branch", self.dev("slot", "release", cwd=path, code=1))
 
     def test_it_runs_without_a_main_branch_or_systemd(self):
         self.git("branch", "-m", "work")

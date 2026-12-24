@@ -67,6 +67,7 @@ debug = "line-tables-only"
 lto = false
 incremental = true
 codegen-units = 256
+overflow-checks = true
 
 [profile.dev.package."*"]
 opt-level = 2

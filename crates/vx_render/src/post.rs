@@ -2182,8 +2182,21 @@ mod tests {
             // The level as stored, binned again by the exposure pass alone.
             rig.run(FIXED, parity, 0.0, true);
             let alone = rig.exposure(parity).histogram;
-            assert_eq!(fused, alone, "parity {parity}");
             let counted: u32 = fused.iter().sum();
+            // A software driver may round a stored half float the other way, which moves a texel
+            // on a bin's edge to the bin beside it.
+            let software = rig.device.adapter_info().device_type == wgpu::DeviceType::Cpu;
+            let movable = if software { counted / 100 } else { 0 };
+            let (mut fused_sum, mut alone_sum) = (0_u32, 0_u32);
+            for (bin, (f, a)) in fused.iter().zip(&alone).enumerate() {
+                fused_sum += f;
+                alone_sum += a;
+                assert!(
+                    fused_sum.abs_diff(alone_sum) <= movable,
+                    "parity {parity}, up to bin {bin}: {fused_sum} against {alone_sum}"
+                );
+            }
+            assert_eq!(fused_sum, alone_sum, "parity {parity}");
             let level = bloom_level_sizes(rig.size)[0];
             assert_eq!(counted, level.0 * level.1);
             assert!(fused[1..].iter().filter(|&&n| n > 0).count() > 20);
@@ -2565,8 +2578,9 @@ mod tests {
             rig.run(ExposureControl::Fixed { ev: 2.5 }, frame % 2, 0.0, false);
         }
         let readout = rig.post.readout().expect("a readback completed");
-        assert_eq!(readout.applied_ev, 2.5);
-        assert_eq!(readout.adapted_ev, 2.5);
+        // The GPU's exp2 and log2 are not exact on every driver.
+        assert!((readout.applied_ev - 2.5).abs() < 1.0e-5, "{readout:?}");
+        assert!((readout.adapted_ev - 2.5).abs() < 1.0e-5, "{readout:?}");
         assert!(readout.frames_old <= 3, "{readout:?}");
         // From the second frame on every frame meters the same (the synthetic frame is not
         // scaled by the pre-exposure, so the first differs).

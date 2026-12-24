@@ -39,6 +39,7 @@ SLOTS = 3
 TEST_BINARIES = 4
 TEST_THREADS = 4 if not CI else 2
 SLOW_TEST_S = 1.0
+QUIET_LOAD = float(os.environ.get("VX_DEV_QUIET_LOAD", "2"))
 MEMORY_MAX = os.environ.get("VX_DEV_MEMORY", "8G")
 CACHE = Path(os.environ.get("VX_DEV_CACHE", Path.home() / ".cache/voxel-engine"))
 STATE = CACHE / "dev"
@@ -112,6 +113,7 @@ def heavy():
         machine = lock("machine", fcntl.LOCK_SH, "a benchmark")
         machine.__enter__()
     try:
+        game_over()
         fds = [open_lock(f"permit-{i}") for i in range(PERMITS)]
         got = None
         told = False
@@ -144,24 +146,31 @@ def heavy():
 @contextmanager
 def alone(what="running jobs"):
     with lock("turnstile", fcntl.LOCK_EX, what), lock("machine", fcntl.LOCK_EX, what):
+        game_over()
         yield
 
 
-_scope = None
+def game_over():
+    """Waits for a benchmark game that outlived the command that started it."""
+    with lock("game", fcntl.LOCK_SH, "a benchmark"):
+        pass
 
 
-def scope():
-    """The prefix that caps a job's memory, empty without a systemd user session."""
-    global _scope
-    if _scope is None:
-        prefix = [
-            "systemd-run", "--user", "--scope", "--quiet", "--collect",
-            "-p", f"MemoryMax={MEMORY_MAX}", "-p", "MemorySwapMax=1G", "-p", "OOMPolicy=kill",
-        ]
-        works = not CI and shutil.which("systemd-run") and subprocess.run(
-            [*prefix, "true"], capture_output=True).returncode == 0
-        _scope = prefix if works else []
-    return _scope
+def cap_memory():
+    """Restarts this process, and so its whole job, in one systemd scope with a memory cap.
+
+    Above the cap the kernel ends the largest process of the job, and this one reports it.
+    """
+    if os.environ.pop("VX_DEV_CAPPED", None) or CI or not shutil.which("systemd-run"):
+        return
+    prefix = ["systemd-run", "--user", "--scope", "--quiet", "--collect", "-p",
+              f"MemoryMax={MEMORY_MAX}", "-p", "MemorySwapMax=1G", "-p", "OOMPolicy=continue"]
+    probe = subprocess.run([*prefix, "true"], capture_output=True, text=True)
+    if probe.returncode:
+        say(f"no memory cap: {probe.stderr.strip()}")
+        return
+    os.environ["VX_DEV_CAPPED"] = "1"
+    os.execvp(prefix[0], [*prefix, sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
 
 
 def job_env(extra=None):
@@ -171,7 +180,7 @@ def job_env(extra=None):
 
 
 def run(cmd, cwd=None, env=None, **kw):
-    return subprocess.run([*scope(), *map(str, cmd)], cwd=cwd, env=env or job_env(),
+    return subprocess.run([*map(str, cmd)], cwd=cwd, env=env or job_env(),
                           pass_fds=tuple(HELD), **kw)
 
 
@@ -212,16 +221,29 @@ def generation_key():
 def atlas_dir(key):
     root = CACHE / "atlas-dev"
     path = root / key
-    path.mkdir(parents=True, exist_ok=True)
-    os.utime(path)
-    dirs = sorted((p for p in root.iterdir() if re.fullmatch(r"[0-9a-f]{16}", p.name)),
-                  key=lambda p: p.stat().st_mtime, reverse=True)
-    for old in dirs[ATLAS_DIRS_KEPT:]:
-        shutil.rmtree(old, ignore_errors=True)
+    with lock("atlas", fcntl.LOCK_EX, "the atlas cache"):
+        path.mkdir(parents=True, exist_ok=True)
+        os.utime(path)
+        dirs = sorted((p for p in root.iterdir() if re.fullmatch(r"[0-9a-f]{16}", p.name)),
+                      key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in dirs[ATLAS_DIRS_KEPT:]:
+            shutil.rmtree(old, ignore_errors=True)
     return path
 
 
+@contextmanager
+def steady_sources(what):
+    """Fails when the generation sources change meanwhile: the build would not match its key."""
+    key = generation_key()
+    yield key
+    if generation_key() != key:
+        raise Failed(f"generation sources changed during {what}, run it again")
+
+
 def base_commit():
+    # On main itself, the unpushed commits are the change.
+    if git("branch", "--show-current") == "main":
+        return git("merge-base", "origin/main", "HEAD", check=False) or git("rev-parse", "HEAD")
     for ref in ("main", "origin/main"):
         found = git("merge-base", ref, "HEAD", check=False)
         if found:
@@ -233,8 +255,9 @@ def changed_files():
     base = base_commit()
     if base is None:
         return None
-    files = git("diff", "--name-only", "--no-renames", base, cwd=top()).splitlines()
-    return files + git("ls-files", "--others", "--exclude-standard", cwd=top()).splitlines()
+    listed = git("diff", "--name-only", "--no-renames", "-z", base, cwd=top()) + "\0" + git(
+        "ls-files", "--others", "--exclude-standard", "-z", cwd=top())
+    return [f for f in listed.split("\0") if f]
 
 
 def workspace():
@@ -259,9 +282,9 @@ def affected(files, crates):
             continue
         if parts[0] == "crates" and len(parts) > 2:
             hit.add(parts[1])
-        elif parts[0] == "assets":
-            hit.add("vx_render" if parts[1] == "shaders" else "vx_core")
-        elif f in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml") or parts[0] == ".cargo":
+        # Tests of several crates read the shaders and the configuration.
+        elif parts[0] in ("assets", ".cargo") or f in (
+                "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"):
             return set(crates)
     hit &= set(crates)
     while True:
@@ -315,15 +338,19 @@ def slow_tests():
     return slow
 
 
-def run_tests(crates=None, quick=False, require_gpu=False):
-    chosen = [b for b in test_binaries() if crates is None or b[0] in crates]
-    if not chosen:
-        raise Failed("no test executable matches")
+def run_tests(crates=None, quick=False, require_gpu=False, built=lambda: None):
+    """`built` is called between the build and the first test."""
+    with steady_sources("the test build"):
+        binaries = test_binaries()
+    built()
+    unknown = (crates or set()) - {b[0] for b in binaries}
+    if unknown:
+        raise Failed(f"no tests for {', '.join(sorted(unknown))}")
+    chosen = [b for b in binaries if crates is None or b[0] in crates]
     slow = slow_tests() if quick else {}
     env = job_env({"VX_REQUIRE_GPU": "1"} if require_gpu else None)
     logs = top() / "target/dev-logs"
     logs.mkdir(parents=True, exist_ok=True)
-    scope()
 
     def one(b):
         crate, target, exe, home = b
@@ -340,7 +367,9 @@ def run_tests(crates=None, quick=False, require_gpu=False):
 
     bad = []
     passed = 0
-    with ThreadPoolExecutor(TEST_BINARIES) as pool:
+    here = hashlib.sha256(str(logs).encode()).hexdigest()[:12]
+    with (lock(f"logs-{here}", fcntl.LOCK_EX, "the other test run of this checkout"),
+          ThreadPoolExecutor(TEST_BINARIES) as pool):
         for target, code, log, took in pool.map(one, chosen):
             text = log.read_text(errors="replace")
             m = re.search(r"^test result: .*? (\d+) passed; (\d+) failed", text, re.M)
@@ -372,18 +401,28 @@ def cmd_check(_):
 def cmd_gate(o):
     gates = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")) / "vx-dev/gates"
     with lock("gate", fcntl.LOCK_EX, "another gate"):
-        tree = content_tree()
-        stamp = gates / f"{tree}-{sys.platform}"
+        def stamp_of(tree):
+            return gates / f"{tree}-{sys.platform}"
+
+        stamp = stamp_of(content_tree())
         if stamp.exists() and not o.force:
             say(f"these exact files passed the gate at {stamp.read_text().strip()}")
             return
         with heavy():
+            # Again, because the wait for the machine can be long.
+            tree = content_tree()
+            stamp = stamp_of(tree)
+
+            def unchanged():
+                if content_tree() != tree:
+                    raise Failed("files changed during the gate, no pass recorded: run it again")
+
             lint()
-            run_tests(require_gpu=True)
+            unchanged()
+            run_tests(require_gpu=True, built=unchanged)
             step("doc tests", ["cargo", "test", "-q", "--profile", "fast", "--workspace", "--doc"],
-                 cwd=top(), stdout=subprocess.DEVNULL)
-        if content_tree() != tree:
-            raise Failed("files changed during the gate, so this pass is not recorded: run it again")
+                 cwd=top())
+            unchanged()
         gates.mkdir(parents=True, exist_ok=True)
         stamp.write_text(time.strftime("%Y-%m-%d %H:%M:%S\n"))
     say(f"gate passed for tree {tree[:12]}")
@@ -401,7 +440,11 @@ def cmd_test(o):
 
 def cmd_cargo(o):
     with heavy():
+        key = generation_key()
         code = run(["cargo", *o.args]).returncode
+        if generation_key() != key:
+            # The command may have stored an atlas of other sources under this key.
+            shutil.rmtree(CACHE / "atlas-dev" / key, ignore_errors=True)
     if code:
         raise Failed(f"cargo exited with {code}{memory_hint(code)}")
 
@@ -429,36 +472,39 @@ def cmd_times(_):
 def cmd_bench(o):
     if not re.fullmatch(r"[\w.-]+", o.name):
         raise Failed("a bench name holds letters, digits, dots, dashes and underscores")
-    args = o.args[1:] if o.args[:1] == ["--"] else o.args
+    args = o.args
     if o.bin:
         binary = Path(o.bin).resolve()
         if not binary.is_file():
             raise Failed(f"no binary at {binary}")
         key = hashlib.sha256(binary.read_bytes()).hexdigest()[:16]
     else:
-        with heavy():
-            step("release build", ["cargo", "build", "-q", "--release", "-p", "vx_game"], cwd=top())
+        with steady_sources("the release build") as key:
+            # A job of its own, with its own memory cap, which the game does not share.
+            step("release build", [sys.executable, os.path.abspath(__file__), "cargo", "build", "-q",
+                                   "--release", "-p", "vx_game"], cwd=top(), env=dict(os.environ))
         binary = top() / "target/release/vx_game"
-        key = generation_key()
     out = CACHE / "bench"
     out.mkdir(parents=True, exist_ok=True)
-    log, done, script = (out / f"{o.name}{s}" for s in (".log", ".log.done", ".sh"))
+    stem = f"{o.name}-{time.strftime('%m%d-%H%M%S')}-{os.getpid()}"
+    log, done, script = (out / f"{stem}{s}" for s in (".log", ".done", ".sh"))
     if "--size" not in args:
         args = ["--size", "1920x1080", *args]
-    env = {k: v for k, v in os.environ.items() if k.startswith("VX_")}
+    env = {k: v for k, v in os.environ.items() if k.startswith(("VX_", "WGPU_", "VK_", "RUST_"))}
     env["VX_ATLAS_DIR"] = str(atlas_dir(key))
     exports = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items())
+    # Hyprland starts the script, so it does not inherit the locks: it holds one itself.
+    game_lock = STATE / "game.lock"
+    hold = f"exec 8>>{shlex.quote(str(game_lock))}\nflock 8\n" if shutil.which("flock") else ""
     script.write_text(
-        f"#!/bin/sh\ncd {shlex.quote(os.getcwd())} || exit 1\n{exports}"
+        f"#!/bin/sh\n{hold}cd {shlex.quote(os.getcwd())} || exit 1\n{exports}"
         f"{shlex.join([str(binary), *args])} > {shlex.quote(str(log))} 2>&1\n"
         f"echo $? > {shlex.quote(str(done))}\n")
     with alone():
         deadline = time.monotonic() + 180
-        while os.getloadavg()[0] >= 2.0 and time.monotonic() < deadline:
+        while os.getloadavg()[0] >= QUIET_LOAD and time.monotonic() < deadline:
             time.sleep(3)
         load = os.getloadavg()[0]
-        log.unlink(missing_ok=True)
-        done.unlink(missing_ok=True)
         if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
             # Hyprland starts the game itself, floating at 1080 physical lines on the 2x panel.
             r = subprocess.run(
@@ -476,8 +522,10 @@ def cmd_bench(o):
         else:
             subprocess.run(["sh", str(script)], pass_fds=tuple(HELD))
     code = int(done.read_text())
+    done.unlink()
+    script.unlink()
     text = log.read_text(errors="replace")
-    say(f"load {load:.1f} at the start" + ("" if load < 2 else ", so the numbers are upper bounds"))
+    say(f"load {load:.1f} at the start" + ("" if load < QUIET_LOAD else ", so the numbers are upper bounds"))
     lines = [line for line in text.splitlines() if line.startswith("BENCH")]
     print("\n".join(lines) if lines else text[-2000:])
     say(f"log {log}")
@@ -492,17 +540,27 @@ def slot_paths():
     return [main_checkout() / f".claude/worktrees/slot-{i + 1}" for i in range(SLOTS)]
 
 
+def marker(path):
+    return Path(git("rev-parse", "--path-format=absolute", "--git-path", "vx-slot", cwd=path))
+
+
+def on_a_branch(path):
+    refs = git("branch", "-a", "--contains", "HEAD", "--format=%(refname)", cwd=path)
+    return any(r.startswith("refs/") for r in refs.splitlines())
+
+
 def slot_state(path):
-    """(free, description)"""
+    """(free, description). A slot is free only once released, whatever it has checked out."""
     if not path.exists():
         return True, "not created yet"
+    if marker(path).exists():
+        now = git("branch", "--show-current", cwd=path) or "no branch checked out"
+        return False, f"claimed for {marker(path).read_text().strip()} ({now})"
     branch = git("branch", "--show-current", cwd=path)
     dirty = git("status", "--porcelain", cwd=path)
-    kept = git("branch", "-a", "--contains", "HEAD", "--format=%(refname)", cwd=path)
-    kept = [r for r in kept.splitlines() if r.startswith("refs/")]
     if branch:
         return False, f"{branch}{', uncommitted changes' if dirty else ''}"
-    if dirty or not kept:
+    if dirty or not on_a_branch(path):
         return False, "no branch, but holds work that is on no branch"
     return True, "free"
 
@@ -522,16 +580,22 @@ def seed(path):
         if r.returncode:
             shutil.rmtree(path / "target" / name, ignore_errors=True)
             say("this file system cannot share builds, the first build will be a full one")
-            return
+            break
+    # Cargo compares modification times, and a copied build of the main checkout's files can be
+    # newer than this checkout: newer sources make it rebuild the workspace crates.
+    for f in git("ls-files", "-z", cwd=path).split("\0"):
+        if f:
+            os.utime(path / f, follow_symlinks=False)
 
 
 def cmd_slot(o):
     paths = slot_paths()
+    if o.action == "list":
+        for p in paths:
+            print(f"{p.name}  {slot_state(p)[1]}  {p}")
+        return
     with lock("slots", fcntl.LOCK_EX, "another slot command"):
-        if o.action == "list":
-            for p in paths:
-                print(f"{p.name}  {slot_state(p)[1]}  {p}")
-        elif o.action == "claim":
+        if o.action == "claim":
             if not o.name:
                 raise Failed("slot claim needs a branch name")
             free = sorted((p for p in paths if slot_state(p)[0]), key=lambda p: not p.exists())
@@ -539,23 +603,31 @@ def cmd_slot(o):
                 raise Failed("every slot is taken: " + "; ".join(
                     f"{p.name} {slot_state(p)[1]}" for p in paths))
             path = free[0]
-            if not path.exists():
+            new = not path.exists()
+            if new:
                 git("worktree", "add", "--detach", str(path), o.base)
-                seed(path)
             if git("rev-parse", "-q", "--verify", f"refs/heads/{o.name}", check=False):
                 git("switch", o.name, cwd=path)
             else:
                 git("switch", "--no-track", "-c", o.name, o.base, cwd=path)
-            say(f"{path.name} is on {o.name}")
-            print(path)
+            marker(path).write_text(f"{o.name}\n")
         else:
             path = next((p for p in paths if p.name == o.name), None) if o.name else top()
             if path not in paths or not path.exists():
                 raise Failed("not a slot: run it inside one or name it (slot-1)")
             if git("status", "--porcelain", cwd=path):
                 raise Failed(f"{path.name} has uncommitted changes, commit them first")
+            if not on_a_branch(path):
+                raise Failed(f"{path.name} holds a commit on no branch, put it on one first")
             git("switch", "--detach", cwd=path)
+            marker(path).unlink(missing_ok=True)
             say(f"{path.name} is free, its branch and its builds are kept")
+            return
+    # Outside the lock, because it can wait for a running job.
+    if new:
+        seed(path)
+    say(f"{path.name} is on {o.name}")
+    print(path)
 
 
 def main():
@@ -577,7 +649,6 @@ def main():
     s = sub.add_parser("bench")
     s.add_argument("name")
     s.add_argument("--bin")
-    s.add_argument("args", nargs=argparse.REMAINDER)
     s.set_defaults(run=cmd_bench)
     s = sub.add_parser("slot")
     s.add_argument("action", choices=("claim", "release", "list"))
@@ -588,7 +659,11 @@ def main():
     if sys.argv[1:2] == ["cargo"]:
         o = argparse.Namespace(run=cmd_cargo, args=sys.argv[2:])
     else:
-        o = p.parse_args()
+        own, _, rest = "\0".join(sys.argv[1:]).partition("\0--\0")
+        o = p.parse_args([a for a in own.split("\0") if a] or ["--help"])
+        o.args = rest.split("\0") if rest else []
+    if o.run not in (cmd_bench, cmd_slot):
+        cap_memory()
     try:
         o.run(o)
     except Failed as e:
