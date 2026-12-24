@@ -416,6 +416,13 @@ impl ApplicationHandler for App {
             running.window.request_redraw();
         }
     }
+
+    /// Drops the window, the GPU surface and egui's clipboard while the event loop still holds
+    /// the display connection; dropped after `run_app` returns, the clipboard's thread writes to a
+    /// closed Wayland connection and the process dies with a segmentation fault on every quit.
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.running = None;
+    }
 }
 
 impl Running {
