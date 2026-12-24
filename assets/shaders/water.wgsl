@@ -84,7 +84,8 @@ struct Water {
     river_absorption_shallow: vec4<f32>,
     river_absorption_deep: vec4<f32>,
     river_scattering: vec4<f32>,
-    // rgb: the same three terms for every lake. w: unused.
+    // rgb: the same three terms for clear lake water, which a palette entry moves in the same way.
+    // w: unused.
     lake_absorption_shallow: vec4<f32>,
     lake_absorption_deep: vec4<f32>,
     lake_scattering: vec4<f32>,
@@ -414,9 +415,10 @@ fn under_water(lit: vec3<f32>, ray: vec3<f32>, b: f32, t_ground: f32, camera_lev
     var absorption_deep = water.absorption_deep.rgb;
     var scattering = water.scattering.rgb;
     if camera_level != 0.0 {
-        absorption_shallow = water.lake_absorption_shallow.rgb;
-        absorption_deep = water.lake_absorption_deep.rgb;
-        scattering = water.lake_scattering.rgb;
+        let lake = lake_terms(up);
+        absorption_shallow = lake.absorption_shallow;
+        absorption_deep = lake.absorption_deep;
+        scattering = lake.scattering;
     }
     // The water's own light at the camera's depth: the light over the surface, dimmed on the way
     // down.
@@ -554,15 +556,49 @@ fn find_water(
     return hit;
 }
 
-// The absorption and scattering of the body of water `hit` lies on (D57): a river's palette entry
-// over the clear river look, the lakes' look, or the sea's (level 0).
+// The absorption and scattering of the body of water `hit` lies on (D57): the palette entry of a
+// river or a lake over the clear look of its kind, or the sea's (level 0).
 struct BodyTerms {
     absorption_shallow: vec3<f32>,
     absorption_deep: vec3<f32>,
     scattering: vec3<f32>,
 };
 
-fn body_of(hit: WaterHit) -> BodyTerms {
+// Bits under the eighths of a metre of a wet lake node's depth allowance: the lake's palette entry
+// in steps of 1/4096 m (`lake_look_depth` in water.rs).
+const LOOK_STEPS: f32 = 512.0;
+
+// The look of the lake at the direction of `p`: the palette entry of the heaviest wet node over
+// the clear lake look.
+fn lake_terms(p: vec3<f32>) -> BodyTerms {
+    var code = 0u;
+    let cells = water.params.z;
+    if cells >= 1.0 {
+        let t = level_texel(p, cells);
+        let base = clamp(floor(t.xy), vec2<f32>(0.0), vec2<f32>(cells - 1.0));
+        let f = clamp(t.xy - base, vec2<f32>(0.0), vec2<f32>(1.0));
+        let uv = (base + 1.0) / (cells + 1.0);
+        let levels = textureGather(0, level_map, level_sampler, uv, i32(t.z));
+        let depths = textureGather(1, level_map, level_sampler, uv, i32(t.z));
+        let weights = vec4<f32>((1.0 - f.x) * f.y, f.x * f.y, f.x * (1.0 - f.y), (1.0 - f.x) * (1.0 - f.y));
+        var heaviest = -1.0;
+        for (var k = 0; k < 4; k++) {
+            if levels[k] > NO_WATER_BELOW && weights[k] > heaviest {
+                heaviest = weights[k];
+                code = u32(round(fract(depths[k] * 8.0) * LOOK_STEPS)) & 255u;
+            }
+        }
+    }
+    let entry = water_palette[code];
+    let keep = 1.0 - entry.absorption_shallow.w;
+    var body: BodyTerms;
+    body.absorption_shallow = water.lake_absorption_shallow.rgb * keep + entry.absorption_shallow.rgb;
+    body.absorption_deep = water.lake_absorption_deep.rgb * keep + entry.absorption_deep.rgb;
+    body.scattering = water.lake_scattering.rgb * keep + entry.scattering.rgb;
+    return body;
+}
+
+fn body_of(hit: WaterHit, p: vec3<f32>) -> BodyTerms {
     var body: BodyTerms;
     if hit.river {
         let entry = water_palette[(hit.attributes >> 16u) & 255u];
@@ -571,9 +607,7 @@ fn body_of(hit: WaterHit) -> BodyTerms {
         body.absorption_deep = water.river_absorption_deep.rgb * keep + entry.absorption_deep.rgb;
         body.scattering = water.river_scattering.rgb * keep + entry.scattering.rgb;
     } else if hit.level != 0.0 {
-        body.absorption_shallow = water.lake_absorption_shallow.rgb;
-        body.absorption_deep = water.lake_absorption_deep.rgb;
-        body.scattering = water.lake_scattering.rgb;
+        return lake_terms(p);
     } else {
         body.absorption_shallow = water.absorption_shallow.rgb;
         body.absorption_deep = water.absorption_deep.rgb;
@@ -666,6 +700,9 @@ fn fall_sheet(coord: vec2<i32>, ray: vec3<f32>, centre: vec3<f32>, up: vec3<f32>
 }
 
 // END R3
+
+// Foam depth of a lake over the sea's: little surf.
+const LAKE_FOAM: f32 = 0.35;
 
 struct WaterShade {
     // Radiance the surface sends towards the camera before the atmosphere in front of it: the
@@ -816,7 +853,7 @@ fn shade_water(coord: vec2<i32>, ray: vec3<f32>, hit: WaterHit, t_ground: f32, h
 
     // The bottom fades with the shallow absorption while the water's own colour builds up with
     // the deep absorption, lit like a horizontal surface; both are the body's own (D57).
-    let body = body_of(hit);
+    let body = body_of(hit, radial);
     let bottom = exp(-body.absorption_shallow * path);
     let own = vec3<f32>(1.0) - exp(-body.absorption_deep * path);
     surface += (1.0 - fresnel) * lambert(body.scattering, radial, radial, light) * own;
@@ -824,7 +861,7 @@ fn shade_water(coord: vec2<i32>, ray: vec3<f32>, hit: WaterHit, t_ground: f32, h
     // Foam. The sea and the lakes: a solid line along the shore where the water is shallow, its
     // soft outer edge wandering a little with the waves, gone by the foam depth. Rivers: white
     // water where a churning reach runs fast, never a band along a calm bank.
-    let foam_depth = water.foam.w;
+    let foam_depth = water.foam.w * select(1.0, LAKE_FOAM, hit.level != 0.0);
     var foam = 0.0;
     if hit.river {
         foam = river_foam(speed, whitewater, depth_m, wave.w);

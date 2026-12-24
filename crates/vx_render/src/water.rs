@@ -231,6 +231,16 @@ impl BodyLook {
         }
     }
 
+    /// Clear lake water (D57): the clarity of the sea with less of its saturated blue, which the
+    /// open sky over it brings back at a distance.
+    pub fn lake() -> Self {
+        Self {
+            absorption_shallow_per_m: Vec3::new(0.45, 0.085, 0.07),
+            absorption_deep_per_m: Vec3::new(0.45, 0.13, 0.13),
+            scattering: Vec3::new(0.012, 0.075, 0.19),
+        }
+    }
+
     /// The body terms of a [`WaterLook`]: the sea's, and the lakes' until a lake look is set.
     pub fn of(look: &WaterLook) -> Self {
         Self {
@@ -241,7 +251,14 @@ impl BodyLook {
     }
 }
 
-/// Entries of the river look palette the corridor vertices index (8 bits).
+/// A lake node's depth allowance carrying the palette entry `look` of its lake below the eighths of
+/// a metre, where `lake_terms` of `water.wgsl` reads it: exact for allowances up to 2 km, which
+/// it raises by at most 19 cm.
+pub fn lake_look_depth(allowance_m: f32, look: u8) -> f32 {
+    (allowance_m.clamp(0.0, 2000.0) * 8.0).ceil() / 8.0 + f32::from(look) / 4096.0
+}
+
+/// Entries of the look palette the corridor vertices and the lake nodes index (8 bits).
 pub const WATER_PALETTE_SIZE: usize = 256;
 
 /// One entry of the river look palette (D57): a reach's look is the clear river look
@@ -696,7 +713,7 @@ impl WaterPass {
         self.layers = wave_layers(look);
     }
 
-    /// Replaces the look every lake draws with (D57; one look for all lakes).
+    /// Replaces the clear look of the lakes, which their palette entries move (D57).
     pub(crate) fn set_lake_look(&mut self, look: &BodyLook) {
         self.lake_look = *look;
     }

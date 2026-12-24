@@ -623,7 +623,7 @@ fn ground_palette(m: f32, w: f32, marsh: f32) -> vec3<f32> {
     return mix(c, MARSH_SEDGE, smoothstep(MARSH_TONE_FROM, MARSH_TONE_FULL, marsh));
 }
 
-const SALT_TINT: vec3<f32> = vec3<f32>(0.93, 0.86, 0.76);
+const SALT_TINT: vec3<f32> = vec3<f32>(0.94, 0.83, 0.70);
 
 // The albedo multiplier of material `id` given the pixel's palette colour, moisture `m` and
 // warmth `w`. Only the ground materials change: grass 3, dry grass 9 and tundra 10 take the

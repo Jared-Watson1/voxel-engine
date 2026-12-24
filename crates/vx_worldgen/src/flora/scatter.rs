@@ -204,7 +204,7 @@ impl Rules {
             moisture,
             water_m: climate.water_m(),
             lake_floor: sampler
-                .lake_floor_material(&climate, p, altitude_m)
+                .lake_floor_material(&climate, p, altitude_m, 0.0)
                 .is_some(),
         })
     }

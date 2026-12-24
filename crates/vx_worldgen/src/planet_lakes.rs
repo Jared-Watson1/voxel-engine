@@ -33,8 +33,11 @@ const SNOW_PATCH_FROM: f64 = 0.3;
 const SNOW_PATCH_PER_C: f64 = 0.08;
 const SNOW_PATCH_RANGE: (f64, f64) = (-0.25, 0.55);
 /// Bilinear share of a playa's corners at its edge, and how far the noise moves it.
-const SALT_EDGE: f64 = 0.55;
-const SALT_FRAY: f64 = 0.12;
+const SALT_EDGE: f64 = 0.5;
+const SALT_FRAY: f64 = 0.4;
+/// Share of the fraying from the broad noise, and its wavelength over the patches'.
+const SALT_BROAD: f64 = 0.8;
+const SALT_BROAD_SCALE: f64 = 9.0;
 /// Moves the noise off the zeros of its lattice.
 const NOISE_OFFSET_M: f64 = 7_919.0;
 
@@ -74,6 +77,14 @@ impl LakeCell {
             corners,
             any: corners.iter().any(Option::is_some),
         }
+    }
+
+    /// Whether corner `k` lies on ice or salt, which carry no detail noise.
+    pub(super) fn is_level(&self, k: usize) -> bool {
+        matches!(
+            self.corners[k],
+            Some((LakeGround::Ice | LakeGround::Salt, _))
+        )
     }
 
     /// The level of the ice of the cell, `f64::MIN` without any.
@@ -208,15 +219,17 @@ impl PlanetSampler {
     }
 
     /// The surface material of a frozen lake or a salt flat at body fixed `p`, `h_m` above the
-    /// mean radius, `None` off them: ice with patches of snow, more of it in the cold, and salt with a frayed edge.
+    /// mean radius, `None` off them: ice with patches of snow, more of it in the cold, and salt
+    /// with a frayed edge. `slack_m` is how far `h_m` may lie from the ground itself.
     pub(crate) fn lake_floor_material(
         &self,
         climate: &Climate,
         p: DVec3,
         h_m: f64,
+        slack_m: f64,
     ) -> Option<Material> {
         if let Some(ice) = climate.ice_m()
-            && (h_m - ice).abs() < ICE_BAND_M
+            && (h_m - ice).abs() < ICE_BAND_M + slack_m
         {
             let over_c = climate.sea_level_c()
                 - self.lapse_c_per_m * h_m.max(0.0)
@@ -233,7 +246,9 @@ impl PlanetSampler {
         if salt <= SALT_EDGE - SALT_FRAY {
             return None;
         }
-        let edge = SALT_EDGE + SALT_FRAY * self.lake_noise(p);
+        let noise = SALT_BROAD * self.lake_noise(p * (1.0 / SALT_BROAD_SCALE))
+            + (1.0 - SALT_BROAD) * self.lake_noise(p);
+        let edge = SALT_EDGE + SALT_FRAY * noise;
         (salt > edge).then_some(SALT)
     }
 

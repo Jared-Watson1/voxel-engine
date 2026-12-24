@@ -11,7 +11,11 @@ use vx_core::PlanetParams;
 
 use super::erosion::Network;
 use super::graph::{NONE, SphereGraph};
-use crate::hydro::{LakeRecord, WaterMix};
+use crate::hydro::{LakeRecord, LakeType, WaterMix};
+
+/// Height over the drainage added on a salt flat and the ground that drains straight to it, metres:
+/// several times the riparian height, so the climate alone waters it. Tuning without a source.
+const SALT_HAND_M: f32 = 60.0;
 
 use super::climate::exp_neg;
 use super::drainage::Surface;
@@ -267,6 +271,7 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
     let mut hand = vec![0.0f32; count];
     {
         let mut drain_level = vec![0.0f64; count];
+        let mut salt = vec![false; count];
         for &v in &net.stack {
             let v = v as usize;
             let is_drain = surface.lake[v] != NONE || stream(v);
@@ -278,6 +283,17 @@ pub(crate) fn compute(input: &Inputs<'_>) -> Hydrology {
                 drain_level[v] = if surface.sea[r] { 0.0 } else { drain_level[r] };
             }
             hand[v] = (surface.elevation[v] - drain_level[v]).max(0.0) as f32;
+            // The ground water of a salt flat wets no plant: the flat and what drains straight
+            // to it stand high over any water.
+            let flat = |v: usize| {
+                let l = surface.lake[v];
+                l != NONE && surface.lakes[l as usize].kind == LakeType::Playa
+            };
+            salt[v] =
+                flat(v) || !is_drain && r != NONE && !surface.sea[r as usize] && salt[r as usize];
+            if salt[v] {
+                hand[v] += SALT_HAND_M;
+            }
         }
     }
 

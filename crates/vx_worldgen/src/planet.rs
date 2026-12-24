@@ -1996,6 +1996,9 @@ impl PlanetSampler {
             }),
             moisture: std::array::from_fn(|k| f64::from(moisture[corner(k)]).clamp(0.0, 1.0)),
             detail_scale: std::array::from_fn(|k| {
+                if lakes.is_level(k) {
+                    return 0.0;
+                }
                 plains + (1.0 - plains) * f64::from(roughness[corner(k)]).clamp(0.0, 1.0)
             }),
             water_m: CORNERS
@@ -2116,7 +2119,7 @@ impl PlanetSampler {
         if steep {
             return Material::ROCK;
         }
-        if let Some(floor) = self.lake_floor_material(&climate, p, h) {
+        if let Some(floor) = self.lake_floor_material(&climate, p, h, 0.0) {
             return floor;
         }
         let lift_c = self.lapse_c_per_m * h.max(0.0);
@@ -4326,6 +4329,10 @@ use lakes::{LakeCell, LakeNode};
 #[cfg(test)]
 #[path = "planet_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "lake_tests.rs"]
+mod lake_tests;
 
 #[cfg(test)]
 #[path = "erosion_tests.rs"]

@@ -873,6 +873,31 @@ impl PlanetAtlas {
             .map_or(WaterOptics::CLEAR, |m| m.optics())
     }
 
+    /// The water mix of lake `id`.
+    pub fn lake_water_mix(&self, id: u32) -> WaterMix {
+        let mix = self.hydro.lake_mix.get(id as usize);
+        mix.copied().unwrap_or_default()
+    }
+
+    /// Calls `visit` with the index in [`PlanetAtlas::water_level_layers`] of every node under a
+    /// lake's open water and the lake's id.
+    pub fn for_each_lake_water_node(&self, mut visit: impl FnMut(usize, u32)) {
+        let n = self.cells as i32;
+        let mut index = 0;
+        for face in 0..6u8 {
+            for j in 0..=n {
+                for i in 0..=n {
+                    let k = self.elevation.index(face, i, j);
+                    let id = self.hydro.lake_id[k];
+                    if id != u32::MAX && self.water_level.data[k] > Self::NO_WATER * 0.5 {
+                        visit(index, id);
+                    }
+                    index += 1;
+                }
+            }
+        }
+    }
+
     /// The water mix of point `point` of river `river`.
     pub fn river_water_mix(&self, river: usize, point: usize) -> WaterMix {
         let h = &self.hydro;

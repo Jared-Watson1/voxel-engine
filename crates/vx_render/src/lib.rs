@@ -96,7 +96,7 @@ pub use vegetation::{
 };
 pub use water::{
     BodyLook, PaletteLook, WATER_PALETTE_SIZE, WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook,
-    WaterView,
+    WaterView, lake_look_depth,
 };
 
 /// Sizes of the pooled terrain buffers. The sum, plus material textures, stays under
@@ -1484,8 +1484,8 @@ impl Renderer {
         self.passes.water.set_look(look);
     }
 
-    /// Replaces the look of every lake (D57: one look for all lakes, the level map carries no lake
-    /// id); the sea's [`WaterLook`] terms until called.
+    /// Replaces the clear look of the lakes, which the palette entry in the level map moves
+    /// ([`lake_look_depth`], D57); the sea's [`WaterLook`] terms until called.
     pub fn set_lake_look(&mut self, look: &BodyLook) {
         self.passes.water.set_lake_look(look);
     }

@@ -2548,11 +2548,7 @@ fn spawn_startup(
                     Arc::clone(&atlas),
                 ));
                 stages.mark("sampler");
-                let water_map = vx_render::WaterLevelMap::new(
-                    atlas.cells_per_face(),
-                    atlas.water_level_layers(),
-                    &atlas.water_depth_layers(),
-                );
+                let water_map = crate::water_looks::water_level_map(&atlas);
                 stages.mark("water map");
                 let mut spawn_dir = spawn_direction(&args, &sampler);
                 let mut river_walk = None;
@@ -2620,7 +2616,7 @@ fn spawn_startup(
                     let [s, g, t, a] = looks.lake_weights();
                     tracing::info!(
                         "water looks: {} river palette entries, mix error {mean:.1} / 255 mean \
-                         and {worst} / 255 at worst; the lake look is {s:.2} sediment, {g:.2} \
+                         and {worst} / 255 at worst; the lakes hold {s:.2} sediment, {g:.2} \
                          glacial, {t:.2} tannin, {a:.2} algae",
                         looks.palette().len()
                     );

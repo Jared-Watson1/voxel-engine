@@ -373,7 +373,7 @@ impl<'a> Baker<'a> {
             &mut w.ground,
         );
         let beach = water.is_some_and(|level| t.h_m < level + s.beach_height_m(level));
-        let lake_floor = s.lake_floor_material(&climate, p, t.h_m).is_some();
+        let lake_floor = s.lake_floor_material(&climate, p, t.h_m, 0.0).is_some();
         // The land rule of the sample path (snow, then the biome table) at a 3 by 3 grid of
         // climate offsets of a band either way: the biome and snow line borders blend over about
         // a band to each side, as the mesh blend's ramps do (D45), instead of stepping on the
@@ -685,7 +685,7 @@ const PALETTE: [[[f32; 3]; 4]; 4] = [
         [0.0423, 0.1384, 0.0194],
     ],
 ];
-const SALT_TINT: [f32; 3] = [0.93, 0.86, 0.76];
+const SALT_TINT: [f32; 3] = [0.94, 0.83, 0.70];
 const MARSH_SEDGE: [f32; 3] = [0.2874, 0.2307, 0.0802];
 const MARSH_TONE_FROM: f32 = 0.08;
 const MARSH_TONE_FULL: f32 = 0.4;

@@ -1,5 +1,5 @@
 //! The look of each body of water (D57) from what the atlas says it carries: the river look
-//! palette the corridor vertices index, the one lake look and the sea's look, converted from
+//! palette the corridor vertices and the lakes index, the clear lake look and the sea's look, converted from
 //! `vx_worldgen::hydro` optics into the renderer's terms (the renderer does not see the atlas).
 //!
 //! A body's water is clear water moved towards four presets (sediment, glacial flour, tannin,
@@ -7,7 +7,7 @@
 //! preset are physical: the bed fades and the water's own colour builds up with the extinction
 //! (absorption plus the turbidity's scattering per metre), and the colour is the preset's
 //! scattering albedo. Clear water keeps the look the art direction tuned for its kind
-//! ([`BodyLook::river`] for rivers, the sea's [`WaterLook`] terms for lakes), so a body's look is
+//! ([`BodyLook::river`] for rivers, [`BodyLook::lake`] for lakes), so a body's look is
 //! that clear look times `1 - W` plus the weighted preset looks, `W` the sum of the weights. The
 //! sea is one constant body: its tuned look moved by the difference of `sea_optics` from
 //! [`WaterOptics::SEA`] (none on the planets built so far).
@@ -16,12 +16,14 @@
 //! points (a corridor section takes the mix of its segment's first point, so these are every mix
 //! a corridor vertex can carry, each point counted once) by median cut (deterministic: points
 //! sorted by their packed mix) into at most 255 entries, entry 0 kept for clear water; a mix maps
-//! to the entry of its own box. Lakes share one look (the
-//! level map carries no lake id): the area weighted mean of the lakes' weights, recovered from
-//! `PlanetAtlas::lake_optics` by least squares over the preset differences.
+//! to the entry of its own box. The lakes' mixes
+//! are cut with them, each lake counted as [`LAKE_POINTS`] points, and the entry of a lake
+//! travels in the depth allowance of its nodes of the water level map ([`water_level_map`]).
 
 use glam::Vec3;
-use vx_render::{BodyLook, PaletteLook, WATER_PALETTE_SIZE, WaterLook};
+use vx_render::{
+    BodyLook, PaletteLook, WATER_PALETTE_SIZE, WaterLevelMap, WaterLook, lake_look_depth,
+};
 use vx_worldgen::{PlanetAtlas, WaterMix, WaterOptics};
 
 /// The four presets in the order of the weights of a [`WaterMix`].
@@ -65,7 +67,9 @@ fn palette_look(w: [f32; 4]) -> PaletteLook {
     look
 }
 
-/// The look of a body with the preset weights `w` over the clear look `clear`.
+/// The look of a body with the preset weights `w` over the clear look `clear`, as the shader
+/// forms it.
+#[cfg(test)]
 fn blended(clear: &BodyLook, w: [f32; 4]) -> BodyLook {
     let entry = palette_look(w);
     let keep = 1.0 - entry.weight;
@@ -76,65 +80,6 @@ fn blended(clear: &BodyLook, w: [f32; 4]) -> BodyLook {
             + entry.terms.absorption_deep_per_m,
         scattering: clear.scattering * keep + entry.terms.scattering,
     }
-}
-
-/// The seven optical values of `o` as one vector, for the least squares fit.
-fn optics_vector(o: &WaterOptics) -> [f64; 7] {
-    let a = o.absorption_per_m.map(f64::from);
-    let s = o.scattering.map(f64::from);
-    [
-        a[0],
-        a[1],
-        a[2],
-        s[0],
-        s[1],
-        s[2],
-        f64::from(o.turbidity_per_m),
-    ]
-}
-
-/// The preset weights whose blend from [`WaterOptics::CLEAR`] comes nearest to `o` (least
-/// squares over the seven optical values), clamped to be non negative and to add to at most 1.
-fn weights_of(o: &WaterOptics) -> [f32; 4] {
-    let clear = optics_vector(&WaterOptics::CLEAR);
-    let columns: [[f64; 7]; 4] = PRESETS.map(|p| {
-        let v = optics_vector(&p);
-        std::array::from_fn(|k| v[k] - clear[k])
-    });
-    let target = optics_vector(o);
-    let rhs: [f64; 4] =
-        std::array::from_fn(|i| (0..7).map(|k| columns[i][k] * (target[k] - clear[k])).sum());
-    let mut m: [[f64; 5]; 4] = std::array::from_fn(|i| {
-        let mut row = [0.0; 5];
-        for (j, value) in row.iter_mut().take(4).enumerate() {
-            *value = (0..7).map(|k| columns[i][k] * columns[j][k]).sum();
-        }
-        row[4] = rhs[i];
-        row
-    });
-    // Gaussian elimination with partial pivoting; the presets are independent, so the normal
-    // matrix is well conditioned.
-    for col in 0..4 {
-        let pivot = (col..4)
-            .max_by(|&a, &b| m[a][col].abs().total_cmp(&m[b][col].abs()))
-            .unwrap_or(col);
-        m.swap(col, pivot);
-        if m[col][col].abs() < 1e-12 {
-            return [0.0; 4];
-        }
-        let pivot_row = m[col];
-        for (row, r) in m.iter_mut().enumerate() {
-            if row != col {
-                let f = r[col] / pivot_row[col];
-                for (x, p) in r.iter_mut().zip(pivot_row).skip(col) {
-                    *x -= f * p;
-                }
-            }
-        }
-    }
-    let w: [f32; 4] = std::array::from_fn(|i| (m[i][4] / m[i][i]).max(0.0) as f32);
-    let sum: f32 = w.iter().sum();
-    if sum > 1.0 { w.map(|x| x / sum) } else { w }
 }
 
 fn pack(mix: WaterMix) -> u32 {
@@ -220,17 +165,34 @@ fn median_cut(points: &[(u32, u32)], boxes: usize) -> Vec<usize> {
     of_point
 }
 
+/// Points a lake counts for against the points of the rivers when the palette is cut.
+const LAKE_POINTS: u32 = 8;
+
+/// The water level map of `atlas` with every lake's palette entry in its depth allowances. Tens
+/// of milliseconds: build it off the main thread.
+pub fn water_level_map(atlas: &PlanetAtlas) -> WaterLevelMap {
+    let looks = WaterLooks::new(atlas);
+    let entry: Vec<u8> = (0..atlas.lake_table().len())
+        .map(|id| looks.palette_index(atlas.lake_water_mix(id as u32)))
+        .collect();
+    let mut depths = atlas.water_depth_layers();
+    atlas.for_each_lake_water_node(|node, lake| {
+        depths[node] = lake_look_depth(depths[node], entry[lake as usize]);
+    });
+    WaterLevelMap::new(atlas.cells_per_face(), atlas.water_level_layers(), &depths)
+}
+
 /// The looks of a planet's water bodies for the renderer.
 #[derive(Debug, Clone)]
 pub struct WaterLooks {
-    /// The river look palette, entry 0 clear water.
+    /// The look palette, entry 0 clear water.
     palette: Vec<PaletteLook>,
     /// Every mix the palette was cut from, packed and sorted, with its entry.
     entries: Vec<(u32, u8)>,
     /// The mix each entry stands for (the count weighted mean of its box).
     centres: Vec<[u8; 4]>,
     lake: BodyLook,
-    /// The preset weights of the one lake look (sediment, glacial flour, tannin, algae).
+    /// The mean preset weights of the lakes (sediment, glacial flour, tannin, algae).
     lake_weights: [f32; 4],
     sea: WaterLook,
     /// Largest and count weighted mean difference of one weight between a corridor vertex's mix
@@ -248,7 +210,7 @@ impl WaterLooks {
             palette: vec![PaletteLook::default()],
             entries: Vec::new(),
             centres: vec![[0; 4]],
-            lake: BodyLook::of(&sea),
+            lake: BodyLook::lake(),
             lake_weights: [0.0; 4],
             sea,
             error: (0, 0.0),
@@ -275,6 +237,10 @@ impl WaterLooks {
                 _ => runs.push((key, 1)),
             }
         }
+        runs.extend(
+            (0..atlas.lake_table().len())
+                .map(|id| (pack(atlas.lake_water_mix(id as u32)), LAKE_POINTS)),
+        );
         runs.sort_unstable();
         let mut points: Vec<(u32, u32)> = Vec::new();
         for (key, n) in runs {
@@ -333,11 +299,11 @@ impl WaterLooks {
             entries.push((key, entry));
         }
 
-        // One look for every lake: the area weighted mean of their weights.
+        // The area weighted mean of the lakes' weights, for the log.
         let mut lake_weights = [0.0f64; 4];
         let mut area = 0.0f64;
         for (id, lake) in atlas.lake_table().iter().enumerate() {
-            let w = weights_of(&atlas.lake_optics(id as u32));
+            let w = weights(atlas.lake_water_mix(id as u32));
             let a = f64::from(lake.area_m2.max(0.0));
             for (sum, x) in lake_weights.iter_mut().zip(w) {
                 *sum += a * f64::from(x);
@@ -346,8 +312,6 @@ impl WaterLooks {
         }
         let lake_weights = lake_weights.map(|s| if area > 0.0 { (s / area) as f32 } else { 0.0 });
         let mut sea = WaterLook::default();
-        let tuned = BodyLook::of(&sea);
-        let lake = blended(&tuned, lake_weights);
         let (now, reference) = (physical(&atlas.sea_optics()), physical(&WaterOptics::SEA));
         sea.absorption_shallow_per_m = (sea.absorption_shallow_per_m
             + now.absorption_shallow_per_m
@@ -361,7 +325,7 @@ impl WaterLooks {
             palette,
             entries,
             centres,
-            lake,
+            lake: BodyLook::lake(),
             lake_weights,
             sea,
             error: (worst, total as f64 / count.max(1) as f64),
@@ -401,7 +365,7 @@ impl WaterLooks {
         self.error
     }
 
-    /// The preset weights of the one lake look: sediment, glacial flour, tannin and algae.
+    /// The area weighted mean preset weights of the lakes: sediment, glacial flour, tannin, algae.
     pub fn lake_weights(&self) -> [f32; 4] {
         self.lake_weights
     }
@@ -450,23 +414,6 @@ mod tests {
     }
 
     #[test]
-    fn preset_weights_are_recovered_from_optics() {
-        for m in [
-            mix(0, 0, 0, 0),
-            mix(255, 0, 0, 0),
-            mix(0, 90, 0, 40),
-            mix(30, 0, 200, 0),
-            mix(200, 200, 200, 200),
-        ] {
-            let want = weights(m);
-            let got = weights_of(&m.optics());
-            for (a, b) in want.iter().zip(got) {
-                assert!((a - b).abs() < 1e-3, "{m:?}: {want:?} vs {got:?}");
-            }
-        }
-    }
-
-    #[test]
     fn the_median_cut_is_deterministic_and_bounded() {
         // A ramp of sediment along a river and a glacial patch, counts uneven.
         let mut points: Vec<(u32, u32)> = (1..=200u32)
@@ -500,7 +447,7 @@ mod tests {
         let looks = WaterLooks::clear();
         assert_eq!(looks.palette_index(mix(0, 0, 0, 0)), 0);
         assert_eq!(looks.palette_index(mix(9, 9, 9, 9)), 0);
-        assert_eq!(looks.lake, BodyLook::of(&WaterLook::default()));
+        assert_eq!(looks.lake, BodyLook::lake());
         assert_eq!(looks.sea, WaterLook::default());
         assert_eq!(looks.palette().len(), 1);
     }

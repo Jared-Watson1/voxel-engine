@@ -61,8 +61,8 @@ use crate::planet::{
 use crate::seed::splitmix64;
 use crate::{Biome, PlanetSampler};
 
-/// Cosine between a normal and the radial up over which the ground counts as level (3 degrees).
-const LEVEL_NORMAL_UP: f64 = 0.9986;
+/// Cosine between a normal and the radial up over which the ground counts as level (8 degrees).
+const LEVEL_NORMAL_UP: f64 = 0.99;
 
 /// The radial up as the high half of a vertex's word 1.
 fn level_normal_bits(up: DVec3) -> u32 {
@@ -657,7 +657,9 @@ impl PlanetSampler {
                     .any(|&(m, w)| w > 0 && RIVER_BED.has(Material(m)))
                 && self.river_bed_at(levels[fine], p);
             // Ice and salt keep their material: no border of the climate runs over them.
-            let lake_floor = self.lake_floor_material(&climate, p, altitude_m).is_some();
+            let lake_floor = self
+                .lake_floor_material(&climate, p, altitude_m, spacings_m[fine] / 16.0)
+                .is_some();
             let mut word = w2;
             if !skip_borders
                 && !lake_floor
