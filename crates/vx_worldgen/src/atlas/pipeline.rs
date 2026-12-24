@@ -398,8 +398,22 @@ fn build(
             // vertex, then stays non increasing downstream (D52, D68).
             for (river, ids) in rivers.iter_mut().zip(&river_vertices) {
                 let mut last = f32::MAX;
-                for (point, &v) in river.points.iter_mut().zip(ids) {
-                    let dh = geo.contribution[v as usize] - before[v as usize];
+                let mut above = NONE;
+                for (point, &id) in river.points.iter_mut().zip(ids) {
+                    // The end point stands for the vertex below: the sea or a lake, whose level
+                    // the stage leaves, or the river it joins, which moves with its own vertex.
+                    let v = if id == above {
+                        surface.network.receiver[id as usize]
+                    } else {
+                        id
+                    };
+                    above = id;
+                    let still = surface.sea[v as usize] || surface.lake[v as usize] != NONE;
+                    let dh = if still {
+                        0.0
+                    } else {
+                        geo.contribution[v as usize] - before[v as usize]
+                    };
                     if dh != 0.0 {
                         point.level_m = (f64::from(point.level_m) + dh) as f32;
                     }
@@ -795,6 +809,49 @@ mod tests {
             Some(&(ATLAS_VERSION, built, placeholder)),
             "the atlas output changed: bump ATLAS_VERSION and pin the new fingerprints"
         );
+    }
+
+    /// Checks that every river that ends in a lake ends at the lake's level, and returns how many
+    /// do: into open water, ice and salt.
+    fn check_river_ends(atlas: &PlanetAtlas) -> [usize; 3] {
+        let mut ends = [0usize; 3];
+        for (r, river) in atlas.rivers().iter().enumerate() {
+            let last = river.points.last().expect("a river has points");
+            let Some(id) = atlas.lake_at(last.dir) else {
+                continue;
+            };
+            let lake = &atlas.lake_table()[id as usize];
+            let off = last.level_m - lake.level_m;
+            assert!(off.abs() < 0.01, "river {r} ends {off} m off {lake:?}");
+            ends[if lake.kind == LakeType::Playa {
+                2
+            } else {
+                usize::from(atlas.lake_is_frozen(id))
+            }] += 1;
+        }
+        ends
+    }
+
+    #[test]
+    fn rivers_end_at_the_level_of_their_lake() {
+        let ends = check_river_ends(&shared().0);
+        println!("rivers into water, ice and salt: {ends:?}");
+        assert!(ends.iter().sum::<usize>() > 0);
+    }
+
+    #[test]
+    #[ignore = "two atlases at the default resolution, about 40 s"]
+    fn rivers_end_at_the_level_of_their_lake_at_full_size() {
+        let small = PlanetParams {
+            radius_km: 300.0,
+            ..PlanetParams::default()
+        };
+        for (seed, p) in [(1, PlanetParams::default()), (12, small)] {
+            let atlas = PlanetAtlas::build(seed, &p, 7, &AtlasProgress::default());
+            let ends = check_river_ends(&atlas);
+            println!("seed {seed}: rivers into water, ice and salt: {ends:?}");
+            assert!(ends[0] > 0 && ends[1] > 0);
+        }
     }
 
     /// The provinces tile the planet, several settings appear, neighbouring provinces carry
