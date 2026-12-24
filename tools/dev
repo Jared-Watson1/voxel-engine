@@ -4,7 +4,7 @@
 tools/dev check                     lint and the quick tests of the changed crates and their dependents
 tools/dev gate [--force]            everything; a pass is remembered for the exact file contents
 tools/dev lint                      fmt and both clippy forms
-tools/dev test [--crate vx_core]    every test (repeat --crate to narrow it)
+tools/dev test [--crate C] [--except C]  every test, or those of some crates
 tools/dev cargo <args>              any other cargo command, in the queue
 tools/dev bench <name> [--bin <path>] -- <game args>
                                     build release, wait for a quiet machine, run the game at 1080p
@@ -435,7 +435,15 @@ def cmd_lint(_):
 
 def cmd_test(o):
     with heavy():
-        run_tests(set(o.crate) if o.crate else None, require_gpu=bool(os.environ.get("VX_REQUIRE_GPU")))
+        crates = set(o.crate) if o.crate else None
+        if o.without:
+            known = set(workspace())
+            if set(o.without) - known:
+                raise Failed(f"no crate {', '.join(sorted(set(o.without) - known))}")
+            # A crate without tests has no executable to ask for.
+            crates = {b.parent.name for c in (crates or known) - set(o.without)
+                      for b in top().glob(f"crates/{c}/Cargo.toml")}
+        run_tests(crates, require_gpu=bool(os.environ.get("VX_REQUIRE_GPU")))
 
 
 def cmd_cargo(o):
@@ -641,6 +649,7 @@ def main():
     sub.add_parser("lint").set_defaults(run=cmd_lint)
     s = sub.add_parser("test")
     s.add_argument("--crate", action="append")
+    s.add_argument("--except", action="append", dest="without")
     s.set_defaults(run=cmd_test)
     s = sub.add_parser("cargo", add_help=False)
     s.add_argument("args", nargs=argparse.REMAINDER)

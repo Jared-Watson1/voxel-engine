@@ -211,6 +211,12 @@ class DevTest(unittest.TestCase):
     def test_an_unknown_crate_is_an_error(self):
         self.assertIn("vx_gmae", self.dev("test", "--crate", "vx_core", "--crate", "vx_gmae", code=1))
 
+    def test_a_crate_can_be_left_out(self):
+        for c in ("vx_core", "vx_game"):
+            (self.repo / "crates" / c / "Cargo.toml").touch()
+        self.assertIn("3 tests passed", self.dev("test", "--except", "vx_core"))
+        self.assertIn("vx_x", self.dev("test", "--except", "vx_x", code=1))
+
     def test_benches_of_one_name_keep_their_own_numbers(self):
         runs = [subprocess.Popen(
             [sys.executable, DEV, "bench", "walk", "--bin", str(self.bin / g), "--", "--walk-test"],

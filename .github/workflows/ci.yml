@@ -37,9 +37,7 @@ jobs:
           - part: render
             crates: --crate vx_render
           - part: rest
-            crates: >-
-              --crate vx_core --crate vx_voxel --crate vx_worldgen --crate vx_universe
-              --crate vx_physics --crate vx_tools --crate vx_game
+            crates: --except vx_render
     name: test (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
