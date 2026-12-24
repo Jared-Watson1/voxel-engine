@@ -70,7 +70,7 @@ pub struct AirParams {
     /// other way. Design default 0.05. Range [`AirParams::BALANCE_RANGE`].
     pub overcast_coolness: f64,
     /// Exposure bias under a closed cloud deck in stops, so the automatic exposure keeps a grey
-    /// day darker than a clear one. Design default -0.3. Range [`AirParams::BIAS_RANGE_EV`].
+    /// day darker than a clear one. Design default -0.15. Range [`AirParams::BIAS_RANGE_EV`].
     pub overcast_bias_ev: f64,
     /// Exposure bias in the thickest fog in stops, so fog stays bright rather than mid grey.
     /// Design default 0.2. Range [`AirParams::BIAS_RANGE_EV`].
@@ -104,7 +104,7 @@ impl Default for AirParams {
             cloud_shadow: 0.9,
             dry_warmth: 0.05,
             overcast_coolness: 0.05,
-            overcast_bias_ev: -0.3,
+            overcast_bias_ev: -0.15,
             fog_bias_ev: 0.2,
             haze_bias_ev: 1.3,
             ease_s: 20.0,

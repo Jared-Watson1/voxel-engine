@@ -151,7 +151,9 @@ const CLOUD_THICK: f32 = 0.16;
 const CLOUD_RELIEF_M: f32 = 350.0;
 // Distances over which the layer appears in front of the camera and over which it dissolves in
 // front of the terrain that pierces it.
-const CLOUD_NEAR_M: vec2<f32> = vec2<f32>(100.0, 900.0);
+const CLOUD_NEAR_M: vec2<f32> = vec2<f32>(0.0, 200.0);
+// Slope of a ray to the layer under which the layer dissolves, so its far rim meets the sky softly.
+const CLOUD_RIM: f32 = 0.06;
 const CLOUD_CONTACT_M: f32 = 400.0;
 
 // The point `p` relative to the camera in the pattern, in base periods.
@@ -238,7 +240,8 @@ fn cloud_layer(dir: vec3<f32>, limit: f32, pixel_rad: f32) -> CloudHit {
     let fine = lod + log2(CLOUD_PERIODS.w);
     n += CLOUD_WEIGHTS.w * (textureSampleLevel(cloud_pattern, cloud_sampler, q * CLOUD_PERIODS.w, max(fine, 0.0)).x - 0.5);
     let near = smoothstep(CLOUD_NEAR_M.x, CLOUD_NEAR_M.y, t);
-    out.opacity = cloud_opacity(n) * layer.z * near * clamp((limit - t) / CLOUD_CONTACT_M, 0.0, 1.0);
+    let rim = smoothstep(0.0, CLOUD_RIM, abs(c));
+    out.opacity = cloud_opacity(n) * layer.z * near * rim * clamp((limit - t) / CLOUD_CONTACT_M, 0.0, 1.0);
     if out.opacity <= 0.0 {
         return out;
     }
