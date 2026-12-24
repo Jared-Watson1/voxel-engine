@@ -3,6 +3,8 @@
 //!
 //! Positions are f64 in an explicit frame; the GPU only ever sees camera relative f32 (D4).
 
+/// The local air: visibility, valley fog, clouds and grading from the climate (D60).
+pub mod air;
 pub mod budget;
 /// World, lighting, planet, atlas, terrain and atmosphere parameters (D11) with their supported
 /// ranges.
@@ -22,6 +24,7 @@ pub mod time;
 /// File watching for shader and config hot reload.
 pub mod watch;
 
+pub use air::{Air, AirParams, AirSite, Weather};
 pub use budget::{BudgetMonitor, BudgetUse, Budgets};
 pub use config::{
     AtlasParams, AtmosphereParams, CHUNK_SIZE, ConfigError, FloraParams, LightingParams,

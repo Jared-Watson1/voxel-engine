@@ -14,8 +14,8 @@
 // centre relative to the camera (D4). Every LUT is radiance or irradiance per unit of its light's
 // illuminance above the atmosphere; the lookups at the end of the file apply the illuminance.
 //
-// The lighting module is this file followed by `shadow_sample.wgsl`, `ao_sample.wgsl`,
-// `night.wgsl`, `water.wgsl` and `lighting.wgsl` (`crates/vx_render/src/lighting.rs`), so the
+// The lighting module is this file followed by `shadow_sample.wgsl`, `air.wgsl`,
+// `ao_sample.wgsl`, `night.wgsl`, `water.wgsl` and `lighting.wgsl` (`crates/vx_render/src/lighting.rs`), so the
 // structs, bindings of group 0 and the LUT parameterisations below are shared by both modules and
 // cannot drift apart. Layouts match `AtmosphereUniform`, `ViewUniform`, `SkySh` and
 // `AtmosphereFrame` in `crates/vx_render/src/atmosphere.rs` and `Exposure` in
@@ -78,6 +78,16 @@ struct Exposure {
 // from the sky view LUT each frame (D39).
 struct SkySh {
     coefficients: array<vec4<f32>, 9>,
+    // rgb: radiance of the height fog from the light scattered around in it (D60, `light_fog`).
+    // w: unused.
+    fog_light: vec4<f32>,
+    // rgb: factor of the fog's forward lobe about the light. w: 1 when that is the second light.
+    fog_beam: vec4<f32>,
+    // rgb: illuminance of that light at the cloud layer. w: the sine of its elevation there,
+    // softened so that a light at the horizon still reaches the sides of the clouds.
+    cloud_light: vec4<f32>,
+    // rgb: irradiance of the sky over the cloud layer. w: unused.
+    cloud_sky: vec4<f32>,
 };
 
 // Per frame terms of the atmosphere beyond `View` (D43, D44), mirrored by `AtmosphereFrame` in
@@ -94,6 +104,18 @@ struct AtmosphereFrame {
     // rgb: the night sky's radiance per unit sun illuminance (`AtmosphereParams::night_radiance`,
     // D41, D44): the night floor of the sky, the terrain and the water. w: unused.
     night_radiance: vec4<f32>,
+    // The height fog (D60). x: extinction per metre at its bottom, 0 without fog. y: inverse of the
+    // height over which it thins by a factor e. z: height of the camera above its bottom. w:
+    // distance up to which a ray through it counts as straight (`fog_depth` in air.wgsl).
+    fog: vec4<f32>,
+    // The cloud layer (D60). x: its radius. y: the noise value its clouds begin at. z: its opacity,
+    // 0 without a layer. w: pattern periods per metre.
+    cloud: vec4<f32>,
+    // xyz: the camera in the pattern, in periods. w: share of the direct light a thick cloud blocks.
+    cloud_origin: vec4<f32>,
+    // x, y: cosine and sine of the pattern's turn about the planet's axis. z: how closed the deck
+    // is, 0 to 1. w: share of the direct light blocked everywhere when no layer is drawn.
+    cloud_wind: vec4<f32>,
 };
 
 const PI: f32 = 3.14159265358979;
@@ -288,6 +310,52 @@ fn multi_scattering(r: f32, mu_sun: f32) -> vec3<f32> {
     return textureSampleLevel(multi_scattering_lut, lut_sampler, multi_scattering_uv(r, mu_sun), 0.0).rgb;
 }
 
+// Whether the pipeline knows fog and closed decks. Air without either is drawn by pipelines that
+// leave their code out: in every step of a march its size alone slows each pixel.
+override WEATHER: bool = true;
+
+// Half the depth of the cloud layer, over which the light turns from that above to that below it.
+const DECK_HALF_M: f32 = 120.0;
+// Share of the light falling on a closed deck that leaves it downwards.
+const DECK_TRANSMISSION: f32 = 0.32;
+// Mean radiance around a point in the air under a deck as a share of the deck's: about half the
+// directions are ground.
+const DECK_AIR: f32 = 0.5;
+
+// How much of the sky over radius `r` a closed cloud deck hides, 0 to 1 (D60).
+fn deck_over(r: f32) -> f32 {
+    let overcast = atmosphere_frame.cloud_wind.z;
+    if !WEATHER || overcast <= 0.0 {
+        return 0.0;
+    }
+    return overcast * (1.0 - smoothstep(-DECK_HALF_M, DECK_HALF_M, r - atmosphere_frame.cloud.x));
+}
+
+// The sine of a light's elevation on clouds, whose sides catch a light at the horizon.
+fn cloud_slope(mu: f32) -> f32 {
+    return 0.5 * (mu + sqrt(mu * mu + 0.02));
+}
+
+// Irradiance of the sky over the cloud layer per unit illuminance of a light of zenith cosine `mu`.
+fn sky_over_deck(mu: f32) -> vec3<f32> {
+    return 2.0 * PI * multi_scattering(atmosphere_frame.cloud.x, mu);
+}
+
+// Irradiance on the ground under a closed deck per unit illuminance of a light of zenith cosine
+// `mu` over it.
+fn deck_irradiance(mu: f32) -> vec3<f32> {
+    let r = atmosphere_frame.cloud.x;
+    let direct = transmittance_to_top(r, mu) * planet_shadow(r, mu) * cloud_slope(mu);
+    return DECK_TRANSMISSION * (direct + sky_over_deck(mu));
+}
+
+// Radiance of the underside of a deck that gives the ground the irradiance `e`, seen at zenith
+// cosine `c`: three times as bright overhead as at the horizon (the CIE overcast sky, Moon and
+// Spencer 1942).
+fn deck_radiance(e: vec3<f32>, c: f32) -> vec3<f32> {
+    return e * (3.0 / (7.0 * PI) * (1.0 + 2.0 * max(c, 0.0)));
+}
+
 struct ScatteringResult {
     // In-scattered radiance per unit sun illuminance.
     luminance: vec3<f32>,
@@ -321,7 +389,13 @@ fn scatter_segment(
     if with_multi_scattering {
         ms = multi_scattering(r, mu_sun) * medium.scattering;
     }
-    let s = sun_transmittance * phase_scattering + ms;
+    var s = sun_transmittance * phase_scattering + ms;
+    if with_multi_scattering {
+        let deck = deck_over(r);
+        if deck > 0.0 {
+            s = mix(s, DECK_AIR / PI * deck_irradiance(mu_sun) * medium.scattering, deck);
+        }
+    }
     let ext = max(medium.extinction, vec3<f32>(1.0e-12));
     var segment: ScatteringResult;
     segment.luminance = (s - s * sample_transmittance) / ext;
@@ -624,7 +698,12 @@ fn sky_view_texel(id: vec2<u32>, light: vec3<f32>) {
     let steps = mix(SKY_VIEW_MIN_STEPS, SKY_VIEW_MAX_STEPS, clamp(length_m / atmosphere.radii.w, 0.0, 1.0));
     // From outside the atmosphere the densest air is mid ray, so the steps are uniform.
     let result = integrate_scattering(origin, dir, sun, 1.0e30, floor(steps), entry == 0.0, false, true, false, bottom_radius());
-    textureStore(sky_view_out, id, vec4<f32>(result.luminance, 1.0));
+    var luminance = result.luminance;
+    let deck = deck_over(view_height);
+    if deck > 0.0 && t_ground <= 0.0 {
+        luminance = mix(luminance, deck_radiance(deck_irradiance(mu_sun), dir.z), deck);
+    }
+    textureStore(sky_view_out, id, vec4<f32>(luminance, 1.0));
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -933,13 +1012,18 @@ fn integrate_scattering_pair(
         let sample_transmittance = exp(-medium.extinction * dt);
         let ext = max(medium.extinction, vec3<f32>(1.0e-12));
         let mu_sun = dot(sun, up);
-        let s_sun = transmittance_to_top(r, mu_sun) * planet_shadow(r, mu_sun)
+        var s_sun = transmittance_to_top(r, mu_sun) * planet_shadow(r, mu_sun)
             * (medium.rayleigh * phase_r_sun + medium.mie * phase_m_sun)
             + multi_scattering(r, mu_sun) * medium.scattering;
         let mu_second = dot(second, up);
-        let s_second = transmittance_to_top(r, mu_second) * planet_shadow(r, mu_second)
+        var s_second = transmittance_to_top(r, mu_second) * planet_shadow(r, mu_second)
             * (medium.rayleigh * phase_r_second + medium.mie * phase_m_second)
             + multi_scattering(r, mu_second) * medium.scattering;
+        let deck = deck_over(r);
+        if deck > 0.0 {
+            s_sun = mix(s_sun, DECK_AIR / PI * deck_irradiance(mu_sun) * medium.scattering, deck);
+            s_second = mix(s_second, DECK_AIR / PI * deck_irradiance(mu_second) * medium.scattering, deck);
+        }
         result.sun += throughput * ((s_sun - s_sun * sample_transmittance) / ext);
         result.second += throughput * ((s_second - s_second * sample_transmittance) / ext);
         throughput *= sample_transmittance;
@@ -1237,6 +1321,60 @@ fn project_sky_sh_rows(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     }
 }
 
+// Light on the height fog at the camera, the same for every pixel of the frame (D60).
+struct FogLight {
+    light: vec4<f32>,
+    beam: vec4<f32>,
+};
+
+// Share of the light the fog scatters into its forward lobe; the rest leaves evenly.
+const FOG_FORWARD: f32 = 0.5;
+// Share of the fog's extinction that weakens the light on its way down: the forward lobe carries
+// most of the rest along (the delta scaling of Joseph et al. 1976, `1 - g^2` at g 0.75).
+const FOG_BEAM_LOSS: f32 = 0.44;
+// Share of the light around the fog in its even radiance: over the half of a single scattering, for
+// the light goes on between its droplets, which absorb next to none.
+const FOG_AROUND: f32 = 0.8;
+// The lowest sine of the light's elevation the way down through the fog is measured at.
+const FOG_MIN_SLOPE: f32 = 0.1;
+
+fn luminance_of(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// The fog's light for a camera at radius `r` under unit `up`, `sky` the irradiance of the sky on
+// the horizontal: the sky and the ground it lights surround the fog, and the light's beam scatters evenly and into the forward lobe.
+fn light_fog(up: vec3<f32>, r: f32, sky: vec3<f32>) -> FogLight {
+    let mu_sun = dot(up, frame.sun_direction.xyz);
+    let mu_second = dot(up, atmosphere_frame.second_light.xyz);
+    let sun = frame.sun_illuminance.rgb * transmittance_to_top(r, mu_sun) * planet_shadow(r, mu_sun);
+    let second = atmosphere_frame.second_illuminance.rgb * second_light_weight() * transmittance_to_top(r, mu_second) * planet_shadow(r, mu_second);
+    let by_second = luminance_of(second) > luminance_of(sun);
+    let mu = max(select(mu_sun, mu_second, by_second), 0.0);
+    let fog = atmosphere_frame.fog;
+    let above = fog.x * exp(-max(fog.z, 0.0) * fog.y) / max(fog.y, 1.0e-6);
+    let beam = select(sun, second, by_second) * (1.0 - deck_over(r)) * exp(-FOG_BEAM_LOSS * above / max(mu, FOG_MIN_SLOPE));
+    var out: FogLight;
+    let around = FOG_AROUND / PI * (sky + atmosphere.ground.rgb * (sky + beam * mu));
+    out.light = vec4<f32>(around + beam * ((1.0 - FOG_FORWARD) / (4.0 * PI)) + atmosphere_frame.night_radiance.rgb, 0.0);
+    out.beam = vec4<f32>(beam * FOG_FORWARD, select(0.0, 1.0, by_second));
+    return out;
+}
+
+// Writes the light on the cloud layer over a camera under unit `up`.
+fn light_clouds(up: vec3<f32>, by_second: bool) {
+    let r = atmosphere_frame.cloud.x;
+    let sun = frame.sun_illuminance.rgb;
+    let second = atmosphere_frame.second_illuminance.rgb * second_light_weight();
+    let mu_sun = dot(up, frame.sun_direction.xyz);
+    let mu_second = dot(up, atmosphere_frame.second_light.xyz);
+    let mu = select(mu_sun, mu_second, by_second);
+    let light = select(sun, second, by_second) * transmittance_to_top(r, mu) * planet_shadow(r, mu);
+    let sky = sun * sky_over_deck(mu_sun) + second * sky_over_deck(mu_second) + PI * atmosphere_frame.night_radiance.rgb;
+    sky_sh_out.cloud_light = vec4<f32>(light, cloud_slope(mu));
+    sky_sh_out.cloud_sky = vec4<f32>(sky, 0.0);
+}
+
 // Second dispatch: one thread per coefficient sums the rows and applies the clamped cosine's
 // band factors.
 @compute @workgroup_size(16, 1, 1)
@@ -1267,5 +1405,10 @@ fn project_sky_sh(@builtin(local_invocation_index) index: u32) {
         sky_sh_out.coefficients[1].w = horizontal.y;
         sky_sh_out.coefficients[2].w = horizontal.z;
         sky_sh_out.coefficients[3].w = 1.0;
+        let r = length(camera);
+        let fog = light_fog(camera / r, r, horizontal);
+        sky_sh_out.fog_light = fog.light;
+        sky_sh_out.fog_beam = fog.beam;
+        light_clouds(camera / r, fog.beam.w > 0.5);
     }
 }

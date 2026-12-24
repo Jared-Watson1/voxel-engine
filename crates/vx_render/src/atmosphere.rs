@@ -27,9 +27,9 @@ use glam::Vec3;
 use vx_core::AtmosphereParams;
 use wgpu::util::DeviceExt;
 
-use crate::FrameInput;
 use crate::post::{Exposure, uniform_entry};
 use crate::timing::GpuTimer;
+use crate::{AirView, FrameInput};
 
 pub(crate) const ATMOSPHERE_WGSL: &str = include_str!("../../../assets/shaders/atmosphere.wgsl");
 
@@ -93,12 +93,25 @@ pub(crate) struct AtmosphereFrame {
     /// airglow along the ray), the terrain and the water, which the exposure adapts to at night.
     /// w: unused.
     pub night_radiance: [f32; 4],
+    /// The height fog (D60). x: extinction per metre at its bottom, 0 without fog. y: inverse of
+    /// the height over which it thins by a factor e. z: height of the camera above its bottom in
+    /// metres. w: distance up to which a ray through it counts as straight.
+    pub fog: [f32; 4],
+    /// The cloud layer (D60). x: its radius. y: the noise value its clouds begin at. z: its
+    /// opacity, 0 without a layer. w: pattern periods per metre.
+    pub cloud: [f32; 4],
+    /// xyz: the camera in the pattern in periods. w: share of the direct light a thick cloud
+    /// blocks.
+    pub cloud_origin: [f32; 4],
+    /// x, y: cosine and sine of the pattern's turn. z: how closed the deck is. w: share of the
+    /// direct light blocked everywhere when no layer is drawn.
+    pub cloud_wind: [f32; 4],
 }
 
-const _: () = assert!(size_of::<AtmosphereFrame>() == 48);
+const _: () = assert!(size_of::<AtmosphereFrame>() == 112);
 
 impl AtmosphereFrame {
-    pub(crate) fn new(frame: &FrameInput, params: &AtmosphereParams) -> Self {
+    pub(crate) fn new(frame: &FrameInput, params: &AtmosphereParams, air: &AirView) -> Self {
         let [nr, ng, nb] = params.night_radiance.map(|x| x as f32);
         let (second_light, second_illuminance) = match frame.moon {
             Some(moon) if moon.light_blend > 0.0 => {
@@ -112,10 +125,15 @@ impl AtmosphereFrame {
             }
             _ => ([0.0, 1.0, 0.0, 0.0], [0.0; 4]),
         };
+        let [cloud, cloud_origin, cloud_wind] = air.cloud_uniform(f64::from(frame.planet.radius_m));
         Self {
             second_light,
             second_illuminance,
             night_radiance: [nr, ng, nb, 0.0],
+            fog: air.fog_uniform(f64::from(frame.planet.centre_m.length())),
+            cloud,
+            cloud_origin,
+            cloud_wind,
         }
     }
 }
@@ -165,11 +183,19 @@ const _: () = assert!(std::mem::offset_of!(ViewUniform, celestial) == 176);
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct SkySh {
-    /// rgb per coefficient, w unused.
+    /// rgb per coefficient; w as `project_sky_sh` documents it.
     pub coefficients: [[f32; 4]; 9],
+    /// rgb: radiance of the height fog from the light scattered around in it (D60). w: unused.
+    pub fog_light: [f32; 4],
+    /// rgb: factor of the fog's forward lobe about the light. w: 1 when that light is the second.
+    pub fog_beam: [f32; 4],
+    /// rgb: illuminance of that light at the cloud layer. w: the softened sine of its elevation.
+    pub cloud_light: [f32; 4],
+    /// rgb: irradiance of the sky over the cloud layer. w: unused.
+    pub cloud_sky: [f32; 4],
 }
 
-const _: () = assert!(size_of::<SkySh>() == 144);
+const _: () = assert!(size_of::<SkySh>() == 208);
 
 impl ViewUniform {
     /// The view of `frame` on a `width` x `height` target, the sky ambient scaled by
@@ -223,6 +249,50 @@ fn froxel_angle_rad(view_proj: glam::Mat4) -> f32 {
     2.0 * (1.0 / focal).atan() / AERIAL_SIZE as f32
 }
 
+/// Single scattering albedo of the haze of a planet without aerosols of its own.
+const HAZE_ALBEDO: f64 = 0.9;
+/// Change of the aerosols' extinction, as a share of it, after which the static LUTs follow a
+/// drifting haze (D60). The optical depth along any ray changes by at most this share, so the
+/// transmittance steps by well under one step of an 8 bit display.
+const HAZE_STEP: f64 = 0.006;
+/// Depth of the mixed layer a thick haze fills, whatever the planet's own aerosols do, and its
+/// largest share of the atmosphere on a small planet.
+const HAZE_HEIGHT_M: f64 = 800.0;
+const HAZE_HEIGHT_FRACTION: f64 = 0.04;
+/// Asymmetry of the light scattered by a thick haze: it is scattered more than once on its way, so
+/// it whitens the whole sky and not only the surroundings of the sun.
+const HAZE_ASYMMETRY: f64 = 0.55;
+
+/// Share of the haze in all aerosols, and the scale height of both together, for `haze_per_m` of
+/// extinction added at the mean radius of a planet of `radius_m`.
+fn haze_layer(haze_per_m: f64, params: &AtmosphereParams, radius_m: f64) -> (f64, f64) {
+    let height = params.top_m(radius_m);
+    let own_height = params.mie_scale_height_fraction * height;
+    let (scattering, absorption) = params.mie_per_m(radius_m);
+    let share = haze_per_m / (haze_per_m + scattering + absorption).max(f64::MIN_POSITIVE);
+    let haze_height = HAZE_HEIGHT_M
+        .min(HAZE_HEIGHT_FRACTION * height)
+        .max(own_height);
+    (share, own_height + (haze_height - own_height) * share)
+}
+
+/// The haze at the mean radius that has the extinction `per_m` on ground `ground_m` above it, by
+/// the scale height of its layer; ground over `max_heights` of them looks down on the haze.
+pub(crate) fn haze_at_datum(
+    per_m: f64,
+    ground_m: f64,
+    max_heights: f64,
+    params: &AtmosphereParams,
+    radius_m: f64,
+) -> f64 {
+    let mut haze = per_m;
+    for _ in 0..12 {
+        let (_, height) = haze_layer(haze, params, radius_m);
+        haze = per_m * (ground_m / height).clamp(0.0, max_heights).exp();
+    }
+    haze
+}
+
 /// Per metre coefficients and radii derived from [`AtmosphereParams`] and the planet radius, in
 /// f64. The single derivation behind the uniform and the CPU reference of the transmittance.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -260,6 +330,31 @@ impl Coefficients {
             ozone_half_width_m: 0.5 * params.ozone_width_fraction * height,
             ground_albedo: params.ground_albedo,
         }
+    }
+
+    /// These coefficients with `haze_per_m` of extinction at the mean radius added to the aerosols
+    /// (D60), scattered and absorbed in the planet's own proportions and tinted as its own; a
+    /// planet without aerosols takes [`HAZE_ALBEDO`]. 0 changes nothing.
+    pub(crate) fn with_haze(mut self, haze_per_m: f64, params: &AtmosphereParams) -> Self {
+        if haze_per_m <= 0.0 {
+            return self;
+        }
+        let (scattering, absorption) = params.mie_per_m(self.bottom_m);
+        let own = scattering + absorption;
+        let albedo = if own > 0.0 {
+            scattering / own
+        } else {
+            HAZE_ALBEDO
+        };
+        for c in 0..3 {
+            let added = haze_per_m * params.mie_tint[c];
+            self.mie_scattering_per_m[c] += added * albedo;
+            self.mie_absorption_per_m[c] += added * (1.0 - albedo);
+        }
+        let (share, height) = haze_layer(haze_per_m, params, self.bottom_m);
+        self.inv_mie_height_per_m = 1.0 / height;
+        self.mie_asymmetry += (HAZE_ASYMMETRY.min(self.mie_asymmetry) - self.mie_asymmetry) * share;
+        self
     }
 
     /// Longest segment inside the atmosphere that misses the ground: the chord through the top
@@ -463,6 +558,10 @@ pub(crate) struct AtmospherePass {
     /// Set by [`AtmospherePass::set_params`]; a frame whose planet radius differs is then logged.
     explicit_radius: bool,
     warned_radius: bool,
+    /// The local air of the frame (D60), and the haze the uniform and the static LUTs were last
+    /// built with.
+    air: AirView,
+    drawn_haze_per_m: f64,
     /// Static LUTs still to recompute after a parameter change.
     dirty: StaticLuts,
     atmosphere_uniform: wgpu::Buffer,
@@ -485,7 +584,8 @@ pub(crate) struct AtmospherePass {
     out_sky_view_second: wgpu::BindGroup,
     out_aerial_second: wgpu::BindGroup,
     out_sky_sh: wgpu::BindGroup,
-    pipelines: LutPipelines,
+    /// Without fog and overcast, and with them (`WEATHER` in the shader).
+    pipelines: [LutPipelines; 2],
     /// [`SkySh`] for the lighting's group 2 binding 6.
     sky_sh: wgpu::Buffer,
     /// The frame's [`AtmosphereFrame`], as written by [`AtmospherePass::prepare_frame`].
@@ -728,54 +828,58 @@ fn layouts(device: &wgpu::Device) -> Layouts {
     }
 }
 
-/// Builds the LUT and sky SH pipelines from one atmosphere.wgsl source inside a validation scope.
+/// Builds the LUT and sky SH pipelines from one atmosphere.wgsl source inside a validation scope,
+/// without the fog and the closed deck and with them.
 fn lut_pipelines(
     device: &wgpu::Device,
     layouts: &Layouts,
     source: &str,
-) -> Result<LutPipelines, String> {
+) -> Result<[LutPipelines; 2], String> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("atmosphere.wgsl"),
         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
     });
-    let build_with = |label, layout, entry, zero_initialize_workgroup_memory| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            module: &module,
-            entry_point: Some(entry),
-            compilation_options: wgpu::PipelineCompilationOptions {
-                zero_initialize_workgroup_memory,
-                ..Default::default()
-            },
-            cache: None,
-        })
-    };
-    let build = |label, layout, entry| build_with(label, layout, entry, true);
-    let pipelines = LutPipelines {
-        transmittance: build("transmittance lut", &layouts.transmittance, "transmittance"),
-        multi_scattering: build(
-            "multiple scattering lut",
-            &layouts.multi_scattering,
-            "multiple_scattering",
-        ),
-        sky_view: build("sky view lut", &layouts.sky_view, "sky_view"),
-        aerial: build(
-            "aerial perspective lut",
-            &layouts.aerial,
-            "aerial_perspective",
-        ),
-        sky_view_second: build(SKY_VIEW_SECOND_PASS, &layouts.sky_view, "sky_view_second"),
-        aerial_second: build(
-            AERIAL_SECOND_PASS,
-            &layouts.aerial,
-            "aerial_perspective_second",
-        ),
-        // Without the zero initialisation of workgroup memory (see `sh_row` in the shader).
-        sky_sh_rows: build_with("sky sh rows", &layouts.sky_sh, "project_sky_sh_rows", false),
-        sky_sh: build("sky sh", &layouts.sky_sh, "project_sky_sh"),
-    };
+    let pipelines = [0.0, 1.0].map(|weather| {
+        let constants = [("WEATHER", weather)];
+        let build_with = |label, layout, entry, zero_initialize_workgroup_memory| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    zero_initialize_workgroup_memory,
+                },
+                cache: None,
+            })
+        };
+        let build = |label, layout, entry| build_with(label, layout, entry, true);
+        LutPipelines {
+            transmittance: build("transmittance lut", &layouts.transmittance, "transmittance"),
+            multi_scattering: build(
+                "multiple scattering lut",
+                &layouts.multi_scattering,
+                "multiple_scattering",
+            ),
+            sky_view: build("sky view lut", &layouts.sky_view, "sky_view"),
+            aerial: build(
+                "aerial perspective lut",
+                &layouts.aerial,
+                "aerial_perspective",
+            ),
+            sky_view_second: build(SKY_VIEW_SECOND_PASS, &layouts.sky_view, "sky_view_second"),
+            aerial_second: build(
+                AERIAL_SECOND_PASS,
+                &layouts.aerial,
+                "aerial_perspective_second",
+            ),
+            // Without the zero initialisation of workgroup memory (see `sh_row` in the shader).
+            sky_sh_rows: build_with("sky sh rows", &layouts.sky_sh, "project_sky_sh_rows", false),
+            sky_sh: build("sky sh", &layouts.sky_sh, "project_sky_sh"),
+        }
+    });
     match pollster::block_on(scope.pop()) {
         None => Ok(pipelines),
         Some(error) => Err(error.to_string()),
@@ -896,9 +1000,7 @@ impl AtmospherePass {
             .expect("the built in atmosphere shader must compile");
         let sky_sh = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sky sh"),
-            contents: bytemuck::bytes_of(&SkySh {
-                coefficients: [[0.0; 4]; 9],
-            }),
+            contents: bytemuck::bytes_of(&SkySh::zeroed()),
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -933,6 +1035,8 @@ impl AtmospherePass {
             radius_m: 10_000.0,
             explicit_radius: false,
             warned_radius: false,
+            air: AirView::default(),
+            drawn_haze_per_m: 0.0,
             dirty: StaticLuts::Both,
             atmosphere_uniform,
             view_uniform,
@@ -1008,6 +1112,21 @@ impl AtmospherePass {
 
     pub(crate) fn coefficients(&self) -> Coefficients {
         Coefficients::new(&self.params, self.radius_m)
+            .with_haze(self.drawn_haze_per_m, &self.params)
+    }
+
+    /// Takes the local air of the next frames (D60).
+    pub(crate) fn set_air(&mut self, air: &AirView) {
+        self.air = *air;
+    }
+
+    /// Whether the haze has drifted [`HAZE_STEP`] away from the one drawn. Clear air is always
+    /// drawn exactly.
+    fn haze_moved(&self) -> bool {
+        let (scattering, absorption) = self.params.mie_per_m(self.radius_m);
+        let moved = (self.air.haze_per_m - self.drawn_haze_per_m).abs();
+        moved > HAZE_STEP * (scattering + absorption + self.drawn_haze_per_m)
+            || (self.air.haze_per_m == 0.0 && moved > 0.0)
     }
 
     /// Writes the frame's uniforms. The frame's planet radius is the atmosphere's ground: when it
@@ -1034,13 +1153,18 @@ impl AtmospherePass {
             self.radius_m = frame_radius_m;
             self.dirty = StaticLuts::Both;
         }
+        // One rebuild takes two frames; a haze that drifts on during it waits for the next.
+        if self.dirty == StaticLuts::Current && self.haze_moved() {
+            self.dirty = StaticLuts::Both;
+        }
         if self.dirty == StaticLuts::Both {
+            self.drawn_haze_per_m = self.air.haze_per_m;
             let uniform = self.coefficients().uniform();
             queue.write_buffer(&self.atmosphere_uniform, 0, bytemuck::bytes_of(&uniform));
         }
         let view = ViewUniform::new(frame, width, height, self.params.sky_ambient_scale as f32);
         queue.write_buffer(&self.view_uniform, 0, bytemuck::bytes_of(&view));
-        let sky_frame = AtmosphereFrame::new(frame, &self.params);
+        let sky_frame = AtmosphereFrame::new(frame, &self.params, &self.air);
         queue.write_buffer(
             &self.shared_inputs.sky_frame,
             0,
@@ -1060,7 +1184,7 @@ impl AtmospherePass {
                 label: Some("transmittance lut"),
                 timestamp_writes: timer.compute_writes("transmittance lut"),
             });
-            pass.set_pipeline(&self.pipelines.transmittance);
+            pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].transmittance);
             pass.set_bind_group(0, &self.shared.transmittance, &[]);
             pass.set_bind_group(1, &self.out_transmittance, &[]);
             pass.dispatch_workgroups(groups(tw, 8), groups(th, 8), 1);
@@ -1071,7 +1195,9 @@ impl AtmospherePass {
                 label: Some("multiple scattering lut"),
                 timestamp_writes: timer.compute_writes("multiple scattering lut"),
             });
-            pass.set_pipeline(&self.pipelines.multi_scattering);
+            pass.set_pipeline(
+                &self.pipelines[usize::from(self.air.has_weather())].multi_scattering,
+            );
             pass.set_bind_group(0, &self.shared.multi_scattering, &[]);
             pass.set_bind_group(1, &self.out_multi_scattering, &[]);
             pass.dispatch_workgroups(MULTI_SCATTERING_SIZE, MULTI_SCATTERING_SIZE, 1);
@@ -1084,7 +1210,7 @@ impl AtmospherePass {
             label: Some("sky view lut"),
             timestamp_writes: timer.compute_writes("sky view lut"),
         });
-        pass.set_pipeline(&self.pipelines.sky_view);
+        pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].sky_view);
         pass.set_bind_group(0, &self.shared.full[0], &[]);
         pass.set_bind_group(1, &self.out_sky_view, &[]);
         pass.dispatch_workgroups(groups(sw, 8), groups(sh, 8), 1);
@@ -1094,7 +1220,7 @@ impl AtmospherePass {
             label: Some("aerial perspective lut"),
             timestamp_writes: timer.compute_writes("aerial perspective lut"),
         });
-        pass.set_pipeline(&self.pipelines.aerial);
+        pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].aerial);
         pass.set_bind_group(0, &self.shared.full[0], &[]);
         pass.set_bind_group(1, &self.out_aerial, &[]);
         pass.dispatch_workgroups(groups(AERIAL_SIZE, 8), groups(AERIAL_SIZE, 8), 1);
@@ -1106,7 +1232,7 @@ impl AtmospherePass {
                 label: Some(SKY_VIEW_SECOND_PASS),
                 timestamp_writes: timer.compute_writes(SKY_VIEW_SECOND_PASS),
             });
-            pass.set_pipeline(&self.pipelines.sky_view_second);
+            pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].sky_view_second);
             pass.set_bind_group(0, &self.shared.second_light, &[]);
             pass.set_bind_group(1, &self.out_sky_view_second, &[]);
             pass.dispatch_workgroups(groups(sw, 8), groups(sh, 8), 1);
@@ -1116,7 +1242,7 @@ impl AtmospherePass {
                 label: Some(AERIAL_SECOND_PASS),
                 timestamp_writes: timer.compute_writes(AERIAL_SECOND_PASS),
             });
-            pass.set_pipeline(&self.pipelines.aerial_second);
+            pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].aerial_second);
             pass.set_bind_group(0, &self.shared.second_light, &[]);
             pass.set_bind_group(1, &self.out_aerial_second, &[]);
             pass.dispatch_workgroups(groups(AERIAL_SIZE, 8), groups(AERIAL_SIZE, 8), 1);
@@ -1147,9 +1273,9 @@ impl AtmospherePass {
         pass.set_bind_group(1, &self.out_sky_sh, &[]);
         // One workgroup per LUT row, then one for the total; wgpu orders the second dispatch's
         // reads after the first's writes.
-        pass.set_pipeline(&self.pipelines.sky_sh_rows);
+        pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].sky_sh_rows);
         pass.dispatch_workgroups(SKY_VIEW_SIZE[1], 1, 1);
-        pass.set_pipeline(&self.pipelines.sky_sh);
+        pass.set_pipeline(&self.pipelines[usize::from(self.air.has_weather())].sky_sh);
         pass.dispatch_workgroups(1, 1, 1);
     }
 
@@ -1171,7 +1297,7 @@ impl AtmospherePass {
 mod ring_tests;
 
 #[cfg(test)]
-mod lookup_tests;
+pub(crate) mod lookup_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1242,7 +1368,17 @@ pub(crate) mod tests {
             );
             let (size, offsets) = wgsl_struct_layout(source, "SkySh");
             assert_eq!(size as usize, size_of::<SkySh>());
-            assert_eq!(offsets, [std::mem::offset_of!(SkySh, coefficients) as u32]);
+            assert_eq!(
+                offsets,
+                [
+                    std::mem::offset_of!(SkySh, coefficients),
+                    std::mem::offset_of!(SkySh, fog_light),
+                    std::mem::offset_of!(SkySh, fog_beam),
+                    std::mem::offset_of!(SkySh, cloud_light),
+                    std::mem::offset_of!(SkySh, cloud_sky),
+                ]
+                .map(|o| o as u32)
+            );
             let (size, offsets) = wgsl_struct_layout(source, "AtmosphereFrame");
             assert_eq!(size as usize, size_of::<AtmosphereFrame>());
             assert_eq!(
@@ -1251,6 +1387,10 @@ pub(crate) mod tests {
                     std::mem::offset_of!(AtmosphereFrame, second_light),
                     std::mem::offset_of!(AtmosphereFrame, second_illuminance),
                     std::mem::offset_of!(AtmosphereFrame, night_radiance),
+                    std::mem::offset_of!(AtmosphereFrame, fog),
+                    std::mem::offset_of!(AtmosphereFrame, cloud),
+                    std::mem::offset_of!(AtmosphereFrame, cloud_origin),
+                    std::mem::offset_of!(AtmosphereFrame, cloud_wind),
                 ]
                 .map(|o| o as u32)
             );
@@ -1544,6 +1684,129 @@ pub(crate) mod tests {
             pass.encode_luts(&mut encoder, &mut timer);
             pass.encode_sky_sh(&mut encoder, &mut timer);
             queue.submit([encoder.finish()]);
+        }
+    }
+
+    /// The haze adds its extinction to the aerosols' in their own proportions, whatever they are.
+    #[test]
+    fn haze_joins_the_planets_own_aerosols() {
+        let haze = 3.0e-4;
+        for (params, albedo) in [
+            (AtmosphereParams::default(), 0.02 / 0.022),
+            (
+                AtmosphereParams {
+                    mie_scattering_optical_depth: 0.0,
+                    mie_absorption_optical_depth: 0.0,
+                    mie_tint: [1.0, 0.5, 0.25],
+                    ..Default::default()
+                },
+                HAZE_ALBEDO,
+            ),
+        ] {
+            let clear = Coefficients::new(&params, 600_000.0);
+            assert_eq!(clear.with_haze(0.0, &params), clear);
+            let hazy = clear.with_haze(haze, &params);
+            for c in 0..3 {
+                let added =
+                    hazy.extinction_per_m(600_000.0)[c] - clear.extinction_per_m(600_000.0)[c];
+                let want = haze * params.mie_tint[c];
+                assert!((added / want - 1.0).abs() < 1.0e-9);
+                let scattered = hazy.mie_scattering_per_m[c] - clear.mie_scattering_per_m[c];
+                assert!((scattered / want / albedo - 1.0).abs() < 1.0e-9);
+            }
+        }
+    }
+
+    /// A haze thickening from clear to dense over a minute rebuilds the static LUTs in a small
+    /// share of the frames, never lags by more than two steps, and settles on clear exactly.
+    #[test]
+    fn drifting_haze_rebuilds_the_static_luts_at_a_cadence() {
+        let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+            eprintln!("no GPU adapter available, skipping the haze cadence");
+            return;
+        };
+        let radius_m = 600_000.0_f32;
+        let mut pass = AtmospherePass::new(&device, &queue);
+        pass.set_params(&AtmosphereParams::default(), f64::from(radius_m));
+        let frame = frame_input(radius_m, 2.0, Vec3::Y, Vec3::X, 64, 64);
+        let mut timer = GpuTimer::new(&device, &queue);
+        let mut step = |pass: &mut AtmospherePass, haze_per_m: f64| {
+            pass.set_air(&AirView {
+                haze_per_m,
+                ..Default::default()
+            });
+            pass.prepare_frame(&queue, &frame, 64, 64);
+            let rebuilt = pass.dirty == StaticLuts::Both;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            pass.encode_luts(&mut encoder, &mut timer);
+            queue.submit([encoder.finish()]);
+            rebuilt
+        };
+        for _ in 0..4 {
+            step(&mut pass, 0.0);
+        }
+        let own = 0.022 / 720.0;
+        let dense = 8.8e-4;
+        let frames = 3600;
+        let mut rebuilds = 0;
+        for i in 1..=frames {
+            // The visibility eases on a logarithmic scale.
+            let haze = own * ((dense / own + 1.0f64).powf(f64::from(i) / f64::from(frames)) - 1.0);
+            rebuilds += u32::from(step(&mut pass, haze));
+            let lag = (haze - pass.drawn_haze_per_m).abs() / (own + haze);
+            assert!(lag < 2.0 * HAZE_STEP, "{lag} at {i}");
+        }
+        assert!((200..800).contains(&rebuilds), "{rebuilds} rebuilds");
+        for _ in 0..4 {
+            step(&mut pass, 0.0);
+        }
+        assert_eq!(pass.drawn_haze_per_m, 0.0);
+        assert!(!step(&mut pass, 0.0));
+    }
+
+    /// Prints the GPU time of one rebuild of the static LUTs, which a drifting haze spreads over
+    /// two frames.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_a_static_lut_rebuild() {
+        let Some((device, queue)) = headless_device(wgpu::Features::TIMESTAMP_QUERY) else {
+            eprintln!("no GPU adapter available, skipping the rebuild measurement");
+            return;
+        };
+        let radius_m = 300_000.0_f32;
+        let mut pass = AtmospherePass::new(&device, &queue);
+        pass.set_params(&AtmosphereParams::default(), f64::from(radius_m));
+        let frame = frame_input(radius_m, 2.0, Vec3::Y, Vec3::X, 64, 64);
+        let mut timer = GpuTimer::new(&device, &queue);
+        let mut sums = std::collections::BTreeMap::<&'static str, (f64, u32)>::new();
+        for i in 0..400 {
+            pass.set_air(&AirView {
+                haze_per_m: 1.0e-5 * f64::from(1 + i),
+                ..Default::default()
+            });
+            pass.prepare_frame(&queue, &frame, 64, 64);
+            timer.begin_frame(&device);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            pass.encode_luts(&mut encoder, &mut timer);
+            timer.end_frame(&mut encoder);
+            queue.submit([encoder.finish()]);
+            timer.after_submit();
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+            timer.poll(&device);
+            let Some(timings) = timer.timings() else {
+                continue;
+            };
+            for name in ["transmittance lut", "multiple scattering lut"] {
+                if let Some(ms) = timings.pass_ms(name) {
+                    let sum = sums.entry(name).or_default();
+                    *sum = (sum.0 + ms, sum.1 + 1);
+                }
+            }
+        }
+        for (name, (sum, n)) in sums {
+            println!("LUT-REBUILD {name}: {:.4} ms over {n}", sum / f64::from(n));
         }
     }
 
@@ -2021,7 +2284,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
             let post = PostPass::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
             let mut atmosphere = AtmospherePass::new(&device, &queue);
             atmosphere.set_exposure_buffers(&device, post.exposure_buffers());
-            let lighting = LightingPass::new(&device, &atmosphere);
+            let lighting = LightingPass::new(&device, &queue, &atmosphere);
             let water = WaterPass::new(&device, &queue, &atmosphere, &lighting);
             let shadow = ShadowPass::new(&device);
             let ao = AoPass::new(&device, &queue);

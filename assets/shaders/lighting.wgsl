@@ -1,6 +1,6 @@
 // Deferred lighting, the water and the sky (D25, D42). The last part of the lighting module,
-// which is `atmosphere.wgsl`, `shadow_sample.wgsl`, `ao_sample.wgsl`, `night.wgsl`, `water.wgsl`
-// and this file in that order (`crates/vx_render/src/lighting.rs`); it uses their structs,
+// which is `atmosphere.wgsl`, `shadow_sample.wgsl`, `air.wgsl`, `ao_sample.wgsl`, `night.wgsl`,
+// `water.wgsl` and this file in that order (`crates/vx_render/src/lighting.rs`); it uses their structs,
 // bindings and functions, and calls the hooks the appended modules own: `sun_visibility`
 // (shadows, D37), `ao_at` (ambient occlusion, D40), `star_radiance` and `moon_light` (the night,
 // D43), and the water's `find_water`, `shade_water` and `under_water` (D42). Writes radiance per
@@ -39,10 +39,13 @@
 // of Rgba16Float, each texel standing for the top left pixel of its 2 x 2 quad as the AO target
 // does: 0 the sky ambient (rgb, under the AO, per unit albedo over pi) and the texel's distance
 // from the camera in metres (a), 1 the specular sky ambient (rgb) and the aerial perspective's
-// grey transmittance (a), 2 its in-scattering; rgb of layers 0 to 2 are pre-exposed (times `exposure.pre`)
+// grey transmittance (a), 2 its in-scattering (rgb) and the share of the shadow light the clouds
+// let through (a, D60); rgb of layers 0 to 2 are pre-exposed (times `exposure.pre`)
 // so the night's small values keep f16 precision. Bound to a 1 x 1 dummy while `fs_ambient`
 // itself renders into it.
 @group(2) @binding(7) var ambient_tex: texture_2d_array<f32>;
+// The half resolution clouds of `fs_clouds_half`, a 1 x 1 dummy while it renders them.
+@group(2) @binding(10) var cloud_tex: texture_2d<f32>;
 
 // Whether `fs_main` reads the low frequency terms from `ambient_tex` (the half resolution
 // lighting, true) or computes them per pixel (false, the image of the M4 lighting bit for bit).
@@ -103,7 +106,13 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VertexOut {
 }
 
 fn sky_irradiance(r: f32, mu_sun: f32) -> vec3<f32> {
-    return textureSampleLevel(irradiance_lut, lut_sampler, multi_scattering_uv(r, mu_sun), 0.0).rgb;
+    let clear = textureSampleLevel(irradiance_lut, lut_sampler, multi_scattering_uv(r, mu_sun), 0.0).rgb;
+    // Under a closed deck its grey light replaces the sky's (D60).
+    let deck = deck_over(r);
+    if deck <= 0.0 {
+        return clear;
+    }
+    return mix(clear, deck_irradiance(mu_sun), deck);
 }
 
 // Sky radiance per unit sun illuminance from the sun's sky view LUT (`sky_view_lookup` in
@@ -423,16 +432,21 @@ fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial
     if rise < 0.01 {
         reflected = normalize(reflected + up * (0.01 - rise));
     }
-    let shapes = sky_shapes(n, reflected, up, sky);
-    radiance += m.albedo / PI * (e_horizontal * shapes.n + bounce) * occlusion;
+    var shapes = sky_shapes(n, reflected, up, sky);
+    // Under the fog its even light stands in for the sky (D60).
+    let veil = fog_veil(p);
+    let e_sky = mix(e_horizontal, fog_irradiance(), veil);
+    shapes.n = mix(shapes.n, vec3<f32>(0.5 + 0.5 * dot(n, up)), veil);
+    shapes.r = mix(shapes.r, vec3<f32>(0.5 + 0.5 * dot(reflected, up)), veil);
+    radiance += m.albedo / PI * (e_sky * shapes.n + bounce) * occlusion;
 
     // The sky the GGX lobe reflects: the mean sky radiance over the hemisphere around the
     // reflected ray (its irradiance over pi), sharpening to the sky view LUTs of both lights
     // along the ray for smooth surfaces seen from a low camera.
     if m.glossy {
         let n_v = max(dot(n, v), 1.0e-4);
-        var env = e_horizontal * shapes.r / PI;
-        let sharp = sky.sharp * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, m.roughness));
+        var env = e_sky * shapes.r / PI;
+        let sharp = sky.sharp * (1.0 - veil) * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, m.roughness));
         if sharp > 0.0 {
             let lut = sky_view_lights(sky_view_lut, sky.lut_camera, rotate_onto(reflected, up, sky.up), false) * frame.params.z;
             env = mix(env, lut, sharp);
@@ -509,14 +523,19 @@ fn ambient_terms(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, roughness: f32, cavit
     if rise < 0.01 {
         reflected = normalize(reflected + up * (0.01 - rise));
     }
-    let shapes = sky_shapes(n, reflected, up, sky);
+    var shapes = sky_shapes(n, reflected, up, sky);
+    // Under the fog its even light stands in for the sky (D60).
+    let veil = fog_veil(p);
+    let e_sky = mix(e_horizontal, fog_irradiance(), veil);
+    shapes.n = mix(shapes.n, vec3<f32>(0.5 + 0.5 * dot(n, up)), veil);
+    shapes.r = mix(shapes.r, vec3<f32>(0.5 + 0.5 * dot(reflected, up)), veil);
     var out: AmbientTerms;
-    out.diffuse = (e_horizontal * shapes.n + bounce) * ao;
+    out.diffuse = (e_sky * shapes.n + bounce) * ao;
 
     let occlusion = ao * (1.0 - cavity);
     let n_v = max(dot(n, v), 1.0e-4);
-    var env = e_horizontal * shapes.r / PI;
-    let sharp = sky.sharp * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, roughness));
+    var env = e_sky * shapes.r / PI;
+    let sharp = sky.sharp * (1.0 - veil) * (1.0 - smoothstep(SHARP_REFLECTION_BELOW, MEAN_REFLECTION_ABOVE, roughness));
     if sharp > 0.0 {
         let lut = sky_view_lights(sky_view_lut, sky.lut_camera, rotate_onto(reflected, up, sky.up), false) * frame.params.z;
         env = mix(env, lut, sharp);
@@ -591,7 +610,21 @@ fn air_path(
 ) -> AirPath {
     // The froxels' radiance carries the lights' illuminance; their transmittance is per channel.
     let aerial = aerial_froxel(aerial_lut, uv, dir, distance, lut_weight);
-    return air_with_march(aerial, dir, distance, camera);
+    var air = air_with_march(aerial, dir, distance, camera);
+    // The fog of the valleys lies in front of all of it (D60); a camera under water has none.
+    let fog = select(fog_depth(dir, distance), 0.0, camera_under_water());
+    if fog > 0.0 {
+        let clear = exp(-fog);
+        air.luminance = mix(fog_radiance(dir), air.luminance, clear);
+        air.transmittance *= clear;
+    }
+    return air;
+}
+
+// Whether the camera is under the ocean's, a lake's or a river's level, which comes from the CPU
+// (`level_at` in water.rs), decided in f64.
+fn camera_under_water() -> bool {
+    return water.view.z > 0.5 && water.air.z > NO_WATER_BELOW && water.camera.w < water.air.z;
 }
 
 // The froxels' `aerial` composed with the per pixel march by its `march_weight`: the march
@@ -717,7 +750,7 @@ fn fs_ambient(in: VertexOut) -> AmbientOut {
     // Inside the atmosphere the froxels' transmittance is grey; the mean stands for it.
     let transmittance = dot(low.air.transmittance, vec3<f32>(1.0 / 3.0));
     out.layer1 = vec4<f32>(low.ambient.specular * pre, transmittance);
-    out.layer2 = vec4<f32>(low.air.luminance * pre, 0.0);
+    out.layer2 = vec4<f32>(low.air.luminance * pre, through_clouds(pos));
     return out;
 }
 
@@ -735,6 +768,10 @@ struct Upsampled {
     specular: vec3<f32>,
     luminance: vec3<f32>,
     transmittance: vec3<f32>,
+    // Share of the shadow light that passes the clouds.
+    clouds: f32,
+    // Whether any texel holds terrain; without one the caller computes the air itself.
+    found: bool,
 };
 
 // The low frequency terms at full resolution pixel `coord`, `distance` metres from the camera,
@@ -746,6 +783,8 @@ fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
     out.specular = vec3<f32>(0.0);
     out.luminance = vec3<f32>(0.0);
     out.transmittance = vec3<f32>(1.0);
+    out.clouds = 1.0 - atmosphere_frame.cloud_wind.w;
+    out.found = true;
     let size = vec2<i32>(textureDimensions(ambient_tex));
     let last = size - 1;
     let base = min(coord >> vec2<u32>(1u), last);
@@ -764,7 +803,9 @@ fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
         let uv = (vec2<f32>(coord) * 0.5 + 0.5) / vec2<f32>(size);
         out.diffuse = (t00.rgb * w.x + t10.rgb * w.y + t01.rgb * w.z + t11.rgb * w.w) * inv_pre;
         out.specular = textureSampleLevel(ambient_tex, lut_sampler, uv, 1, 0.0).rgb * inv_pre;
-        out.luminance = textureSampleLevel(ambient_tex, lut_sampler, uv, 2, 0.0).rgb * inv_pre;
+        let air = textureSampleLevel(ambient_tex, lut_sampler, uv, 2, 0.0);
+        out.luminance = air.rgb * inv_pre;
+        out.clouds = air.a;
         out.transmittance = vec3<f32>(textureSampleLevel(ambient_tex, lut_sampler, uv, 1, 0.0).a);
         return out;
     }
@@ -774,7 +815,15 @@ fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
     var k: vec4<f32>;
     if best < UPSAMPLE_MIN_MATCH {
         // No tap matches (a thin feature, or only sky taps): the tap closest in distance.
-        let miss = select(vec4<f32>(1.0e30), abs(error), used);
+        // Sky taps hold no terms, so a pixel among them alone is not found.
+        let found = used & (vec4<f32>(t00.a, t10.a, t01.a, t11.a) > vec4<f32>(0.0));
+        if !any(found) {
+            out.found = false;
+            // The horizontal sky irradiance stands for the ambient of so thin a feature.
+            out.diffuse = vec3<f32>(sky_sh.coefficients[0].w, sky_sh.coefficients[1].w, sky_sh.coefficients[2].w);
+            return out;
+        }
+        let miss = select(vec4<f32>(1.0e30), abs(error), found);
         let nearest = min(min(miss.x, miss.y), min(miss.z, miss.w));
         k = select(vec4<f32>(0.0), vec4<f32>(1.0), miss == vec4<f32>(nearest));
         k = k / (k.x + k.y + k.z + k.w);
@@ -786,7 +835,9 @@ fn upsample_low_frequency(coord: vec2<i32>, distance: f32) -> Upsampled {
     let p10 = vec2<i32>(far.x, base.y);
     let p01 = vec2<i32>(base.x, far.y);
     out.specular = (textureLoad(ambient_tex, base, 1, 0).rgb * k.x + textureLoad(ambient_tex, p10, 1, 0).rgb * k.y + textureLoad(ambient_tex, p01, 1, 0).rgb * k.z + textureLoad(ambient_tex, far, 1, 0).rgb * k.w) * inv_pre;
-    out.luminance = (textureLoad(ambient_tex, base, 2, 0).rgb * k.x + textureLoad(ambient_tex, p10, 2, 0).rgb * k.y + textureLoad(ambient_tex, p01, 2, 0).rgb * k.z + textureLoad(ambient_tex, far, 2, 0).rgb * k.w) * inv_pre;
+    let air = textureLoad(ambient_tex, base, 2, 0) * k.x + textureLoad(ambient_tex, p10, 2, 0) * k.y + textureLoad(ambient_tex, p01, 2, 0) * k.z + textureLoad(ambient_tex, far, 2, 0) * k.w;
+    out.luminance = air.rgb * inv_pre;
+    out.clouds = air.a;
     out.transmittance = vec3<f32>(textureLoad(ambient_tex, base, 1, 0).a * k.x + textureLoad(ambient_tex, p10, 1, 0).a * k.y + textureLoad(ambient_tex, p01, 1, 0).a * k.z + textureLoad(ambient_tex, far, 1, 0).a * k.w);
     return out;
 }
@@ -872,6 +923,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     shade.surface = vec3<f32>(0.0);
     shade.through = vec3<f32>(1.0);
     if wet {
+        let at = hit.t * ray;
+        water_visibility = sun_visibility_under_clouds(at, normalize(camera_raw + at), hit.t) * through_clouds(at);
         shade = shade_water(coord, ray, hit, t_ground, h_ground);
         if hit.river && all(coord % vec2<i32>(COVERAGE_STRIDE) == vec2<i32>(0)) {
             atomicAdd(&river_coverage, 1u);
@@ -910,21 +963,24 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 m.albedo *= mix(1.0, WET_ALBEDO, w);
                 m.roughness = mix(m.roughness, WET_ROUGHNESS, w);
             }
-            let sun_vis = sun_visibility(pos, normal, distance);
+            // Before the upsample, whose results would stay in registers across the shadow lookups.
+            var sun_vis = sun_visibility_under_clouds(pos, normal, distance);
             if SPLIT_LIGHTING {
                 let p = camera_raw + pos;
                 let up = upsample_low_frequency(coord, distance);
+                sun_vis *= up.clouds;
                 let diffuse = up.diffuse * relief_weight(normal, p);
                 let specular = up.specular;
                 split_air.luminance = up.luminance;
                 split_air.transmittance = up.transmittance;
-                have_air = true;
+                have_air = up.found;
                 let hemisphere = 0.5 + 0.5 * dot(normal, normalize(p));
                 colour = surface_direct(p, normal, -dir, m, sun_vis)
                     + m.albedo / PI * (1.0 - m.cavity) * diffuse
                     + select(vec3<f32>(0.0), specular, m.glossy)
                     + m.albedo * atmosphere_frame.night_radiance.rgb * hemisphere;
             } else {
+                sun_vis *= through_clouds(pos);
                 let ao = ao_at(coord, distance, normal);
                 colour = surface_radiance(camera_raw + pos, normal, -dir, m, sun_vis, ao, sky);
             }
@@ -945,11 +1001,83 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         out = (shade.surface + shade.through * colour) * air.transmittance + air.luminance;
     } else {
         out = sky_radiance(ray, sun, sin_sun, sun_aa, pixel_rad, camera, lut_camera, lut_weight);
+        if !under {
+            out = through_fog(out, ray, FOG_SKY_M);
+        }
     }
     if under {
         out = under_water(out, ray, b, t_ground, water.air.z);
     }
     return vec4<f32>(min(out * exposure.pre, vec3<f32>(HDR_MAX)), 1.0);
+}
+
+// Half resolution pass: the cloud layer behind the pixel at the top left of each 2 x 2 quad, with
+// the air and the fog between it and the camera (D60): radiance times opacity, times
+// `exposure.pre`, and the opacity. The clouds are soft enough for it; what hides them is not, so
+// `fs_clouds` decides that per pixel, and texels hidden for every pixel that reads them stay empty.
+@fragment
+fn fs_clouds_half(in: VertexOut) -> @location(0) vec4<f32> {
+    let last = vec2<i32>(frame.params.xy) - 1;
+    let coord = min(vec2<i32>(in.clip.xy) * 2, last);
+    let uv = (vec2<f32>(coord) + 0.5) / frame.params.xy;
+    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let ray = normalize(unproject(ndc, 1.0));
+    let pixel_rad = length(fwidth(ray));
+    if camera_under_water() {
+        return vec4<f32>(0.0);
+    }
+    let cam = camera_setup();
+    // The farthest of the pixels that read this texel (reverse-Z).
+    var depth = 1.0;
+    for (var i = 0; i < 9; i++) {
+        let at = clamp(coord + vec2<i32>(i % 3 - 1, i / 3 - 1), vec2<i32>(0), last);
+        depth = min(depth, textureLoad(depth_tex, at, 0));
+    }
+    var end = FOG_SKY_M;
+    if depth > 0.0 {
+        end = length(unproject(ndc, depth));
+    } else {
+        // The ground fallback of `fs_main`.
+        let t_ground = ray_sphere_nearest(cam.camera, ray, view_ground_radius());
+        if t_ground >= 0.0 && length(cam.camera_raw) > view_ground_radius() {
+            end = t_ground;
+        }
+    }
+    if distance_to_clouds(ray) >= end {
+        return vec4<f32>(0.0);
+    }
+    let cloud = cloud_layer(ray, end, pixel_rad);
+    if cloud.opacity <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let air = air_path(uv, ray, cloud.distance, cam.camera, cam.camera_up, cam.inside, cam.lut_weight, cam.atmosphere_radius_rad);
+    let seen = (cloud.radiance * air.transmittance + air.luminance) * exposure.pre;
+    return vec4<f32>(min(seen, vec3<f32>(HDR_MAX)) * cloud.opacity, cloud.opacity);
+}
+
+// Blends `cloud_tex` over the lit image, less where the terrain pierces the layer, and the inside
+// of a closed deck over both. Drawn only while there are clouds.
+@fragment
+fn fs_clouds(in: VertexOut) -> @location(0) vec4<f32> {
+    let coord = vec2<i32>(in.clip.xy);
+    let texel = (vec2<f32>(coord) * 0.5 + 0.5) / vec2<f32>(textureDimensions(cloud_tex));
+    var out = textureSampleLevel(cloud_tex, lut_sampler, texel, 0.0);
+    let depth = textureLoad(depth_tex, coord, 0);
+    if out.a > 0.0 && depth > 0.0 {
+        let uv = in.clip.xy / frame.params.xy;
+        let pos = unproject(vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0), depth);
+        let distance = length(pos);
+        out *= clamp((distance - distance_to_clouds(pos / distance)) / CLOUD_CONTACT_M, 0.0, 1.0);
+    }
+    if !camera_under_water() {
+        let around = inside_deck();
+        out = out * (1.0 - around.a) + vec4<f32>(around.rgb * exposure.pre, 1.0) * around.a;
+    }
+    // Nothing to blend over most of the ground.
+    if out.a <= 0.0 {
+        discard;
+    }
+    return out;
 }
 
 // The air along unit `ray` with no surface in front: the in-scattering with the lights'
@@ -1053,5 +1181,6 @@ fn sky_radiance(
     let lowest_m = length(camera + t_lowest * ray) - bottom_radius();
     let fade = 1.0 - smoothstep(0.5 * depth_m, depth_m, lowest_m);
     let glow = clamp(path / depth_m, 0.0, 1.0) * fade;
+    behind *= 1.0 - deck_over(length(camera));
     return sky + view_transmittance * behind + atmosphere_frame.night_radiance.rgb * glow;
 }

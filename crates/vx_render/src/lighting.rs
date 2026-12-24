@@ -1,11 +1,12 @@
 //! The lighting pass (D25, D39, D42): one fullscreen pass that lights the G-buffer, shades the
 //! water over it, draws the sky and writes the HDR target once, pre-exposed (D41).
 //!
-//! The shader is one module assembled from six files in [`LIGHTING_MODULES`] order: the
-//! atmosphere (structs, group 0, LUT functions), the shadow lookup (D37), the AO lookup (D40),
+//! The shader is one module assembled from seven files in [`LIGHTING_MODULES`] order: the
+//! atmosphere (structs, group 0, LUT functions), the shadow lookup (D37), the local air
+//! (D60), the AO lookup (D40),
 //! the night sky (D43), the water (D33, D42) and the lighting itself, which calls the hooks the
 //! others own. Each workstream edits its own file; the water's wave pattern pipeline compiles the
-//! same module. A hot reload of any of the six rebuilds both pipelines ([`crate::FramePasses`]).
+//! same module. A hot reload of any of the seven rebuilds both pipelines ([`crate::FramePasses`]).
 //!
 //! Bind groups: 0 is the atmosphere's shared group (uniforms, LUT sampler, transmittance and
 //! multiple scattering LUTs, the exposure buffer); 2 the lighting inputs (irradiance, sky view
@@ -22,8 +23,11 @@
 //! the unit normal with the cavity (the share of the ambient light the surface's small scale
 //! hollows block) in w.
 
+use crate::air::AIR_WGSL;
+use crate::air::AirView;
 use crate::ao::{AO_SAMPLE_WGSL, AoPass};
 use crate::atmosphere::{ATMOSPHERE_WGSL, AtmospherePass, sampled_entry};
+use crate::clouds::CloudPattern;
 use crate::shadow::{SHADOW_SAMPLE_WGSL, ShadowPass, ShadowUniform};
 use crate::stars::{NIGHT_WGSL, StarBuffer};
 use crate::timing::GpuTimer;
@@ -34,18 +38,19 @@ use crate::{FrameTargets, HDR_FORMAT};
 pub(crate) const LIGHTING_WGSL: &str = include_str!("../../../assets/shaders/lighting.wgsl");
 
 /// The files of the lighting module, in the order they are concatenated.
-pub(crate) const LIGHTING_MODULES: [&str; 6] = [
+pub(crate) const LIGHTING_MODULES: [&str; 7] = [
     "atmosphere.wgsl",
     "shadow_sample.wgsl",
+    "air.wgsl",
     "ao_sample.wgsl",
     "night.wgsl",
     "water.wgsl",
     "lighting.wgsl",
 ];
 
-/// The sources of the six files of [`LIGHTING_MODULES`].
+/// The sources of the seven files of [`LIGHTING_MODULES`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LightingSources([String; 6]);
+pub(crate) struct LightingSources([String; 7]);
 
 impl LightingSources {
     /// The built in copies.
@@ -54,6 +59,7 @@ impl LightingSources {
             [
                 ATMOSPHERE_WGSL,
                 SHADOW_SAMPLE_WGSL,
+                AIR_WGSL,
                 AO_SAMPLE_WGSL,
                 NIGHT_WGSL,
                 WATER_WGSL,
@@ -72,7 +78,7 @@ impl LightingSources {
         Some(out)
     }
 
-    /// The module source: the six files joined in order.
+    /// The module source: the seven files joined in order.
     pub(crate) fn assembled(&self) -> String {
         self.0.join("\n")
     }
@@ -207,12 +213,16 @@ pub(crate) fn ambient_bytes(size: (u32, u32)) -> usize {
     w as usize * h as usize * 8 * AMBIENT_LAYERS as usize
 }
 
-/// The three pipelines of the lighting module: the full resolution pass with every term per
-/// pixel, the same pass reading the half resolution terms, and the half resolution pass.
+/// The pipelines of the lighting module: the full resolution pass with every term per
+/// pixel, the same pass reading the half resolution terms, the half resolution pass, the half resolution clouds and their
+/// blending over the first two. All but the last come without fog and overcast and with them
+/// (`WEATHER` in `atmosphere.wgsl`).
 pub(crate) struct LightingPipelines {
-    full: wgpu::RenderPipeline,
-    split: wgpu::RenderPipeline,
-    ambient: wgpu::RenderPipeline,
+    full: [wgpu::RenderPipeline; 2],
+    split: [wgpu::RenderPipeline; 2],
+    ambient: [wgpu::RenderPipeline; 2],
+    clouds_half: [wgpu::RenderPipeline; 2],
+    clouds: wgpu::RenderPipeline,
 }
 
 struct AmbientTarget {
@@ -262,14 +272,51 @@ impl AmbientTarget {
     }
 }
 
+struct CloudTarget {
+    generation: u64,
+    size: (u32, u32),
+    view: wgpu::TextureView,
+}
+
+impl CloudTarget {
+    fn new(device: &wgpu::Device, targets: &FrameTargets) -> Self {
+        let (width, height) = crate::ao::half_size(targets.size);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("clouds"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: AMBIENT_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        Self {
+            generation: targets.generation,
+            size: targets.size,
+            view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        }
+    }
+}
+
 pub(crate) struct LightingPass {
     inputs_layout: wgpu::BindGroupLayout,
     lights_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: LightingPipelines,
     sources: LightingSources,
+    /// The half resolution clouds, made when the first are drawn, with their targets generation.
+    cloud_target: Option<CloudTarget>,
     /// Whether the low frequency terms are shaded at half resolution (D39, D40, D44 as amended).
     half_res: bool,
+    /// Whether the air holds clouds to draw (D60).
+    clouds: bool,
+    /// Whether the air holds fog or a closed deck (D60).
+    weather: bool,
     /// Set by `--full-res-lighting`: the configuration can no longer turn the half resolution on.
     forbidden: bool,
     /// The half resolution target of [`AMBIENT_LAYERS`] layers, with the targets generation it
@@ -278,6 +325,11 @@ pub(crate) struct LightingPass {
     /// A 1 x 1 stand in for the ambient target at binding 7 while the half resolution pass
     /// renders into it.
     ambient_dummy: wgpu::TextureView,
+    /// Its first layer, the same for the cloud target at binding 10.
+    cloud_dummy: wgpu::TextureView,
+    /// The cloud layer's pattern and its repeating sampler (D60).
+    cloud_pattern: wgpu::TextureView,
+    cloud_sampler: wgpu::Sampler,
     /// Group 2 for the half resolution pass (the dummy at binding 7), with the generation.
     inputs_ambient: Option<(u64, wgpu::BindGroup)>,
     /// Group 2, with the targets generation it was built for.
@@ -287,7 +339,11 @@ pub(crate) struct LightingPass {
 }
 
 impl LightingPass {
-    pub(crate) fn new(device: &wgpu::Device, atmosphere: &AtmospherePass) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        atmosphere: &AtmospherePass,
+    ) -> Self {
         use wgpu::ShaderStages as S;
         use wgpu::TextureViewDimension as D;
         let inputs_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -308,6 +364,13 @@ impl LightingPass {
                         D::D2Array,
                     ),
                 ),
+                sampled_entry(8, D::D3),
+                entry(
+                    9,
+                    S::FRAGMENT,
+                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                ),
+                sampled_entry(10, D::D2),
             ],
         });
         let filterable = wgpu::TextureSampleType::Float { filterable: true };
@@ -379,6 +442,11 @@ impl LightingPass {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
+        let cloud_dummy = dummy.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
         Self {
             inputs_layout,
             lights_layout,
@@ -386,9 +454,15 @@ impl LightingPass {
             pipelines,
             sources,
             half_res: true,
+            clouds: false,
+            weather: false,
+            cloud_target: None,
             forbidden: false,
             ambient: None,
             ambient_dummy,
+            cloud_dummy,
+            cloud_pattern: CloudPattern::get().texture(device, queue),
+            cloud_sampler: crate::clouds::sampler(device),
             inputs_ambient: None,
             inputs: None,
             lights: None,
@@ -415,15 +489,25 @@ impl LightingPass {
         self.half_res = half_res && !self.forbidden;
     }
 
+    /// Draws only what the local air holds (D60).
+    pub(crate) fn set_air(&mut self, air: &AirView) {
+        self.clouds = air.draws_clouds();
+        self.weather = air.has_weather();
+    }
+
     /// Keeps the half resolution off whatever the configuration says (`--full-res-lighting`).
     pub(crate) fn forbid_half_res(&mut self) {
         self.forbidden = true;
         self.half_res = false;
     }
 
-    /// Bytes of the half resolution target now allocated.
+    /// Bytes of the half resolution targets now allocated.
     pub(crate) fn ambient_bytes(&self) -> usize {
-        self.ambient.as_ref().map_or(0, |a| ambient_bytes(a.size))
+        let clouds = self
+            .cloud_target
+            .as_ref()
+            .map_or(0, |c| ambient_bytes(c.size) / AMBIENT_LAYERS as usize);
+        self.ambient.as_ref().map_or(0, |a| ambient_bytes(a.size)) + clouds
     }
 
     /// Replaces the pipeline with one [`LightingPass::build`] made from `sources`.
@@ -482,6 +566,15 @@ impl LightingPass {
             self.ambient = Some(AmbientTarget::new(device, targets));
             self.inputs = None;
         }
+        if self.clouds
+            && self
+                .cloud_target
+                .as_ref()
+                .is_none_or(|c| c.generation != targets.generation || c.size != targets.size)
+        {
+            self.cloud_target = Some(CloudTarget::new(device, targets));
+            self.inputs = None;
+        }
         let ambient_generation = self.ambient.as_ref().map_or(0, |a| a.generation);
         if self
             .inputs
@@ -493,7 +586,11 @@ impl LightingPass {
                 .ambient
                 .as_ref()
                 .map_or(&self.ambient_dummy, |a| &a.array);
-            let make = |label, ambient_view: &wgpu::TextureView| {
+            let cloud_view = self
+                .cloud_target
+                .as_ref()
+                .map_or(&self.cloud_dummy, |c| &c.view);
+            let make = |label, ambient_view: &wgpu::TextureView, cloud_view: &wgpu::TextureView| {
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some(label),
                     layout: &self.inputs_layout,
@@ -509,11 +606,21 @@ impl LightingPass {
                             binding: 7,
                             resource: wgpu::BindingResource::TextureView(ambient_view),
                         },
+                        view(8, &self.cloud_pattern),
+                        sampler(9, &self.cloud_sampler),
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(cloud_view),
+                        },
                     ],
                 })
             };
-            let group = make("lighting inputs", ambient_view);
-            let for_ambient = make("lighting inputs (ambient pass)", &self.ambient_dummy);
+            let group = make("lighting inputs", ambient_view, cloud_view);
+            let for_ambient = make(
+                "lighting inputs (half resolution passes)",
+                &self.ambient_dummy,
+                &self.cloud_dummy,
+            );
             self.inputs = Some((targets.generation + ambient_generation, group));
             self.inputs_ambient = Some((targets.generation, for_ambient));
         }
@@ -568,9 +675,34 @@ impl LightingPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipelines.ambient);
+            pass.set_pipeline(&self.pipelines.ambient[usize::from(self.weather)]);
             pass.set_bind_group(0, atmosphere.shared_full(parity), &[]);
             pass.set_bind_group(2, inputs_ambient, &[]);
+            pass.set_bind_group(3, lights, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if let (true, Some(target), Some((_, inputs_half))) =
+            (self.clouds, &self.cloud_target, &self.inputs_ambient)
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clouds"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: timer.render_writes("clouds"),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipelines.clouds_half[usize::from(self.weather)]);
+            pass.set_bind_group(0, atmosphere.shared_full(parity), &[]);
+            pass.set_bind_group(2, inputs_half, &[]);
             pass.set_bind_group(3, lights, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -592,14 +724,18 @@ impl LightingPass {
         });
         let split = self.half_res && self.ambient.is_some();
         pass.set_pipeline(if split {
-            &self.pipelines.split
+            &self.pipelines.split[usize::from(self.weather)]
         } else {
-            &self.pipelines.full
+            &self.pipelines.full[usize::from(self.weather)]
         });
         pass.set_bind_group(0, atmosphere.shared_full(parity), &[]);
         pass.set_bind_group(2, inputs, &[]);
         pass.set_bind_group(3, lights, &[]);
         pass.draw(0..3, 0..1);
+        if self.clouds {
+            pass.set_pipeline(&self.pipelines.clouds);
+            pass.draw(0..3, 0..1);
+        }
     }
 }
 
@@ -620,34 +756,40 @@ fn build(
         label: Some("lighting.wgsl"),
         source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Owned(sources.assembled())),
     });
-    let make =
-        |label: &str, fragment: &str, split: bool, targets: &[Option<wgpu::ColorTargetState>]| {
-            let constants = [("SPLIT_LIGHTING", if split { 1.0 } else { 0.0 })];
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
+    let make = |label: &str,
+                fragment: &str,
+                split: bool,
+                weather: bool,
+                targets: &[Option<wgpu::ColorTargetState>]| {
+        let constants = [
+            ("SPLIT_LIGHTING", f64::from(u8::from(split))),
+            ("WEATHER", f64::from(u8::from(weather))),
+        ];
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(fragment),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    ..Default::default()
                 },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(fragment),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
-                        ..Default::default()
-                    },
-                    targets,
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
+                targets,
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
     let target = |format| {
         Some(wgpu::ColorTargetState {
             format,
@@ -655,20 +797,44 @@ fn build(
             write_mask: wgpu::ColorWrites::ALL,
         })
     };
+    let over = Some(wgpu::ColorTargetState {
+        format: HDR_FORMAT,
+        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        write_mask: wgpu::ColorWrites::ALL,
+    });
     let pipelines = LightingPipelines {
-        full: make("lighting", "fs_main", false, &[target(HDR_FORMAT)]),
-        split: make(
-            "lighting (half resolution terms)",
-            "fs_main",
-            true,
-            &[target(HDR_FORMAT)],
-        ),
-        ambient: make(
-            "lighting ambient",
-            "fs_ambient",
-            false,
-            &std::array::from_fn::<_, { AMBIENT_LAYERS as usize }, _>(|_| target(AMBIENT_FORMAT)),
-        ),
+        full: [false, true]
+            .map(|weather| make("lighting", "fs_main", false, weather, &[target(HDR_FORMAT)])),
+        split: [false, true].map(|weather| {
+            make(
+                "lighting (half resolution terms)",
+                "fs_main",
+                true,
+                weather,
+                &[target(HDR_FORMAT)],
+            )
+        }),
+        ambient: [false, true].map(|weather| {
+            make(
+                "lighting ambient",
+                "fs_ambient",
+                false,
+                weather,
+                &std::array::from_fn::<_, { AMBIENT_LAYERS as usize }, _>(|_| {
+                    target(AMBIENT_FORMAT)
+                }),
+            )
+        }),
+        clouds_half: [false, true].map(|weather| {
+            make(
+                "clouds",
+                "fs_clouds_half",
+                false,
+                weather,
+                &[target(AMBIENT_FORMAT)],
+            )
+        }),
+        clouds: make("clouds over the image", "fs_clouds", false, true, &[over]),
     };
     match pollster::block_on(scope.pop()) {
         None => Ok(pipelines),
@@ -681,12 +847,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_module_is_the_six_files_in_order() {
+    fn the_module_is_the_seven_files_in_order() {
         let sources = LightingSources::builtin();
         let module = sources.assembled();
         let starts: Vec<usize> = [
             ATMOSPHERE_WGSL,
             SHADOW_SAMPLE_WGSL,
+            AIR_WGSL,
             AO_SAMPLE_WGSL,
             NIGHT_WGSL,
             WATER_WGSL,
@@ -713,7 +880,13 @@ mod tests {
         )
         .validate(&module)
         .expect("validates");
-        for entry in ["vs_main", "fs_main", "wave_pattern_main"] {
+        for entry in [
+            "vs_main",
+            "fs_main",
+            "fs_clouds",
+            "fs_clouds_half",
+            "wave_pattern_main",
+        ] {
             assert!(
                 module.entry_points.iter().any(|e| e.name == entry),
                 "{entry}"
@@ -898,9 +1071,16 @@ fn brdf_probe(@builtin(local_invocation_index) thread: u32) {{
             }],
         });
         let sh_group = sky_sh.map(|coefficients| {
+            let sky_sh = crate::atmosphere::SkySh {
+                coefficients: *coefficients,
+                fog_light: [0.0; 4],
+                fog_beam: [0.0; 4],
+                cloud_light: [0.0; 4],
+                cloud_sky: [0.0; 4],
+            };
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("lighting probe sky sh"),
-                contents: bytemuck::cast_slice(coefficients),
+                contents: bytemuck::bytes_of(&sky_sh),
                 usage: wgpu::BufferUsages::STORAGE,
             });
             device.create_bind_group(&wgpu::BindGroupDescriptor {

@@ -190,7 +190,7 @@ const _: () = assert!(size_of::<BloomLevelUniform>() == 16);
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub(crate) struct TonemapUniform {
-    /// x: share of the bloom in the frame. yzw: reserved.
+    /// x: share of the bloom in the frame. yzw: gains of the white balance (D60).
     pub params: [f32; 4],
 }
 
@@ -455,6 +455,9 @@ pub(crate) struct PostPass {
     /// Whether the first downsample bins the histogram; off only in the timing test's A/B of
     /// the separate histogram pass.
     bin_in_bloom: bool,
+    /// The local air's gains and stops (D60).
+    white_balance: [f32; 3],
+    air_bias_ev: f32,
     /// Rebuilt when the HDR target's generation changes (a resize).
     chain: Option<BloomChain>,
     /// Per [`HdrSource`], rebuilt with the chain or a new HDR target.
@@ -766,6 +769,8 @@ impl PostPass {
             chain: None,
             hdr_groups: [None, None],
             params: PostParams::from(&LightingParams::default()),
+            white_balance: [1.0; 3],
+            air_bias_ev: 0.0,
             karis: true,
             last_prepare: None,
             dt_override: None,
@@ -829,6 +834,12 @@ impl PostPass {
         Ok(())
     }
 
+    /// Takes the grading of the local air (D60).
+    pub(crate) fn set_air(&mut self, air: &crate::AirView) {
+        self.white_balance = air.white_balance.map(|g| g as f32);
+        self.air_bias_ev = air.exposure_bias_ev as f32;
+    }
+
     /// Writes the frame's tonemap and exposure uniforms. The adaptation steps by the wall clock
     /// time since the previous call (eye adaptation follows real time, not the simulation clock),
     /// at most [`MAX_ADAPTATION_STEP_S`].
@@ -842,8 +853,9 @@ impl PostPass {
             .dt_override
             .unwrap_or(elapsed)
             .clamp(0.0, MAX_ADAPTATION_STEP_S);
+        let [r, g, b] = self.white_balance;
         let tonemap = TonemapUniform {
-            params: [self.params.bloom_intensity, 0.0, 0.0, 0.0],
+            params: [self.params.bloom_intensity, r, g, b],
         };
         queue.write_buffer(&self.tonemap_uniform, 0, bytemuck::bytes_of(&tonemap));
         let params = self.exposure_uniform(frame.exposure, dt_s);
@@ -855,6 +867,7 @@ impl PostPass {
             ExposureControl::Auto { bias_ev } => (1.0, bias_ev),
             ExposureControl::Fixed { ev } => (0.0, ev),
         };
+        let ev = ev + self.air_bias_ev;
         let p = &self.params;
         ExposureParamsUniform {
             dt_s,
@@ -1448,6 +1461,31 @@ mod tests {
         let (size, offsets) = wgsl_struct_layout(TONEMAP_WGSL, "Tonemap");
         assert_eq!(size as usize, size_of::<TonemapUniform>());
         assert_eq!(offsets, [0]);
+    }
+
+    /// The local air grades both exposure modes and the tonemap, and clear air is the identity.
+    #[test]
+    fn the_air_adds_its_grading() {
+        let Some((device, _)) = headless_device(wgpu::Features::empty()) else {
+            eprintln!("no GPU adapter available, skipping the grading");
+            return;
+        };
+        let mut post = PostPass::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let modes = [
+            ExposureControl::Auto { bias_ev: 0.5 },
+            ExposureControl::Fixed { ev: 0.5 },
+        ];
+        for (bias, want) in [(0.0, 0.5), (-0.3, 0.2)] {
+            post.set_air(&crate::AirView {
+                exposure_bias_ev: bias,
+                ..Default::default()
+            });
+            assert_eq!(post.white_balance, [1.0; 3]);
+            for mode in modes {
+                let ev = post.exposure_uniform(mode, 0.0).ev;
+                assert!((ev - want).abs() < 1.0e-6, "{ev}");
+            }
+        }
     }
 
     #[test]

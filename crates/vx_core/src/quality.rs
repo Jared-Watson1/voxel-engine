@@ -11,7 +11,7 @@ use crate::config::{LightingParams, WorldConfig};
 /// [`QualitySettings`]; `High` is the design default of every field, so a configuration that
 /// names no preset and no detail field draws exactly what it drew before presets existed.
 /// Lower presets trade the octree's reach, the shadow maps, the vegetation's draw distance,
-/// ambient occlusion, bloom and the scene's pixel count for speed; `Ultra` raises the reach, the
+/// ambient occlusion, the cloud layer, bloom and the scene's pixel count for speed; `Ultra` raises the reach, the
 /// shadow resolution and the vegetation distance for stronger machines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum QualityPreset {
@@ -47,6 +47,8 @@ pub struct QualitySettings {
     pub ambient_occlusion: bool,
     /// [`LightingParams::bloom_intensity`].
     pub bloom_intensity: f64,
+    /// [`crate::AirParams::cloud_layer`].
+    pub cloud_layer: bool,
 }
 
 impl QualityPreset {
@@ -95,6 +97,7 @@ impl QualityPreset {
             half_res_ambient: lighting.half_res_ambient,
             ambient_occlusion: lighting.ambient_occlusion,
             bloom_intensity: lighting.bloom_intensity,
+            cloud_layer: lighting.air.cloud_layer,
         };
         match self {
             Self::Low => QualitySettings {
@@ -106,6 +109,7 @@ impl QualityPreset {
                 vegetation_shadow_cascades: 1,
                 ambient_occlusion: false,
                 bloom_intensity: 0.0,
+                cloud_layer: false,
                 ..high
             },
             Self::Medium => QualitySettings {
@@ -225,6 +229,13 @@ struct WrittenLighting {
     half_res_ambient: Written,
     ambient_occlusion: Written,
     bloom_intensity: Written,
+    air: WrittenAir,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct WrittenAir {
+    cloud_layer: Written,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -286,6 +297,9 @@ impl QualitySettings {
         if !wl.ambient_occlusion.0 {
             l.ambient_occlusion = self.ambient_occlusion;
         }
+        if !wl.air.cloud_layer.0 {
+            l.air.cloud_layer = self.cloud_layer;
+        }
     }
 }
 
@@ -332,6 +346,7 @@ mod tests {
         assert_eq!(high.half_res_ambient, l.half_res_ambient);
         assert_eq!(high.ambient_occlusion, l.ambient_occlusion);
         assert_eq!(high.bloom_intensity, l.bloom_intensity);
+        assert_eq!(high.cloud_layer, l.air.cloud_layer);
         // An empty file resolves to the default with High recorded.
         assert_eq!(WorldConfig::from_ron_str("()").expect("empty"), config);
         assert_eq!(config.quality, Some(QualityPreset::High));
@@ -382,6 +397,7 @@ mod tests {
                 half_res_ambient: l.half_res_ambient,
                 ambient_occlusion: l.ambient_occlusion,
                 bloom_intensity: l.bloom_intensity,
+                cloud_layer: l.air.cloud_layer,
             };
             assert_eq!(resolved, s, "{preset}");
         }
@@ -391,13 +407,14 @@ mod tests {
     fn written_fields_override_the_preset() {
         let config = WorldConfig::from_ron_str(
             "(quality: Low, lod_radius_chunks: 5.0, lighting: (shadow_map_size: 4096, \
-             ambient_occlusion: true), display: (render_scale: 0.9))",
+             ambient_occlusion: true, air: (cloud_layer: true)), display: (render_scale: 0.9))",
         )
         .expect("parses");
         assert_eq!(config.quality, Some(QualityPreset::Low));
         assert_eq!(config.lod_radius_chunks, 5.0);
         assert_eq!(config.lighting.shadow_map_size, 4096);
         assert!(config.lighting.ambient_occlusion);
+        assert!(config.lighting.air.cloud_layer);
         assert_eq!(config.display.render_scale, 0.9);
         // The rest comes from Low.
         let low = QualityPreset::Low.settings();

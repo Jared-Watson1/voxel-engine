@@ -47,7 +47,7 @@ fn sphere_directions(count: usize) -> Vec<Vec3> {
         .collect()
 }
 
-fn read_buffer<T: Pod>(
+pub(crate) fn read_buffer<T: Pod>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     source: &wgpu::Buffer,

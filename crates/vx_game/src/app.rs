@@ -34,6 +34,7 @@ use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
 use crate::exposure::{self, Exposure};
 use crate::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop, tangent_axes};
 use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
+use crate::local_air::LocalAir;
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
@@ -325,6 +326,8 @@ struct Running {
     world: Option<World>,
     sky: Option<Sky>,
     exposure: Exposure,
+    /// The local air at the camera (D60).
+    air: LocalAir,
     start_time_of_day: Option<f64>,
     start_altitude_km: Option<f64>,
     start_pitch_deg: Option<f64>,
@@ -626,6 +629,7 @@ impl Running {
             world: None,
             sky: None,
             exposure: Exposure::from_args(args),
+            air: LocalAir::new(args.weather),
             start_time_of_day: args.time_of_day,
             start_altitude_km: args.altitude_km,
             world_error: None,
@@ -867,6 +871,10 @@ impl Running {
                 );
                 self.rivers
                     .update(&cull, world.origin(), rebased, &mut self.renderer);
+            }
+            if let (Some(world), Some(sky)) = (&self.world, &self.sky) {
+                let air = self.air.update(world, sky, self.camera.position.m, dt_s);
+                self.renderer.set_air(&air);
             }
             self.scripted_edit(args);
             self.update_discovery(args);
@@ -1806,6 +1814,7 @@ impl Running {
         if !self.camera_placed {
             self.place_camera(&mut world, spawn_dir);
         }
+        self.air.reset();
         self.rivers = RiverSet::default();
         self.pending_rivers = Some(rivers);
         self.pending_surface_map = (!args.no_surface_map).then_some(surface_map);
@@ -1925,6 +1934,7 @@ impl Running {
                 )
             }),
             exposure: self.exposure.label(self.renderer.exposure_readout()),
+            air: self.world.as_ref().and_then(|w| self.air.label(w)),
             gpu_timings: self.renderer.gpu_timings(),
             workers: self.jobs.worker_count(),
             world: self.world.as_ref().map(|w| w.stats().clone()),

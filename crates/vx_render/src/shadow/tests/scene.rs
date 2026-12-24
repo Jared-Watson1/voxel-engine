@@ -1,6 +1,6 @@
 //! Headless scenes for the cascades (D37): a synthetic terrain of heightfield chunks in octree
 //! like rings around the camera, the real frame (`FramePasses`) or the cascade passes alone, and
-//! a compute pass that evaluates `sun_visibility` at fixed world points (a synthetic G-buffer),
+//! a compute pass that evaluates `cascade_sun_visibility` at fixed world points (a synthetic G-buffer),
 //! so the shadow factor can be compared between frames without the camera's own parallax.
 
 use std::collections::HashMap;
@@ -554,11 +554,11 @@ fn evaluate(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let r = receivers[id.x];
-    visibility[id.x] = sun_visibility(r.p.xyz, r.n.xyz, r.p.w);
+    visibility[id.x] = cascade_sun_visibility(r.p.xyz, r.n.xyz, r.p.w);
 }
 ";
 
-/// `sun_visibility` of `shadow_sample.wgsl` over a buffer of receivers, with the shadow pass's
+/// `cascade_sun_visibility` of `shadow_sample.wgsl` over a buffer of receivers, with the shadow pass's
 /// bindings at group 3 as the lighting has them.
 pub(crate) struct VisibilityKernel {
     pipeline: wgpu::ComputePipeline,

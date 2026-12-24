@@ -37,9 +37,11 @@
 //! timestamp queries at its boundaries when the adapter has them ([`GpuTimings`], with the
 //! budget groups of D46); [`GpuMemory`] counts every GPU resource by budgeted group.
 
+mod air;
 mod ao;
 mod atmosphere;
 mod capture;
+mod clouds;
 mod cull;
 /// Sampled textures the lighting pass reaches in its fragment stage: 18 since the half
 /// resolution ambient target and the river attribute target (M4.6), over the WebGPU default of
@@ -71,6 +73,7 @@ use vx_core::{
 };
 use winit::window::Window;
 
+pub use air::{AirPlace, AirView};
 pub use capture::CapturedImage;
 pub use cull::frustum_planes;
 pub use materials::CanopyRelief;
@@ -453,8 +456,9 @@ impl GpuTimings {
     /// Names of the passes that count against [`Budgets::SKY_AND_LIGHTING_MS`]: the four LUT
     /// passes (the static two only on frames after a parameter change), the second light's sky
     /// view and aerial perspective LUTs (only where the dominant light changes, D43), the sky SH
-    /// projection (D39) and the lighting pass.
-    pub const SKY_AND_LIGHTING_PASSES: [&'static str; 9] = [
+    /// projection (D39), the half resolution clouds (only while there are any, D60) and the lighting
+    /// passes.
+    pub const SKY_AND_LIGHTING_PASSES: [&'static str; 10] = [
         "transmittance lut",
         "multiple scattering lut",
         "sky view lut",
@@ -463,6 +467,7 @@ impl GpuTimings {
         "aerial perspective lut (second light)",
         "sky sh",
         "lighting ambient",
+        "clouds",
         "lighting",
     ];
     /// Names of the passes that count against [`Budgets::CULL_MS`]: the main view's cull and
@@ -763,16 +768,17 @@ pub const TERRAIN_MATERIAL_IDS: usize = 13;
 /// Lit scene radiance before tonemapping.
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Every shader file the renderer compiles, for hot reload through [`Renderer::reload_shader`].
-/// The six files of the lighting module (atmosphere, shadow_sample, ao_sample, night, water,
+/// The seven files of the lighting module (atmosphere, shadow_sample, air, ao_sample, night, water,
 /// lighting) rebuild the lighting and the water's wave pattern pipelines together (and the LUT
 /// pipelines for `atmosphere.wgsl`); `terrain.wgsl` rebuilds the terrain's and the shadow
 /// cascades', which copy its vertex section; every other file rebuilds the pipelines of its own
 /// pass.
-pub const SHADER_FILES: [&str; 18] = [
+pub const SHADER_FILES: [&str; 19] = [
     "terrain.wgsl",
     "terrain_cull.wgsl",
     "atmosphere.wgsl",
     "shadow_sample.wgsl",
+    "air.wgsl",
     "ao_sample.wgsl",
     "night.wgsl",
     "lighting.wgsl",
@@ -1228,6 +1234,12 @@ impl Renderer {
     /// low frequency terms at half resolution (true) or per pixel.
     pub fn set_lighting_params(&mut self, lighting: &LightingParams) {
         self.passes.lighting.set_half_res(lighting.half_res_ambient);
+    }
+
+    /// Takes the local air of the next frames (D60): the haze, the valley fog, the clouds and the
+    /// grading. [`AirView::default`], the planet's own atmosphere alone, until called.
+    pub fn set_air(&mut self, air: &AirView) {
+        self.passes.set_air(air);
     }
 
     /// Takes the ambient occlusion fields of the lighting parameters (D40): `ao_radius_m` and
@@ -1729,6 +1741,8 @@ pub(crate) struct FramePasses {
     /// The render scale's upscale into the surface (M4.7); idle at a scale of 1.
     upscale: upscale::UpscalePass,
     timer: timing::GpuTimer,
+    /// The local air the passes draw (D60).
+    air: AirView,
     /// Frames encoded; its parity picks the exposure buffers (D41, [`post::Exposure`]), and it
     /// numbers the river coverage samples.
     frame: u64,
@@ -1747,7 +1761,7 @@ impl FramePasses {
         let post = post::PostPass::new(device, scene_format);
         let mut atmosphere = atmosphere::AtmospherePass::new(device, queue);
         atmosphere.set_exposure_buffers(device, post.exposure_buffers());
-        let lighting = lighting::LightingPass::new(device, &atmosphere);
+        let lighting = lighting::LightingPass::new(device, queue, &atmosphere);
         let water = water::WaterPass::new(device, queue, &atmosphere, &lighting);
         let shadow = shadow::ShadowPass::new(device);
         let vegetation = vegetation::VegetationPass::new(device, shadow.unclipped());
@@ -1765,8 +1779,17 @@ impl FramePasses {
             vegetation,
             upscale: upscale::UpscalePass::new(device, scene_format),
             timer: timing::GpuTimer::new(device, queue),
+            air: AirView::default(),
             frame: 0,
         }
+    }
+
+    /// Takes the local air of the next frames (D60).
+    fn set_air(&mut self, air: &AirView) {
+        self.air = *air;
+        self.atmosphere.set_air(air);
+        self.post.set_air(air);
+        self.lighting.set_air(air);
     }
 
     /// Recreates the screen sized targets for a new surface size.
