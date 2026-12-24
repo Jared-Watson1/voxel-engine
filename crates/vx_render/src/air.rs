@@ -295,6 +295,34 @@ mod tests {
         same(AirView::default());
     }
 
+    /// The passes leave out what the air does not hold, and nothing more.
+    #[test]
+    fn each_part_of_the_weather_is_drawn_when_there_is_any() {
+        let clear = AirView::default();
+        assert!(!clear.draws_clouds() && !clear.has_weather());
+        let fair = AirView {
+            cloud_cover: 0.01,
+            cloud_opacity: 1.0,
+            cloud_layer: true,
+            ..clear
+        };
+        assert!(fair.draws_clouds() && !fair.has_weather());
+        let fog = AirView {
+            fog_per_m: 1.0e-9,
+            ..clear
+        };
+        assert!(!fog.draws_clouds() && fog.has_weather());
+        // Without the layer (Low) a closed deck still turns the light grey.
+        let deck = AirView {
+            cloud_cover: 1.0,
+            cloud_opacity: 1.0,
+            cloud_layer: false,
+            overcast: 1.0e-6,
+            ..clear
+        };
+        assert!(deck.draws_clouds() && deck.has_weather());
+    }
+
     #[test]
     fn the_haze_keeps_its_visibility_on_high_ground() {
         let v = view(Weather::Haze, 2.0, 0.0, 1);

@@ -1043,6 +1043,9 @@ fn fs_clouds_half(in: VertexOut) -> @location(0) vec4<f32> {
             end = t_ground;
         }
     }
+    if distance_to_clouds(ray) >= end {
+        return vec4<f32>(0.0);
+    }
     let cloud = cloud_layer(ray, end, pixel_rad);
     if cloud.opacity <= 0.0 {
         return vec4<f32>(0.0);
@@ -1069,6 +1072,10 @@ fn fs_clouds(in: VertexOut) -> @location(0) vec4<f32> {
     if !camera_under_water() {
         let around = inside_deck();
         out = out * (1.0 - around.a) + vec4<f32>(around.rgb * exposure.pre, 1.0) * around.a;
+    }
+    // Nothing to blend over most of the ground.
+    if out.a <= 0.0 {
+        discard;
     }
     return out;
 }

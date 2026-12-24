@@ -122,7 +122,7 @@ impl CloudPattern {
         pattern
     }
 
-    /// The clouds' noise at `p` in base periods, as `cloud_noise` in `air.wgsl` samples it.
+    /// The clouds' noise at `p` in base periods, as `cloud_layer` in `air.wgsl` samples it.
     fn sample(&self, p: [f64; 3]) -> f64 {
         OCTAVES
             .iter()

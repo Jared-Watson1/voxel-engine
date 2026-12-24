@@ -197,13 +197,7 @@ fn clouded(shape: f32) -> bool {
     return shape + (CLOUD_WEIGHTS.z + CLOUD_WEIGHTS.w) * CLOUD_RANGE.x >= atmosphere_frame.cloud.y + CLOUD_EDGE;
 }
 
-// The three large octaves at `q`, the smallest at its mean, for a footprint of `2^lod` texels of
-// the first.
-fn cloud_noise(q: vec3<f32>, lod: f32) -> f32 {
-    return cloud_shape(q, lod) + cloud_detail(q, lod);
-}
-
-// What `cloud_noise` adds to `cloud_shape`.
+// What the third octave adds to `cloud_shape` at `q`, with the smallest at its mean.
 fn cloud_detail(q: vec3<f32>, lod: f32) -> f32 {
     let l = max(lod + log2(CLOUD_PERIODS.z), 0.0);
     return textureSampleLevel(cloud_pattern, cloud_sampler, q * CLOUD_PERIODS.z, l).x * CLOUD_WEIGHTS.z + 0.5 * CLOUD_WEIGHTS.w;
@@ -299,8 +293,8 @@ fn cloud_layer(dir: vec3<f32>, limit: f32, pixel_rad: f32) -> CloudHit {
     let thick = clamp((n - layer.y) / CLOUD_THICK, 0.0, 1.0);
     let light = main_light();
     let side = light - up * dot(light, up);
-    let towards = cloud_noise(cloud_coordinates(t * dir + side * CLOUD_RELIEF_M), lod);
-    let lit = clamp(0.5 + 5.0 * (n - towards), 0.0, 1.0);
+    let towards = cloud_shape(cloud_coordinates(t * dir + side * CLOUD_RELIEF_M), lod);
+    let lit = clamp(0.5 + 5.0 * (shape - towards), 0.0, 1.0);
 
     let beam = sky_sh.cloud_light.rgb;
     let slope = sky_sh.cloud_light.w;

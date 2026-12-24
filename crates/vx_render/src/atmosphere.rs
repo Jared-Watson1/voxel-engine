@@ -1764,6 +1764,52 @@ pub(crate) mod tests {
         assert!(!step(&mut pass, 0.0));
     }
 
+    /// Prints the GPU time of one rebuild of the static LUTs, which a drifting haze spreads over
+    /// two frames.
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_a_static_lut_rebuild() {
+        let Some((device, queue)) = headless_device(wgpu::Features::TIMESTAMP_QUERY) else {
+            eprintln!("no GPU adapter available, skipping the rebuild measurement");
+            return;
+        };
+        let radius_m = 300_000.0_f32;
+        let mut pass = AtmospherePass::new(&device, &queue);
+        pass.set_params(&AtmosphereParams::default(), f64::from(radius_m));
+        let frame = frame_input(radius_m, 2.0, Vec3::Y, Vec3::X, 64, 64);
+        let mut timer = GpuTimer::new(&device, &queue);
+        let mut sums = std::collections::BTreeMap::<&'static str, (f64, u32)>::new();
+        for i in 0..400 {
+            pass.set_air(&AirView {
+                haze_per_m: 1.0e-5 * f64::from(1 + i),
+                ..Default::default()
+            });
+            pass.prepare_frame(&queue, &frame, 64, 64);
+            timer.begin_frame(&device);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            pass.encode_luts(&mut encoder, &mut timer);
+            timer.end_frame(&mut encoder);
+            queue.submit([encoder.finish()]);
+            timer.after_submit();
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll");
+            timer.poll(&device);
+            let Some(timings) = timer.timings() else {
+                continue;
+            };
+            for name in ["transmittance lut", "multiple scattering lut"] {
+                if let Some(ms) = timings.pass_ms(name) {
+                    let sum = sums.entry(name).or_default();
+                    *sum = (sum.0 + ms, sum.1 + 1);
+                }
+            }
+        }
+        for (name, (sum, n)) in sums {
+            println!("LUT-REBUILD {name}: {:.4} ms over {n}", sum / f64::from(n));
+        }
+    }
+
     /// Row of the sky view LUT whose texel centre is the last one above the horizon.
     fn last_row_above_horizon() -> usize {
         let h = SKY_VIEW_SIZE[1] as f64;
