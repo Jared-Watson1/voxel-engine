@@ -198,13 +198,13 @@ pub struct LightingParams {
     /// [`LightingParams::GROUND_PLANT_RANGE_M`].
     pub ground_plant_range_m: f64,
     /// Distance from the camera within which every grass tuft and flower is drawn; from here
-    /// they thin and the kept ones grow (D74, `vx_core::flora::ground_keep`). Design default 45.
+    /// they thin and the kept ones grow (D74, `vx_core::flora::ground_keep`). Design default 65.
     /// Range [`LightingParams::GROUND_PLANT_FULL_RANGE_M`].
     pub ground_plant_full_m: f64,
     /// As `ground_plant_range_m`, for the shrubs. Design default 250. Range
     /// [`LightingParams::GROUND_PLANT_RANGE_M`].
     pub shrub_range_m: f64,
-    /// As `ground_plant_full_m`, for the shrubs. Design default 90. Range
+    /// As `ground_plant_full_m`, for the shrubs. Design default 130. Range
     /// [`LightingParams::GROUND_PLANT_FULL_RANGE_M`].
     pub shrub_full_m: f64,
     /// Distance from the camera at which a tree, shrub or boulder model switches from full
@@ -780,9 +780,9 @@ impl Default for LightingParams {
             half_res_ambient: true,
             vegetation_range_m: 1000.0,
             ground_plant_range_m: 250.0,
-            ground_plant_full_m: 45.0,
+            ground_plant_full_m: 65.0,
             shrub_range_m: 250.0,
-            shrub_full_m: 90.0,
+            shrub_full_m: 130.0,
             vegetation_lod_m: 30.0,
             vegetation_shadow_cascades: 2,
             impostor_range_m: 3000.0,

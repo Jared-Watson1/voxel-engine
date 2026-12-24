@@ -133,7 +133,7 @@ mod tests {
         // At the defaults: trees as impostors to 3,000 m (level 4 covers 4,096 m), boulders 500
         // (level 1: 512), shrubs and ground plants 250 (level 0: 256).
         assert_eq!(p.range_m, [3000.0, 500.0, 250.0, 250.0]);
-        assert_eq!((p.shrub_full_m, p.ground_full_m), (90.0, 45.0));
+        assert_eq!((p.shrub_full_m, p.ground_full_m), (130.0, 65.0));
         assert!(p.impostors);
         assert_eq!((p.impostor_from_m, p.impostor_to_m), (100.0, 140.0));
         assert_eq!(coverage_m(&config, 2), 1024.0);

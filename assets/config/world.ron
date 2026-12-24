@@ -74,9 +74,9 @@
         // thinned out, supported 0 to 1000 and at most the octree's level 0 (about 64 m times
         // lod_radius_chunks), and the distance within which every one is drawn, 5 to 500.
         // ground_plant_range_m: 250.0,
-        // ground_plant_full_m: 45.0,
+        // ground_plant_full_m: 65.0,
         // shrub_range_m: 250.0,
-        // shrub_full_m: 90.0,
+        // shrub_full_m: 130.0,
         vegetation_lod_m: 30.0,
         // vegetation_shadow_cascades: 2,
         // The local air (D60): what the climate at the camera makes of the visibility, the valley
