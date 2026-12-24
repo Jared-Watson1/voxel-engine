@@ -1783,6 +1783,7 @@ impl FramePasses {
     /// Takes the local air of the next frames (D60).
     fn set_air(&mut self, air: &AirView) {
         self.air = *air;
+        self.atmosphere.set_air(air);
     }
 
     /// Recreates the screen sized targets for a new surface size.

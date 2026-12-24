@@ -27,9 +27,9 @@ use glam::Vec3;
 use vx_core::AtmosphereParams;
 use wgpu::util::DeviceExt;
 
-use crate::FrameInput;
 use crate::post::{Exposure, uniform_entry};
 use crate::timing::GpuTimer;
+use crate::{AirView, FrameInput};
 
 pub(crate) const ATMOSPHERE_WGSL: &str = include_str!("../../../assets/shaders/atmosphere.wgsl");
 
@@ -223,6 +223,13 @@ fn froxel_angle_rad(view_proj: glam::Mat4) -> f32 {
     2.0 * (1.0 / focal).atan() / AERIAL_SIZE as f32
 }
 
+/// Single scattering albedo of the haze of a planet without aerosols of its own.
+const HAZE_ALBEDO: f64 = 0.9;
+/// Change of the aerosols' extinction, as a share of it, after which the static LUTs follow a
+/// drifting haze (D60). The optical depth along any ray changes by at most this share, so the
+/// transmittance steps by at most `0.01 / e = 0.4 %`, one step of an 8 bit display.
+const HAZE_STEP: f64 = 0.01;
+
 /// Per metre coefficients and radii derived from [`AtmosphereParams`] and the planet radius, in
 /// f64. The single derivation behind the uniform and the CPU reference of the transmittance.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -260,6 +267,28 @@ impl Coefficients {
             ozone_half_width_m: 0.5 * params.ozone_width_fraction * height,
             ground_albedo: params.ground_albedo,
         }
+    }
+
+    /// These coefficients with `haze_per_m` of extinction at the mean radius added to the aerosols
+    /// (D60), scattered and absorbed in the planet's own proportions and tinted as its own; a
+    /// planet without aerosols takes [`HAZE_ALBEDO`]. 0 changes nothing.
+    pub(crate) fn with_haze(mut self, haze_per_m: f64, params: &AtmosphereParams) -> Self {
+        if haze_per_m <= 0.0 {
+            return self;
+        }
+        let (scattering, absorption) = params.mie_per_m(self.bottom_m);
+        let own = scattering + absorption;
+        let albedo = if own > 0.0 {
+            scattering / own
+        } else {
+            HAZE_ALBEDO
+        };
+        for c in 0..3 {
+            let added = haze_per_m * params.mie_tint[c];
+            self.mie_scattering_per_m[c] += added * albedo;
+            self.mie_absorption_per_m[c] += added * (1.0 - albedo);
+        }
+        self
     }
 
     /// Longest segment inside the atmosphere that misses the ground: the chord through the top
@@ -463,6 +492,10 @@ pub(crate) struct AtmospherePass {
     /// Set by [`AtmospherePass::set_params`]; a frame whose planet radius differs is then logged.
     explicit_radius: bool,
     warned_radius: bool,
+    /// Extinction per metre the frame's local air adds to the aerosols, and the one the uniform and
+    /// the static LUTs were last built with (D60).
+    haze_per_m: f64,
+    drawn_haze_per_m: f64,
     /// Static LUTs still to recompute after a parameter change.
     dirty: StaticLuts,
     atmosphere_uniform: wgpu::Buffer,
@@ -933,6 +966,8 @@ impl AtmospherePass {
             radius_m: 10_000.0,
             explicit_radius: false,
             warned_radius: false,
+            haze_per_m: 0.0,
+            drawn_haze_per_m: 0.0,
             dirty: StaticLuts::Both,
             atmosphere_uniform,
             view_uniform,
@@ -1008,6 +1043,21 @@ impl AtmospherePass {
 
     pub(crate) fn coefficients(&self) -> Coefficients {
         Coefficients::new(&self.params, self.radius_m)
+            .with_haze(self.drawn_haze_per_m, &self.params)
+    }
+
+    /// Takes the local air of the next frames (D60).
+    pub(crate) fn set_air(&mut self, air: &AirView) {
+        self.haze_per_m = air.haze_per_m;
+    }
+
+    /// Whether the haze has drifted [`HAZE_STEP`] away from the one drawn. Clear air is always
+    /// drawn exactly.
+    fn haze_moved(&self) -> bool {
+        let (scattering, absorption) = self.params.mie_per_m(self.radius_m);
+        let moved = (self.haze_per_m - self.drawn_haze_per_m).abs();
+        moved > HAZE_STEP * (scattering + absorption + self.drawn_haze_per_m)
+            || (self.haze_per_m == 0.0 && moved > 0.0)
     }
 
     /// Writes the frame's uniforms. The frame's planet radius is the atmosphere's ground: when it
@@ -1034,7 +1084,12 @@ impl AtmospherePass {
             self.radius_m = frame_radius_m;
             self.dirty = StaticLuts::Both;
         }
+        // One rebuild takes two frames; a haze that drifts on during it waits for the next.
+        if self.dirty == StaticLuts::Current && self.haze_moved() {
+            self.dirty = StaticLuts::Both;
+        }
         if self.dirty == StaticLuts::Both {
+            self.drawn_haze_per_m = self.haze_per_m;
             let uniform = self.coefficients().uniform();
             queue.write_buffer(&self.atmosphere_uniform, 0, bytemuck::bytes_of(&uniform));
         }
@@ -1545,6 +1600,83 @@ pub(crate) mod tests {
             pass.encode_sky_sh(&mut encoder, &mut timer);
             queue.submit([encoder.finish()]);
         }
+    }
+
+    /// The haze adds its extinction to the aerosols' in their own proportions, whatever they are.
+    #[test]
+    fn haze_joins_the_planets_own_aerosols() {
+        let haze = 3.0e-4;
+        for (params, albedo) in [
+            (AtmosphereParams::default(), 0.02 / 0.022),
+            (
+                AtmosphereParams {
+                    mie_scattering_optical_depth: 0.0,
+                    mie_absorption_optical_depth: 0.0,
+                    mie_tint: [1.0, 0.5, 0.25],
+                    ..Default::default()
+                },
+                HAZE_ALBEDO,
+            ),
+        ] {
+            let clear = Coefficients::new(&params, 600_000.0);
+            assert_eq!(clear.with_haze(0.0, &params), clear);
+            let hazy = clear.with_haze(haze, &params);
+            for c in 0..3 {
+                let added =
+                    hazy.extinction_per_m(600_000.0)[c] - clear.extinction_per_m(600_000.0)[c];
+                let want = haze * params.mie_tint[c];
+                assert!((added / want - 1.0).abs() < 1.0e-9);
+                let scattered = hazy.mie_scattering_per_m[c] - clear.mie_scattering_per_m[c];
+                assert!((scattered / want / albedo - 1.0).abs() < 1.0e-9);
+            }
+        }
+    }
+
+    /// A haze thickening from clear to dense over a minute rebuilds the static LUTs in a small
+    /// share of the frames, never lags by more than two steps, and settles on clear exactly.
+    #[test]
+    fn drifting_haze_rebuilds_the_static_luts_at_a_cadence() {
+        let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+            eprintln!("no GPU adapter available, skipping the haze cadence");
+            return;
+        };
+        let radius_m = 600_000.0_f32;
+        let mut pass = AtmospherePass::new(&device, &queue);
+        pass.set_params(&AtmosphereParams::default(), f64::from(radius_m));
+        let frame = frame_input(radius_m, 2.0, Vec3::Y, Vec3::X, 64, 64);
+        let mut timer = GpuTimer::new(&device, &queue);
+        let mut step = |pass: &mut AtmospherePass, haze_per_m: f64| {
+            pass.set_air(&AirView {
+                haze_per_m,
+                ..Default::default()
+            });
+            pass.prepare_frame(&queue, &frame, 64, 64);
+            let rebuilt = pass.dirty == StaticLuts::Both;
+            let mut encoder = device.create_command_encoder(&Default::default());
+            pass.encode_luts(&mut encoder, &mut timer);
+            queue.submit([encoder.finish()]);
+            rebuilt
+        };
+        for _ in 0..4 {
+            step(&mut pass, 0.0);
+        }
+        let own = 0.022 / 720.0;
+        let dense = 8.8e-4;
+        let frames = 3600;
+        let mut rebuilds = 0;
+        for i in 1..=frames {
+            // The visibility eases on a logarithmic scale.
+            let haze = own * ((dense / own + 1.0f64).powf(f64::from(i) / f64::from(frames)) - 1.0);
+            rebuilds += u32::from(step(&mut pass, haze));
+            let lag = (haze - pass.drawn_haze_per_m).abs() / (own + haze);
+            assert!(lag < 2.0 * HAZE_STEP, "{lag} at {i}");
+        }
+        assert!((200..500).contains(&rebuilds), "{rebuilds} rebuilds");
+        for _ in 0..4 {
+            step(&mut pass, 0.0);
+        }
+        assert_eq!(pass.drawn_haze_per_m, 0.0);
+        assert!(!step(&mut pass, 0.0));
     }
 
     /// Row of the sky view LUT whose texel centre is the last one above the horizon.
