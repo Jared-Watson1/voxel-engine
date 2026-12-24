@@ -70,7 +70,7 @@ impl PlanetSampler {
         let lv = self.level(0);
         let mut elevation = [0.0; LANES];
         let mut scale = [0.0; LANES];
-        let mut lakes = [super::LakeNode::NONE; LANES];
+        let mut lakes = [None; LANES];
         let mut weights = [crate::height::ShapeWeights::SMOOTH; LANES];
         let mut cells = [(0u8, 0i32, 0i32); LANES];
         let mut places = [(0u8, 0.0f64, 0.0f64); LANES];
@@ -83,7 +83,7 @@ impl PlanetSampler {
             let (e, s, w) = self.atlas_base(&lv, face, gx, gy, &mut memo.stencil);
             elevation[l] = e;
             lakes[l] = self.lake_node(face, gx, gy, &mut memo.stencil);
-            scale[l] = s * self.lake_noise_share(&lakes[l]);
+            scale[l] = s * lakes[l].as_ref().map_or(1.0, |n| self.lake_noise_share(n));
             weights[l] = w;
             if self.filter.is_active() {
                 hydro[l] = self.atlas_hydro(face, gx, gy, &mut memo.stencil);
@@ -100,7 +100,9 @@ impl PlanetSampler {
             let (face, gx, gy) = places[l];
             elevation[l] =
                 self.landmark_elevation(&lv, face, gx, gy, dirs[l], elevation[l], noise[l]);
-            (elevation[l], noise[l]) = self.lake_bed(&lakes[l], elevation[l], noise[l]);
+            if let Some(lake) = &lakes[l] {
+                (elevation[l], noise[l]) = self.lake_bed(lake, elevation[l], noise[l]);
+            }
             out[l] = elevation[l] + noise[l];
         }
         if !lv.rivers.carves {

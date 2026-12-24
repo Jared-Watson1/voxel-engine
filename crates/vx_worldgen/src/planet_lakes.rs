@@ -116,14 +116,10 @@ impl LakeNode {
         share: [0.0; 4],
         level_m: [0.0; 4],
     };
-
-    fn is_none(&self) -> bool {
-        self.share == [0.0; 4]
-    }
 }
 
 impl PlanetSampler {
-    /// The lakes around the node at grid place `(gx, gy)` of `face`.
+    /// The lakes around the node at grid place `(gx, gy)` of `face`, `None` away from any.
     #[inline(always)]
     pub(super) fn lake_node(
         &self,
@@ -131,13 +127,13 @@ impl PlanetSampler {
         gx: f64,
         gy: f64,
         memo: &mut StencilMemo,
-    ) -> LakeNode {
+    ) -> Option<LakeNode> {
         let n0 = f64::from(self.atlas.cells_per_face());
         let (i, s) = atlas_cell(gx, n0);
         let (j, t) = atlas_cell(gy, n0);
         let cell = memo.lake(&self.atlas, &self.lake_nodes, face, i, j);
         if !cell.any {
-            return LakeNode::NONE;
+            return None;
         }
         let weights = [(1.0 - s) * (1.0 - t), s * (1.0 - t), (1.0 - s) * t, s * t];
         let mut node = LakeNode::NONE;
@@ -153,7 +149,7 @@ impl PlanetSampler {
                 node.level_m[k] /= node.share[k];
             }
         }
-        node
+        (node.share != [0.0; 4]).then_some(node)
     }
 
     /// Factor on the shape noise and the erosion filter at a node: 1 off lakes, falling to
@@ -167,9 +163,6 @@ impl PlanetSampler {
     /// The node's elevation and noise after the lakes shaped the ground they add up to.
     #[inline(always)]
     pub(super) fn lake_bed(&self, node: &LakeNode, elevation: f64, noise: f64) -> (f64, f64) {
-        if node.is_none() {
-            return (elevation, noise);
-        }
         let t = &self.params.terrain;
         let [water, ice, salt, shore] = node.share;
         let (mut elevation, mut noise) = (elevation, noise);

@@ -1463,7 +1463,7 @@ impl PlanetSampler {
         let mut memo = StencilMemo::new();
         let (elevation, scale, weights) = self.atlas_base(&lv, face, gx, gy, &mut memo);
         let lake = self.lake_node(face, gx, gy, &mut memo);
-        let scale = scale * self.lake_noise_share(&lake);
+        let scale = scale * lake.as_ref().map_or(1.0, |l| self.lake_noise_share(l));
         let hydro = if self.filter.is_active() {
             self.atlas_hydro(face, gx, gy, &mut memo)
         } else {
@@ -1479,7 +1479,10 @@ impl PlanetSampler {
         );
         let noise = noise[0];
         let elevation = self.landmark_elevation(&lv, face, gx, gy, unit, elevation, noise);
-        let (elevation, noise) = self.lake_bed(&lake, elevation, noise);
+        let (elevation, noise) = match &lake {
+            Some(lake) => self.lake_bed(lake, elevation, noise),
+            None => (elevation, noise),
+        };
         if !lv.rivers.carves {
             return elevation + noise;
         }
@@ -2654,7 +2657,8 @@ impl PlanetSampler {
         let mut scale = [0.0; TILE_NODES];
         let mut shapes = [ShapeWeights::SMOOTH; TILE_NODES];
         let mut hydro = [NodeHydro::NONE; TILE_NODES];
-        let mut lakes = [LakeNode::NONE; TILE_NODES];
+        // The nodes by a lake in the order of `k`: none on most tiles.
+        let mut lakes: Vec<(usize, LakeNode)> = Vec::new();
         let mut memo = StencilMemo::new();
         let interior = 0..=lv.cells;
         for k in (0..TILE_NODES).filter(|&k| valid[k]) {
@@ -2678,13 +2682,16 @@ impl PlanetSampler {
             };
             let (face, gx, gy) = places[k];
             (elevation[k], scale[k], shapes[k]) = self.atlas_base(lv, face, gx, gy, &mut memo);
-            lakes[k] = self.lake_node(face, gx, gy, &mut memo);
-            scale[k] *= self.lake_noise_share(&lakes[k]);
+            if let Some(lake) = self.lake_node(face, gx, gy, &mut memo) {
+                scale[k] *= self.lake_noise_share(&lake);
+                lakes.push((k, lake));
+            }
             if lv.filter_octaves > 0 {
                 hydro[k] = self.atlas_hydro(face, gx, gy, &mut memo);
             }
         }
 
+        let mut lakes = lakes.iter().peekable();
         let mut noise = [0.0; TILE_NODES];
         for row in (0..TILE_NODES).step_by(LANES) {
             if !valid[row..row + LANES].iter().any(|&v| v) {
@@ -2708,7 +2715,9 @@ impl PlanetSampler {
                 let (face, gx, gy) = places[k];
                 elevation[k] =
                     self.landmark_elevation(lv, face, gx, gy, dirs[k], elevation[k], noise[k]);
-                (elevation[k], noise[k]) = self.lake_bed(&lakes[k], elevation[k], noise[k]);
+                if let Some((_, lake)) = lakes.next_if(|l| l.0 == k) {
+                    (elevation[k], noise[k]) = self.lake_bed(lake, elevation[k], noise[k]);
+                }
                 tile.heights[k] = elevation[k] + noise[k];
                 tile.ridge[k] = ridge[l];
             }
