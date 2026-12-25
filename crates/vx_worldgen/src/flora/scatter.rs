@@ -20,13 +20,14 @@
 
 use glam::DVec3;
 use vx_core::flora::{
-    INSTANCE_SCALE_UNITS, INSTANCE_UNITS_PER_VOXEL, MAX_INSTANCE_MOISTURE, thin_roll,
+    DRIFT_CELL_M, DRIFT_COLOUR_CELL_M, DRIFT_COLOUR_STEPS, INSTANCE_SCALE_UNITS,
+    INSTANCE_UNITS_PER_VOXEL, MAX_INSTANCE_MOISTURE, drift_noise, thin_roll,
 };
 use vx_core::{FloraParams, InstanceFields, PackedInstance};
 use vx_voxel::{Brush, Chunk, ChunkKey, SAMPLES_PER_AXIS, Voxel};
 
 use super::Flora;
-use super::grid::{nth, smoothstep, value_noise};
+use super::grid::{nth, smoothstep};
 use super::species::{Layer, Species};
 use super::stand::{CLOSED, StandSeeds, cover_at, density_at, species_of, stand_at};
 use crate::PlanetSampler;
@@ -57,6 +58,8 @@ const MARGIN_SLACK_M: f64 = 0.05;
 /// Height in metres above a river's water below which nothing grows in its channel or on the
 /// lowest bank.
 const RIVER_CLEARANCE_M: f64 = 0.6;
+/// Cell of the noise the grass clumps follow (D74); a whole number of them fills the noise's period.
+const CLUMP_CELL_M: f64 = 5.0;
 
 /// A placed plant or rock before packing: its place on the level 0 surface and its look.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -100,6 +103,8 @@ pub(crate) struct Site {
     pub(crate) ground: Ground,
     /// The erosion filter's ridge value (D54), -1 in gullies to 1 on spurs; 0 where unknown.
     pub(crate) ridge: f64,
+    /// The open mud of a marsh (D58, D74), known only at a site of [`Rules::site`].
+    pub(crate) mud: bool,
 }
 
 /// What [`Rules::site_from`] needs: the surface point (body fixed metres) and its slope (rise
@@ -191,10 +196,10 @@ impl Rules {
         let lift = self.lapse_c_per_m * altitude_m.max(0.0);
         let temperature_c = climate.sea_level_c() - lift;
         let climate_moisture = climate.moisture();
-        let moisture = sampler
-            .ground_site(&point, climate_moisture, p, r, normal, None, memo)
-            .moisture;
-        self.site_from(SiteInputs {
+        let wet = sampler.ground_site(&point, climate_moisture, p, r, normal, None, memo);
+        let moisture = wet.moisture;
+        let mud = sampler.open_mud_at(&wet, 1.0 / (1.0 + slope * slope).sqrt(), p);
+        let site = self.site_from(SiteInputs {
             p,
             slope,
             altitude_m,
@@ -206,7 +211,8 @@ impl Rules {
             lake_floor: sampler
                 .lake_floor_material(&climate, p, altitude_m, 0.0)
                 .is_some(),
-        })
+        });
+        Site { mud, ..site }
     }
 
     /// The site from the values a caller already holds (the blend of the terrain mesh, D59's far
@@ -266,6 +272,7 @@ impl Rules {
             moisture,
             ground,
             ridge: 0.0,
+            mud: false,
         }
     }
 
@@ -426,6 +433,13 @@ impl Rules {
         let density = density_at(site.p.normalize_or(DVec3::Y), site, self, spacing_m);
         (density / (CLOSED * cover)).clamp(0.0, 1.0)
     }
+}
+
+/// Share of the ground plants kept at `place`: grass grows in clumps a few metres across with
+/// thinner sward between them (D74). The mean, 0.8, is the terrain pass's `CLUMP_MEAN`.
+fn clump(drift_seed: u32, place: [f64; 3]) -> f64 {
+    let noise = drift_noise(drift_seed.rotate_left(16), place, CLUMP_CELL_M);
+    0.35 + 0.65 * smoothstep(-0.4, 0.1, noise)
 }
 
 /// Cells per face edge of a layer's grid.
@@ -969,6 +983,10 @@ impl Scatter<'_> {
         if self.edits.iter().any(|b| b.signed_distance_m(s.p) < 1.0) {
             return None;
         }
+        // The open mud of a marsh stays bare, as the terrain draws it (D74).
+        if matches!(layer, Layer::Shrub | Layer::Ground) && site.mud {
+            return None;
+        }
         // Bare rock and scree of a landmark stay bare (D68).
         if self.sampler.landmark_bare_at(s.p) {
             return None;
@@ -981,7 +999,16 @@ impl Scatter<'_> {
         if pass.rivers
             && let Some(river) = self.sampler.river_at(c.dir)
         {
-            if site.altitude_m - river.surface_m < clearance {
+            // Behind its banks a valley's floor can lie under the river's level and still be dry
+            // land: the grass and flowers there keep clear of the channel alone, as the ground's
+            // own cover does, so a flood plain is an open meadow, not a bare lawn (D74).
+            let above_m = site.altitude_m - river.surface_m;
+            let above_m = if layer == Layer::Ground {
+                above_m.max(-river.depth_m)
+            } else {
+                above_m
+            };
+            if above_m < clearance {
                 return None;
             }
             // Beds and bars in the river's own materials stay bare (D57), and a plant on the bank
@@ -1022,18 +1049,25 @@ impl Scatter<'_> {
                     Ground::Grass(k) => usize::from(k),
                     _ => 0,
                 };
-                // Flowers in clumps of one colour, in mild meadows.
-                let clump = value_noise(flora.clump_seed(), site.p / 11.0);
+                // Flowers in drifts of one colour with a few between them, in mild meadows, where the terrain pass
+                // tints the ground with them beyond the plants (D74).
+                let place = site.p.to_array();
+                if nth(c.hash, 10) >= clump(flora.drift_seed(), place) {
+                    return None;
+                }
+                let drift = drift_noise(flora.drift_seed(), place, DRIFT_CELL_M);
                 let meadow = smoothstep(4.0, 9.0, site.temperature_c)
                     * (1.0 - smoothstep(24.0, 28.0, site.temperature_c))
                     * smoothstep(0.3, 0.45, site.moisture)
-                    * (1.0 - smoothstep(0.85, 0.95, site.moisture))
+                    * (1.0 - smoothstep(0.92, 1.0, site.moisture))
                     * f64::from(u8::from(kind != 2));
-                if nth(c.hash, 6) < 0.35 * meadow * smoothstep(0.25, 0.6, clump) {
-                    let colour = splitmix64(flora.clump_seed() ^ cell_of(site.p, 9.0));
+                if nth(c.hash, 6) < meadow * (0.05 + 0.55 * smoothstep(0.1, 0.45, drift)) {
+                    // A few of the next colour mix in where two drifts meet.
+                    let hue = drift_noise(!flora.drift_seed(), place, DRIFT_COLOUR_CELL_M)
+                        + 0.12 * (nth(c.hash, 9) - 0.5);
                     (
                         Species::Flower,
-                        (colour % 4) as usize,
+                        DRIFT_COLOUR_STEPS.iter().filter(|&&s| hue > s).count(),
                         0.8 + 0.4 * nth(c.hash, 5),
                     )
                 } else {
@@ -1104,14 +1138,6 @@ pub(crate) fn tree_size(
         scale *= max_age_scale * (0.9 + 0.1 * nth(hash, 10));
     }
     (scale, variant)
-}
-
-/// A hash key of the cell of `size_m` holding `p`.
-fn cell_of(p: DVec3, size_m: f64) -> u64 {
-    let c = (p / size_m).floor();
-    (c.x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ (c.y as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-        ^ (c.z as i64 as u64).wrapping_mul(0x1656_67B1_9E37_79F9)
 }
 
 /// True when `p` lies in the half open box `lo` to `hi`.

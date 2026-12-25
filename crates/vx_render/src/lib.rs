@@ -94,8 +94,9 @@ pub use surface_map::{
 };
 pub use terrain::FrameUniform;
 pub use vegetation::{
-    INSTANCE_POOL_INSTANCES, InstanceHandle, InstancePlacement, PreparedVegetationModels,
-    VegetationLod, VegetationModel, VegetationParams, VegetationStats, vegetation_bytes_at_most,
+    INSTANCE_POOL_INSTANCES, InstanceHandle, InstancePlacement, MAIN_REGION,
+    PreparedVegetationModels, VegetationLod, VegetationModel, VegetationParams, VegetationStats,
+    vegetation_bytes_at_most,
 };
 pub use water::{
     BodyLook, PaletteLook, WATER_PALETTE_SIZE, WATER_TIME_PERIOD_S, WaterLevelMap, WaterLook,
@@ -1478,6 +1479,23 @@ impl Renderer {
             .terrain
             .set_canopy_fade(&self.queue, tint.0, tint.1);
         self.passes.terrain.set_canopy_relief(&self.queue, &relief);
+        let look = materials::PlantLook {
+            ground: [
+                params.ground_full_m.max(1.0),
+                params.range_m[3],
+                params.ground_per_m2,
+                params.plant_slope.max(1.0e-3),
+            ],
+            shrub: [
+                params.shrub_full_m.max(1.0),
+                params.range_m[2],
+                params.shrubs_per_m2,
+                0.0,
+            ],
+            drift_seed: params.drift_seed,
+            pad: [0; 3],
+        };
+        self.passes.terrain.set_plant_look(&self.queue, look);
     }
 
     /// Switches the vegetation's cull and draws (`--no-vegetation` for the A/B); on by default.

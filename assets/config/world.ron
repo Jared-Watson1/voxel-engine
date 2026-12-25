@@ -69,10 +69,16 @@
         // half_res_ambient: true,
         // Vegetation (D59): the distance of the first coarser model level (half for grass and
         // flowers), doubling per level, supported 5 to 500. Preset: the tree draw distance in
-        // metres (boulders to a half, shrubs to 0.15 and ground plants to 0.04 of it; 0 none),
-        // supported 0 to 5000, High 1000; the shadow cascades the plants cast into, nearest
-        // first, 0 to 4, High 2.
+        // metres (boulders to a half; 0 draws no plant at all), supported 0 to 5000, High 1000;
+        // the shadow cascades the plants cast into, nearest first, 0 to 4, High 2.
         // vegetation_range_m: 1000.0,
+        // Preset. Grass and flowers, then shrubs (D74): the distance by which the last have
+        // thinned out, supported 0 to 1000 and at most the octree's level 0 (about 64 m times
+        // lod_radius_chunks), and the distance within which every one is drawn, 5 to 500.
+        // ground_plant_range_m: 250.0,
+        // ground_plant_full_m: 65.0,
+        // shrub_range_m: 250.0,
+        // shrub_full_m: 130.0,
         vegetation_lod_m: 30.0,
         // vegetation_shadow_cascades: 2,
         // The local air (D60): what the climate at the camera makes of the visibility, the valley

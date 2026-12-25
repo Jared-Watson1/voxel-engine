@@ -100,8 +100,7 @@ impl Species {
         match self {
             Species::Conifer | Species::Broadleaf | Species::Acacia => 6,
             Species::Cactus | Species::Boulder => 4,
-            Species::Shrub => 3,
-            Species::Grass | Species::Flower => 2,
+            Species::Shrub | Species::Grass | Species::Flower => 3,
         }
     }
 
@@ -773,7 +772,8 @@ fn flower(h: u64, kind: usize, size: f64, voxel_m: f64) -> Shape {
             sink_m: 0.1,
         },
         palette,
-        vec![1],
+        // The petals keep their colour at the coarse levels, so a drift reads from afar (D74).
+        vec![2],
         Box::new(shape),
     )
 }

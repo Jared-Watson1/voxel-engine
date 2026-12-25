@@ -482,6 +482,14 @@ impl TerrainPass {
         self.materials.set_canopy_relief(queue, relief);
     }
 
+    pub(crate) fn set_plant_look(
+        &mut self,
+        queue: &wgpu::Queue,
+        look: crate::materials::PlantLook,
+    ) {
+        self.materials.set_plant_look(queue, look);
+    }
+
     pub(crate) fn set_canopy_fade(&mut self, queue: &wgpu::Queue, from_m: f32, full_m: f32) {
         self.materials.set_canopy_fade(queue, from_m, full_m);
     }

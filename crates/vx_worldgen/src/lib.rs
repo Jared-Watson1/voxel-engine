@@ -35,7 +35,9 @@ pub use atlas::{
 pub use blend::mesh_surface_chunk;
 pub use cache::HeightCacheStats;
 pub use discovery::{Discovery, DiscoveryEntry, Remarkability};
-pub use flora::{Flora, FloraModel, FloraSite, Layer, ModelMesh, ScatterStats, Species};
+pub use flora::{
+    Flora, FloraModel, FloraSite, Layer, ModelMesh, ScatterStats, Species, flower_drift_seed,
+};
 pub use geology::{Geology, Province, ProvinceKind};
 pub use ground::GroundMemo;
 pub use hydro::{LakeRecord, LakeType, ReachClass, RiverSample, WaterMix, WaterOptics};

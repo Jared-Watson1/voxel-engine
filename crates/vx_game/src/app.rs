@@ -1782,7 +1782,7 @@ impl Running {
                 } else {
                     config.lighting
                 },
-                &planet.flora,
+                &planet,
             ));
         self.apply_display(&config, args);
         if let Some(mut old) = self.world.take() {

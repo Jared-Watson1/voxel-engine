@@ -43,6 +43,9 @@ struct Params {
     // x: 1 when trees draw as impostors. y and z: the crossfade band from the model to the
     // impostor. w: 0.
     impostor: vec4<f32>,
+    // Distances within which every shrub (x) and ground plant (y) is drawn; beyond, they thin
+    // to nothing at their range (D74). zw: 0.
+    full: vec4<f32>,
     view_count: u32,
     draw_count: u32,
     batch_count: u32,
@@ -148,6 +151,7 @@ const WORKGROUP: u32 = 64u;
 const INSTANCE_UNIT_SCALE: f32 = 64.0;
 const GROUND_LAYER: u32 = 3u;
 const TREE_LAYER: u32 = 0u;
+const SHRUB_LAYER: u32 = 2u;
 const NO_IMPOSTOR: u32 = 0xffffffffu;
 const VIEW_MODELS: u32 = 1u;
 const VIEW_IMPOSTORS: u32 = 2u;
@@ -163,6 +167,32 @@ fn tree_keep(d: f32) -> f32 {
         return 1.0;
     }
     return max(params.lod.y / d, params.lod.z);
+}
+
+// vx_core::flora::GROUND_KEEP_END and GROUND_GROWTH_MAX.
+const GROUND_KEEP_END: f32 = 0.55;
+const GROUND_GROWTH_MAX: f32 = 1.5;
+// Share of the kept share over which a thinned plant shrinks away before it goes.
+const GROUND_SHRINK: f32 = 0.3;
+
+// vx_core::flora::ground_keep.
+fn ground_keep(d: f32, full_m: f32, range_m: f32) -> f32 {
+    return full_m / max(d, full_m) * (1.0 - smoothstep(GROUND_KEEP_END * range_m, range_m, d));
+}
+
+// Scale factor of a shrub or ground plant with the thinning roll `roll` at distance `d` (D74):
+// the kept ones grow to hold the cover, and each shrinks away before its share is reached, so
+// none pops.
+fn ground_scale(roll: f32, d: f32, full_m: f32, range_m: f32) -> f32 {
+    let keep = ground_keep(d, full_m, range_m);
+    if roll >= keep {
+        return 0.0;
+    }
+    let grown = min(inverseSqrt(keep), GROUND_GROWTH_MAX);
+    if keep >= 1.0 {
+        return 1.0;
+    }
+    return grown * smoothstep(0.0, GROUND_SHRINK, (keep - roll) / keep);
 }
 
 fn sphere_visible(view: u32, centre: vec3<f32>, radius: f32) -> bool {
@@ -247,7 +277,9 @@ fn decide(view: u32, batch: Batch, index: u32) -> Decision {
     var models_drawn = (flags & VIEW_MODELS) != 0u;
     var impostor = false;
     var fade = 1.0 - smoothstep(1.0 - params.lod.w, 1.0, d / range);
-    if model.layer == TREE_LAYER {
+    if model.layer >= SHRUB_LAYER {
+        fade = ground_scale(thin_roll(inst.w2 >> 8u), d, params.full[model.layer - SHRUB_LAYER], range);
+    } else if model.layer == TREE_LAYER {
         // Far trees thin out, the kept ones grow to keep the cover (M4.8 V).
         let keep = tree_keep(d);
         if thin_roll(inst.w2 >> 8u) >= keep {
@@ -289,7 +321,10 @@ fn decide(view: u32, batch: Batch, index: u32) -> Decision {
     let first = params.lod.x * model.lod_scale;
     var lod = 0u;
     if d > first {
-        lod = min(u32(floor(log2(d / first))) + 1u, model.lods - 1u);
+        // A level per doubling of the distance, per fourfold for the ground plants, whose last
+        // level is one or two voxels.
+        let octaves = log2(d / first) * select(1.0, 0.5, model.layer == GROUND_LAYER);
+        lod = min(u32(floor(octaves)) + 1u, model.lods - 1u);
     }
     out.keep = true;
     out.draw = model.first_draw + lod;

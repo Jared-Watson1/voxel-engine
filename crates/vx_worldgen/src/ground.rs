@@ -353,16 +353,33 @@ impl PlanetSampler {
             };
         }
         if t.marsh_hand_m > 0.0 {
-            let flat = smoothstep(MARSH_COS_NONE, MARSH_COS_FULL, normal_up);
-            let low = 1.0 - smoothstep(4.0 * t.marsh_hand_m, 8.0 * t.marsh_hand_m, site.hand_m);
-            let wet = smoothstep(MARSH_WET_FROM, MARSH_WET_FULL, site.climate);
-            let marsh = flat * low * wet;
+            let marsh = self.marsh_share(site, normal_up);
             if marsh > 0.0 {
                 let open = pools();
                 shares.mud = MARSH_MUD_SHARE * marsh * open * (1.0 - shares.total()).max(0.0);
             }
         }
         shares
+    }
+
+    /// How far the ground at `site` is a marsh, 0 to 1: flat, low over the drainage and in a wet
+    /// climate.
+    fn marsh_share(&self, site: &GroundSite, normal_up: f64) -> f64 {
+        let t = &self.params().terrain;
+        let flat = smoothstep(MARSH_COS_NONE, MARSH_COS_FULL, normal_up);
+        let low = 1.0 - smoothstep(4.0 * t.marsh_hand_m, 8.0 * t.marsh_hand_m, site.hand_m);
+        let wet = smoothstep(MARSH_WET_FROM, MARSH_WET_FULL, site.climate);
+        flat * low * wet
+    }
+
+    /// Whether the ground at body fixed `p` is a marsh's open mud, where no small plant stands
+    /// (D74): the mud the cover gives gentle ground, half of its largest share or more.
+    pub(crate) fn open_mud_at(&self, site: &GroundSite, normal_up: f64, p: DVec3) -> bool {
+        if self.params().terrain.marsh_hand_m <= 0.0 {
+            return false;
+        }
+        let marsh = self.marsh_share(site, normal_up);
+        marsh >= 0.5 && marsh * self.marsh_open(p) >= 0.5
     }
 
     /// The rock, soil and gravel shares at ground moisture `moisture` over `relief` with the

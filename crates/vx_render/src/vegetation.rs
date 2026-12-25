@@ -66,7 +66,7 @@ const INITIAL_BATCHES: usize = 1024;
 /// resident (the drawn leaves and their hidden parents within the layers' levels).
 pub const INSTANCE_POOL_INSTANCES: usize = 1 << 20;
 /// Visible instances the main view's list holds, and each shadow view's.
-const MAIN_REGION: u32 = 256 * 1024;
+pub const MAIN_REGION: u32 = 256 * 1024;
 const SHADOW_REGION: u32 = 64 * 1024;
 /// Impostors the main view's list holds, and each shadow view's (M4.8 V).
 const MAIN_IMPOSTORS: u32 = 192 * 1024;
@@ -321,12 +321,26 @@ pub struct VegetationParams {
     pub impostor_shadow_cascades: u32,
     /// Scale of the terrain's far canopy relief beyond the trees (`LightingParams::canopy_relief`).
     pub canopy_relief: f32,
+    /// Distances within which every shrub and every ground plant is drawn; beyond, they thin to
+    /// nothing at `range_m[2]` and `range_m[3]` and the terrain pass draws their look (D74).
+    pub shrub_full_m: f32,
+    /// See `shrub_full_m`.
+    pub ground_full_m: f32,
+    /// Shrub and ground plant candidates per square metre at a density of 1; 0 leaves the
+    /// terrain without their look.
+    pub shrubs_per_m2: f32,
+    /// See `shrubs_per_m2`.
+    pub ground_per_m2: f32,
+    /// Slope (rise over run) at which plants stop growing.
+    pub plant_slope: f32,
+    /// Seed of the flower drifts (`vx_core::flora::drift_noise`).
+    pub drift_seed: u32,
 }
 
 impl Default for VegetationParams {
     fn default() -> Self {
         Self {
-            range_m: [1000.0, 500.0, 150.0, 40.0],
+            range_m: [1000.0, 500.0, 250.0, 250.0],
             lod_m: 30.0,
             shadow_cascades: 2,
             sway: 0.01,
@@ -338,6 +352,12 @@ impl Default for VegetationParams {
             impostor_to_m: 140.0,
             impostor_shadow_cascades: 3,
             canopy_relief: 1.0,
+            shrub_full_m: 130.0,
+            ground_full_m: 65.0,
+            shrubs_per_m2: 0.0,
+            ground_per_m2: 0.0,
+            plant_slope: 1.0,
+            drift_seed: 0,
         }
     }
 }
@@ -389,6 +409,7 @@ struct CullParams {
     range_m: [f32; 4],
     lod: [f32; 4],
     impostor: [f32; 4],
+    full: [f32; 4],
     view_count: u32,
     draw_count: u32,
     batch_count: u32,
@@ -1066,8 +1087,10 @@ impl VegetationPass {
                 .unwrap_or(30.0);
             extent = extent.max(model_extent * i.scale() as f32);
         }
-        // The far trees grow by up to the inverse square root of the kept share.
-        let growth = 1.0 / self.params.keep_min.clamp(0.1, 1.0).sqrt();
+        // The far trees grow by up to the inverse square root of the kept share, the thinned
+        // ground plants and shrubs by up to `GROUND_GROWTH_MAX`.
+        let growth = (1.0 / self.params.keep_min.clamp(0.1, 1.0).sqrt())
+            .max(vx_core::flora::GROUND_GROWTH_MAX as f32);
         ((lo + hi) * 0.5, (hi - lo).length() * 0.5 + extent * growth)
     }
 
@@ -1372,6 +1395,7 @@ impl VegetationPass {
                 p.fade.clamp(0.0, 1.0),
             ],
             impostor: [f32::from(u8::from(impostors_on)), band_from, band_to, 0.0],
+            full: [p.shrub_full_m.max(1.0), p.ground_full_m.max(1.0), 0.0, 0.0],
             view_count: self.view_count,
             draw_count,
             batch_count: self.batches.len() as u32,
