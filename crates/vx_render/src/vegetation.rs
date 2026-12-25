@@ -391,7 +391,8 @@ pub struct VegetationStats {
     pub instances: usize,
     /// Instances the pool holds.
     pub instance_capacity: usize,
-    /// Instances and triangles the main view drew, read back a few frames late.
+    /// Instances and triangles the main view drew, read back a few frames late. An instance in the
+    /// band between two levels counts at both.
     pub drawn_instances: u32,
     /// Triangles of the drawn instances.
     pub drawn_triangles: u64,

@@ -186,6 +186,17 @@ struct SurfaceMaterial {
     glossy: bool,
 };
 
+// Unit normal of the G-buffer's `stored` at `p` relative to the planet centre: the local up where
+// none is stored. Next to pixels a dither discards, the Radeon 860M (RADV) loses the write of the
+// normal, about one pixel in a billion, and a normalized zero would light it to the largest value,
+// which the bloom spreads into a flash.
+fn surface_normal(stored: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+    if dot(stored, stored) < 0.25 {
+        return normalize(p);
+    }
+    return normalize(stored);
+}
+
 // GGX normal distribution for the cosine `n_h` and alpha squared `a2` (Walter et al. 2007, as
 // in Karis 2013, https://blog.selfshadow.com/publications/s2013-shading-course/karis/
 // s2013_pbs_epic_notes_v2.pdf).
@@ -741,7 +752,7 @@ fn fs_ambient(in: VertexOut) -> AmbientOut {
     let sky = sky_frame(cam.lut_camera);
     let albedo = textureLoad(albedo_tex, coord, 0);
     let packed = textureLoad(normal_tex, coord, 0);
-    let normal = normalize(packed.xyz);
+    let normal = surface_normal(packed.xyz, cam.camera_raw + pos);
     let ao_last = vec2<i32>(textureDimensions(ao_tex)) - 1;
     let ao = textureLoad(ao_tex, min(texel, ao_last), 0).x;
     let low = low_frequency(uv, pos, distance, dir, normal, albedo.a, packed.w, ao, sky, cam);
@@ -950,7 +961,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         } else {
             let albedo = textureLoad(albedo_tex, coord, 0);
             let packed = textureLoad(normal_tex, coord, 0);
-            let normal = normalize(packed.xyz);
+            let normal = surface_normal(packed.xyz, camera_raw + pos);
             var m: SurfaceMaterial;
             m.albedo = albedo.rgb;
             m.roughness = albedo.a;

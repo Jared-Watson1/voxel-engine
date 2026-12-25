@@ -395,9 +395,9 @@ fn a_model_changes_its_level_through_a_dithered_band() {
     });
     let (red, green) = ([230, 20, 20], [20, 230, 20]);
     // Red pixels with the change `steps` levels ahead of the plant.
-    let mut drawn = |next: [u8; 3], steps: f32| {
+    let mut drawn = |lods: [VegetationLod; 2], steps: f32| {
         let model = VegetationModel {
-            lods: vec![box_lod(4, 8, red), box_lod(4, 8, next)],
+            lods: lods.to_vec(),
             ..red_tree()
         };
         let prepared = PreparedVegetationModels::new(&[model]).expect("models");
@@ -420,18 +420,32 @@ fn a_model_changes_its_level_through_a_dithered_band() {
         passes.vegetation.free(handle);
         pixels
     };
-    let whole = drawn(red, 1.0);
+    let to = |next| [box_lod(4, 8, red), box_lod(4, 8, next)];
+    let whole = drawn(to(red), 1.0);
     assert!(whole > 20, "the model wrote {whole} pixels");
     let shares = [0.9, 0.7, 0.5, 0.3, 0.1].map(|s| {
         let steps = s * LOD_BAND;
-        assert_eq!(drawn(red, steps), whole, "a hole {steps} before the change");
-        drawn(green, steps)
+        assert_eq!(
+            drawn(to(red), steps),
+            whole,
+            "a hole {steps} before the change"
+        );
+        drawn(to(green), steps)
     });
-    assert_eq!(drawn(green, 1.1 * LOD_BAND), whole);
-    assert_eq!(drawn(green, -0.01), 0);
+    assert_eq!(drawn(to(green), 1.1 * LOD_BAND), whole);
+    assert_eq!(drawn(to(green), -0.01), 0);
     assert!(
         shares[0] < whole && shares[4] > 0 && shares.windows(2).all(|w| w[1] < w[0]),
         "{shares:?} of {whole}"
+    );
+    // The next level draws its own share alone: a larger one hides none of the pixels left to
+    // the level before it.
+    let mut larger = |steps| drawn([box_lod(4, 8, green), box_lod(8, 12, red)], steps);
+    let all = larger(-0.01);
+    let half = larger(0.5 * LOD_BAND);
+    assert!(
+        half > all / 4 && half < 3 * all / 4,
+        "{half} of {all} half way through the band"
     );
 }
 

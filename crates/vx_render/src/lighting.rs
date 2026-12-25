@@ -894,6 +894,33 @@ mod tests {
         }
     }
 
+    /// A pixel whose normal was never written is lit as level ground, not to a NaN; terrain
+    /// normals, longer than one by their level code, come out as unit vectors.
+    #[test]
+    fn a_missing_normal_is_the_local_up() {
+        let Some((device, queue)) =
+            crate::atmosphere::tests::headless_device(wgpu::Features::empty())
+        else {
+            eprintln!("no GPU adapter available, skipping a_missing_normal_is_the_local_up");
+            return;
+        };
+        let probe = r"
+@group(1) @binding(7) var<storage, read_write> probe_out: array<vec4<f32>>;
+
+@compute @workgroup_size(1)
+fn normal_probe() {
+    let p = vec3<f32>(0.0, 3.0e5, 0.0);
+    probe_out[0] = vec4<f32>(surface_normal(vec3<f32>(0.0), p), 0.0);
+    probe_out[1] = vec4<f32>(surface_normal(vec3<f32>(0.0, 0.0, 1.0), p), 0.0);
+    probe_out[2] = vec4<f32>(surface_normal(vec3<f32>(-17.0, 0.0, 0.0), p), 0.0);
+}
+";
+        let values = run_probe(&device, &queue, probe, "normal_probe", None, 3);
+        assert_eq!(values[0], [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(values[1], [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(values[2], [-1.0, 0.0, 0.0, 0.0]);
+    }
+
     /// The BRDF cases the probe integrates: GGX roughness and the cosine of the view angle.
     const LOBE_CASES: [(f32, f32); 8] = [
         (1.0, 1.0),

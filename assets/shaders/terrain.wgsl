@@ -1052,7 +1052,8 @@ const SHRUB_CELL_M: f32 = 4.0;
 const TUFT_CELLS: i32 = 3200;
 const SHRUB_CELLS: i32 = 7500;
 const GRAIN_VOXEL_M: f32 = 0.25;
-// Smallest and largest shrub of the grain, which cover about what `SHRUB_COVER` gives one from above.
+// Smallest and largest shrub of the grain, whose cover is near the mean's at the usual slants and
+// somewhat over it from straight above.
 const SHRUB_RADIUS_M: vec2<f32> = vec2<f32>(0.3, 1.3);
 // Metres of ground under a pixel over which the shrubs' grain turns into their mean cover: a
 // shrub of a few pixels is a dot.
