@@ -1052,6 +1052,8 @@ const SHRUB_CELL_M: f32 = 4.0;
 const TUFT_CELLS: i32 = 3200;
 const SHRUB_CELLS: i32 = 7500;
 const GRAIN_VOXEL_M: f32 = 0.25;
+// Smallest and largest shrub of the grain, which cover about what `SHRUB_COVER` gives one from above.
+const SHRUB_RADIUS_M: vec2<f32> = vec2<f32>(0.3, 1.3);
 // Metres of ground under a pixel over which the shrubs' grain turns into their mean cover: a
 // shrub of a few pixels is a dot.
 const SHRUB_GRAIN_FROM_M: f32 = 0.2;
@@ -1411,7 +1413,7 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
             let shrub_detail = 1.0 - smoothstep(SHRUB_GRAIN_FROM_M, SHRUB_GRAIN_NONE_M, tile_footprint_m);
             var leaf = SHRUB_LEAF;
             if shrub_detail > 0.0 && shrubs_missing > 0.0 {
-                let grain = plant_grain(shrub_rows(plane_m), SHRUB_CELL_M, SHRUB_CELLS, vec2<f32>(0.4, 1.7),
+                let grain = plant_grain(shrub_rows(plane_m), SHRUB_CELL_M, SHRUB_CELLS, SHRUB_RADIUS_M,
                     clamp(1.0 + 1.5 * m + 0.8 * near, 0.15, 2.0) * shrub_density * materials.shrubs.z * SHRUB_CELL_M * SHRUB_CELL_M, axis + 4u);
                 shrub_cover = mix(shrubs, mix(0.3 * shrubs, 1.0, grain.w), shrub_detail);
                 leaf *= mix(1.0, 0.8 + 0.6 * grain.z, shrub_detail);
