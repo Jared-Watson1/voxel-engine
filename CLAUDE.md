@@ -18,7 +18,7 @@ The look is based on the indie voxel game Lay of the Land (Jared, 2026-10-27). T
 
 ## Status
 
-On `main`: M0 to M4.8 (a 600 km planet from a cached atlas, landmarks, corridor rivers, vegetation, atmosphere and shadows, quality presets). Open in M4.8: the High walk exit (8 % off M4.7), landmark ranking and near viewpoints, a measurement on the M1, Jared's walk through. Next: the M4.6 leftovers (tributaries D55, lakes and ice D56 and D62, local air D60, braided threads), then M5, which waits on D7 and D65. Every milestone as built, with its numbers, is in the vault: `Product/Voxel Engine State Log — Milestones as Built.md`. Keep this section under ten lines; history goes there.
+On `main`: M0 to M4.8 (a 600 km planet from a cached atlas, landmarks, corridor rivers, vegetation, atmosphere and shadows, quality presets). Open in M4.8: the High walk exit (8 % off M4.7), landmark ranking and near viewpoints, a measurement on the M1, Jared's walk through. On `m46-close`, waiting for Jared's word: local air (D60), lakes and ice (D56, D62), the 300 km default world (D73), ground plants that reach further (D74). Next: tributaries (D55) and braided threads, then M5, which waits on D7 and D65. Every milestone as built, with its numbers, is in the vault: `Product/Voxel Engine State Log — Milestones as Built.md`. Keep this section under ten lines; history goes there.
 
 ## Stack (D1, accepted 2026-10-26)
 
