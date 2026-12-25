@@ -52,6 +52,9 @@ impl Budgets {
     /// would reload and store the G-buffer, about 2 ms on the M1), so their share is measured as
     /// the difference of an A/B with `--no-vegetation`, plus the instance cull, which is timed as
     /// its own compute pass. Proposed by the M4.6 work order for the G-buffer and shadow share.
+    /// Measured 2026-12-24 on the Radeon 860M at High, 1080p, walking in grassland (seed 12,
+    /// 300 km): 0.25 ms by that A/B with the ground plants of D74 (one run each). The plants the
+    /// terrain pass draws beyond them stay on in the A/B and count to the terrain.
     pub const VEGETATION_MS: f64 = 1.0;
     /// GPU bytes of the vegetation (D59): the model pool, the instance pool and its batch table,
     /// the visible lists of the main view and the near cascades and the draw arguments, and
