@@ -563,7 +563,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let push = got[0];
         assert!((0.0..=behind).contains(&push), "{c:?}: {push}");
         assert!(height - push * sin_up >= -1.0e-3, "{c:?}: {push} is sunk");
-        // As far behind the crown as the ground lets it.
+        // A corner goes as far behind the crown as the ground lets it.
         assert!(
             push == behind || height - push * sin_up < 1.0e-3,
             "{c:?}: {push} falls short"

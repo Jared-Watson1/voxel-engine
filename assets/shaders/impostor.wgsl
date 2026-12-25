@@ -188,6 +188,7 @@ const CORNERS: array<vec2<f32>, 4> = array<vec2<f32>, 4>(
 // How far down the light a shadow caster's corner at `height` over the tree's foot moves, at most
 // `behind`, for a light of zenith cosine `sin_up`: not under the foot, from where it would cast no
 // shadow. Along the light a corner's shadow falls on one place, so the shadow keeps its outline.
+// Level ground is assumed: a slope that faces the light still cuts the shadow.
 fn caster_push(height: f32, behind: f32, sin_up: f32) -> f32 {
     return clamp(height / max(sin_up, 1.0e-3), 0.0, behind);
 }

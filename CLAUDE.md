@@ -18,7 +18,7 @@ The look is based on the indie voxel game Lay of the Land (Jared, 2026-10-27). T
 
 ## Status
 
-On `main`: M0 to M4.8 (a 600 km planet from a cached atlas, landmarks, corridor rivers, vegetation, atmosphere and shadows, quality presets). Open in M4.8: the High walk exit (8 % off M4.7), landmark ranking and near viewpoints, a measurement on the M1, Jared's walk through. On `m46-close`, waiting for Jared's word: local air (D60), lakes and ice (D56, D62), the 300 km default world (D73), ground plants that reach further (D74). Next: tributaries (D55) and braided threads, then M5, which waits on D7 and D65. Every milestone as built, with its numbers, is in the vault: `Product/Voxel Engine State Log — Milestones as Built.md`. Keep this section under ten lines; history goes there.
+On `main`: M0 to M4.8 (a planet from a cached atlas, landmarks, corridor rivers, vegetation, atmosphere and shadows, quality presets) and the M4.6 close: local air (D60), lakes and ice (D56, D62), the 300 km default world (D73), ground plants that reach further (D74). Open in M4.8: the High walk exit (8 % off M4.7), landmark ranking and near viewpoints, a measurement on the M1, Jared's walk through. Next: tributaries (D55) and braided threads, then M5, which waits on D7 and D65. Every milestone as built, with its numbers, is in the vault: `Product/Voxel Engine State Log — Milestones as Built.md`. Keep this section under ten lines; history goes there.
 
 ## Stack (D1, accepted 2026-10-26)
 
@@ -119,7 +119,7 @@ cargo run --release -p vx_game -- --walk-test                   walk, sprint and
 cargo run --release -p vx_game -- --river-walk   the walk test along the bank of the nearest river, downstream, for 30 s (river_walk_* in the BENCH line)
 cargo run --release -p vx_game -- --walk --pitch -20 --no-overlay --screenshot out.png   a screenshot standing on the ground with the HUD (also --no-hud)
 cargo run --release -p vx_game -- --time-of-day 0.27 --altitude 8   start at a local solar time, optionally high above the terrain (also --latitude, --longitude)
-cargo run --release -p vx_game -- --weather clear|haze|fog|overcast   hold the local air at one of the four, for example --weather fog (default: from the climate and the hour, D60)
+cargo run --release -p vx_game -- --weather fog                  hold the local air: --weather clear, --weather haze, --weather fog or --weather overcast (default: from the climate and the hour, D60)
 cargo run --release -p vx_game -- --no-vsync --warp 60 --exposure 1  uncapped, time warp, exposure (also --seed, --workers, --lod-radius)
 cargo run --release -p vx_game -- --screenshot out.png          save a PNG after the world settles and exit (add --no-overlay)
 cargo run --release -p vx_game -- --altitude 1500 --screenshot orbit.png   the planet from orbit (continents, ice caps)
