@@ -1421,7 +1421,7 @@ fn crossfade_sides_cover_every_pixel_exactly_once() {
 
 /// The results of the compute shader `source` (entry point `main`) for `cases`: they are bound as
 /// read only storage at 0, the results at 1.
-fn run_kernel(
+pub(crate) fn run_kernel(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     source: &str,
@@ -1485,7 +1485,7 @@ fn run_kernel(
 }
 
 /// The text of `source` from `from` up to the next `to`.
-fn cut<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
+pub(crate) fn cut<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
     let begin = source.find(from).expect(from);
     let len = source[begin..].find(to).expect(to);
     &source[begin..begin + len]

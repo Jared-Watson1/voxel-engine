@@ -4,6 +4,7 @@ use vx_core::{Budgets, InstanceFields, ModelVertex, PackedInstance};
 
 use super::*;
 use crate::atmosphere::tests::{frame_input, headless_device};
+use crate::terrain::tests::{cut, run_kernel};
 use crate::{FramePasses, TerrainPoolConfig};
 
 /// A box of `w` by `h` by `w` model voxels on the base centre, wound as the flora mesher winds
@@ -521,4 +522,51 @@ fn a_far_tree_draws_as_its_baked_impostor_and_a_near_one_as_its_model() {
     passes.vegetation.free(handle);
     let memory = passes.gpu_memory();
     assert!(memory.vegetation_bytes <= vegetation_bytes_at_most(&prepared));
+}
+
+/// The shadow caster of an impostor stands behind its crown as the light sees it, yet no corner of
+/// it under the tree's foot, where the ground would cut the tree's shadow short.
+#[test]
+fn an_impostors_shadow_caster_stays_over_the_ground() {
+    let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+        eprintln!("no GPU adapter available, skipping the shadow caster test");
+        return;
+    };
+    let kernel = r#"
+@group(0) @binding(0) var<storage, read> cases: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> results: array<vec2<f32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < arrayLength(&cases) {
+        let c = cases[id.x];
+        results[id.x] = vec2<f32>(caster_push(c.x, c.y, c.z), 0.0);
+    }
+}
+"#;
+    let source = [
+        cut(IMPOSTOR_WGSL, "fn caster_push", "// The quad corner"),
+        kernel,
+    ]
+    .join("\n");
+    let cases: Vec<[f32; 4]> = (0..400u16)
+        .map(|i| {
+            let (h, s) = (f32::from(i % 20), f32::from(i / 20));
+            [0.5 * h, 4.0, 0.05 + 0.95 * s / 19.0, 0.0]
+        })
+        .collect();
+    for (c, got) in cases
+        .iter()
+        .zip(run_kernel(&device, &queue, &source, &cases))
+    {
+        let [height, behind, sin_up, _] = *c;
+        let push = got[0];
+        assert!((0.0..=behind).contains(&push), "{c:?}: {push}");
+        assert!(height - push * sin_up >= -1.0e-3, "{c:?}: {push} is sunk");
+        // As far behind the crown as the ground lets it.
+        assert!(
+            push == behind || height - push * sin_up < 1.0e-3,
+            "{c:?}: {push} falls short"
+        );
+    }
 }

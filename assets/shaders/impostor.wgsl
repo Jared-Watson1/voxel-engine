@@ -185,6 +185,13 @@ const CORNERS: array<vec2<f32>, 4> = array<vec2<f32>, 4>(
     vec2<f32>(1.0, 1.0),
 );
 
+// How far down the light a shadow caster's corner at `height` over the tree's foot moves, at most
+// `behind`, for a light of zenith cosine `sin_up`: not under the foot, from where it would cast no
+// shadow. Along the light a corner's shadow falls on one place, so the shadow keeps its outline.
+fn caster_push(height: f32, behind: f32, sin_up: f32) -> f32 {
+    return clamp(height / max(sin_up, 1.0e-3), 0.0, behind);
+}
+
 // The quad corner `vertex` of impostor `instance` of the drawn view's region: facing the camera
 // with rays from it when `light` is zero, else facing the light (a unit vector towards it) with
 // parallel rays.
@@ -277,7 +284,8 @@ fn impostor_corner(instance: u32, vertex: u32, light: vec3<f32>) -> DrawOut {
     out.shade = mix(1.0, mix(STAND_SHADE_FOOT, STAND_SHADE_TOP, height), far);
     // The caster stands behind the crown as the light sees it: at the crown's centre it would cut
     // the camera facing quad of its own tree, and half of every crown would lie in shade.
-    out.position_m = select(p, p - light * (across + half_height * sin_up), shadow);
+    let push = caster_push(dot(p - inst.position_m, up), across + half_height * sin_up, sin_up);
+    out.position_m = select(p, p - light * push, shadow);
     out.clip = vec4<f32>(p, 1.0);
     return out;
 }

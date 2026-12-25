@@ -861,4 +861,4 @@ fn terrain_pipeline(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
