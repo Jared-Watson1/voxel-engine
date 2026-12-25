@@ -67,7 +67,7 @@ pub struct AirParams {
     /// blue. Design default 0.05. Range [`AirParams::BALANCE_RANGE`].
     pub dry_warmth: f64,
     /// Cool shift of the white balance under a closed cloud deck and in fog, as `dry_warmth` the
-    /// other way. Design default 0.05. Range [`AirParams::BALANCE_RANGE`].
+    /// other way. Design default 0.02. Range [`AirParams::BALANCE_RANGE`].
     pub overcast_coolness: f64,
     /// Exposure bias by day under a closed cloud deck in stops: the exposure meters the bright
     /// half of the view, which is the deck, and would draw it mid grey over a black ground.
@@ -104,7 +104,7 @@ impl Default for AirParams {
             cloud_wind_m_s: 12.0,
             cloud_shadow: 0.9,
             dry_warmth: 0.05,
-            overcast_coolness: 0.05,
+            overcast_coolness: 0.02,
             overcast_bias_ev: 1.4,
             fog_bias_ev: 1.2,
             haze_bias_ev: 1.3,
