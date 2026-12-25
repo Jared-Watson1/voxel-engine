@@ -23,6 +23,12 @@ const HAZE_LIFT_MAX: f64 = 1.4;
 /// Stops added to the exposure over a closed cloud deck, whose sunlit top would be metered as a
 /// middle grey, and the height above the deck by which they are.
 const DECK_TOP_BIAS_EV: f64 = 1.2;
+/// Stops a low sun adds to the exposure: the exposure meters the brighter half of the frame (D41),
+/// the sky about the sun, while the sky alone lights the ground between the shadows, which came
+/// out a stop and a half under its look of the day.
+const LOW_SUN_BIAS_EV: f64 = 0.6;
+/// Sines of the sun's height up to which all of it holds and from which none does.
+const LOW_SUN_SINES: [f64; 2] = [0.12, 0.35];
 const DECK_TOP_M: f64 = 400.0;
 /// Sines of the sun's elevation between which a deck and a fog turn from the dark of the night to
 /// the bright grey of the day, whose exposure bias they take on.
@@ -212,7 +218,12 @@ impl AirView {
             let t = ((place.sun_height - from) / (to - from)).clamp(0.0, 1.0);
             1.0 - t * t * (3.0 - 2.0 * t)
         };
-        let bias_ev = air.exposure_bias_ev(params, 1.0 - night);
+        let low_sun = {
+            let [from, to] = LOW_SUN_SINES;
+            let t = ((place.sun_height - from) / (to - from)).clamp(0.0, 1.0);
+            (1.0 - t * t * (3.0 - 2.0 * t)) * (1.0 - night)
+        };
+        let bias_ev = air.exposure_bias_ev(params, 1.0 - night) + LOW_SUN_BIAS_EV * low_sun;
         // The pattern lives on the sphere of the mean radius; the layer's own radius only scales
         // it, so a rising layer keeps its clouds.
         let turn = (params.cloud_wind_m_s * place.time_s / place.radius_m)
@@ -490,6 +501,42 @@ mod tests {
             let now = bias(Weather::Overcast, -0.2 + 0.003 * f64::from(i));
             assert!((-1.0e-9..0.05).contains(&(now - last)), "{last} to {now}");
             last = now;
+        }
+    }
+
+    /// A low sun brightens the picture in every weather, the day and the night stay as they are,
+    /// and nothing steps on the way.
+    #[test]
+    fn a_low_sun_lifts_the_exposure_and_the_day_does_not_change() {
+        let (planet, params) = (PlanetParams::default(), AirParams::default());
+        for weather in [Weather::Clear, Weather::Haze, Weather::Fog] {
+            let air = Air::forced(weather, &SITE, &params);
+            // What the low sun adds to the weather's own bias, less the share the night takes.
+            let bias = |sun_height: f64| {
+                let place = AirPlace {
+                    camera_m: DVec3::X * (planet.radius_m() + SITE.ground_m + 2.0),
+                    height_above_ground_m: 2.0,
+                    radius_m: planet.radius_m(),
+                    sun_height,
+                    atmosphere: &planet.atmosphere,
+                    time_s: 0.0,
+                    seed: 1,
+                };
+                AirView::new(&air, &params, &place).exposure_bias_ev
+            };
+            let day = air.exposure_bias_ev(&params, 1.0);
+            for high in [LOW_SUN_SINES[1], 0.5, 1.0] {
+                assert!((bias(high) - day).abs() < 1.0e-9, "{weather:?} {high}");
+            }
+            assert!((bias(0.1) - day - LOW_SUN_BIAS_EV).abs() < 1.0e-9);
+            let night = air.exposure_bias_ev(&params, 0.0);
+            assert!((bias(-0.3) - night).abs() < 1.0e-9, "{weather:?}");
+            let mut last = bias(-0.3);
+            for i in 1..=1000 {
+                let now = bias(-0.3 + 0.0008 * f64::from(i));
+                assert!((now - last).abs() < 0.015, "{weather:?} {last} to {now}");
+                last = now;
+            }
         }
     }
 
