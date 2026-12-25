@@ -4,7 +4,7 @@
 use glam::DVec3;
 use vx_core::{Air, AirSite, Weather};
 use vx_render::{AirPlace, AirView};
-use vx_worldgen::PlanetAtlas;
+use vx_worldgen::{LakeType, PlanetAtlas};
 
 use crate::sky::Sky;
 use crate::world::World;
@@ -40,7 +40,20 @@ fn site(atlas: &PlanetAtlas, dir: DVec3, solar_time: f64) -> AirSite {
     let climate = atlas.sample(dir);
     let hydro = atlas.hydro_sample(dir);
     let on_water = climate.water_level_m > climate.elevation_m;
-    let river = step(RIVER_LOG_AREA, hydro.log10_area_m2) * (-hydro.hand_m / RIVER_REACH_M).exp();
+    // A frozen lake is ground to the atlas and holds no water level, while its elevation is the
+    // bed. The ice is the low ground cold air pools on, but it seals the lake and the river
+    // through it: neither adds damp.
+    let ice_m = atlas
+        .lake_at(dir)
+        .and_then(|id| atlas.lake_table().get(id as usize))
+        .filter(|lake| !on_water && lake.kind != LakeType::Playa)
+        .map(|lake| f64::from(lake.level_m))
+        .filter(|&level_m| level_m > climate.elevation_m);
+    let river = if ice_m.is_some() {
+        0.0
+    } else {
+        step(RIVER_LOG_AREA, hydro.log10_area_m2) * (-hydro.hand_m / RIVER_REACH_M).exp()
+    };
     let water = if on_water {
         1.0
     } else {
@@ -50,8 +63,12 @@ fn site(atlas: &PlanetAtlas, dir: DVec3, solar_time: f64) -> AirSite {
         temperature_c: climate.temperature_c,
         moisture: climate.moisture,
         precipitation_m: hydro.precipitation_m,
-        ground_m: climate.elevation_m.max(climate.water_level_m),
-        drainage_height_m: if on_water { 0.0 } else { hydro.hand_m },
+        ground_m: ice_m.unwrap_or(climate.elevation_m.max(climate.water_level_m)),
+        drainage_height_m: if on_water || ice_m.is_some() {
+            0.0
+        } else {
+            hydro.hand_m
+        },
         water,
         solar_time,
     }
@@ -104,6 +121,10 @@ impl LocalAir {
                 camera_m,
                 height_above_ground_m: world.altitude_m(camera_m),
                 radius_m: planet.radius_m(),
+                sun_height: sky
+                    .snapshot()
+                    .sun_direction
+                    .dot(camera_m.normalize_or(DVec3::Y)),
                 atmosphere: &planet.atmosphere,
                 time_s: sky.time_s(),
                 seed: world.config().seed,
@@ -154,6 +175,38 @@ mod tests {
             wet += u32::from(s.water == 1.0);
         }
         assert!((50..200).contains(&wet), "{wet}");
+    }
+
+    /// The air over a frozen lake rises from the ice, not from the lake's bed, and the ice adds no
+    /// damp; the bed of a playa is its ground.
+    #[test]
+    fn the_air_of_a_frozen_lake_rises_from_its_ice() {
+        let params = PlanetParams {
+            atlas: vx_core::AtlasParams {
+                cells_per_face: 128,
+                lake_ice_temperature_c: *vx_core::AtlasParams::TEMPERATURE_RANGE_C.end(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let atlas = PlanetAtlas::build(1, &params, 4, &vx_worldgen::AtlasProgress::default());
+        let (mut deep, mut wet) = (0, 0);
+        atlas.for_each_lake_node(|id, dir| {
+            let (lake, bed) = (&atlas.lake_table()[id as usize], atlas.sample(dir));
+            let s = site(&atlas, dir, 0.25);
+            if lake.kind == LakeType::Playa || !atlas.lake_is_frozen(id) {
+                return;
+            }
+            let level_m = f64::from(lake.level_m);
+            assert!((s.ground_m - level_m.max(bed.elevation_m)).abs() < 1.0e-3);
+            if level_m > bed.elevation_m {
+                assert_eq!(s.drainage_height_m, 0.0);
+            }
+            deep += u32::from(level_m > bed.elevation_m + 5.0);
+            wet += u32::from(s.water == 1.0);
+        });
+        assert!(deep > 20, "{deep} nodes under deep ice");
+        assert!(wet < deep / 10, "{wet} of {deep} count as open water");
     }
 
     /// A survey for tuning: the weather the climate gives over the land of a real planet by the

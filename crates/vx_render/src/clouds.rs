@@ -74,6 +74,20 @@ impl CloudPattern {
         PATTERN.get_or_init(Self::new)
     }
 
+    /// Starts making the pattern on a thread of its own, while the renderer waits for its device.
+    pub(crate) fn warm() {
+        let made = std::thread::Builder::new()
+            .name("vx-clouds".into())
+            .spawn(|| {
+                let start = std::time::Instant::now();
+                Self::get();
+                tracing::info!("cloud pattern made in {:.1?}", start.elapsed());
+            });
+        if let Err(e) = made {
+            tracing::warn!("the cloud pattern is made on first use: {e}");
+        }
+    }
+
     fn new() -> Self {
         let mut texels = Vec::with_capacity(SIZE * SIZE * SIZE);
         for i in 0..SIZE * SIZE * SIZE {

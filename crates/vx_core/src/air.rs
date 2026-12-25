@@ -67,13 +67,14 @@ pub struct AirParams {
     /// blue. Design default 0.05. Range [`AirParams::BALANCE_RANGE`].
     pub dry_warmth: f64,
     /// Cool shift of the white balance under a closed cloud deck and in fog, as `dry_warmth` the
-    /// other way. Design default 0.05. Range [`AirParams::BALANCE_RANGE`].
+    /// other way. Design default 0.02. Range [`AirParams::BALANCE_RANGE`].
     pub overcast_coolness: f64,
-    /// Exposure bias under a closed cloud deck in stops, so the automatic exposure keeps a grey
-    /// day darker than a clear one. Design default -0.15. Range [`AirParams::BIAS_RANGE_EV`].
+    /// Exposure bias by day under a closed cloud deck in stops: the exposure meters the bright
+    /// half of the view, which is the deck, and would draw it mid grey over a black ground.
+    /// Design default 1.4. Range [`AirParams::BIAS_RANGE_EV`].
     pub overcast_bias_ev: f64,
-    /// Exposure bias in the thickest fog in stops, so fog stays bright rather than mid grey.
-    /// Design default 0.2. Range [`AirParams::BIAS_RANGE_EV`].
+    /// Exposure bias by day in the thickest fog in stops, for the same reason: fog is bright and
+    /// what stands in it readable. Design default 1.2. Range [`AirParams::BIAS_RANGE_EV`].
     pub fog_bias_ev: f64,
     /// Exposure bias in the densest haze in stops, so a white sky does not darken the ground.
     /// Design default 1.3. Range [`AirParams::BIAS_RANGE_EV`].
@@ -103,9 +104,9 @@ impl Default for AirParams {
             cloud_wind_m_s: 12.0,
             cloud_shadow: 0.9,
             dry_warmth: 0.05,
-            overcast_coolness: 0.05,
-            overcast_bias_ev: -0.15,
-            fog_bias_ev: 0.2,
+            overcast_coolness: 0.02,
+            overcast_bias_ev: 1.4,
+            fog_bias_ev: 1.2,
             haze_bias_ev: 1.3,
             ease_s: 20.0,
             fade_m: [8000.0, 40_000.0],
@@ -319,6 +320,8 @@ pub struct Air {
     pub visibility_km: f64,
     /// Valley fog, 0 none to 1 the thickest; see [`Air::fog_density_per_m`].
     pub fog: f64,
+    /// Altitude of the ground (or the water over it) the rest rises from, above the mean radius.
+    pub ground_m: f64,
     /// Altitude of the bottom of the fog above the mean radius, the valley floor.
     pub fog_base_m: f64,
     /// Share of the sky the clouds cover, 0 to 1.
@@ -390,6 +393,11 @@ fn fog_hours(h: f64, burn_off_h: f64) -> f64 {
     step(FOG_FORMS_H, h) * smoothstep(sunrise + burn_off_h, sunrise, h)
 }
 
+/// Exposure bias of a deck and a fog by day.
+fn veil_bias_ev(params: &AirParams, overcast: f64, fog: f64) -> f64 {
+    params.overcast_bias_ev * overcast + params.fog_bias_ev * fog
+}
+
 impl Air {
     /// The air `site` has under `params` (D60). Continuous in every field of the site.
     pub fn at(site: &AirSite, params: &AirParams) -> Self {
@@ -456,14 +464,14 @@ impl Air {
         Self {
             visibility_km,
             fog,
+            ground_m: site.ground_m,
             fog_base_m: site.ground_m - site.drainage_height_m.max(0.0),
             cloud_cover: cover,
             // The condensation level rises as the air dries.
             cloud_base_m: site.ground_m
                 + params.cloud_height_m * (3.0 - 2.0 * site.moisture.clamp(0.0, 1.0)),
             warmth: params.dry_warmth * dusty - params.overcast_coolness * overcast.max(0.5 * fog),
-            exposure_bias_ev: params.overcast_bias_ev * overcast
-                + params.fog_bias_ev * fog
+            exposure_bias_ev: veil_bias_ev(params, overcast, fog)
                 + params.haze_bias_ev * haze * (1.0 - overcast),
         }
     }
@@ -477,6 +485,11 @@ impl Air {
     /// How closed the cloud deck is, 0 to 1.
     pub fn overcast(&self) -> f64 {
         Self::overcast_of(self.cloud_cover)
+    }
+
+    /// The part of `exposure_bias_ev` that a deck and a fog add by day alone.
+    pub fn veil_bias_ev(&self, params: &AirParams) -> f64 {
+        veil_bias_ev(params, self.overcast(), self.fog)
     }
 
     /// Extinction per metre of the aerosols beyond the planet's own at the ground (D60): Koschmieder
@@ -512,6 +525,7 @@ impl Air {
         Self {
             visibility_km: mix_log(self.visibility_km, target.visibility_km, t),
             fog: mix(self.fog, target.fog),
+            ground_m: mix(self.ground_m, target.ground_m),
             fog_base_m: mix(self.fog_base_m, target.fog_base_m),
             cloud_cover: mix(self.cloud_cover, target.cloud_cover),
             cloud_base_m: mix(self.cloud_base_m, target.cloud_base_m),
@@ -713,7 +727,7 @@ mod tests {
             a.cloud_cover - b.cloud_cover,
             (a.cloud_base_m - b.cloud_base_m) / 2000.0,
             (a.warmth - b.warmth) / 0.1,
-            a.exposure_bias_ev - b.exposure_bias_ev,
+            (a.exposure_bias_ev - b.exposure_bias_ev) / 2.0,
         ]
         .into_iter()
         .fold(0.0, |m, x| m.max(x.abs()))
