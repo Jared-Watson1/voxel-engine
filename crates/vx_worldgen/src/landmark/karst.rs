@@ -380,6 +380,9 @@ impl Recipe for Karst {
         let radius_m = view.radius_m();
         let reach = view.boundary_reach_m();
         let mut out = Vec::new();
+        // The vertex whose field last reached each one: a field spans tens of thousands on a small
+        // planet, too many to look through a list of them.
+        let mut reached_from = vec![usize::MAX; view.vertex_count()];
         for v in 0..view.vertex_count() {
             let h = splitmix64(seed ^ (v as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             if unit(h) >= 0.08 {
@@ -415,16 +418,16 @@ impl Recipe for Karst {
             let ring = (field / view.spacing_m()).ceil() as usize;
             let mut lake = false;
             let mut frontier = vec![v];
-            let mut seen = vec![v];
+            reached_from[v] = v;
             for _ in 0..ring {
                 let mut next = Vec::new();
                 for &u in &frontier {
                     for &n in view.neighbours(u) {
                         let n = n as usize;
-                        if seen.contains(&n) {
+                        if reached_from[n] == v {
                             continue;
                         }
-                        seen.push(n);
+                        reached_from[n] = v;
                         if view.drainage(n).is_some_and(|d| d.lake) {
                             lake = true;
                         }

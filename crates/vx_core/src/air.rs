@@ -330,8 +330,8 @@ pub struct Air {
     pub cloud_base_m: f64,
     /// Shift of the white balance: positive warm, negative cool; see [`Air::white_balance`].
     pub warmth: f64,
-    /// Stops added to the exposure.
-    pub exposure_bias_ev: f64,
+    /// Stops the haze adds to the exposure; the whole bias is [`Air::exposure_bias_ev`].
+    pub haze_bias_ev: f64,
 }
 
 /// Local solar time of sunrise and the hours of a day; the model knows the equinox day only.
@@ -391,11 +391,6 @@ fn fog_hours(h: f64, burn_off_h: f64) -> f64 {
     let h = if h < 0.5 * DAY_H { h + DAY_H } else { h };
     let sunrise = SUNRISE_H + DAY_H;
     step(FOG_FORMS_H, h) * smoothstep(sunrise + burn_off_h, sunrise, h)
-}
-
-/// Exposure bias of a deck and a fog by day.
-fn veil_bias_ev(params: &AirParams, overcast: f64, fog: f64) -> f64 {
-    params.overcast_bias_ev * overcast + params.fog_bias_ev * fog
 }
 
 impl Air {
@@ -471,8 +466,7 @@ impl Air {
             cloud_base_m: site.ground_m
                 + params.cloud_height_m * (3.0 - 2.0 * site.moisture.clamp(0.0, 1.0)),
             warmth: params.dry_warmth * dusty - params.overcast_coolness * overcast.max(0.5 * fog),
-            exposure_bias_ev: veil_bias_ev(params, overcast, fog)
-                + params.haze_bias_ev * haze * (1.0 - overcast),
+            haze_bias_ev: params.haze_bias_ev * haze * (1.0 - overcast),
         }
     }
 
@@ -487,9 +481,12 @@ impl Air {
         Self::overcast_of(self.cloud_cover)
     }
 
-    /// The part of `exposure_bias_ev` that a deck and a fog add by day alone.
-    pub fn veil_bias_ev(&self, params: &AirParams) -> f64 {
-        veil_bias_ev(params, self.overcast(), self.fog)
+    /// Exposure bias in stops with the share `day`, 0 to 1, of what the deck and the fog add by
+    /// day alone. Their part follows from the cover and the fog drawn, so it never runs ahead of
+    /// them while the weather eases.
+    pub fn exposure_bias_ev(&self, params: &AirParams, day: f64) -> f64 {
+        self.haze_bias_ev
+            + day * (params.overcast_bias_ev * self.overcast() + params.fog_bias_ev * self.fog)
     }
 
     /// Extinction per metre of the aerosols beyond the planet's own at the ground (D60): Koschmieder
@@ -530,7 +527,7 @@ impl Air {
             cloud_cover: mix(self.cloud_cover, target.cloud_cover),
             cloud_base_m: mix(self.cloud_base_m, target.cloud_base_m),
             warmth: mix(self.warmth, target.warmth),
-            exposure_bias_ev: mix(self.exposure_bias_ev, target.exposure_bias_ev),
+            haze_bias_ev: mix(self.haze_bias_ev, target.haze_bias_ev),
         }
     }
 
@@ -603,7 +600,7 @@ mod tests {
             "{air:?}"
         );
         assert!(air.cloud_cover < 1.0e-9, "{air:?}");
-        assert!(air.warmth.abs() < 1.0e-3 && air.exposure_bias_ev.abs() < 0.01);
+        assert!(air.warmth.abs() < 1.0e-3 && air.exposure_bias_ev(&p, 1.0).abs() < 0.01);
         // A fair day: some cloud at noon, never a deck.
         let noon = Air::at(&at_hour(SPAWN, 13.0), &p);
         assert!(
@@ -715,7 +712,7 @@ mod tests {
             (clear.haze_per_m(&p), clear.fog_density_per_m(&p)),
             (0.0, 0.0)
         );
-        assert_eq!((clear.cloud_cover, clear.exposure_bias_ev), (0.0, 0.0));
+        assert_eq!((clear.cloud_cover, clear.haze_bias_ev), (0.0, 0.0));
         assert_eq!(clear.white_balance(), [1.0; 3]);
     }
 
@@ -727,7 +724,7 @@ mod tests {
             a.cloud_cover - b.cloud_cover,
             (a.cloud_base_m - b.cloud_base_m) / 2000.0,
             (a.warmth - b.warmth) / 0.1,
-            (a.exposure_bias_ev - b.exposure_bias_ev) / 2.0,
+            (a.haze_bias_ev - b.haze_bias_ev) / 2.0,
         ]
         .into_iter()
         .fold(0.0, |m, x| m.max(x.abs()))
@@ -797,6 +794,33 @@ mod tests {
         assert!((fast.fog - (1.0 - (-1.0f64).exp())).abs() < 1.0e-9);
         assert_eq!(from.eased(&to, 0.0, p.ease_s).fog, 0.0);
         assert_eq!(from.eased(&to, 0.0, 0.0).fog, 1.0);
+    }
+
+    /// While a deck closes or opens the picture brightens no further than the deck is drawn, and
+    /// at night not at all (D60).
+    #[test]
+    fn the_bias_keeps_step_with_the_deck_as_the_weather_eases() {
+        for overcast_bias_ev in [
+            *AirParams::BIAS_RANGE_EV.start(),
+            1.4,
+            *AirParams::BIAS_RANGE_EV.end(),
+        ] {
+            let p = AirParams {
+                overcast_bias_ev,
+                ..AirParams::default()
+            };
+            let clear = Air::forced(Weather::Clear, &VALLEY, &p);
+            let deck = Air::forced(Weather::Overcast, &VALLEY, &p);
+            for (from, to) in [(clear, deck), (deck, clear)] {
+                let mut air = from;
+                for _ in 0..200 {
+                    air = air.eased(&to, 0.5, p.ease_s);
+                    assert_eq!(air.exposure_bias_ev(&p, 0.0), 0.0);
+                    let day = air.exposure_bias_ev(&p, 1.0);
+                    assert!((day - overcast_bias_ev * air.overcast()).abs() < 1.0e-9);
+                }
+            }
+        }
     }
 
     #[test]

@@ -212,7 +212,7 @@ impl AirView {
             let t = ((place.sun_height - from) / (to - from)).clamp(0.0, 1.0);
             1.0 - t * t * (3.0 - 2.0 * t)
         };
-        let bias_ev = air.exposure_bias_ev - night * air.veil_bias_ev(params);
+        let bias_ev = air.exposure_bias_ev(params, 1.0 - night);
         // The pattern lives on the sphere of the mean radius; the layer's own radius only scales
         // it, so a rising layer keeps its clouds.
         let turn = (params.cloud_wind_m_s * place.time_s / place.radius_m)
@@ -433,7 +433,7 @@ mod tests {
             let over_ground_m = v.cloud_altitude_m - ground_m;
             assert!(over_ground_m <= room + 1.0e-6, "{over_ground_m} of {room}");
             assert!(over_ground_m >= room.min(params.cloud_height_m) - 1.0e-6);
-            assert!((v.exposure_bias_ev - air.exposure_bias_ev).abs() < 1.0e-9);
+            assert!((v.exposure_bias_ev - air.exposure_bias_ev(&params, 1.0)).abs() < 1.0e-9);
         }
     }
 
