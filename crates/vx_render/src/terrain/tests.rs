@@ -1640,7 +1640,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x < arrayLength(&cases) {
         let p = cases[id.x].xy;
         let q = p + cases[id.x].zw;
-        let same = cells_agree(p, q, SHRUB_CELL_M, SHRUB_CELLS)
+        let same = cells_agree(shrub_rows(p), shrub_rows(q), SHRUB_CELL_M, SHRUB_CELLS)
             && cells_agree(p, q, TUFT_CELL_M, TUFT_CELLS)
             && cells_agree(turned(p), turned(q), TUFT_CELL_M, TUFT_CELLS);
         let roll = f32(id.x % 256u) / 256.0;

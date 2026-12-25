@@ -1052,6 +1052,10 @@ const SHRUB_CELL_M: f32 = 4.0;
 const TUFT_CELLS: i32 = 3200;
 const SHRUB_CELLS: i32 = 7500;
 const GRAIN_VOXEL_M: f32 = 0.25;
+// Metres of ground under a pixel over which the shrubs' grain turns into their mean cover: a
+// shrub of a few pixels is a dot.
+const SHRUB_GRAIN_FROM_M: f32 = 0.2;
+const SHRUB_GRAIN_NONE_M: f32 = 1.1;
 // The drifts' cells and the colour noise's steps: vx_core::flora::DRIFT_CELL_M,
 // DRIFT_COLOUR_CELL_M and DRIFT_COLOUR_STEPS.
 const DRIFT_CELL_M: f32 = 12.0;
@@ -1136,6 +1140,14 @@ fn plant_grain(at_m: vec2<f32>, cell_m: f32, cells: i32, radius_m: vec2<f32>, de
     let inside = max(abs(e.x), abs(e.y)) < r && min(abs(e.x), abs(e.y)) < 0.65 * r;
     let roll = f32((h >> 16u) & 0xffu) / 256.0;
     return vec4<f32>(e / r, fract(roll * 37.0), select(0.0, 1.0, inside && roll < density));
+}
+
+// The place `at_m` in the shrubs' grid with every row moved along itself by its own share of a
+// cell, so no columns of shrubs show from the air. The row's number is taken modulo the grid's period.
+fn shrub_rows(at_m: vec2<f32>) -> vec2<f32> {
+    let row = u32(wrap_cell(i32(floor(at_m.y / SHRUB_CELL_M)), SHRUB_CELLS));
+    let shift = f32(hash_bits(vec3<u32>(row, 0u, 0u), 0x2545f491u) >> 16u) / 65536.0;
+    return vec2<f32>(at_m.x + shift * SHRUB_CELL_M, at_m.y);
 }
 
 // 1 where a tuft with the roll `roll` flowers in a drift of strength `flowers`, 0 to 1. Strict:
@@ -1396,10 +1408,10 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
             let shrubs = PLANT_COVER_MAX
                 * (1.0 - exp(-shrub_density * materials.shrubs.z * (SHRUB_COVER.x + SHRUB_COVER.y * slant)));
             var shrub_cover = shrubs;
-            let shrub_detail = 1.0 - smoothstep(0.5, 2.0, tile_footprint_m);
+            let shrub_detail = 1.0 - smoothstep(SHRUB_GRAIN_FROM_M, SHRUB_GRAIN_NONE_M, tile_footprint_m);
             var leaf = SHRUB_LEAF;
             if shrub_detail > 0.0 && shrubs_missing > 0.0 {
-                let grain = plant_grain(plane_m, SHRUB_CELL_M, SHRUB_CELLS, vec2<f32>(0.5, 1.5),
+                let grain = plant_grain(shrub_rows(plane_m), SHRUB_CELL_M, SHRUB_CELLS, vec2<f32>(0.4, 1.7),
                     clamp(1.0 + 1.5 * m + 0.8 * near, 0.15, 2.0) * shrub_density * materials.shrubs.z * SHRUB_CELL_M * SHRUB_CELL_M, axis + 4u);
                 shrub_cover = mix(shrubs, mix(0.3 * shrubs, 1.0, grain.w), shrub_detail);
                 leaf *= mix(1.0, 0.8 + 0.6 * grain.z, shrub_detail);
