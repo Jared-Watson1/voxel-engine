@@ -28,7 +28,7 @@ const DECK_TOP_M: f64 = 400.0;
 /// the sky about the sun, while the sky alone lights the ground between the shadows, which came
 /// out a stop and a half under its look of the day. A closed deck hides that sky and has its own
 /// bias.
-const LOW_SUN_BIAS_EV: f64 = 0.6;
+const LOW_SUN_BIAS_EV: f64 = 0.5;
 /// Sines of the sun's height up to which all of it holds and from which none does.
 const LOW_SUN_SINES: [f64; 2] = [0.12, 0.35];
 /// Sines of the sun's elevation between which a deck and a fog turn from the dark of the night to
