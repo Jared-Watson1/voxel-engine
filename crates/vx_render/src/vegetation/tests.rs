@@ -366,6 +366,75 @@ fn red_tree() -> VegetationModel {
     }
 }
 
+/// A model about to change its level shares its pixels with the next level: none is left out, and
+/// the share grows across the band, so no plant changes its shape in one frame.
+#[test]
+fn a_model_changes_its_level_through_a_dithered_band() {
+    let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
+        eprintln!("no GPU adapter available, skipping the level band test");
+        return;
+    };
+    let pools = TerrainPoolConfig {
+        vertex_bytes: 1 << 16,
+        index_bytes: 1 << 16,
+    };
+    let mut passes = FramePasses::new(
+        &device,
+        &queue,
+        (320, 180),
+        pools,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+    );
+    let offset_m = Vec3::new(0.0, -8.0, -40.0);
+    let instance = PackedInstance::new(InstanceFields {
+        position: [0, 0, 0],
+        model: 0,
+        yaw: 0,
+        scale: 64,
+        ..Default::default()
+    });
+    let (red, green) = ([230, 20, 20], [20, 230, 20]);
+    // Red pixels with the change `steps` levels ahead of the plant.
+    let mut drawn = |next: [u8; 3], steps: f32| {
+        let model = VegetationModel {
+            lods: vec![box_lod(4, 8, red), box_lod(4, 8, next)],
+            ..red_tree()
+        };
+        let prepared = PreparedVegetationModels::new(&[model]).expect("models");
+        passes.vegetation.set_models(&device, &queue, &prepared);
+        passes.vegetation.set_params(&VegetationParams {
+            lod_m: offset_m.length() * steps.exp2(),
+            sway: 0.0,
+            ..VegetationParams::default()
+        });
+        let placement = InstancePlacement {
+            offset_m,
+            unit_m: 1.0 / 2048.0,
+            visible: true,
+        };
+        let handle = passes
+            .vegetation
+            .upload(&queue, &[instance], placement)
+            .expect("upload");
+        let pixels = red_pixels(&mut passes, &device, &queue);
+        passes.vegetation.free(handle);
+        pixels
+    };
+    let whole = drawn(red, 1.0);
+    assert!(whole > 20, "the model wrote {whole} pixels");
+    let shares = [0.9, 0.7, 0.5, 0.3, 0.1].map(|s| {
+        let steps = s * LOD_BAND;
+        assert_eq!(drawn(red, steps), whole, "a hole {steps} before the change");
+        drawn(green, steps)
+    });
+    assert_eq!(drawn(green, 1.1 * LOD_BAND), whole);
+    assert_eq!(drawn(green, -0.01), 0);
+    assert!(
+        shares[0] < whole && shares[4] > 0 && shares.windows(2).all(|w| w[1] < w[0]),
+        "{shares:?} of {whole}"
+    );
+}
+
 #[test]
 fn a_far_tree_draws_as_its_baked_impostor_and_a_near_one_as_its_model() {
     let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {

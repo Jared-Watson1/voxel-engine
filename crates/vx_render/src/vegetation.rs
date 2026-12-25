@@ -80,6 +80,9 @@ const QUAD_ARGS_BYTES: u64 = 16;
 /// Bits of `ViewEntry::region[3]`: the view draws models, impostors.
 const VIEW_MODELS: u32 = 1;
 const VIEW_IMPOSTORS: u32 = 2;
+/// Share of a level of detail step before a model's change of level over which both levels draw,
+/// dithered against each other. Repeated in `vegetation.wgsl` and `vegetation_cull.wgsl`.
+const LOD_BAND: f32 = 0.2;
 /// Byte distance between two draws' entries in the per draw uniform buffer: the largest
 /// `min_uniform_buffer_offset_alignment` a device may require.
 const DRAW_STRIDE: u64 = 256;
@@ -452,6 +455,8 @@ struct DrawUniform {
     sway: f32,
     fade_from_m: f32,
     fade_to_m: f32,
+    lod_m: f32,
+    pad: [f32; 3],
 }
 
 /// Matches `struct DrawView` in `vegetation.wgsl`, one per view and draw at `DRAW_STRIDE`.
@@ -546,7 +551,7 @@ pub(crate) struct VegetationPass {
     draw_view_layout: wgpu::BindGroupLayout,
     cull_pipelines: Option<CullPipelines>,
     gbuffer: Option<wgpu::RenderPipeline>,
-    /// The G-buffer pipeline of the tree model levels that can lie in the crossfade band.
+    /// The G-buffer pipeline of the model levels that can lie in a crossfade band.
     gbuffer_fade: Option<wgpu::RenderPipeline>,
     shadow: Option<wgpu::RenderPipeline>,
     /// Per draw: how the model level draws while impostors are on.
@@ -569,7 +574,7 @@ pub(crate) struct VegetationPass {
 enum DrawKind {
     /// Through the plain pipelines.
     Plain,
-    /// Through the fading G-buffer pipeline: its distances meet the crossfade band.
+    /// Through the fading G-buffer pipeline: its distances meet a crossfade band.
     Fade,
     /// Not at all: a tree level wholly beyond the band, which the impostors draw instead, so
     /// its draw would always be empty.
@@ -846,8 +851,8 @@ impl VegetationPass {
         self.params.impostors && self.impostors.atlas.is_some()
     }
 
-    /// Marks the tree model levels whose distances meet the crossfade band, which draw through
-    /// the fading pipeline.
+    /// Marks the model levels whose distances meet a crossfade band, to the impostor or to the
+    /// next level, which draw through the fading pipeline.
     fn update_fade_draws(&mut self) {
         let Some(models) = &self.models else {
             self.fade_draws.clear();
@@ -863,15 +868,20 @@ impl VegetationPass {
             .enumerate()
             .map(|(k, d)| {
                 let m = &models.prepared.models[d.model as usize];
+                let plain = if m.lods > 1 {
+                    DrawKind::Fade
+                } else {
+                    DrawKind::Plain
+                };
                 if !on || m.impostor == NO_IMPOSTOR {
-                    return DrawKind::Plain;
+                    return plain;
                 }
                 let level = k as u32 - m.first_draw;
                 let first = p.lod_m.max(1.0) * m.lod_scale;
                 let near = if level == 0 {
                     0.0
                 } else {
-                    first * (1u32 << (level - 1).min(30)) as f32
+                    first * (1u32 << (level - 1).min(30)) as f32 * (-LOD_BAND).exp2()
                 };
                 let far = if level + 1 >= m.lods {
                     f32::MAX
@@ -883,7 +893,7 @@ impl VegetationPass {
                 } else if far > from {
                     DrawKind::Fade
                 } else {
-                    DrawKind::Plain
+                    plain
                 }
             })
             .collect();
@@ -1407,6 +1417,8 @@ impl VegetationPass {
             sway: p.sway,
             fade_from_m: if impostors_on { band_from } else { 0.0 },
             fade_to_m: if impostors_on { band_to } else { 0.0 },
+            lod_m: p.lod_m.max(1.0),
+            pad: [0.0; 3],
         };
         queue.write_buffer(&self.draw_uniform, 0, bytemuck::bytes_of(&uniform));
         let impostor_uniform = impostor::ImpostorUniform {

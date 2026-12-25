@@ -15,6 +15,9 @@
 // impostor from its start, each dithered against the other in `vegetation.wgsl` and
 // `impostor.wgsl`.
 //
+// A model changes its level the same way in the main view: in the last `LOD_BAND` before the
+// change the instance is in the lists of both levels, which `vegetation.wgsl` dithers.
+//
 // `Frame` repeats the definition in `terrain.wgsl`; `Params`, `View`, `Batch`, `Model`, `Draw`
 // and `Args` match `CullParams`, `ViewEntry`, `BatchEntry`, `ModelEntry`, `DrawEntry` and
 // `wgpu::util::DrawIndexedIndirectArgs` in `crates/vx_render/src/vegetation.rs`; `Instance`
@@ -155,6 +158,8 @@ const SHRUB_LAYER: u32 = 2u;
 const NO_IMPOSTOR: u32 = 0xffffffffu;
 const VIEW_MODELS: u32 = 1u;
 const VIEW_IMPOSTORS: u32 = 2u;
+// vx_render::vegetation::LOD_BAND.
+const LOD_BAND: f32 = 0.2;
 
 // vx_core::flora::thin_roll of the yaw in bits 0 to 7: its bits reversed.
 fn thin_roll(yaw: u32) -> f32 {
@@ -239,6 +244,8 @@ fn fade_scale(flags: u32, layer: u32) -> f32 {
 struct Decision {
     keep: bool,
     draw: u32,
+    // The instance is also drawn at the next level, `draw + 1`.
+    next: bool,
     record: Visible,
     // The tree is also drawn as an impostor; its record carries the scale before the thinning's
     // growth, which the impostor's vertex stage applies itself.
@@ -250,6 +257,7 @@ struct Decision {
 fn decide(view: u32, batch: Batch, index: u32) -> Decision {
     var out: Decision;
     out.keep = false;
+    out.next = false;
     out.impostor = false;
     let inst = instances[index];
     let local = vec3<f32>(f32(inst.w0 & 0xffffu), f32(inst.w0 >> 16u), f32(inst.w1 & 0xffffu));
@@ -317,14 +325,12 @@ fn decide(view: u32, batch: Batch, index: u32) -> Decision {
     if !models_drawn {
         return out;
     }
-    let first = params.lod.x * model.lod_scale;
-    var lod = 0u;
-    if d > first {
-        // A level per doubling of the distance, per fourfold for the ground plants, whose last
-        // level is one or two voxels.
-        let octaves = log2(d / first) * select(1.0, 0.5, model.layer == GROUND_LAYER);
-        lod = min(u32(floor(octaves)) + 1u, model.lods - 1u);
-    }
+    // A level per doubling of the distance, per fourfold for the ground plants, whose last level
+    // is one or two voxels; the same steps as `lod_steps` in `vegetation.wgsl`.
+    let steps = log2(max(d, 1.0e-3) / (params.lod.x * model.lod_scale))
+        * select(1.0, 0.5, model.layer == GROUND_LAYER);
+    let lod = u32(clamp(i32(floor(steps)) + 1, 0, i32(model.lods) - 1));
+    out.next = views[view].region.z == 0u && lod + 1u < model.lods && steps > f32(lod) - LOD_BAND;
     out.keep = true;
     out.draw = model.first_draw + lod;
     let scale_units = u32(clamp(round(scale * INSTANCE_UNIT_SCALE), 1.0, 255.0));
@@ -373,6 +379,9 @@ fn count(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
         let d = decide(view, batch, batch.first + i);
         if d.keep {
             atomicAdd(&counters[view * params.draw_count + d.draw], 1u);
+            if d.next {
+                atomicAdd(&counters[view * params.draw_count + d.draw + 1u], 1u);
+            }
         }
         if d.impostor {
             let place = atomicAdd(&counters[2u * params.counter_stride + view], 1u);
@@ -418,6 +427,13 @@ fn prefix(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_ind
     args[params.counter_stride + view] = q;
 }
 
+fn append(slot: u32, record: Visible) {
+    let place = atomicAdd(&counters[params.counter_stride + slot], 1u);
+    if place < args[slot].instance_count {
+        visible[bases[slot] + place] = record;
+    }
+}
+
 // The same workgroups as `count`; each kept instance takes the next place of its draw's region.
 @compute @workgroup_size(64)
 fn write(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
@@ -432,10 +448,9 @@ fn write(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_inde
     for (var i = lane; i < batch.count; i += WORKGROUP) {
         let d = decide(view, batch, batch.first + i);
         if d.keep {
-            let slot = view * params.draw_count + d.draw;
-            let place = atomicAdd(&counters[params.counter_stride + slot], 1u);
-            if place < args[slot].instance_count {
-                visible[bases[slot] + place] = d.record;
+            append(view * params.draw_count + d.draw, d.record);
+            if d.next {
+                append(view * params.draw_count + d.draw + 1u, d.record);
             }
         }
     }

@@ -6,7 +6,8 @@
 // model pool. A model's up is the radial up at the instance, its yaw turns it about that axis.
 // Both vertex entry points share `place`, so the sway and every placement agree between the
 // G-buffer and the shadows. Trees in the crossfade band to their impostors (M4.8 V) draw through
-// `fs_fade`, which drops the pixels the impostor of `impostor.wgsl` draws (the same dither).
+// `fs_fade`, which drops the pixels the impostor of `impostor.wgsl` draws (the same dither), and
+// so do the levels of a model that share an instance about to change its level.
 //
 // `Frame` repeats the definition in `terrain.wgsl`; `Vegetation`, `DrawView` and `Model` match
 // `DrawUniform`, `DrawViewEntry` and `ModelEntry` in `crates/vx_render/src/vegetation.rs`;
@@ -33,6 +34,11 @@ struct Vegetation {
     // The crossfade band from a tree's model to its impostor (M4.8 V); equal ends draw no band.
     fade_from_m: f32,
     fade_to_m: f32,
+    // Distance of the first coarser level for a voxel share of 1.
+    lod_m: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
 };
 
 struct Visible {
@@ -88,6 +94,9 @@ const ORIGIN_Y: f32 = 64.0;
 const CLASS_FOLIAGE: u32 = 4u;
 const CLASS_GROUND_TINT: u32 = 8u;
 const TAU: f32 = 6.2831853;
+const GROUND_LAYER: u32 = 3u;
+// vx_render::vegetation::LOD_BAND.
+const LOD_BAND: f32 = 0.2;
 
 struct Placed {
     position_m: vec3<f32>,
@@ -147,9 +156,30 @@ struct VertexOut {
     // Model space position in voxels of the drawn level, for the per voxel shading.
     @location(2) cell: vec3<f32>,
     @location(3) @interpolate(flat) roughness: f32,
-    // The instance's progress through the crossfade band, 0 before it (M4.8 V).
-    @location(4) @interpolate(flat) band: f32,
+    // The dither values this level draws, from x up to y: the rest are the impostor's (M4.8 V)
+    // and the neighbouring levels'.
+    @location(4) @interpolate(flat) band: vec2<f32>,
 };
+
+// The levels of `model` passed at distance `d`: level n ends and level n + 1 begins at n.
+fn lod_steps(model: Model, d: f32) -> f32 {
+    return log2(max(d, 1.0e-3) / (vegetation.lod_m * model.lod_scale))
+        * select(1.0, 0.5, model.layer == GROUND_LAYER);
+}
+
+// The dither values level `lod` of `model` draws at distance `d`: from the start of the band
+// before a change the next level takes them over from 0 up.
+fn lod_band(model: Model, lod: u32, d: f32) -> vec2<f32> {
+    let steps = lod_steps(model, d);
+    var band = vec2<f32>(0.0, 1.0);
+    if lod + 1u < model.lods {
+        band.x = clamp((steps - f32(lod)) / LOD_BAND + 1.0, 0.0, 1.0);
+    }
+    if lod > 0u {
+        band.y = clamp((steps - f32(lod - 1u)) / LOD_BAND + 1.0, 0.0, 1.0);
+    }
+    return band;
+}
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     let low = c / 12.92;
@@ -191,9 +221,10 @@ fn vs_main(@builtin(instance_index) instance: u32, @builtin(vertex_index) vertex
     // A quarter voxel behind the face, so `floor` picks the voxel the face belongs to.
     out.cell = p.model / f32(1u << draw.lod) - face_normal((v.paint >> 24u) & 7u) * 0.25;
     out.roughness = ROUGHNESS[material & 3u];
-    out.band = 0.0;
-    if vegetation.fade_to_m > vegetation.fade_from_m {
-        out.band = smoothstep(vegetation.fade_from_m, vegetation.fade_to_m, length(inst.position_m));
+    let d = length(inst.position_m);
+    out.band = lod_band(models[draw.model], draw.lod, d);
+    if vegetation.fade_to_m > vegetation.fade_from_m && models[draw.model].layer == 0u {
+        out.band.x = max(out.band.x, smoothstep(vegetation.fade_from_m, vegetation.fade_to_m, d));
     }
     return out;
 }
@@ -231,10 +262,12 @@ fn crossfade_noise(pixel: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
 }
 
-// A tree model in the crossfade band: the pixels the impostor takes are left to it (M4.8 V).
+// A model in a crossfade band: the pixels the impostor (M4.8 V) or the neighbouring level takes
+// are left to it.
 @fragment
 fn fs_fade(in: VertexOut) -> GBuffer {
-    if crossfade_noise(in.clip.xy) < in.band {
+    let noise = crossfade_noise(in.clip.xy);
+    if noise < in.band.x || noise >= in.band.y {
         discard;
     }
     return shade(in);
