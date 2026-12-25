@@ -1419,6 +1419,78 @@ fn crossfade_sides_cover_every_pixel_exactly_once() {
     );
 }
 
+/// The results of the compute shader `source` (entry point `main`) for `cases`: they are bound as
+/// read only storage at 0, the results at 1.
+fn run_kernel(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    source: &str,
+    cases: &[[f32; 4]],
+) -> Vec<[f32; 2]> {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("kernel"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("kernel"),
+        layout: None,
+        module: &module,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+    let buffer = |size: usize, usage| {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kernel"),
+            size: size as u64,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let input = buffer(
+        size_of_val(cases),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    );
+    queue.write_buffer(&input, 0, bytemuck::cast_slice(cases));
+    let bytes = cases.len() * size_of::<[f32; 2]>();
+    let output = buffer(
+        bytes,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+    );
+    let copy = readback_buffer(device, bytes as u64);
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("kernel"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: input.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: output.as_entire_binding(),
+            },
+        ],
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups((cases.len() as u32).div_ceil(64), 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&output, 0, &copy, 0, bytes as u64);
+    queue.submit([encoder.finish()]);
+    bytemuck::cast_slice(&read_buffer(device, &copy)).to_vec()
+}
+
+/// The text of `source` from `from` up to the next `to`.
+fn cut<'a>(source: &'a str, from: &str, to: &str) -> &'a str {
+    let begin = source.find(from).expect(from);
+    let len = source[begin..].find(to).expect(to);
+    &source[begin..begin + len]
+}
+
 /// The terrain's `drift_noise` against `vx_core::flora::drift_noise`, which places the real
 /// flowers (D74): the same value to the f32 precision of a position, across the period's seam.
 #[test]
@@ -1428,11 +1500,7 @@ fn the_flower_drifts_of_the_terrain_are_the_scatters() {
         eprintln!("no GPU adapter available, skipping the drift parity test");
         return;
     };
-    let cut = |from: &str, to: &str| {
-        let begin = TERRAIN_WGSL.find(from).expect(from);
-        let len = TERRAIN_WGSL[begin..].find(to).expect(to);
-        &TERRAIN_WGSL[begin..begin + len]
-    };
+    let cut = |from: &str, to: &str| cut(TERRAIN_WGSL, from, to);
     let kernel = r#"
 @group(0) @binding(0) var<storage, read> cases: array<vec4<f32>>;
 @group(0) @binding(1) var<storage, read_write> results: array<vec2<f32>>;
@@ -1475,61 +1543,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             ]
         })
         .collect();
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("drift parity"),
-        source: wgpu::ShaderSource::Wgsl(Cow::Owned(source)),
-    });
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some("drift parity"),
-        layout: None,
-        module: &module,
-        entry_point: Some("main"),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    let buffer = |size: usize, usage| {
-        device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("drift parity"),
-            size: size as u64,
-            usage,
-            mapped_at_creation: false,
-        })
-    };
-    let input = buffer(
-        size_of_val(cases.as_slice()),
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-    );
-    queue.write_buffer(&input, 0, bytemuck::cast_slice(&cases));
-    let bytes = cases.len() * size_of::<[f32; 2]>();
-    let output = buffer(
-        bytes,
-        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-    );
-    let copy = readback_buffer(&device, bytes as u64);
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("drift parity"),
-        layout: &pipeline.get_bind_group_layout(0),
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: input.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: output.as_entire_binding(),
-            },
-        ],
-    });
-    let mut encoder = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
-        pass.dispatch_workgroups((cases.len() as u32).div_ceil(64), 1, 1);
-    }
-    encoder.copy_buffer_to_buffer(&output, 0, &copy, 0, bytes as u64);
-    queue.submit([encoder.finish()]);
-    let results: Vec<[f32; 2]> = bytemuck::cast_slice(&read_buffer(&device, &copy)).to_vec();
+    let results = run_kernel(&device, &queue, &source, &cases);
     for (case, got) in cases.iter().zip(&results) {
         let p = [case[0], case[1], case[2]].map(f64::from);
         let want = [
@@ -1540,4 +1554,139 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             assert!((f64::from(*g) - w).abs() < 2.0e-3, "{p:?}: {g} against {w}");
         }
     }
+}
+
+/// `ground_scale` of the vegetation cull against `vx_core::flora::ground_scale` (D74).
+#[test]
+fn the_cull_sizes_ground_plants_as_the_core_does() {
+    use vx_core::flora::{ground_keep, ground_scale};
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no GPU adapter available, skipping the ground plant size test");
+        return;
+    };
+    let source = [
+        cut(
+            crate::vegetation::VEGETATION_CULL_WGSL,
+            "// vx_core::flora::GROUND_KEEP_END",
+            "fn sphere_visible",
+        ),
+        r#"
+@group(0) @binding(0) var<storage, read> cases: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> results: array<vec2<f32>>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < arrayLength(&cases) {
+        let c = cases[id.x];
+        results[id.x] = vec2<f32>(ground_scale(c.x, c.y, c.z, c.w), 0.0);
+    }
+}
+"#,
+    ]
+    .join("\n");
+    let mut cases = Vec::new();
+    for (full, range) in [(5.0, 1000.0), (25.0, 150.0), (65.0, 250.0), (500.0, 120.0)] {
+        for step in 0..64u8 {
+            let d = range * f32::from(step) / 60.0;
+            // Right behind the full distance, where the thinning starts, for every other case.
+            let d = if step % 2 == 0 {
+                d
+            } else {
+                full * (1.0 + d / range * 0.05)
+            };
+            for roll in 0..16u8 {
+                cases.push([(f32::from(roll) * 17.0 + 0.5) / 256.0, d, full, range]);
+            }
+        }
+    }
+    for (c, got) in cases
+        .iter()
+        .zip(run_kernel(&device, &queue, &source, &cases))
+    {
+        let [roll, d, full, range] = c.map(f64::from);
+        let want = ground_scale(roll, ground_keep(d, full, range));
+        assert!(
+            (f64::from(got[0]) - want).abs() < 5.0e-3,
+            "{c:?}: {got:?} against {want}"
+        );
+    }
+}
+
+/// The grain of the terrain's plants (D74): the same on both sides of the 30 km the place of a
+/// pixel is known modulo, on the turned grid too, and no flower outside a drift.
+#[test]
+fn the_terrains_plants_repeat_with_the_place_and_flower_only_in_drifts() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no GPU adapter available, skipping the plant grain test");
+        return;
+    };
+    let kernel = r#"
+@group(0) @binding(0) var<storage, read> cases: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> results: array<vec2<f32>>;
+
+fn turned(p: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(0.8 * p.x - 0.6 * p.y, 0.6 * p.x + 0.8 * p.y);
+}
+
+fn cells_agree(p: vec2<f32>, q: vec2<f32>, cell_m: f32, cells: i32) -> bool {
+    // The roll belongs to the cell, so it does not hang on the last bits of the place.
+    let a = plant_grain(p, cell_m, cells, vec2<f32>(0.3, 0.55), 1.0, 0u).z;
+    let b = plant_grain(q, cell_m, cells, vec2<f32>(0.3, 0.55), 1.0, 0u).z;
+    return a == b;
+}
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x < arrayLength(&cases) {
+        let p = cases[id.x].xy;
+        let q = p + cases[id.x].zw;
+        let same = cells_agree(p, q, SHRUB_CELL_M, SHRUB_CELLS)
+            && cells_agree(p, q, TUFT_CELL_M, TUFT_CELLS)
+            && cells_agree(turned(p), turned(q), TUFT_CELL_M, TUFT_CELLS);
+        let roll = f32(id.x % 256u) / 256.0;
+        let bare = tuft_flowers(roll, 0.0) == 0.0 && tuft_flowers(0.0, 0.1) == 1.0;
+        results[id.x] = vec2<f32>(select(0.0, 1.0, same), select(0.0, 1.0, bare));
+    }
+}
+"#;
+    let source = [
+        cut(
+            TERRAIN_WGSL,
+            "const TUFT_CELL_M",
+            "// The drifts' cells and",
+        ),
+        cut(
+            TERRAIN_WGSL,
+            "const DRIFT_FLOWERS",
+            "// Mean share of the ground",
+        ),
+        cut(TERRAIN_WGSL, "fn wrap_cell", "// The cell after"),
+        cut(TERRAIN_WGSL, "fn hash_bits", "fn drift_corner"),
+        cut(
+            TERRAIN_WGSL,
+            "// The grain at plane position",
+            "// The direction in space",
+        ),
+        kernel,
+    ]
+    .join("\n");
+    let period = crate::VARIATION_PERIOD_M as f32;
+    let cases: Vec<[f32; 4]> = (0..1024u16)
+        .map(|i| {
+            let shift = [
+                [period, 0.0],
+                [0.0, period],
+                [-period, 0.0],
+                [period, period],
+            ];
+            let [x, y] = shift[usize::from(i % 4)];
+            let t = f32::from(i);
+            [(t * 7.31) % 90.0 - 45.0, (t * 3.77) % 90.0 - 45.0, x, y]
+        })
+        .collect();
+    let results = run_kernel(&device, &queue, &source, &cases);
+    // A place on the edge of a cell may round to either side.
+    let differ = results.iter().filter(|r| r[0] == 0.0).count();
+    assert!(differ < 40, "{differ} of {} places differ", results.len());
+    assert!(results.iter().all(|r| r[1] == 1.0));
 }

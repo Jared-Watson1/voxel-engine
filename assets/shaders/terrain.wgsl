@@ -1044,8 +1044,13 @@ const MUD_BARE_FROM: f32 = 0.2;
 const MUD_BARE_FULL: f32 = 0.4;
 // Cells of the grain: at most a tuft or a shrub in each, drawn in squares of the model's voxel;
 // the tufts from two grids turned against each other, so no rows show.
-const TUFT_CELL_M: f32 = 1.9;
+const TUFT_CELL_M: f32 = 1.875;
 const SHRUB_CELL_M: f32 = 4.0;
+// Cells after which each grid repeats. The place of a pixel is known modulo VARIATION_PERIOD_M
+// (30 km), a step of 16000 tuft cells, or of 12800 and 9600 on the turned grid: whole multiples of
+// 3200 on both, so no tuft is cut where the place starts over.
+const TUFT_CELLS: i32 = 3200;
+const SHRUB_CELLS: i32 = 7500;
 const GRAIN_VOXEL_M: f32 = 0.25;
 // The drifts' cells and the colour noise's steps: vx_core::flora::DRIFT_CELL_M,
 // DRIFT_COLOUR_CELL_M and DRIFT_COLOUR_STEPS.
@@ -1116,11 +1121,14 @@ fn tuft_tint(m: f32, w: f32) -> vec3<f32> {
 
 // The grain at plane position `at_m`: xy the place on the plant of its cell from its centre,
 // -1 to 1, z a roll of the plant, 0 to 1, and w 1 on a plant, 0 beside it. A cell holds a plant
-// of a radius in `radius_m` with probability `density`. One hash: a plant never leaves its cell.
-fn plant_grain(at_m: vec2<f32>, cell_m: f32, radius_m: vec2<f32>, density: f32, salt: u32) -> vec4<f32> {
+// of a radius in `radius_m` with probability `density`, and the grid repeats after `cells`. One
+// hash: a plant never leaves its cell.
+fn plant_grain(at_m: vec2<f32>, cell_m: f32, cells: i32, radius_m: vec2<f32>, density: f32, salt: u32) -> vec4<f32> {
     let q = at_m / cell_m;
     let base = floor(q);
-    let h = hash_bits(vec3<u32>(vec2<u32>(vec2<i32>(base)), salt), 0x5bd1e995u);
+    let i = vec2<i32>(base);
+    let c = vec2<u32>(u32(wrap_cell(i.x, cells)), u32(wrap_cell(i.y, cells)));
+    let h = hash_bits(vec3<u32>(c, salt), 0x5bd1e995u);
     let r = mix(radius_m.x, radius_m.y, f32((h >> 24u) & 0xffu) / 255.0);
     let place = vec2<f32>(f32(h & 0xffu), f32((h >> 8u) & 0xffu)) / 255.0;
     let centre = r + place * (cell_m - 2.0 * r);
@@ -1128,6 +1136,12 @@ fn plant_grain(at_m: vec2<f32>, cell_m: f32, radius_m: vec2<f32>, density: f32, 
     let inside = max(abs(e.x), abs(e.y)) < r && min(abs(e.x), abs(e.y)) < 0.65 * r;
     let roll = f32((h >> 16u) & 0xffu) / 256.0;
     return vec4<f32>(e / r, fract(roll * 37.0), select(0.0, 1.0, inside && roll < density));
+}
+
+// 1 where a tuft with the roll `roll` flowers in a drift of strength `flowers`, 0 to 1. Strict:
+// the roll of one tuft in 256 is 0, and outside the drifts none flowers.
+fn tuft_flowers(roll: f32, flowers: f32) -> f32 {
+    return select(0.0, 1.0, roll < flowers * DRIFT_FLOWERS);
 }
 
 // The direction in space of the plane vector `v` of axis `axis` (`plane_uv`).
@@ -1315,7 +1329,7 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
     var plant_lean = 0.0;
     // Turns the normal to the sides of the grain's plants, so the sun lights them as bodies.
     var plant_side = vec3<f32>(0.0);
-    if materials.ground_plants.z > 0.0 && grass_weight > 0.0 && map_weight < 1.0 && canopy < 1.0 {
+    if materials.ground_plants.z + materials.shrubs.z > 0.0 && grass_weight > 0.0 && map_weight < 1.0 && canopy < 1.0 {
         let d = length(at.relative_m);
         let tufts_missing = plants_missing(d, materials.ground_plants.x, materials.ground_plants.y);
         let shrubs_missing = plants_missing(d, materials.shrubs.x, materials.shrubs.y);
@@ -1347,7 +1361,7 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
             // The meadow factor of the scatter, the temperature from the warmth class.
             let meadow = smoothstep(0.1, 0.33, warmth) * (1.0 - 0.8 * smoothstep(0.7, 1.0, warmth))
                 * smoothstep(0.3, 0.45, moisture) * (1.0 - smoothstep(0.92, 1.0, moisture)) * (1.0 - share.z);
-            if meadow > 0.0 && tufts_missing > 0.0 {
+            if meadow > 0.0 && tufts_missing > 0.0 && materials.ground_plants.z > 0.0 {
                 let drift = drift_noise(at.world_phase_m / DRIFT_CELL_M, materials.drift_seed, DRIFT_CELLS);
                 flowers = meadow * smoothstep(0.1, 0.45, drift) * (1.0 - smoothstep(3.0, 12.0, tile_footprint_m));
                 // Broken up by the patches of the meadow, so no drift is an even stain.
@@ -1360,16 +1374,16 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
             if tuft_detail > 0.0 && tufts_missing > 0.0 {
                 let per_cell = 0.5 * tufts_per_m2 * TUFT_CELL_M * TUFT_CELL_M;
                 let turned_m = vec2<f32>(0.8 * plane_m.x - 0.6 * plane_m.y, 0.6 * plane_m.x + 0.8 * plane_m.y);
-                var grain = plant_grain(plane_m, TUFT_CELL_M, vec2<f32>(0.3, 0.55), per_cell, axis);
+                var grain = plant_grain(plane_m, TUFT_CELL_M, TUFT_CELLS, vec2<f32>(0.3, 0.55), per_cell, axis);
                 if grain.w == 0.0 {
-                    grain = plant_grain(turned_m, TUFT_CELL_M, vec2<f32>(0.3, 0.55), per_cell, axis + 8u);
+                    grain = plant_grain(turned_m, TUFT_CELL_M, TUFT_CELLS, vec2<f32>(0.3, 0.55), per_cell, axis + 8u);
                     grain = vec4<f32>(0.8 * grain.x + 0.6 * grain.y, 0.8 * grain.y - 0.6 * grain.x, grain.zw);
                 }
                 // Out of the mean cover: the plants themselves whole, the ground between them
                 // partly bare.
                 cover = mix(cover, mix(0.5 * cover, 1.0, grain.w), tuft_detail);
                 tuft *= mix(1.0, 0.8 + 0.4 * grain.z, tuft_detail * grain.w);
-                let flower = grain.w * step(grain.z, flowers * DRIFT_FLOWERS);
+                let flower = grain.w * tuft_flowers(grain.z, flowers);
                 bloom = mix(bloom, mix(0.4 * bloom, 0.9, flower), tuft_detail);
                 plant_side = plane_vector(grain.xy, axis) * (0.25 * grain.w * tuft_detail * tufts_missing * grows);
             }
@@ -1385,7 +1399,7 @@ fn terrain_gbuffer(in: VertexOut) -> GBuffer {
             let shrub_detail = 1.0 - smoothstep(0.5, 2.0, tile_footprint_m);
             var leaf = SHRUB_LEAF;
             if shrub_detail > 0.0 && shrubs_missing > 0.0 {
-                let grain = plant_grain(plane_m, SHRUB_CELL_M, vec2<f32>(0.5, 1.5),
+                let grain = plant_grain(plane_m, SHRUB_CELL_M, SHRUB_CELLS, vec2<f32>(0.5, 1.5),
                     clamp(1.0 + 1.5 * m + 0.8 * near, 0.15, 2.0) * shrub_density * materials.shrubs.z * SHRUB_CELL_M * SHRUB_CELL_M, axis + 4u);
                 shrub_cover = mix(shrubs, mix(0.3 * shrubs, 1.0, grain.w), shrub_detail);
                 leaf *= mix(1.0, 0.8 + 0.6 * grain.z, shrub_detail);

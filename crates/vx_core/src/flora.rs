@@ -241,6 +241,26 @@ pub fn ground_keep(distance_m: f64, full_m: f64, range_m: f64) -> f64 {
     (full_m / distance_m.max(full_m)) * (1.0 - t * t * (3.0 - 2.0 * t))
 }
 
+/// Share of the kept share over which a thinned ground plant or shrub shrinks away before it goes.
+pub const GROUND_SHRINK: f64 = 0.3;
+
+/// Scale factor of a ground plant or shrub with the thinning roll `roll` at a kept share of `keep`
+/// (D74): the kept ones grow to hold the cover, and each shrinks to nothing before its share is
+/// reached. The band of the shrinking opens from nothing at a share of 1, where every plant stands
+/// at its full size, so none changes in a step. Mirrored by `ground_scale` in
+/// `vegetation_cull.wgsl`.
+pub fn ground_scale(roll: f64, keep: f64) -> f64 {
+    if roll >= keep {
+        return 0.0;
+    }
+    if keep >= 1.0 {
+        return 1.0;
+    }
+    let band = GROUND_SHRINK.min((1.0 - keep) / keep);
+    let t = ((keep - roll) / keep / band).clamp(0.0, 1.0);
+    keep.sqrt().recip().min(GROUND_GROWTH_MAX) * t * t * (3.0 - 2.0 * t)
+}
+
 /// Share of the plants' cover the kept ones still draw at a kept share of `keep`, grown by up to
 /// [`GROUND_GROWTH_MAX`]; the terrain pass draws the rest.
 pub fn ground_cover_drawn(keep: f64) -> f64 {
@@ -391,6 +411,32 @@ mod tests {
         let all = ground_drawn_at_most(1.0, 500.0, 100.0);
         assert!(all < std::f64::consts::PI * 1.0e4 && all > 0.4 * std::f64::consts::PI * 1.0e4);
         assert!(ground_drawn_at_most(1.0, 20.0, 100.0) < all);
+    }
+
+    #[test]
+    fn no_ground_plant_changes_size_in_a_step() {
+        for yaw in 0..=255u8 {
+            let roll = thin_roll(yaw);
+            assert_eq!(ground_scale(roll, 1.0), 1.0);
+            // Next to the full distance every plant is still whole, the last to go included.
+            assert!(
+                (ground_scale(roll, 1.0 - 1e-6) - 1.0).abs() < 1e-3,
+                "{roll}"
+            );
+            assert!(ground_scale(roll, roll + 1e-6) < 1e-3, "{roll}");
+            assert_eq!(ground_scale(roll, roll), 0.0);
+            // Steps small against the way from 1 to the roll and against the shrinking's band.
+            let (mut keep, mut last) = (1.0, 1.0);
+            while keep > roll {
+                keep -= ((1.0 - roll) / 400.0).min(keep * GROUND_SHRINK / 100.0);
+                let scale = ground_scale(roll, keep);
+                assert!(
+                    (scale - last).abs() < 0.05,
+                    "{roll} {keep}: {last} to {scale}"
+                );
+                last = scale;
+            }
+        }
     }
 
     #[test]

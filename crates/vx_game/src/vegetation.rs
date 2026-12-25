@@ -73,6 +73,14 @@ pub fn params(
         [lighting.shrub_full_m, lighting.ground_plant_full_m],
         [f64::from(range_m[2]), f64::from(range_m[3])],
     );
+    // Plants of no range are not wanted at all, so the terrain does not draw them either.
+    let shown_per_m2 = |layer: usize| {
+        if wanted[layer] > 0.0 {
+            per_m2(layer)
+        } else {
+            0.0
+        }
+    };
     // Trees beyond their models are impostors (M4.8 V), to the impostor range within the
     // distance the octree keeps the far trees' levels.
     let far_level = flora.far_tree_level.max(flora.max_levels[0]);
@@ -94,8 +102,8 @@ pub fn params(
         canopy_relief: lighting.canopy_relief as f32,
         shrub_full_m: shrub_full_m as f32,
         ground_full_m: ground_full_m as f32,
-        shrubs_per_m2: per_m2(2) as f32,
-        ground_per_m2: per_m2(3) as f32,
+        shrubs_per_m2: shown_per_m2(2) as f32,
+        ground_per_m2: shown_per_m2(3) as f32,
         plant_slope: (flora.slope_share * planet.terrain.rock_slope) as f32,
         drift_seed: vx_worldgen::flower_drift_seed(config.seed),
         ..VegetationParams::default()
@@ -169,6 +177,37 @@ mod tests {
             ..config
         };
         assert!(params(&tight, &lighting, &flora).range_m[0] < 1000.0);
+    }
+
+    #[test]
+    fn plants_of_no_range_are_not_drawn_by_the_terrain_either() {
+        let per_m2 = |lighting: LightingParams| {
+            let p = params(&WorldConfig::default(), &lighting, &PlanetParams::default());
+            (p.shrubs_per_m2 > 0.0, p.ground_per_m2 > 0.0)
+        };
+        let lighting = LightingParams::default;
+        assert_eq!(per_m2(lighting()), (true, true));
+        assert_eq!(
+            per_m2(LightingParams {
+                shrub_range_m: 0.0,
+                ..lighting()
+            }),
+            (false, true)
+        );
+        assert_eq!(
+            per_m2(LightingParams {
+                ground_plant_range_m: 0.0,
+                ..lighting()
+            }),
+            (true, false)
+        );
+        assert_eq!(
+            per_m2(LightingParams {
+                vegetation_range_m: 0.0,
+                ..lighting()
+            }),
+            (false, false)
+        );
     }
 
     /// At both ends of every range the ground plants fit the list the cull writes (D74).

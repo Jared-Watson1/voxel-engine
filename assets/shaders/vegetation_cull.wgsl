@@ -172,7 +172,7 @@ fn tree_keep(d: f32) -> f32 {
 // vx_core::flora::GROUND_KEEP_END and GROUND_GROWTH_MAX.
 const GROUND_KEEP_END: f32 = 0.55;
 const GROUND_GROWTH_MAX: f32 = 1.5;
-// Share of the kept share over which a thinned plant shrinks away before it goes.
+// vx_core::flora::GROUND_SHRINK.
 const GROUND_SHRINK: f32 = 0.3;
 
 // vx_core::flora::ground_keep.
@@ -180,19 +180,18 @@ fn ground_keep(d: f32, full_m: f32, range_m: f32) -> f32 {
     return full_m / max(d, full_m) * (1.0 - smoothstep(GROUND_KEEP_END * range_m, range_m, d));
 }
 
-// Scale factor of a shrub or ground plant with the thinning roll `roll` at distance `d` (D74):
-// the kept ones grow to hold the cover, and each shrinks away before its share is reached, so
-// none pops.
+// vx_core::flora::ground_scale at the kept share of distance `d` (D74).
 fn ground_scale(roll: f32, d: f32, full_m: f32, range_m: f32) -> f32 {
     let keep = ground_keep(d, full_m, range_m);
     if roll >= keep {
         return 0.0;
     }
-    let grown = min(inverseSqrt(keep), GROUND_GROWTH_MAX);
     if keep >= 1.0 {
         return 1.0;
     }
-    return grown * smoothstep(0.0, GROUND_SHRINK, (keep - roll) / keep);
+    let grown = min(inverseSqrt(keep), GROUND_GROWTH_MAX);
+    let band = min(GROUND_SHRINK, (1.0 - keep) / keep);
+    return grown * smoothstep(0.0, band, (keep - roll) / keep);
 }
 
 fn sphere_visible(view: u32, centre: vec3<f32>, radius: f32) -> bool {
