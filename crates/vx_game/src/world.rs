@@ -767,9 +767,13 @@ impl World {
     }
 
     /// The layers (bit per `Layer`) whose coarsest scattering level is `level`: in a level change
-    /// between `level` and the next, only the finer chunks hold their plants (D59).
+    /// between `level` and the next, only the finer chunks hold their plants (D59). Trees go on
+    /// to the far tree level, whose chunks hold every tree the cull keeps at their distance
+    /// (`vx_core::flora::level_keep`).
     fn layers_ending_at(&self, level: u8) -> u8 {
-        let max_levels = &self.planet.flora.max_levels;
+        let flora = &self.planet.flora;
+        let mut max_levels = flora.max_levels;
+        max_levels[0] = max_levels[0].max(flora.far_tree_level);
         (0..max_levels.len())
             .filter(|&l| max_levels[l] == u32::from(level))
             .fold(0, |bits, l| bits | 1 << l)
@@ -1919,6 +1923,7 @@ mod tests {
             // Shrubs end at level 0 and trees at level 1, so batches of both kinds of level
             // change hold plants the other side lacks.
             params.flora.max_levels = [1, 1, 0, 0];
+            params.flora.far_tree_level = 0;
             let config = WorldConfig {
                 voxel_size_m: 4.0,
                 lod_levels: 6,
@@ -2113,6 +2118,21 @@ mod tests {
         rig.bounce(400, 50);
         assert!(!rig.pool.batches.is_empty(), "nothing grows here");
         assert!(rig.pool.batches_faded > 0);
+    }
+
+    /// The levels above the trees' own hold the far trees the cull asks for there (M4.8 V), so
+    /// the finer chunks' trees swap with them and grow in only where the far trees end.
+    #[test]
+    fn trees_the_far_levels_hold_do_not_grow_in_again() {
+        let mut rig = Rig::new(0.0, 0.5);
+        rig.world.planet.flora.max_levels = [2, 1, 0, 0];
+        rig.world.planet.flora.far_tree_level = 4;
+        let ending = [0b1100, 0b0010, 0, 0, 0b0001, 0];
+        for (level, layers) in ending.into_iter().enumerate() {
+            assert_eq!(rig.world.layers_ending_at(level as u8), layers, "{level}");
+        }
+        rig.world.planet.flora.far_tree_level = 1;
+        assert_eq!(rig.world.layers_ending_at(2), 0b0001);
     }
 
     /// The lead at both ends of its range: the camera descends fast and the octree refines the
