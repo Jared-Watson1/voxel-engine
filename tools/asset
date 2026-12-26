@@ -80,7 +80,10 @@ def chosen(o):
 
 
 def recipe_text(folder):
-    return (folder / "recipe.json").read_text()
+    try:
+        return (folder / "recipe.json").read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise Failed(f"recipe.json cannot be read: {e}")
 
 
 def parse(text):
@@ -90,6 +93,9 @@ def parse(text):
         raise Failed(f"recipe.json, line {e.lineno}, column {e.colno}: {e.msg}")
     if not isinstance(recipe, dict):
         raise Failed("recipe.json has to hold {...}")
+    files = recipe.get("files")
+    if not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files):
+        raise Failed('recipe.json: "files" has to be a list of the drawing\'s files, such as ["voxel.js", "ship.js"]')
     return recipe
 
 
@@ -116,7 +122,7 @@ def source_hash(text, drawings, folder):
     h = hashlib.sha256()
     sources = [("recipe.json", text.encode())]
     try:
-        sources += [(f, source_path(f, drawings, folder).read_bytes()) for f in parse(text).get("files", [])]
+        sources += [(f, source_path(f, drawings, folder).read_bytes()) for f in parse(text)["files"]]
     except OSError:
         return None
     for name, data in sources:
@@ -185,7 +191,7 @@ def cmd_new(o):
     text = json.dumps(recipe, indent=2, ensure_ascii=False) + "\n"
     folder.mkdir(parents=True)
     try:
-        (folder / "recipe.json").write_text(text)
+        (folder / "recipe.json").write_text(text, encoding="utf-8")
         report(o.name, export(text, drawings, folder, folder / "art.vxm"), time.monotonic() - start)
     except BaseException:
         shutil.rmtree(folder)

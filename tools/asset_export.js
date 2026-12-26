@@ -17,6 +17,9 @@ const NEAR = 30;
 const MAX_GLOW = 3.9;
 /// Share of a cell above which a part fills it, as in the drawings' own `put`.
 const FILLED = 0.18;
+/// What art.rs and build.rs of the engine take at most: cells of all grids together, cells of the
+/// box around everything with its empty border, and the edges of a part's voxel in metres.
+const MAX_CELLS = 256e6, MAX_EXTENT = 64e6, BORDER = 13, VOXEL_M = [0.002, 4];
 const TIMEOUT_MS = 300000;
 const DIR = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 
@@ -160,7 +163,8 @@ class Drawing {
 const triple = v => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === 3 && Array.from(v).every(Number.isFinite);
 const mask = (v, n, name) => {
   if (v === undefined || v === null) return new Uint8Array(n);
-  if (!ArrayBuffer.isView(v) || v.length !== n) fail(`"${name}" of the drawing does not have one entry per cell of "g".`);
+  if (!Array.isArray(v) && !ArrayBuffer.isView(v)) fail(`"${name}" of the drawing is not an array.`);
+  if (v.length !== n) fail(`"${name}" of the drawing has ${v.length} entries, and "g" has ${n} cells. It needs one per cell.`);
   return Uint8Array.from(v);
 };
 
@@ -178,15 +182,15 @@ function bundle(r, kit) {
   const n = r.g.W * r.g.H * r.g.D;
   const all = (v, name) => v === undefined || v === null ? [] : Array.isArray(v) ? [...v] : fail(`"${name}" of the drawing is not a list.`);
   const b = {
-    g: r.g, inner: mask(r.inner, n, 'inner'), in2: mask(r.in2, n, 'in2'), ghost: r.ghost ? mask(r.ghost, n, 'ghost') : null,
+    g: r.g, inner: mask(r.inner, n, 'inner').map(v => v ? 1 : 0), in2: mask(r.in2, n, 'in2'), ghost: r.ghost ? mask(r.ghost, n, 'ghost') : null,
     props: all(r.props, 'props'), lamps: all(r.lamps, 'lamps'), low: all(r.low, 'low'), quads: all(r.quads, 'quads'),
   };
   if (r.out && isGrid(r.out.g)) {
     // The outside of a station: a second drawing in cells twice as large.
     const k = 2, off = triple(r.outOff) ? r.outOff : [0, 0, 0], place = p => Array.from(p, (v, i) => v * k + off[i]);
     b.props.push({ g: r.out.g, s: k, at: off, name: 'outside', stand: true });
-    for (const p of r.out.props || []) b.props.push({ ...p, at: triple(p.at) ? place(p.at) : p.at, s: (p.s || FINE) * k });
-    for (const set of ['lamps', 'low']) for (const l of r.out[set] || []) b[set].push({ ...l, p: place(l.p), r: l.r * k });
+    for (const p of all(r.out.props, 'out.props')) if (!p) fail('"out.props" of the drawing holds an empty entry.'); else b.props.push({ ...p, at: triple(p.at) ? place(p.at) : p.at, s: (p.s || FINE) * k });
+    for (const set of ['lamps', 'low']) for (const l of lampsOf(all(r.out[set], `out.${set}`), `out.${set}`)) b[set].push({ ...l, p: place(l.p), r: l.r * k });
   }
   if (r.ships && r.ships.length) note(`${r.ships.length} ship(s) that stand in the drawing are left out: each is an asset of its own.`);
   return b;
@@ -201,6 +205,7 @@ function paint(m, place, inHull) {
   if (!m || !triple(m.c)) fail(`${place}: a colour is not made with id('#rrggbb', {...}).`);
   if (m.hid) return null;
   const rgb = Array.from(m.c, code);
+  if (m.g && m.al !== undefined && !(m.al >= 0 && m.al <= 255)) fail(`${place}: a glass has al: ${m.al}. It has to be a number from 0 (clear) to 255 (opaque).`);
   if (m.g) return { kind: 1, rgb, value: Math.min(1, (m.al || (inHull ? 150 : 110)) / 255) };
   if (m.e) {
     if (!(m.e > 0 && Number.isFinite(m.e))) fail(`${place}: a colour has e: ${m.e}. It has to be a number over 0.`);
@@ -280,16 +285,26 @@ const matches = (pattern, p) => {
   return r.test(p.name) || (p.group !== '' && r.test(p.group));
 };
 
+const PROP_KEYS = ['g', 's', 'at', 'name', 'grp', 'stand'];
+
+/// `base`, or with the first number that is free.
+function free(base, taken) {
+  let name = base;
+  for (let n = 2; taken.has(name); n++) name = `${base} ${n}`;
+  taken.add(name);
+  return name;
+}
+
 /// The parts of a bundle: [{name, group, g, s, at, solid}].
 function parts(b, kit) {
-  const taken = new Map();
+  const taken = new Set();
   return b.props.map((p, i) => {
     if (!p || !isGrid(p.g)) fail(`props[${i}] of the drawing has no grid "g".`);
-    const group = String(p.grp || ''), base = String(p.name || kit.get(p.g.pal) || group || 'part'), n = (taken.get(base) || 0) + 1;
-    taken.set(base, n);
-    const name = n > 1 ? `${base} ${n}` : base, s = p.s === undefined ? FINE : p.s;
+    const group = String(p.grp || ''), base = String(p.name || kit.get(p.g.pal) || group || 'part'), name = free(base, taken), s = p.s === undefined ? FINE : p.s;
     if (!triple(p.at)) fail(`Part "${name}" has the place "at": ${JSON.stringify(p.at)}. It has to be three numbers.`);
     if (!(s > 0 && Number.isFinite(s))) fail(`Part "${name}" has the voxel size "s": ${s}. It has to be over 0.`);
+    if (s * HULL_VOXEL_M < VOXEL_M[0] || s * HULL_VOXEL_M > VOXEL_M[1]) fail(`Part "${name}" has voxels of ${s * HULL_VOXEL_M} m ("s": ${s}, times ${HULL_VOXEL_M} m). The engine takes ${VOXEL_M[0]} to ${VOXEL_M[1]} m.`);
+    for (const k in p) if (!PROP_KEYS.includes(k)) note(`Part "${name}": "${k}" is not known and does nothing.${/^(r[xyz]?|rot.*|turn|angle|yaw)$/i.test(k) ? ' To turn a part, turn its grid: KIT.turn(grid, quarters).' : ''}`);
     return { name, group, g: p.g, s, at: Array.from(p.at), solid: !!p.stand || group !== '' || stands(p, s, b) };
   });
 }
@@ -310,6 +325,27 @@ function stands(p, s, b) {
   let filled = 0;
   for (const [c, n] of count) if (n > FILLED / (s * s * s) && !b.g.a[c]) { if (!b.ghost[c]) return false; filled++; }
   return filled > 0;
+}
+
+/// Stops before anything is made of a drawing that the engine cannot hold.
+function checkSize(b, all) {
+  const boxes = all.map(p => ({ name: `Part "${p.name}"`, low: p.at, high: p.at.map((v, k) => v + [p.g.W, p.g.H, p.g.D][k] * p.s) }));
+  if (!b.lone) boxes.push({ name: 'The hull', low: [0, 0, 0], high: [b.g.W, b.g.H, b.g.D] });
+  if (!boxes.length) return;
+  const room = of => [0, 1, 2].reduce((n, k) => n * (Math.ceil(Math.max(...of.map(q => q.high[k])) - Math.min(...of.map(q => q.low[k]))) + 2 * BORDER), 1);
+  if (room(boxes) > MAX_EXTENT) {
+    // The part without which the rest takes least room is the one that lies apart.
+    let worst = null, least = Infinity;
+    if (boxes.length > 1) for (const q of boxes.slice(0, all.length)) { const n = room(boxes.filter(o => o !== q)); if (n < least) { least = n; worst = q; } }
+    const at = worst && worst.low.map(v => +v.toFixed(1)).join(', ');
+    fail(worst && least <= MAX_EXTENT ? `${worst.name} lies too far from the rest, at (${at}) in cells of ${HULL_VOXEL_M} m. Check its "at", or make it an asset of its own.`
+      : `The drawing is too large: the box around it has ${Math.round(room(boxes) / 1e6)} million cells of ${HULL_VOXEL_M} m, and the engine takes ${MAX_EXTENT / 1e6} million. Split it into several assets.`);
+  }
+  const cells = g => g.W * g.H * g.D, sum = all.reduce((n, p) => n + 2 * cells(p.g), 3 * (b.lone ? room(boxes) : cells(b.g)));
+  if (sum > MAX_CELLS) {
+    const most = all.reduce((m, p) => cells(p.g) > cells(m.g) ? p : m, all[0]);
+    fail(`The parts have too many voxels for the engine${most ? `, the most are in "${most.name}": ${most.g.W} x ${most.g.H} x ${most.g.D}` : ''}. Draw with larger voxels ("s"), or split the asset.`);
+  }
 }
 
 /// A box of hull cells as a part, in halves of a cell where it borders a room, so that it keeps
@@ -429,7 +465,7 @@ class Writer {
 
 function lampsOf(set, name) {
   return set.map((l, i) => {
-    if (!l || !triple(l.p) || !triple(l.c) || !Number.isFinite(l.k) || !(l.r > 0)) fail(`${name}[${i}] of the drawing has to be {p: [x, y, z], c: [r, g, b], k: strength, r: reach}.`);
+    if (!l || !triple(l.p) || !triple(l.c) || !Number.isFinite(l.k) || !(l.r > 0 && l.r < Infinity)) fail(`${name}[${i}] of the drawing has to be {p: [x, y, z], c: [r, g, b], k: strength, r: reach}.`);
     return l;
   });
 }
@@ -476,6 +512,8 @@ function build(request) {
       if (!Array.isArray(t.cells) || t.cells.length !== 6 || !t.cells.every(Number.isInteger)) fail(`recipe.json, "${key}": "cells" has to be six whole numbers, as in the drawing's box(x0, y0, z0, x1, y1, z1).`);
       if (!from.b.g) fail(`recipe.json, "${key}": the drawing has no hull to take cells from.`);
       const base = from.origin.map(Math.floor), low = [0, 1, 2].map(k => base[k] + Math.min(t.cells[k], t.cells[k + 3])), high = [0, 1, 2].map(k => base[k] + Math.max(t.cells[k], t.cells[k + 3]));
+      for (let k = 0; k < 3; k++) { low[k] = Math.max(low[k], 0); high[k] = Math.min(high[k], [from.b.g.W, from.b.g.H, from.b.g.D][k] - 1); }
+      if (low.some((v, k) => v > high[k])) fail(`recipe.json, "${key}": the box lies outside of the drawing.`);
       const g = cutOut(from.b, low, high);
       if (!g.a.some(v => v)) fail(`recipe.json, "${key}": the hull is empty there.`);
       extra.push({ name: t.name, group, g, s: .5, at: low.map((v, k) => v + shift[k]), solid: true });
@@ -492,9 +530,11 @@ function build(request) {
       p.g = g;
       if (!isGrid(r)) { if (r.s) p.s = r.s; if (triple(r.at)) p.at = p.at.map((v, k) => v + r.at[k]); }
     }
+    const names = new Set(all.map(p => p.name));
+    for (const p of extra) { if (names.has(p.name)) fail(`recipe.json, "take": there is a part "${p.name}" already, give it another name.`); names.add(p.name); }
+
     all = [...all, ...extra];
-    const names = new Set();
-    for (const p of all) { if (names.has(p.name)) fail(`recipe.json, "take": there is a part "${p.name}" already, give it another name.`); names.add(p.name); }
+    checkSize(b, all);
 
     const softer = Array.isArray(recipe.calm) ? recipe.calm.map(c => [c, NEAR]) : Object.entries(recipe.calm || {});
     const nearOf = p => { let near = null; for (const [c, d] of softer) if (p === 'hull' ? c === 'hull' : matches(c, p)) near = d; return near; };
@@ -556,6 +596,8 @@ function build(request) {
   } catch (e) { throw new Problem(explain(e, sources, mockups)); }
 }
 
+// Page code may start work that fails here, such as loading a picture. The voxels do not wait for it.
+process.on('unhandledRejection', e => console.error(`something in its page code failed later on and is ignored: ${e && e.message || e}`));
 try {
   console.log(JSON.stringify(build(JSON.parse(fs.readFileSync(0, 'utf8')))));
 } catch (e) {
