@@ -3319,6 +3319,7 @@ dependencies = [
  "glam 0.34.1",
  "rapier3d-f64",
  "serde",
+ "thiserror 2.0.21",
  "vx_core",
 ]
 

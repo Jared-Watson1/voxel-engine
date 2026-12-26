@@ -73,6 +73,7 @@ pub fn hauler() -> ShipDesc {
             capacity_kg: 10_000.0,
             centre_m: middle,
             burn_kg_n_s: 1.1e-5,
+            reserve_thrust: 0.0,
         },
         hold_m: DVec3::new(0.0, 2.6, 8.6),
         handling: Handling {
@@ -85,6 +86,7 @@ pub fn hauler() -> ShipDesc {
             turn_rad_s: 0.5,
             lean_rad: 0.5,
             hard_landing_m_s: 4.0,
+            fast: None,
         },
     }
 }
@@ -148,6 +150,7 @@ pub fn little_box() -> ShipDesc {
         turn_rad_s: 0.6,
         lean_rad: 0.45,
         hard_landing_m_s: 4.0,
+        fast: None,
     };
     desc
 }

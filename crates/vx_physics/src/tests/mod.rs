@@ -243,6 +243,7 @@ pub fn boxy() -> ShipDesc {
             capacity_kg: 4000.0,
             centre_m: hull.centre_m,
             burn_kg_n_s: 0.0,
+            reserve_thrust: 0.0,
         },
         hold_m: hull.centre_m,
         handling: Handling {
@@ -255,6 +256,7 @@ pub fn boxy() -> ShipDesc {
             turn_rad_s: 0.5,
             lean_rad: 0.4,
             hard_landing_m_s: 3.0,
+            fast: None,
         },
     }
 }

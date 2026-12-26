@@ -1,0 +1,68 @@
+//! Courses: a target the ship flies to by itself (D95), given as plain heights and places.
+
+use glam::DVec3;
+use vx_core::Pose;
+
+/// Where a ship flies by itself.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Course {
+    /// A round orbit this high over the planet's radius.
+    Orbit { height_m: f64 },
+    /// A pose that stands still in the frame the ships move in. The ship lines up at `pose` moved
+    /// by `from_m`, then closes in and stops.
+    Meet { pose: Pose, from_m: DVec3 },
+    /// Down to a place on the ground, with the bow along `ahead`.
+    Land { at_m: DVec3, ahead: DVec3 },
+}
+
+/// What a course does now, in the order of a whole flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Phase {
+    /// Off the ground, straight up.
+    Lift,
+    /// Up until no ground can be in the way.
+    Climb,
+    /// On the way with the thrust ahead.
+    Go,
+    /// The ship turns to slow down.
+    TurnRound,
+    Brake,
+    /// The last stretch, slow.
+    Approach,
+    /// Coming to rest on the ground, in the orbit or at the pose.
+    Settle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Progress {
+    pub course: Course,
+    pub phase: Phase,
+    pub left_s: f64,
+    /// Way left along the path.
+    pub left_m: f64,
+}
+
+/// How the last course ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CourseEnd {
+    Arrived,
+    /// The pilot took the ship.
+    TakenBack,
+    /// The place does not take the ship, which hovers over it.
+    CannotLand,
+}
+
+/// Why a course is not taken.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+pub enum Refusal {
+    #[error("no such ship")]
+    NoShip,
+    #[error("nothing to fly around here")]
+    NoPlanet,
+    #[error("the ship has no fast flight")]
+    NoFastFlight,
+    #[error("the ship is docked")]
+    Docked,
+    #[error("{needs_kg:.0} kg of fuel needed, {has_kg:.0} kg in the tank")]
+    Fuel { needs_kg: f64, has_kg: f64 },
+}

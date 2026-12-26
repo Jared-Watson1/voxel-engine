@@ -350,6 +350,7 @@ fn a_ship_flies_with_no_handling_at_all() {
             turn_rad_s: f64::INFINITY,
             lean_rad: 0.0,
             hard_landing_m_s: 0.0,
+            fast: None,
         };
         let mut pilot = Pilot::aboard(desc, planet(), planet().above(6.0));
         planet().lay_wide(&mut pilot.physics);

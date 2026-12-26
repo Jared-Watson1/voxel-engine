@@ -1,6 +1,7 @@
 //! Standing on legs, sleep and what ends it.
 
 use super::*;
+use crate::FlightMode;
 
 /// How far the legs of the test ship give under its weight on flat ground.
 const SAG_M: f64 = 30_000.0 * G / 4.0 / 3.0e5;
@@ -299,4 +300,28 @@ fn what_is_not_finite_is_refused() {
     physics.push(id, site.up() * 3.0e4, rest.pose.position_m);
     run(&mut physics, &broken, 0.1);
     assert_finite(physics.ship(id).unwrap());
+}
+
+#[test]
+fn a_docked_ship_stays_put_and_leaves_with_the_push() {
+    for site in Site::both() {
+        let (mut physics, id) = with_ship(boxy(), site.above(50.0));
+        let pose = site.above(30.0);
+        physics.dock(id, pose);
+        let controls = physics.controls_mut(id).unwrap();
+        (controls.engines, controls.up) = (true, 1.0);
+        run(&mut physics, &site, 10.0);
+        let state = physics.ship(id).unwrap();
+        assert_eq!(state.pose, pose);
+        assert_eq!(state.mode, FlightMode::Docked);
+        assert_eq!(state.velocity_m_s, DVec3::ZERO);
+
+        let push = site.up().any_orthonormal_vector();
+        physics.undock(id, push);
+        assert_eq!(physics.ship(id).unwrap().velocity_m_s, push);
+        run(&mut physics, &site, 0.5);
+        let state = physics.ship(id).unwrap();
+        assert!(state.velocity_m_s.dot(push) > 0.3, "{state:?}");
+        assert_ne!(state.mode, FlightMode::Docked);
+    }
 }

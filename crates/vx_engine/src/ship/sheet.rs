@@ -472,4 +472,6 @@ pub(crate) struct TankSheet {
     pub capacity_kg: f64,
     pub centre: Place,
     pub burn_kg_n_s: f64,
+    #[serde(default)]
+    pub reserve_thrust: f64,
 }

@@ -4,9 +4,23 @@
 use glam::DVec3;
 use vx_core::Pose;
 
+use crate::{CourseEnd, Progress};
+
 /// A ship of a [`Physics`](crate::Physics) world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShipId(pub u32);
+
+/// A planet that turns, centred on the origin of the frame the ships move in, which turns with it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Globe {
+    pub radius_m: f64,
+    pub mu_m3_s2: f64,
+    pub spin_rad_s: DVec3,
+    /// No ground reaches higher over the radius than this.
+    pub clear_m: f64,
+    /// From this height up a free body moves as the turning of the frame has it in full (D92).
+    pub free_m: f64,
+}
 
 /// The world around the ships, all positions in the frame the ships move in.
 pub trait Surroundings {
@@ -18,6 +32,10 @@ pub trait Surroundings {
     fn above_water_m(&self, p_m: DVec3) -> Option<f64>;
     /// Height of `p_m` above the ground straight below, edits left out.
     fn above_ground_m(&self, p_m: DVec3) -> f64;
+    /// The planet to orbit; without one there is no fast flight and no course.
+    fn globe(&self) -> Option<Globe> {
+        None
+    }
 }
 
 /// What the pilot asks for, held until changed. Axes are -1 to 1.
@@ -70,6 +88,12 @@ pub enum FlightMode {
     Hover,
     /// In the air: holds height, heading and speed.
     Cruise,
+    /// High up, where the speed may rise far beyond the boost (D93).
+    Fast,
+    /// Falling freely round the planet, engines idle (D94).
+    Orbit,
+    /// Held at another ship (D99).
+    Docked,
 }
 
 /// A thruster as it is now.
@@ -127,6 +151,10 @@ pub struct ShipState {
     /// where it cannot stand on them, so the flight computer took it up again and hovers. Holds
     /// until the pilot gives the up or down key anew, or flies on.
     pub too_steep: bool,
+    /// The course the ship flies by itself.
+    pub course: Option<Progress>,
+    /// How the last course ended, until the next one.
+    pub course_end: Option<CourseEnd>,
 }
 
 /// The place of a ship's parts of the ground (D87): the collision mesh of one patch of terrain

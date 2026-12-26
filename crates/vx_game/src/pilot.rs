@@ -311,6 +311,9 @@ pub fn mode_name(mode: FlightMode) -> &'static str {
         FlightMode::Landed => "landed",
         FlightMode::Hover => "hover",
         FlightMode::Cruise => "cruise",
+        FlightMode::Fast => "fast flight",
+        FlightMode::Orbit => "in orbit",
+        FlightMode::Docked => "docked",
     }
 }
 

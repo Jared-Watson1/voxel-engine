@@ -655,6 +655,7 @@ fn physics(p: &PhysicsSheet, frame: Frame) -> ShipDesc {
             capacity_kg: p.tank.capacity_kg,
             centre_m: p.tank.centre.metres(frame),
             burn_kg_n_s: p.tank.burn_kg_n_s,
+            reserve_thrust: p.tank.reserve_thrust,
         },
         hold_m: p.hold.metres(frame),
         handling: p.handling,
@@ -698,6 +699,7 @@ fn still(hull: &Hull, parts: &[Part]) -> ShipDesc {
             capacity_kg: 0.0,
             centre_m: around.centre_m,
             burn_kg_n_s: 0.0,
+            reserve_thrust: 0.0,
         },
         hold_m: around.centre_m,
         handling: Handling {
@@ -710,6 +712,7 @@ fn still(hull: &Hull, parts: &[Part]) -> ShipDesc {
             turn_rad_s: 1.0,
             lean_rad: 1.0,
             hard_landing_m_s: 1.0,
+            fast: None,
         },
     }
 }

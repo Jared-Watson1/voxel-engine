@@ -179,6 +179,8 @@ pub(crate) fn resting_state(pose: Pose, physics: Option<&ShipDesc>) -> ShipState
         touchdown_m_s: 0.0,
         touchdowns: 0,
         too_steep: false,
+        course: None,
+        course_end: None,
     }
 }
 

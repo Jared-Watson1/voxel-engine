@@ -330,6 +330,7 @@ fn physics() -> ShipDesc {
             capacity_kg: 100.0,
             centre_m: DVec3::ZERO,
             burn_kg_n_s: 0.0,
+            reserve_thrust: 0.0,
         },
         hold_m: DVec3::ZERO,
         handling: Handling {
@@ -342,6 +343,7 @@ fn physics() -> ShipDesc {
             turn_rad_s: 1.0,
             lean_rad: 0.3,
             hard_landing_m_s: 4.0,
+            fast: None,
         },
     }
 }

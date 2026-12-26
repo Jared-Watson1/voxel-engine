@@ -538,6 +538,8 @@ mod tests {
             touchdown_m_s: 0.0,
             touchdowns: 0,
             too_steep: false,
+            course: None,
+            course_end: None,
         }
     }
 }

@@ -5,6 +5,7 @@
 mod agility;
 mod allocate;
 mod computer;
+mod course;
 mod desc;
 mod forces;
 mod ground;
@@ -17,9 +18,11 @@ mod tests;
 mod underside;
 mod world;
 
-pub use desc::{AirShape, Handling, Leg, ShipBox, ShipDesc, Swing, Tank, Thruster};
+pub use course::{Course, CourseEnd, Phase, Progress, Refusal};
+pub use desc::{AirShape, FastFlight, Handling, Leg, ShipBox, ShipDesc, Swing, Tank, Thruster};
 pub use ground::Ground;
 pub use state::{
-    Controls, FlightMode, GroundKey, LegState, ShipId, ShipState, Surroundings, ThrusterState,
+    Controls, FlightMode, Globe, GroundKey, LegState, ShipId, ShipState, Surroundings,
+    ThrusterState,
 };
 pub use world::Physics;

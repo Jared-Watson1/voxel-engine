@@ -113,6 +113,9 @@ pub struct Tank {
     pub centre_m: DVec3,
     /// Fuel burned per newton second of a main thruster.
     pub burn_kg_n_s: f64,
+    /// Share of their thrust that the main thrusters keep with an empty tank (D97).
+    #[serde(default)]
+    pub reserve_thrust: f64,
 }
 
 /// What the flight computer may ask of the ship.
@@ -133,6 +136,17 @@ pub struct Handling {
     pub lean_rad: f64,
     /// Touchdown speed above which the ship reports a hard landing.
     pub hard_landing_m_s: f64,
+    /// `None` for a ship that never leaves the calm law.
+    #[serde(default)]
+    pub fast: Option<FastFlight>,
+}
+
+/// Flight high above the ground (D93).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FastFlight {
+    pub accel_m_s2: f64,
+    /// Greatest speed over the ground.
+    pub top_m_s: f64,
 }
 
 /// A small calm ship: 40 m/s at most, 15 m/s near the ground, gentle turns.
@@ -148,6 +162,7 @@ impl Default for Handling {
             turn_rad_s: 0.6,
             lean_rad: 0.45,
             hard_landing_m_s: 4.0,
+            fast: None,
         }
     }
 }
@@ -159,6 +174,7 @@ impl Default for Tank {
             capacity_kg: 100.0,
             centre_m: DVec3::ZERO,
             burn_kg_n_s: 0.0,
+            reserve_thrust: 0.0,
         }
     }
 }
@@ -184,6 +200,10 @@ impl Handling {
             turn_rad_s: at_least(self.turn_rad_s, 0.0),
             lean_rad: at_least(self.lean_rad, 0.05).min(1.2),
             hard_landing_m_s: at_least(self.hard_landing_m_s, 0.0),
+            fast: self.fast.map(|f| FastFlight {
+                accel_m_s2: at_least(f.accel_m_s2, 0.5),
+                top_m_s: at_least(f.top_m_s, 1.0),
+            }),
         }
     }
 }

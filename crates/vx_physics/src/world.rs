@@ -15,8 +15,8 @@ use crate::ground::{Bounds, Ground, Patches, from_lib, pose_to_lib, rotation_fro
 use crate::legs::{self, Anchor};
 use crate::lookout::{self, Senses};
 use crate::{
-    Controls, FlightMode, GroundKey, LegState, ShipDesc, ShipId, ShipState, Surroundings,
-    ThrusterState,
+    Controls, Course, CourseEnd, FlightMode, GroundKey, LegState, Progress, Refusal, ShipDesc,
+    ShipId, ShipState, Surroundings, ThrusterState,
 };
 
 /// A ship slower than this for [`REST_S`] while something carries it falls asleep.
@@ -58,6 +58,7 @@ struct Ship {
     clear_s: Option<f64>,
     /// Height of the floats above the water when the ship fell asleep.
     water_seen: Vec<Option<f64>>,
+    docked: bool,
 }
 
 /// What of a ship the reading of a step's result needs from before it.
@@ -159,6 +160,8 @@ impl Physics {
             touchdown_m_s: 0.0,
             touchdowns: 0,
             too_steep: false,
+            course: None,
+            course_end: None,
         };
         let mut ship = Ship {
             controls: Controls::default(),
@@ -173,6 +176,7 @@ impl Physics {
             still_s: 0.0,
             clear_s: None,
             water_seen: Vec::new(),
+            docked: false,
             desc,
             state,
         };
@@ -298,6 +302,57 @@ impl Physics {
         }
     }
 
+    /// Sends a ship on a course, or says why not. A course on its way gives way to the new one.
+    pub fn set_course(
+        &mut self,
+        id: ShipId,
+        _course: Course,
+        around: &dyn Surroundings,
+    ) -> Result<Progress, Refusal> {
+        let ship = self.ships.get(&id).ok_or(Refusal::NoShip)?;
+        if ship.docked {
+            return Err(Refusal::Docked);
+        }
+        if ship.desc.handling.fast.is_none() {
+            return Err(Refusal::NoFastFlight);
+        }
+        around.globe().ok_or(Refusal::NoPlanet)?;
+        Err(Refusal::NoPlanet)
+    }
+
+    /// Gives the ship back to the pilot; it goes on as it flies.
+    pub fn end_course(&mut self, id: ShipId) {
+        if let Some(ship) = self.ships.get_mut(&id)
+            && ship.state.course.take().is_some()
+        {
+            ship.state.course_end = Some(CourseEnd::TakenBack);
+        }
+    }
+
+    /// Holds a ship at a pose, in mode [`FlightMode::Docked`], until [`Physics::undock`].
+    pub fn dock(&mut self, id: ShipId, pose: Pose) {
+        self.place(id, pose, DVec3::ZERO);
+        if let Some(ship) = self.ships.get_mut(&id) {
+            ship.docked = true;
+            ship.state.mode = FlightMode::Docked;
+            ship.state.felt_m_s2 = DVec3::ZERO;
+            for thruster in &mut ship.state.thrusters {
+                thruster.thrust = 0.0;
+            }
+        }
+    }
+
+    /// Lets a docked ship go with a velocity.
+    pub fn undock(&mut self, id: ShipId, velocity_m_s: DVec3) {
+        if let Some(ship) = self.ships.get_mut(&id)
+            && ship.docked
+        {
+            ship.docked = false;
+            ship.state.velocity_m_s = velocity_m_s;
+            ship.wake();
+        }
+    }
+
     /// Moves all ships on by `dt_s`.
     pub fn step(&mut self, dt_s: f64, around: &dyn Surroundings) {
         if dt_s <= 0.0 {
@@ -414,7 +469,7 @@ impl Ship {
     }
 
     fn moves(&self) -> bool {
-        !self.state.asleep && !self.state.waits_for_ground
+        !self.state.asleep && !self.state.waits_for_ground && !self.docked
     }
 
     fn is_near(&self, ground: &Bounds) -> bool {
