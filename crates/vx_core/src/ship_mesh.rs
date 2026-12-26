@@ -56,6 +56,8 @@ pub struct ShipRange {
     pub piece: u16,
     /// Room the range is seen in, `None` for the outside of the hull and what is on it.
     pub room: Option<u8>,
+    /// Panes only. With a room they are the sides towards it, and the range darkens a pixel once,
+    /// so all of its panes have one opacity.
     pub glass: bool,
     /// Corner of the grid's first cell at rest and the edge of a cell: what the shade per voxel is
     /// hashed from.

@@ -40,6 +40,14 @@ const IN: Look = Look {
     ..HULL
 };
 
+/// The window's pane as seen from the room.
+const PANE_IN: Look = Look {
+    kind: FaceKind::Glass,
+    rgb: [120, 160, 170],
+    strength: (PANE * 255.0 + 0.5) as u8,
+    inside: true,
+};
+
 #[derive(Default)]
 struct Builder {
     vertices: Vec<ShipVertex>,
@@ -197,23 +205,13 @@ pub fn ship(window: bool) -> ShipMesh {
         let x = hi.x + 0.5 * WALL;
         let (a, b) = (Vec3::new(x, y0, z0), Vec3::new(x, y1, z1));
         let glass = Look {
-            kind: FaceKind::Glass,
-            rgb: [120, 160, 170],
-            strength: (PANE * 255.0).round() as u8,
             inside: false,
+            ..PANE_IN
         };
         m.face(0, true, a, b, glass);
-        m.face(
-            0,
-            false,
-            a,
-            b,
-            Look {
-                inside: true,
-                ..glass
-            },
-        );
         m.range(0, None, true);
+        m.face(0, false, a, b, PANE_IN);
+        m.range(0, Some(0), true);
     }
     let texels = |outside: u32, inside: u32| -> Vec<u32> {
         (0..32)
@@ -234,6 +232,55 @@ pub fn ship(window: bool) -> ShipMesh {
         centre_m: [0.0, 1.8, 0.0],
         radius_m: RADIUS_M,
     }
+}
+
+/// Height of the step of the pane of [`stepped`].
+pub const STEP_Y: f32 = 1.5;
+
+/// The ship without a pane, and with one that steps out by half the wall below [`STEP_Y`], as the
+/// slanted windows of voxel ships do: its sides towards the room and the top of the step outside.
+pub fn stepped() -> [ShipMesh; 2] {
+    let mut open = ship(true);
+    open.ranges.truncate(open.ranges.len() - 2);
+    let mut m = Builder {
+        vertices: open.vertices.clone(),
+        indices: open.indices.clone(),
+        ranges: Vec::new(),
+    };
+    let first_index = m.indices.len() as u32;
+    let ([y0, z0], [y1, z1]) = WINDOW;
+    let (near, far) = (ROOM.1.x + 0.03, ROOM.1.x + 0.03 + 0.5 * WALL);
+    let at = Vec3::new;
+    m.face(0, false, at(near, STEP_Y, z0), at(near, y1, z1), PANE_IN);
+    m.face(1, false, at(near, STEP_Y, z0), at(far, STEP_Y, z1), PANE_IN);
+    m.face(0, false, at(far, y0, z0), at(far, STEP_Y, z1), PANE_IN);
+    let inside = m.indices.len() as u32 - first_index;
+    let glass = Look {
+        inside: false,
+        ..PANE_IN
+    };
+    let thick = Vec3::X * 0.25 * WALL;
+    let (from, to) = (at(near, STEP_Y, z0), at(far, STEP_Y, z1));
+    m.face(1, true, from + thick, to + thick, glass);
+    let outside = m.indices.len() as u32 - first_index - inside;
+    let mut stepped = ShipMesh {
+        indices: m.indices,
+        vertices: m.vertices,
+        ..open.clone()
+    };
+    for (room, first_index, index_count) in [
+        (Some(0), first_index, inside),
+        (None, first_index + inside, outside),
+    ] {
+        stepped.ranges.push(ShipRange {
+            room,
+            glass: true,
+            first_index,
+            index_count,
+            ..open.ranges[0]
+        });
+    }
+    [open, stepped]
 }
 
 /// Where the ray from `from` along `along` enters and leaves the box; `None` past it.

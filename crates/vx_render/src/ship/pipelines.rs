@@ -121,7 +121,10 @@ pub(super) struct Pipelines {
     pub light: wgpu::RenderPipeline,
     /// Marks the screens in the alpha of the image.
     pub mark: wgpu::RenderPipeline,
+    /// The outsides of the panes.
     pub glass: wgpu::RenderPipeline,
+    /// The insides of the panes: first into the alpha, then from the alpha into the colour.
+    pub pane: [wgpu::RenderPipeline; 2],
     pub shadow: wgpu::RenderPipeline,
     pub halve: wgpu::RenderPipeline,
 }
@@ -211,6 +214,26 @@ impl Pipelines {
             operation: wgpu::BlendOperation::Add,
         };
         use wgpu::BlendFactor as F;
+        // Sets the alpha and multiplies the colour by `keep`.
+        let alpha_blend = |keep| {
+            [(
+                HDR_FORMAT,
+                Some(wgpu::BlendState {
+                    color: blend(F::Zero, keep),
+                    alpha: blend(F::One, F::Zero),
+                }),
+            )]
+        };
+        let into_alpha = |label, fragment, keep, compare| {
+            make(Kind {
+                label,
+                group2: Some(&layouts.light),
+                vertex: "vs_main",
+                fragment: Some(fragment),
+                targets: &alpha_blend(keep),
+                depth: Some((DEPTH_FORMAT, compare, false)),
+            })
+        };
         let pipelines = Self {
             gbuffer: make(Kind {
                 label: "ship gbuffer",
@@ -234,20 +257,16 @@ impl Pipelines {
                 )],
                 depth: Some((DEPTH_FORMAT, wgpu::CompareFunction::Equal, false)),
             }),
-            mark: make(Kind {
-                label: "ship screen mark",
-                group2: Some(&layouts.light),
-                vertex: "vs_main",
-                fragment: Some("fs_mark"),
-                targets: &[(
-                    HDR_FORMAT,
-                    Some(wgpu::BlendState {
-                        color: blend(F::Zero, F::One),
-                        alpha: blend(F::One, F::Zero),
-                    }),
-                )],
-                depth: Some((DEPTH_FORMAT, wgpu::CompareFunction::Equal, false)),
-            }),
+            mark: into_alpha(
+                "ship screen mark",
+                "fs_mark",
+                F::One,
+                wgpu::CompareFunction::Equal,
+            ),
+            pane: [
+                into_alpha("ship pane", "fs_pane", F::One, DEPTH_COMPARE),
+                into_alpha("ship pane shade", "fs_darken", F::DstAlpha, DEPTH_COMPARE),
+            ],
             glass: make(Kind {
                 label: "ship glass",
                 group2: Some(&layouts.light),

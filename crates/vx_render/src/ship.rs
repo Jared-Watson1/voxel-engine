@@ -181,7 +181,8 @@ pub(crate) struct ShipPass {
     solid: Vec<Draw>,
     /// Those of `solid` that hold a screen.
     screens: Vec<Draw>,
-    glass: Vec<Draw>,
+    /// The panes, the farthest first, each with whether it is the side towards a room.
+    glass: Vec<(bool, Draw)>,
     casters: Vec<Vec<Draw>>,
     /// Whether the frame draws or shadows any ship.
     active: bool,
@@ -370,7 +371,7 @@ impl ShipPass {
         };
         let mut uniform = ShipShadowUniform::zeroed();
         let mut parts: Vec<PartEntry> = Vec::new();
-        let mut glass: Vec<(f32, Draw)> = Vec::new();
+        let mut glass: Vec<(f32, bool, Draw)> = Vec::new();
         let mut shadows = Vec::new();
         for (i, (ship, mesh_index, centre, distance)) in ships.into_iter().enumerate() {
             let mesh = &self.meshes[mesh_index];
@@ -424,10 +425,17 @@ impl ShipPass {
                     count: range.index_count,
                 };
                 let [x, y, z] = range.grid_corner_m;
+                // From a room its own panes are in front of everything, so their outsides, the
+                // ends of the steps of a slanted window, would only shade the view a second time.
+                let shows = if range.glass && range.room.is_none() {
+                    outside * (1.0 - aboard)
+                } else {
+                    through_air
+                };
                 parts.push(PartEntry {
                     rows: [0, 1, 2].map(|i| place.row(i).to_array()),
                     grid: [x, y, z, range.voxel_m],
-                    light: [piece.glow, ship.lamps, ship.lamp_scale, through_air],
+                    light: [piece.glow, ship.lamps, ship.lamp_scale, shows],
                     level: water.plane.to_array(),
                     absorption: water.absorption_per_m.extend(0.0).to_array(),
                 });
@@ -435,7 +443,8 @@ impl ShipPass {
                     casters.push(draw);
                 }
                 if in_view && range.glass {
-                    glass.push((place.transform_point3(middle).length_squared(), draw));
+                    let distance = place.transform_point3(middle).length_squared();
+                    glass.push((distance, range.room.is_some(), draw));
                 } else if in_view {
                     self.solid.push(draw);
                     if mesh.screens[i] {
@@ -454,7 +463,8 @@ impl ShipPass {
             }
         }
         glass.sort_by(|a, b| b.0.total_cmp(&a.0));
-        self.glass.extend(glass.into_iter().map(|(_, draw)| draw));
+        self.glass
+            .extend(glass.into_iter().map(|(_, inside, draw)| (inside, draw)));
         self.stats.ranges = (self.solid.len() + self.glass.len()) as u32;
         self.stats.shadows = shadows.len() as u32;
         self.active = self.stats.drawn > 0 || !shadows.is_empty();
@@ -608,8 +618,16 @@ impl ShipPass {
         });
         pass.set_bind_group(2, &groups[parity], &[]);
         self.draw(&mut pass, &self.pipelines.light, &self.solid);
+        for &(inside, draw) in &self.glass {
+            if inside {
+                for pipeline in &self.pipelines.pane {
+                    self.draw(&mut pass, pipeline, &[draw]);
+                }
+            } else {
+                self.draw(&mut pass, &self.pipelines.glass, &[draw]);
+            }
+        }
         self.draw(&mut pass, &self.pipelines.mark, &self.screens);
-        self.draw(&mut pass, &self.pipelines.glass, &self.glass);
     }
 
     /// Applies the texture changes of the instruments, which arrive once: also on a frame the
