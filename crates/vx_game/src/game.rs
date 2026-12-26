@@ -256,7 +256,11 @@ impl Game for VoxelGame {
 }
 
 impl VoxelGame {
-    fn new(args: GameArgs, brush_radius_voxels: f64) -> Self {
+    fn new(mut args: GameArgs, brush_radius_voxels: f64) -> Self {
+        if args.flight_test {
+            // The script starts where a player does.
+            args.ship.aboard = Some("outside".into());
+        }
         Self {
             brush: BrushSettings {
                 op: BrushOp::Dig,

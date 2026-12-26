@@ -6,7 +6,7 @@ mod route;
 use std::path::PathBuf;
 
 use glam::DVec3;
-use vx_engine::ship::model::SpotKind;
+use vx_engine::ship::model::{Spot, SpotKind};
 use vx_engine::ship::physics::ShipId;
 use vx_engine::{BenchLine, Ctx, geometry};
 use winit::keyboard::KeyCode;
@@ -45,7 +45,7 @@ fn walk() -> Vec<Step> {
     // the sill and inside.
     let at = |x: f64, y: f64, z: f64| Step::Straight(DVec3::new(x, y, z) / 8.0);
     let door = SpotKind::Door(0);
-    let mut steps = vec![at(76.0, -4.0, 42.0), Step::Shot("ramp"), Step::Use(door)];
+    let mut steps = vec![at(63.0, -4.0, 42.0), Step::Shot("ramp"), Step::Use(door)];
     steps.extend([Step::Door(true), Step::Shot("open")]);
     steps.extend([
         at(50.0, -4.0, 42.0),
@@ -174,7 +174,7 @@ impl Script {
                 let room = room.ok_or("no such room")?;
                 let middle = 0.5 * (room.min_m + room.max_m);
                 let half = 0.5 * (room.max_m - room.min_m).with_y(0.0).length();
-                let there = self.follow(ctx, ship, middle, half.min(1.2))?;
+                let there = self.follow(ctx, ship, middle, half.min(2.0))?;
                 if there {
                     self.results.rooms.push(name.into());
                 }
@@ -238,13 +238,16 @@ const FEET_M: f64 = 0.4;
 
 fn spot(ctx: &Ctx, ship: ShipId, what: SpotKind) -> Result<DVec3, String> {
     let model = ctx.ships.model(ship).ok_or("the ship is not ready")?;
-    // Of several, the one next to the player.
+    // Of several, the one furthest within its reach.
     let pose = ctx.ships.pose(ship).ok_or("the ship is gone")?;
     let eye = pose.point_in(ctx.view.camera.position.m);
     let spots = model.spots.iter().filter(|s| s.what == what);
     let nearest = spots
-        .map(|s| s.target.centre_m)
-        .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)));
+        .min_by(|a, b| {
+            let beyond = |s: &Spot| s.target.centre_m.distance(eye) - s.reach_m;
+            beyond(a).total_cmp(&beyond(b))
+        })
+        .map(|s| s.target.centre_m);
     nearest.ok_or_else(|| "the ship has no such spot".into())
 }
 
