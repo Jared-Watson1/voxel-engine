@@ -91,9 +91,11 @@ const LEAST_AIM_M_S2: f64 = 0.3;
 const LEAN_RAD: [f64; 2] = [0.75, 0.6];
 const PITCH_RAD: [f64; 2] = [0.35, 0.2];
 /// In an orbit the nose goes down until the horizon lies this far below it, but no further than the
-/// second, at this rate, and faster and slower with the last.
+/// second, at the rate below and with that change of it.
 const HORIZON_BELOW_NOSE_RAD: f64 = 0.1745;
 const MOST_NOSE_DOWN_RAD: f64 = 0.4363;
+/// Speed over the ground from which the nose goes down, and that from which it goes all the way.
+const NOSE_DOWN_M_S: [f64; 2] = [50.0, 300.0];
 const NOSE_RAD_S: f64 = 0.045;
 const NOSE_RAD_S2: f64 = 0.015;
 const NOSE_GAIN: f64 = 0.3;
@@ -437,11 +439,15 @@ impl Nose {
     }
 }
 
-/// How far a ship in orbit points its nose down, so that the pilot has the horizon in view.
-fn view_pitch_rad(globe: &Globe, radius_m: f64) -> f64 {
+/// How far a ship in orbit points its nose down, so that the pilot has the horizon in view. One
+/// that hardly moves over the ground may lie beside another, and stays level.
+fn view_pitch_rad(globe: &Globe, radius_m: f64, level_m_s: f64) -> f64 {
+    let [from, to] = NOSE_DOWN_M_S;
+    let share = smooth((level_m_s - from) / (to - from));
     let flat = globe.radius_m;
     let sight_m = (radius_m * radius_m - flat * flat).max(0.0).sqrt();
-    (RealField::atan2(sight_m, flat) - HORIZON_BELOW_NOSE_RAD).clamp(0.0, MOST_NOSE_DOWN_RAD)
+    let down = RealField::atan2(sight_m, flat) - HORIZON_BELOW_NOSE_RAD;
+    share * down.clamp(0.0, MOST_NOSE_DOWN_RAD)
 }
 
 /// Turns a ship in its orbit by its jets alone, level round the planet but for its nose.
@@ -868,6 +874,17 @@ impl Fast {
             along.abs() < trimmed[0] * share && up.abs() < trimmed[1] * share
         };
         let holds = within(slow, place.climb_m_s, 1.0);
+        if self.round != Round::No || near {
+            // What a pilot or a course finds that ends the orbit, however long that lasted.
+            self.accel_m_s2 = senses
+                .around
+                .gravity_m_s2(senses.weight.centre_out_m(), senses.state.velocity_m_s);
+            self.held_radius_m = None;
+            if let Some(way) = place.level_m_s.try_normalize() {
+                self.way = way;
+                self.held_m_s = place.level_m_s.length();
+            }
+        }
         self.round = match self.round {
             Round::No if near => Round::Trims {
                 radius_m: r,
@@ -879,7 +896,10 @@ impl Fast {
                 if !jets {
                     return Some((FlightMode::Orbit, None));
                 }
-                let nose = nose.lower(view_pitch_rad(globe, r), senses.dt_s);
+                let nose = nose.lower(
+                    view_pitch_rad(globe, r, place.level_m_s.length()),
+                    senses.dt_s,
+                );
                 self.round = Round::Falls { radius_m, nose };
                 let wish = hold_nose(senses, along, up, turns, &nose);
                 return Some((FlightMode::Orbit, Some(wish)));
@@ -898,16 +918,6 @@ impl Fast {
         };
         // Directions kept turn with the horizon, as the ship does.
         let carried = |aim: DVec3| (aim + turns.cross(aim) * senses.dt_s).normalize_or(along);
-        // What the pilot finds when a key ends the orbit.
-        self.accel_m_s2 = senses
-            .around
-            .gravity_m_s2(senses.weight.centre_out_m(), senses.state.velocity_m_s);
-        self.held_radius_m = None;
-        if let Some(way) = place.level_m_s.try_normalize() {
-            self.way = way;
-            self.held_m_s = place.level_m_s.length();
-        }
-
         if let Round::Trims {
             radius_m,
             aim,
