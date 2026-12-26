@@ -154,9 +154,10 @@
         ),
     ],
 
-    // The eye and the first look of the cockpit's mockup, EYE in cockpit5.js.
+    // The eye and the lens of the cockpit's mockup, EYE in cockpit5.js; the look 1.5 degrees lower,
+    // so that the last rows of the two screens are in the picture.
     seats: [
-        (name: "pilot", eye: (vox: (0, 25, 17.5)), facing: "ahead", down_deg: 11, stand: (vox: (12, 14, 20.5))),
+        (name: "pilot", eye: (vox: (0, 25, 17.5)), facing: "ahead", down_deg: 12.5, view_deg: 66, stand: (vox: (12, 14, 20.5))),
     ],
 
     // Their order is that of `spot` in vx_game's ships module.

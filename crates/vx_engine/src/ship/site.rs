@@ -73,8 +73,9 @@ impl Bounds {
         let size = hull.grid.size.as_dvec3() * hull.voxel_m;
         let (mut low, mut high) = (hull.at_m, hull.at_m + size);
         for part in &model.parts {
-            low = low.min(part.at_m);
-            high = high.max(part.at_m + part.grid.size.as_dvec3() * part.voxel_m);
+            let span = model.span_of(part);
+            low = low.min(span.0);
+            high = high.max(span.1);
         }
         let soles = model.physics.legs.iter().map(|l| l.hip_m.y - l.length_m);
         low.y = soles.reduce(f64::min).unwrap_or(low.y);
@@ -399,6 +400,27 @@ mod tests {
         half_height: 0.5,
     };
     const R: f64 = 10_000.0;
+
+    /// A turned part reaches where it lies, not where it was drawn.
+    #[test]
+    fn the_bounds_hold_a_turned_part_where_it_lies() {
+        let mut model = crate::ship::testship::test_ship();
+        let upright = Bounds::of(&model);
+        let shift_m = DVec3::X * 20.0;
+        let turn = DQuat::from_rotation_z(0.5);
+        model.parts[0].piece = model.pieces.len() as u16;
+        model.pieces.push(crate::ship::model::Piece {
+            rest: crate::ship::model::Rest { turn, shift_m },
+            ..Default::default()
+        });
+        let part = &model.parts[0];
+        let size = part.grid.size.as_dvec3() * part.voxel_m;
+        // The far lower corner of the box, turned by hand.
+        let x = (part.at_m.x + size.x) * 0.5_f64.cos() - part.at_m.y * 0.5_f64.sin() + 20.0;
+        let bounds = Bounds::of(&model);
+        assert!((bounds.high.x - x).abs() < 1e-9, "{} for {x}", bounds.high);
+        assert_eq!(bounds.low.x, upright.low.x);
+    }
 
     /// Slopes by the way north of the start, a lake at it and a forest to the east.
     struct Coast {

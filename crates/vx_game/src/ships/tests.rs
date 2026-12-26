@@ -122,6 +122,30 @@ fn the_screens_lie_on_the_panels_before_the_pilot() {
     }
 }
 
+/// CARGO and TIME, the lowest rows of the two screens, as the pilot first looks at 1920 x 1080.
+#[test]
+fn the_last_rows_of_the_screens_are_in_the_first_picture() {
+    let ship = hauler();
+    let seat = &ship.seats[0];
+    let ahead = seat.facing;
+    let right = ahead.cross(DVec3::Y).normalize();
+    let up = right.cross(ahead);
+    let half = (0.5 * seat.view_rad.unwrap()).tan();
+    // Lower edge of the row as a share of the canvas, by the sizes in `screens`.
+    for (name, lower_edge) in [("ship", 226.0 / 241.0), ("map", 241.0 / 271.0)] {
+        let index = SCREENS.iter().position(|s| s.0 == name).unwrap();
+        let [low_left, low_right, up_right, up_left] = ship.screens[index].corners_m;
+        for (high, low) in [(up_left, low_left), (up_right, low_right)] {
+            let to = high.lerp(low, lower_edge) - seat.eye_m;
+            let scale = 540.0 / half / to.dot(ahead);
+            let x = 960.0 + scale * to.dot(right);
+            let y = 540.0 - scale * to.dot(up);
+            println!("{name}: {x:.0}, {y:.0}");
+            assert!((0.0..1920.0).contains(&x) && y < 1080.0, "{name}: {x}, {y}");
+        }
+    }
+}
+
 #[test]
 fn the_engines_lift_the_laden_ship_and_push_it_past_180_m_s() {
     let ship = hauler();
@@ -148,14 +172,16 @@ fn the_engines_lift_the_laden_ship_and_push_it_past_180_m_s() {
 }
 
 #[test]
-fn a_full_tank_hovers_for_97_minutes_and_a_dry_one_keeps_a_third() {
+fn a_full_tank_hovers_for_97_minutes_and_the_reserve_carries_full_loads() {
     let p = hauler().physics;
     let fast = p.handling.fast.unwrap();
     assert_eq!((fast.accel_m_s2, fast.top_m_s), (40.0, 6000.0));
     let thrust_n: f64 = p.thrusters.iter().filter(|t| t.main).map(|t| t.max_n).sum();
     assert_eq!(thrust_n, 1_800_000.0);
-    // The reserve lifts a dry ship with a full hold.
-    assert!(p.tank.reserve_thrust * thrust_n > 1.05 * G * (p.dry_mass_kg + 12_000.0));
+    // 30 % carries even a full tank and a full hold (D97).
+    let reserve_n = p.tank.reserve_thrust * thrust_n;
+    assert!((reserve_n - 540_000.0).abs() < 1e-3);
+    assert!(reserve_n > 1.05 * G * (p.dry_mass_kg + p.tank.capacity_kg + 12_000.0));
     // The mass falls as exp(-g burn t).
     let empty = (p.dry_mass_kg + p.tank.capacity_kg) / p.dry_mass_kg;
     let minutes = empty.ln() / (G * p.tank.burn_kg_n_s) / 60.0;

@@ -62,6 +62,12 @@ pub(super) fn check(model: &ShipModel) -> Result<(), String> {
             n.within(&of("reach"), lamp.reach_m, 0.001..=1000.0);
         }
     }
+    for seat in &model.seats {
+        if let Some(view_rad) = seat.view_rad {
+            let of = format!("seat \"{}\": view_deg", seat.name);
+            n.within(&of, view_rad.to_degrees(), 20.0..=120.0);
+        }
+    }
     for piece in &model.pieces {
         for (_, motion) in &piece.motions {
             let of = |what| format!("piece \"{}\": {what}", piece.name);

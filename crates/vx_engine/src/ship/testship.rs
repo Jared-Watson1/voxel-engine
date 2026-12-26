@@ -267,6 +267,7 @@ pub(crate) fn test_ship() -> ShipModel {
             name: "pilot".into(),
             eye_m: DVec3::new(0.75, floor_m + 1.2, -1.75),
             facing: DVec3::NEG_Z,
+            view_rad: Some(66f64.to_radians()),
             stand_m: DVec3::new(0.0, floor_m, -1.75),
         }],
         spots: vec![Spot {

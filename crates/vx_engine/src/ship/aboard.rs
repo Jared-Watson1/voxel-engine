@@ -243,6 +243,22 @@ impl ViewController {
         self.follow();
     }
 
+    /// The field of view that the seat asks for; `None` on foot and in flight.
+    fn seat_view_rad(&self, ships: &Ships) -> Option<f64> {
+        let (ship, seat) = self.seat().filter(|_| self.aboard().is_some())?;
+        ships.model(ship)?.seats.get(seat)?.view_rad
+    }
+
+    /// Follows the seat's field of view for the `dt_s` of a frame.
+    pub(crate) fn follow_lens(&mut self, ships: &Ships, dt_s: f64) {
+        self.ease_lens(self.seat_view_rad(ships), dt_s);
+    }
+
+    /// Has the field of view of the seat at once, for a picture.
+    pub fn end_lens_ease(&mut self, ships: &Ships) {
+        self.follow_lens(ships, f64::INFINITY);
+    }
+
     /// Gets up to where the seat lets the player stand. Movement keys held until now are let go.
     pub fn stand_up(&mut self, ships: &Ships) {
         let Some((ship, seat)) = self.seat() else {

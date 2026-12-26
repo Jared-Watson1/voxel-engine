@@ -172,6 +172,7 @@ pub fn model() -> ShipModel {
             name: "pilot".into(),
             eye_m: DVec3::new(0.0, FLOOR_M + 1.2, -2.25),
             facing: DVec3::NEG_Z,
+            view_rad: None,
             stand_m: DVec3::new(0.0, FLOOR_M, -1.4),
         }],
         spots: vec![

@@ -269,6 +269,42 @@ fn a_seat_takes_the_eye_and_gives_the_feet_back() {
 }
 
 #[test]
+fn a_seat_has_its_own_field_of_view() {
+    let mut t = Trial::new(standing(0.9, 0.0));
+    t.open();
+    go_in(&mut t);
+    let deg = |t: &Trial| t.view.camera.projection().fov_y_rad.to_degrees();
+    let on_foot = t.view.camera.projection().fov_y_rad;
+    // Eased, never a jump, and there after 0.3 s.
+    let ease = |t: &mut Trial, to: f32| {
+        let mut last = deg(t);
+        let all = (to - last).abs();
+        for _ in 0..40 {
+            t.step(MoveInput::default());
+            assert!((deg(t) - last).abs() < 0.1 * all, "{last} to {}", deg(t));
+            last = deg(t);
+        }
+        assert!((last - to).abs() < 1.0e-4, "{last}");
+    };
+    t.view.sit(&t.ships, t.id, 0);
+    ease(&mut t, 66.0);
+    t.view.stand_up(&t.ships);
+    ease(&mut t, on_foot.to_degrees());
+    assert_eq!(t.view.camera.projection().fov_y_rad, on_foot);
+
+    // For a picture at once, and back when the player is put elsewhere.
+    t.view.sit(&t.ships, t.id, 0);
+    t.view.end_lens_ease(&t.ships);
+    assert!((deg(&t) - 66.0).abs() < 1.0e-4);
+    let feet = t.pose().point_out(DVec3::X * 20.0).normalize() * (R + BODY_RADIUS_M);
+    t.view.place(
+        vx_core::WorldPos::body_fixed(feet),
+        t.pose().dir_out(DVec3::Z),
+    );
+    ease(&mut t, on_foot.to_degrees());
+}
+
+#[test]
 fn placed_outside_the_player_is_on_the_planet() {
     let mut t = Trial::new(standing(0.9, 0.0));
     t.open();

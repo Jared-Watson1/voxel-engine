@@ -252,6 +252,7 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
             name: s.name.clone(),
             eye_m: s.eye.metres(frame),
             facing: tilted_down(s.facing.0, s.down_deg),
+            view_rad: s.view_deg.map(f64::to_radians),
             stand_m: s.stand.metres(frame),
         })
         .collect();

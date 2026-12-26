@@ -221,6 +221,8 @@ pub struct Seat {
     pub eye_m: DVec3,
     /// Unit direction the seat looks in.
     pub facing: DVec3,
+    /// Vertical field of view of whoever sits in it, if not that on foot.
+    pub view_rad: Option<f64>,
     /// Where the feet stand after getting up.
     pub stand_m: DVec3,
 }

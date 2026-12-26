@@ -13,6 +13,18 @@ use camera::{FlyCamera, MoveInput};
 use geometry::radial_up;
 use player::{Player, PlayerMode};
 
+/// For the field of view to go over to that of a seat, or back.
+const LENS_S: f64 = 0.3;
+
+/// The field of view on its way between that on foot and that of a seat.
+#[derive(Debug, Clone, Copy)]
+struct Lens {
+    on_foot_rad: f32,
+    from_rad: f32,
+    to_rad: f32,
+    left_s: f64,
+}
+
 /// The player's view: the camera, the walker under it and the movement keys that drive both.
 pub struct ViewController {
     pub camera: FlyCamera,
@@ -25,10 +37,12 @@ pub struct ViewController {
     pub(crate) fly_clearance: bool,
     /// While the eye glides to a seat: the directions the view turns from and to, in ship space.
     pub(crate) turning: Option<(DVec3, DVec3)>,
+    lens: Lens,
 }
 
 impl ViewController {
     pub(crate) fn new(camera: FlyCamera, player: Player, fly_clearance: bool) -> Self {
+        let on_foot_rad = camera.projection.fov_y_rad;
         Self {
             camera,
             player,
@@ -36,7 +50,26 @@ impl ViewController {
             flight: None,
             fly_clearance,
             turning: None,
+            lens: Lens {
+                on_foot_rad,
+                from_rad: on_foot_rad,
+                to_rad: on_foot_rad,
+                left_s: 0.0,
+            },
         }
+    }
+
+    /// Eases the camera's field of view over `dt_s` towards `wanted_rad`, or that on foot.
+    pub(crate) fn ease_lens(&mut self, wanted_rad: Option<f64>, dt_s: f64) {
+        let lens = &mut self.lens;
+        let now_rad = &mut self.camera.projection.fov_y_rad;
+        let to_rad = wanted_rad.map_or(lens.on_foot_rad, |rad| rad as f32);
+        if to_rad != lens.to_rad {
+            (lens.from_rad, lens.to_rad, lens.left_s) = (*now_rad, to_rad, LENS_S);
+        }
+        lens.left_s = (lens.left_s - dt_s).max(0.0);
+        let left = player::smooth(lens.left_s / LENS_S) as f32;
+        *now_rad = to_rad + (lens.from_rad - to_rad) * left;
     }
 
     /// The eye and the direction it looks in, for a pick ray.

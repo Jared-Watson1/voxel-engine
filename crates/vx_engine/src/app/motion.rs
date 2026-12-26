@@ -87,6 +87,7 @@ pub(crate) fn run_steps(mover: &mut impl Mover, dt_s: f64) {
     } = mover.moving();
     let alpha = clock.alpha();
     ships.begin_frame(alpha);
+    view.follow_lens(ships, dt_s);
     // A passenger stays with the ship while the world is built again.
     if walks(view) && (ground.is_some() || view.aboard().is_some()) {
         view.follow_ships(ships, alpha);

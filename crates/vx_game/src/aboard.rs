@@ -239,6 +239,7 @@ impl Hauler {
     fn look(&self, ctx: &mut Ctx, id: ShipId, site: &Site) {
         if self.options.sit {
             ctx.view.sit(ctx.ships, id, SEAT);
+            ctx.view.end_lens_ease(ctx.ships);
             return;
         }
         let (Some(name), Some(model)) = (&self.options.aboard, ctx.ships.model(id)) else {
@@ -373,16 +374,7 @@ impl Hauler {
             &aux,
             &mut self.held,
         );
-        let up = [
-            readings.computer,
-            self.controls.gear_down,
-            self.pilot.turret() > 0.0,
-            // The course screen has one page.
-            true,
-            readings.engines,
-            readings.engines,
-            self.lamps,
-        ];
+        let up = levers_up(&self.controls, self.pilot.turret() > 0.0, self.lamps);
         self.readings = Some(readings);
         for (piece, glow) in glows {
             ctx.ships.set_glow(id, piece, glow);
@@ -484,6 +476,21 @@ fn is_open(ships: &Ships, ship: ShipId, door: usize) -> bool {
     ships.door(ship, door) >= 0.5
 }
 
+/// Which levers of the switch panel are up, in the order of [`drive::LEVERS`].
+fn levers_up(controls: &Controls, ball_out: bool, lamps: bool) -> [bool; 7] {
+    [
+        controls.computer,
+        controls.gear_down,
+        ball_out,
+        // The course screen has one page.
+        true,
+        // Pump and cooling run with the engines.
+        controls.engines,
+        controls.engines,
+        lamps,
+    ]
+}
+
 /// The pieces that swing with a thruster and what they glow with, by its thrust.
 fn engine_glows(model: &ShipModel, state: &ShipState) -> Vec<(usize, f32)> {
     let engine = |motions: &[(Drive, _)]| {
@@ -520,6 +527,43 @@ mod tests {
         for wrong in ["--ship-lamps", "--ship-lamps dim", "--aboard"] {
             assert!(parse(wrong).is_err(), "{wrong}");
         }
+    }
+
+    /// One thing on at a time, against the names of the levers in the hauler's sheet.
+    #[test]
+    fn each_lever_shows_the_switch_on_its_plate() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let model = vx_engine::ship::load(&hauler_path(&assets)).unwrap();
+        let name_of = |n: usize| {
+            let moves = |p: &&vx_engine::ship::model::Piece| {
+                p.motions.iter().any(|m| m.0 == Drive::Game(n))
+            };
+            model.pieces.iter().find(moves).unwrap().name.as_str()
+        };
+        let up = |controls: Controls, ball_out, lamps| -> Vec<&str> {
+            let levers = drive::LEVERS.zip(levers_up(&controls, ball_out, lamps));
+            levers.filter(|l| l.1).map(|l| name_of(l.0)).collect()
+        };
+        let off = Controls {
+            computer: false,
+            gear_down: false,
+            engines: false,
+            ..Controls::default()
+        };
+        assert_eq!(up(off, false, false), ["lever page"]);
+        let on = |change: fn(&mut Controls)| {
+            let mut controls = off;
+            change(&mut controls);
+            up(controls, false, false)
+        };
+        assert_eq!(on(|c| c.computer = true), ["lever auto", "lever page"]);
+        assert_eq!(on(|c| c.gear_down = true), ["lever gear", "lever page"]);
+        assert_eq!(
+            on(|c| c.engines = true),
+            ["lever page", "lever pump", "lever cool"]
+        );
+        assert_eq!(up(off, true, false), ["lever ball", "lever page"]);
+        assert_eq!(up(off, false, true), ["lever page", "lever lamps"]);
     }
 
     #[test]

@@ -365,6 +365,8 @@ pub(crate) struct SeatSheet {
     /// How far the view starts below that, for a seat with instruments.
     #[serde(default)]
     pub down_deg: f64,
+    /// Vertical field of view in the seat; without it, that on foot.
+    pub view_deg: Option<f64>,
     pub stand: Place,
 }
 
