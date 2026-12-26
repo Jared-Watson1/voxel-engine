@@ -4,7 +4,7 @@ use super::fast::{Flown, Moment, clearance_m, courier, freighter, valley};
 use super::*;
 use rapier3d_f64::na::RealField;
 
-use crate::{Controls, Course, CourseEnd, FlightMode, Phase, Progress, Refusal};
+use crate::{Controls, Course, CourseEnd, FastFlight, FlightMode, Phase, Progress, Refusal};
 
 /// The pose of a ship at the main ship: over the equator at the longitude of the valley, as high as
 /// an orbit that stands still, with the floor towards the planet.
@@ -644,4 +644,180 @@ fn a_hop_straight_up_does_not_roll_or_pass_its_goal() {
         trip.seconds
     );
     assert!(past < 5.0 && lay && off < 0.3);
+}
+
+/// A small planet that stands still, all its land at one height, and thin air.
+#[derive(Clone, Copy)]
+struct Small {
+    land_m: f64,
+}
+
+impl Small {
+    const R: f64 = 10_000.0;
+}
+
+impl Surroundings for Small {
+    fn gravity_m_s2(&self, p_m: DVec3, _: DVec3) -> DVec3 {
+        p_m * (-G * Self::R * Self::R / p_m.length().powi(3))
+    }
+
+    fn air_density_kg_m3(&self, p_m: DVec3) -> f64 {
+        1.2 * (-(p_m.length() - Self::R) / 100.0).exp()
+    }
+
+    fn above_water_m(&self, _: DVec3) -> Option<f64> {
+        None
+    }
+
+    fn above_ground_m(&self, p_m: DVec3) -> f64 {
+        p_m.length() - Self::R - self.land_m
+    }
+
+    fn globe(&self) -> Option<Globe> {
+        Some(Globe {
+            radius_m: Self::R,
+            mu_m3_s2: G * Self::R * Self::R,
+            spin_rad_s: DVec3::ZERO,
+            clear_m: 9147.0,
+            free_m: 9147.0,
+        })
+    }
+}
+
+/// The digger's box: 2 t on four fixed engines canted to the middle, no jets.
+fn digger() -> ShipDesc {
+    let mut desc = boxy();
+    let hull = ShipBox {
+        centre_m: DVec3::new(0.0, 1.5, 0.0),
+        half_m: DVec3::new(2.5, 1.5, 3.0),
+    };
+    desc.dry_mass_kg = 1800.0;
+    desc.inertia_half_m = hull.half_m;
+    desc.hull = vec![hull];
+    desc.floats = vec![hull];
+    for engine in &mut desc.thrusters {
+        let x = engine.position_m.x;
+        engine.position_m = DVec3::new(x, 1.5, engine.position_m.z.signum() * 2.5);
+        engine.direction = DVec3::new(-x.signum() * 0.198_67, 0.980_07, 0.0).normalize();
+        engine.max_n = 10_000.0;
+    }
+    for leg in &mut desc.legs {
+        leg.hip_m.z = leg.hip_m.z.signum() * 2.5;
+        leg.spring_n_m = 4.0e4;
+        leg.damping_n_s_m = 2.7e3;
+    }
+    desc.air = AirShape {
+        drag_area_m2: DVec3::new(6.0, 10.0, 4.0),
+        centre_m: hull.centre_m,
+        spin_damping_n_m_s: 5.0e3,
+        lift_area_m2: 0.0,
+    };
+    desc.tank = Tank {
+        capacity_kg: 200.0,
+        centre_m: hull.centre_m,
+        burn_kg_n_s: 5.0e-6,
+        reserve_thrust: 0.6,
+    };
+    desc.handling = Handling {
+        fast: Some(FastFlight {
+            accel_m_s2: 10.0,
+            top_m_s: 1000.0,
+        }),
+        ..Handling::default()
+    };
+    desc
+}
+
+impl Small {
+    /// The box as high as told over the land, still.
+    fn over(self, up: DVec3, height_m: f64) -> Flown {
+        let up = up.normalize();
+        let pose = Pose::body_fixed(
+            up * (Self::R + self.land_m + height_m),
+            DQuat::from_rotation_arc(DVec3::Y, up),
+        );
+        let mut ship = Flown::new("digger", digger(), pose, DVec3::ZERO);
+        ship.around = Box::new(self);
+        ship
+    }
+}
+
+/// The least orbit lies 1.5 km over the highest land, and the higher the land under the ship the
+/// less room there is to end the climb. The box turns slowly and pushes one way only.
+#[test]
+fn the_least_orbit_is_reached_over_high_land_and_left_again() {
+    for land_m in [0.0, 700.0, 2500.0] {
+        let small = Small { land_m };
+        let mut ship = small.over(DVec3::new(0.3, 1.0, 0.2), 300.0);
+        let up = fly(
+            &mut ship,
+            Course::Orbit { height_m: 3000.0 },
+            600.0,
+            |_, _| {},
+        );
+        arrived(&ship);
+        let r = ship.state().pose.position_m.length() - Small::R;
+        println!("@ land {land_m}: orbit at {r:.0} m");
+        assert!((r - 10_647.0).abs() < 200.0);
+        assert_near("time up, share", up.seconds / up.first.left_s, 1.0, 0.15);
+
+        let ground = DVec3::X * (Small::R + land_m);
+        let corners = [
+            (-200.0, -200.0),
+            (-200.0, 200.0),
+            (200.0, -200.0),
+            (200.0, 200.0),
+        ]
+        .map(|(y, z)| glam::Vec3::new(0.0, y, z));
+        let flat = Ground::build(ground, &corners, &[[0, 2, 1], [1, 2, 3]]);
+        ship.physics.set_ground(GroundKey([1; 4]), flat);
+        let course = Course::Land {
+            at_m: ground,
+            ahead: DVec3::Z,
+        };
+        let down = fly(&mut ship, course, 900.0, |_, _| {});
+        arrived(&ship);
+        assert_near(
+            "time down, share",
+            down.seconds / down.first.left_s,
+            1.0,
+            0.15,
+        );
+        assert!(ship.state().touchdown_m_s < 1.0);
+    }
+}
+
+#[test]
+fn an_orbit_faster_than_the_ship_is_refused() {
+    let mut desc = freighter();
+    desc.handling.fast.as_mut().unwrap().top_m_s = 1000.0;
+    let mut ship = standing("freighter", desc);
+    let orbit = Course::Orbit { height_m: 40_000.0 };
+    let refused = ship.physics.set_course(ship.id, orbit, &Turning);
+    println!("@ {}", refused.unwrap_err());
+    let Err(Refusal::TooSlow { needs_m_s, top_m_s }) = refused else {
+        panic!("{refused:?}")
+    };
+    // The planet turns along: some 1,610 m/s against the stars are less over the ground.
+    assert!((1000.0..1620.0).contains(&needs_m_s) && top_m_s == 1000.0);
+    assert!(ship.state().course.is_none());
+    assert!(
+        ship.physics
+            .set_course(ship.id, to_berth(), &Turning)
+            .is_ok()
+    );
+}
+
+/// Fixed engines without jets cannot move the box aside while it lies in a pose: the course gives
+/// up and the ship holds.
+#[test]
+fn a_course_without_progress_ends() {
+    let mut ship = Small { land_m: 0.0 }.over(DVec3::new(0.0, 1.0, 0.3), 19_000.0);
+    let pose = Pose::body_fixed(DVec3::Y * (Small::R + 20_000.0), DQuat::IDENTITY);
+    let from_m = DVec3::X * 60.0;
+    fly(&mut ship, Course::Meet { pose, from_m }, 900.0, |_, _| {});
+    assert_eq!(ship.state().course_end, Some(CourseEnd::NoProgress));
+    let now = ship.until(30.0, Controls::default(), |_, _| false);
+    println!("@ holds at {:.2} m/s", now.speed);
+    assert!(now.speed < 0.5);
 }

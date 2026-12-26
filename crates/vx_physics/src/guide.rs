@@ -8,7 +8,7 @@ use rapier3d_f64::na::RealField;
 
 use crate::agility::Agility;
 use crate::computer::{Flight, axis};
-use crate::fast::{Fast, LAG_S, Place, air};
+use crate::fast::{Fast, LAG_S, NO_DIVE_BELOW_M, Place, air};
 use crate::lookout::{Senses, View, level};
 use crate::plan::Plan;
 use crate::{Controls, Course, CourseEnd, FlightMode, Globe, Phase, Progress};
@@ -86,6 +86,10 @@ const OVER_FREE_M: f64 = 500.0;
 const ORBIT_NEAR_M: f64 = 100.0;
 /// It comes there with this much less speed, along and up.
 const SHORT_M_S: [f64; 2] = [1.0, 0.3];
+/// The climb goes over into an orbit at least this share of [`ROOM_M`] under it.
+const INTO_ORBIT_SHARE: f64 = 0.6;
+/// Weight that is counted on at least, near the speed of an orbit.
+const LEAST_WEIGHT_M_S2: f64 = 0.5;
 /// Share of the acceleration with which a climb to an orbit ends, and its last speed per metre.
 const CLIMB_ENDS: f64 = 0.95;
 const INTO_ORBIT_PER_S: f64 = 0.8;
@@ -100,11 +104,17 @@ const CLIMB_FIRST: f64 = 0.9;
 /// Share of the time for a turn that the end of a climb at this speed or more is begun earlier.
 const TURN_IN_CLIMB: f64 = 0.4;
 const FAST_CLIMB_M_S: f64 = 300.0;
+/// A course ends when for so long what is left of it has not fallen below this share of the least
+/// so far. The longest trim into an orbit takes 40 s.
+const GIVES_UP_S: f64 = 180.0;
+const NEARER: f64 = 0.99;
 /// An axis that moves by more than this takes the ship back.
 const TAKES: f64 = 0.05;
 /// Below this height over the ground a ship does not turn over for a sink.
 const UPRIGHT_BELOW_M: f64 = 10_000.0;
 const FALLING_SHARE: f64 = 0.75;
+/// So much higher all of the thrust may bend the way.
+const DIVES_OVER_M: f64 = 5000.0;
 /// Weights of a climb and of a speed along the ground, as metres of the way left.
 const CLIMB_COUNTS: f64 = 3.0;
 const SPEED_COUNTS_S: f64 = 20.0;
@@ -145,6 +155,9 @@ pub(crate) struct Guide {
     plan: Plan,
     left_s: f64,
     left_m: f64,
+    nearest_left: f64,
+    no_nearer_s: f64,
+    gives_up_s: f64,
 }
 
 /// Greatest speed from which a ship stops within `left_m` with an acceleration, the last of the
@@ -235,6 +248,9 @@ impl Guide {
         let way = way
             .try_normalize()
             .unwrap_or_else(|| crate::lookout::heading(&senses.state.pose, up));
+        // A ship that flies away from its goal comes no nearer until it is back where it was.
+        let accel = senses.desc.handling.fast.map_or(1.0, |f| f.accel_m_s2);
+        let turns_back_s = 4.0 * velocity.length() / accel.max(1.0);
         let mut guide = Self {
             course,
             phase: Phase::Lift,
@@ -245,6 +261,9 @@ impl Guide {
             plan: Plan::default(),
             left_s: 0.0,
             left_m: 0.0,
+            nearest_left: f64::INFINITY,
+            no_nearer_s: 0.0,
+            gives_up_s: GIVES_UP_S + turns_back_s,
         };
         guide.phase = if guide.is_at_the_goal(senses, globe) {
             Phase::Approach
@@ -437,10 +456,31 @@ impl Guide {
 
     /// Keeps the time and the way left, once a step.
     pub fn count(&mut self, senses: &Senses, globe: &Globe) {
-        let (left_s, left_m) = self.plan.at(self.left(senses, globe));
+        let left = self.left(senses, globe);
+        let (left_s, left_m) = self.plan.at(left);
         self.left_s += ((left_s - self.left_s) * TIME_GAIN - 1.0) * senses.dt_s;
         self.left_s = self.left_s.max(0.0);
         self.left_m = left_m;
+        if left < NEARER * self.nearest_left {
+            self.nearest_left = left;
+            self.no_nearer_s = 0.0;
+        } else {
+            self.no_nearer_s += senses.dt_s;
+            if self.no_nearer_s > self.gives_up_s && self.ended.is_none() {
+                self.ended = Some(CourseEnd::NoProgress);
+            }
+        }
+    }
+
+    /// The speed over the ground that the orbit of a course asks for.
+    pub fn orbit_m_s(&self, globe: &Globe, centre: DVec3) -> f64 {
+        let Course::Orbit { height_m } = self.course else {
+            return 0.0;
+        };
+        let r = Self::orbit_radius_m(globe, height_m);
+        let up = centre.normalize_or(DVec3::Y);
+        let speed = (globe.mu_m3_s2 / r).sqrt();
+        (self.way * speed - globe.spin_rad_s.cross(up * r)).length()
     }
 
     /// Goes on to the next phase on the way up.
@@ -448,7 +488,15 @@ impl Guide {
         if self.phase == Phase::Lift && place.height_m > LIFT_M {
             self.phase = Phase::Climb;
         }
-        if self.phase == Phase::Climb && place.radius_m > open_radius_m(globe) {
+        let open_m = open_radius_m(globe);
+        let ends_m = match self.course {
+            // The least orbit lies there: the climb goes over into it before.
+            Course::Orbit { height_m } => {
+                open_m.min(Self::orbit_radius_m(globe, height_m) - INTO_ORBIT_SHARE * ROOM_M)
+            }
+            _ => open_m,
+        };
+        if self.phase == Phase::Climb && place.radius_m > ends_m {
             self.phase = Phase::Go;
         }
     }
@@ -458,7 +506,11 @@ impl Guide {
     pub fn climb_m_s(&self, place: &Place, globe: &Globe) -> f64 {
         let centre = place.centre_m();
         let to = self.aim(place.senses, globe, centre).length();
-        let top = to.max(open_radius_m(globe)) + 0.2 * ROOM_M - place.radius_m;
+        let over_m = match self.course {
+            Course::Orbit { .. } => 0.0,
+            _ => 0.2 * ROOM_M,
+        };
+        let top = to.max(open_radius_m(globe)) + over_m - place.radius_m;
         stops(top, PART_SHARE * place.accel(-place.up), NEAR_PER_S).min(place.speed(place.up))
     }
 
@@ -516,18 +568,29 @@ impl Guide {
         let next = centre + dir * step_m;
         let next = self.route_round(senses, globe, next, speed, held_m).dir;
         let bend = (next - dir) / step_m;
-        let bends = |per_m: f64, falls: f64| {
-            ((BEND_SHARE * accel + falls.max(0.0)) / per_m.max(1.0e-9)).sqrt()
+        // Low over the ground the ship stays upright, and on the long way to a landing only its
+        // weight bends the way down.
+        let lands = matches!(self.course, Course::Land { .. });
+        let dives = if lands {
+            ((place.height_m - UPRIGHT_BELOW_M) / DIVES_OVER_M).clamp(0.0, 1.0)
+        } else {
+            1.0
         };
-        let mut most = bends(bend.length(), gravity.dot(bend.normalize_or_zero()));
+        let bends = |per_m: f64, falls: f64, dives: f64| {
+            let push = BEND_SHARE * accel * dives;
+            let falls = falls.max(0.0) * (FALLING_SHARE + (1.0 - FALLING_SHARE) * dives);
+            ((push + falls) / per_m.max(1.0e-9)).sqrt()
+        };
+        let falls = gravity.dot(bend.normalize_or_zero());
+        let pushes = if falls > 0.0 { dives } else { 1.0 };
+        let mut most = bends(bend.length(), falls, pushes);
         if let Some((to_bend, round)) = route.bend {
-            let there = bends(1.0 / round, gravity.length());
+            let there = bends(1.0 / round, gravity.length(), dives);
             most = most.min((there * there + 2.0 * brakes * to_bend).sqrt());
         }
 
         // The speed over the ground of a ship on its way to a landing ends over the place, and its
         // sink in time for the lower limits.
-        let lands = matches!(self.course, Course::Land { .. });
         let sinks = -dir.dot(up);
         let goal = self.aim(senses, globe, centre).normalize_or(up);
         let ground_m = angle(up, goal) * place.radius_m;
@@ -666,7 +729,12 @@ impl Guide {
         let way = self.way - globe.spin_rad_s.cross(self.way) * senses.dt_s;
         self.way = level(way, up).normalize_or(self.way);
         let accel = place.accel(up).min(place.accel(-up));
-        let part = CLIMB_ENDS * accel;
+        // Low over the ground the ship stays upright, and its weight alone ends a climb.
+        let part = if place.height_m < NO_DIVE_BELOW_M {
+            CLIMB_ENDS * accel.min(place.weight().max(LEAST_WEIGHT_M_S2))
+        } else {
+            CLIMB_ENDS * accel
+        };
 
         let rise = Self::orbit_radius_m(globe, height_m) - r;
         let climb = place.climb_m_s;
@@ -695,7 +763,12 @@ impl Guide {
         let accel_m_s2 =
             (off * SPEED_GAIN).clamp_length_max(rest) + up * up_accel + place.bend_m_s2;
         Order {
-            accel_m_s2: stays_upright(place, accel_m_s2),
+            // Over all land a climb may end with the ship on its head.
+            accel_m_s2: if r > globe.radius_m + globe.clear_m {
+                accel_m_s2
+            } else {
+                stays_upright(place, accel_m_s2)
+            },
             face: self.way,
             pose: None,
         }

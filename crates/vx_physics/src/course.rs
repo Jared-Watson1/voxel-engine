@@ -62,6 +62,8 @@ pub enum CourseEnd {
     TakenBack,
     /// The place does not take the ship, which hovers over it.
     CannotLand,
+    /// The ship came no nearer for minutes, and holds where it is.
+    NoProgress,
 }
 
 /// Why a course is not taken.
@@ -75,6 +77,8 @@ pub enum Refusal {
     NoFastFlight,
     #[error("the ship is docked")]
     Docked,
+    #[error("the orbit needs {needs_m_s:.0} m/s, the ship flies {top_m_s:.0} m/s")]
+    TooSlow { needs_m_s: f64, top_m_s: f64 },
     #[error("{needs_kg:.0} kg of fuel needed, {has_kg:.0} kg in the tank")]
     Fuel { needs_kg: f64, has_kg: f64 },
 }

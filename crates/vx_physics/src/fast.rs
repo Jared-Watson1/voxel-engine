@@ -59,7 +59,7 @@ const HOLDS_BELOW_M_S: f64 = 1.0;
 const RUN_ON_S: f64 = 0.2;
 /// Down to the lower of these heights a wish to sink takes away most of the weight and no more,
 /// so that a ship near the ground does not stand on its nose for it. From the higher one on it may.
-const NO_DIVE_BELOW_M: f64 = 5000.0;
+pub(crate) const NO_DIVE_BELOW_M: f64 = 5000.0;
 const DIVES_FROM_M: f64 = 10_000.0;
 const FALLING_SHARE: f64 = 0.75;
 /// Lift that is kept there for a turn, per push to the side.
@@ -90,6 +90,8 @@ const LEAST_AIM_M_S2: f64 = 0.3;
 /// For more it turns about the radial, and turns back when it would need the lesser ones.
 const LEAN_RAD: [f64; 2] = [0.75, 0.6];
 const PITCH_RAD: [f64; 2] = [0.35, 0.2];
+/// Cosine of the angle over which fixed engines turn to their push first and to the bow after.
+const MAST_FIRST: f64 = 0.94;
 /// Share of the thrust along the ground from which that has a direction to turn to, for a push up
 /// and for one down: a ship on its head would roll round and round after a small one.
 const LEVEL_SHARE: [f64; 2] = [0.17, 0.5];
@@ -522,6 +524,11 @@ impl Fast {
         self.accel_m_s2 += (wished - self.accel_m_s2).clamp_length_max(step);
         let wish = self.steer_to(senses, self.accel_m_s2, self.way);
         (FlightMode::Fast, Some(wish))
+    }
+
+    /// Holds no speed over the ground any more.
+    pub fn stop(&mut self) {
+        self.held_m_s = 0.0;
     }
 
     /// Flies as a course wishes, and keeps what a pilot goes on from who takes the ship.
@@ -962,10 +969,12 @@ impl Fast {
         let size = thrust.length();
         let mut wanted = self.attitude(senses, up, aim.normalize_or(up), face, burns);
         let jets = senses.has_jets();
-        if burns && !jets {
+        let mast = pose.dir_out(DVec3::Y);
+        let to = wanted * DVec3::Y;
+        if !jets && (burns || (!self.arc.swings() && mast.dot(to) < MAST_FIRST)) {
             // Engines that turn the ship push it as well: it turns no more than the thrust needs.
-            let mast = pose.dir_out(DVec3::Y);
-            wanted = shortest_turn(mast, wanted * DVec3::Y) * pose.orientation;
+            // Fixed ones hardly turn it about their push, and for both at once it would tumble.
+            wanted = shortest_turn(mast, to) * pose.orientation;
         }
         self.off_rad = pose.dir_in(turn_between(pose.orientation, wanted));
 
