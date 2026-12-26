@@ -14,6 +14,7 @@ use vx_physics::{
 use vx_render::{Renderer, ShipDraw, ShipHandle};
 
 use super::aboard::{Deck, arrange};
+use super::around::Sky;
 use super::course::{CourseOver, Trip};
 use super::delivery::{Delivery, build_asset, start_build};
 use super::dock::Link;
@@ -144,8 +145,8 @@ pub struct Ships {
     pub(super) ground: GroundPatches,
     /// The ships in docks, on their way in or on their way out.
     pub(super) links: Vec<Link>,
-    /// There was a planet to fly around in the last step.
-    pub(super) has_planet: bool,
+    /// The planet of the last step, `None` while there is none.
+    pub(super) sky: Option<Sky>,
     /// `--no-ships` leaves them out of the picture; they are there all the same.
     pub(super) draw: bool,
     pub(super) draws: Vec<ShipDraw>,
@@ -230,7 +231,7 @@ impl Ships {
             physics: Physics::new(),
             ground: GroundPatches::default(),
             links: Vec::new(),
-            has_planet: false,
+            sky: None,
             draw,
             draws: Vec::new(),
             to_free: Vec::new(),

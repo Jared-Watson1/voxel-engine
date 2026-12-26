@@ -8,7 +8,7 @@
 use vx_core::Pose;
 use vx_physics::{Controls, Course, CourseEnd, Phase, Progress, Refusal, ShipId};
 
-use super::around::{Around, Terrain};
+use super::around::Around;
 use super::dock::{CAPTURE_M, Docking};
 use super::fleet::{Ship, Ships};
 
@@ -146,12 +146,12 @@ impl Ships {
     /// is let go as soon as it is there. A course to the dock the ship is at has arrived. An axis
     /// of the controls that moves ends the course at any time, and so does a new world.
     pub fn set_course(&mut self, id: ShipId, course: Course) -> Result<(), Refusal> {
-        self.check_course(id)?;
         let is_there = (self.goal_of_dock(id)).is_some_and(|docked| leads_to(&course, &docked));
         if is_there {
             self.stop_course(id, CourseOver::Arrived);
             return Ok(());
         }
+        self.check_course(id, course)?;
         let Some(ship) = self.get_mut(id) else {
             return Err(Refusal::NoShip);
         };
@@ -181,17 +181,14 @@ impl Ships {
         Ok(())
     }
 
-    /// What speaks against a course before the ship leaves. The one it may be on goes on then, so
-    /// everything that can be known belongs here.
-    fn check_course(&self, id: ShipId) -> Result<(), Refusal> {
+    /// What speaks against a course before the ship leaves. The one it may be on goes on then.
+    fn check_course(&self, id: ShipId, course: Course) -> Result<(), Refusal> {
         let ship = self.get(id).ok_or(Refusal::NoShip)?;
-        let body = ship.body.as_ref().ok_or(Refusal::NoShip)?;
-        if body.model.physics.handling.fast.is_none() {
-            return Err(Refusal::NoFastFlight);
-        }
-        if !self.has_planet {
-            return Err(Refusal::NoPlanet);
-        }
+        let flown = ship.flown.ok_or(Refusal::NoShip)?;
+        let sky = self.sky.as_ref().ok_or(Refusal::NoPlanet)?;
+        let waters = self.waters();
+        let around = Around::new(sky, &waters);
+        self.physics.course_needs(flown, course, &around)?;
         Ok(())
     }
 
@@ -217,7 +214,7 @@ impl Ships {
     }
 
     /// How the last course ended, until the next one is set. The state of the ship tells only of
-    /// courses that were flown.
+    /// courses that were flown, this also of those that never began.
     pub fn course_over(&self, id: ShipId) -> Option<CourseOver> {
         self.get(id)?.course_over
     }
@@ -247,11 +244,11 @@ impl Ships {
 
     /// Before the flight: takes every ship on a course one step further on its way out, and sets
     /// what the course decides of its controls.
-    pub(super) fn lead_courses(&mut self, dt_s: f64, terrain: &Terrain) {
+    pub(super) fn lead_courses(&mut self, dt_s: f64) {
         let on_course = self.ships.iter().filter(|s| s.trip.is_some());
         let ids: Vec<ShipId> = on_course.map(|s| s.id).collect();
         for id in ids {
-            self.lead(id, dt_s, terrain);
+            self.lead(id, dt_s);
             if let Some(ship) = self.get_mut(id)
                 && let Some(trip) = &ship.trip
             {
@@ -260,7 +257,7 @@ impl Ships {
         }
     }
 
-    fn lead(&mut self, id: ShipId, dt_s: f64, terrain: &Terrain) {
+    fn lead(&mut self, id: ShipId, dt_s: f64) {
         let Some(ship) = self.get_mut(id) else { return };
         let axes = axes_of(&ship.controls);
         let Some(trip) = &mut ship.trip else { return };
@@ -292,7 +289,7 @@ impl Ships {
                     _ => {}
                 }
             }
-            None => self.take_off_on_course(id, terrain),
+            None => self.take_off_on_course(id),
         }
     }
 
@@ -325,14 +322,16 @@ impl Ships {
         }
     }
 
-    fn take_off_on_course(&mut self, id: ShipId, terrain: &Terrain) {
+    fn take_off_on_course(&mut self, id: ShipId) {
+        let waters = self.waters();
+        let Some(sky) = &self.sky else { return };
         let Some(ship) = self.ships.iter_mut().find(|s| s.id == id) else {
             return;
         };
         let (Some(flown), Some(trip)) = (ship.flown, &mut ship.trip) else {
             return;
         };
-        let around = Around::new(terrain, &[]);
+        let around = Around::new(sky, &waters);
         match self.physics.set_course(flown, trip.course, &around) {
             Ok(_) => {
                 trip.stage = Stage::Flying;
@@ -349,9 +348,6 @@ impl Ships {
         let over: Vec<(ShipId, CourseOver)> = (self.ships.iter())
             .filter(|s| (s.trip.as_ref()).is_some_and(|t| t.stage == Stage::Flying))
             .filter_map(|ship| {
-                if self.docking(ship.id).is_some() {
-                    return Some((ship.id, CourseOver::Arrived));
-                }
                 // The state of a ship that still waits for its ground is an old one.
                 let state = self.physics.ship(ship.flown?)?;
                 let end = state.course_end.unwrap_or(CourseEnd::TakenBack);

@@ -55,7 +55,8 @@ impl Planet {
 fn gravity_and_air_thin_out_upwards() {
     let scene = scene();
     let terrain = scene.terrain();
-    let around = Around::new(&terrain, &[]);
+    let sky = Sky::new(&terrain);
+    let around = Around::new(&sky, &[]);
     let r = terrain.planet.radius_m();
     let g = terrain.planet.surface_gravity_m_s2;
     let up = DVec3::new(0.6, -0.48, 0.64);
@@ -78,7 +79,8 @@ fn gravity_and_air_thin_out_upwards() {
 fn the_turning_fades_in_with_height() {
     let planet = Planet::new(300.0);
     let terrain = planet.terrain();
-    let around = Around::new(&terrain, &[]);
+    let sky = Sky::new(&terrain);
+    let around = Around::new(&sky, &[]);
     let globe = around.globe().unwrap();
     let r = globe.radius_m;
     assert_eq!((r, globe.free_m), (300_000.0, 25_000.0));
@@ -213,10 +215,11 @@ fn far_heights_are_cheap_and_near_enough() {
         .take(2_000)
         .collect();
     let off = |height_m: f64, away_m: f64| {
+        let sky = Sky::new(&terrain);
         let off = ups.iter().map(|up| {
             let p = *up * (r + planet.sampler.height_m(*up) + height_m);
             let waters = [(p + up.any_orthonormal_vector() * away_m, None)];
-            let seen = Around::new(&terrain, &waters).above_ground_m(p);
+            let seen = Around::new(&sky, &waters).above_ground_m(p);
             (seen - terrain.above_ground_m(p)).abs()
         });
         let mut off: Vec<f64> = off.collect();
@@ -242,9 +245,10 @@ fn far_heights_are_cheap_and_near_enough() {
     planet.sampler.clear_height_cache();
     let along = ups[0].any_orthonormal_vector();
     let steps = 800;
+    let sky = Sky::new(&terrain);
     for i in 0..steps {
         let p = (ups[0] * r + along * (12.5 * f64::from(i))).normalize() * (r + 5_000.0);
-        Around::new(&terrain, &[(p, None)]).above_ground_m(p);
+        Around::new(&sky, &[(p, None)]).above_ground_m(p);
     }
     let made = planet.sampler.height_cache_stats().misses;
     println!("{made} tiles for {steps} steps");
@@ -266,7 +270,8 @@ fn the_sea_is_under_a_ship() {
         .find(|d| terrain.sampler.height_m(*d) < -20.0)
         .expect("a sea");
     let waters = [(sea * r, terrain.water_radius_m(sea * r))];
-    let around = Around::new(&terrain, &waters);
+    let sky = Sky::new(&terrain);
+    let around = Around::new(&sky, &waters);
     let at = |h: f64| around.above_water_m(sea * (r + h)).expect("water");
     let level = terrain.sampler.water_level_m(sea).expect("a level");
     assert!((at(level + 3.0) - 3.0).abs() < 1.0e-6);

@@ -22,7 +22,7 @@ struct Docked {
     station: ShipId,
 }
 
-fn spawn_station(ships: &mut Ships, pose: Pose, door_outside: bool) -> ShipId {
+pub(crate) fn spawn_station(ships: &mut Ships, pose: Pose, door_outside: bool) -> ShipId {
     let jobs = jobs();
     let id = ships.spawn(&jobs, move || station_ship(door_outside), pose);
     wait(ships, &jobs, &mut Meshes::default());
