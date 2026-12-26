@@ -1,29 +1,52 @@
 //! A second game on the engine, the proof that nothing of `vx_game` is needed to make one (D65):
-//! a 10 km planet where every hole dug counts.
+//! a 10 km planet where every hole dug counts, and a plain box ship to board and fly. The ship
+//! code is the engine's: nothing here but the box, its keys and its script.
+
+#[path = "digger/pilot.rs"]
+mod pilot;
+#[path = "digger/ship.rs"]
+mod ship;
 
 use glam::DVec3;
 use vx_core::WorldPos;
-use vx_engine::{BenchLine, Ctx, EngineArgs, Game, Handled, InputEvent, PlanetScene, SceneDesc};
+use vx_engine::ship::level_pose;
+use vx_engine::ship::model::SpotKind;
+use vx_engine::ship::physics::ShipId;
+use vx_engine::{
+    BenchLine, Ctx, EngineArgs, Game, Handled, InputEvent, PlanetScene, SceneDesc, fixed, geometry,
+};
 use vx_voxel::{Brush, BrushOp, BrushShape};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
 /// How far away the ground can be dug.
 const REACH_M: f64 = 64.0;
+/// How far from the player the box stands, and how high its soles start over the ground.
+const BOX_AWAY_M: f64 = 10.0;
+const DROP_M: f64 = 0.5;
 
 struct Args {
     hole_m: f64,
+    fly_test: bool,
 }
 
 impl Default for Args {
     fn default() -> Self {
-        Self { hole_m: 2.0 }
+        Self {
+            hole_m: 2.0,
+            fly_test: false,
+        }
     }
 }
 
 struct Digger {
     holes: u32,
     radius_m: f64,
+    ship: Option<ShipId>,
+    placed: bool,
+    held: pilot::Held,
+    /// `--fly-test`: the box flies by this script and the player stays out of it.
+    script: Option<pilot::Script>,
 }
 
 impl Game for Digger {
@@ -44,19 +67,26 @@ OPTIONS:
     --screenshot <path>     save a PNG once the world has settled, exit
     --bench-seconds <s>     measure frame times, print the BENCH lines, exit
     --walk-test             walk by script during the measurement
+    --fly-test              fly the box by script: up 30 m, 200 m along, down; prints BENCH-DIGGER
     --no-overlay            hide the debug overlay of an automated run
     -h, --help              print this help
 The other options of the engine work too; `vx_game --help` lists them.
 
 CONTROLS: a left click digs where the view points, hold the right mouse button to look, WASD
-walks, Space jumps, Shift sprints, Esc quits.";
-    const CONTROLS: &'static str = "LMB dig, RMB look, WASD walk, Space jump, Shift sprint";
+walks, Space jumps, Shift sprints, Esc quits. E uses what the view points at: the box's hatch and
+its seat, and gets up from the seat. Seated: R starts the engines, W and S speed up and slow down,
+A and D turn, Space climbs, C descends, and letting go holds speed and height.";
+    const CONTROLS: &'static str = "LMB dig, RMB look, WASD walk, E use the box, R engines, C down";
 
     fn parse_arg(
         args: &mut Args,
         flag: &str,
         rest: &mut dyn Iterator<Item = String>,
     ) -> anyhow::Result<bool> {
+        if flag == "--fly-test" {
+            args.fly_test = true;
+            return Ok(true);
+        }
         if flag != "--hole-m" {
             return Ok(false);
         }
@@ -77,19 +107,39 @@ walks, Space jumps, Shift sprints, Esc quits.";
         }
     }
 
+    fn scripted(args: &Args) -> bool {
+        args.fly_test
+    }
+
     fn init(_: &mut Ctx, args: Args) -> Self {
         Self {
             holes: 0,
             radius_m: args.hole_m,
+            ship: None,
+            placed: false,
+            held: pilot::Held::default(),
+            script: args.fly_test.then(pilot::Script::new),
         }
     }
 
+    fn scene_ready(&mut self, ctx: &mut Ctx) {
+        if self.ship.is_none() {
+            // Far away until the ground is there to put it on.
+            let at = ctx.view.aim().0.m;
+            let up = geometry::radial_up(at);
+            let away = level_pose(at + up * 1.0e3, up.any_orthonormal_vector());
+            self.ship = Some(ctx.ships.spawn(ctx.jobs, ship::model, away));
+        }
+        ctx.shell.not_yet = !self.placed;
+    }
+
     fn input(&mut self, ctx: &mut Ctx, event: &InputEvent) -> Handled {
+        let seated = ctx.view.seat();
         match *event {
             InputEvent::Click {
                 button: MouseButton::Left,
                 pressed: true,
-            } => {
+            } if seated.is_none() => {
                 let (eye, direction) = ctx.view.aim();
                 if let Some(scene) = ctx.scene.as_deref_mut()
                     && self.dig(scene, eye, direction)
@@ -102,9 +152,64 @@ walks, Space jumps, Shift sprints, Esc quits.";
                 pressed: true,
                 ..
             } => ctx.shell.quit = true,
+            InputEvent::Key {
+                code: KeyCode::KeyE,
+                pressed: true,
+                repeat: false,
+            } => self.use_aimed(ctx),
+            InputEvent::Key {
+                code: KeyCode::KeyR,
+                pressed: true,
+                repeat: false,
+            } if seated.is_some() => {
+                let controls = seated.and_then(|(id, _)| ctx.ships.controls_mut(id));
+                if let Some(controls) = controls {
+                    controls.engines = !controls.engines;
+                }
+            }
+            InputEvent::Key { code, pressed, .. } if seated.is_some() => {
+                if !self.held.set(code, pressed) {
+                    return Handled::No;
+                }
+            }
+            InputEvent::FocusLost => self.held = pilot::Held::default(),
             _ => return Handled::No,
         }
         Handled::Yes
+    }
+
+    fn fixed_update(&mut self, ctx: &mut Ctx, dt_s: f64) {
+        let Some(id) = self.ship.filter(|_| self.placed) else {
+            return;
+        };
+        if ctx.view.seat().is_none_or(|(ship, _)| ship != id) {
+            self.held = pilot::Held::default();
+        }
+        let (Some(state), Some(scene)) = (ctx.ships.state(id).cloned(), ctx.scene.as_deref())
+        else {
+            return;
+        };
+        let height_m = scene.altitude_m(state.pose.position_m) - ship::SOLE_M;
+        let Some(controls) = ctx.ships.controls_mut(id) else {
+            return;
+        };
+        match &mut self.script {
+            Some(script) if ctx.shell.settled => {
+                let up = geometry::radial_up(state.pose.position_m);
+                ctx.shell.finished |= script.step(&state, (height_m, up), dt_s, controls);
+            }
+            Some(_) => {}
+            // Out of the seat no key is down and the ship holds what it was told.
+            None => self.held.apply(controls),
+        }
+    }
+
+    fn update(&mut self, ctx: &mut Ctx, _dt_s: f64) {
+        let Some(id) = self.ship else { return };
+        if !self.placed && ctx.ships.ready(id) {
+            self.placed = self.drop_beside_the_player(ctx, id);
+        }
+        ctx.shell.not_yet = !self.placed && ctx.ships.error(id).is_none();
     }
 
     fn ui(&mut self, ctx: &Ctx, egui: &egui::Context) {
@@ -129,11 +234,51 @@ walks, Space jumps, Shift sprints, Esc quits.";
     fn bench_lines(&self) -> Vec<BenchLine> {
         let mut line = BenchLine::new("BENCH-DIGGER");
         line.push("holes", self.holes);
+        if let Some(script) = &self.script {
+            line.push("landed", u8::from(script.landed()))
+                .push("touchdown_m_s", fixed(script.touchdown_m_s, 2))
+                .push("along_m", fixed(script.along_m, 1))
+                .push("highest_m", fixed(script.highest_m, 1));
+        }
         vec![line]
     }
 }
 
 impl Digger {
+    /// Uses the spot in view, or gets up from the seat.
+    fn use_aimed(&mut self, ctx: &mut Ctx) {
+        match ctx.ships.aim(ctx.view) {
+            Some(aim) => match aim.what {
+                SpotKind::Door(door) => {
+                    let open = ctx.ships.door(aim.ship, door) < 0.5;
+                    ctx.ships.set_door(aim.ship, door, open);
+                }
+                SpotKind::Seat(seat) => ctx.view.sit(ctx.ships, aim.ship, seat),
+                SpotKind::Game(_) => {}
+            },
+            None => ctx.view.stand_up(ctx.ships),
+        }
+    }
+
+    /// Stands the box on the ground ahead of the view, its hatch towards the player, half a metre
+    /// over its soles. `false` while the ground there is not yet in.
+    fn drop_beside_the_player(&self, ctx: &mut Ctx, id: ShipId) -> bool {
+        let Some(scene) = ctx.scene.as_deref() else {
+            return false;
+        };
+        let (eye, view) = ctx.view.aim();
+        let up = geometry::radial_up(eye.m);
+        let ahead = (view - up * view.dot(up)).normalize_or(up.any_orthonormal_vector());
+        let over = WorldPos::body_fixed(eye.m + ahead * BOX_AWAY_M + up * 40.0);
+        let Some(ground) = scene.raycast(over, -up, 120.0) else {
+            return false;
+        };
+        // The bow across the player's view puts the starboard hatch towards the player.
+        let origin = ground + up * (ship::SOLE_M + DROP_M);
+        ctx.ships.place(id, level_pose(origin, ahead.cross(up)));
+        true
+    }
+
     /// Digs a hole where the ray meets the ground; `false` when it meets none in reach.
     fn dig(&self, scene: &mut PlanetScene, eye: WorldPos, direction: DVec3) -> bool {
         let Some(hit) = scene.raycast(eye, direction, REACH_M) else {
