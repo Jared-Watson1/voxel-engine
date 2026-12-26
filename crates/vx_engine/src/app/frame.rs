@@ -513,6 +513,7 @@ mod tests {
 
     use super::*;
     use crate::control::player::{MAX_STEPS_PER_FRAME, Player};
+    use crate::harness::flight::FastFlight;
     use crate::scene::tests::scene;
 
     /// Automated runs hold the sky at warp 0 and the walk test still walks.
@@ -550,11 +551,16 @@ mod tests {
         assert!(walked > 1.0, "walked {walked} m");
         assert_eq!(scene.sky().time_s(), sky_s);
 
-        // The clock goes on for the game while the walker does not: flying, or without a world.
+        // The clock goes on for the game while the walker does not: without a world, flying, or
+        // on a scripted flight, which leaves the walk mode as it is.
         let feet = view.player.feet.m;
         let mut steps = Steps::begin(&mut clock, 1.0 / 30.0, &view);
         assert!(steps.run_next(&mut view, None));
         view.player.mode = PlayerMode::Fly;
+        assert!(steps.run_next(&mut view, Some(&scene)));
+        view.player.mode = PlayerMode::Walk;
+        let flight = FastFlight::new(ground, DVec3::Y, DVec3::X, 300.0, 300.0, 30.0);
+        view.flight = Some(Flight::Fast(flight));
         assert!(steps.run_next(&mut view, Some(&scene)));
         assert_eq!(view.player.feet.m, feet);
     }

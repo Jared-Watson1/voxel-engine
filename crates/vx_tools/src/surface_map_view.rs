@@ -15,7 +15,7 @@ use vx_worldgen::{
     bake_surface_map, material_layer_means, material_textures,
 };
 
-/// The game's material texture size (`vx_game`), whose layer means the bake reads.
+/// The game's material texture size (`vx_engine::app::startup`), whose layer means the bake reads.
 const MATERIAL_TEXTURE_SIZE: u32 = 512;
 
 struct Options {

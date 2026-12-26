@@ -74,8 +74,8 @@ impl PlayerMode {
 #[derive(Debug, Clone)]
 pub struct Player {
     pub mode: PlayerMode,
-    /// Centre of the feet sphere, body fixed.
-    pub feet: WorldPos,
+    /// See [`Player::feet`].
+    pub(crate) feet: WorldPos,
     /// See [`Player::up`].
     up: DVec3,
     pub(crate) velocity_m_s: DVec3,
@@ -103,6 +103,11 @@ impl Player {
             jump_held: false,
             step_hold_s: 0.0,
         }
+    }
+
+    /// Centre of the feet sphere, body fixed.
+    pub fn feet(&self) -> WorldPos {
+        self.feet
     }
 
     /// The up at the feet since the last step or placement.
@@ -561,26 +566,97 @@ mod tests {
         }
     }
 
-    /// A flat deck, as inside a ship, whose up has nothing to do with the planet's centre.
+    /// The up of a flat deck, as inside a ship: it has nothing to do with the planet's centre.
+    fn deck_up(_: DVec3) -> DVec3 {
+        DVec3::Y
+    }
+
+    /// Where a walker rests on the deck `y = 0`. The radial up there is +X, along the deck.
+    const DECK_START: DVec3 = DVec3::new(5_000.0, BODY_RADIUS_M, 0.0);
+
+    fn on_deck() -> Player {
+        Player::new(PlayerMode::Walk, WorldPos::body_fixed(DECK_START))
+    }
+
     #[test]
     fn walks_a_flat_deck_far_from_any_centre() {
-        let (up, field) = (|_: DVec3| DVec3::Y, |p: DVec3| p.y);
-        let start = DVec3::new(5_000.0, BODY_RADIUS_M, 0.0);
-        let mut player = Player::new(PlayerMode::Walk, WorldPos::body_fixed(start));
+        let field = |p: DVec3| p.y;
+        let mut player = on_deck();
         let input = MoveInput {
             forward: true,
             ..Default::default()
         };
         for _ in 0..120 {
-            player.step(input, DVec3::X, STEP_S, 9.81, &up, &field);
+            player.step(input, DVec3::X, STEP_S, G, &deck_up, &field);
         }
-        let moved = player.feet.m - start;
+        let moved = player.feet.m - DECK_START;
         assert!(
             player.grounded && moved.y.abs() < 1.0e-6 && moved.x > 3.0,
             "{moved}"
         );
         assert_eq!(player.up(), DVec3::Y);
         assert_eq!(player.eye_m(), player.feet.m + DVec3::Y * EYE_ABOVE_FEET_M);
+    }
+
+    /// The head sphere is above the feet along the deck's up (`push_out`): a jump ends with the
+    /// head at the ceiling, not with the feet.
+    #[test]
+    fn the_head_meets_a_low_ceiling_over_a_flat_deck() {
+        const CEILING_M: f64 = 2.2;
+        let field = |p: DVec3| p.y.min(CEILING_M - p.y);
+        let mut player = on_deck();
+        let mut highest = 0.0f64;
+        for i in 0..120 {
+            let input = MoveInput {
+                up: i == 10,
+                ..Default::default()
+            };
+            player.step(input, DVec3::X, STEP_S, G, &deck_up, &field);
+            highest = highest.max(player.feet.m.y);
+        }
+        let head_room = CEILING_M - BODY_RADIUS_M - HEAD_ABOVE_FEET_M;
+        assert!(
+            (highest - head_room).abs() < 0.02,
+            "feet rose to {highest} m, the ceiling allows {head_room} m"
+        );
+        assert!(player.grounded);
+    }
+
+    /// A wall is steep against the deck's up (`sweep`), whichever way it faces: a 0.3 m ledge is
+    /// stepped up and a tall wall 8 m behind it is not.
+    #[test]
+    fn climbs_a_ledge_but_not_a_wall_on_a_flat_deck() {
+        for side in [1.0, -1.0] {
+            let along_m = |p: DVec3| (p.x - DECK_START.x) * side;
+            let field = |p: DVec3| {
+                let ledge = (2.0 - along_m(p)).max(p.y - 0.3);
+                let wall = (10.0 - along_m(p)).max(p.y - 40.0);
+                p.y.min(ledge).min(wall)
+            };
+            let mut player = on_deck();
+            let input = MoveInput {
+                forward: true,
+                ..Default::default()
+            };
+            let mut walk = |seconds: f64| {
+                for _ in 0..(seconds / STEP_S).round() as u32 {
+                    player.step(input, DVec3::X * side, STEP_S, G, &deck_up, &field);
+                }
+                (along_m(player.feet.m), player.feet.m.y - BODY_RADIUS_M)
+            };
+            let (along, height) = walk(1.5);
+            assert!(
+                along > 4.0 && (height - 0.3).abs() < 0.05,
+                "side {side}: {along} m along, {height} m up after the ledge"
+            );
+            // The body touches the wall with its own radius, and rides up no further than the
+            // gradient blends the floor and the wall.
+            let (along, height) = walk(4.0);
+            assert!(
+                (along - (10.0 - BODY_RADIUS_M)).abs() < 0.05 && height < 0.3 + BODY_RADIUS_M,
+                "side {side}: {along} m along, {height} m up at the wall"
+            );
+        }
     }
 
     #[test]

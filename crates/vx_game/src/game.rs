@@ -285,7 +285,7 @@ impl VoxelGame {
         let at = scene
             .raycast(eye, direction, reach)
             .unwrap_or(match ctx.view.player.mode {
-                PlayerMode::Walk => ctx.view.player.feet.m,
+                PlayerMode::Walk => ctx.view.player.feet().m,
                 PlayerMode::Fly => eye.m,
             });
         self.waypoints.drop_at(WorldPos::body_fixed(at));
@@ -299,7 +299,7 @@ impl VoxelGame {
         let view_proj = camera.view_proj();
         let radius_m = scene.map_or(0.0, |w| w.planet().radius_m());
         let from = match player.mode {
-            PlayerMode::Walk => player.feet.m,
+            PlayerMode::Walk => player.feet().m,
             PlayerMode::Fly => camera_m,
         };
         let waypoints = self

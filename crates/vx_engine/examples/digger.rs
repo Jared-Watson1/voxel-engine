@@ -120,7 +120,9 @@ walks, Space jumps, Shift sprints, Esc quits.";
         egui::Area::new(egui::Id::unique("score"))
             .anchor(egui::Align2::CENTER_TOP, [0.0, 16.0])
             .show(egui, |ui| {
-                ui.label(egui::RichText::new(text).size(24.0).strong());
+                // Extended: an area keeps the width of its last frame and would wrap a longer text.
+                let text = egui::RichText::new(text).size(24.0).strong();
+                ui.add(egui::Label::new(text).extend());
             });
     }
 
