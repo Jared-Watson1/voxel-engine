@@ -3,13 +3,13 @@
 use std::time::Instant;
 
 use glam::{DVec3, Vec3};
-use vx_core::{Budgets, FixedStep};
+use vx_core::Budgets;
 use vx_render::{EguiFrame, FrameInput, FrameStatus, PlanetView};
 
 use super::Running;
+use super::motion::{Ground, Mover, Moving, run_steps};
 use crate::args::EngineArgs;
-use crate::control::ViewController;
-use crate::control::camera::{FlyCamera, MoveInput};
+use crate::control::camera::FlyCamera;
 use crate::control::player::{self, PlayerMode, STEP_S};
 use crate::game::Game;
 use crate::harness::flight::Flight;
@@ -35,45 +35,28 @@ const LONG_FRAME_MS: f64 = 2.0 * Budgets::FRAME_MS;
 /// A ship with screens this near has its instruments drawn.
 const PANEL_RANGE_M: f64 = 6.0;
 
-/// The fixed steps of one frame. The keys at its start hold for all of them.
-struct Steps {
-    left: u32,
-    input: MoveInput,
+/// A frame's steps with the game that takes part in them.
+struct Playing<'a, G> {
+    running: &'a mut Running,
+    game: &'a mut G,
+    args: &'a EngineArgs,
 }
 
-impl Steps {
-    /// Takes the steps that `dt_s` of real time covers from the clock.
-    fn begin(clock: &mut FixedStep, dt_s: f64, view: &ViewController) -> Self {
-        Self {
-            left: clock.advance(dt_s),
-            input: view.input,
+impl<G: Game> Mover for Playing<'_, G> {
+    fn moving(&mut self) -> Moving<'_> {
+        let running = &mut *self.running;
+        Moving {
+            clock: &mut running.fixed_step,
+            view: &mut running.view,
+            ships: &mut running.ships,
+            ground: running.scene.as_ref().map(|s| s as &dyn Ground),
         }
     }
 
-    /// Runs the engine's part of the next step: the ships' (D81), then the walker's, in walk mode
-    /// with a world and without a scripted flight. `false` when the frame has no step left; after
-    /// `true` the game's part of the step is due.
-    fn run_next(
-        &mut self,
-        view: &mut ViewController,
-        ships: &mut Ships,
-        scene: Option<&PlanetScene>,
-    ) -> bool {
-        if self.left == 0 {
-            return false;
-        }
-        self.left -= 1;
-        let ground = scene.map(|scene| |p: DVec3| scene.distance_m_at(p));
-        let ground = ground.as_ref().map(|g| g as &dyn Fn(DVec3) -> f64);
-        ships.step(STEP_S, &view.player, ground);
-        if let (Some(scene), Some(ground)) = (scene, ground)
-            && view.flight.is_none()
-            && view.player.mode == PlayerMode::Walk
-        {
-            let g_m_s2 = scene.planet().surface_gravity_m_s2;
-            view.step_walker(self.input, STEP_S, g_m_s2, ships, ground);
-        }
-        true
+    fn game_step(&mut self) {
+        let game = &mut *self.game;
+        self.running
+            .hook(self.args, |ctx| game.fixed_update(ctx, STEP_S));
     }
 }
 
@@ -104,11 +87,12 @@ impl Running {
                 scene.advance_sky(dt_s);
             }
             self.scripted_walk(args);
-            let mut steps = Steps::begin(&mut self.fixed_step, dt_s, &self.view);
-            while steps.run_next(&mut self.view, &mut self.ships, self.scene.as_ref()) {
-                self.hook(args, |ctx| game.fixed_update(ctx, STEP_S));
-            }
-            self.ships.begin_frame(self.fixed_step.alpha());
+            let mut playing = Playing {
+                running: self,
+                game,
+                args,
+            };
+            run_steps(&mut playing, dt_s);
             self.update_camera(dt_s);
             let measuring = matches!(self.automation, Automation::Measuring { .. });
             if let Some(scene) = &mut self.scene {
@@ -397,14 +381,9 @@ impl Running {
         drawn.then(|| panel_ctx.tessellate(output.shapes, output.pixels_per_point))
     }
 
-    /// Moves the camera: along the scripted flight, to the eye of the walker or by the keys.
+    /// Moves the camera of a scripted flight and of the fly mode; the walker's stands already.
     fn update_camera(&mut self, dt_s: f64) {
         let measuring = matches!(self.automation, Automation::Measuring { .. });
-        // A passenger stays with the ship while the world is built again.
-        if self.view.flight.is_none() && self.view.aboard().is_some() {
-            self.view.follow_ships(&self.ships);
-            return;
-        }
         let Some(scene) = &self.scene else {
             return;
         };
@@ -417,25 +396,18 @@ impl Running {
             let speed_scale = self.view.camera.speed_scale;
             self.view.camera = FlyCamera::looking_at(position, target, self.view.camera.projection);
             self.view.camera.speed_scale = speed_scale;
-        } else {
-            match self.view.player.mode {
-                PlayerMode::Walk => {
-                    self.view.follow_ships(&self.ships);
+        } else if self.view.player.mode == PlayerMode::Fly {
+            let altitude = scene.altitude_m(self.view.camera.position.m);
+            self.view.camera.update(self.view.input, dt_s, altitude);
+            // Automated runs keep the M2 start pose for comparable numbers and captures.
+            if self.view.fly_clearance {
+                let field = |p: DVec3| scene.distance_m_at(p);
+                let before = self.view.camera.position.m;
+                let cleared = player::keep_clear(before, player::FLY_CLEARANCE_M, &field);
+                if cleared != before {
+                    self.view.camera.cancel_velocity_against(cleared - before);
                 }
-                PlayerMode::Fly => {
-                    let altitude = scene.altitude_m(self.view.camera.position.m);
-                    self.view.camera.update(self.view.input, dt_s, altitude);
-                    // Automated runs keep the M2 start pose for comparable numbers and captures.
-                    if self.view.fly_clearance {
-                        let field = |p: DVec3| scene.distance_m_at(p);
-                        let before = self.view.camera.position.m;
-                        let cleared = player::keep_clear(before, player::FLY_CLEARANCE_M, &field);
-                        if cleared != before {
-                            self.view.camera.cancel_velocity_against(cleared - before);
-                        }
-                        self.view.camera.position.m = cleared;
-                    }
-                }
+                self.view.camera.position.m = cleared;
             }
         }
     }
@@ -495,7 +467,9 @@ impl Running {
             has_world: scene.is_some(),
             world_failed: self.world_error.is_some(),
             settled: before == Automation::WaitingForWorld
-                && scene.is_some_and(|scene| ready_to_measure(scene, &self.ships)),
+                && scene.is_some_and(|scene| {
+                    !self.shell.not_yet && ready_to_measure(scene, &self.ships)
+                }),
             rivers_pending: scene.is_some_and(PlanetScene::rivers_pending),
             exposure_settled: self.exposure.settled(readout),
             bench_seconds: args.bench_seconds,
@@ -564,68 +538,8 @@ impl Running {
 }
 
 /// Everything a measurement or a script waits for before it starts: the planet around the view
-/// has streamed in and the ships spawned so far are built. Whatever else must be there is added
-/// here.
+/// has streamed in and the ships spawned so far are built. A game that needs more says so with
+/// `Shell::not_yet`.
 fn ready_to_measure(scene: &PlanetScene, ships: &Ships) -> bool {
     scene.is_settled() && ships.settled()
-}
-
-#[cfg(test)]
-mod tests {
-    use vx_core::{Projection, WorldPos};
-
-    use super::*;
-    use crate::control::player::{MAX_STEPS_PER_FRAME, Player};
-    use crate::harness::flight::FastFlight;
-    use crate::scene::tests::scene;
-
-    /// Automated runs hold the sky at warp 0 and the walk test still walks.
-    #[test]
-    fn the_walker_steps_while_the_sky_is_held() {
-        let mut scene = scene();
-        scene.sky_mut().set_warp(0.0);
-        let sky_s = scene.sky().time_s();
-        let ground = scene.planet().radius_m() + scene.sampler().height_m(DVec3::Y);
-        let eye = DVec3::Y * (ground + player::BODY_RADIUS_M + player::EYE_ABOVE_FEET_M);
-        let position = WorldPos::body_fixed(eye);
-        let projection = Projection {
-            fov_y_rad: 1.0,
-            aspect: 1.5,
-            near_m: 0.05,
-        };
-        let camera = FlyCamera::looking_at(position, eye + DVec3::X, projection);
-        let mut walker = Player::new(PlayerMode::Walk, position);
-        walker.stand_under_eye(eye, &crate::control::geometry::radial_up);
-        let start = walker.feet().m;
-        let mut view = ViewController::new(camera, walker, true);
-        view.input.forward = true;
-
-        let mut ships = Ships::new(true);
-        let mut clock = FixedStep::new(STEP_S, MAX_STEPS_PER_FRAME);
-        let mut count = 0;
-        for _ in 0..60 {
-            scene.advance_sky(1.0 / 60.0);
-            let mut steps = Steps::begin(&mut clock, 1.0 / 60.0, &view);
-            while steps.run_next(&mut view, &mut ships, Some(&scene)) {
-                count += 1;
-            }
-        }
-        assert!((119..=121).contains(&count), "{count} steps");
-        let walked = (view.player.feet().m - start).length();
-        assert!(walked > 1.0, "walked {walked} m");
-        assert_eq!(scene.sky().time_s(), sky_s);
-
-        // The clock goes on for the game while the walker does not: without a world, flying, or
-        // on a scripted flight, which leaves the walk mode as it is.
-        let feet = view.player.feet().m;
-        let mut steps = Steps::begin(&mut clock, 1.0 / 30.0, &view);
-        assert!(steps.run_next(&mut view, &mut ships, None));
-        view.player.mode = PlayerMode::Fly;
-        assert!(steps.run_next(&mut view, &mut ships, Some(&scene)));
-        view.player.mode = PlayerMode::Walk;
-        let flight = FastFlight::new(ground, DVec3::Y, DVec3::X, 300.0, 300.0, 30.0);
-        view.flight = Some(Flight::Fast(flight));
-        assert!(steps.run_next(&mut view, &mut ships, Some(&scene)));
-        assert_eq!(view.player.feet().m, feet);
-    }
 }

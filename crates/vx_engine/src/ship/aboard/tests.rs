@@ -38,7 +38,8 @@ fn go_out(t: &mut Trial) {
 fn assert_smooth(t: &Trial, what: &str) {
     println!("{what}: {:?}", t.worst);
     assert!(t.worst.up_turn_rad <= 0.7501_f64.to_radians(), "{what}");
-    assert!(t.worst.crossing_m < 1.0e-3, "{what}");
+    assert!(t.worst.crossings > 0, "{what}");
+    assert!(t.worst.crossing_m < 1.0e-6, "{what}");
     assert!(t.worst.crossing_rad < 1.0e-9, "{what}");
 }
 
@@ -98,8 +99,13 @@ fn standing_aboard_a_ship_in_flight_nothing_moves() {
         let view_in_ship = t.view.camera.local_forward();
         let along = start.dir_out(DVec3::NEG_Z);
         let up = start.position_m.normalize();
-        let mut clock = vx_core::FixedStep::new(STEP_S, 8);
-        let (mut time_s, mut flown_s, mut frame) = (0.0, 0.0, 0_u32);
+        t.path = Some(Box::new(move |s: f64| {
+            let turn = DQuat::from_axis_angle(up, 0.5 * s)
+                * DQuat::from_axis_angle(along, 0.6 * (0.9 * s).sin());
+            let place = start.position_m + along * (speed_m_s * s) + up * s;
+            Pose::body_fixed(place, turn * start.orientation)
+        }));
+        let (mut time_s, mut frame) = (0.0, 0_u32);
         while time_s < 60.0 {
             // From 5 to 45 ms, with a hitch now and then that drops steps.
             let dt_s = match frame % 97 {
@@ -108,18 +114,7 @@ fn standing_aboard_a_ship_in_flight_nothing_moves() {
             };
             frame += 1;
             time_s += dt_s;
-            for _ in 0..clock.advance(dt_s) {
-                flown_s += STEP_S;
-                let turn = DQuat::from_axis_angle(up, 0.5 * flown_s)
-                    * DQuat::from_axis_angle(along, 0.6 * (0.9 * flown_s).sin());
-                let place = start.position_m + along * (speed_m_s * flown_s) + up * flown_s;
-                let pose = Pose::body_fixed(place, turn * start.orientation);
-                t.ships.step(STEP_S, &t.view.player, Some(&sphere));
-                t.ships.fly_to(t.id, pose);
-                t.view
-                    .step_walker(MoveInput::default(), STEP_S, 9.81, &t.ships, &sphere);
-            }
-            t.show(clock.alpha());
+            t.frame(MoveInput::default(), dt_s);
             let camera = &t.view.camera;
             let camera_m = camera.position.m;
             let drawn = &t.ships.draws(camera_m)[0];
@@ -281,7 +276,9 @@ fn placed_outside_the_player_is_on_the_planet() {
     t.view.sit(&t.ships, t.id, 0);
     let feet = t.pose().point_out(DVec3::X * 20.0).normalize() * (R + BODY_RADIUS_M);
     let heading = t.pose().dir_out(DVec3::Z);
+    t.view.set_key(winit::keyboard::KeyCode::KeyW, true);
     t.view.place(vx_core::WorldPos::body_fixed(feet), heading);
+    assert_eq!(t.view.input, MoveInput::default());
     assert!(t.on_ground() && t.view.aboard().is_none());
     assert!(t.view.camera.forward().dot(heading) > 0.999);
     t.steps(60, MoveInput::default());
@@ -295,7 +292,7 @@ fn a_ship_taken_away_leaves_its_passenger_in_the_air() {
     go_in(&mut t);
     let feet = t.view.player.feet().m;
     t.ships.remove(t.id);
-    t.ships.step(STEP_S, &t.view.player, Some(&sphere));
+    // Without the trial, which looks for its ship.
     t.view
         .step_walker(MoveInput::default(), STEP_S, 9.81, &t.ships, &sphere);
     assert!(t.on_ground());
@@ -352,4 +349,130 @@ fn a_ramp_moves_whoever_stands_before_it_gently() {
         t.open();
         assert!(t.worst.eye_jerk_m < 0.06, "{x}: {:?}", t.worst);
     }
+}
+
+/// On the ramp of a leaning ship the walker's up is between two; the seat straightens it slowly.
+#[test]
+fn sitting_down_turns_the_up_no_faster_than_walking() {
+    let mut t = Trial::new(standing(0.9, 20_f64.to_radians()));
+    t.open();
+    assert!(t.walk_to(5.0, 2.125, false) && t.walk_to(3.0, 2.125, false));
+    assert_eq!(t.view.aboard(), Some(t.id));
+    let lean = t.view.player.local_up().cross(DVec3::Y).length();
+    assert!(lean > 0.1, "{lean}");
+    let (eye, up) = (t.view.camera.position.m, t.view.camera.up());
+    t.view.sit(&t.ships, t.id, 0);
+    assert!(t.view.camera.position.m.distance(eye) < 1.0e-6);
+    assert!(t.view.camera.up().distance(up) < 1.0e-9);
+    t.worst = Default::default();
+    t.steps(120, MoveInput::default());
+    assert!(t.worst.up_turn_rad <= UP_TURN_RAD_S * STEP_S * 1.0001);
+    assert_eq!(t.view.player.local_up(), DVec3::Y);
+}
+
+/// A reload may take the seat away from under the pilot.
+#[test]
+fn a_seat_that_is_gone_lets_the_player_up() {
+    let mut t = Trial::new(standing(0.9, 0.0));
+    t.open();
+    go_in(&mut t);
+    t.view.sit(&t.ships, t.id, 0);
+    t.steps(90, MoveInput::default());
+    t.ships.edit_model(t.id, |m| m.seats.clear());
+    t.view.stand_up(&t.ships);
+    assert_eq!((t.view.seat(), t.view.aboard()), (None, Some(t.id)));
+    // On the cushion, which is still there, and down from it.
+    t.steps(120, MoveInput::default());
+    assert!(
+        t.view.player.grounded && t.feet().y > FEET_Y,
+        "{}",
+        t.feet()
+    );
+    assert!(t.walk_to(-0.7, -1.7, false), "{}", t.feet());
+    assert!((t.feet().y - FEET_Y).abs() < 2.0e-3, "{}", t.feet());
+}
+
+/// The planet of the scene's own tests, whose ground is no sphere: past the border where the walk
+/// beside a ship begins, up, down and across a slope.
+#[test]
+fn the_way_past_a_ship_on_a_slope_is_smooth() {
+    let scene = crate::scene::tests::scene();
+    let radius = scene.planet().radius_m();
+    let height = |dir: DVec3| scene.sampler().height_m(dir);
+    // The first dry place that falls by 15 to 22 degrees.
+    let (up, down, slope) = (0..4000)
+        .find_map(|i| {
+            let a = f64::from(i) * 0.01;
+            let up = DVec3::new(a.cos(), 0.3 * (0.7 * a).sin(), a.sin()).normalize();
+            let (east, north) = up.any_orthonormal_pair();
+            let rise =
+                |d: DVec3| (height((up * radius + d * 10.0).normalize()) - height(up)) / 10.0;
+            let fall = -(east * rise(east) + north * rise(north));
+            let slope = fall.length().atan().to_degrees();
+            (height(up) > 5.0 && (15.0..22.0).contains(&slope))
+                .then(|| (up, fall.normalize(), slope))
+        })
+        .expect("a slope on the planet");
+    let origin = up * (radius + height(up) + 1.5);
+    let mut t = Trial::new(crate::ship::level_pose(origin, down.cross(up)));
+    t.ground = Box::new(scene);
+    let border = t.ships.radius_m(t.id) + 1.5;
+    let side = down.cross(up);
+    let past = up.cross(down);
+    for (way, past) in [(down, past), (-down, past), (side, -down), (-side, -down)] {
+        // Past the hull, not into it.
+        let from = up * radius - way * (border + 4.0) + past * 4.4;
+        let dir = from.normalize();
+        let start = dir * (radius + height_of(&t, dir) + 1.0);
+        t.view.place(vx_core::WorldPos::body_fixed(start), way);
+        t.steps(240, MoveInput::default());
+        let mut worst = [0.0_f64; 3];
+        let mut near = false;
+        let mut seen = [0; 3];
+        for _ in 0..3000 {
+            if t.view.player.feet().m.dot(way) > border + 4.0 {
+                break;
+            }
+            t.view.camera.face(way);
+            t.worst = Default::default();
+            t.step(walk());
+            assert!(t.view.player.grounded && t.on_ground(), "{}", t.feet());
+            let now = t.ships.beside(t.view.player.feet().m).is_some();
+            // On the open ground, beside the ship, and over the border between the two.
+            let place = if now != near { 2 } else { usize::from(now) };
+            near = now;
+            worst[place] = worst[place].max(t.worst.eye_jerk_m);
+            seen[place] += 1;
+        }
+        println!(
+            "slope {slope:.0}: jerk open {:.4}, beside {:.4}, border {:.4}, steps {seen:?}",
+            worst[0], worst[1], worst[2]
+        );
+        assert!(seen[0] > 100 && seen[1] > 100 && seen[2] == 2, "{seen:?}");
+        // The walk beside the ship and the change to it are no rougher than the open ground.
+        assert!(worst[1] <= worst[0] && worst[2] <= worst[0], "{worst:?}");
+    }
+}
+
+fn height_of(t: &Trial, dir: DVec3) -> f64 {
+    -t.ground.distance_m(dir * R)
+}
+
+#[test]
+fn the_walk_aboard_counts_as_the_ships_time() {
+    let mut t = Trial::new(standing(0.9, 0.0));
+    t.steps(1, walk());
+    let eye = t.view.camera.position.m;
+    t.ships.draws(eye);
+    t.steps(200, walk());
+    t.ships.draws(eye);
+    let near = t.ships.stats().main_ms;
+    // The same steps far away from the ship.
+    let far = t.pose().point_out(DVec3::X * 200.0).normalize() * (R + BODY_RADIUS_M);
+    t.view.place(vx_core::WorldPos::body_fixed(far), DVec3::X);
+    t.steps(200, walk());
+    t.ships.draws(eye);
+    let away = t.ships.stats().main_ms;
+    println!("200 steps: {near:.3} ms beside the ship, {away:.3} ms away");
+    assert!(near > away, "{near} {away}");
 }

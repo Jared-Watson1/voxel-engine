@@ -191,8 +191,14 @@ impl PlanetScene {
         self.world.config()
     }
 
-    pub fn sampler(&self) -> &PlanetSampler {
+    /// The generated planet; a job that reads it takes a clone.
+    pub fn sampler(&self) -> &Arc<PlanetSampler> {
         self.world.sampler()
+    }
+
+    /// What grows on it.
+    pub fn flora(&self) -> Option<&Arc<Flora>> {
+        self.world.flora()
     }
 
     pub fn sky(&self) -> &Sky {

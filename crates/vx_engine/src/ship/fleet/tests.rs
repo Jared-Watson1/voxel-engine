@@ -47,10 +47,13 @@ fn a_failed_build_says_why() {
 }
 
 #[test]
-fn a_changed_asset_replaces_the_ship_in_place_and_a_refused_one_does_not() {
+fn a_changed_asset_replaces_the_ship_in_place_and_a_broken_one_does_not() {
     let dir = std::env::temp_dir().join(format!("vx-fleet-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("ship.ron"), "one").unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/test_asset/box");
+    let sheet = std::fs::read_to_string(source.join("sheet.ron")).unwrap();
+    std::fs::copy(source.join("art.vxm"), dir.join("art.vxm")).unwrap();
+    std::fs::write(dir.join("sheet.ron"), &sheet).unwrap();
     let jobs = jobs();
     let mut ships = Ships::new(true);
     let mut meshes = Meshes::default();
@@ -58,11 +61,11 @@ fn a_changed_asset_replaces_the_ship_in_place_and_a_refused_one_does_not() {
     let id = ships.spawn_asset(&jobs, &dir, pose);
     wait(&mut ships, &jobs, &mut meshes);
     ships.set_door(id, 0, true);
-    for _ in 0..130 {
+    for _ in 0..1200 {
         ships.step(STEP_S, &outside(), Some(&sphere));
     }
     let mut change = |text: &str, meshes: &mut Meshes, done: &dyn Fn(&Ships, &Meshes) -> bool| {
-        std::fs::write(dir.join("ship.ron"), text).unwrap();
+        std::fs::write(dir.join("sheet.ron"), text).unwrap();
         for _ in 0..6000 {
             ships.poll(&jobs, 0.01, meshes);
             if done(&ships, meshes) {
@@ -72,10 +75,13 @@ fn a_changed_asset_replaces_the_ship_in_place_and_a_refused_one_does_not() {
         }
         panic!("the change was not taken up");
     };
-    change("two", &mut meshes, &|_, m| m.uploaded == 2);
+    change(&format!("{sheet}\n// two\n"), &mut meshes, &|_, m| {
+        m.uploaded == 2
+    });
     assert_eq!(meshes.freed, [ShipHandle(1)]);
-    meshes.refuse = true;
-    change("three", &mut meshes, &|s, _| s.error(id).is_some());
+    change("no sheet at all", &mut meshes, &|s, _| {
+        s.error(id).is_some()
+    });
     assert_eq!(meshes.freed.len(), 1);
     assert!(ships.ready(id));
     assert_eq!(ships.door(id, 0), 1.0);
@@ -89,8 +95,8 @@ fn the_picture_shows_the_ship_between_its_steps() {
     let mut t = Trial::new(start);
     let mut next = start;
     next.position_m += DVec3::X * 1.5;
-    t.ships.step(STEP_S, &outside(), None);
     t.ships.fly_to(t.id, next);
+    t.ships.step(STEP_S, &outside(), None);
     t.ships.begin_frame(0.25);
     let moved = t.ships.pose(t.id).unwrap().position_m - start.position_m;
     assert!((moved.x - 0.375).abs() < 1.0e-9);

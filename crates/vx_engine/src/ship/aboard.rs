@@ -79,6 +79,19 @@ impl Deck {
         blocks.chain(ramps).fold(hull, f64::min)
     }
 
+    /// The floor straight below `p`, at most 3 m down.
+    fn floor_below(&self, p: DVec3) -> Option<DVec3> {
+        let mut below = 0.0;
+        while below < 3.0 {
+            let d = self.distance_m(p - DVec3::Y * below);
+            if d < 1.0e-3 {
+                return Some(p - DVec3::Y * below);
+            }
+            below += d;
+        }
+        None
+    }
+
     /// Whether `p` is in a room or a doorway, where the ground outside does not reach.
     fn indoors(&self, p: DVec3) -> bool {
         self.field.room_at(p).is_some() || self.ways.iter().any(|w| w.holds(p))
@@ -230,24 +243,28 @@ impl ViewController {
         let Some((ship, seat)) = self.seat() else {
             return;
         };
-        let place = ships.model(ship).and_then(|m| m.seats.get(seat));
-        let (Some(place), Some(pose)) = (place, ships.pose(ship)) else {
+        let Some(pose) = ships.pose(ship) else {
             return;
         };
         self.turning = None;
-        let feet = place.stand_m + DVec3::Y * BODY_RADIUS_M;
+        // An asset built again may have lost the seat: up from where it was, then.
+        let place = ships.model(ship).and_then(|m| m.seats.get(seat));
+        let below = || ships.deck(ship)?.floor_below(self.player.local_eye_m());
+        let floor = place.map(|place| place.stand_m).or_else(below);
+        let feet = floor.map_or(self.player.local_feet_m(), |p| p + DVec3::Y * BODY_RADIUS_M);
         self.player.settle(Footing::Aboard { ship, pose }, feet);
         self.release_keys();
         self.follow();
     }
 
     /// Puts the player on foot with the centre of the feet sphere at `feet`, outside, looking
-    /// along `heading` in the body fixed frame.
+    /// along `heading` in the body fixed frame. Movement keys held until now are let go.
     pub fn place(&mut self, feet: WorldPos, heading: DVec3) {
         self.turning = None;
         self.player.mode = PlayerMode::Walk;
         self.player.stand_at(feet.m, &radial_up);
         self.camera.change_base(DQuat::IDENTITY);
+        self.release_keys();
         self.follow();
         self.camera.face(heading);
     }
@@ -318,49 +335,70 @@ impl ViewController {
         self.carry(ships);
         self.player.glide(dt_s);
         let heading = self.camera.local_forward();
-        let seated = self.seat().is_some();
         let walker = &mut self.player;
+        walk(walker, input, heading, (dt_s, g_m_s2), ships, ground);
         match walker.footing() {
             Footing::Ground => {
-                step_outside(walker, input, heading, (dt_s, g_m_s2), ships, ground);
                 if let Some((ship, pose)) = ships.taking_in(walker.local_feet_m()) {
                     let ship_m_s = ships.velocity_at(ship, walker.local_feet_m());
                     walker.board(ship, pose, ship_m_s);
                     self.camera.change_base(pose.orientation);
                 }
             }
-            Footing::Aboard { ship, pose } | Footing::Seated { ship, pose, .. } => {
-                let deck = ships.deck(ship);
-                if let Some(deck) = deck.filter(|_| !seated) {
-                    let feet = walker.local_feet_m();
-                    let planet_up = pose.dir_in(radial_up(pose.point_out(feet)));
-                    let up = turned(
-                        walker.local_up(),
-                        deck.wanted_up(feet, planet_up),
-                        UP_TURN_RAD_S * dt_s,
-                    );
-                    walker.turn_up(up);
-                    let gait = Gait {
-                        steepest_cos: deck.steepest_cos(feet),
-                        ..Gait::ABOARD
-                    };
-                    let up_at = |_| up;
-                    if deck.indoors(feet) {
-                        let field = |p| deck.distance_m(p);
-                        walker.step(input, heading, dt_s, g_m_s2, gait, &up_at, &field);
-                    } else {
-                        let field = |p| deck.distance_m(p).min(ground(pose.point_out(p)));
-                        walker.step(input, heading, dt_s, g_m_s2, gait, &up_at, &field);
-                    }
-                }
+            Footing::Aboard { ship, .. } | Footing::Seated { ship, .. } => {
+                let seated = matches!(walker.footing(), Footing::Seated { .. });
                 // A ship that is taken away leaves whoever was in it where they were.
-                if deck.is_none_or(|d| !seated && !d.keeps(walker.local_feet_m())) {
+                let left = |deck: &Deck| !seated && !deck.keeps(walker.local_feet_m());
+                if ships.deck(ship).is_none_or(left) {
                     let ship_m_s = ships.velocity_at(ship, walker.feet().m);
                     walker.leave(ship_m_s);
                     self.camera.change_base(DQuat::IDENTITY);
                 }
             }
         }
+    }
+}
+
+/// The walker's step in the frame it is in, up to the border between ship and ground.
+pub(super) fn walk(
+    walker: &mut Player,
+    input: MoveInput,
+    heading: DVec3,
+    (dt_s, g_m_s2): (f64, f64),
+    ships: &Ships,
+    ground: &dyn Fn(DVec3) -> f64,
+) {
+    let (ship, pose, seated) = match walker.footing() {
+        Footing::Ground => {
+            step_outside(walker, input, heading, (dt_s, g_m_s2), ships, ground);
+            return;
+        }
+        Footing::Aboard { ship, pose } => (ship, pose, false),
+        Footing::Seated { ship, pose, .. } => (ship, pose, true),
+    };
+    let Some(deck) = ships.deck(ship) else { return };
+    let feet = walker.local_feet_m();
+    let wanted = if seated {
+        DVec3::Y
+    } else {
+        deck.wanted_up(feet, pose.dir_in(radial_up(pose.point_out(feet))))
+    };
+    let up = turned(walker.local_up(), wanted, UP_TURN_RAD_S * dt_s);
+    walker.turn_up(up);
+    if seated {
+        return;
+    }
+    let gait = Gait {
+        steepest_cos: deck.steepest_cos(feet),
+        ..Gait::ABOARD
+    };
+    let up_at = |_| up;
+    if deck.indoors(feet) {
+        let field = |p| deck.distance_m(p);
+        walker.step(input, heading, dt_s, g_m_s2, gait, &up_at, &field);
+    } else {
+        let field = |p| deck.distance_m(p).min(ground(pose.point_out(p)));
+        walker.step(input, heading, dt_s, g_m_s2, gait, &up_at, &field);
     }
 }
 

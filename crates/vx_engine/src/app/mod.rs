@@ -2,6 +2,7 @@
 
 mod frame;
 mod install;
+pub(crate) mod motion;
 mod report;
 mod startup;
 

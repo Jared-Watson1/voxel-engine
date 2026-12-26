@@ -266,13 +266,12 @@ impl Player {
         }
     }
 
-    /// Puts the feet of whoever is in a ship to a place in it, at rest and upright, and lets the
-    /// eye glide there.
+    /// Puts the feet of whoever is in a ship to a place in it, at rest, and lets the eye glide
+    /// there. The up stays; the steps turn it.
     pub(crate) fn settle(&mut self, footing: Footing, feet_m: DVec3) {
         let eye = self.local_eye_m();
         self.footing = footing;
         self.at_m = feet_m;
-        self.up = DVec3::Y;
         self.rest(true);
         self.glide = None;
         self.glide = Some(Glide {

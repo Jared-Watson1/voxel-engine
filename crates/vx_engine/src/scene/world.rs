@@ -496,8 +496,12 @@ impl World {
         self.flora = Some(flora);
     }
 
-    pub fn sampler(&self) -> &PlanetSampler {
+    pub fn sampler(&self) -> &Arc<PlanetSampler> {
         &self.sampler
+    }
+
+    pub fn flora(&self) -> Option<&Arc<Flora>> {
+        self.flora.as_ref()
     }
 
     pub fn stats(&self) -> &WorldStats {

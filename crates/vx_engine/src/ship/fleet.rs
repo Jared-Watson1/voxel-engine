@@ -21,8 +21,11 @@ use super::field::HullField;
 use super::model::{Drive, ShipModel};
 use crate::control::player::{Player, PlayerMode};
 
-/// What a light map value of 1 stands for: 300 lux, a lit living room, see `ShipDraw::lamp_scale`.
-const LAMP_SCALE: f32 = 0.0023;
+/// What a light map value of 1 stands for, see `ShipDraw::lamp_scale`: about 1,500 lux, five times
+/// a lit living room. With honest 300 lux a room seen from the sunlit ground is black and the
+/// open door burns out from within, because one exposure has to hold both and does not do what an
+/// eye does. The look wins here; at night the automatic exposure takes the factor out again.
+const LAMP_SCALE: f32 = 0.012;
 /// Within this distance the rooms are drawn, seen through the door and the windows.
 const ROOMS_SEEN_M: f64 = 60.0;
 /// How far around a ship the walker meets it.
@@ -81,6 +84,9 @@ struct Ship {
     asset: Option<Asset>,
     building: Option<Receiver<Delivery>>,
     error: Option<String>,
+    /// Where a test wants it in the next step.
+    #[cfg(test)]
+    next: Option<Pose>,
 }
 
 /// Where the meshes go: the renderer, or a counter in a test.
@@ -244,6 +250,8 @@ impl Ships {
             asset,
             building: None,
             error: None,
+            #[cfg(test)]
+            next: None,
         });
         id
     }
@@ -395,15 +403,25 @@ impl Ships {
         let begin = Instant::now();
         for ship in &mut self.ships {
             ship.before = ship.state.pose;
+            #[cfg(test)]
+            if let Some(pose) = ship.next.take() {
+                ship.state.pose = pose;
+            }
             ship.step_doors(dt_s, player, ground);
             ship.arrange();
         }
+        self.spend(begin);
+    }
+
+    /// Counts the time since `begin` as the ships' of this frame.
+    pub(crate) fn spend(&mut self, begin: Instant) {
         self.spent_ms += begin.elapsed().as_secs_f64() * 1.0e3;
     }
 
     /// Sets the poses of this frame's picture, a share `alpha` of a step after the step before the
     /// last. Everything in the picture reads them from [`Ships::pose`].
     pub(crate) fn begin_frame(&mut self, alpha: f64) {
+        let begin = Instant::now();
         for ship in &mut self.ships {
             let now = &ship.state.pose;
             ship.drawn = if ship.before == *now {
@@ -413,6 +431,7 @@ impl Ships {
             };
             ship.arrange();
         }
+        self.spend(begin);
     }
 
     /// The ships of this frame's picture, seen from `camera_m`.
@@ -423,7 +442,7 @@ impl Ships {
             let draws = self.ships.iter().filter_map(|s| s.draw(camera_m));
             self.draws.extend(draws);
         }
-        self.spent_ms += begin.elapsed().as_secs_f64() * 1.0e3;
+        self.spend(begin);
         self.main_ms = std::mem::take(&mut self.spent_ms);
         &self.draws
     }
@@ -472,7 +491,7 @@ impl Ships {
     }
 
     /// The nearest ship that a walker at `feet_m` meets, after the last step.
-    pub(super) fn beside(&self, feet_m: DVec3) -> Option<(&Deck, Pose)> {
+    pub(crate) fn beside(&self, feet_m: DVec3) -> Option<(&Deck, Pose)> {
         let near = self.ships.iter().filter_map(|ship| {
             let over_m = ship.sphere_distance_m(feet_m)?;
             let deck = &ship.body.as_ref()?.deck;
@@ -515,11 +534,25 @@ impl Ships {
         })
     }
 
-    /// Moves a ship on by a step to `pose`, as the physics will.
+    /// Changes the model alone, as a reload that keeps the hull would.
+    #[cfg(test)]
+    pub(crate) fn edit_model(&mut self, id: ShipId, edit: impl FnOnce(&mut ShipModel)) {
+        if let Some(body) = self.get_mut(id).and_then(|s| s.body.as_mut()) {
+            edit(&mut body.model);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn radius_m(&self, id: ShipId) -> f64 {
+        let body = self.get(id).and_then(|s| s.body.as_ref());
+        body.map_or(0.0, |b| b.radius_m)
+    }
+
+    /// Has a ship move to `pose` in its next step, as the physics will.
     #[cfg(test)]
     pub(crate) fn fly_to(&mut self, id: ShipId, pose: Pose) {
         if let Some(ship) = self.get_mut(id) {
-            ship.state.pose = pose;
+            ship.next = Some(pose);
         }
     }
 }

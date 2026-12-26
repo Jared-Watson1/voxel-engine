@@ -1,16 +1,18 @@
 //! A test ship on a sphere planet with a walker, stepped the way the app steps a frame.
 
 use glam::{DQuat, DVec3};
-use vx_core::{JobSystem, Pose, Projection, ShipMesh, WorldPos};
+use vx_core::{FixedStep, JobSystem, Pose, Projection, ShipMesh, WorldPos};
 use vx_physics::ShipId;
 use vx_render::ShipHandle;
 
+use super::aboard::walk;
 use super::fleet::{ShipMeshes, Ships, level_pose};
 use super::model::ShipModel;
 use super::testship::test_ship;
+use crate::app::motion::{Ground, Mover, Moving, run_steps};
 use crate::control::ViewController;
 use crate::control::camera::{FlyCamera, MoveInput};
-use crate::control::player::{Footing, Player, PlayerMode, STEP_S};
+use crate::control::player::{Footing, MAX_STEPS_PER_FRAME, Player, PlayerMode, STEP_S};
 use crate::scene::world::STAGE_NAMES;
 
 /// The planet's radius.
@@ -68,8 +70,9 @@ pub(crate) struct Worst {
     pub up_turn_rad: f64,
     /// How much further the eye went in a step than the step before, metres.
     pub eye_jerk_m: f64,
-    /// Step of the eye in the step that crossed the border, beyond what the walker's speed and
-    /// the turn of its up explain.
+    /// Steps that crossed the border between ship and ground.
+    pub crossings: u32,
+    /// From where the eye was after a crossing to where the same step ends without the border.
     pub crossing_m: f64,
     /// Turn of the view in a crossing.
     pub crossing_rad: f64,
@@ -80,7 +83,56 @@ pub(crate) struct Trial {
     pub view: ViewController,
     pub id: ShipId,
     pub worst: Worst,
+    pub ground: Box<dyn Ground>,
+    /// Where the ship goes, by the time flown.
+    pub path: Option<Path>,
+    flown_s: f64,
+    clock: FixedStep,
+    before: Before,
     last_step: DVec3,
+}
+
+pub(crate) type Path = Box<dyn Fn(f64) -> Pose>;
+
+/// The walker before a step.
+struct Before {
+    player: Player,
+    heading: DVec3,
+    view: DVec3,
+}
+
+/// The planet of most trials.
+pub(crate) struct Sphere;
+
+impl Ground for Sphere {
+    fn distance_m(&self, p: DVec3) -> f64 {
+        sphere(p)
+    }
+
+    fn gravity_m_s2(&self) -> f64 {
+        G
+    }
+}
+
+impl Mover for Trial {
+    fn moving(&mut self) -> Moving<'_> {
+        Moving {
+            clock: &mut self.clock,
+            view: &mut self.view,
+            ships: &mut self.ships,
+            ground: Some(&*self.ground),
+        }
+    }
+
+    fn game_step(&mut self) {
+        self.measure();
+        self.never_under_the_floor();
+        self.before = self.now();
+        if let Some(path) = &self.path {
+            self.flown_s += STEP_S;
+            self.ships.fly_to(self.id, path(self.flown_s));
+        }
+    }
 }
 
 /// The pose of the test ship with its sill `sill_m` over the ground, leaning by `roll` to
@@ -120,10 +172,20 @@ impl Trial {
             true,
         );
         view.place(feet, pose.dir_out(DVec3::NEG_X));
+        let before = Before {
+            player: view.player.clone(),
+            heading: DVec3::X,
+            view: DVec3::X,
+        };
         Self {
             ships,
             view,
             id,
+            ground: Box::new(Sphere),
+            path: None,
+            flown_s: 0.0,
+            clock: FixedStep::new(STEP_S, MAX_STEPS_PER_FRAME),
+            before,
             worst: Worst::default(),
             last_step: DVec3::ZERO,
         }
@@ -148,30 +210,58 @@ impl Trial {
         self.view.player.footing() == Footing::Ground
     }
 
+    /// A frame of one step.
     pub fn step(&mut self, input: MoveInput) {
-        let before = (
-            self.view.player.eye_m(),
-            self.view.player.up(),
-            self.view.camera.forward(),
-            self.view.aboard(),
-        );
-        self.ships.step(STEP_S, &self.view.player, Some(&sphere));
-        self.view
-            .step_walker(input, STEP_S, G, &self.ships, &sphere);
+        self.frame(input, STEP_S);
+    }
+
+    /// A frame of the app without its renderer.
+    pub fn frame(&mut self, input: MoveInput, dt_s: f64) {
+        self.view.input = input;
+        self.before = self.now();
+        run_steps(self, dt_s);
+    }
+
+    fn now(&self) -> Before {
+        Before {
+            player: self.view.player.clone(),
+            heading: self.view.camera.local_forward(),
+            view: self.view.camera.forward(),
+        }
+    }
+
+    /// Compares what a step came to with where the same step ends without the border between
+    /// ship and ground.
+    fn measure(&mut self) {
+        let ground = |p: DVec3| self.ground.distance_m(p);
         let player = &self.view.player;
-        let step = player.eye_m() - before.0;
-        let turn = before.1.cross(player.up()).length();
+        let before = &self.before;
+        let step = player.eye_m() - before.player.eye_m();
         let worst = &mut self.worst;
+        let turn = before.player.up().cross(player.up()).length();
         worst.up_turn_rad = worst.up_turn_rad.max(turn);
         worst.eye_jerk_m = worst.eye_jerk_m.max((step - self.last_step).length());
-        if self.view.aboard() != before.3 {
-            let own = player.speed_m_s() * STEP_S + turn * 1.3;
-            worst.crossing_m = worst.crossing_m.max(step.length() - own);
-            let view = before.2.cross(self.view.camera.forward()).length();
+        self.last_step = step;
+        let aboard = |p: &Player| p.footing() != Footing::Ground;
+        if aboard(player) != aboard(&before.player) {
+            let mut twin = before.player.clone();
+            if let Some(state) = self.ships.state(self.id) {
+                twin.carry(state.pose);
+            }
+            let forces = (STEP_S, self.ground.gravity_m_s2());
+            walk(
+                &mut twin,
+                self.view.input,
+                before.heading,
+                forces,
+                &self.ships,
+                &ground,
+            );
+            worst.crossings += 1;
+            worst.crossing_m = worst.crossing_m.max(twin.eye_m().distance(player.eye_m()));
+            let view = before.view.cross(self.view.camera.forward()).length();
             worst.crossing_rad = worst.crossing_rad.max(view);
         }
-        self.last_step = step;
-        self.never_under_the_floor();
     }
 
     fn never_under_the_floor(&self) {
@@ -181,21 +271,15 @@ impl Trial {
         if deck.room_at(feet).is_some() {
             assert!(feet.y > SILL_M + 0.4 - 2.0e-3, "under the floor: {feet}");
         }
-        let height = sphere(self.view.player.feet().m);
-        assert!(height > 0.35, "in the ground: {height}");
+        // On a slope the feet stand lower over the ground, measured along its normal.
+        let height = self.ground.distance_m(self.view.player.feet().m);
+        assert!(height > 0.3, "in the ground: {height}");
     }
 
     pub fn steps(&mut self, count: u32, input: MoveInput) {
         for _ in 0..count {
             self.step(input);
         }
-        self.show(0.0);
-    }
-
-    /// The end of a frame.
-    pub fn show(&mut self, alpha: f64) {
-        self.ships.begin_frame(alpha);
-        self.view.follow_ships(&self.ships);
     }
 
     pub fn face(&mut self, ship_direction: DVec3) {
@@ -218,7 +302,6 @@ impl Trial {
             }
             self.face(way);
             self.step(input);
-            self.show(0.0);
         }
         false
     }

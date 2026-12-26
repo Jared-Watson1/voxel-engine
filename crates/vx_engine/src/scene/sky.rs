@@ -68,6 +68,11 @@ impl Sky {
         self.system.config()
     }
 
+    /// The unit direction to the star, body fixed.
+    pub fn sun_direction(&self) -> DVec3 {
+        self.snapshot.sun_direction
+    }
+
     pub(crate) fn snapshot(&self) -> &SystemSnapshot {
         &self.snapshot
     }

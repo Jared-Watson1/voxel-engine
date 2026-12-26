@@ -43,6 +43,10 @@ pub trait Game: Sized + 'static {
         false
     }
 
+    /// Pictures and measurements use the exposure that players have, the automatic one, unless
+    /// `--exposure` fixes it. Without this they are fixed, so that they compare.
+    const AUTO_EXPOSURE: bool = false;
+
     /// The planet the game wants, read once before the window opens.
     fn scene(_engine: &EngineArgs, _args: &Self::Args) -> SceneDesc {
         SceneDesc::default()
@@ -73,10 +77,11 @@ pub trait Game: Sized + 'static {
     }
 
     /// A fixed step of `dt_s`, in real time whatever the warp of the sky. The ships have just taken
-    /// the same step (D81) and, in walk mode, the player after them; the camera moves to its eye after the last step of
-    /// the frame. The hook also runs before there is a world, in fly mode and during a scripted
-    /// flight, when the player takes no step. A frame runs at most 8 steps and drops the time
-    /// beyond them. [`Shell::now_s`] is wall time and must not enter a simulation (rule 8).
+    /// the same step (D81) and, in walk mode, the player after them; the camera moves to its eye
+    /// after the last step of the frame. The hook also runs before there is a world, in fly mode
+    /// and during a scripted flight, when the player takes no step. A frame runs at most 8 steps
+    /// and drops the time beyond them. [`Shell::now_s`] is wall time and must not enter a
+    /// simulation (rule 8).
     fn fixed_update(&mut self, _ctx: &mut Ctx, _dt_s: f64) {}
 
     /// Once per frame, after the view moved and the scene streamed around it.
@@ -140,6 +145,9 @@ pub struct Shell {
     /// Request of a scripted run: print the report and exit. Held back while a capture is
     /// still being taken.
     pub finished: bool,
+    /// While set, an automated run waits as it does for the world, up to its time limit: the game
+    /// has something of its own to load.
+    pub not_yet: bool,
     /// Request: stops to add to the exposure.
     pub exposure_step_ev: f32,
     /// Seconds since the start.
@@ -226,7 +234,10 @@ pub fn parse_args<G: Game>(
     let engine = EngineArgs::parse_with(it, G::USAGE, &mut |flag, rest| {
         G::parse_arg(&mut game, flag, rest)
     })?;
-    Ok(engine.map(|engine| (engine, game)))
+    Ok(engine.map(|mut engine| {
+        engine.auto_exposure |= G::AUTO_EXPOSURE && engine.exposure_ev.is_none();
+        (engine, game)
+    }))
 }
 
 #[cfg(test)]
@@ -292,6 +303,29 @@ mod tests {
 
     fn parse(s: &str) -> anyhow::Result<Option<(EngineArgs, u32)>> {
         parse_args::<Lives>(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn a_picture_has_the_exposure_the_game_asks_for() {
+        struct Bright;
+        impl Game for Bright {
+            type Args = ();
+            const TITLE: &'static str = "Bright";
+            const USAGE: &'static str = "";
+            const AUTO_EXPOSURE: bool = true;
+            fn init(_: &mut Ctx, (): ()) -> Self {
+                Self
+            }
+        }
+        let automatic = |s: &str| {
+            let flags = s.split_whitespace().map(String::from);
+            let (args, ()) = parse_args::<Bright>(flags).unwrap().unwrap();
+            args.auto_exposure
+        };
+        assert!(automatic("--screenshot a.png"));
+        assert!(!automatic("--screenshot a.png --exposure 1"));
+        let (args, _) = parse("--screenshot a.png").unwrap().unwrap();
+        assert!(!args.auto_exposure);
     }
 
     #[test]
