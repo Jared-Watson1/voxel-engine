@@ -1,7 +1,8 @@
 // Shadow lookups for the lighting pass (D37, D38). Part of the lighting module, which is
 // `atmosphere.wgsl`, this file, `ao_sample.wgsl`, `night.wgsl`, `water.wgsl` and `lighting.wgsl`
-// in that order (`crates/vx_render/src/lighting.rs`). Owns group 3 bindings 0, 1, 2 and 11.
-// `Shadow` matches `ShadowUniform` in `crates/vx_render/src/shadow.rs` (engineering rule 9).
+// in that order (`crates/vx_render/src/lighting.rs`). Owns group 3 bindings 0, 1, 2, 11, 16 and
+// 17. `Shadow` matches `ShadowUniform` in `crates/vx_render/src/shadow.rs`, `ShipShadow`
+// `ShipShadowUniform` in `crates/vx_render/src/ship.rs` (engineering rule 9).
 // Uses nothing from the files before it, so tests compile it on its own.
 //
 // Light space: right handed, w towards the light; orthographic depth 0 on the light's side of a
@@ -39,6 +40,24 @@ struct Shadow {
 @group(3) @binding(2) var far_shadow_map: texture_2d_array<f32>;
 @group(3) @binding(11) var<uniform> shadow: Shadow;
 
+// The maps of the nearest ships (D85), one per ship with only that ship in it.
+struct ShipShadow {
+    // Per map: camera relative metres to its light clip space, whose depth spans the diameter of
+    // the ship's sphere.
+    view_proj: array<mat4x4<f32>, 2>,
+    // xyz: unit direction towards the light. w: maps in use.
+    light: vec4<f32>,
+    // Width of a texel per map, metres. zw: 0.
+    texel_m: vec4<f32>,
+};
+
+@group(3) @binding(16) var ship_shadow_maps: texture_depth_2d_array;
+@group(3) @binding(17) var<uniform> ship_shadow: ShipShadow;
+
+// Whether the frame has ships, set per pipeline: without them the lighting holds none of their
+// code, and its image and cost are those from before the ships.
+override SHIPS: bool = false;
+
 // Share of each split over which a cascade blends into the next, and the last one into full
 // light (vx_core::shadow::BLEND_BAND).
 const SHADOW_BLEND_BAND: f32 = 0.1;
@@ -50,15 +69,15 @@ const SHADOW_SLOPE_BIAS_TEXELS: f32 = 1.5;
 // angle rather than an unbounded one.
 const SHADOW_MAX_SLOPE: f32 = 10.0;
 
-// One comparison tap at `uv` in texels of `layer`.
-fn shadow_tap(uv: vec2<f32>, inv_size: vec2<f32>, layer: u32, depth: f32) -> f32 {
-    return textureSampleCompareLevel(shadow_maps, shadow_sampler, uv * inv_size, layer, depth);
+// One comparison tap at `uv` in texels of `layer` of `maps`.
+fn shadow_tap(maps: texture_depth_2d_array, uv: vec2<f32>, inv_size: vec2<f32>, layer: u32, depth: f32) -> f32 {
+    return textureSampleCompareLevel(maps, shadow_sampler, uv * inv_size, layer, depth);
 }
 
 // A 3 x 3 tent filter from four bilinear comparison taps (the optimised PCF of The Witness, as
 // in MJP's `SampleShadowMapOptimizedPCF` with a filter size of 3,
 // https://github.com/TheRealMJP/Shadows), `st` in texels.
-fn shadow_tent(st: vec2<f32>, size: vec2<f32>, layer: u32, depth: f32) -> f32 {
+fn shadow_tent(maps: texture_depth_2d_array, st: vec2<f32>, size: vec2<f32>, layer: u32, depth: f32) -> f32 {
     let inv_size = 1.0 / size;
     let base = floor(st + 0.5);
     let s = st.x + 0.5 - base.x;
@@ -72,10 +91,10 @@ fn shadow_tent(st: vec2<f32>, size: vec2<f32>, layer: u32, depth: f32) -> f32 {
     let vw1 = 1.0 + 2.0 * t;
     let v0 = (2.0 - t) / vw0 - 1.0;
     let v1 = t / vw1 + 1.0;
-    var sum = uw0 * vw0 * shadow_tap(corner + vec2<f32>(u0, v0), inv_size, layer, depth);
-    sum += uw1 * vw0 * shadow_tap(corner + vec2<f32>(u1, v0), inv_size, layer, depth);
-    sum += uw0 * vw1 * shadow_tap(corner + vec2<f32>(u0, v1), inv_size, layer, depth);
-    sum += uw1 * vw1 * shadow_tap(corner + vec2<f32>(u1, v1), inv_size, layer, depth);
+    var sum = uw0 * vw0 * shadow_tap(maps, corner + vec2<f32>(u0, v0), inv_size, layer, depth);
+    sum += uw1 * vw0 * shadow_tap(maps, corner + vec2<f32>(u1, v0), inv_size, layer, depth);
+    sum += uw0 * vw1 * shadow_tap(maps, corner + vec2<f32>(u0, v1), inv_size, layer, depth);
+    sum += uw1 * vw1 * shadow_tap(maps, corner + vec2<f32>(u1, v1), inv_size, layer, depth);
     return sum / 16.0;
 }
 
@@ -106,7 +125,7 @@ fn cascade_visibility(i: u32, p: vec3<f32>, n: vec3<f32>, ndl: f32) -> f32 {
     if i > 0u && i + 1u >= shadow.count {
         return textureSampleCompareLevel(shadow_maps, shadow_sampler, uv, layer, q.z - bias);
     }
-    return shadow_tent(uv * size, size, layer, q.z - bias);
+    return shadow_tent(shadow_maps, uv * size, size, layer, q.z - bias);
 }
 
 // Visibility of the shadow light at camera relative `p` on a surface of unit normal `n`,
@@ -146,4 +165,39 @@ fn cascade_sun_visibility(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
         i += 1u;
     }
     return mix(1.0, total + weight, shadow.fade);
+}
+
+// Offset along the normal in texels for a surface seen edge on by the light. The tent reaches 1.5
+// texels to each side, 2.1 across the corner; the offset lifts the receiver over its own plane by
+// as much at every slope, and moves it nowhere near the thickness of a hull wall.
+const SHIP_SHADOW_OFFSET_TEXELS: f32 = 2.2;
+// Two steps of the 16 bit depth.
+const SHIP_SHADOW_BIAS: f32 = 2.0 / 65535.0;
+// Diameters of the ship behind it over which its shadow fades out: the sun's disc, 1 / 107 rad
+// wide, is no longer covered beyond.
+const SHIP_SHADOW_REACH: f32 = 107.0;
+
+// Visibility of the shadow light at camera relative `p` on a surface of unit normal `n` behind
+// the ships: 1 lit, 0 in shadow. A receiver behind a ship's sphere still reads its map, so a low
+// sun throws the shadow far over the ground. One lookup site in a loop, as in
+// `cascade_sun_visibility`.
+fn ship_sun_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let ndl = dot(n, ship_shadow.light.xyz);
+    // No direct light reaches a surface turned from it, so its lookup is skipped.
+    if ndl <= 0.0 {
+        return 1.0;
+    }
+    let count = min(u32(ship_shadow.light.w), 2u);
+    var visibility = 1.0;
+    for (var i = 0u; i < count; i++) {
+        let offset = SHIP_SHADOW_OFFSET_TEXELS * ship_shadow.texel_m[i] * sqrt(max(1.0 - ndl * ndl, 0.0));
+        let q = ship_shadow.view_proj[i] * vec4<f32>(p + offset * n, 1.0);
+        if max(abs(q.x), abs(q.y)) < 1.0 {
+            let size = vec2<f32>(textureDimensions(ship_shadow_maps));
+            let st = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5) * size;
+            let lit = shadow_tent(ship_shadow_maps, st, size, i, clamp(q.z - SHIP_SHADOW_BIAS, 0.0, 1.0));
+            visibility *= mix(lit, 1.0, clamp((q.z - 1.0) / SHIP_SHADOW_REACH, 0.0, 1.0));
+        }
+    }
+    return visibility;
 }

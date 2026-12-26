@@ -15,7 +15,7 @@
 //! map, 3 AO, 4 water uniform, 5 river depth, 6 water level map, 7 its sampler, 8 wave pattern,
 //! 9 its sampler, 10 star buckets, 11 shadow uniform; M4.6 adds 12 the river attribute target
 //! and 14 the river look palette (13 is the wave pattern pipeline's storage view of the same
-//! module). Eighteen sampled textures reach the fragment stage with the half resolution target
+//! module), M5 16 the ship shadow maps and 17 their uniform (D85). Nineteen sampled textures reach the fragment stage with the half resolution target
 //! at group 2 binding 7 and the river attributes (M4.6), over the default limit of 16
 //! ([`crate::SAMPLED_TEXTURES_PER_STAGE`] is requested).
 //!
@@ -29,6 +29,7 @@ use crate::ao::{AO_SAMPLE_WGSL, AoPass};
 use crate::atmosphere::{ATMOSPHERE_WGSL, AtmospherePass, sampled_entry};
 use crate::clouds::CloudPattern;
 use crate::shadow::{SHADOW_SAMPLE_WGSL, ShadowPass, ShadowUniform};
+use crate::ship::{ShipPass, ShipShadowUniform};
 use crate::stars::{NIGHT_WGSL, StarBuffer};
 use crate::timing::GpuTimer;
 use crate::water::{WATER_WGSL, WaterPass, WaterUniform};
@@ -96,17 +97,19 @@ pub(crate) struct LightResources<'a> {
     pub ao: &'a AoPass,
     pub water: &'a WaterPass,
     pub stars: &'a StarBuffer,
+    pub ship: &'a ShipPass,
 }
 
 impl LightResources<'_> {
     /// Changes whenever a resource of group 3 is replaced.
-    fn key(&self, targets: &FrameTargets) -> [u64; 5] {
+    fn key(&self, targets: &FrameTargets) -> [u64; 6] {
         [
             targets.generation,
             self.shadow.generation(),
             self.ao.generation(),
             self.water.level_generation(),
             self.stars.generation(),
+            self.ship.generation(),
         ]
     }
 }
@@ -216,14 +219,18 @@ pub(crate) fn ambient_bytes(size: (u32, u32)) -> usize {
 /// The pipelines of the lighting module: the full resolution pass with every term per
 /// pixel, the same pass reading the half resolution terms, the half resolution pass, the half resolution clouds and their
 /// blending over the first two. All but the last come without fog and overcast and with them
-/// (`WEATHER` in `atmosphere.wgsl`).
+/// (`WEATHER` in `atmosphere.wgsl`), and the first three without ships and with them (`SHIPS` in
+/// `shadow_sample.wgsl`): the places of [`Variants`].
 pub(crate) struct LightingPipelines {
-    full: [wgpu::RenderPipeline; 2],
-    split: [wgpu::RenderPipeline; 2],
-    ambient: [wgpu::RenderPipeline; 2],
+    full: Variants,
+    split: Variants,
+    ambient: Variants,
     clouds_half: [wgpu::RenderPipeline; 2],
     clouds: wgpu::RenderPipeline,
 }
+
+/// A pipeline by weather, then by ships.
+type Variants = [[wgpu::RenderPipeline; 2]; 2];
 
 struct AmbientTarget {
     generation: u64,
@@ -319,6 +326,9 @@ pub(crate) struct LightingPass {
     weather: bool,
     /// Set by `--full-res-lighting`: the configuration can no longer turn the half resolution on.
     forbidden: bool,
+    /// Picks the pipelines with or without `SHIPS` whatever the frame holds.
+    #[cfg(test)]
+    pub(crate) with_ships: Option<bool>,
     /// The half resolution target of [`AMBIENT_LAYERS`] layers, with the targets generation it
     /// was built for.
     ambient: Option<AmbientTarget>,
@@ -335,7 +345,7 @@ pub(crate) struct LightingPass {
     /// Group 2, with the targets generation it was built for.
     inputs: Option<(u64, wgpu::BindGroup)>,
     /// Group 3, with the key of [`LightResources`] it was built for.
-    lights: Option<([u64; 5], wgpu::BindGroup)>,
+    lights: Option<([u64; 6], wgpu::BindGroup)>,
 }
 
 impl LightingPass {
@@ -409,6 +419,12 @@ impl LightingPass {
                         min_binding_size: None,
                     },
                 ),
+                entry(
+                    16,
+                    S::FRAGMENT,
+                    texture(wgpu::TextureSampleType::Depth, D::D2Array),
+                ),
+                entry(17, S::FRAGMENT, uniform(size_of::<ShipShadowUniform>())),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -458,6 +474,8 @@ impl LightingPass {
             weather: false,
             cloud_target: None,
             forbidden: false,
+            #[cfg(test)]
+            with_ships: None,
             ambient: None,
             ambient_dummy,
             cloud_dummy,
@@ -548,6 +566,10 @@ impl LightingPass {
         timer: &mut GpuTimer,
     ) {
         profiling::scope!("lighting pass");
+        #[cfg(test)]
+        let ships = self.with_ships.unwrap_or(resources.ship.active());
+        #[cfg(not(test))]
+        let ships = resources.ship.active();
         let view = |binding, view| wgpu::BindGroupEntry {
             binding,
             resource: wgpu::BindingResource::TextureView(view),
@@ -646,6 +668,8 @@ impl LightingPass {
                     view(12, &targets.river_attributes),
                     buffer(14, water.palette),
                     buffer(15, water.coverage),
+                    view(16, resources.ship.maps()),
+                    buffer(17, resources.ship.shadow_uniform()),
                 ],
             });
             self.lights = Some((key, group));
@@ -653,6 +677,7 @@ impl LightingPass {
         let (Some((_, inputs)), Some((_, lights))) = (&self.inputs, &self.lights) else {
             return;
         };
+        let (weather, ships) = (usize::from(self.weather), usize::from(ships));
         if let (true, Some(ambient), Some((_, inputs_ambient))) =
             (self.half_res, &self.ambient, &self.inputs_ambient)
         {
@@ -675,7 +700,7 @@ impl LightingPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipelines.ambient[usize::from(self.weather)]);
+            pass.set_pipeline(&self.pipelines.ambient[weather][ships]);
             pass.set_bind_group(0, atmosphere.shared_full(parity), &[]);
             pass.set_bind_group(2, inputs_ambient, &[]);
             pass.set_bind_group(3, lights, &[]);
@@ -700,7 +725,7 @@ impl LightingPass {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipelines.clouds_half[usize::from(self.weather)]);
+            pass.set_pipeline(&self.pipelines.clouds_half[weather]);
             pass.set_bind_group(0, atmosphere.shared_full(parity), &[]);
             pass.set_bind_group(2, inputs_half, &[]);
             pass.set_bind_group(3, lights, &[]);
@@ -724,9 +749,9 @@ impl LightingPass {
         });
         let split = self.half_res && self.ambient.is_some();
         pass.set_pipeline(if split {
-            &self.pipelines.split[usize::from(self.weather)]
+            &self.pipelines.split[weather][ships]
         } else {
-            &self.pipelines.full[usize::from(self.weather)]
+            &self.pipelines.full[weather][ships]
         });
         pass.set_bind_group(0, atmosphere.shared_full(parity), &[]);
         pass.set_bind_group(2, inputs, &[]);
@@ -760,10 +785,12 @@ fn build(
                 fragment: &str,
                 split: bool,
                 weather: bool,
+                ships: bool,
                 targets: &[Option<wgpu::ColorTargetState>]| {
         let constants = [
             ("SPLIT_LIGHTING", f64::from(u8::from(split))),
             ("WEATHER", f64::from(u8::from(weather))),
+            ("SHIPS", f64::from(u8::from(ships))),
         ];
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
@@ -802,24 +829,37 @@ fn build(
         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         write_mask: wgpu::ColorWrites::ALL,
     });
+    let variants = |make: &dyn Fn(bool, bool) -> wgpu::RenderPipeline| {
+        [false, true].map(|weather| [false, true].map(|ships| make(weather, ships)))
+    };
     let pipelines = LightingPipelines {
-        full: [false, true]
-            .map(|weather| make("lighting", "fs_main", false, weather, &[target(HDR_FORMAT)])),
-        split: [false, true].map(|weather| {
+        full: variants(&|weather, ships| {
+            make(
+                "lighting",
+                "fs_main",
+                false,
+                weather,
+                ships,
+                &[target(HDR_FORMAT)],
+            )
+        }),
+        split: variants(&|weather, ships| {
             make(
                 "lighting (half resolution terms)",
                 "fs_main",
                 true,
                 weather,
+                ships,
                 &[target(HDR_FORMAT)],
             )
         }),
-        ambient: [false, true].map(|weather| {
+        ambient: variants(&|weather, ships| {
             make(
                 "lighting ambient",
                 "fs_ambient",
                 false,
                 weather,
+                ships,
                 &std::array::from_fn::<_, { AMBIENT_LAYERS as usize }, _>(|_| {
                     target(AMBIENT_FORMAT)
                 }),
@@ -831,10 +871,18 @@ fn build(
                 "fs_clouds_half",
                 false,
                 weather,
+                false,
                 &[target(AMBIENT_FORMAT)],
             )
         }),
-        clouds: make("clouds over the image", "fs_clouds", false, true, &[over]),
+        clouds: make(
+            "clouds over the image",
+            "fs_clouds",
+            false,
+            true,
+            false,
+            &[over],
+        ),
     };
     match pollster::block_on(scope.pop()) {
         None => Ok(pipelines),

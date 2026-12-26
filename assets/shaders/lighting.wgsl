@@ -26,7 +26,8 @@
 // Group 3 (frozen at the M4 interface commit): 0 shadow array, 1 its comparison sampler, 2 far
 // shadow map, 3 AO, 4 water uniform, 5 river depth, 6 water level map, 7 its sampler, 8 wave
 // pattern, 9 its sampler, 10 star buckets, 11 shadow uniform; M4.6 adds 12 the river attribute
-// target and 14 the river look palette (water.wgsl).
+// target and 14 the river look palette (water.wgsl), M5 16 the ships' shadow maps and 17 their
+// uniform (shadow_sample.wgsl).
 
 @group(2) @binding(0) var irradiance_lut: texture_2d<f32>;
 @group(2) @binding(1) var sky_view_lut: texture_2d<f32>;
@@ -184,7 +185,24 @@ struct SurfaceMaterial {
     // Whether the GGX lobe applies. Terrain under water reflects the water, not the sky or the
     // sun, and is seen through it, so it is shaded diffuse only, as is the ground fallback.
     glossy: bool,
+    // Share of the night floor that reaches the surface: 1 but inside a ship.
+    night: f32,
 };
+
+// The cavity and the side of a surface from the w of the G-buffer's normal.
+struct Side {
+    cavity: f32,
+    // A face inside a room of a ship (D84), stored as its cavity plus 2: no water reaches it, and
+    // the night floor only as far as it sees the outside.
+    inside: bool,
+};
+
+fn side_of(w: f32) -> Side {
+    var out: Side;
+    out.inside = SHIPS && w >= 1.5;
+    out.cavity = select(w, w - 2.0, out.inside);
+    return out;
+}
 
 // Unit normal of the G-buffer's `stored` at `p` relative to the planet centre: the local up where
 // none is stored. Next to pixels a dither discards, the Radeon 860M (RADV) loses the write of the
@@ -465,7 +483,7 @@ fn surface_radiance(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, m: SurfaceMaterial
         radiance += env * (env_brdf(F0_DIELECTRIC, m.roughness, n_v) * specular_occlusion(n_v, occlusion, m.roughness));
     }
 
-    return radiance + m.albedo * atmosphere_frame.night_radiance.rgb * hemisphere;
+    return radiance + m.albedo * atmosphere_frame.night_radiance.rgb * hemisphere * m.night;
 }
 
 // The terms of `surface_radiance` that vary slowly over the screen, split out for the half
@@ -755,7 +773,7 @@ fn fs_ambient(in: VertexOut) -> AmbientOut {
     let normal = surface_normal(packed.xyz, cam.camera_raw + pos);
     let ao_last = vec2<i32>(textureDimensions(ao_tex)) - 1;
     let ao = textureLoad(ao_tex, min(texel, ao_last), 0).x;
-    let low = low_frequency(uv, pos, distance, dir, normal, albedo.a, packed.w, ao, sky, cam);
+    let low = low_frequency(uv, pos, distance, dir, normal, albedo.a, side_of(packed.w).cavity, ao, sky, cam);
     let pre = exposure.pre;
     out.layer0 = vec4<f32>(low.ambient.diffuse / relief_weight(normal, cam.camera_raw + pos) * pre, min(distance, AMBIENT_MAX_DISTANCE_M));
     // Inside the atmosphere the froxels' transmittance is grey; the mean stands for it.
@@ -909,13 +927,18 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     // The water (D33, D42): where the pixel lies under it, and whether the camera does. Every
-    // term is skipped with the water off (`water.view.z`, `--no-water`), which measures its share.
+    // term is skipped with the water off (`water.view.z`, `--no-water`), which measures its share,
+    // and for a face inside a ship, whose rooms stay dry below the level.
+    var dry = water.view.z <= 0.5;
+    if SHIPS && depth > 0.0 {
+        dry = dry || side_of(textureLoad(normal_tex, coord, 0).w).inside;
+    }
     var hit = no_water();
     var under = false;
     var b = 0.0;
     var t_ground = FAR;
     var h_ground = 0.0;
-    if water.view.z > 0.5 {
+    if !dry {
         b = dot(camera_raw, ray);
         // Distance along the ray of a reverse-Z depth (vx_core::Projection: depth = near / view z).
         let depth_scale = water.forward.w / dot(water.forward.xyz, ray);
@@ -957,6 +980,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             ground.roughness = 1.0;
             ground.cavity = 0.0;
             ground.glossy = false;
+            ground.night = 1.0;
             colour = surface_radiance(p, normalize(p), -ray, ground, 1.0, 1.0, sky);
         } else {
             let albedo = textureLoad(albedo_tex, coord, 0);
@@ -965,11 +989,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             var m: SurfaceMaterial;
             m.albedo = albedo.rgb;
             m.roughness = albedo.a;
-            m.cavity = packed.w;
+            let side = side_of(packed.w);
+            m.cavity = side.cavity;
+            m.night = select(1.0, 1.0 - side.cavity, side.inside);
             // Under a river the bed is wet ground (continuous with the wet bank where the surface
             // thins out at the shore) and keeps its gloss, which the water's transmission scales.
             m.glossy = !under && (!wet || hit.river);
-            if water.view.z > 0.5 {
+            if !dry {
                 let w = select(wetness(h_ground, hit.ground, wet_band_of(hit)), 1.0, hit.river) * water_fade(hit);
                 m.albedo *= mix(1.0, WET_ALBEDO, w);
                 m.roughness = mix(m.roughness, WET_ROUGHNESS, w);
@@ -989,7 +1015,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
                 colour = surface_direct(p, normal, -dir, m, sun_vis)
                     + m.albedo / PI * (1.0 - m.cavity) * diffuse
                     + select(vec3<f32>(0.0), specular, m.glossy)
-                    + m.albedo * atmosphere_frame.night_radiance.rgb * hemisphere;
+                    + m.albedo * atmosphere_frame.night_radiance.rgb * hemisphere * m.night;
             } else {
                 sun_vis *= through_clouds(pos);
                 let ao = ao_at(coord, distance, normal);

@@ -93,6 +93,8 @@ const MAX_DRAWS: usize = 1024;
 const GROUND_LAYER: u8 = 3;
 /// Frames between readbacks of the main view's draw arguments.
 const READBACK_EVERY: u64 = 8;
+/// Boxes the ships keep clear of plants (D91), [`crate::ShipDraw::clear_of_plants`] of each.
+const MAX_CLEAR_BOXES: usize = 2 * crate::MAX_SHIPS;
 const WORKGROUP: u32 = 64;
 
 /// One level of detail of a model: corners and counter clockwise triangles, mesh local.
@@ -418,6 +420,10 @@ struct CullParams {
     draw_count: u32,
     batch_count: u32,
     counter_stride: u32,
+    clear_count: u32,
+    pad: [u32; 3],
+    /// Rows from camera relative metres into each box (D91).
+    clear: [[[f32; 4]; 3]; MAX_CLEAR_BOXES],
 }
 
 /// Matches `struct View` in `vegetation_cull.wgsl`; the views are a uniform array of
@@ -1397,6 +1403,7 @@ impl VegetationPass {
         );
         queue.write_buffer(&self.views, 0, bytemuck::cast_slice(&views));
         let (band_from, band_to) = (p.impostor_from_m, p.impostor_to_m.max(p.impostor_from_m));
+        let (clear, clear_count) = clear_boxes(frame.ships);
         let params = CullParams {
             range_m: range,
             lod: [
@@ -1411,6 +1418,9 @@ impl VegetationPass {
             draw_count,
             batch_count: self.batches.len() as u32,
             counter_stride: (MAX_VIEWS * MAX_DRAWS) as u32,
+            clear_count,
+            pad: [0; 3],
+            clear,
         };
         queue.write_buffer(&self.cull_params, 0, bytemuck::bytes_of(&params));
         let uniform = DrawUniform {
@@ -1747,6 +1757,27 @@ fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
         binding,
         resource: buffer.as_entire_binding(),
     }
+}
+
+/// The rows into every box of `ships` and their number; a box without a size keeps nothing clear.
+fn clear_boxes(ships: &[crate::ShipDraw]) -> ([[[f32; 4]; 3]; MAX_CLEAR_BOXES], u32) {
+    let mut rows = [[[0.0; 4]; 3]; MAX_CLEAR_BOXES];
+    let mut count = 0;
+    for ship in ships.iter().take(crate::MAX_SHIPS) {
+        for (centre, half) in ship.clear_of_plants {
+            if half.min_element() <= 0.0 {
+                continue;
+            }
+            let middle = ship.offset_m + ship.rotation * centre;
+            let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| ship.rotation * a);
+            for (row, (axis, half)) in rows[count].iter_mut().zip(axes.iter().zip(half.to_array()))
+            {
+                *row = (*axis / half).extend(-axis.dot(middle) / half).to_array();
+            }
+            count += 1;
+        }
+    }
+    (rows, count as u32)
 }
 
 fn build_cull(

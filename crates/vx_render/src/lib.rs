@@ -28,11 +28,13 @@
 //!
 //! Frame order, as `FramePasses::encode` records it: the shadow cascades (one compute pass culls
 //! and compacts every cascade layer of the frame, each into its own region of the compacted
-//! index buffer, then one depth pass per layer); the main view's cull and compaction, after the
-//! cascades because its region spans the whole buffer they drew from (D37); the terrain
-//! G-buffer; river depth; the AO prefilter, main and denoise passes; the far shadow (encodes
+//! index buffer, then one depth pass per layer); the shadow maps of the ships (D85); the main
+//! view's cull and compaction, after the
+//! cascades because its region spans the whole buffer they drew from (D37); the G-buffer of the
+//! plants, the ships and the terrain; river depth; the AO prefilter, main and denoise passes; the far shadow (encodes
 //! nothing until D38); the atmosphere LUTs; the sky SH; the water's wave pattern (only when
-//! stale); lighting with the water; bloom; exposure; tonemap; the upscale (below a render scale
+//! stale); lighting with the water; the instruments and the ships' own light, glass and screens
+//! (D84, D90); bloom; exposure; tonemap; the upscale (below a render scale
 //! of 1); egui. Each pass is timed with
 //! timestamp queries at its boundaries when the adapter has them ([`GpuTimings`], with the
 //! budget groups of D46); [`GpuMemory`] counts every GPU resource by budgeted group.
@@ -89,7 +91,9 @@ pub use shadow::{
     CascadeRender, ElevationMap, RenderPart, SHADOW_FORMAT, ShadowCascade, ShadowLayer,
     ShadowLight, ShadowMaps, ShadowView,
 };
-pub use ship::{MAX_SHIP_SHADOWS, MAX_SHIPS, PieceDraw, ShipDraw, ShipHandle};
+pub use ship::{
+    MAX_SHIP_SHADOWS, MAX_SHIPS, PANEL_SIZE, PieceDraw, ShipDraw, ShipHandle, ShipStats,
+};
 pub use stars::{NightView, PreparedStarCatalogue, StarRecord};
 pub use surface_map::{
     SURFACE_MAP_FROM_FOOTPRINT_M, SURFACE_MAP_FULL_FOOTPRINT_M, SurfaceMap, SurfaceMapFormat,
@@ -498,12 +502,20 @@ impl GpuTimings {
     /// terrain and the cascade passes, so their share of [`Budgets::VEGETATION_MS`] is measured
     /// by the `--no-vegetation` A/B.
     pub const VEGETATION_PASSES: [&'static str; 1] = ["vegetation cull"];
+    /// Names of the ships' shadow passes (D85), one per map.
+    pub const SHIP_SHADOW_PASSES: [&'static str; 2] = ["ship shadow 0", "ship shadow 1"];
+    /// Names of the passes of the ships' own light (D84): the instruments, and the lamps, glows,
+    /// glass and screens. With [`GpuTimings::SHIP_SHADOW_PASSES`] the timed part of
+    /// [`Budgets::SHIP_GPU_MS`]; the draws in the terrain pass and the shadow lookup in the
+    /// lighting are measured by the `--no-ships` A/B.
+    pub const SHIP_LIGHT_PASSES: [&'static str; 2] = ["ship panel", "ship light"];
     /// Names of the passes whose cost does not follow the scene's pixel count (M4.7): the
     /// shadow cascades and their culls, the main view's cull, the vegetation cull, the atmosphere
-    /// LUTs and the sky SH (fixed sizes), the exposure (reads the histogram), the upscale and
+    /// LUTs and the sky SH (fixed sizes), the ships' shadow maps and instruments, the exposure
+    /// (reads the histogram), the upscale and
     /// egui (the window's size). Dynamic resolution scales the rest
     /// ([`GpuTimings::scene_scaled_ms`]).
-    pub const FIXED_PASSES: [&'static str; 17] = [
+    pub const FIXED_PASSES: [&'static str; 20] = [
         "shadow 0",
         "shadow 1",
         "shadow 2",
@@ -518,6 +530,9 @@ impl GpuTimings {
         "sky view lut (second light)",
         "aerial perspective lut (second light)",
         "sky sh",
+        "ship shadow 0",
+        "ship shadow 1",
+        "ship panel",
         "exposure",
         "upscale",
         "egui",
@@ -576,6 +591,16 @@ impl GpuTimings {
     /// GPU time of the vegetation's instance cull, part of the vegetation budget.
     pub fn vegetation_cull_ms(&self) -> f64 {
         self.sum_of(&Self::VEGETATION_PASSES)
+    }
+
+    /// GPU time of the ships' shadow maps, part of [`Budgets::SHIP_GPU_MS`].
+    pub fn ship_shadow_ms(&self) -> f64 {
+        self.sum_of(&Self::SHIP_SHADOW_PASSES)
+    }
+
+    /// GPU time of the ships' own light and the instruments, part of [`Budgets::SHIP_GPU_MS`].
+    pub fn ship_light_ms(&self) -> f64 {
+        self.sum_of(&Self::SHIP_LIGHT_PASSES)
     }
 
     /// GPU time of sky and post, the roadmap's M4 exit against [`Budgets::SKY_AND_POST_MS`]:
@@ -725,6 +750,10 @@ pub struct GpuMemory {
     /// The planet surface map's levels (M4.8 A), against [`Budgets::GPU_SURFACE_MAP_BYTES`]; not
     /// a frame resource. 0 until a map is set.
     pub surface_map_bytes: usize,
+    /// The ships: meshes with their light maps, the shadow maps from the first ship on and the
+    /// instrument texture from the first instruments on, against [`Budgets::GPU_SHIP_BYTES`]; not
+    /// a frame resource.
+    pub ship_bytes: usize,
 }
 
 impl GpuMemory {
@@ -776,7 +805,7 @@ pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// pipelines for `atmosphere.wgsl`); `terrain.wgsl` rebuilds the terrain's and the shadow
 /// cascades', which copy its vertex section; every other file rebuilds the pipelines of its own
 /// pass.
-pub const SHADER_FILES: [&str; 19] = [
+pub const SHADER_FILES: [&str; 20] = [
     "terrain.wgsl",
     "terrain_cull.wgsl",
     "atmosphere.wgsl",
@@ -795,6 +824,7 @@ pub const SHADER_FILES: [&str; 19] = [
     "vegetation.wgsl",
     "vegetation_cull.wgsl",
     "impostor.wgsl",
+    "ship.wgsl",
     "upscale.wgsl",
 ];
 /// Depth clear value for reverse-Z: 0.0 is infinitely far.
@@ -833,6 +863,9 @@ pub enum RenderError {
         /// Bytes of the largest storage binding the adapter allows.
         supported: u64,
     },
+    #[error("the ship mesh cannot be drawn: {0}")]
+    /// A ship mesh with nothing in it, or whose parts contradict each other.
+    ShipMesh(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1407,6 +1440,7 @@ impl Renderer {
                 memory.vegetation_bytes,
                 Budgets::GPU_VEGETATION_BYTES,
             ),
+            ("ship", memory.ship_bytes, Budgets::GPU_SHIP_BYTES),
         ] {
             if bytes > budget {
                 tracing::warn!(
@@ -1561,6 +1595,24 @@ impl Renderer {
         self.passes.river.free_mesh(handle);
     }
 
+    /// Uploads a ship's mesh with its light map (D76, D77) and returns its handle. The copy runs on
+    /// the calling thread, up to 20 MB for the largest light map. Fails without side effects.
+    pub fn upload_ship(&mut self, mesh: &vx_core::ShipMesh) -> Result<ShipHandle, RenderError> {
+        let handle = self.passes.ship.upload(&self.device, &self.queue, mesh)?;
+        self.warn_if_over_budget("a ship upload");
+        Ok(handle)
+    }
+
+    /// Releases a ship's mesh; a later [`ShipDraw`] of the handle draws nothing.
+    pub fn free_ship(&mut self, handle: ShipHandle) {
+        self.passes.ship.free(handle);
+    }
+
+    /// The ships of the last frame: drawn, culled and their ranges.
+    pub fn ship_stats(&self) -> ShipStats {
+        self.passes.ship.stats()
+    }
+
     /// River pool occupancy and the meshes drawn by the last river depth pass.
     pub fn river_stats(&self) -> RiverStats {
         self.passes.river.stats()
@@ -1617,6 +1669,11 @@ impl Renderer {
                 }
             }
         }
+        if let Some(ui) = &mut frame.panel {
+            self.passes
+                .ship
+                .update_panel_textures(&self.device, &self.queue, ui);
+        }
         if std::mem::take(&mut self.reconfigure) {
             self.surface.configure(&self.device, &self.config);
         }
@@ -1631,6 +1688,9 @@ impl Renderer {
             for id in ui.textures_delta.free.drain() {
                 self.egui.free_texture(&id);
             }
+        }
+        if let Some(ui) = &mut frame.panel {
+            self.passes.ship.free_panel_textures(ui);
         }
         FrameResult { status, acquire_ms }
     }
@@ -1738,8 +1798,13 @@ impl Renderer {
 
         {
             profiling::scope!("submit and present");
-            self.queue
-                .submit(extra_buffers.into_iter().chain([encoder.finish()]));
+            let panel_buffers = std::mem::take(&mut self.passes.panel_commands);
+            self.queue.submit(
+                panel_buffers
+                    .into_iter()
+                    .chain(extra_buffers)
+                    .chain([encoder.finish()]),
+            );
             self.capture.after_submit();
             self.passes.terrain.after_submit();
             self.passes.vegetation.after_submit();
@@ -1767,6 +1832,9 @@ pub(crate) struct FramePasses {
     stars: stars::StarBuffer,
     post: post::PostPass,
     vegetation: vegetation::VegetationPass,
+    ship: ship::ShipPass,
+    /// Command buffers of the instruments' egui callbacks, to submit before the frame's.
+    panel_commands: Vec<wgpu::CommandBuffer>,
     /// The render scale's upscale into the surface (M4.7); idle at a scale of 1.
     upscale: upscale::UpscalePass,
     timer: timing::GpuTimer,
@@ -1806,6 +1874,8 @@ impl FramePasses {
             stars: stars::StarBuffer::new(device),
             post,
             vegetation,
+            ship: ship::ShipPass::new(device),
+            panel_commands: Vec::new(),
             upscale: upscale::UpscalePass::new(device, scene_format),
             timer: timing::GpuTimer::new(device, queue),
             air: AirView::default(),
@@ -1852,6 +1922,7 @@ impl FramePasses {
             cull_bytes: self.terrain.cull_bytes(),
             vegetation_bytes: self.vegetation.bytes(),
             surface_map_bytes: self.terrain.surface_map_bytes(),
+            ship_bytes: self.ship.bytes(),
         }
     }
 
@@ -1882,6 +1953,7 @@ impl FramePasses {
                 self.vegetation
                     .reload_impostor(device, source, self.shadow.pass_layout())
             }
+            "ship.wgsl" => self.ship.reload(device, source),
             "river.wgsl" => self.river.reload(device, source),
             "tonemap.wgsl" => self.post.reload(device, source),
             "upscale.wgsl" => self.upscale.reload(device, source),
@@ -1946,6 +2018,13 @@ impl FramePasses {
             self.shadow.pass_layout(),
             &shadow_draws,
         );
+        self.ship.prepare_frame(
+            device,
+            queue,
+            frame,
+            &self.air,
+            self.terrain.frame_uniform(),
+        );
         self.ao.prepare_frame(queue, frame, (width, height));
         self.post.prepare_frame(queue, frame);
 
@@ -1960,6 +2039,8 @@ impl FramePasses {
             &self.vegetation,
             &mut self.timer,
         );
+
+        self.ship.encode_shadows(encoder, &mut self.timer);
 
         // The cull pass opens its own untimed compute passes; it is timed from a marker pass to
         // the start of the terrain pass, which depends on its indirect arguments.
@@ -2002,6 +2083,7 @@ impl FramePasses {
                 multiview_mask: None,
             });
             self.vegetation.draw_main(&mut pass);
+            self.ship.draw_gbuffer(&mut pass);
             self.terrain.draw(&mut pass);
         }
         self.terrain.encode_readback(encoder);
@@ -2028,11 +2110,26 @@ impl FramePasses {
                 ao: &self.ao,
                 water: &self.water,
                 stars: &self.stars,
+                ship: &self.ship,
             },
             parity,
             &mut self.timer,
         );
         self.water.coverage.encode_readback(encoder, width, height);
+        if let Some(ui) = &frame.panel {
+            self.panel_commands =
+                self.ship
+                    .encode_panel(device, queue, encoder, ui, &mut self.timer);
+        }
+        self.ship.encode_light(
+            device,
+            encoder,
+            &self.targets,
+            self.post.exposure_buffers(),
+            self.atmosphere.sky_sh_buffer(),
+            parity,
+            &mut self.timer,
+        );
         self.post.encode_bloom(
             device,
             encoder,
@@ -2372,6 +2469,7 @@ mod tests {
             ("ao.wgsl", ao::AO_WGSL),
             ("bloom.wgsl", post::BLOOM_WGSL),
             ("exposure.wgsl", post::EXPOSURE_WGSL),
+            ("ship.wgsl", ship::SHIP_WGSL),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|e| panic!("{file} parses: {e}"));
@@ -2495,6 +2593,8 @@ mod tests {
             &GpuTimings::SKY_AND_LIGHTING_PASSES[..],
             &GpuTimings::POST_PASSES[..],
             &GpuTimings::UPSCALE_PASSES[..],
+            &GpuTimings::SHIP_SHADOW_PASSES[..],
+            &GpuTimings::SHIP_LIGHT_PASSES[..],
         ];
         for (name, _) in &t.passes {
             let n = groups.iter().filter(|g| g.contains(name)).count();
@@ -2534,6 +2634,7 @@ mod tests {
             cull_bytes: cull::CullPass::bytes() + terrain::table_bytes(cull::MAX_SLOTS),
             vegetation_bytes: 0,
             surface_map_bytes: 0,
+            ship_bytes: 0,
         }
     }
 
