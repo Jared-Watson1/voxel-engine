@@ -334,6 +334,8 @@ impl Ships {
             // The next step finds out whether its ground is there.
             ship.state.waits_for_ground = !ship.only_stands();
             ship.unpark();
+            // Asleep and far away it would not ask for its ground.
+            ship.disturbed = true;
             ship.before = pose;
             ship.moved = true;
         }

@@ -343,7 +343,9 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     }
 
     for (i, prompt) in d.prompts.iter().enumerate() {
-        let p = c + Vec2::Y * (46.0 + 32.0 * i as f32);
+        // In the seat over the panel, which it would hide.
+        let first = if d.flight.is_some() { -150.0 } else { 46.0 };
+        let p = c + Vec2::Y * (first + 32.0 * i as f32);
         let line = match prompt.key {
             Some(key) => format!("{key}   {}", prompt.text),
             None => prompt.text.clone(),
@@ -422,6 +424,12 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
             accent,
         );
     }
+    // The pilot's keys are a long line: over the ones in the corners.
+    let help_up = if d.flight.is_some() {
+        line_h + 6.0
+    } else {
+        0.0
+    };
     let help = if d.flight.is_some() {
         PILOT_HELP
     } else if d.aboard {
@@ -432,7 +440,7 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         "Click to capture the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
     };
     painter.text(
-        Pos2::new(c.x, screen.bottom() - MARGIN_PT),
+        Pos2::new(c.x, screen.bottom() - MARGIN_PT - help_up),
         Align2::CENTER_BOTTOM,
         help,
         small,

@@ -424,6 +424,9 @@ impl Script {
         ctx.view.hold_key(KeyCode::KeyD, steer && turn > 4.0);
         let ahead = !over && turn.abs() < 25.0 && !(stop && braking_m > away_m);
         ctx.view.hold_key(KeyCode::KeyW, ahead);
+        // Slower the way round is shorter.
+        let brake = !over && turn.abs() > 40.0 && seen.speed_m_s > 25.0;
+        ctx.view.hold_key(KeyCode::KeyS, brake);
         let there = if stop {
             self.lasts(over && seen.speed_m_s < 0.5, 1.0, dt_s)
         } else {

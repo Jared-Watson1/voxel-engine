@@ -292,7 +292,8 @@ fn the_height_over_the_ground_agrees_with_the_ground() {
     let across = up.cross(along);
     let mut cold_us: Vec<f64> = (0..1_000)
         .map(|i| {
-            let p = up * (r + 300.0) + across * (97.0 * f64::from(i) + 500.0);
+            let (sin, cos) = ((97.0 * f64::from(i) + 500.0) / r).sin_cos();
+            let p = (up * cos + across * sin) * (r + 300.0);
             let begin = Instant::now();
             assert!(terrain.above_ground_m(p).is_finite());
             begin.elapsed().as_secs_f64() * 1.0e6
