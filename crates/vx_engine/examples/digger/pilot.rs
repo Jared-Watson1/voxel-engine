@@ -8,7 +8,7 @@ use winit::keyboard::KeyCode;
 const ALONG_M: f64 = 200.0;
 const CLIMB_M: f64 = 30.0;
 /// Where the script lets go of the forward key: the ship runs out in about this much more.
-const BRAKE_FROM_M: f64 = 30.0;
+const BRAKE_FROM_M: f64 = 61.0;
 /// A flight that takes longer than this is given up.
 const LIMIT_S: f64 = 240.0;
 
@@ -198,10 +198,7 @@ mod tests {
         nose.x.atan2(-nose.z).to_degrees()
     }
 
-    /// Needs the flight computer (D78, D88), which is on another branch: run with `--ignored`
-    /// once it is merged.
     #[test]
-    #[ignore = "needs the flight computer"]
     fn the_script_flies_up_along_and_down() {
         let (mut physics, id) = on_the_ground();
         let mut script = Script::new();
@@ -238,10 +235,8 @@ mod tests {
         assert!(script.touchdown_m_s < 2.0, "{}", script.touchdown_m_s);
     }
 
-    /// The canted engines give the box authority about its up axis with no jets. Needs the
-    /// flight computer, like the script.
+    /// The canted engines give the box authority about its up axis with no jets.
     #[test]
-    #[ignore = "needs the flight computer"]
     fn the_box_turns_in_the_air_and_stays_level() {
         let (mut physics, id) = on_the_ground();
         let fly = |physics: &mut Physics, seconds: f64, set: &dyn Fn(&mut Controls)| {
