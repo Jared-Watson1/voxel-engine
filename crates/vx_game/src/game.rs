@@ -19,6 +19,7 @@ use crate::aboard::Hauler;
 use crate::args::{GameArgs, USAGE};
 use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
 use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
+use crate::script::Script;
 use crate::waypoints::Waypoints;
 
 /// Exposure change per key press in stops.
@@ -125,6 +126,8 @@ pub struct VoxelGame {
     /// `--landmark-list`: open the list of landmarks of each new world.
     landmark_list_at_start: bool,
     hauler: Hauler,
+    /// `--flight-test`.
+    script: Option<Script>,
 }
 
 impl Game for VoxelGame {
@@ -140,6 +143,10 @@ impl Game for VoxelGame {
         rest: &mut dyn Iterator<Item = String>,
     ) -> anyhow::Result<bool> {
         args.take_flag(flag, rest)
+    }
+
+    fn scripted(args: &GameArgs) -> bool {
+        args.flight_test
     }
 
     fn init(ctx: &mut Ctx, args: GameArgs) -> Self {
@@ -200,6 +207,9 @@ impl Game for VoxelGame {
         if ctx.shell.automated && !ctx.shell.settled {
             return;
         }
+        if let Some(script) = &mut self.script {
+            script.update(ctx, &mut self.hauler, dt_s);
+        }
         let (Some(scene), Some(discovery)) = (ctx.scene.as_deref(), &mut self.discovery) else {
             return;
         };
@@ -238,9 +248,9 @@ impl Game for VoxelGame {
     }
 
     fn bench_lines(&self) -> Vec<BenchLine> {
-        self.discovery
-            .iter()
-            .map(DiscoveryState::bench_line)
+        let discovery = self.discovery.iter().map(DiscoveryState::bench_line);
+        discovery
+            .chain(self.script.iter().map(Script::bench_line))
             .collect()
     }
 }
@@ -257,6 +267,7 @@ impl VoxelGame {
             show_hud: !args.no_hud,
             landmark_list_at_start: args.landmark_list,
             hauler: Hauler::new(args.ship),
+            script: args.flight_test.then(|| Script::new(args.flight_shots)),
         }
     }
 

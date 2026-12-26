@@ -96,6 +96,10 @@ impl Hauler {
         }
     }
 
+    pub fn ship(&self) -> Option<ShipId> {
+        self.id
+    }
+
     /// The first world gets the hauler; a rebuilt one keeps it where it is.
     pub fn scene_ready(&mut self, ctx: &mut Ctx) {
         let Some(scene) = ctx.scene.as_deref() else {

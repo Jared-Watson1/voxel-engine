@@ -6,6 +6,7 @@ mod args;
 mod discovery;
 mod game;
 mod hud;
+mod script;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "the game flies the ship from the next step on")

@@ -1,3 +1,7 @@
+use std::path::PathBuf;
+
+use anyhow::Context as _;
+
 use crate::aboard;
 
 /// The command line options that belong to this game rather than to the engine.
@@ -8,6 +12,10 @@ pub struct GameArgs {
     /// Open the list of sighted and found landmarks at the start (D70; L toggles it).
     pub landmark_list: bool,
     pub ship: aboard::Options,
+    /// Run the script of the first flight and report (`crate::script`).
+    pub flight_test: bool,
+    /// Pictures of its stages go into this folder.
+    pub flight_shots: Option<PathBuf>,
 }
 
 /// Every option of the engine and of the game, in one text.
@@ -62,6 +70,9 @@ OPTIONS:
                             (20 s unless --bench-seconds says otherwise), report in the BENCH line
     --river-walk            the walk test along the bank of the river nearest the start,
                             downstream (30 s unless --bench-seconds says otherwise)
+    --flight-test           walk aboard the hauler by script, through every room and into the seat,
+                            and report in the BENCH-FLIGHT line
+    --flight-shots <dir>    save a picture at each stage of --flight-test
     --edit-test             apply scripted brushes during the measurement
     --landmark-list         open the list of sighted and found landmarks (L toggles it)
     --brush-radius <voxels> brush radius at startup (default 3)
@@ -120,6 +131,11 @@ impl GameArgs {
         match flag {
             "--no-hud" => self.no_hud = true,
             "--landmark-list" => self.landmark_list = true,
+            "--flight-test" => self.flight_test = true,
+            "--flight-shots" => {
+                let dir = rest.next().context("--flight-shots needs a folder")?;
+                self.flight_shots = Some(PathBuf::from(dir));
+            }
             _ => return self.ship.take_flag(flag, rest),
         }
         Ok(true)
