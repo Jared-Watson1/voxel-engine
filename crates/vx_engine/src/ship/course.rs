@@ -43,7 +43,7 @@ pub enum Waits {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum CourseOver {
     Arrived,
-    /// The pilot took the ship, or something moved it.
+    /// The pilot took the ship, something moved it, or the world was replaced.
     TakenBack,
     /// The place does not take the ship, which hovers over it.
     CannotLand,
@@ -81,8 +81,9 @@ pub(super) struct Trip {
     engines: bool,
     computer: bool,
     gear_down: bool,
-    /// The keys held when the course was set count for nothing until they are let go.
-    keys_held: bool,
+    /// The axes as they were held when the course was set. Such a one counts for nothing until it
+    /// is let go or turned round, and is 0 here from then on.
+    held: [f64; 6],
 }
 
 impl Trip {
@@ -105,6 +106,18 @@ impl Trip {
         controls.gear_down = self.gear_down;
     }
 
+    /// Whether an axis takes the ship back.
+    fn is_steered(&mut self, axes: [f64; 6]) -> bool {
+        let mut steered = false;
+        for (held, axis) in self.held.iter_mut().zip(axes) {
+            if *held * axis <= 0.0 {
+                *held = 0.0;
+                steered |= axis != 0.0;
+            }
+        }
+        steered
+    }
+
     fn move_legs(&mut self, phase: Phase, height_m: f64) {
         let [out_below_m, in_above_m] = LANDING_LEGS_M;
         let lands = matches!(self.course, Course::Land { .. }) && phase >= Phase::Brake;
@@ -121,8 +134,8 @@ fn leads_to(course: &Course, docked: &Pose) -> bool {
         if pose.position_m.distance(docked.position_m) < CAPTURE_M)
 }
 
-fn is_steered(c: &Controls) -> bool {
-    [c.ahead, c.starboard, c.up, c.turn, c.pitch, c.roll] != [0.0; 6]
+fn axes_of(c: &Controls) -> [f64; 6] {
+    [c.ahead, c.starboard, c.up, c.turn, c.pitch, c.roll]
 }
 
 impl Ships {
@@ -131,16 +144,9 @@ impl Ships {
     ///
     /// First all doors shut, then a docked ship leaves its dock; one that is just being drawn in
     /// is let go as soon as it is there. A course to the dock the ship is at has arrived. An axis
-    /// of the controls that moves ends the course at any time.
+    /// of the controls that moves ends the course at any time, and so does a new world.
     pub fn set_course(&mut self, id: ShipId, course: Course) -> Result<(), Refusal> {
-        let ship = self.get(id).ok_or(Refusal::NoShip)?;
-        let body = ship.body.as_ref().ok_or(Refusal::NoShip)?;
-        if body.model.physics.handling.fast.is_none() {
-            return Err(Refusal::NoFastFlight);
-        }
-        if !self.has_planet {
-            return Err(Refusal::NoPlanet);
-        }
+        self.check_course(id)?;
         let is_there = (self.goal_of_dock(id)).is_some_and(|docked| leads_to(&course, &docked));
         if is_there {
             self.stop_course(id, CourseOver::Arrived);
@@ -160,7 +166,7 @@ impl Ships {
             engines: controls.engines,
             computer: controls.computer,
             gear_down: controls.gear_down,
-            keys_held: is_steered(controls),
+            held: axes_of(controls),
         });
         ship.course_over = None;
         for door in 0..ship.doors.len() {
@@ -171,6 +177,20 @@ impl Ships {
             if !is_at_dock {
                 self.set_door(id, door, false);
             }
+        }
+        Ok(())
+    }
+
+    /// What speaks against a course before the ship leaves. The one it may be on goes on then, so
+    /// everything that can be known belongs here.
+    fn check_course(&self, id: ShipId) -> Result<(), Refusal> {
+        let ship = self.get(id).ok_or(Refusal::NoShip)?;
+        let body = ship.body.as_ref().ok_or(Refusal::NoShip)?;
+        if body.model.physics.handling.fast.is_none() {
+            return Err(Refusal::NoFastFlight);
+        }
+        if !self.has_planet {
+            return Err(Refusal::NoPlanet);
         }
         Ok(())
     }
@@ -200,6 +220,14 @@ impl Ships {
     /// courses that were flown.
     pub fn course_over(&self, id: ShipId) -> Option<CourseOver> {
         self.get(id)?.course_over
+    }
+
+    /// Ends every course: their planet is gone.
+    pub(super) fn end_courses(&mut self) {
+        let ids: Vec<ShipId> = self.ships.iter().map(|s| s.id).collect();
+        for id in ids {
+            self.end_course(id);
+        }
     }
 
     pub(super) fn stop_course(&mut self, id: ShipId, over: CourseOver) {
@@ -234,10 +262,9 @@ impl Ships {
 
     fn lead(&mut self, id: ShipId, dt_s: f64, terrain: &Terrain) {
         let Some(ship) = self.get_mut(id) else { return };
-        let steered = is_steered(&ship.controls);
+        let axes = axes_of(&ship.controls);
         let Some(trip) = &mut ship.trip else { return };
-        trip.keys_held &= steered;
-        if steered && !trip.keys_held {
+        if trip.is_steered(axes) {
             return self.stop_course(id, CourseOver::TakenBack);
         }
         if trip.stage == Stage::Flying {
@@ -310,7 +337,8 @@ impl Ships {
             Ok(_) => {
                 trip.stage = Stage::Flying;
                 (trip.engines, trip.computer) = (true, true);
-                ship.disturbed |= ship.parked.is_some();
+                // Awake for its ground, should that go missing in this very step.
+                ship.disturbed = true;
             }
             Err(why) => self.stop_course(id, CourseOver::Refused(why)),
         }
@@ -337,9 +365,10 @@ impl Ships {
 }
 
 impl Ship {
-    /// The controls as the physics gets them.
+    /// The controls as the physics gets them: on a course without the axes, which are those still
+    /// held from before it, and without the boost.
     pub(super) fn orders(&self) -> Controls {
-        if self.trip.is_none_or(|t| !t.keys_held) {
+        if self.trip.is_none() {
             return self.controls;
         }
         Controls {

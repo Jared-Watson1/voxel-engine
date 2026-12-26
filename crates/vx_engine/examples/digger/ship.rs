@@ -191,9 +191,9 @@ pub fn model() -> ShipModel {
     }
 }
 
-/// 2 t with a full tank. The engines push up and sideways by 0.2 rad, both port ones to starboard and both
-/// starboard ones to port: lifting a diagonal pair harder turns the box about its up axis and
-/// nothing else. The soles are 0.5 m under the origin.
+/// 2 t with a full tank. The engines push up and sideways by 0.2 rad, both port ones to starboard
+/// and both starboard ones to port: lifting a diagonal pair harder turns the box about its up axis
+/// and nothing else. The soles are 0.5 m under the origin.
 fn physics() -> ShipDesc {
     let hull = bx([0.0, 1.5, 0.0], [2.5, 1.5, 3.0]);
     let corners = [(-2.0, -2.5), (2.0, -2.5), (-2.0, 2.5), (2.0, 2.5)];

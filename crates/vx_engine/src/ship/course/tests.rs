@@ -10,6 +10,7 @@ use crate::ship::flight::tests::Rig;
 use crate::ship::level_pose;
 use crate::ship::model::ShipModel;
 use crate::ship::testship::docking_ship;
+use crate::ship::trial::{Meshes, jobs, wait};
 
 const TO_ORBIT: Course = Course::Orbit { height_m: 3_000.0 };
 
@@ -309,6 +310,99 @@ fn a_key_held_when_the_course_is_set_counts_once_it_is_pressed_again() {
     assert_eq!(rig.ships.course_over(id), Some(CourseOver::TakenBack));
 }
 
+/// One held key hides neither another one nor its own other way.
+#[test]
+fn any_axis_but_the_held_one_takes_the_ship_back() {
+    let set: [fn(&mut Controls); 7] = [
+        |c| c.up = 1.0,
+        |c| c.up = -1.0,
+        |c| c.turn = 0.2,
+        |c| c.starboard = -1.0,
+        |c| c.pitch = 1.0,
+        |c| c.roll = 1.0,
+        |c| c.ahead = -1.0,
+    ];
+    let mut rig = on_the_ground();
+    let id = rig.id;
+    for (i, press) in set.into_iter().enumerate() {
+        let held = Controls {
+            ahead: 1.0,
+            ..Controls::default()
+        };
+        *rig.ships.controls_mut(id).unwrap() = held;
+        rig.ships.set_course(id, TO_ORBIT).unwrap();
+        rig.steps(2);
+        assert!(rig.ships.course(id).is_some(), "{i}");
+        press(rig.ships.controls_mut(id).unwrap());
+        rig.steps(1);
+        let over = rig.ships.course_over(id);
+        assert_eq!(over, Some(CourseOver::TakenBack), "{i}");
+        *rig.ships.controls_mut(id).unwrap() = Controls::default();
+        rig.ships.set_door(id, 0, true);
+        rig.steps(5);
+    }
+}
+
+#[test]
+fn the_boost_neither_ends_a_course_nor_reaches_the_physics() {
+    let mut rig = on_the_ground();
+    let id = rig.id;
+    rig.ships.set_course(id, TO_ORBIT).unwrap();
+    rig.ships.controls_mut(id).unwrap().boost = true;
+    rig.steps(5);
+    assert!(rig.ships.course(id).is_some());
+    let ship = rig.ships.get(id).unwrap();
+    assert!(ship.controls.boost && !ship.orders().boost);
+}
+
+#[test]
+fn a_new_world_ends_every_course() {
+    let mut rig = on_the_ground();
+    let id = rig.id;
+    rig.ships.set_course(id, TO_ORBIT).unwrap();
+    rig.steps(5);
+    rig.ships.change_worlds();
+    assert_eq!(rig.ships.course(id), None);
+    assert_eq!(rig.ships.course_over(id), Some(CourseOver::TakenBack));
+    let refused = rig.ships.set_course(id, TO_ORBIT);
+    assert_eq!(refused, Err(Refusal::NoPlanet));
+
+    // The dock keeps a ship whose doors were shutting.
+    let mut f = docked();
+    f.rig.ships.set_course(id, TO_ORBIT).unwrap();
+    f.rig.steps(30);
+    assert_eq!(f.rig.ships.docking(id), Some(Docking::Closing));
+    f.rig.ships.change_worlds();
+    f.rig.steps(300);
+    assert_eq!(f.rig.ships.course(id), None);
+    assert_eq!(f.rig.ships.docking(id), Some(Docking::Docked));
+}
+
+/// The new body in the physics knows of no course and is asked again.
+#[test]
+fn a_ship_built_again_on_its_way_sets_out_anew() {
+    let mut rig = Rig::over(scene(), fast_ship, 60.0);
+    let id = rig.id;
+    rig.lift_off();
+    rig.ships.set_course(id, TO_ORBIT).unwrap();
+    // As if the physics had taken the course.
+    let trip = rig.ships.get_mut(id).unwrap().trip.as_mut().unwrap();
+    (trip.stage, trip.engines) = (Stage::Flying, true);
+    let jobs = jobs();
+    let build = || {
+        let mut model = fast_ship();
+        model.physics.dry_mass_kg += 100.0;
+        Ok(model)
+    };
+    let building = crate::ship::delivery::start_build(&jobs, None, build);
+    rig.ships.get_mut(id).unwrap().building = Some(building);
+    wait(&mut rig.ships, &jobs, &mut Meshes::default());
+    let waits = CourseState::Waiting { why: Waits::Door };
+    assert_eq!(rig.ships.course(id), Some(waits));
+    rig.steps(1);
+    assert!(has_begun(&rig) && engines(&rig));
+}
+
 #[test]
 fn a_ship_that_is_put_elsewhere_has_no_course() {
     let mut rig = on_the_ground();
@@ -334,7 +428,7 @@ fn the_legs_go_in_after_lift_off_and_come_out_before_the_landing() {
             engines: true,
             computer: true,
             gear_down: true,
-            keys_held: false,
+            held: [0.0; 6],
         };
         for &(phase, height_m, gear_down) in heights {
             trip.move_legs(phase, height_m);

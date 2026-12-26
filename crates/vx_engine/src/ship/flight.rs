@@ -132,8 +132,9 @@ impl Ships {
     }
 
     /// The world has been replaced: every ship stays where it is, with everybody in it, until its
-    /// new ground is there.
+    /// new ground is there. Courses end.
     pub(crate) fn change_worlds(&mut self) {
+        self.end_courses();
         self.ground.clear(&mut self.physics);
         for ship in &mut self.ships {
             ship.water = None;
