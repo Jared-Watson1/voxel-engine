@@ -7,6 +7,7 @@ mod art;
 mod asset;
 pub mod build;
 pub mod check;
+mod course;
 mod delivery;
 mod dock;
 mod door;
@@ -32,6 +33,7 @@ pub(crate) mod trial;
 
 pub use aim::Aim;
 pub use asset::{load, load_drawing};
+pub use course::{CourseOver, CourseState, Waits};
 pub use dock::{Docking, InTheWay};
 pub(crate) use fleet::FleetStats;
 pub use fleet::{ShipFacts, Ships, level_pose};

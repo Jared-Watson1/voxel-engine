@@ -22,7 +22,7 @@ const SOLES_M: f64 = 0.9;
 pub(crate) struct Rig {
     pub scene: Option<PlanetScene>,
     pub ships: Ships,
-    view: ViewController,
+    pub view: ViewController,
     clock: FixedStep,
     pub id: ShipId,
     pub up: DVec3,

@@ -23,6 +23,8 @@ pub(crate) struct DoorState {
     /// 0 shut, 1 open.
     pub share: f64,
     pub open: bool,
+    /// Somebody held it open in the last step, though it was to shut.
+    pub held_open: bool,
     /// The ramp stays in, whatever the door does: a ship is docked there (D99).
     pub ramp_in: bool,
     /// How far below the ship's level the ramp points when it is all the way out.
@@ -44,9 +46,8 @@ impl DoorState {
         ground: Option<&dyn Fn(DVec3) -> f64>,
     ) -> bool {
         let before = (self.share, self.ramp_rad);
-        if !self.open && self.share > 0.0 && in_the_way() {
-            self.open = true;
-        }
+        self.held_open = !self.open && self.share > 0.0 && in_the_way();
+        self.open |= self.held_open;
         if self.open && self.share == 0.0 {
             self.look_in = 0;
         }
