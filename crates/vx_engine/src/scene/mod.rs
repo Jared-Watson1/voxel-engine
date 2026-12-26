@@ -69,7 +69,7 @@ pub struct PlanetScene {
 
 impl PlanetScene {
     /// A scene with nothing resident yet, streaming around `camera_m`.
-    pub fn new(parts: SceneParts, camera_m: DVec3) -> Self {
+    pub(crate) fn new(parts: SceneParts, camera_m: DVec3) -> Self {
         let mut world = World::new(parts.config, parts.sampler, parts.jobs.clone(), camera_m);
         world.set_flora(parts.flora);
         Self {
@@ -86,7 +86,7 @@ impl PlanetScene {
 
     /// Takes the surface map and the river corridors once the startup thread has built them.
     /// True when the corridors arrived in this call.
-    pub fn poll_pending(&mut self, renderer: &mut Renderer) -> bool {
+    pub(crate) fn poll_pending(&mut self, renderer: &mut Renderer) -> bool {
         if let Some(rx) = &self.pending_surface_map {
             match rx.try_recv() {
                 Ok(map) => {
@@ -121,13 +121,13 @@ impl PlanetScene {
 
     /// Advances the simulation clock by `dt_s` of real time under its warp; a call of its own
     /// because the frame moves the camera between the sky and [`PlanetScene::update`].
-    pub fn advance_sky(&mut self, dt_s: f64) {
+    pub(crate) fn advance_sky(&mut self, dt_s: f64) {
         self.sky.advance(dt_s);
     }
 
     /// Streams the world and the rivers around the camera and follows the local air for `dt_s`
     /// of real time.
-    pub fn update(&mut self, camera: &FlyCamera, dt_s: f64, renderer: &mut Renderer) {
+    pub(crate) fn update(&mut self, camera: &FlyCamera, dt_s: f64, renderer: &mut Renderer) {
         let rebases_before = self.world.stats().rebases;
         let view = StreamView::new(
             camera.forward(),
@@ -151,7 +151,7 @@ impl PlanetScene {
 
     /// True once the world has settled, the rivers and the surface map are in and every river
     /// tile in range is resident.
-    pub fn is_settled(&self) -> bool {
+    pub(crate) fn is_settled(&self) -> bool {
         self.world.is_settled()
             && self.pending_rivers.is_none()
             && self.pending_surface_map.is_none()
@@ -159,7 +159,7 @@ impl PlanetScene {
     }
 
     /// True while the startup thread still builds the river corridors.
-    pub fn rivers_pending(&self) -> bool {
+    pub(crate) fn rivers_pending(&self) -> bool {
         self.pending_rivers.is_some()
     }
 
@@ -168,7 +168,7 @@ impl PlanetScene {
         self.world.raycast(from, dir, max_m)
     }
 
-    /// Applies an edit and returns the number of chunks it changes, see [`World::apply_brush`].
+    /// Applies an edit and returns the number of chunks it changes, see `World::apply_brush`.
     pub fn apply_brush(&mut self, brush: &Brush) -> usize {
         self.world.apply_brush(brush)
     }
@@ -178,7 +178,7 @@ impl PlanetScene {
         self.world.altitude_m(p)
     }
 
-    /// The resident signed distance field at `p`, see [`World::distance_m_at`].
+    /// The resident signed distance field at `p`, see `World::distance_m_at`.
     pub fn distance_m_at(&self, p: DVec3) -> f64 {
         self.world.distance_m_at(p)
     }
@@ -208,55 +208,55 @@ impl PlanetScene {
         &self.discovery
     }
 
-    pub fn rivers(&self) -> &RiverSet {
+    pub(crate) fn rivers(&self) -> &RiverSet {
         &self.rivers
     }
 
-    pub fn stats(&self) -> &WorldStats {
+    pub(crate) fn stats(&self) -> &WorldStats {
         self.world.stats()
     }
 
     /// Starts the peaks of [`PlanetScene::stats`] over, for a measurement.
-    pub fn reset_peaks(&mut self) {
+    pub(crate) fn reset_peaks(&mut self) {
         self.world.reset_peaks();
     }
 
     /// The local air for the overlay, once it has been sampled.
-    pub fn air_label(&self) -> Option<String> {
+    pub(crate) fn air_label(&self) -> Option<String> {
         self.air.label(&self.world)
     }
 
     /// The sphere the terrain never dips below, for the terrain and river horizon tests.
-    pub fn occluder_radius_m(&self) -> f64 {
+    pub(crate) fn occluder_radius_m(&self) -> f64 {
         self.world.sampler().shell_m().0
     }
 
     /// The render origin in body fixed metres, see [`World::origin`].
-    pub fn origin(&self) -> DVec3 {
+    pub(crate) fn origin(&self) -> DVec3 {
         self.world.origin()
     }
 
     /// Moves the render origin to a camera placed before any mesh exists, see
     /// [`World::set_origin`].
-    pub fn set_origin(&mut self, origin: DVec3) {
+    pub(crate) fn set_origin(&mut self, origin: DVec3) {
         self.world.set_origin(origin);
     }
 
     /// True when `config` and `planet` give this same world and differ at most in how it is
     /// drawn, which [`PlanetScene::set_look`] takes.
-    pub fn matches(&self, config: &WorldConfig, planet: &PlanetParams) -> bool {
+    pub(crate) fn matches(&self, config: &WorldConfig, planet: &PlanetParams) -> bool {
         self.world.config_matches(config) && self.world.planet_matches(planet)
     }
 
     /// Takes the lighting, quality and display of `config` and the atmosphere of `planet`.
-    pub fn set_look(&mut self, config: &WorldConfig, planet: &PlanetParams) {
+    pub(crate) fn set_look(&mut self, config: &WorldConfig, planet: &PlanetParams) {
         self.world.set_look(config.lighting, planet.atmosphere);
         self.world.set_display(config.quality, config.display);
     }
 
     /// Takes a changed star system (an edit of the orbit or the moon). The clock and the warp
     /// go on, so the sun does not jump.
-    pub fn set_system(&mut self, system: SystemConfig) {
+    pub(crate) fn set_system(&mut self, system: SystemConfig) {
         if *self.sky.config() == system {
             return;
         }
@@ -267,12 +267,12 @@ impl PlanetScene {
     }
 
     /// The sky for the scene that replaces this one.
-    pub fn into_sky(self) -> Sky {
+    pub(crate) fn into_sky(self) -> Sky {
         self.sky
     }
 
     /// Frees every GPU mesh of the world and the rivers; called before the scene is dropped.
-    pub fn release(&mut self, renderer: &mut Renderer) {
+    pub(crate) fn release(&mut self, renderer: &mut Renderer) {
         self.world.release(renderer);
         self.rivers.release(renderer);
     }

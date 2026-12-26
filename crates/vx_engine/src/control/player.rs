@@ -75,7 +75,7 @@ pub struct Player {
     pub mode: PlayerMode,
     /// Centre of the feet sphere, body fixed.
     pub feet: WorldPos,
-    pub velocity_m_s: DVec3,
+    pub(crate) velocity_m_s: DVec3,
     /// Level velocity the legs drive, eased towards the keys' target. Kept apart from
     /// `velocity_m_s` so a contact that redirects the velocity does not drain the ease.
     drive_m_s: DVec3,
@@ -88,7 +88,7 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(mode: PlayerMode, feet: WorldPos) -> Self {
+    pub(crate) fn new(mode: PlayerMode, feet: WorldPos) -> Self {
         Self {
             mode,
             feet,
@@ -103,16 +103,16 @@ impl Player {
     }
 
     /// Radial up at the feet.
-    pub fn up(&self) -> DVec3 {
+    pub(crate) fn up(&self) -> DVec3 {
         self.feet.m.normalize_or(DVec3::Y)
     }
 
-    pub fn eye_m(&self) -> DVec3 {
+    pub(crate) fn eye_m(&self) -> DVec3 {
         self.feet.m + self.up() * EYE_ABOVE_FEET_M
     }
 
     /// Puts the feet under an eye position, at rest.
-    pub fn stand_under_eye(&mut self, eye_m: DVec3) {
+    pub(crate) fn stand_under_eye(&mut self, eye_m: DVec3) {
         let up = eye_m.normalize_or(DVec3::Y);
         self.feet.m = eye_m - up * EYE_ABOVE_FEET_M;
         self.velocity_m_s = DVec3::ZERO;
@@ -120,13 +120,13 @@ impl Player {
         self.grounded = false;
     }
 
-    pub fn speed_m_s(&self) -> f64 {
+    pub(crate) fn speed_m_s(&self) -> f64 {
         self.velocity_m_s.length()
     }
 
     /// Runs the fixed steps that `dt_s` of real time covers. `heading` is the camera's forward,
     /// `g_m_s2` the surface gravity and `field` the signed distance in metres (negative inside).
-    pub fn advance(
+    pub(crate) fn advance(
         &mut self,
         input: MoveInput,
         heading: DVec3,

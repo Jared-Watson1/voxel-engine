@@ -6,16 +6,11 @@ use std::time::Instant;
 
 use glam::DVec3;
 use vx_core::WorldPos;
-use vx_engine::control::geometry as nav;
-use vx_engine::control::player::PlayerMode;
-use vx_engine::game::{Ctx, Game, Handled, InputEvent, Shell};
-use vx_engine::harness::bench_line::BenchLine;
-use vx_engine::scene::PlanetScene;
-use vx_engine::scene::edits::{
-    BRUSH_RADIUS_MAX_VOXELS, BRUSH_RADIUS_MIN_VOXELS, BRUSH_REACH_CHUNKS, apply_brush_along_view,
+use vx_engine::{
+    BRUSH_RADIUS_MAX_VOXELS, BRUSH_RADIUS_MIN_VOXELS, BRUSH_REACH_CHUNKS, BenchLine, Ctx, Game,
+    Handled, InputEvent, PlanetScene, PlayerMode, Shell, Sky, apply_brush_along_view, clock_text,
+    distance_text, geometry as nav,
 };
-use vx_engine::scene::sky::{Sky, clock_text};
-use vx_engine::ui::markers::distance_text;
 use vx_voxel::{BrushOp, DISTANCE_UNITS_PER_VOXEL, Material};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;

@@ -112,15 +112,15 @@ pub struct Shell {
 
 /// The requests of one hook.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub struct Requests {
-    pub quit: bool,
-    pub capture: bool,
-    pub exposure_step_ev: f32,
+pub(crate) struct Requests {
+    pub(crate) quit: bool,
+    pub(crate) capture: bool,
+    pub(crate) exposure_step_ev: f32,
 }
 
 impl Shell {
     /// Takes the requests and clears them, so each is served once.
-    pub fn take_requests(&mut self) -> Requests {
+    pub(crate) fn take_requests(&mut self) -> Requests {
         Requests {
             quit: std::mem::take(&mut self.quit),
             capture: std::mem::take(&mut self.capture),

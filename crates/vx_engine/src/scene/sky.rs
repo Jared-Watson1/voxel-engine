@@ -52,7 +52,7 @@ pub struct Sky {
 }
 
 impl Sky {
-    pub fn new(config: SystemConfig) -> Self {
+    pub(crate) fn new(config: SystemConfig) -> Self {
         let clock = SimClock::new(config.start_time_s);
         let system = StarSystem::new(config);
         let snapshot = system.snapshot(clock.time_s());
@@ -64,15 +64,15 @@ impl Sky {
         }
     }
 
-    pub fn config(&self) -> &SystemConfig {
+    pub(crate) fn config(&self) -> &SystemConfig {
         self.system.config()
     }
 
-    pub fn snapshot(&self) -> &SystemSnapshot {
+    pub(crate) fn snapshot(&self) -> &SystemSnapshot {
         &self.snapshot
     }
 
-    pub fn time_s(&self) -> f64 {
+    pub(crate) fn time_s(&self) -> f64 {
         self.clock.time_s()
     }
 
@@ -80,7 +80,7 @@ impl Sky {
         self.clock.warp()
     }
 
-    /// Steps the warp up (`+1`) or down (`-1`) through [`WARP_STEPS`]; the first step pauses.
+    /// Steps the warp up (`+1`) or down (`-1`) through `WARP_STEPS`; the first step pauses.
     pub fn step_warp(&mut self, delta: i32) {
         let last = WARP_STEPS.len() as i32 - 1;
         self.warp_index = (self.warp_index as i32 + delta).clamp(0, last) as usize;
@@ -88,13 +88,13 @@ impl Sky {
     }
 
     /// Jumps the clock to `time_s` seconds since the epoch.
-    pub fn set_time_s(&mut self, time_s: f64) {
+    pub(crate) fn set_time_s(&mut self, time_s: f64) {
         self.clock.set_time_s(time_s);
         self.snapshot = self.system.snapshot(time_s);
     }
 
     /// Sets an arbitrary warp (for automation); the warp keys then step from the nearest step.
-    pub fn set_warp(&mut self, warp: f64) {
+    pub(crate) fn set_warp(&mut self, warp: f64) {
         self.clock.set_warp(warp);
         self.warp_index = WARP_STEPS
             .iter()
@@ -103,14 +103,14 @@ impl Sky {
             .map_or(1, |(i, _)| i);
     }
 
-    pub fn advance(&mut self, real_dt_s: f64) {
+    pub(crate) fn advance(&mut self, real_dt_s: f64) {
         self.clock.advance(real_dt_s);
         self.snapshot = self.system.snapshot(self.clock.time_s());
     }
 
     /// Jumps the clock so the local solar time at body fixed `position` is `time_of_day` (0 is
     /// midnight, 0.25 sunrise at the equinox, 0.5 noon), searching forward within one day.
-    pub fn set_local_time(&mut self, position: DVec3, time_of_day: f64) {
+    pub(crate) fn set_local_time(&mut self, position: DVec3, time_of_day: f64) {
         let period = self.config().planet.params.rotation_period_s.abs();
         let start = self.clock.time_s();
         let steps = 720;
@@ -135,7 +135,7 @@ impl Sky {
     /// The sun for the renderer, coloured by the star's temperature (D44): the black body colour
     /// at unit luminance, white for the Sun, times the illuminance at the planet. The LUT terms
     /// and the terrain's sun term both scale by this per channel illuminance.
-    pub fn sun_light(&self) -> SunLight {
+    pub(crate) fn sun_light(&self) -> SunLight {
         let s = &self.snapshot;
         let colour = photometry::star_rgb(photometry::star_temperature_k(&self.config().star));
         SunLight {
@@ -147,7 +147,7 @@ impl Sky {
 
     /// The moon relative to the camera at body fixed `camera_m`, with its illuminance by phase
     /// and the dominant light's moon weight as the twilight LUT pair's blend (D43).
-    pub fn moon_light(&self, camera_m: DVec3) -> Option<MoonLight> {
+    pub(crate) fn moon_light(&self, camera_m: DVec3) -> Option<MoonLight> {
         let moon = self.moon_light_unblended(camera_m)?;
         Some(MoonLight {
             light_blend: self.dominant_light(camera_m).moon_weight,
@@ -177,7 +177,7 @@ impl Sky {
 
     /// The rotation that carries the stars (fixed in system axes) into the planet's body fixed
     /// axes at this time (D43), formed in f64.
-    pub fn night_view(&self) -> NightView {
+    pub(crate) fn night_view(&self) -> NightView {
         NightView {
             celestial_to_body: DMat3::from_quat(self.snapshot.planet_rotation.inverse()).as_mat3(),
         }
@@ -189,7 +189,7 @@ impl Sky {
 
     /// The dominant light at body fixed `camera_m` (D43), for the shadow cascades and the
     /// twilight LUT pair's blend.
-    pub fn dominant_light(&self, camera_m: DVec3) -> DominantLight {
+    pub(crate) fn dominant_light(&self, camera_m: DVec3) -> DominantLight {
         let sun = self.sun_light();
         let moon = self.moon_light_unblended(camera_m).map(|m| {
             let to_moon = self.snapshot.moon.map_or(DVec3::Y, |(c, _)| c - camera_m);

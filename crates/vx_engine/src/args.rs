@@ -134,7 +134,7 @@ const RIVER_WALK_SECONDS: f64 = 30.0;
 
 impl EngineArgs {
     /// A benchmark, flight or capture run, which exits by itself and ignores input.
-    pub fn automated(&self) -> bool {
+    pub(crate) fn automated(&self) -> bool {
         self.bench_seconds.is_some()
             || self.screenshot.is_some()
             || self.flight_km.is_some()
@@ -146,7 +146,7 @@ impl EngineArgs {
     /// The preset used when neither `--quality` nor `world.ron` names one (M4.7), with the
     /// reason for the log: `High` for an automated run, whose figures the budgets and the gates
     /// refer to (D46), else the adapter's [`QualityPreset::for_adapter`].
-    pub fn fallback_quality(&self, adapter: AdapterKind) -> (QualityPreset, &'static str) {
+    pub(crate) fn fallback_quality(&self, adapter: AdapterKind) -> (QualityPreset, &'static str) {
         if self.automated() {
             (
                 QualityPreset::High,
@@ -162,7 +162,7 @@ impl EngineArgs {
 
     /// Fills in the planet the game asks for; a flag of the command line wins over it. The config
     /// parsers put these fields over the files, on every reload too.
-    pub fn with_scene(mut self, desc: SceneDesc) -> Self {
+    pub(crate) fn with_scene(mut self, desc: SceneDesc) -> Self {
         self.seed = self.seed.or(desc.seed);
         self.radius_km = self.radius_km.or(desc.radius_km);
         self.lod_levels = self.lod_levels.or(desc.lod_levels);
@@ -172,7 +172,7 @@ impl EngineArgs {
     /// Automatic in interactive runs and with `--auto-exposure` (then `--exposure` is the
     /// starting bias), otherwise fixed at `--exposure` or [`DEFAULT_EXPOSURE_EV`]; no bloom under
     /// `--no-bloom`.
-    pub fn exposure(&self) -> Exposure {
+    pub(crate) fn exposure(&self) -> Exposure {
         let automatic = self.auto_exposure || (self.exposure_ev.is_none() && !self.automated());
         let ev = self
             .exposure_ev
@@ -190,7 +190,7 @@ impl EngineArgs {
     /// Parses a command line; `None` for `--help`, whose text is the caller's to print. `game`
     /// sees each flag the engine does not know, with the iterator to take its value from;
     /// `Ok(false)` rejects the flag with `usage`.
-    pub fn parse_with(
+    pub(crate) fn parse_with(
         mut it: impl Iterator<Item = String>,
         usage: &str,
         game: &mut dyn FnMut(&str, &mut dyn Iterator<Item = String>) -> anyhow::Result<bool>,

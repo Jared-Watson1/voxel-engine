@@ -19,13 +19,13 @@ pub struct ViewController {
     /// The movement keys held.
     pub input: MoveInput,
     /// The scripted flight that moves the camera instead of the keys.
-    pub flight: Option<Flight>,
+    pub(crate) flight: Option<Flight>,
     /// Whether the fly camera keeps clear of the terrain.
-    pub fly_clearance: bool,
+    pub(crate) fly_clearance: bool,
 }
 
 impl ViewController {
-    pub fn new(camera: FlyCamera, player: Player, fly_clearance: bool) -> Self {
+    pub(crate) fn new(camera: FlyCamera, player: Player, fly_clearance: bool) -> Self {
         Self {
             camera,
             player,

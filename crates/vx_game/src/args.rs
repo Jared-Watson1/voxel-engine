@@ -117,8 +117,7 @@ impl GameArgs {
 mod tests {
     use super::*;
     use crate::game::VoxelGame;
-    use vx_engine::args::EngineArgs;
-    use vx_engine::game::parse_args;
+    use vx_engine::{EngineArgs, parse_args};
 
     fn parse(s: &str) -> anyhow::Result<Option<(EngineArgs, GameArgs)>> {
         parse_args::<VoxelGame>(s.split_whitespace().map(String::from))

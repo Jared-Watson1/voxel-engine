@@ -72,10 +72,6 @@ impl EditLog {
         self.brushes.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.brushes.is_empty()
-    }
-
     /// Appends the brush and returns every key at levels `0..config.lod_levels` whose stored
     /// block it can change, plus the coarse keys whose transition slabs read those samples (a
     /// slab sample of key `K` lies in the stored block of a child of `K` or of a child of a face

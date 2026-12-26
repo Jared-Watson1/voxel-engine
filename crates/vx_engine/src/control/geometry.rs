@@ -10,7 +10,7 @@ const EDGE_FRACTION: f32 = 0.92;
 /// North and east at `position`: north is the body's +Y pole projected on the tangent plane,
 /// east is north turned a quarter turn clockwise seen from above (towards -Z on the prime
 /// meridian, vx_universe's convention). At the poles the +X axis stands in for north.
-pub fn compass_axes(position: DVec3) -> (DVec3, DVec3) {
+pub(crate) fn compass_axes(position: DVec3) -> (DVec3, DVec3) {
     let up = position.normalize_or(DVec3::Y);
     let north = DVec3::Y - up * up.y;
     let north = north.normalize_or({
@@ -106,7 +106,7 @@ fn edge(dir: Vec2, to_px: impl Fn(Vec2) -> (f32, f32)) -> Marker {
 
 /// East and north unit vectors of the tangent plane at `up` (north towards body +Y; at the poles
 /// any perpendicular pair).
-pub fn tangent_axes(up: DVec3) -> (DVec3, DVec3) {
+pub(crate) fn tangent_axes(up: DVec3) -> (DVec3, DVec3) {
     let east = DVec3::Y.cross(up);
     let east = if east.length_squared() < 1.0e-12 {
         up.any_orthonormal_vector()

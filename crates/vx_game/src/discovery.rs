@@ -16,7 +16,7 @@
 use std::sync::Arc;
 
 use glam::DVec3;
-use vx_engine::harness::bench_line::{BenchLine, fixed};
+use vx_engine::{BenchLine, fixed};
 use vx_worldgen::{Discovery, DiscoveryEntry, PlanetAtlas};
 
 /// Line of sight tests per frame; candidates take turns.

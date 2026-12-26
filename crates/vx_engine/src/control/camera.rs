@@ -57,14 +57,14 @@ pub struct FlyCamera {
     /// Multiplies the cruise speed; scrolling changes it.
     pub speed_scale: f64,
     /// Velocity in the body fixed frame, eased towards the held keys' target (D47).
-    pub velocity_m_s: DVec3,
+    pub(crate) velocity_m_s: DVec3,
     /// Speed of the last update in metres per second, for the overlay.
     pub speed_m_s: f64,
-    pub projection: Projection,
+    pub(crate) projection: Projection,
 }
 
 impl FlyCamera {
-    pub fn looking_at(position: WorldPos, target: DVec3, projection: Projection) -> Self {
+    pub(crate) fn looking_at(position: WorldPos, target: DVec3, projection: Projection) -> Self {
         let mut camera = Self {
             position,
             orientation: DQuat::IDENTITY,
@@ -82,7 +82,7 @@ impl FlyCamera {
         self.position.m.normalize_or(DVec3::Y)
     }
 
-    pub fn orientation(&self) -> DQuat {
+    pub(crate) fn orientation(&self) -> DQuat {
         self.orientation
     }
 
@@ -91,13 +91,13 @@ impl FlyCamera {
     }
 
     /// Turns the camera to look along `direction`, level with the local horizon.
-    pub fn face(&mut self, direction: DVec3) {
+    pub(crate) fn face(&mut self, direction: DVec3) {
         let up = self.up();
         let forward = direction.normalize_or(-up);
         self.orientation = level_orientation(forward, up, self.forward());
     }
 
-    pub fn look(&mut self, dx_px: f64, dy_px: f64) {
+    pub(crate) fn look(&mut self, dx_px: f64, dy_px: f64) {
         let up = self.up();
         let yaw = DQuat::from_axis_angle(up, -dx_px * LOOK_RAD_PER_PIXEL);
         let right = self.orientation * DVec3::X;
@@ -107,20 +107,20 @@ impl FlyCamera {
     }
 
     /// Scales the speed factor per scroll line, clamped to the range.
-    pub fn scroll(&mut self, lines: f64) {
+    pub(crate) fn scroll(&mut self, lines: f64) {
         self.speed_scale = (self.speed_scale * SCROLL_SPEED_FACTOR.powf(lines))
             .clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE);
     }
 
     /// Zeroes the velocity, for modes that move the camera by other means.
-    pub fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         self.velocity_m_s = DVec3::ZERO;
         self.speed_m_s = 0.0;
     }
 
     /// Removes the velocity component along `direction` when it points the opposite way, so a
     /// clearance push does not leave the camera driving into the ground.
-    pub fn cancel_velocity_against(&mut self, direction: DVec3) {
+    pub(crate) fn cancel_velocity_against(&mut self, direction: DVec3) {
         let into = self.velocity_m_s.dot(direction);
         if into < 0.0 {
             self.velocity_m_s -= direction * into;
@@ -131,7 +131,7 @@ impl FlyCamera {
     /// Eases the velocity towards the held keys at the cruise speed for `altitude_m` (time
     /// constants 0.3 s accelerating, 0.2 s braking), advances the position, then keeps the
     /// horizon level against the new radial up.
-    pub fn update(&mut self, input: MoveInput, dt_s: f64, altitude_m: f64) {
+    pub(crate) fn update(&mut self, input: MoveInput, dt_s: f64, altitude_m: f64) {
         let axis = |pos: bool, neg: bool| f64::from(u8::from(pos)) - f64::from(u8::from(neg));
         let local = DVec3::new(
             axis(input.right, input.left),
@@ -166,7 +166,7 @@ impl FlyCamera {
     }
 
     /// Rotation only view matrix: the camera sits at the origin of the render frame (D4).
-    pub fn view_rotation(&self) -> Mat4 {
+    pub(crate) fn view_rotation(&self) -> Mat4 {
         Mat4::from_quat(self.orientation.inverse().as_quat())
     }
 
