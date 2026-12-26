@@ -2,6 +2,7 @@
 //! drag, lift and floating, and the flight computer's control laws, all from a plain
 //! [`ShipDesc`]. Knows nothing of rendering, input or a particular ship.
 
+mod agility;
 mod allocate;
 mod computer;
 mod desc;
@@ -9,6 +10,7 @@ mod forces;
 mod ground;
 mod legs;
 mod lookout;
+mod phase;
 mod state;
 #[cfg(test)]
 mod tests;

@@ -5,6 +5,7 @@ mod computer;
 mod flight;
 mod ground;
 mod pilot;
+mod rescue;
 mod rest;
 mod water;
 
@@ -81,6 +82,28 @@ impl Site {
     pub fn lay(&self, physics: &mut Physics, height: impl Fn(f64, f64) -> f64) {
         for i in 0..16 {
             self.lay_patch(physics, i, &height);
+        }
+    }
+
+    /// Ground as the ships are told it, 200 m wide from `from_m` ahead of the origin back to 200 m
+    /// behind it, in cells of 2 by 4 m.
+    pub fn lay_strip(&self, physics: &mut Physics, from_m: f64) {
+        for k in 0..((from_m + 200.0) / 128.0).ceil() as i32 {
+            let z0 = f64::from(k) * 128.0 - from_m;
+            let mut vertices = Vec::new();
+            let mut triangles = Vec::new();
+            for i in 0..65_u32 * 51 {
+                let (x, z) = (f64::from(i % 51) * 4.0 - 100.0, f64::from(i / 51) * 2.0);
+                let local = DVec3::new(x, (self.told)(x, z0 + z), z);
+                vertices.push(self.pose.dir_out(local).as_vec3());
+                if i % 51 < 50 && i / 51 < 64 {
+                    triangles.push([i, i + 51, i + 1]);
+                    triangles.push([i + 1, i + 51, i + 52]);
+                }
+            }
+            let origin = self.pose.point_out(DVec3::new(0.0, 0.0, z0));
+            let ground = Ground::build(origin, &vertices, &triangles);
+            physics.set_ground(GroundKey([k, 1, 0, 0]), ground);
         }
     }
 

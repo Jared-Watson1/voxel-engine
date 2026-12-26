@@ -85,6 +85,9 @@ pub(crate) struct Wish {
     pub push_m_s2: DVec3,
     /// About the ship's own axes.
     pub spin_rad_s2: DVec3,
+    /// Share of the computer's full rates that the ship can turn with. The slower it turns, the
+    /// more its small turns count, or they would weigh less than the cost of an engine's move.
+    pub turn: DVec3,
 }
 
 /// The last settings, from which the next search starts.
@@ -165,7 +168,10 @@ impl Allocator {
                 });
             }
         }
-        self.ideal = allocate(&ideal, wanted, WEIGHTS, &self.ideal);
+        let mut weights = WEIGHTS;
+        weights[3] /= wish.turn.x * wish.turn.x;
+        weights[5] /= wish.turn.z * wish.turn.z;
+        self.ideal = allocate(&ideal, wanted, weights, &self.ideal);
 
         let mut settings = self.ideal.iter();
         let mut real = Vec::with_capacity(thrusters.len());
@@ -193,7 +199,7 @@ impl Allocator {
                 cost: ENGINE_COST,
             });
         }
-        self.real = allocate(&real, wanted, WEIGHTS, &self.real);
+        self.real = allocate(&real, wanted, weights, &self.real);
         for (&i, wanted) in order.iter().zip(&self.real) {
             let (t, now) = (&thrusters[i], states[i].thrust);
             let lead = ((dt_s + t.response_s) / (dt_s + LED_RESPONSE_S)).max(1.0);

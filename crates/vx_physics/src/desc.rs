@@ -116,6 +116,31 @@ pub struct Handling {
     pub hard_landing_m_s: f64,
 }
 
+impl Handling {
+    /// The same with every value a flight computer can work with: what is not a number or too
+    /// small to divide by becomes the least that flies.
+    pub(crate) fn checked(self) -> Self {
+        let at_least = |value: f64, least: f64| {
+            if value.is_finite() {
+                value.max(least)
+            } else {
+                least
+            }
+        };
+        Self {
+            cruise_m_s: at_least(self.cruise_m_s, 1.0),
+            boost_m_s: at_least(self.boost_m_s, 1.0),
+            hover_m_s: at_least(self.hover_m_s, 1.0),
+            hover_below_m: at_least(self.hover_below_m, 1.0),
+            climb_m_s: at_least(self.climb_m_s, 1.0),
+            accel_m_s2: at_least(self.accel_m_s2, 0.5),
+            turn_rad_s: at_least(self.turn_rad_s, 0.0),
+            lean_rad: at_least(self.lean_rad, 0.05).min(1.2),
+            hard_landing_m_s: at_least(self.hard_landing_m_s, 0.0),
+        }
+    }
+}
+
 impl ShipBox {
     /// Signed distance from `p` to the box, negative inside.
     pub fn distance_m(&self, p: DVec3) -> f64 {

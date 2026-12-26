@@ -9,11 +9,12 @@
 use glam::{DMat3, DQuat, DVec2, DVec3};
 use vx_core::Pose;
 
+use crate::agility::Agility;
 use crate::allocate::{Allocator, Wish};
 use crate::forces::ThrusterTarget;
 use crate::ground::{sin_cos, turn_about};
-use crate::lookout::{Ahead, Lookout, Senses, View, heading, level};
-use crate::{Controls, FlightMode, Handling};
+use crate::lookout::{Ahead, Course, Lookout, Senses, View, heading, level};
+use crate::{Controls, FlightMode};
 
 /// Speed over the ground above which the legs stay in.
 pub(crate) const LEGS_IN_M_S: f64 = 60.0;
@@ -42,7 +43,10 @@ const MAX_HOLD_M: f64 = 15.0;
 /// The lean follows its goal as a critically damped spring of this rate, so that it starts and
 /// ends without a jerk. The commands run ahead of it by its delay.
 const LEAN_RATE: f64 = 2.0;
-const LEAN_DELAY_S: f64 = 2.0 / LEAN_RATE;
+/// How far the hull may be off the wanted lean before the level push waits for it, and where it
+/// is given up. Beyond that the wanted lean comes back to the hull.
+const LAGS_FROM_RAD: f64 = 0.1;
+const LAGS_FULLY_RAD: f64 = 0.35;
 /// Turn asked for per radian off the wanted attitude, its greatest value, and how fast an error
 /// of the turn is taken back.
 const ATTITUDE_GAIN: f64 = 1.5;
@@ -56,27 +60,32 @@ const TURN_LEAN_SHARE: f64 = 0.9;
 const MANUAL_SPIN_RAD_S2: f64 = 0.6;
 /// Time over which the push of air on the hull is measured.
 const AIR_EASE_S: f64 = 0.25;
-/// Height that a lift off goes to.
-const LIFT_OFF_M: f64 = 5.0;
 /// Greatest sink by height, and what is left of it at the ground.
 const SINK_PER_M: f64 = 0.35;
 const SINK_BRAKE_M_S2: f64 = 1.5;
 const LEAST_SINK_M_S: f64 = 0.6;
-/// Greatest level speed at the ground, and by the height over it.
+/// A fall that needs a stronger brake than this to end over the ground gets it, up to the thrust
+/// there is and without regard for the jerk.
+const HARD_BRAKE_M_S2: f64 = 2.3;
+const HARD_JERK_M_S3: f64 = 60.0;
+const HARD_BRAKE_ROOM_M: f64 = 3.0;
+/// Greatest level speed at the ground, and by the height over it: in flight, and with the key down
+/// held, when the ship is to come to the ground also where that rises.
 const SPEED_AT_GROUND_M_S: f64 = 1.0;
 const SPEED_PER_M: f64 = 2.5;
-/// Seconds over which the thrust comes on for a lift off and goes after a landing, and in the
-/// air, when the engines start there.
-const POWER_S: f64 = 1.0;
-const POWER_IN_AIR_S: f64 = 0.3;
-/// Contact longer than this without a wish to move is a landing.
-const SETTLE_AFTER_S: f64 = 1.0;
-/// After this long on fewer than three legs the thrust goes all the same.
-const SETTLE_AT_MOST_S: f64 = 4.0;
+const LANDING_SPEED_PER_M: f64 = 1.0;
+/// Engines that start this low over the ground let the ship stand.
+const STANDS_BELOW_M: f64 = 0.3;
+/// A level key asks the lookout for at least this share of the hover speed.
+const COURSE_SHARE: f64 = 0.5;
+/// With the key down held the ship gives way to rising ground only from this climb on; gentler
+/// slopes it lands on.
+const GIVES_WAY_M_S: f64 = 2.0;
 /// Share of the weight that the thrust still carries once feet are down, and how fast it gets
 /// there. The rest gives the feet the grip that a ship lying along a slope needs.
 const SETTLED_LIFT: f64 = 0.65;
 const SETTLING_PER_S: f64 = 0.35;
+
 /// What the thrusters did in a step and what the ship did, outer axes, without gravity.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Answer {
@@ -97,18 +106,22 @@ pub(crate) struct Computer {
 
 /// A commanded speed and its acceleration.
 #[derive(Debug, Clone, Copy, Default)]
-struct Command {
-    speed: DVec2,
-    accel: DVec2,
+pub(crate) struct Command {
+    pub speed: DVec2,
+    pub accel: DVec2,
 }
 
 impl Command {
     /// Moves towards `goal` with at most `accel` and `jerk` and returns the jerk of the step.
-    fn ease(&mut self, goal: DVec2, accel: f64, jerk: f64, dt_s: f64) -> DVec2 {
+    /// `rate` is the share of the full rates that the ship can follow.
+    fn ease(&mut self, goal: DVec2, accel: f64, jerk: f64, rate: f64, dt_s: f64) -> DVec2 {
         let gap = goal - self.speed;
         let size = gap.length();
+        let jerk = jerk * rate * rate;
         // The acceleration from which the jerk still ends it at the goal.
-        let most = accel.min(0.8 * (2.0 * jerk * size).sqrt()).min(1.5 * size);
+        let most = accel
+            .min(0.8 * (2.0 * jerk * size).sqrt())
+            .min(1.5 * rate * size);
         let change = (gap.normalize_or_zero() * most - self.accel).clamp_length_max(jerk * dt_s);
         self.accel += change;
         self.speed += self.accel * dt_s;
@@ -117,35 +130,43 @@ impl Command {
 }
 
 #[derive(Debug, Clone)]
-struct Flight {
-    mode: FlightMode,
+pub(crate) struct Flight {
+    pub mode: FlightMode,
     /// Share of the push and turn that is given: goes to 0 on the ground.
-    power: f64,
+    pub power: f64,
     /// Horizontal heading the ship shall have, and its turn to port.
-    bow: DVec3,
-    turn_rad_s: f64,
+    pub bow: DVec3,
+    pub turn_rad_s: f64,
     /// Level speed to starboard and ahead of `bow`.
-    pace: Command,
+    pub pace: Command,
     /// Climb, in x.
-    climb: Command,
+    pub climb: Command,
     /// Height still to climb to the one held.
-    rise_m: Option<f64>,
+    pub rise_m: Option<f64>,
     /// The point held.
-    hold_m: Option<DVec3>,
+    pub hold_m: Option<DVec3>,
     /// Speed ahead that cruise holds.
-    cruise_m_s: f64,
+    pub cruise_m_s: f64,
     /// The key that slows the ship in cruise was pressed at speed: it stops at a standstill.
-    braking: bool,
+    pub braking: bool,
     /// Tangents of the lean to starboard and ahead.
-    lean: DVec2,
-    lean_rate: DVec2,
-    contact_s: f64,
-    clear_s: f64,
+    pub lean: DVec2,
+    pub lean_rate: DVec2,
+    pub contact_s: f64,
+    pub clear_s: f64,
     /// Share of the lift that is given while settling.
-    carried: f64,
+    pub carried: f64,
     /// The thrust goes down after a landing.
-    ending: bool,
-    lookout: Lookout,
+    pub ending: bool,
+    /// How long the hull has lain still on something, and how long the ship has slid.
+    pub lies_s: f64,
+    pub slides_s: f64,
+    /// Back in the air from a slope too steep to stand on; and the key down was let go since.
+    pub too_steep: bool,
+    pub let_go: bool,
+    /// The axis up as the computer takes it.
+    pub up: f64,
+    pub lookout: Lookout,
 }
 
 fn smooth(x: f64) -> f64 {
@@ -158,7 +179,7 @@ fn tan(angle_rad: f64) -> f64 {
     sin / cos
 }
 
-fn axis(value: f64) -> f64 {
+pub(crate) fn axis(value: f64) -> f64 {
     if value.is_finite() {
         value.clamp(-1.0, 1.0)
     } else {
@@ -170,6 +191,11 @@ impl Computer {
     /// Forgets the flight, for a ship whose engines stop or that was put elsewhere.
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// The ship hovers over a slope it slid on.
+    pub fn too_steep(&self) -> bool {
+        self.flight.as_ref().is_some_and(|f| f.too_steep)
     }
 
     /// Learns from a step what the air did. In contact the ground would count as air.
@@ -220,11 +246,18 @@ impl Computer {
             return (FlightMode::Manual, Some(by_hand(controls, senses)));
         }
         let up = -gravity / g;
+        let starts = self.flight.is_none();
         let flight = self
             .flight
             .get_or_insert_with(|| Flight::start(&senses.state.pose, up));
         flight.keep_bow(&senses.state.pose, up);
-        let view = View::new(senses, up, g, flight.bow);
+        let mut view = View::new(senses, up, g, flight.bow);
+        flight.feel_hull(senses, &mut view);
+        if starts && !view.contact && view.height_m > STANDS_BELOW_M {
+            // Engines on in the air, or the computer after a pilot by hand: it flies at once.
+            flight.take_over(senses, &view, None);
+            flight.power = 1.0;
+        }
         flight.choose_mode(controls, senses, &view);
         if flight.mode == FlightMode::Landed {
             return (FlightMode::Landed, None);
@@ -253,6 +286,7 @@ fn by_hand(controls: &Controls, senses: &Senses) -> Wish {
             -axis(controls.turn),
             -axis(controls.roll),
         ) * MANUAL_SPIN_RAD_S2,
+        turn: DVec3::ONE,
     }
 }
 
@@ -276,6 +310,11 @@ impl Flight {
             clear_s: 0.0,
             carried: 1.0,
             ending: false,
+            lies_s: 0.0,
+            slides_s: 0.0,
+            too_steep: false,
+            let_go: false,
+            up: 0.0,
             lookout: Lookout::default(),
         };
         flight.take_lean(pose, up);
@@ -283,7 +322,7 @@ impl Flight {
     }
 
     /// Starts the lean from the one the ship has.
-    fn take_lean(&mut self, pose: &Pose, up: DVec3) {
+    pub fn take_lean(&mut self, pose: &Pose, up: DVec3) {
         let mast = pose.dir_out(DVec3::Y);
         let upright = mast.dot(up).max(0.5);
         self.lean = DVec2::new(mast.dot(self.bow.cross(up)), mast.dot(self.bow)) / upright;
@@ -299,82 +338,6 @@ impl Flight {
         }
     }
 
-    fn choose_mode(&mut self, controls: &Controls, senses: &Senses, view: &View) {
-        let dt_s = senses.dt_s;
-        if view.contact {
-            self.contact_s += dt_s;
-            self.clear_s = 0.0;
-        } else {
-            self.contact_s = 0.0;
-            self.clear_s += dt_s;
-        }
-        let up = axis(controls.up);
-        let handling = &senses.desc.handling;
-        if self.mode == FlightMode::Landed {
-            let falls = self.clear_s > 0.3;
-            if !falls && (up <= 0.0 || senses.state.fuel_kg <= 0.0) {
-                return;
-            }
-            // Takes over the ship as it moves.
-            self.mode = FlightMode::Hover;
-            self.bow = heading(&senses.state.pose, view.up);
-            self.turn_rad_s = 0.0;
-            self.take_lean(&senses.state.pose, view.up);
-            self.pace = Command {
-                speed: view.pace,
-                accel: DVec2::ZERO,
-            };
-            self.climb = Command {
-                speed: DVec2::new(view.climb, 0.0),
-                accel: DVec2::ZERO,
-            };
-            self.hold_m = None;
-            self.rise_m = (!falls).then_some(LIFT_OFF_M);
-            self.ending = false;
-        }
-        if up < 0.0 {
-            self.rise_m = None;
-        }
-        let idle = up == 0.0
-            && axis(controls.ahead) == 0.0
-            && axis(controls.starboard) == 0.0
-            && self.rise_m.unwrap_or(0.0) < 0.3
-            && self.contact_s > SETTLE_AFTER_S;
-        let slow = view.pace.length() < 2.0;
-        if up > 0.0 || self.clear_s > 0.3 {
-            self.ending = false;
-        } else if self.is_settling(view)
-            && (up < 0.0 || idle)
-            && slow
-            && (view.firm || self.contact_s > SETTLE_AT_MOST_S)
-        {
-            self.ending = true;
-        }
-        let goal = if self.ending { 0.0 } else { 1.0 };
-        let ramp_s = if view.contact {
-            POWER_S
-        } else {
-            POWER_IN_AIR_S
-        };
-        self.power += (goal - self.power).clamp(-dt_s / ramp_s, dt_s / ramp_s);
-        if self.ending && self.power <= 0.0 {
-            self.mode = FlightMode::Landed;
-            return;
-        }
-        // A little apart, so that the mode does not flicker over rough ground.
-        if self.mode == FlightMode::Hover && view.height_m > 1.05 * handling.hover_below_m {
-            self.mode = FlightMode::Cruise;
-            self.cruise_m_s = self.pace.speed.y;
-        } else if self.mode == FlightMode::Cruise && view.height_m < 0.95 * handling.hover_below_m {
-            self.mode = FlightMode::Hover;
-        }
-    }
-
-    /// Touches the ground and is not on the way up.
-    fn is_settling(&self, view: &View) -> bool {
-        view.contact && self.rise_m.unwrap_or(0.0) < 0.3
-    }
-
     fn wish(
         &mut self,
         controls: &Controls,
@@ -385,18 +348,28 @@ impl Flight {
     ) -> Wish {
         let dt_s = senses.dt_s;
         let handling = &senses.desc.handling;
-        let settling = self.is_settling(view) && axis(controls.up) <= 0.0;
+        let agility = Agility::new(senses, view.up, view.gravity);
+        let settling = self.is_settling(view) && self.up <= 0.0;
         let lifting = view.contact && self.power < 1.0;
-        let ahead = self.lookout.ahead(senses, view);
+        let keys = DVec2::new(axis(controls.starboard), axis(controls.ahead));
+        let brakes_with = agility.push.min_element();
+        let course = Course {
+            wanted_m_s: keys * (COURSE_SHARE * handling.hover_m_s),
+            sinking: self.up < 0.0,
+            delay_s: 0.8 / (brakes_with * brakes_with),
+        };
+        let ahead = self.lookout.ahead(senses, view, &course);
 
-        self.steer_climb(controls, senses, view, &ahead, settling, lifting);
-        let turn_accel = self.steer_turn(controls, handling, view, dt_s);
-        let jerk = self.steer_pace(controls, senses, view, &ahead, settling || lifting);
+        let hold = settling || lifting;
+        self.steer_climb(senses, view, &ahead, agility.spare_m_s2, settling, lifting);
+        let turn_accel = self.steer_turn(controls, senses, view, &agility);
+        let jerk = self.steer_pace(controls, senses, view, &ahead, &agility, hold);
 
         // Level push to starboard and ahead: the command, the pull into the turn, the error.
         let (r, v) = (self.turn_rad_s, self.pace.speed);
         let into_turn = DVec2::new(-r * v.y, r * v.x);
-        let error = ((v - view.pace) * SPEED_GAIN).clamp_length_max(MAX_CORRECTION_M_S2);
+        let error =
+            ((v - view.pace) * agility.push * SPEED_GAIN).clamp_length_max(MAX_CORRECTION_M_S2);
         let air = DVec2::new(air_m_s2.dot(view.starboard), air_m_s2.dot(self.bow));
         let push = self.pace.accel + into_turn + error - air;
         let coming = jerk + DVec2::new(-turn_accel * v.y, turn_accel * v.x);
@@ -412,35 +385,52 @@ impl Flight {
             (self.carried + 2.0 * step).min(1.0)
         };
 
+        // The hull behind the wanted lean: the way it leans now is where the thrust can push.
+        let mast = senses.state.pose.dir_out(DVec3::Y);
+        let upright = mast.dot(view.up);
+        let leans = DVec2::new(mast.dot(view.starboard), mast.dot(self.bow)) / upright.max(0.5);
+        let behind = if upright > 0.5 {
+            (leans - self.lean).length()
+        } else {
+            LAGS_FULLY_RAD
+        };
+        let lags = smooth((behind - LAGS_FROM_RAD) / (LAGS_FULLY_RAD - LAGS_FROM_RAD));
+        self.lean += (leans.clamp_length_max(1.0) - self.lean) * (lags * dt_s);
+        let had = push * agility.swings + leans * lift * (DVec2::ONE - agility.swings);
+        let given = push + (had - push) * lags;
+
         let goal = if settling {
             // Feet on a slope: the hull lies down along it.
             let n = view.normal;
             DVec2::new(n.dot(view.starboard), n.dot(self.bow)) / n.dot(view.up).max(0.5)
         } else {
-            let swings = swing_share(senses);
-            (push + coming * LEAN_DELAY_S) * (DVec2::ONE - swings) / lift
+            let delay_s = DVec2::splat(2.0 / LEAN_RATE) / agility.lean;
+            (push + coming * delay_s) * (DVec2::ONE - agility.swings) / lift
         };
         let goal = goal.clamp_length_max(tan(handling.lean_rad));
-        let lean_accel =
-            (goal - self.lean) * (LEAN_RATE * LEAN_RATE) - self.lean_rate * (2.0 * LEAN_RATE);
+        let rate = agility.lean * LEAN_RATE;
+        let lean_accel = (goal - self.lean) * rate * rate - self.lean_rate * rate * 2.0;
         self.lean_rate += lean_accel * dt_s;
         self.lean += self.lean_rate * dt_s;
 
-        let spin = self.righting(senses, view, turn_accel, lean_accel) - air_rad_s2;
         let pose = &senses.state.pose;
+        let spin =
+            self.righting(senses, view, &agility, turn_accel, lean_accel) - pose.dir_in(air_rad_s2);
+        let most = agility.spin_rad_s2.min(DVec3::splat(MAX_SPIN_RAD_S2));
         Wish {
             axes: [view.starboard, view.up, self.bow].map(|a| pose.dir_in(a)),
-            push_m_s2: DVec3::new(push.x, lift * self.carried, push.y) * self.power,
-            spin_rad_s2: pose.dir_in(spin.clamp_length_max(MAX_SPIN_RAD_S2)) * self.power,
+            push_m_s2: DVec3::new(given.x, lift * self.carried, given.y) * self.power,
+            spin_rad_s2: spin.clamp(-most, most) * self.power,
+            turn: agility.turn,
         }
     }
 
     fn steer_climb(
         &mut self,
-        controls: &Controls,
         senses: &Senses,
         view: &View,
         ahead: &Ahead,
+        spare_m_s2: f64,
         settling: bool,
         lifting: bool,
     ) {
@@ -448,7 +438,7 @@ impl Flight {
         if let Some(rise) = &mut self.rise_m {
             *rise -= view.climb * dt_s;
         }
-        let up = axis(controls.up);
+        let up = self.up;
         // The height at which the sink of now has ended.
         let height = (view.height_m + self.climb.speed.x.min(0.0) * 0.6).max(0.0);
         let sink = (SINK_PER_M * height)
@@ -468,8 +458,9 @@ impl Flight {
             }
             0.0
         };
-        let urgent = ahead.climb_m_s > goal;
-        if urgent && !settling {
+        let gives_way = up >= 0.0 || ahead.climb_m_s > GIVES_WAY_M_S;
+        let urgent = ahead.climb_m_s > goal && gives_way && !settling;
+        if urgent {
             goal = ahead.climb_m_s;
             self.rise_m = None;
         }
@@ -478,24 +469,31 @@ impl Flight {
             self.climb = Command::default();
             return;
         }
-        let (accel, jerk) = if urgent {
+        let falls = -view.climb;
+        let room = view.height_m - 0.4 * falls - HARD_BRAKE_ROOM_M;
+        let brake = falls * falls / (2.0 * room.max(1.0));
+        let (accel, jerk) = if falls > sink && brake > HARD_BRAKE_M_S2 {
+            let brake = (1.3 * brake).min(spare_m_s2.max(CLIMB_ACCEL_M_S2));
+            (brake, HARD_JERK_M_S3)
+        } else if urgent {
             (URGENT_CLIMB_ACCEL_M_S2, URGENT_JERK_M_S3)
         } else {
             (CLIMB_ACCEL_M_S2, JERK_M_S3)
         };
         let lag = (self.climb.speed.x - view.climb).clamp(-MAX_LAG_M_S, MAX_LAG_M_S);
         self.climb.speed.x = view.climb + lag;
-        self.climb.ease(DVec2::new(goal, 0.0), accel, jerk, dt_s);
+        (self.climb).ease(DVec2::new(goal, 0.0), accel, jerk, 1.0, dt_s);
     }
 
     /// Turns the wanted heading and returns the change of its turn rate.
     fn steer_turn(
         &mut self,
         controls: &Controls,
-        handling: &Handling,
+        senses: &Senses,
         view: &View,
-        dt_s: f64,
+        agility: &Agility,
     ) -> f64 {
+        let (handling, dt_s) = (&senses.desc.handling, senses.dt_s);
         let speed = self.pace.speed.length().max(0.1);
         let to_side = view.gravity * tan(TURN_LEAN_SHARE * handling.lean_rad);
         let goal = if view.contact {
@@ -503,7 +501,11 @@ impl Flight {
         } else {
             -axis(controls.turn) * handling.turn_rad_s.min(to_side / speed)
         };
-        let most = TURN_ACCEL_RAD_S2.min(JERK_M_S3 / speed) * dt_s;
+        let jerk = JERK_M_S3 * agility.push.x * agility.push.x;
+        let most = TURN_ACCEL_RAD_S2
+            .min(0.5 * agility.spin_rad_s2.y)
+            .min(jerk / speed)
+            * dt_s;
         let change = (goal - self.turn_rad_s).clamp(-most, most);
         self.turn_rad_s += change;
         self.bow = turn_about(view.up, self.turn_rad_s * dt_s) * self.bow;
@@ -517,6 +519,7 @@ impl Flight {
         senses: &Senses,
         view: &View,
         ahead: &Ahead,
+        agility: &Agility,
         stay: bool,
     ) -> DVec2 {
         let dt_s = senses.dt_s;
@@ -550,8 +553,13 @@ impl Flight {
             goal.y = wish.y * if wish.y > 0.0 { most } else { back };
         }
 
+        let per_m = if self.up < 0.0 {
+            LANDING_SPEED_PER_M
+        } else {
+            SPEED_PER_M
+        };
         let safe = (ahead.speed_m_s)
-            .min(SPEED_AT_GROUND_M_S + SPEED_PER_M * view.height_m)
+            .min(SPEED_AT_GROUND_M_S + per_m * view.height_m)
             .max(0.0);
         let limited = goal.length() > safe;
         goal = goal.clamp_length_max(safe);
@@ -568,13 +576,13 @@ impl Flight {
             if off.length() > MAX_HOLD_M {
                 self.hold_m = None;
             } else {
-                goal = (off * HOLD_GAIN).clamp_length_max(MAX_HOLD_M_S);
+                goal = (off * agility.push * HOLD_GAIN).clamp_length_max(MAX_HOLD_M_S);
             }
         } else if self.pace.speed.length() < 0.05 && view.pace.length() < 0.3 {
             self.hold_m = Some(at);
         }
 
-        let braking = limited && self.pace.speed.length() > safe;
+        let braking = self.too_steep || limited && self.pace.speed.length() > safe;
         let speed = self.pace.speed.length();
         let share = if braking {
             1.0
@@ -585,39 +593,38 @@ impl Flight {
         // A ship pushed off its course eases back from where the push left it.
         let lag = (self.pace.speed - view.pace).clamp_length_max(MAX_LAG_M_S);
         self.pace.speed = view.pace + lag;
-        (self.pace).ease(goal, share * handling.accel_m_s2, jerk, dt_s)
+        // A push along both axes goes at the rate of the slower one.
+        let gap = (goal - self.pace.speed).abs().normalize_or(DVec2::X);
+        let rate = (gap * gap).dot(agility.push);
+        (self.pace).ease(goal, share * handling.accel_m_s2, jerk, rate, dt_s)
     }
 
-    /// The turn, outer axes, that brings the hull to the wanted lean and heading.
-    fn righting(&self, senses: &Senses, view: &View, turn_accel: f64, lean_accel: DVec2) -> DVec3 {
+    /// The turn about the ship's axes that brings the hull to the wanted lean and heading.
+    fn righting(
+        &self,
+        senses: &Senses,
+        view: &View,
+        agility: &Agility,
+        turn_accel: f64,
+        lean_accel: DVec2,
+    ) -> DVec3 {
         let out = |lean: DVec2| view.starboard * lean.x + self.bow * lean.y;
         let mast = view.up + out(self.lean);
         let size = mast.length();
         let mast = mast / size;
         let aft = level(-self.bow, mast).normalize();
         let wanted = DQuat::from_mat3(&DMat3::from_cols(mast.cross(aft), mast, aft));
-        let off = wanted * senses.state.pose.orientation.inverse();
+        let pose = &senses.state.pose;
+        let off = wanted * pose.orientation.inverse();
         let off = DVec3::new(off.x, off.y, off.z) * if off.w < 0.0 { -2.0 } else { 2.0 };
-        let spin = view.up * self.turn_rad_s
-            + mast.cross(out(self.lean_rate)) / size
-            + (off * ATTITUDE_GAIN).clamp_length_max(MAX_RIGHTING_RAD_S);
+        let off = pose.dir_in(off);
+        // No faster than the ship can stop again at the end.
+        let stops = (off.abs() * agility.spin_rad_s2).to_array().map(f64::sqrt);
+        let most = DVec3::from_array(stops).min(DVec3::splat(MAX_RIGHTING_RAD_S));
+        let back = (off * agility.turn * ATTITUDE_GAIN).clamp(-most, most);
+        let spin = view.up * self.turn_rad_s + mast.cross(out(self.lean_rate)) / size;
         let ahead = view.up * turn_accel + mast.cross(out(lean_accel)) / size;
-        ahead + (spin - senses.state.spin_rad_s) * SPIN_GAIN
+        let error = pose.dir_in(spin - senses.state.spin_rad_s) + back;
+        pose.dir_in(ahead) + error * agility.turn * SPIN_GAIN
     }
-}
-
-/// How much of the greatest level acceleration the engines give by turning, to the side and
-/// ahead; the lean gives the rest.
-fn swing_share(senses: &Senses) -> DVec2 {
-    let mut reach = DVec2::ZERO;
-    for (thruster, limit) in senses.desc.thrusters.iter().zip(senses.limits) {
-        if let Some(swing) = thruster.swing.filter(|_| thruster.main) {
-            let least = swing.min_rad.abs().min(swing.max_rad.abs());
-            let across = swing.axis.cross(thruster.direction).abs();
-            reach += DVec2::new(across.x, across.z)
-                * (thruster.max_n * limit * sin_cos(least.min(1.5)).0);
-        }
-    }
-    let needed = senses.weight.mass_kg * senses.desc.handling.accel_m_s2;
-    (reach / needed).min(DVec2::ONE)
 }

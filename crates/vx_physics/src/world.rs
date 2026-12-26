@@ -104,7 +104,7 @@ impl Physics {
     }
 
     /// Adds a ship at rest with a full tank, no cargo and its legs out.
-    pub fn add_ship(&mut self, desc: ShipDesc, pose: Pose) -> ShipId {
+    pub fn add_ship(&mut self, mut desc: ShipDesc, pose: Pose) -> ShipId {
         let id = ShipId(self.next_id);
         self.next_id += 1;
         // Never put to sleep by the library, whose limits are wider than the ones here.
@@ -125,6 +125,7 @@ impl Physics {
                 Some(body),
             );
         }
+        desc.handling = desc.handling.checked();
         let fuel_kg = desc.tank.capacity_kg;
         let weight = Weight::new(&desc, fuel_kg, 0.0, &pose);
         let boxes = desc.hull.iter().chain(&desc.floats);
@@ -156,6 +157,7 @@ impl Physics {
             waits_for_ground: false,
             touchdown_m_s: 0.0,
             touchdowns: 0,
+            too_steep: false,
         };
         let mut ship = Ship {
             controls: Controls::default(),
@@ -587,6 +589,7 @@ impl Ship {
             self.targets.fill(ThrusterTarget::default());
             FlightMode::Off
         };
+        self.state.too_steep = self.computer.too_steep();
         let has_fuel = self.state.fuel_kg > 0.0;
         let mut main_n = 0.0;
         for (i, thruster) in self.desc.thrusters.iter().enumerate() {

@@ -455,41 +455,61 @@ fn a_descent_at_speed_and_a_fall_end_softly() {
 #[test]
 fn a_beginner_who_lets_go_is_safe() {
     for (name, desc) in both() {
-        for seed in 1..=6_u64 {
+        for seed in 1..=12_u64 {
             let mut bits = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let mut axis = || {
+            let mut key = |of: u64| {
                 bits ^= bits << 13;
                 bits ^= bits >> 7;
                 bits ^= bits << 17;
-                (bits % 3) as f64 - 1.0
+                (bits >> 20) % of
             };
+            // Every second run also plays with the switches: the computer, the engines, the legs.
+            let switches = seed % 2 == 0;
             let site = planet();
-            let mut pilot = Pilot::aboard(desc.clone(), site, site.above(25.0));
+            let height_m = if switches { 150.0 } else { 25.0 };
+            let mut pilot = Pilot::aboard(desc.clone(), site, site.above(height_m));
             site.lay_wide(&mut pilot.physics);
-            let mut worst = 0.0_f64;
-            let (mut low, mut hardest) = (false, 0.0_f64);
-            for _ in 0..40 {
-                let (ahead, side, turn) = (axis(), axis(), axis());
+            let (mut worst, mut hardest) = (0.0_f64, 0.0_f64);
+            for i in 0..40 {
+                let axes = [(); 6].map(|()| key(3) as f64 - 1.0);
+                let [ahead, starboard, up, turn, pitch, roll] = axes;
                 // Down more often than up, so that it plays about the ground.
-                let up = (axis() - f64::from(low)).max(-1.0);
-                low = !low;
-                let track = pilot.fly(1.5, |c| {
-                    (c.ahead, c.starboard, c.up, c.turn) = (ahead, side, up, turn);
+                let up = (up - f64::from(i % 2)).max(-1.0);
+                let by_hand = switches && key(5) == 0;
+                let engines = !switches || key(8) != 0;
+                let gear_down = !switches || key(2) == 0;
+                let boost = key(2) == 0;
+                let seconds = if by_hand || !engines { 0.7 } else { 1.5 };
+                let track = pilot.fly(seconds, |c| {
+                    *c = Controls {
+                        engines,
+                        computer: !by_hand,
+                        gear_down,
+                        ahead,
+                        starboard,
+                        up,
+                        turn,
+                        pitch,
+                        roll,
+                        boost,
+                    };
                 });
                 worst = worst.max(track.most(|s| s.tilt_deg));
                 hardest = hardest.max(pilot.state().touchdown_m_s);
             }
-            pilot.fly(25.0, |_| {});
+            pilot.fly(30.0, |_| {});
             let state = pilot.state();
             println!(
                 "{name} {seed}: tilt {worst:.1}, {} touches at up to {hardest:.2} m/s, at last {:.4} m/s",
                 state.touchdowns,
                 state.velocity_m_s.length()
             );
-            assert!(worst < 40.0 && hardest < 1.5);
+            // By hand and without engines a ship may hit the ground, but not with the computer.
+            assert!(switches || (worst < 40.0 && hardest < 1.5));
             // Above 200 m it cruises on level at its speed; below it stands or has landed.
             assert!(state.velocity_m_s.dot(site.up()).abs() < 0.1);
             assert!(state.mode == FlightMode::Cruise || state.velocity_m_s.length() < 0.1);
+            assert!(state.pose.dir_out(DVec3::Y).dot(site.up()) > 0.99);
         }
     }
 }
