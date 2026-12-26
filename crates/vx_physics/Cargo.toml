@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 glam.workspace = true
+rapier3d-f64.workspace = true
 vx_core.workspace = true
 
 [lints]
