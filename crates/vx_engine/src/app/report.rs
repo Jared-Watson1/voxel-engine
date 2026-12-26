@@ -17,6 +17,7 @@ use crate::scene::resolution::ResolutionState;
 use crate::scene::rivers::RiverSet;
 use crate::scene::sky::clock_text;
 use crate::scene::world::{STAGE_GENERATE, STAGE_MESH};
+use crate::ship::FleetStats;
 use crate::ui::overlay::OverlayData;
 
 impl Running {
@@ -53,9 +54,9 @@ impl Running {
             "camera {:.1} m from the centre, {} mode, feet {:.1} {:.1} {:.1}, speed {:.2} m/s, grounded {}",
             self.view.camera.position.m.length(),
             self.view.player.mode.name(),
-            self.view.player.feet.m.x,
-            self.view.player.feet.m.y,
-            self.view.player.feet.m.z,
+            self.view.player.feet().m.x,
+            self.view.player.feet().m.y,
+            self.view.player.feet().m.z,
             self.view.player.speed_m_s(),
             self.view.player.grounded
         );
@@ -107,6 +108,19 @@ impl Running {
             memory.frame_resources_bytes(),
             Budgets::GPU_FRAME_RESOURCES_BYTES,
         ));
+        let ships = self.ships.stats();
+        if ships.count > 0 {
+            uses.push(BudgetUse::bytes(
+                "gpu ship memory",
+                memory.ship_bytes,
+                Budgets::GPU_SHIP_BYTES,
+            ));
+            uses.push(BudgetUse::ms(
+                "ships, main thread",
+                ships.main_ms,
+                Budgets::SHIP_MAIN_MS,
+            ));
+        }
         if let Some(c) = self.renderer.cull_stats() {
             uses.push(BudgetUse::count(
                 "triangles on screen",
@@ -131,6 +145,13 @@ impl Running {
                 t.river_depth_ms(),
                 Budgets::RIVER_DEPTH_MS,
             ));
+            if ships.count > 0 {
+                uses.push(BudgetUse::ms(
+                    "gpu ships (shadow + light)",
+                    t.ship_shadow_ms() + t.ship_light_ms(),
+                    Budgets::SHIP_GPU_MS,
+                ));
+            }
             uses.push(BudgetUse::ms("gpu ao", t.ao_ms(), Budgets::AO_MS));
             // The water is shaded inside the lighting pass (D42); `--no-water` separates it.
             uses.push(BudgetUse::ms(
@@ -177,6 +198,35 @@ impl Running {
         self.scene
             .as_ref()
             .map_or(&self.no_rivers, PlanetScene::rivers)
+    }
+
+    /// The overlay's rows about the ships, none before a game has spawned one.
+    fn ship_rows(&self) -> Vec<(&'static str, String)> {
+        let FleetStats {
+            count,
+            faces,
+            main_ms,
+        } = self.ships.stats();
+        if count == 0 {
+            return Vec::new();
+        }
+        let drawn = self.renderer.ship_stats().drawn;
+        let megabytes = self.renderer.gpu_memory().ship_bytes as f64 / 1.0e6;
+        let mut rows = vec![(
+            "ships",
+            format!("{count}, {drawn} drawn, {faces} faces, {megabytes:.1} MB, {main_ms:.2} ms"),
+        )];
+        if let Some(id) = self.view.aboard() {
+            let seat = match self.view.seat() {
+                Some((_, seat)) => format!(", in seat {seat}"),
+                None => String::new(),
+            };
+            let name = self.ships.model(id).map_or("", |m| &m.name);
+            rows.push(("aboard", format!("{name} ({}){seat}", id.0)));
+            let room = self.ships.room_name(id, self.view.camera.position.m);
+            rows.push(("room", room.unwrap_or("none").to_string()));
+        }
+        rows
     }
 
     pub(super) fn overlay_data(
@@ -267,6 +317,7 @@ impl Running {
                     String::new()
                 }
             )),
+            ship_rows: self.ship_rows(),
             game_rows,
             controls,
             flight_progress: self.view.flight.as_ref().map(Flight::progress),
@@ -357,7 +408,7 @@ impl Running {
             scene_size: self.renderer.scene_size(),
             render_scale: self.renderer.render_scale(),
             dynamic_resolution: self.dynamic_resolution.is_some(),
-            feet_m: self.view.player.feet.m,
+            feet_m: self.view.player.feet().m,
             atlas_report: self.atlas_report.clone(),
             rivers: RiverCounts {
                 tiles: rivers.tile_count(),
@@ -378,6 +429,8 @@ impl Running {
                     outside_samples: w.outside_samples,
                 }),
             shadow: self.shadow_bench.report(),
+            ships: self.ships.stats(),
+            ships_drawn: self.renderer.ship_stats().drawn,
             game_lines,
         }
     }

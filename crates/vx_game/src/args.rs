@@ -78,6 +78,8 @@ OPTIONS:
                             water's share of the lighting pass)
     --no-vegetation         draw without the plants and rocks (the A/B that measures their
                             share of the G-buffer and shadow passes)
+    --no-ships              draw without the ships (the A/B that measures their share); they can
+                            be walked in all the same
     --no-surface-map        draw the far terrain without the planet surface map (neither loaded
                             nor baked; the A/B of its cost and look)
     --no-impostors          draw the trees as models to the vegetation range, without impostors

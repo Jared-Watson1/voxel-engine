@@ -13,6 +13,7 @@ use crate::args::EngineArgs;
 use crate::control::ViewController;
 use crate::harness::bench_line::BenchLine;
 use crate::scene::PlanetScene;
+use crate::ship::Ships;
 
 /// A game on the engine. Every hook runs on the main thread, so none reads files or generates
 /// (D9). In an automated run no input reaches the game.
@@ -59,19 +60,20 @@ pub trait Game: Sized + 'static {
 
     /// Input that egui took neither for the debug overlay nor for the game's own widgets, which
     /// share one context; Tab and the loss of the focus always come here. [`Handled::No`] leaves a
-    /// key or a scroll to the engine: the movement keys move the view and a scroll scales the fly
-    /// speed. The right button turns the view whatever the answer, unless the hook clears
+    /// key, a scroll or a look to the engine: the movement keys move the view, a scroll scales
+    /// the fly speed and a look turns the view. The right button turns the view whatever the answer, unless the hook clears
     /// [`Shell::looking`].
     ///
     /// A game that takes over the movement keys calls `ctx.view.release_keys()` at that moment:
     /// the view never sees the release of a key answered with [`Handled::Yes`], so a key held
-    /// until then would keep the walker walking.
+    /// until then would keep the walker walking. [`ViewController::sit`] and
+    /// [`ViewController::stand_up`] do it by themselves.
     fn input(&mut self, _ctx: &mut Ctx, _event: &InputEvent) -> Handled {
         Handled::No
     }
 
-    /// A fixed step of `dt_s`, in real time whatever the warp of the sky. In walk mode the
-    /// player has just taken the same step; the camera moves to its eye after the last step of
+    /// A fixed step of `dt_s`, in real time whatever the warp of the sky. The ships have just taken
+    /// the same step (D81) and, in walk mode, the player after them; the camera moves to its eye after the last step of
     /// the frame. The hook also runs before there is a world, in fly mode and during a scripted
     /// flight, when the player takes no step. A frame runs at most 8 steps and drops the time
     /// beyond them. [`Shell::now_s`] is wall time and must not enter a simulation (rule 8).
@@ -84,6 +86,13 @@ pub trait Game: Sized + 'static {
     /// frame, and [`Shell`] is only read here: store a click and act on it in [`Game::update`],
     /// and count nothing per call.
     fn ui(&mut self, _ctx: &Ctx, _egui: &egui::Context) {}
+
+    /// Draws the instruments that the ships' screens show (D90), on a context of its own of 2048 x
+    /// 1024 points. Called once a frame while a ship with screens is within 6 m of the eye; `false`
+    /// leaves the texture as it is.
+    fn panel(&mut self, _ctx: &Ctx, _egui: &egui::Context) -> bool {
+        false
+    }
 
     /// Rows of the debug overlay, each a label and its text.
     fn overlay_rows(&self) -> Vec<(&'static str, String)> {
@@ -101,6 +110,8 @@ pub struct Ctx<'a> {
     /// `None` until the startup thread has handed over a world.
     pub scene: Option<&'a mut PlanetScene>,
     pub view: &'a mut ViewController,
+    /// The ships, which outlive a rebuilt world.
+    pub ships: &'a mut Ships,
     pub renderer: &'a mut Renderer,
     /// The workers for heavy work (D9), shared with the engine. A game spawns its jobs under
     /// [`STAGE_GAME`](crate::STAGE_GAME), with a `Priority` and a `CancelToken` of `vx_core`.
@@ -180,6 +191,11 @@ pub enum InputEvent {
     },
     Scroll {
         lines: f64,
+    },
+    /// The mouse moved while it turns the view; [`Handled::Yes`] keeps the view still.
+    Look {
+        dx_px: f64,
+        dy_px: f64,
     },
     /// The window lost the focus; the engine has released the keys and freed the cursor.
     FocusLost,

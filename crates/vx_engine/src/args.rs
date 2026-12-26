@@ -106,6 +106,9 @@ pub struct EngineArgs {
     /// Draw without the vegetation (D59): its cull and its draws in the G-buffer and the
     /// cascades are skipped (the scatter still runs), the A/B of `Budgets::VEGETATION_MS`.
     pub no_vegetation: bool,
+    /// Leave the ships out of the picture (D77), the A/B of `Budgets::SHIP_GPU_MS`. They are built
+    /// and can be walked in all the same.
+    pub no_ships: bool,
     /// Draw without the planet surface map (M4.8 A): it is neither loaded nor baked and the far
     /// terrain keeps the per vertex materials, the A/B of its cost and look.
     pub no_surface_map: bool,
@@ -251,6 +254,7 @@ impl EngineArgs {
             no_bloom: false,
             no_water: false,
             no_vegetation: false,
+            no_ships: false,
             no_surface_map: false,
             no_impostors: false,
             quality: None,
@@ -323,6 +327,7 @@ impl EngineArgs {
                 "--no-bloom" => args.no_bloom = true,
                 "--no-water" => args.no_water = true,
                 "--no-vegetation" => args.no_vegetation = true,
+                "--no-ships" => args.no_ships = true,
                 "--no-surface-map" => args.no_surface_map = true,
                 "--no-impostors" => args.no_impostors = true,
                 "--quality" => {

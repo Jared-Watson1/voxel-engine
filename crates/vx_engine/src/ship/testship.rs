@@ -1,4 +1,5 @@
-//! A box ship for tests, and one of the hauler's size for timings.
+//! A box ship for tests and for trying the engine without an asset, and one of the hauler's size
+//! for timings.
 
 use glam::{DVec3, UVec3};
 use vx_physics::{AirShape, Handling, ShipBox, ShipDesc, Tank};
@@ -286,6 +287,7 @@ pub(crate) fn test_ship() -> ShipModel {
 }
 
 /// The test ship with its passage walled up.
+#[cfg(test)]
 pub(crate) fn without_passage(mut model: ShipModel) -> ShipModel {
     for z in PASSAGE[2].clone() {
         for y in PASSAGE[1].clone() {
@@ -301,6 +303,7 @@ pub(crate) fn without_passage(mut model: ShipModel) -> ShipModel {
 }
 
 /// The test ship with a wall for a window.
+#[cfg(test)]
 pub(crate) fn without_window(mut model: ShipModel) -> ShipModel {
     for cell in model.hull.grid.cells.iter_mut().filter(|c| **c == GLASS) {
         *cell = HULL;
@@ -345,6 +348,7 @@ fn physics() -> ShipDesc {
 
 /// A ship of the hauler's size: 132 x 66 x 152 hull cells with five rooms, 63 parts of 1/32 m
 /// voxels, 27 paints, 20 lamps, and a skin of plates that keeps the faces from merging too well.
+#[cfg(test)]
 pub(crate) fn big_ship() -> ShipModel {
     let size = UVec3::new(132, 66, 152);
     let paints: Vec<Paint> = (0..27u8)

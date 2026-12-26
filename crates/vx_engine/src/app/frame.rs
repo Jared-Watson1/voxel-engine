@@ -10,7 +10,6 @@ use super::Running;
 use crate::args::EngineArgs;
 use crate::control::ViewController;
 use crate::control::camera::{FlyCamera, MoveInput};
-use crate::control::geometry::radial_up;
 use crate::control::player::{self, PlayerMode, STEP_S};
 use crate::game::Game;
 use crate::harness::flight::Flight;
@@ -21,7 +20,9 @@ use crate::harness::{
 };
 use crate::scene::PlanetScene;
 use crate::scene::resolution::FrameGpuTime;
+use crate::scene::shadows::shadow_light;
 use crate::scene::sky::Sky;
+use crate::ship::Ships;
 use crate::ui::overlay;
 
 /// At most this many GPU spikes are logged with their pass breakdown per run.
@@ -31,11 +32,13 @@ const GPU_SPIKE_LOG_LIMIT: u32 = 24;
 /// instead of hiding in the maximum.
 const LONG_FRAME_MS: f64 = 2.0 * Budgets::FRAME_MS;
 
-/// The fixed steps of one frame. The keys and the heading at its start hold for all of them.
+/// A ship with screens this near has its instruments drawn.
+const PANEL_RANGE_M: f64 = 6.0;
+
+/// The fixed steps of one frame. The keys at its start hold for all of them.
 struct Steps {
     left: u32,
     input: MoveInput,
-    heading: DVec3,
 }
 
 impl Steps {
@@ -44,31 +47,31 @@ impl Steps {
         Self {
             left: clock.advance(dt_s),
             input: view.input,
-            heading: view.camera.forward(),
         }
     }
 
-    /// Runs the engine's part of the next step: the walker's, in walk mode with a world and
-    /// without a scripted flight. `false` when the frame has no step left; after `true` the
-    /// game's part of the step is due.
-    fn run_next(&mut self, view: &mut ViewController, scene: Option<&PlanetScene>) -> bool {
+    /// Runs the engine's part of the next step: the ships' (D81), then the walker's, in walk mode
+    /// with a world and without a scripted flight. `false` when the frame has no step left; after
+    /// `true` the game's part of the step is due.
+    fn run_next(
+        &mut self,
+        view: &mut ViewController,
+        ships: &mut Ships,
+        scene: Option<&PlanetScene>,
+    ) -> bool {
         if self.left == 0 {
             return false;
         }
         self.left -= 1;
-        if let Some(scene) = scene
+        let ground = scene.map(|scene| |p: DVec3| scene.distance_m_at(p));
+        let ground = ground.as_ref().map(|g| g as &dyn Fn(DVec3) -> f64);
+        ships.step(STEP_S, &view.player, ground);
+        if let (Some(scene), Some(ground)) = (scene, ground)
             && view.flight.is_none()
             && view.player.mode == PlayerMode::Walk
         {
-            profiling::scope!("player");
-            view.player.step(
-                self.input,
-                self.heading,
-                STEP_S,
-                scene.planet().surface_gravity_m_s2,
-                &radial_up,
-                &|p: DVec3| scene.distance_m_at(p),
-            );
+            let g_m_s2 = scene.planet().surface_gravity_m_s2;
+            view.step_walker(self.input, STEP_S, g_m_s2, ships, ground);
         }
         true
     }
@@ -89,6 +92,7 @@ impl Running {
         self.take_game_ms(&mut sections);
         self.poll_files(args);
         self.poll_startup(game, args);
+        self.ships.poll(&self.jobs, dt_s, &mut self.renderer);
         sections.polls_ms = ms_since(frame_start) - self.take_game_ms(&mut sections);
 
         let update_start = Instant::now();
@@ -101,9 +105,10 @@ impl Running {
             }
             self.scripted_walk(args);
             let mut steps = Steps::begin(&mut self.fixed_step, dt_s, &self.view);
-            while steps.run_next(&mut self.view, self.scene.as_ref()) {
+            while steps.run_next(&mut self.view, &mut self.ships, self.scene.as_ref()) {
                 self.hook(args, |ctx| game.fixed_update(ctx, STEP_S));
             }
+            self.ships.begin_frame(self.fixed_step.alpha());
             self.update_camera(dt_s);
             let measuring = matches!(self.automation, Automation::Measuring { .. });
             if let Some(scene) = &mut self.scene {
@@ -152,6 +157,7 @@ impl Running {
         let primitives = self
             .egui_ctx
             .tessellate(full_output.shapes, pixels_per_point);
+        let panel = self.draw_panel(game, args);
         sections.egui_ms = ms_since(egui_start) - self.take_game_ms(&mut sections);
 
         let draw_list_start = Instant::now();
@@ -174,6 +180,10 @@ impl Running {
         let shadow =
             self.shadows
                 .frame_view(&mut self.renderer, self.scene.as_ref(), &self.view.camera);
+        let ship_light = sky
+            .and_then(|sky| shadow_light(sky, camera_m))
+            .map(|(_, light)| light);
+        let ships = self.ships.draws(camera_m);
         sections.draw_list_ms = ms_since(draw_list_start);
         let render_start = Instant::now();
         let rendered = {
@@ -211,9 +221,13 @@ impl Running {
                 shadow,
                 night,
                 exposure: self.exposure.control(),
-                ships: &[],
-                ship_light: None,
-                panel: None,
+                ships,
+                ship_light: ship_light.filter(|_| !args.no_shadows),
+                panel: panel.as_ref().map(|primitives| EguiFrame {
+                    primitives,
+                    textures_delta: std::mem::take(&mut self.panel_textures),
+                    pixels_per_point: 1.0,
+                }),
                 egui: Some(EguiFrame {
                     primitives: &primitives,
                     textures_delta: full_output.textures_delta,
@@ -245,6 +259,11 @@ impl Running {
                 self.bench_samples.push(dt_s * 1.0e3, cpu_ms);
                 self.peaks.cpu_ms_max = self.peaks.cpu_ms_max.max(cpu_ms);
                 self.record_stream(dt_s * 1.0e3);
+                let ships = &mut self.peaks.ships;
+                let main_ms = self.ships.stats().main_ms;
+                ships.frames += 1;
+                ships.main_ms_sum += main_ms;
+                ships.main_ms_max = ships.main_ms_max.max(main_ms);
                 if dt_s * 1.0e3 > LONG_FRAME_MS {
                     self.peaks.long_frames += 1;
                     self.peaks.long_frame_cpu_ms_sum += cpu_ms;
@@ -300,6 +319,8 @@ impl Running {
                     p.gpu_lighting_ms_sum += t.pass_ms("lighting").unwrap_or(0.0);
                     p.gpu_ambient_ms_sum += t.pass_ms("lighting ambient").unwrap_or(0.0);
                     p.gpu_sky_and_post_ms_sum += sky_and_post;
+                    p.ships.shadow_ms_sum += t.ship_shadow_ms();
+                    p.ships.light_ms_sum += t.ship_light_ms();
                     p.gpu_total_ms_max = p.gpu_total_ms_max.max(total);
                     p.gpu_sky_ms_max = p.gpu_sky_ms_max.max(sky);
                     p.gpu_river_depth_ms_max = p.gpu_river_depth_ms_max.max(river_depth);
@@ -345,9 +366,45 @@ impl Running {
         ms
     }
 
+    /// Lets the game draw its instruments while a ship with screens is near (D90). `None` leaves
+    /// their texture as it is; what egui changed of its own textures then waits for the next time,
+    /// because it says so only once.
+    fn draw_panel<G: Game>(
+        &mut self,
+        game: &mut G,
+        args: &EngineArgs,
+    ) -> Option<Vec<egui::ClippedPrimitive>> {
+        let eye_m = self.view.camera.position.m;
+        if !self.ships.screens_near(eye_m, PANEL_RANGE_M) {
+            return None;
+        }
+        profiling::scope!("panel");
+        let (w, h) = vx_render::PANEL_SIZE;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w as f32, h as f32),
+            )),
+            time: Some(self.started.elapsed().as_secs_f64()),
+            ..Default::default()
+        };
+        let mut drawn = false;
+        let panel_ctx = self.panel_ctx.clone();
+        let output = panel_ctx.run_pass(input, |ctx| {
+            drawn = self.hook(args, |game_ctx| game.panel(game_ctx, ctx));
+        });
+        self.panel_textures.append(output.textures_delta);
+        drawn.then(|| panel_ctx.tessellate(output.shapes, output.pixels_per_point))
+    }
+
     /// Moves the camera: along the scripted flight, to the eye of the walker or by the keys.
     fn update_camera(&mut self, dt_s: f64) {
         let measuring = matches!(self.automation, Automation::Measuring { .. });
+        // A passenger stays with the ship while the world is built again.
+        if self.view.flight.is_none() && self.view.aboard().is_some() {
+            self.view.follow_ships(&self.ships);
+            return;
+        }
         let Some(scene) = &self.scene else {
             return;
         };
@@ -363,13 +420,7 @@ impl Running {
         } else {
             match self.view.player.mode {
                 PlayerMode::Walk => {
-                    self.view.camera.position.m = self.view.player.eye_m();
-                    let altitude = scene.altitude_m(self.view.camera.position.m);
-                    self.view.camera.stop();
-                    self.view
-                        .camera
-                        .update(MoveInput::default(), dt_s, altitude);
-                    self.view.camera.speed_m_s = self.view.player.speed_m_s();
+                    self.view.follow_ships(&self.ships);
                 }
                 PlayerMode::Fly => {
                     let altitude = scene.altitude_m(self.view.camera.position.m);
@@ -403,7 +454,7 @@ impl Running {
                 walk,
                 &mut self.river_walk_heading,
                 scene.sampler(),
-                self.view.player.feet.m,
+                self.view.player.feet().m,
                 self.frame_index,
                 &mut self.view.camera,
             );
@@ -443,7 +494,8 @@ impl Running {
             world_since: self.world_since,
             has_world: scene.is_some(),
             world_failed: self.world_error.is_some(),
-            settled: before == Automation::WaitingForWorld && scene.is_some_and(ready_to_measure),
+            settled: before == Automation::WaitingForWorld
+                && scene.is_some_and(|scene| ready_to_measure(scene, &self.ships)),
             rivers_pending: scene.is_some_and(PlanetScene::rivers_pending),
             exposure_settled: self.exposure.settled(readout),
             bench_seconds: args.bench_seconds,
@@ -512,10 +564,10 @@ impl Running {
 }
 
 /// Everything a measurement or a script waits for before it starts: the planet around the view
-/// has streamed in. Whatever else must be there (the ships spawned at the start, with their
-/// ground) is added here.
-fn ready_to_measure(scene: &PlanetScene) -> bool {
-    scene.is_settled()
+/// has streamed in and the ships spawned so far are built. Whatever else must be there is added
+/// here.
+fn ready_to_measure(scene: &PlanetScene, ships: &Ships) -> bool {
+    scene.is_settled() && ships.settled()
 }
 
 #[cfg(test)]
@@ -543,36 +595,37 @@ mod tests {
         };
         let camera = FlyCamera::looking_at(position, eye + DVec3::X, projection);
         let mut walker = Player::new(PlayerMode::Walk, position);
-        walker.stand_under_eye(eye, &radial_up);
-        let start = walker.feet.m;
+        walker.stand_under_eye(eye, &crate::control::geometry::radial_up);
+        let start = walker.feet().m;
         let mut view = ViewController::new(camera, walker, true);
         view.input.forward = true;
 
+        let mut ships = Ships::new(true);
         let mut clock = FixedStep::new(STEP_S, MAX_STEPS_PER_FRAME);
         let mut count = 0;
         for _ in 0..60 {
             scene.advance_sky(1.0 / 60.0);
             let mut steps = Steps::begin(&mut clock, 1.0 / 60.0, &view);
-            while steps.run_next(&mut view, Some(&scene)) {
+            while steps.run_next(&mut view, &mut ships, Some(&scene)) {
                 count += 1;
             }
         }
         assert!((119..=121).contains(&count), "{count} steps");
-        let walked = (view.player.feet.m - start).length();
+        let walked = (view.player.feet().m - start).length();
         assert!(walked > 1.0, "walked {walked} m");
         assert_eq!(scene.sky().time_s(), sky_s);
 
         // The clock goes on for the game while the walker does not: without a world, flying, or
         // on a scripted flight, which leaves the walk mode as it is.
-        let feet = view.player.feet.m;
+        let feet = view.player.feet().m;
         let mut steps = Steps::begin(&mut clock, 1.0 / 30.0, &view);
-        assert!(steps.run_next(&mut view, None));
+        assert!(steps.run_next(&mut view, &mut ships, None));
         view.player.mode = PlayerMode::Fly;
-        assert!(steps.run_next(&mut view, Some(&scene)));
+        assert!(steps.run_next(&mut view, &mut ships, Some(&scene)));
         view.player.mode = PlayerMode::Walk;
         let flight = FastFlight::new(ground, DVec3::Y, DVec3::X, 300.0, 300.0, 30.0);
         view.flight = Some(Flight::Fast(flight));
-        assert!(steps.run_next(&mut view, Some(&scene)));
-        assert_eq!(view.player.feet.m, feet);
+        assert!(steps.run_next(&mut view, &mut ships, Some(&scene)));
+        assert_eq!(view.player.feet().m, feet);
     }
 }

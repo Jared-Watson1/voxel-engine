@@ -49,11 +49,20 @@ pub struct MoveInput {
 /// level: up is the radial direction from the planet centre, so the camera can fly around the
 /// whole planet and out to orbit without a pole singularity or accumulated roll.
 ///
+/// On foot the walker gives the up, and aboard a ship the view is kept in ship space (D86): it
+/// turns with the ship to the last bit, and only `base` changes.
+///
 /// View space is right handed with the camera looking down -Z and +Y up.
 #[derive(Debug, Clone)]
 pub struct FlyCamera {
     pub position: WorldPos,
-    orientation: DQuat,
+    /// Turns the frame the view is kept in into the body fixed one: the ship's orientation as
+    /// drawn, or nothing.
+    base: DQuat,
+    /// The view in that frame.
+    local: DQuat,
+    /// The walker's up in that frame; `None` for the radial one of the free camera.
+    walker_up: Option<DVec3>,
     /// Multiplies the cruise speed; scrolling changes it.
     pub speed_scale: f64,
     /// Velocity in the body fixed frame, eased towards the held keys' target (D47).
@@ -67,7 +76,9 @@ impl FlyCamera {
     pub(crate) fn looking_at(position: WorldPos, target: DVec3, projection: Projection) -> Self {
         let mut camera = Self {
             position,
-            orientation: DQuat::IDENTITY,
+            base: DQuat::IDENTITY,
+            local: DQuat::IDENTITY,
+            walker_up: None,
             speed_scale: 1.0,
             velocity_m_s: DVec3::ZERO,
             speed_m_s: 0.0,
@@ -77,45 +88,81 @@ impl FlyCamera {
         camera
     }
 
-    /// Radial up at the camera; +Y at the planet centre itself.
+    /// The up the view is level with: the walker's, or the radial one at the camera (+Y at the
+    /// planet centre itself).
     pub fn up(&self) -> DVec3 {
-        self.position.m.normalize_or(DVec3::Y)
+        self.base * self.local_up()
+    }
+
+    fn local_up(&self) -> DVec3 {
+        self.walker_up
+            .unwrap_or_else(|| self.base.inverse() * self.position.m.normalize_or(DVec3::Y))
     }
 
     pub(crate) fn orientation(&self) -> DQuat {
-        self.orientation
+        self.base * self.local
     }
 
     pub fn forward(&self) -> DVec3 {
-        self.orientation * DVec3::NEG_Z
+        self.base * self.local_forward()
+    }
+
+    /// The view direction in the frame of the walker's footing.
+    pub(crate) fn local_forward(&self) -> DVec3 {
+        self.local * DVec3::NEG_Z
     }
 
     /// Turns the camera to look along `direction`, level with the local horizon.
     pub(crate) fn face(&mut self, direction: DVec3) {
-        let up = self.up();
+        self.face_local(self.base.inverse() * direction);
+    }
+
+    /// [`FlyCamera::face`] with a direction in the frame of the walker's footing.
+    pub(crate) fn face_local(&mut self, direction: DVec3) {
+        let up = self.local_up();
         let forward = direction.normalize_or(-up);
-        self.orientation = level_orientation(forward, up, self.forward());
+        self.local = level_orientation(forward, up, self.local_forward());
     }
 
     pub(crate) fn look(&mut self, dx_px: f64, dy_px: f64) {
-        let up = self.up();
+        let up = self.local_up();
         let yaw = DQuat::from_axis_angle(up, -dx_px * LOOK_RAD_PER_PIXEL);
-        let right = self.orientation * DVec3::X;
+        let right = self.local * DVec3::X;
         let pitch = DQuat::from_axis_angle(right, -dy_px * LOOK_RAD_PER_PIXEL);
-        let forward = yaw * pitch * self.forward();
-        self.orientation = level_orientation(forward, up, self.forward());
+        let forward = yaw * pitch * self.local_forward();
+        self.local = level_orientation(forward, up, self.local_forward());
+    }
+
+    /// Keeps the view in another frame from here on, without turning it.
+    pub(crate) fn change_base(&mut self, base: DQuat) {
+        if base == self.base {
+            return;
+        }
+        let change = base.inverse() * self.base;
+        self.local = (change * self.local).normalize();
+        self.walker_up = self.walker_up.map(|up| change * up);
+        self.base = base;
+    }
+
+    /// Puts the camera to the walker's eye. `up` is the walker's in the frame of its footing and
+    /// `base` turns that frame into the body fixed one. The view turns with the up, so its pitch
+    /// against the horizon stays.
+    pub(crate) fn follow(&mut self, eye_m: DVec3, up: DVec3, base: DQuat) {
+        let before = self.local_up();
+        self.base = base;
+        self.position.m = eye_m;
+        self.walker_up = Some(up);
+        if up != before {
+            let forward = DQuat::from_rotation_arc(before, up) * self.local_forward();
+            self.local = level_orientation(forward, up, forward);
+        }
+        self.velocity_m_s = DVec3::ZERO;
     }
 
     /// Scales the speed factor per scroll line, clamped to the range.
     pub(crate) fn scroll(&mut self, lines: f64) {
         self.speed_scale = (self.speed_scale * SCROLL_SPEED_FACTOR.powf(lines))
             .clamp(MIN_SPEED_SCALE, MAX_SPEED_SCALE);
-    }
-
-    /// Zeroes the velocity, for modes that move the camera by other means.
-    pub(crate) fn stop(&mut self) {
-        self.velocity_m_s = DVec3::ZERO;
-        self.speed_m_s = 0.0;
     }
 
     /// Removes the velocity component along `direction` when it points the opposite way, so a
@@ -132,6 +179,9 @@ impl FlyCamera {
     /// constants 0.3 s accelerating, 0.2 s braking), advances the position, then keeps the
     /// horizon level against the new radial up.
     pub(crate) fn update(&mut self, input: MoveInput, dt_s: f64, altitude_m: f64) {
+        // Free flight knows only the planet's frame and its radial up.
+        self.change_base(DQuat::IDENTITY);
+        self.walker_up = None;
         let axis = |pos: bool, neg: bool| f64::from(u8::from(pos)) - f64::from(u8::from(neg));
         let local = DVec3::new(
             axis(input.right, input.left),
@@ -139,8 +189,7 @@ impl FlyCamera {
             axis(input.back, input.forward),
         );
         let up = self.up();
-        let direction =
-            (self.orientation * local + up * axis(input.up, input.down)).normalize_or_zero();
+        let direction = (self.local * local + up * axis(input.up, input.down)).normalize_or_zero();
         let modifier = if input.boost {
             BOOST_FACTOR
         } else if input.slow {
@@ -162,12 +211,12 @@ impl FlyCamera {
         // the pitch relative to the horizon instead of a fixed direction in space.
         let transport = DQuat::from_rotation_arc(up, self.up());
         let forward = transport * self.forward();
-        self.orientation = level_orientation(forward, self.up(), forward);
+        self.local = level_orientation(forward, self.up(), forward);
     }
 
     /// Rotation only view matrix: the camera sits at the origin of the render frame (D4).
     pub(crate) fn view_rotation(&self) -> Mat4 {
-        Mat4::from_quat(self.orientation.inverse().as_quat())
+        Mat4::from_quat(self.orientation().inverse().as_quat())
     }
 
     pub fn view_proj(&self) -> Mat4 {

@@ -53,6 +53,19 @@ pub struct BenchPeaks {
     /// summed over the measured frames with their peaks, the coverage share summed and its peak,
     /// and the samples taken.
     pub stream: StreamPeaks,
+    pub ships: ShipPeaks,
+}
+
+/// The measures of the ships (M5).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ShipPeaks {
+    pub frames: u32,
+    /// Main thread time of the ships per frame, against `Budgets::SHIP_MAIN_MS`.
+    pub main_ms_sum: f64,
+    pub main_ms_max: f64,
+    /// GPU passes, over [`BenchPeaks::gpu_samples`].
+    pub shadow_ms_sum: f64,
+    pub light_ms_sum: f64,
 }
 
 /// The streaming measures of a run (M4.8 S).
