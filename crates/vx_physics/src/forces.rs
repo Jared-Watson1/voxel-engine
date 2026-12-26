@@ -1,8 +1,9 @@
 //! What acts on a ship besides its contacts: its weight, thrusters, air and water.
 
-use glam::{DMat3, DQuat, DVec3};
+use glam::{DMat3, DVec3};
 use vx_core::Pose;
 
+use crate::ground::turn_about;
 use crate::{AirShape, Controls, ShipBox, ShipDesc, Surroundings, Thruster, ThrusterState};
 
 /// Air at sea level, to which `AirShape::spin_damping_n_m_s` refers.
@@ -181,7 +182,7 @@ pub(crate) fn is_idle(thruster: &Thruster, state: &ThrusterState, target: Thrust
 /// The force of a thruster in ship axes.
 pub(crate) fn thrust_n(thruster: &Thruster, state: &ThrusterState) -> DVec3 {
     let direction = match &thruster.swing {
-        Some(swing) => DQuat::from_axis_angle(swing.axis, state.swing_rad) * thruster.direction,
+        Some(swing) => turn_about(swing.axis, state.swing_rad) * thruster.direction,
         None => thruster.direction,
     };
     direction * (thruster.max_n * state.thrust)
@@ -203,7 +204,7 @@ pub(crate) fn air(shape: &AirShape, density_kg_m3: f64, now: &Moment, load: &mut
         // Lift stands across the flow in the ship's plane of symmetry. With s and c the sine and
         // cosine of the angle of attack it follows s * c: the slope of a small angle, nothing
         // for a flow from straight below.
-        let flow = v.y.hypot(v.z);
+        let flow = (v.y * v.y + v.z * v.z).sqrt();
         if flow > 0.0 {
             let lift = 0.5 * density_kg_m3 * shape.lift_area_m2 * v.y * v.z;
             let most = most * flow;

@@ -210,3 +210,93 @@ fn legs_lower_the_ship_onto_its_belly_and_lift_it_again() {
         0.003,
     );
 }
+
+#[test]
+fn a_patch_that_comes_back_empty_wakes_the_ship_that_slept_there() {
+    let site = Site::planet();
+    let (mut physics, id) = parked(&site);
+    physics.set_ground(GroundKey([99, 0, 0, 0]), None);
+    assert!(
+        physics.ship(id).unwrap().asleep,
+        "a key never seen changes nothing"
+    );
+    for i in [5, 6, 9, 10] {
+        physics.drop_ground(GroundKey([i, 0, 0, 0]));
+    }
+    assert!(physics.ship(id).unwrap().asleep);
+    for i in [5, 6, 9, 10] {
+        physics.set_ground(GroundKey([i, 0, 0, 0]), None);
+    }
+    run(&mut physics, &site, 1.0);
+    let state = physics.ship(id).unwrap();
+    assert!(!state.asleep && state.velocity_m_s.length() > 5.0);
+}
+
+#[test]
+fn a_leg_does_not_stand_on_the_back_of_the_ground() {
+    let site = Site::planet();
+    let (mut physics, id) = with_ship(boxy(), site.above(SOLE_M - 0.2));
+    // A ceiling: triangles that face down, seen by the legs from inside the rock.
+    let across = [(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)];
+    let corners = across.map(|(x, z)| site.pose.dir_out(DVec3::new(x, 0.0, z)).as_vec3());
+    let origin = site.pose.position_m;
+    for (faces, stands) in [
+        ([[0, 1, 2], [0, 2, 3]], false),
+        ([[0, 2, 1], [0, 3, 2]], true),
+    ] {
+        let patch = Ground::build(origin, &corners, &faces);
+        physics.set_ground(GroundKey([0; 4]), patch);
+        physics.place(id, site.above(SOLE_M - 0.2), DVec3::ZERO);
+        physics.step(DT_S, &site);
+        let state = physics.ship(id).unwrap();
+        assert!(
+            state.legs.iter().all(|l| l.on_ground == stands),
+            "{state:?}"
+        );
+    }
+    // A new place forgets the contacts of the old one at once.
+    physics.place(id, site.above(100.0), DVec3::ZERO);
+    let state = physics.ship(id).unwrap();
+    assert!(
+        state
+            .legs
+            .iter()
+            .all(|l| !l.on_ground && l.pressed_m == 0.0)
+    );
+}
+
+#[test]
+fn a_ship_wakes_when_the_one_beside_it_goes() {
+    let site = Site::planet();
+    let (mut physics, a) = parked(&site);
+    for remove in [true, false] {
+        let beside = site.at(DVec3::new(6.0, SOLE_M, 0.0), DQuat::IDENTITY);
+        let b = physics.add_ship(boxy(), beside);
+        run_to_sleep(&mut physics, b, &site, 20.0);
+        run_to_sleep(&mut physics, a, &site, 20.0);
+        if remove {
+            physics.remove_ship(b);
+        } else {
+            physics.place(b, site.above(300.0), DVec3::ZERO);
+        }
+        assert!(!physics.ship(a).unwrap().asleep);
+    }
+}
+
+#[test]
+fn what_is_not_finite_is_refused() {
+    let site = Site::planet();
+    let (mut physics, id) = parked(&site);
+    let rest = physics.ship(id).unwrap().clone();
+    physics.push(id, DVec3::NAN, DVec3::ZERO);
+    physics.place(id, rest.pose, DVec3::INFINITY);
+    physics.load(id, f64::NAN, 0.0);
+    assert_eq!(physics.ship(id).unwrap(), &rest);
+    let broken = Site {
+        gravity: f64::NAN,
+        ..site
+    };
+    physics.push(id, site.up() * 3.0e4, rest.pose.position_m);
+    run(&mut physics, &broken, 0.1);
+    assert_finite(physics.ship(id).unwrap());
+}

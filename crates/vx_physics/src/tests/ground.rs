@@ -162,8 +162,54 @@ fn a_dive_at_150_m_s_ends_on_flat_ground_without_a_throw() {
     }
 }
 
-/// Two ships thrown onto rough ground, one of them into the other.
-fn rough_scene() -> Vec<ShipState> {
+#[test]
+fn a_ship_rests_on_uneven_ground_wherever_it_is_put() {
+    let site = Site::planet();
+    for (x, z, turn) in [
+        (0.0, 0.0, 0.0),
+        (7.0, -11.0, 0.8),
+        (-15.0, 9.0, 2.0),
+        (3.0, 20.0, 4.0),
+    ] {
+        let start = site.at(DVec3::new(x, 3.0, z), DQuat::from_rotation_y(turn));
+        let (mut physics, id) = with_ship(boxy(), start);
+        site.lay(&mut physics, rough);
+        let t = run_to_sleep(&mut physics, id, &site, 30.0);
+        let rest = physics.ship(id).unwrap().clone();
+        let p = site.pose.point_in(rest.pose.position_m);
+        println!(
+            "uneven ground at {x}, {z}: asleep after {t:.2} s, floor {:.2} m up",
+            p.y
+        );
+        assert!(p.y > -1.2 && p.y < 2.5, "{p}");
+        assert!(rest.pose.dir_out(DVec3::Y).dot(site.up()) > 0.8);
+        run(&mut physics, &site, 10.0);
+        assert_eq!(physics.ship(id).unwrap(), &rest);
+    }
+}
+
+#[test]
+fn a_hull_reports_the_speed_it_met_the_ground_with() {
+    let site = Site::planet();
+    let mut desc = boxy();
+    desc.legs.clear();
+    let (mut physics, id) = with_ship(desc, site.above(3.0));
+    site.lay(&mut physics, |_, _| 0.0);
+    run_to_sleep(&mut physics, id, &site, 20.0);
+    let state = physics.ship(id).unwrap();
+    let expected = (2.0 * G * 3.0_f64).sqrt();
+    assert_near(
+        "hull on the ground at, m/s",
+        state.touchdown_m_s,
+        expected,
+        0.1,
+    );
+    assert_eq!(state.touchdowns, 1);
+}
+
+/// Two ships thrown onto rough ground, one of them into the other, with the patches of ground
+/// laid in the order given.
+fn rough_scene(order: impl Iterator<Item = i32>) -> Vec<ShipState> {
     let site = Site {
         density: 1.2,
         water_m: Some(-0.4),
@@ -171,7 +217,9 @@ fn rough_scene() -> Vec<ShipState> {
     };
     let lean = DQuat::from_euler(glam::EulerRot::XYZ, 0.3, 0.8, -0.5);
     let (mut physics, a) = with_ship(boxy(), site.at(DVec3::Y * 6.0, lean));
-    site.lay(&mut physics, rough);
+    for i in order {
+        site.lay_patch(&mut physics, i, &rough);
+    }
     let start = site.at(DVec3::new(0.0, 9.0, 25.0), DQuat::IDENTITY);
     let b = physics.add_ship(boxy(), start);
     physics.place(b, start, site.pose.dir_out(DVec3::new(1.0, 0.0, -25.0)));
@@ -189,18 +237,18 @@ fn rough_scene() -> Vec<ShipState> {
 
 #[test]
 fn two_runs_give_equal_bits() {
-    let (one, two) = (rough_scene(), rough_scene());
+    let one = rough_scene(0..16);
     let bits = |s: &ShipState| {
         let q = s.pose.orientation;
         let turn = DVec3::new(q.x, q.y, q.z);
         [s.pose.position_m, turn, s.velocity_m_s, s.spin_rad_s]
             .map(|v| v.to_array().map(f64::to_bits))
     };
-    assert!(
-        one.iter()
-            .zip(&two)
-            .all(|(a, b)| bits(a) == bits(b) && a == b)
-    );
+    let shuffled = (0..16).map(|i| (i * 7 + 3) % 16);
+    for two in [rough_scene(0..16), rough_scene(shuffled)] {
+        let mut pairs = one.iter().zip(&two);
+        assert!(pairs.all(|(a, b)| bits(a) == bits(b) && a == b));
+    }
     assert!(one.iter().any(|s| s.hull_on_ground));
 }
 

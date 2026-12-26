@@ -197,9 +197,13 @@ fn main_thrusters_burn_the_fuel_and_stop_without_it() {
     let expected = 1.0e4 * (34_000.0 / (30_000.0 + used)).ln();
     let speed = state.velocity_m_s.length();
     assert_near("speed gained, m/s", speed, expected, 0.001 * expected);
-    run(&mut physics, &site, 65.0);
+    while physics.ship(id).unwrap().fuel_kg > 0.0 {
+        assert_eq!(physics.ship(id).unwrap().thrusters[0].thrust, 1.0);
+        physics.step(DT_S, &site);
+    }
+    // The first step without fuel is one without thrust.
+    physics.step(DT_S, &site);
     let state = physics.ship(id).unwrap();
-    assert_eq!(state.fuel_kg, 0.0);
     assert_eq!(state.thrusters[0].thrust, 0.0);
 }
 
