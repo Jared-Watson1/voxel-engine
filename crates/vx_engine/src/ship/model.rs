@@ -92,6 +92,9 @@ pub struct Part {
     pub room: Option<u8>,
     /// Blocks the walker and the light. Small things on a wall do not, and what moves cannot.
     pub solid: bool,
+    /// The outside of a ship much larger than its rooms, in voxels coarser than the hull's: lit on
+    /// its own lattice, and met by neither the walker nor the hull's light. Stands on piece 0.
+    pub shell: bool,
 }
 
 /// How a piece lies in the ship when it was not drawn along the axes, such as a tilted panel (D100).
@@ -256,6 +259,19 @@ pub struct Screen {
     pub piece: u16,
 }
 
+/// Where another ship docks (D99). Two docked ships have their centres in one place, their outward
+/// directions against each other and the same up.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Dock {
+    /// The door that opens onto it, an index into [`ShipModel::doors`].
+    pub door: usize,
+    /// Middle of the opening's outer edge, on the level of the floor.
+    pub centre_m: DVec3,
+    /// Unit directions, at a right angle.
+    pub outward: DVec3,
+    pub up: DVec3,
+}
+
 /// A mount that a module can be fitted to later; nothing reads it yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Slot {
@@ -275,6 +291,7 @@ pub struct ShipModel {
     /// The lights that stay with the lamps off.
     pub low_lamps: Vec<Lamp>,
     pub doors: Vec<Door>,
+    pub docks: Vec<Dock>,
     pub seats: Vec<Seat>,
     pub spots: Vec<Spot>,
     pub screens: Vec<Screen>,
@@ -310,6 +327,7 @@ impl Default for ShipModel {
             lamps: Vec::new(),
             low_lamps: Vec::new(),
             doors: Vec::new(),
+            docks: Vec::new(),
             seats: Vec::new(),
             spots: Vec::new(),
             screens: Vec::new(),

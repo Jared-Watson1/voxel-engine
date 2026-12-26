@@ -56,7 +56,7 @@ pub fn build(model: &ShipModel, threads: usize) -> Result<BuiltShip, ShipError> 
 
 /// Rooms a `ShipDraw` has bits for.
 const MAX_ROOMS: usize = 64;
-/// Cells of the lattice around hull and parts, 32 times those of the hauler.
+/// Cells of the lattice around hull and parts, or of a shell's, 32 times those of the hauler.
 const MAX_CELLS: f64 = 64e6;
 
 fn check(model: &ShipModel) -> Result<(), ShipError> {
@@ -110,6 +110,18 @@ fn check(model: &ShipModel) -> Result<(), ShipError> {
         grid(&part.name, &part.grid, part.voxel_m, part.at_m)?;
         if part.piece as usize >= model.pieces.len() {
             return fail(&part.name, "its piece is not there");
+        }
+        if part.shell {
+            if part.solid || part.piece != 0 || part.room.is_some() {
+                return fail(
+                    &part.name,
+                    "it is the ship's shell, so it can neither be solid, move nor stand in a room",
+                );
+            }
+            let cells = (part.grid.size.as_dvec3() + 2.0).element_product();
+            if cells > MAX_CELLS {
+                return fail(&part.name, "the shell has too many cells");
+            }
         }
         if part.solid && !model.stands_still(part.piece) {
             return fail(
@@ -187,11 +199,12 @@ pub(crate) struct Cells {
 }
 
 impl Cells {
+    /// The box around the hull and the parts that pass `with`. A shell has a lattice of its own.
     fn span(model: &ShipModel, with: impl Fn(&Part) -> bool) -> (DVec3, DVec3) {
         let hull = &model.hull;
         let end = hull.at_m + hull.grid.size.as_dvec3() * hull.voxel_m;
         let mut span = (hull.at_m, end);
-        for p in model.parts.iter().filter(|p| with(p)) {
+        for p in model.parts.iter().filter(|p| !p.shell && with(p)) {
             let (low, high) = model.span_of(p);
             span = (span.0.min(low), span.1.max(high));
         }
@@ -615,6 +628,73 @@ mod tests {
             .collect();
         let (low, high) = (all.iter().min().unwrap(), all.iter().max().unwrap());
         assert!(low * 2 > *high, "from {low} to {high}");
+    }
+
+    /// The test ship under a roof of 40 m in voxels of half a metre.
+    fn under_a_shell() -> ShipModel {
+        let mut model = test_ship();
+        let paints = vec![crate::ship::testship::solid([200; 3])];
+        let grid = crate::ship::testship::filled(glam::UVec3::new(80, 4, 80), paints, |_| 1);
+        model.parts.push(Part {
+            name: "outside".into(),
+            grid,
+            voxel_m: 0.5,
+            at_m: DVec3::new(-20.0, 10.0, -20.0),
+            piece: 0,
+            room: None,
+            solid: false,
+            shell: true,
+        });
+        model
+    }
+
+    #[test]
+    fn a_shell_changes_neither_the_field_nor_the_light_of_the_ship() {
+        let (plain, model) = (test_ship(), under_a_shell());
+        let of = |m: &ShipModel| {
+            let cells = Cells::around(m, 1, |_| true);
+            (cells.at_m, cells.size)
+        };
+        assert_eq!(of(&plain), of(&model));
+        // The light at the texels of the ship's own faces, by where they are.
+        let lit = |m: &ShipModel| {
+            let faces = mesh::Faces::new(m).unwrap();
+            let light = light::bake(m, &faces, 2);
+            let own = plain.parts.len() as u32;
+            let mut texels = Vec::new();
+            for q in &faces.quads {
+                for t in 0..q.texels[0] * q.texels[1] {
+                    let (a, b) = (t % q.texels[0], t / q.texels[0]);
+                    let i = ((q.at[1] + b) * light.size.0 + q.at[0] + a) as usize;
+                    texels.push((
+                        (q.grid, q.face, q.low, q.cells, t),
+                        (light.lamps[i], light.low[i], light.openness[i]),
+                    ));
+                }
+            }
+            texels.sort_unstable();
+            let (ship, shell): (Vec<_>, Vec<_>) =
+                texels.into_iter().partition(|((grid, ..), _)| *grid <= own);
+            (ship, shell)
+        };
+        let ((bare, none), (ship, shell)) = (lit(&plain), lit(&model));
+        assert!(none.is_empty() && bare == ship);
+        // Six faces with a texel at every corner of a voxel, open to the sky and without lamps.
+        assert_eq!(shell.len(), 2 * 81 * 81 + 4 * 81 * 5);
+        for (place, (lamps, _, open)) in shell {
+            assert!(lamps == 0 && open > 200, "{place:?}: {lamps} {open}");
+        }
+    }
+
+    #[test]
+    fn a_shell_in_a_room_or_on_a_piece_is_an_error() {
+        let wrong: [fn(&mut Part); 3] = [|p| p.solid = true, |p| p.piece = 1, |p| p.room = Some(0)];
+        for change in wrong {
+            let mut model = under_a_shell();
+            change(model.parts.last_mut().unwrap());
+            let error = build(&model, 1).err().unwrap().to_string();
+            assert!(error.contains("shell"), "{error}");
+        }
     }
 
     /// `tools/dev cargo test --profile fast --workspace big_ship -- --ignored --nocapture`

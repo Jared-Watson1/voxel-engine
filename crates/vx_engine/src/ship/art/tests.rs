@@ -147,10 +147,10 @@ fn a_foreign_or_newer_file_says_so() {
             .unwrap_err()
             .contains("not a file of tools/asset")
     );
-    bytes[MAGIC.len()] = 3;
+    bytes[MAGIC.len()] = 4;
     let error = decode(&bytes).unwrap_err();
     assert!(
-        error.contains("format 3") && error.contains("build it again"),
+        error.contains("format 4") && error.contains("build it again"),
         "{error}"
     );
     let missing = read(Path::new("/no/such/art.vxm")).unwrap_err().to_string();

@@ -74,6 +74,7 @@ fn part(name: &str, grid: PartGrid, at_m: DVec3, room: Option<u8>, solid: bool) 
         piece: 0,
         room,
         solid,
+        shell: false,
     }
 }
 
@@ -263,6 +264,7 @@ pub(crate) fn test_ship() -> ShipModel {
             }),
             open_s: 1.0,
         }],
+        docks: Vec::new(),
         seats: vec![Seat {
             name: "pilot".into(),
             eye_m: DVec3::new(0.75, floor_m + 1.2, -1.75),
