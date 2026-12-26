@@ -11,6 +11,7 @@ use super::aboard::Deck;
 use super::around::{Around, Terrain};
 use super::fleet::{Ship, Ships, ms_since};
 use super::ground::Place;
+use super::scout::Scout;
 use crate::app::motion::Ground;
 use crate::control::player::{Footing, Player, PlayerMode};
 
@@ -128,6 +129,8 @@ impl Ships {
     /// new ground is there.
     pub(crate) fn change_worlds(&mut self) {
         self.ground.clear(&mut self.physics);
+        // A job of the old world may never run.
+        self.scout = Scout::default();
         for ship in &mut self.ships {
             ship.water = None;
             ship.unpark();
