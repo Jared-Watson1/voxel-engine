@@ -334,7 +334,7 @@ fn up_is_radial_in_a_stationary_orbit() {
 }
 
 /// A ship in an orbit 40 km up over `up` that goes along `ahead`.
-fn in_orbit(name: &'static str, desc: ShipDesc, (up, ahead): (DVec3, DVec3)) -> Flown {
+pub(super) fn in_orbit(name: &'static str, desc: ShipDesc, (up, ahead): (DVec3, DVec3)) -> Flown {
     let pose = Turning::at(up, 40_000.0, ahead);
     let bow = pose.dir_out(DVec3::NEG_Z);
     let at = pose.position_m;
@@ -894,4 +894,67 @@ fn a_ship_sinks_gently_onto_a_range() {
             c.reversals <= 2 && (lands || c.over && c.clear > 5.0)
         },
     );
+}
+
+/// A key after a long time in an orbit finds the ship as it flies then, not as it did when it came
+/// there: a quarter of a lap on, the way of then leads into the ground.
+#[test]
+fn keys_after_half_a_lap_go_on_from_there() {
+    let boost = Controls {
+        boost: true,
+        ..keys(1.0, 0.0)
+    };
+    let starboard = Controls {
+        starboard: 1.0,
+        ..keys(0.0, 0.0)
+    };
+    let turn = Controls {
+        turn: 1.0,
+        ..keys(0.0, 0.0)
+    };
+    for (name, press, laps) in [
+        ("up", keys(0.0, 1.0), 0.5),
+        ("up", keys(0.0, 1.0), 1.0),
+        ("down", keys(0.0, -1.0), 0.5),
+        ("starboard", starboard, 0.5),
+        ("turn", turn, 0.5),
+        ("boost", boost, 0.5),
+    ] {
+        let mut ship = in_orbit("freighter", freighter(), valley());
+        ship.until(laps * 1326.0, Controls::default(), |_, _| false);
+        assert_eq!(ship.state().mode, FlightMode::Orbit);
+        let before = ship.step(Controls::default());
+        let (mut last, mut jump, mut slowest) = (before.accel, 0.0_f64, f64::INFINITY);
+        let velocity = ship.state().velocity_m_s;
+        ship.until(5.0, press, |_, now| {
+            jump = jump.max((now.accel - last).length());
+            last = now.accel;
+            slowest = slowest.min(now.level);
+            false
+        });
+        let turned = velocity
+            .angle_between(ship.state().velocity_m_s)
+            .to_degrees();
+        println!(
+            "@ {name} after {laps}: level {:.0}, least {slowest:.0} m/s, turned {turned:.1} degrees, \
+             accel changes by {jump:.2}",
+            before.level
+        );
+        assert!(slowest > 0.97 * before.level && jump < 1.0 && turned < 15.0);
+    }
+}
+
+/// The nose goes down with the speed over the ground: a ship that stands still over it beside
+/// another stays as it lies.
+#[test]
+fn an_orbit_that_stands_still_stays_level() {
+    let globe = Turning::GLOBE;
+    let radius = (globe.mu_m3_s2 / globe.spin_rad_s.length_squared()).cbrt();
+    let pose = Turning::at(DVec3::X, radius - globe.radius_m, DVec3::NEG_Z);
+    let mut ship = Flown::new("freighter", freighter(), pose, DVec3::ZERO);
+    let now = ship.until(60.0, Controls::default(), |_, _| false);
+    let tilt = now.tilt_deg;
+    println!("@ stands still: {:?}, tilt {tilt:.2} degrees", now.mode);
+    assert_eq!(now.mode, FlightMode::Orbit);
+    assert!(tilt < 0.5);
 }

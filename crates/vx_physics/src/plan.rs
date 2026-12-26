@@ -15,6 +15,8 @@ use crate::{Course, FlightMode, Globe, Phase};
 const STEP_S: f64 = 1.0;
 const FAR_STEP_S: f64 = 2.0;
 const FAR_M: f64 = 60_000.0;
+/// The last stretch is flown in fine steps, or a turn that lasts one too long misses the goal.
+const LAST_M: f64 = 20_000.0;
 /// Steps that a plan has at most.
 const STEPS: usize = 3000;
 /// Every so many steps become a row.
@@ -46,12 +48,11 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    /// Flies the course of a guide from where the ship is, `height_m` over the ground.
-    pub fn new(mut guide: Guide, senses: &Senses, globe: &Globe, height_m: f64) -> Self {
+    /// Flies the course of a guide from where the ship is, `height_m` over the ground. None when
+    /// the ship does not get there in [`STEPS`].
+    pub fn new(mut guide: Guide, senses: &Senses, globe: &Globe, height_m: f64) -> Option<Self> {
+        let limits = senses.desc.handling.fast?;
         let mut plan = Self::default();
-        let Some(limits) = senses.desc.handling.fast else {
-            return plan;
-        };
         let none = Patches::default();
         let mut state = senses.state.clone();
         let start = senses.weight.centre_out_m();
@@ -63,9 +64,13 @@ impl Plan {
         if state.mode == FlightMode::Landed || state.mode == FlightMode::Off || height_m < 1.0 {
             t += LIFT_S;
         }
-        let mut ends_s = 0.0;
+        // The time from the last step to the end, once the ship is there.
+        let mut ends_s = None;
+        let mut left = f64::INFINITY;
         for i in 0..STEPS {
-            let is_far = at.length() - globe.radius_m > FAR_M && guide.phase < Phase::Approach;
+            let is_far = at.length() - globe.radius_m > FAR_M
+                && left > LAST_M
+                && guide.phase < Phase::Approach;
             let step_s = if is_far { FAR_STEP_S } else { STEP_S };
             let up = at.normalize_or(DVec3::Y);
             let bow = level(state.velocity_m_s, up)
@@ -95,9 +100,10 @@ impl Plan {
             let height_m = (at.length() - ground_m).max(0.0);
             let place = Place::new(&now, limits, up, height_m);
             guide.rise(&place, globe);
+            left = guide.left(&now, globe);
             if i % STEPS_A_ROW == 0 {
                 plan.rows.push(Row {
-                    left: guide.left(&now, globe),
+                    left,
                     seconds: t,
                     metres: way_m,
                 });
@@ -108,7 +114,7 @@ impl Plan {
                 let goes = if guide.phase <= Phase::Climb {
                     guide.climb_m_s(&place, globe)
                 } else if height_m < 0.5 {
-                    ends_s = LAND_S;
+                    ends_s = Some(LAND_S);
                     break;
                 } else {
                     -place.sink()
@@ -119,10 +125,11 @@ impl Plan {
                 let off = if turned_s < guide.turn_s() { 1.0 } else { 0.0 };
                 let order = guide.order(&place, globe, off);
                 if guide.ended.is_some() {
+                    ends_s = Some(0.0);
                     break;
                 }
                 if guide.trims(&place, globe) && place.off_round(globe) < ROUND_M_S {
-                    ends_s = TRIM_S;
+                    ends_s = Some(TRIM_S);
                     break;
                 }
                 if guide.phase == Phase::TurnRound {
@@ -147,7 +154,7 @@ impl Plan {
             way_m += gone.length();
             t += step_s;
         }
-        t += ends_s;
+        t += ends_s?;
         plan.rows.push(Row {
             left: 0.0,
             seconds: t,
@@ -165,7 +172,7 @@ impl Plan {
         if let Some(first) = plan.rows.last_mut() {
             first.seconds = t;
         }
-        plan
+        Some(plan)
     }
 
     pub fn seconds(&self) -> f64 {

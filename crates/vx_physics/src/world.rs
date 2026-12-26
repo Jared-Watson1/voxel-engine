@@ -316,7 +316,8 @@ impl Physics {
     }
 
     /// Sends a ship on a course, or says why not. A course on its way gives way to the new one. A
-    /// ship that is held goes once it may move.
+    /// ship that is held goes once it may move. A course needs [`Controls::engines`] on: it never
+    /// starts them, and gives up after some minutes without them.
     pub fn set_course(
         &mut self,
         id: ShipId,
@@ -524,12 +525,15 @@ impl Ship {
         senses.balanced_n = Balance::new(&senses).thrust_n;
         let height_m = lookout::height_m(&senses);
         let guide = Guide::new(course, &self.controls, &senses, &globe, height_m);
+        if !guide.is_open(&globe) {
+            return Err(Refusal::NoWay);
+        }
         let needs_m_s = guide.orbit_m_s(&globe, self.weight.centre_out_m());
         let top_m_s = self.desc.handling.fast.map_or(0.0, |f| f.top_m_s);
         if needs_m_s > top_m_s {
             return Err(Refusal::TooSlow { needs_m_s, top_m_s });
         }
-        let plan = Plan::new(guide.clone(), &senses, &globe, height_m);
+        let plan = Plan::new(guide.clone(), &senses, &globe, height_m).ok_or(Refusal::NoWay)?;
         let (needs_kg, has_kg) = (SPARE_FUEL * plan.fuel_kg, self.state.fuel_kg);
         if needs_kg > has_kg {
             return Err(Refusal::Fuel { needs_kg, has_kg });
@@ -541,11 +545,7 @@ impl Ship {
         if self.guide.take().is_some() {
             self.state.course = None;
             self.state.course_end = Some(end);
-            if end == CourseEnd::NoProgress {
-                self.computer.stop();
-            } else {
-                self.computer.take_back();
-            }
+            self.computer.take_back();
         }
     }
 
@@ -767,6 +767,12 @@ impl Ship {
         }
         if let Some(end) = ended {
             self.end_course(end);
+            let centre_m = self.weight.centre_out_m().length();
+            // Far up the speed may be what holds the ship there.
+            let is_free = globe.is_some_and(|g| centre_m > g.radius_m + g.free_m);
+            if end == CourseEnd::NoProgress && !is_free {
+                self.computer.stop();
+            }
         }
         self.state.mode = mode;
         self.state.height_m = height_m;

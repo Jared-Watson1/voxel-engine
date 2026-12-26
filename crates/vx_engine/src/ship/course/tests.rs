@@ -76,9 +76,9 @@ fn standing(model: fn() -> ShipModel) -> Rig {
     rig
 }
 
-/// Held at the station with both doors open.
+/// Held at the station with both doors open, above all ground: a course may lead back there.
 fn docked() -> Flight {
-    let mut f = Flight::of(fast_ship);
+    let mut f = Flight::over(fast_ship, 20_000.0);
     assert!(f.is_caught(DVec3::ZERO, DQuat::IDENTITY, DVec3::ZERO));
     f.rig.steps(250);
     for ship in [f.rig.id, f.station] {
@@ -271,8 +271,9 @@ fn a_course_set_at_any_moment_at_a_dock() {
     assert!(f.rig.state().pose.position_m.distance(f.docked.position_m) > 10.0);
 
     // On its way out, even back to the same dock: it is let go first.
-    for course in [TO_ORBIT, meet(f.docked)] {
+    for is_back in [false, true] {
         let mut f = docked();
+        let course = if is_back { meet(f.docked) } else { TO_ORBIT };
         f.rig.ships.undock(id).unwrap();
         f.rig.until("pushed off", |r| {
             r.ships.docking(id) == Some(Docking::Leaving)

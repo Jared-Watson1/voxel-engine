@@ -224,7 +224,7 @@ impl Computer {
         }
     }
 
-    /// Stops the ship where a course gave up.
+    /// Stops the ship where a course gave up low over the planet.
     pub fn stop(&mut self) {
         if let Some(flight) = &mut self.flight {
             flight.cruise_m_s = 0.0;
