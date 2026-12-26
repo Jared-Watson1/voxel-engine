@@ -273,7 +273,7 @@ fn slab_box(key: ChunkKey, face: Face) -> (IVec3, IVec3) {
 fn the_dirty_set_covers_every_mesh_that_reads_an_edited_sample() {
     // Hypothesis (c) as far as it can be tested here: a coarse chunk's mesh reads its own block
     // and the six slabs of the next finer level, so every key a brush reaches by either route
-    // must be in the set `vx_game::edits::EditLog::push` regenerates: the keys at each level the
+    // must be in the set `vx_engine::scene::edits::EditLog::push` regenerates: the keys at each level the
     // brush reaches, their parents and the parents' face neighbours.
     let config = WorldConfig::default();
     let mut state = 0x9E37_79B9_7F4A_7C15_u64;
