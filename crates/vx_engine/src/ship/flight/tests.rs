@@ -19,7 +19,7 @@ use crate::ship::trial::{Meshes, jobs, wait};
 const SOLES_M: f64 = 0.9;
 
 /// A ship and a player over a real terrain, moved as the app moves them.
-pub(super) struct Rig {
+pub(crate) struct Rig {
     pub scene: Option<PlanetScene>,
     pub ships: Ships,
     view: ViewController,

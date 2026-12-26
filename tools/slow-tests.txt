@@ -13,6 +13,9 @@ vx_engine scene::world::tests::released_chunks_fade_out_as_ghosts
 vx_engine scene::world::tests::the_lead_refines_ahead_at_both_ends_of_its_range
 vx_engine scene::world::tests::without_a_crossfade_every_level_change_in_view_is_a_pop
 vx_engine ship::flight::speed::ground_is_there_on_arrival
+vx_engine ship::mothership_tests::a_walker_goes_through_the_collar_into_the_docked_hauler_and_back
+vx_engine ship::mothership_tests::the_collar_has_a_floor_from_the_haulers_place_to_the_corridor
+vx_engine ship::mothership_tests::the_hauler_undocks_from_the_main_ship
 vx_game discovery::tests::the_horizon_hides_a_form
 vx_physics tests::fast::a_range_ahead_is_flown_over
 vx_physics tests::fast::a_ship_sinks_gently_onto_a_range

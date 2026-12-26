@@ -2,14 +2,15 @@
 
 use std::path::Path;
 
-use glam::{DMat3, DQuat, DVec3};
+use glam::{DQuat, DVec3};
 use vx_core::{Budgets, Pose, WorldPos};
 use vx_physics::ShipBox;
 
 use super::build::{BuiltShip, build};
 use super::check::inspect;
+use super::dock::{Docking, docked_at};
 use super::load;
-use super::model::{Dock, ShipModel};
+use super::model::ShipModel;
 use super::trial::{Meshes, Trial, jobs, standing, wait};
 use crate::control::camera::MoveInput;
 use crate::control::player::BODY_RADIUS_M;
@@ -21,14 +22,6 @@ fn asset(name: &str) -> ShipModel {
     load(&models.join(name)).unwrap()
 }
 
-/// From a docked ship's space to that of the ship it is docked to.
-fn docked(own: &Dock, other: &Dock) -> (DQuat, DVec3) {
-    let axes = |out: DVec3, up: DVec3| DMat3::from_cols(out, up, out.cross(up));
-    let turn = axes(-other.outward, other.up) * axes(own.outward, own.up).transpose();
-    let turn = DQuat::from_mat3(&turn);
-    (turn, other.centre_m - turn * own.centre_m)
-}
-
 /// The main ship high over the ground with the hauler docked, both doors shut, and the walker at
 /// `start` in the main ship's space.
 fn trial(start: DVec3) -> Trial {
@@ -37,11 +30,10 @@ fn trial(start: DVec3) -> Trial {
     let pose = Pose::body_fixed(low.point_out(up), low.orientation);
     let mut t = Trial::of(|| asset("mothership"), pose);
     t.floor_m = 0.0;
-    let (turn, shift) = docked(&asset("hauler").docks[0], &asset("mothership").docks[0]);
-    let beside = Pose::body_fixed(pose.point_out(shift), pose.orientation * turn);
     let jobs = jobs();
-    t.ships.spawn(&jobs, || asset("hauler"), beside);
+    let hauler = t.ships.spawn(&jobs, || asset("hauler"), pose);
     wait(&mut t.ships, &jobs, &mut Meshes::default());
+    t.ships.dock_now(hauler, t.id);
     let feet = pose.point_out(start + DVec3::Y * (BODY_RADIUS_M + 0.01));
     t.view
         .place(WorldPos::body_fixed(feet), pose.dir_out(DVec3::NEG_X));
@@ -55,11 +47,6 @@ fn at(x: f64, z: f64) -> DVec3 {
 
 /// Most the feet may be off the floor, metres.
 const FLAT_M: f64 = 0.01;
-/// The same within half a metre of the plane between two docked ships. A walker aboard one ship
-/// does not feel the other's floor and is handed over only past the edge of the first: 0.086 m
-/// measured into the hauler. The way back sinks by 0.165 m and more, so it is not walked here. Both
-/// go with the change of ship at that plane (D99).
-const FLAT_AT_THE_PLANE_M: f64 = 0.09;
 /// The plane between the docks, in hull voxels.
 const PLANE: f64 = 72.5;
 
@@ -77,24 +64,23 @@ fn walk(t: &mut Trial, x: f64, z: f64) {
             ..Default::default()
         });
         let feet = t.feet();
-        let two_ships = t.ships.ships.len() > 1;
-        let most = if two_ships && (feet.x / VOXEL_M - PLANE).abs() < 4.0 {
-            FLAT_AT_THE_PLANE_M
-        } else {
-            FLAT_M
-        };
         let height = feet.y - BODY_RADIUS_M;
-        assert!(height.abs() < most, "{height} m at {}", feet / VOXEL_M);
+        assert!(height.abs() < FLAT_M, "{height} m at {}", feet / VOXEL_M);
     }
     panic!("stuck at {} on the way to {to}", t.feet() / VOXEL_M);
 }
 
-/// The hauler leaves, the hatch opens: the main ship's own floor bears up to the plane.
+/// Without the hauler and so low that the hatch opens (D99): the main ship's own floor bears up to
+/// the plane.
 #[test]
 fn the_collar_has_a_floor_from_the_haulers_place_to_the_corridor() {
     let mut t = trial(at(0.0, 70.0));
     let hauler = t.ships.ships[1].id;
     t.ships.remove(hauler);
+    let mut low = t.pose();
+    low.position_m = low.point_out(DVec3::NEG_Y * 140.0);
+    t.ships.place(t.id, low);
+    t.steps(1, MoveInput::default());
     t.ships.set_door(t.id, 0, true);
     t.steps(300, MoveInput::default());
     walk(&mut t, PLANE - 1.0, 70.0);
@@ -116,7 +102,7 @@ fn the_corridor_is_walked_from_the_hatch_to_the_cabin() {
 }
 
 #[test]
-fn a_walker_goes_through_the_collar_into_the_docked_hauler() {
+fn a_walker_goes_through_the_collar_into_the_docked_hauler_and_back() {
     let mut t = trial(at(0.0, 70.0));
     // The hauler is the second ship.
     let hauler = t.ships.ships[1].id;
@@ -124,8 +110,12 @@ fn a_walker_goes_through_the_collar_into_the_docked_hauler() {
     t.ships.set_door(hauler, 0, true);
     t.steps(600, MoveInput::default());
     assert_eq!((t.ships.door(t.id, 0), t.ships.door(hauler, 0)), (1.0, 1.0));
-    walk(&mut t, 86.0, 70.0);
-    assert_eq!(t.view.aboard(), Some(hauler));
+    for _ in 0..2 {
+        walk(&mut t, 86.0, 70.0);
+        assert_eq!(t.view.aboard(), Some(hauler));
+        walk(&mut t, 0.0, 70.0);
+        assert_eq!(t.view.aboard(), Some(t.id));
+    }
 }
 
 #[test]
@@ -145,16 +135,15 @@ fn the_shut_hatch_stops_the_walker_in_the_collar() {
 /// across.
 #[test]
 fn the_docked_hauler_lies_as_drawn() {
-    let (own, main) = (asset("hauler").docks[0], asset("mothership").docks[0]);
-    let (turn, shift) = docked(&own, &main);
+    let at = docked_at(&asset("hauler").docks[0], &asset("mothership").docks[0]);
     for (from, to) in [
         ([20.5, 14.0, 42.0], [72.5, 0.0, 70.0]),
         ([0.0, 0.0, 0.0], [93.0, -14.0, 112.0]),
     ] {
-        let got = (turn * (DVec3::from(from) * VOXEL_M) + shift) / VOXEL_M;
+        let got = at.point_out(DVec3::from(from) * VOXEL_M) / VOXEL_M;
         assert!(got.distance(to.into()) < 1e-9, "{got} for {to:?}");
     }
-    assert!((turn * DVec3::NEG_Z).distance(DVec3::Z) < 1e-12);
+    assert!(at.dir_out(DVec3::NEG_Z).distance(DVec3::Z) < 1e-12);
 }
 
 /// Lower bound of the distance between the box `a`, turned and then moved, and `b`: the widest gap
@@ -183,7 +172,7 @@ fn gap_m(a: &ShipBox, turn: DQuat, shift: DVec3, b: &ShipBox) -> f64 {
 fn the_coarse_hulls_leave_room_for_a_hauler_that_arrives_off_its_place() {
     let (hauler, main) = (asset("hauler"), asset("mothership"));
     let (own, other) = (hauler.docks[0], main.docks[0]);
-    let (docked_turn, _) = docked(&own, &other);
+    let docked_turn = docked_at(&own, &other).orientation;
     let mut least = (f64::INFINITY, String::new());
     for i in 0..27 {
         let axis = DVec3::new(f64::from(i % 3), f64::from(i / 3 % 3), f64::from(i / 9)) - 1.0;
@@ -202,6 +191,47 @@ fn the_coarse_hulls_leave_room_for_a_hauler_that_arrives_off_its_place() {
     }
     println!("least gap {:.3} m: {}", least.0, least.1);
     assert!(least.0 >= 0.5, "{} m between {}", least.0, least.1);
+}
+
+/// The pilot leaves the main ship, and the hulls keep their distance on the way.
+#[test]
+fn the_hauler_undocks_from_the_main_ship() {
+    let mut t = trial(at(0.0, 70.0));
+    let hauler = t.ships.ships[1].id;
+    for ship in [t.id, hauler] {
+        t.ships.set_door(ship, 0, true);
+    }
+    t.steps(300, MoveInput::default());
+    walk(&mut t, 86.0, 70.0);
+    t.view.sit(&t.ships, hauler, 0);
+    t.steps(100, MoveInput::default());
+    assert_eq!(t.ships.undock(hauler), Ok(()));
+    let (own, main) = (
+        asset("hauler").physics.hull,
+        asset("mothership").physics.hull,
+    );
+    let mut least_m = f64::INFINITY;
+    let mut steps = 0;
+    while t.ships.docking(hauler).is_some() {
+        t.steps(1, MoveInput::default());
+        steps += 1;
+        assert!(steps < 2000, "never out");
+        if t.ships.docking(hauler) != Some(Docking::Leaving) || steps % 60 != 0 {
+            continue;
+        }
+        assert_eq!((t.ships.door(t.id, 0), t.ships.door(hauler, 0)), (0.0, 0.0));
+        let (outer, pose) = (t.pose(), t.ships.state(hauler).unwrap().pose);
+        let turn = outer.orientation.inverse() * pose.orientation;
+        let shift = outer.point_in(pose.position_m);
+        let gaps = own
+            .iter()
+            .flat_map(|a| main.iter().map(move |b| gap_m(a, turn, shift, b)));
+        let gap = gaps.fold(f64::INFINITY, f64::min);
+        least_m = least_m.min(gap);
+    }
+    println!("least gap on the way out {least_m:.3} m");
+    assert!((0.5..100.0).contains(&least_m), "{least_m}");
+    assert_eq!(t.view.seat(), Some((hauler, 0)));
 }
 
 /// Middle of every voxel of the shell, with its size.
