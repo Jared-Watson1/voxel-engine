@@ -8,6 +8,7 @@ mod desc;
 mod forces;
 mod ground;
 mod legs;
+mod lookout;
 mod state;
 #[cfg(test)]
 mod tests;

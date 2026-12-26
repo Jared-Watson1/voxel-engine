@@ -3,9 +3,10 @@
 use glam::DVec3;
 use rapier3d_f64::na::RealField;
 
-use crate::forces::{ThrusterTarget, Weight, thrust_direction};
+use crate::forces::{ThrusterTarget, thrust_direction};
 use crate::ground::sin_cos;
-use crate::{Swing, Thruster, ThrusterState};
+use crate::lookout::Senses;
+use crate::{Swing, Thruster};
 
 /// Weights of the wanted values in the order of `Wish`: a turn of 1 rad/s2 counts like 5 m/s2,
 /// and level force gives way before height does.
@@ -97,16 +98,9 @@ impl Allocator {
     /// Writes a target for every thruster. A turning engine counts twice, straight and across, to
     /// find the angle it should have; then all thrusts are found again for the angles the engines
     /// have by now, so that height and balance do not wait for a swing.
-    pub fn assign(
-        &mut self,
-        thrusters: &[Thruster],
-        states: &[ThrusterState],
-        limits: &[f64],
-        weight: &Weight,
-        wish: &Wish,
-        dt_s: f64,
-        targets: &mut [ThrusterTarget],
-    ) {
+    pub fn assign(&mut self, senses: &Senses, wish: &Wish, targets: &mut [ThrusterTarget]) {
+        let (thrusters, states) = (&senses.desc.thrusters, &senses.state.thrusters);
+        let (limits, weight, dt_s) = (senses.limits, senses.weight, senses.dt_s);
         let effect = |t: &Thruster, direction: DVec3| {
             let force = direction * t.max_n;
             let push = wish.axes.map(|a| a.dot(force) / weight.mass_kg);

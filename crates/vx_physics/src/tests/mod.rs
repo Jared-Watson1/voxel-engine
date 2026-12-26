@@ -4,6 +4,7 @@
 mod computer;
 mod flight;
 mod ground;
+mod pilot;
 mod rest;
 mod water;
 
@@ -81,6 +82,23 @@ impl Site {
         for i in 0..16 {
             self.lay_patch(physics, i, &height);
         }
+    }
+
+    /// Level ground of 4 by 4 km in cells of 100 m.
+    pub fn lay_wide(&self, physics: &mut Physics) {
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..41_u32 * 41 {
+            let (x, z) = (i % 41, i / 41);
+            let local = DVec3::new(f64::from(x) - 20.0, 0.0, f64::from(z) - 20.0) * 100.0;
+            vertices.push(self.pose.dir_out(local).as_vec3());
+            if x < 40 && z < 40 {
+                triangles.push([i, i + 41, i + 1]);
+                triangles.push([i + 1, i + 41, i + 42]);
+            }
+        }
+        let ground = Ground::build(self.pose.position_m, &vertices, &triangles);
+        physics.set_ground(GroundKey([99, 0, 0, 0]), ground);
     }
 
     pub fn lay_patch(&self, physics: &mut Physics, i: i32, height: &impl Fn(f64, f64) -> f64) {

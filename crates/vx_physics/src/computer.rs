@@ -10,9 +10,10 @@ use glam::{DMat3, DQuat, DVec2, DVec3};
 use vx_core::Pose;
 
 use crate::allocate::{Allocator, Wish};
-use crate::forces::{ThrusterTarget, Weight};
-use crate::ground::{Patches, sin_cos, turn_about};
-use crate::{Controls, FlightMode, Handling, ShipDesc, ShipState, Surroundings};
+use crate::forces::ThrusterTarget;
+use crate::ground::{sin_cos, turn_about};
+use crate::lookout::{Ahead, Lookout, Senses, View, heading, level};
+use crate::{Controls, FlightMode, Handling};
 
 /// Speed over the ground above which the legs stay in.
 pub(crate) const LEGS_IN_M_S: f64 = 60.0;
@@ -74,28 +75,8 @@ const SETTLE_AFTER_S: f64 = 1.0;
 const SETTLE_AT_MOST_S: f64 = 4.0;
 /// Share of the weight that the thrust still carries once feet are down, and how fast it gets
 /// there. The rest gives the feet the grip that a ship lying along a slope needs.
-const SETTLED_LIFT: f64 = 0.5;
-const SETTLING_PER_S: f64 = 0.5;
-/// Below this height the ground is measured by rays from the legs.
-const PROBE_BELOW_M: f64 = 50.0;
-const PROBE_M: f64 = 70.0;
-/// Points of the way ahead, one of which is measured each step.
-const LOOKS: usize = 16;
-/// Share of the greatest level acceleration that braking before a slope counts on.
-const BRAKE_SHARE: f64 = 0.7;
-
-/// The parts of a ship's state that the computer reads.
-pub(crate) struct Senses<'a> {
-    pub desc: &'a ShipDesc,
-    pub state: &'a ShipState,
-    pub weight: &'a Weight,
-    /// Share of its thrust that each thruster still gives.
-    pub limits: &'a [f64],
-    pub ground: &'a Patches,
-    pub around: &'a dyn Surroundings,
-    pub dt_s: f64,
-}
-
+const SETTLED_LIFT: f64 = 0.65;
+const SETTLING_PER_S: f64 = 0.35;
 /// What the thrusters did in a step and what the ship did, outer axes, without gravity.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Answer {
@@ -135,13 +116,6 @@ impl Command {
     }
 }
 
-/// A point of the way ahead: the place at the ship's height and the ground's height under it.
-#[derive(Debug, Clone, Copy)]
-struct Look {
-    at_m: DVec3,
-    clear_m: f64,
-}
-
 #[derive(Debug, Clone)]
 struct Flight {
     mode: FlightMode,
@@ -171,32 +145,7 @@ struct Flight {
     carried: f64,
     /// The thrust goes down after a landing.
     ending: bool,
-    looks: [Option<Look>; LOOKS],
-    next_look: usize,
-}
-
-/// The ship against the ground and the horizon, for one step.
-struct View {
-    up: DVec3,
-    gravity: f64,
-    starboard: DVec3,
-    /// The lowest point under the centre of mass.
-    keel_m: DVec3,
-    /// Height of the lowest part over ground or water.
-    height_m: f64,
-    /// Out of the ground under the legs.
-    normal: DVec3,
-    contact: bool,
-    firm: bool,
-    /// Level speed to starboard and ahead, and climb.
-    pace: DVec2,
-    climb: f64,
-}
-
-/// What the ground ahead asks for.
-struct Ahead {
-    climb_m_s: f64,
-    speed_m_s: f64,
+    lookout: Lookout,
 }
 
 fn smooth(x: f64) -> f64 {
@@ -207,22 +156,6 @@ fn smooth(x: f64) -> f64 {
 fn tan(angle_rad: f64) -> f64 {
     let (sin, cos) = sin_cos(angle_rad);
     sin / cos
-}
-
-fn level(v: DVec3, up: DVec3) -> DVec3 {
-    v - up * v.dot(up)
-}
-
-/// The horizontal direction of the ship's nose, or of its belly when the nose stands upright.
-fn heading(pose: &Pose, up: DVec3) -> DVec3 {
-    let nose = level(pose.dir_out(DVec3::NEG_Z), up);
-    if nose.length() > 0.1 {
-        nose.normalize()
-    } else {
-        level(pose.dir_out(DVec3::NEG_Y), up)
-            .try_normalize()
-            .unwrap_or(up.any_orthonormal_vector())
-    }
 }
 
 fn axis(value: f64) -> f64 {
@@ -268,15 +201,7 @@ impl Computer {
             (FlightMode::Manual, Some(by_hand(controls, senses)))
         };
         match wish {
-            Some(wish) => self.allocator.assign(
-                &senses.desc.thrusters,
-                &senses.state.thrusters,
-                senses.limits,
-                senses.weight,
-                &wish,
-                senses.dt_s,
-                targets,
-            ),
+            Some(wish) => self.allocator.assign(senses, &wish, targets),
             None => {
                 self.allocator = Allocator::default();
                 targets.fill(ThrusterTarget::default());
@@ -298,7 +223,8 @@ impl Computer {
         let flight = self
             .flight
             .get_or_insert_with(|| Flight::start(&senses.state.pose, up));
-        let view = flight.look_around(senses, up, g);
+        flight.keep_bow(&senses.state.pose, up);
+        let view = View::new(senses, up, g, flight.bow);
         flight.choose_mode(controls, senses, &view);
         if flight.mode == FlightMode::Landed {
             return (FlightMode::Landed, None);
@@ -350,8 +276,7 @@ impl Flight {
             clear_s: 0.0,
             carried: 1.0,
             ending: false,
-            looks: [None; LOOKS],
-            next_look: 0,
+            lookout: Lookout::default(),
         };
         flight.take_lean(pose, up);
         flight
@@ -365,73 +290,12 @@ impl Flight {
         self.lean_rate = DVec2::ZERO;
     }
 
-    fn look_around(&mut self, senses: &Senses, up: DVec3, gravity: f64) -> View {
-        let (desc, state) = (senses.desc, senses.state);
-        let pose = &state.pose;
-        self.bow = level(self.bow, up)
-            .try_normalize()
-            .unwrap_or_else(|| heading(pose, up));
-        // A ship turned far off by a blow keeps the heading it has.
+    /// Keeps the wanted heading level. A ship turned far off by a blow takes the one it has.
+    fn keep_bow(&mut self, pose: &Pose, up: DVec3) {
         let nose = heading(pose, up);
+        self.bow = level(self.bow, up).try_normalize().unwrap_or(nose);
         if nose.dot(self.bow) < 0.9 {
             self.bow = nose;
-        }
-        let starboard = self.bow.cross(up);
-        let bottom = (desc.hull.iter().chain(&desc.floats))
-            .map(|b| b.centre_m.y - b.half_m.y)
-            .fold(f64::INFINITY, f64::min);
-        let bottom = if bottom.is_finite() { bottom } else { 0.0 };
-
-        let centre = senses.weight.centre_out_m();
-        // How far the lowest sole and the lowest part of the hull are under the centre.
-        let (mut sole_m, mut hull_m) = (0.0_f64, 0.0_f64);
-        for (leg, now) in desc.legs.iter().zip(&state.legs) {
-            let out = leg.hip_m - DVec3::Y * (leg.length_m * now.out);
-            let belly = leg.hip_m.with_y(bottom);
-            hull_m = hull_m.max((centre - pose.point_out(belly)).dot(up));
-            sole_m = sole_m.max((centre - pose.point_out(out)).dot(up));
-        }
-        if desc.legs.is_empty() {
-            let belly = senses.weight.centre_m.with_y(bottom);
-            hull_m = (centre - pose.point_out(belly)).dot(up);
-        }
-        sole_m = sole_m.max(hull_m);
-
-        let mut ground_m = senses.around.above_ground_m(centre) - sole_m;
-        let mut normal = DVec3::ZERO;
-        if ground_m < PROBE_BELOW_M {
-            let mut nearest = f64::INFINITY;
-            for (leg, now) in desc.legs.iter().zip(&state.legs) {
-                let hip = pose.point_out(leg.hip_m);
-                let reach = (leg.length_m * now.out).max(leg.hip_m.y - bottom);
-                let foot = pose.point_out(leg.hip_m - DVec3::Y * reach);
-                if let Some(hit) = senses.ground.cast(hip, -up, PROBE_M) {
-                    nearest = nearest.min(hit.distance_m - (hip - foot).dot(up));
-                    normal += hit.normal;
-                }
-            }
-            if nearest.is_finite() {
-                ground_m = nearest;
-            }
-        }
-        let water_m =
-            (senses.around.above_water_m(centre)).map_or(f64::INFINITY, |above| above - hull_m);
-        let height_m = ground_m.min(water_m).max(0.0);
-        let standing = state.legs.iter().filter(|l| l.on_ground).count();
-        let afloat = state.afloat > 0.001;
-        let on_hull = state.hull_on_ground && height_m < 0.6;
-        let v = state.velocity_m_s;
-        View {
-            up,
-            gravity,
-            starboard,
-            keel_m: centre - up * sole_m,
-            height_m,
-            normal: normal.try_normalize().unwrap_or(up),
-            contact: standing > 0 || afloat || on_hull,
-            firm: afloat || on_hull || standing >= 3,
-            pace: DVec2::new(v.dot(starboard), v.dot(self.bow)),
-            climb: v.dot(up),
         }
     }
 
@@ -523,9 +387,9 @@ impl Flight {
         let handling = &senses.desc.handling;
         let settling = self.is_settling(view) && axis(controls.up) <= 0.0;
         let lifting = view.contact && self.power < 1.0;
-        let ahead = self.look_ahead(senses, view);
+        let ahead = self.lookout.ahead(senses, view);
 
-        self.steer_climb(controls, handling, view, &ahead, settling, lifting, dt_s);
+        self.steer_climb(controls, senses, view, &ahead, settling, lifting);
         let turn_accel = self.steer_turn(controls, handling, view, dt_s);
         let jerk = self.steer_pace(controls, senses, view, &ahead, settling || lifting);
 
@@ -574,13 +438,13 @@ impl Flight {
     fn steer_climb(
         &mut self,
         controls: &Controls,
-        handling: &Handling,
+        senses: &Senses,
         view: &View,
         ahead: &Ahead,
         settling: bool,
         lifting: bool,
-        dt_s: f64,
     ) {
+        let (handling, dt_s) = (&senses.desc.handling, senses.dt_s);
         if let Some(rise) = &mut self.rise_m {
             *rise -= view.climb * dt_s;
         }
@@ -722,51 +586,6 @@ impl Flight {
         let lag = (self.pace.speed - view.pace).clamp_length_max(MAX_LAG_M_S);
         self.pace.speed = view.pace + lag;
         (self.pace).ease(goal, share * handling.accel_m_s2, jerk, dt_s)
-    }
-
-    /// Measures one more point ahead and finds the climb and the speed that clear them all.
-    fn look_ahead(&mut self, senses: &Senses, view: &View) -> Ahead {
-        let handling = &senses.desc.handling;
-        let mut found = Ahead {
-            climb_m_s: f64::NEG_INFINITY,
-            speed_m_s: f64::INFINITY,
-        };
-        let speed = view.pace.length();
-        if speed < 1.0 {
-            self.looks = [None; LOOKS];
-            return found;
-        }
-        let way = (view.starboard * view.pace.x + self.bow * view.pace.y) / speed;
-        let brake = BRAKE_SHARE * handling.accel_m_s2;
-        let far = speed * speed / (2.0 * brake) + 2.0 * speed + 40.0;
-        let share = (self.next_look + 1) as f64 / LOOKS as f64;
-        let at_m = view.keel_m + way * (far * share * share.sqrt());
-        let water = senses.around.above_water_m(at_m).unwrap_or(f64::INFINITY);
-        self.looks[self.next_look] = Some(Look {
-            at_m,
-            clear_m: senses.around.above_ground_m(at_m).min(water),
-        });
-        self.next_look = (self.next_look + 1) % LOOKS;
-
-        let room = view.height_m.min(3.0 + 0.25 * speed);
-        for look in self.looks.iter().flatten() {
-            let to = look.at_m - view.keel_m;
-            let distance = to.dot(way);
-            let aside = (level(to, view.up) - way * distance).length();
-            if distance < 1.0 || aside > 30.0 + 0.3 * distance {
-                continue;
-            }
-            let rise = to.dot(view.up) - look.clear_m + room;
-            if rise <= 0.0 {
-                continue;
-            }
-            let time = (distance - 0.5 * speed).max(5.0) / speed;
-            found.climb_m_s = found.climb_m_s.max((rise / time).min(handling.climb_m_s));
-            let climbing = 0.9 * handling.climb_m_s * distance / rise;
-            let braking = (2.0 * brake * (distance - 10.0 - 0.8 * speed).max(0.0)).sqrt();
-            found.speed_m_s = found.speed_m_s.min(climbing.max(braking));
-        }
-        found
     }
 
     /// The turn, outer axes, that brings the hull to the wanted lean and heading.

@@ -9,10 +9,11 @@ use rapier3d_f64::math;
 use rapier3d_f64::pipeline::PhysicsWorld;
 use vx_core::Pose;
 
-use crate::computer::{Answer, Computer, LEGS_IN_M_S, Senses};
+use crate::computer::{Answer, Computer, LEGS_IN_M_S};
 use crate::forces::{self, Load, Moment, ThrusterTarget, Weight};
 use crate::ground::{Bounds, Ground, Patches, from_lib, pose_to_lib, rotation_from_lib, to_lib};
 use crate::legs::{self, Anchor};
+use crate::lookout::Senses;
 use crate::{
     Controls, FlightMode, GroundKey, LegState, ShipDesc, ShipId, ShipState, Surroundings,
     ThrusterState,
