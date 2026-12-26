@@ -181,6 +181,9 @@ impl Ship {
             physics.remove_ship(old);
         }
         self.unpark();
+        if let Some(trip) = &mut self.trip {
+            trip.begin_again();
+        }
         let mode = self.state.mode;
         let waits = !stands_only(&model.physics) && (stood || self.state.waits_for_ground);
         physics.hold(flown, waits);

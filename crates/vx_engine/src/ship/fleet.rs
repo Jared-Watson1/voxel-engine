@@ -14,6 +14,7 @@ use vx_physics::{
 use vx_render::{Renderer, ShipDraw, ShipHandle};
 
 use super::aboard::{Deck, arrange};
+use super::course::{CourseOver, Trip};
 use super::delivery::{Delivery, build_asset, start_build};
 use super::dock::Link;
 use super::door::{DoorState, Placed};
@@ -71,6 +72,9 @@ pub(super) struct Ship {
     /// Between the two, for this frame's picture.
     pub(super) drawn: Pose,
     pub(super) controls: Controls,
+    /// The course it is on, and how the last one ended.
+    pub(super) trip: Option<Trip>,
+    pub(super) course_over: Option<CourseOver>,
     pub(super) body: Option<Body>,
     pub(super) doors: Vec<DoorState>,
     /// Values of drives set from outside, which win over the state.
@@ -142,6 +146,8 @@ pub struct Ships {
     pub(super) globe: Option<Globe>,
     /// The ships in docks, on their way in or on their way out.
     pub(super) links: Vec<Link>,
+    /// There was a planet to fly around in the last step.
+    pub(super) has_planet: bool,
     /// `--no-ships` leaves them out of the picture; they are there all the same.
     pub(super) draw: bool,
     pub(super) draws: Vec<ShipDraw>,
@@ -227,6 +233,7 @@ impl Ships {
             ground: GroundPatches::default(),
             globe: None,
             links: Vec::new(),
+            has_planet: false,
             draw,
             draws: Vec::new(),
             to_free: Vec::new(),
@@ -283,6 +290,8 @@ impl Ships {
             state: resting_state(pose, None),
             drawn: pose,
             controls: Controls::default(),
+            trip: None,
+            course_over: None,
             body: None,
             doors: Vec::new(),
             held: Vec::new(),
@@ -353,14 +362,21 @@ impl Ships {
         self.globe
     }
 
+    /// The controls as they are held. During and right after a course the engines, the flight
+    /// computer and the legs in them are as the course has them.
+    pub fn controls(&self, id: ShipId) -> Option<&Controls> {
+        Some(&self.get(id)?.controls)
+    }
+
     pub fn controls_mut(&mut self, id: ShipId) -> Option<&mut Controls> {
         Some(&mut self.get_mut(id)?.controls)
     }
 
     /// Moves a ship to `pose`, at rest, with everybody in it. Its fuel and its legs stay as they
     /// are; from there it falls, unless it is a thing that only stands. A docked ship leaves its
-    /// dock by it; a ship that others are docked to takes them along.
+    /// dock by it; a ship that others are docked to takes them along. A course ends.
     pub fn place(&mut self, id: ShipId, pose: Pose) {
+        self.end_course(id);
         self.leave_dock(id);
         if let Some(ship) = self.ships.iter_mut().find(|s| s.id == id) {
             if let Some(flown) = ship.flown {

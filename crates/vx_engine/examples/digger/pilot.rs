@@ -1,7 +1,9 @@
-//! The script of `--fly-test`.
+//! The scripts of `--fly-test`: a flight by the controls, then one by courses.
 
 use glam::DVec3;
-use vx_engine::ship::physics::{Controls, ShipState};
+use vx_core::Pose;
+use vx_engine::ship::CourseOver;
+use vx_engine::ship::physics::{Controls, Course, ShipState};
 
 /// The way along, which the script flies, and the height it climbs to.
 const ALONG_M: f64 = 200.0;
@@ -10,6 +12,11 @@ const CLIMB_M: f64 = 30.0;
 const BRAKE_FROM_M: f64 = 61.0;
 /// A flight that takes longer than this is given up.
 const LIMIT_S: f64 = 240.0;
+/// The orbit that the ship flies to by itself, how long it stays there, and the time after which
+/// the way there or back is given up.
+const ORBIT_M: f64 = 3_000.0;
+const STAY_S: f64 = 5.0;
+const COURSE_LIMIT_S: f64 = 600.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -104,11 +111,91 @@ impl Script {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leg {
+    Start,
+    Up,
+    Stay,
+    Down,
+    Over,
+}
+
+/// To orbit and back to where the ship stands, by courses.
+#[derive(Debug, Clone)]
+pub struct RoundTrip {
+    leg: Leg,
+    leg_s: f64,
+    home: Pose,
+    /// Seconds that the ways up and down took, once the ship arrived.
+    pub up_s: Option<f64>,
+    pub down_s: Option<f64>,
+    pub highest_m: f64,
+    /// From where the ship stood to where it stands.
+    pub off_m: f64,
+}
+
+impl RoundTrip {
+    pub fn new(home: Pose) -> Self {
+        Self {
+            leg: Leg::Start,
+            leg_s: 0.0,
+            home,
+            up_s: None,
+            down_s: None,
+            highest_m: 0.0,
+            off_m: 0.0,
+        }
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.leg == Leg::Over
+    }
+
+    /// One fixed step. `over` is how the last course ended, `None` while the ship is on one.
+    /// Returns the course to set now.
+    pub fn step(
+        &mut self,
+        over: Option<CourseOver>,
+        state: &ShipState,
+        dt_s: f64,
+    ) -> Option<Course> {
+        self.leg_s += dt_s;
+        let from = self.home.position_m;
+        let height_m = state.pose.position_m.length() - from.length();
+        self.highest_m = self.highest_m.max(height_m);
+        self.off_m = state.pose.position_m.distance(from);
+        let has_arrived = over == Some(CourseOver::Arrived);
+        let (next, course) = match self.leg {
+            Leg::Start => {
+                let height_m = ORBIT_M;
+                (Leg::Up, Some(Course::Orbit { height_m }))
+            }
+            Leg::Up if has_arrived => {
+                self.up_s = Some(self.leg_s);
+                (Leg::Stay, None)
+            }
+            Leg::Stay if self.leg_s >= STAY_S => {
+                let ahead = self.home.dir_out(DVec3::NEG_Z);
+                (Leg::Down, Some(Course::Land { at_m: from, ahead }))
+            }
+            Leg::Down if has_arrived => {
+                self.down_s = Some(self.leg_s);
+                (Leg::Over, None)
+            }
+            Leg::Up | Leg::Down if over.is_some() || self.leg_s > COURSE_LIMIT_S => {
+                (Leg::Over, None)
+            }
+            _ => return None,
+        };
+        (self.leg, self.leg_s) = (next, 0.0);
+        course
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use glam::{DQuat, Vec3};
-    use vx_core::Pose;
-    use vx_engine::ship::physics::{Ground, GroundKey, Physics, ShipId, Surroundings};
+    use vx_engine::ship::physics::{Globe, Ground, GroundKey, Physics, ShipId, Surroundings};
 
     use super::*;
     use crate::ship::model;
@@ -269,5 +356,70 @@ mod tests {
         assert!(state.legs.iter().all(|l| l.on_ground));
         // The struts give a little under the weight, which is 20 kN on four springs of 40 kN/m.
         assert!((0.3..sole_m()).contains(&state.pose.position_m.y));
+    }
+
+    /// The digger's planet without hills: 10 km, turning once in a day, with thin air.
+    struct Round;
+
+    const RADIUS_M: f64 = 10_000.0;
+    const PULL_M3_S2: f64 = 9.81 * RADIUS_M * RADIUS_M;
+
+    impl Surroundings for Round {
+        fn gravity_m_s2(&self, p: DVec3, _: DVec3) -> DVec3 {
+            -p * (PULL_M3_S2 / p.length().powi(3))
+        }
+
+        fn air_density_kg_m3(&self, p: DVec3) -> f64 {
+            1.2 * (-(p.length() - RADIUS_M) / 100.0).exp()
+        }
+
+        fn above_water_m(&self, _: DVec3) -> Option<f64> {
+            None
+        }
+
+        fn above_ground_m(&self, p: DVec3) -> f64 {
+            p.length() - RADIUS_M
+        }
+
+        fn globe(&self) -> Option<Globe> {
+            Some(Globe {
+                radius_m: RADIUS_M,
+                mu_m3_s2: PULL_M3_S2,
+                spin_rad_s: DVec3::ZERO,
+                clear_m: 100.0,
+                free_m: 400.0,
+            })
+        }
+    }
+
+    #[test]
+    #[ignore = "vx_physics refuses every course until m5-courses is merged"]
+    fn the_box_flies_to_orbit_and_home_by_courses() {
+        let mut physics = Physics::new();
+        // A floor of 400 m around the pole; the planet bends away by 2 m at its corners.
+        let vertex = |k: u32| Vec3::new((k % 2) as f32 * 400.0, 0.0, (k / 2) as f32 * 400.0);
+        let vertices: Vec<Vec3> = (0..4).map(vertex).collect();
+        let corner = DVec3::new(-200.0, RADIUS_M, -200.0);
+        let floor = Ground::build(corner, &vertices, &[[0, 2, 1], [1, 2, 3]]);
+        physics.set_ground(GroundKey([0; 4]), floor);
+        let home = Pose::body_fixed(DVec3::Y * (RADIUS_M + sole_m()), DQuat::IDENTITY);
+        let id = physics.add_ship(model().physics, home);
+        let mut trip = RoundTrip::new(home);
+        for _ in 0..(2.5 * COURSE_LIMIT_S / DT_S) as usize {
+            let state = physics.ship(id).unwrap().clone();
+            let over = state.course_end.filter(|_| state.course.is_none());
+            if let Some(course) = trip.step(over.map(CourseOver::from), &state, DT_S) {
+                physics.controls_mut(id).unwrap().engines = true;
+                physics.set_course(id, course, &Round).unwrap();
+            }
+            if trip.is_over() {
+                break;
+            }
+            physics.step(DT_S, &Round);
+        }
+        let fuel_kg = physics.ship(id).unwrap().fuel_kg;
+        println!("{trip:?}, {fuel_kg:.0} kg left");
+        assert!(trip.up_s.is_some() && trip.down_s.is_some());
+        assert!((trip.highest_m - ORBIT_M).abs() < 600.0 && trip.off_m < 10.0);
     }
 }

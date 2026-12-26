@@ -445,15 +445,19 @@ fn the_hatch_of_the_other_ship_is_not_used_through_a_shut_door() {
 }
 
 /// A flying ship and a station 3 km over real terrain, moved by the physics.
-struct Flight {
-    rig: Rig,
-    station: ShipId,
-    docked: Pose,
+pub(crate) struct Flight {
+    pub rig: Rig,
+    pub station: ShipId,
+    pub docked: Pose,
 }
 
 impl Flight {
     fn new() -> Self {
-        let mut rig = Rig::over(crate::scene::tests::scene(), docking_ship, 1.4);
+        Self::of(docking_ship)
+    }
+
+    pub(crate) fn of(model: impl FnOnce() -> ShipModel + Send + 'static) -> Self {
+        let mut rig = Rig::over(crate::scene::tests::scene(), model, 1.4);
         let mut pose = rig.state().pose;
         pose.position_m += rig.up * 3_000.0;
         let station = spawn_station(&mut rig.ships, pose, true);
@@ -467,7 +471,7 @@ impl Flight {
 
     /// The ship with its engines on, `off_m` from its docked place in the station's space, turned
     /// about its dock and moving; true when it is caught in the next step.
-    fn is_caught(&mut self, off_m: DVec3, turn: DQuat, velocity_m_s: DVec3) -> bool {
+    pub(crate) fn is_caught(&mut self, off_m: DVec3, turn: DQuat, velocity_m_s: DVec3) -> bool {
         let outer = self.rig.ships.state(self.station).unwrap().pose;
         let centre = self.rig.ships.dock_of(self.rig.id, 0).unwrap().centre_m;
         let orientation =

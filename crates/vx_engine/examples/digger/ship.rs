@@ -9,7 +9,9 @@ use vx_engine::ship::model::{
     Door, Drive, Hull, Lamp, Motion, Paint, PaintKind, Part, PartGrid, Piece, Ramp, Room, Seat,
     ShipModel, Spot, SpotKind,
 };
-use vx_engine::ship::physics::{AirShape, Leg, ShipBox, ShipDesc, Thruster};
+use vx_engine::ship::physics::{
+    AirShape, FastFlight, Handling, Leg, ShipBox, ShipDesc, Tank, Thruster,
+};
 
 const VOXEL_M: f64 = 0.125;
 const SIZE: UVec3 = UVec3::new(40, 24, 48);
@@ -189,9 +191,9 @@ pub fn model() -> ShipModel {
     }
 }
 
-/// 2 t. The engines push up and sideways by 0.2 rad, both port ones to starboard and both
-/// starboard ones to port: lifting a diagonal pair harder turns the box about its up axis and
-/// nothing else. The soles are 0.5 m under the origin.
+/// 2 t with a full tank. The engines push up and sideways by 0.2 rad, both port ones to starboard
+/// and both starboard ones to port: lifting a diagonal pair harder turns the box about its up axis
+/// and nothing else. The soles are 0.5 m under the origin.
 fn physics() -> ShipDesc {
     let hull = bx([0.0, 1.5, 0.0], [2.5, 1.5, 3.0]);
     let corners = [(-2.0, -2.5), (2.0, -2.5), (-2.0, 2.5), (2.0, 2.5)];
@@ -214,7 +216,7 @@ fn physics() -> ShipDesc {
         deploy_s: 1.0,
     };
     ShipDesc {
-        dry_mass_kg: 1900.0,
+        dry_mass_kg: 1800.0,
         centre_of_mass_m: hull.centre_m,
         inertia_half_m: hull.half_m,
         hull: vec![hull],
@@ -228,6 +230,21 @@ fn physics() -> ShipDesc {
             ..Default::default()
         },
         hold_m: hull.centre_m,
-        ..Default::default()
+        tank: Tank {
+            capacity_kg: 200.0,
+            centre_m: hull.centre_m,
+            burn_kg_n_s: 5.0e-6,
+            // Enough to carry the box with nothing in the tank.
+            reserve_thrust: 0.6,
+        },
+        // Half of the thrust with a full tank; an orbit of the digger's planet needs
+        // some 300 m/s.
+        handling: Handling {
+            fast: Some(FastFlight {
+                accel_m_s2: 10.0,
+                top_m_s: 1000.0,
+            }),
+            ..Handling::default()
+        },
     }
 }
