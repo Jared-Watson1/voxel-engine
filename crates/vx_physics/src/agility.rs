@@ -49,7 +49,7 @@ impl Agility {
     /// The same for a ship whose engines may be all but out. One with jets then turns by those
     /// alone, so that its engines do not push it about.
     pub fn in_space(senses: &Senses, up: DVec3, push: f64) -> Self {
-        let jets = senses.desc.thrusters.iter().any(|t| !t.main);
+        let jets = senses.has_jets();
         let mut agility = Self::with_free(senses, up, push, if jets { 0.0 } else { LEAST_FREE });
         agility.spin_rad_s2 *= DVec3::new(SHARED_TURN, 1.0, SHARED_TURN);
         agility
@@ -129,7 +129,8 @@ impl Arc {
     pub fn new(senses: &Senses) -> Self {
         let (mut back, mut ahead) = (-PI, PI);
         for t in senses.desc.thrusters.iter().filter(|t| t.main) {
-            let swing = (t.swing.as_ref()).filter(|s| s.axis.x.abs() > 0.99 && t.direction.y > 0.99);
+            let swing =
+                (t.swing.as_ref()).filter(|s| s.axis.x.abs() > 0.99 && t.direction.y > 0.99);
             // About starboard a turn to the right hand side goes back.
             let (low, high) = swing.map_or((0.0, 0.0), |s| {
                 if s.axis.x > 0.0 {

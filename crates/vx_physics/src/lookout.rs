@@ -49,6 +49,11 @@ pub(crate) struct Senses<'a> {
 }
 
 impl Senses<'_> {
+    /// The ship can turn without its engines.
+    pub fn has_jets(&self) -> bool {
+        self.desc.thrusters.iter().any(|t| !t.main)
+    }
+
     /// What the main thrusters can give together, less what is broken and, with an empty tank,
     /// what that takes.
     pub fn thrust_n(&self) -> f64 {
@@ -58,28 +63,36 @@ impl Senses<'_> {
             .sum()
     }
 
-    /// What of it pushes along the ship's up without turning the ship: the stronger side gives no
-    /// more than the weaker one holds against.
+    /// What of [`Self::thrust_n`] pushes along the ship's up without turning the ship: the stronger side gives no
+    /// more than the weaker one and the jets hold against.
     pub fn balanced_n(&self) -> f64 {
-        let mains = || (self.desc.thrusters.iter().zip(self.limits)).filter(|(t, _)| t.main);
-        let lost_n = |lever: &dyn Fn(DVec3) -> f64| {
-            // Force and torque of those on either side of the centre of mass.
+        let thrusters = || self.desc.thrusters.iter().zip(self.limits);
+        // Along one axis of the ship, about the other.
+        let lost_n = |along: DVec3, about: DVec3| {
+            // Force and torque of the engines on either side of the centre of mass.
             let mut sides = [(0.0, 0.0); 2];
-            for (t, limit) in mains() {
-                let arm = lever(t.position_m - self.weight.centre_m);
-                let side = &mut sides[usize::from(arm > 0.0)];
-                side.0 += t.max_n * limit;
-                side.1 += t.max_n * limit * arm.abs();
+            let mut jets_n_m = 0.0;
+            for (t, limit) in thrusters() {
+                let arm = t.position_m - self.weight.centre_m;
+                if t.main {
+                    let side = &mut sides[usize::from(arm.dot(along) > 0.0)];
+                    side.0 += t.max_n * limit;
+                    side.1 += t.max_n * limit * arm.dot(along).abs();
+                } else {
+                    // Half of them turn the ship one way.
+                    jets_n_m += 0.5 * t.max_n * limit * arm.cross(t.direction).dot(about).abs();
+                }
             }
             let [a, b] = sides;
             let (weak, strong) = if a.1 < b.1 { (a, b) } else { (b, a) };
-            if strong.1 > 0.0 {
-                strong.0 * (1.0 - weak.1 / strong.1)
+            let held_n_m = weak.1 + jets_n_m;
+            if strong.1 > held_n_m {
+                strong.0 * (1.0 - held_n_m / strong.1)
             } else {
                 0.0
             }
         };
-        self.thrust_n() - lost_n(&|m| m.x).max(lost_n(&|m| m.z))
+        self.thrust_n() - lost_n(DVec3::X, DVec3::Z).max(lost_n(DVec3::Z, DVec3::X))
     }
 
     /// Which way is up, and the weight of a kilogram along it. Round a planet up is away from its

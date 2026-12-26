@@ -506,8 +506,15 @@ impl Flight {
         // The height at which the sink of now has ended.
         let height = (view.clear_m + self.climb.speed.x.min(0.0) * 0.6).max(0.0);
         let sink = (SINK_PER_M * height)
-            .min((2.0 * SINK_BRAKE_M_S2 * height).sqrt().max(climbs.least_sink(height)))
-            .clamp(LEAST_SINK_M_S, climbs.sink_at(handling, height).max(LEAST_SINK_M_S));
+            .min(
+                (2.0 * SINK_BRAKE_M_S2 * height)
+                    .sqrt()
+                    .max(climbs.least_sink(height)),
+            )
+            .clamp(
+                LEAST_SINK_M_S,
+                climbs.sink_at(handling, height).max(LEAST_SINK_M_S),
+            );
         let mut goal = if up != 0.0 {
             self.rise_m = self.rise_m.filter(|r| up > 0.0 && *r > 0.0);
             up * climbs.up_m_s

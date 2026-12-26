@@ -16,8 +16,8 @@ use glam::{DQuat, DVec3, Vec3};
 use vx_core::Pose;
 
 use crate::{
-    AirShape, Globe, Ground, GroundKey, Handling, Leg, Physics, ShipBox, ShipDesc, ShipId, ShipState,
-    Surroundings, Tank, Thruster,
+    AirShape, Globe, Ground, GroundKey, Handling, Leg, Physics, ShipBox, ShipDesc, ShipId,
+    ShipState, Surroundings, Tank, Thruster,
 };
 
 pub const DT_S: f64 = 1.0 / 120.0;

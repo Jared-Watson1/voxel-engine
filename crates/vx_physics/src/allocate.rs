@@ -290,7 +290,13 @@ mod tests {
 
     #[test]
     fn a_reachable_wish_is_met() {
-        let settings = allocate(&square(), [0.0, 2.0, 0.0, 0.4, 0.0, -0.2], [1.0; 6], &[], ROUNDS);
+        let settings = allocate(
+            &square(),
+            [0.0, 2.0, 0.0, 0.4, 0.0, -0.2],
+            [1.0; 6],
+            &[],
+            ROUNDS,
+        );
         for (setting, expected) in settings.iter().zip([0.55, 0.65, 0.35, 0.45]) {
             assert!((setting - expected).abs() < 1.0e-3, "{settings:?}");
         }

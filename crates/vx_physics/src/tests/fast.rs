@@ -155,7 +155,13 @@ impl Flown {
             star: (level + Turning::GLOBE.spin_rad_s.cross(at)).length(),
             round: (Turning::GLOBE.mu_m3_s2 / at.length()).sqrt(),
             accel: (v - before) / DT_S,
-            tilt_deg: state.pose.dir_out(DVec3::Y).dot(up).clamp(-1.0, 1.0).acos().to_degrees(),
+            tilt_deg: state
+                .pose
+                .dir_out(DVec3::Y)
+                .dot(up)
+                .clamp(-1.0, 1.0)
+                .acos()
+                .to_degrees(),
             mode: state.mode,
         }
     }
@@ -263,13 +269,18 @@ fn a_climb_is_stopped_anywhere() {
             let stop = ship.until(200.0, Controls::default(), |s, now| {
                 if (0.1..0.9).contains(&(now.climb / climb)) {
                     lost -= now.accel.dot(up) * DT_S;
-                    allowed += s.inside().down_m_s2 * DT_S;
+                    allowed += s.inside().limits.accel_m_s2 * DT_S;
                 }
                 now.climb < 1.0
             });
             assert_near("share of the braking allowed", lost / allowed, 1.0, 0.1);
             let settled = ship.until(20.0, Controls::default(), |_, _| false);
-            assert_near("height after the stop, m", settled.height, stop.height, 150.0);
+            assert_near(
+                "height after the stop, m",
+                settled.height,
+                stop.height,
+                150.0,
+            );
             let mut off = 0.0_f64;
             ship.until(20.0, Controls::default(), |_, now| {
                 off = off.max((now.height - settled.height).abs());
@@ -347,8 +358,7 @@ fn an_orbit_left_alone_comes_back() {
         let v = state.velocity_m_s + globe.spin_rad_s.cross(at);
         (turn * at, turn * v)
     };
-    let energy =
-        |(at, v): (DVec3, DVec3)| 0.5 * v.length_squared() - globe.mu_m3_s2 / at.length();
+    let energy = |(at, v): (DVec3, DVec3)| 0.5 * v.length_squared() - globe.mu_m3_s2 / at.length();
     let lap = || {
         let mut ship = in_orbit("freighter", freighter());
         let (t0, first, fuel) = (ship.t, star(ship.state(), ship.t), ship.state().fuel_kg);
@@ -427,9 +437,21 @@ fn land(ship: &mut Flown, controls: Controls) {
     ship.physics.controls_mut(ship.id).unwrap().gear_down = true;
     ship.until(200.0, controls, |s, _| s.state().touchdowns > 0);
     let state = ship.state();
-    println!("{}: touch down at {:.2} m/s", ship.name, state.touchdown_m_s);
+    println!(
+        "{}: touch down at {:.2} m/s",
+        ship.name, state.touchdown_m_s
+    );
     assert_eq!(state.touchdowns, 1);
-    assert!(state.touchdown_m_s < 0.5 * ship.physics.desc(ship.id).unwrap().handling.hard_landing_m_s);
+    assert!(
+        state.touchdown_m_s
+            < 0.5
+                * ship
+                    .physics
+                    .desc(ship.id)
+                    .unwrap()
+                    .handling
+                    .hard_landing_m_s
+    );
     assert!(!state.hull_on_ground);
 }
 
@@ -488,8 +510,31 @@ fn half_an_engine_still_flies() {
         felt(s);
         now.height > 20_000.0
     });
-    let end = ship.until(180.0, keys(1.0, 0.0), |_, now| now.mode == FlightMode::Orbit);
-    println!("off by {:.2} degrees, orbit after {:.1} s", off.to_degrees(), end.t);
+    let end = ship.until(180.0, keys(1.0, 0.0), |_, now| {
+        now.mode == FlightMode::Orbit
+    });
+    println!(
+        "off by {:.2} degrees, orbit after {:.1} s",
+        off.to_degrees(),
+        end.t
+    );
     assert!(off.to_degrees() < 5.0);
     assert_eq!(end.mode, FlightMode::Orbit);
+}
+
+#[test]
+fn only_boost_goes_past_the_orbit() {
+    let mut ship = in_orbit("freighter", freighter());
+    let ahead = keys(1.0, 0.0);
+    let kept = ship.until(5.0, ahead, |_, now| now.mode != FlightMode::Orbit);
+    assert_eq!(kept.mode, FlightMode::Orbit);
+    let boost = Controls {
+        boost: true,
+        ..ahead
+    };
+    let past = ship.until(10.0, boost, |_, _| false);
+    assert!(past.star > past.round + 100.0);
+    let back = ship.until(60.0, ahead, |_, now| now.mode == FlightMode::Orbit);
+    assert_eq!(back.mode, FlightMode::Orbit);
+    assert_near("speed of the orbit, m/s", back.star, back.round, 0.1);
 }

@@ -804,11 +804,9 @@ impl Ship {
 /// What the tests of the fast law look at.
 #[cfg(test)]
 pub(crate) struct Inside {
-    /// Limits along the flight and up, and the greatest sink.
+    /// Speed along the flight, acceleration down, and the greatest sink.
     pub limits: crate::fast::Limits,
     pub sink_m_s: f64,
-    /// Greatest acceleration down.
-    pub down_m_s2: f64,
     /// Push of the air and the greatest thrust, per kilogram.
     pub air_m_s2: f64,
     pub thrust_m_s2: f64,
@@ -833,9 +831,8 @@ impl Physics {
         let place = crate::fast::Place::new(&senses, ship.desc.handling.fast?, up, height_m);
         let flight = ship.state.velocity_m_s.normalize_or(up);
         Some(Inside {
-            limits: place.limits(flight, up),
+            limits: crate::fast::limits(&senses, flight, -up)?,
             sink_m_s: place.sink_after(0.0),
-            down_m_s2: place.accel(-up),
             air_m_s2: crate::fast::air(&senses).0.length(),
             thrust_m_s2: senses.thrust_n() / senses.weight.mass_kg,
             off_rad: ship.computer.fast().map_or(DVec3::ZERO, |f| f.off_rad()),
