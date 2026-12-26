@@ -85,7 +85,7 @@ impl Results {
 /// Where somebody who stands still was, in ship space.
 #[derive(Debug, Clone, Copy)]
 pub struct Still {
-    feet_m: DVec3,
+    first_m: DVec3,
     eye_m: DVec3,
 }
 
@@ -94,7 +94,7 @@ impl Still {
         let pose = ctx.ships.pose(ship)?;
         let eye_m = pose.point_in(ctx.view.camera.position.m);
         Some(Self {
-            feet_m: eye_m,
+            first_m: eye_m,
             eye_m,
         })
     }
@@ -103,8 +103,16 @@ impl Still {
         let Some(now) = Self::begin(ctx, ship) else {
             return;
         };
-        results.drift_max_m = results.drift_max_m.max(now.eye_m.distance(self.feet_m));
-        results.eye_jump_max_m = results.eye_jump_max_m.max(now.eye_m.distance(self.eye_m));
+        let (drift_m, jump_m) = (
+            now.eye_m.distance(self.first_m),
+            now.eye_m.distance(self.eye_m),
+        );
+        if jump_m > 1.0e-3 {
+            let moved = now.eye_m - self.eye_m;
+            tracing::warn!("the eye of somebody who stands still moved by {moved:.4} m");
+        }
+        results.drift_max_m = results.drift_max_m.max(drift_m);
+        results.eye_jump_max_m = results.eye_jump_max_m.max(jump_m);
         self.eye_m = now.eye_m;
     }
 }

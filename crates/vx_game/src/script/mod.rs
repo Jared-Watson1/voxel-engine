@@ -8,7 +8,7 @@ mod route;
 use std::path::PathBuf;
 
 use glam::DVec3;
-use vx_engine::ship::model::{Spot, SpotKind};
+use vx_engine::ship::model::SpotKind;
 use vx_engine::ship::physics::{FlightMode, ShipId};
 use vx_engine::{BenchLine, Ctx, geometry};
 use winit::keyboard::KeyCode;
@@ -312,13 +312,17 @@ impl Script {
                 self.follow(ctx, ship, target, 1.3)
             }
             Step::Use(what) => {
-                let target = spot(ctx, ship, what)?;
+                let model = ctx.ships.model(ship).ok_or("the ship is not ready")?;
                 let pose = ctx.ships.pose(ship).ok_or("the ship is gone")?;
-                ctx.view
-                    .face(pose.point_out(target) - ctx.view.camera.position.m);
-                if ctx.ships.aim(ctx.view).is_some_and(|aim| aim.what == what) {
-                    hauler.use_aimed(ctx);
-                    return Ok(true);
+                let spots = model.spots.iter().filter(|s| s.what == what);
+                // A door has several, of which one is in reach and sight.
+                for target in spots.map(|s| s.target.centre_m) {
+                    ctx.view
+                        .face(pose.point_out(target) - ctx.view.camera.position.m);
+                    if ctx.ships.aim(ctx.view).is_some_and(|aim| aim.what == what) {
+                        hauler.use_aimed(ctx);
+                        return Ok(true);
+                    }
                 }
                 Ok(false)
             }
@@ -364,8 +368,8 @@ impl Script {
                 Ok(there)
             }
             Step::Still(seconds) => {
-                // The step up from the seat takes a moment.
-                if self.spent_s < 0.5 {
+                // The eye glides up from the seat for 0.6 s.
+                if self.spent_s < 1.0 {
                     return Ok(false);
                 }
                 match &mut self.still {
@@ -418,8 +422,8 @@ impl Script {
         let away_m = (away - up * away.dot(up)).length();
         let nose = geometry::heading_deg(from, state.pose.dir_out(DVec3::NEG_Z));
         let turn = geometry::turn_deg(nose, geometry::bearing_deg(from, to));
-        let over = away_m < if stop { 8.0 } else { 100.0 };
-        let steer = !over && away_m > 15.0;
+        let over = away_m < if stop { 10.0 } else { 100.0 };
+        let steer = !over;
         ctx.view.hold_key(KeyCode::KeyA, steer && turn < -4.0);
         ctx.view.hold_key(KeyCode::KeyD, steer && turn > 4.0);
         // The computer holds the speed when both keys are let go, so S brakes: before a stop as
@@ -476,16 +480,13 @@ const FEET_M: f64 = 0.4;
 
 fn spot(ctx: &Ctx, ship: ShipId, what: SpotKind) -> Result<DVec3, String> {
     let model = ctx.ships.model(ship).ok_or("the ship is not ready")?;
-    // Of several, the one furthest within its reach.
+    // Of several, the one next to the player.
     let pose = ctx.ships.pose(ship).ok_or("the ship is gone")?;
     let eye = pose.point_in(ctx.view.camera.position.m);
     let spots = model.spots.iter().filter(|s| s.what == what);
     let nearest = spots
-        .min_by(|a, b| {
-            let beyond = |s: &Spot| s.target.centre_m.distance(eye) - s.reach_m;
-            beyond(a).total_cmp(&beyond(b))
-        })
-        .map(|s| s.target.centre_m);
+        .map(|s| s.target.centre_m)
+        .min_by(|a, b| a.distance(eye).total_cmp(&b.distance(eye)));
     nearest.ok_or_else(|| "the ship has no such spot".into())
 }
 
