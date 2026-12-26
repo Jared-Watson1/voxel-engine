@@ -34,6 +34,9 @@ pub enum ShipError {
         MAX_LIGHT_MAP.1
     )]
     LightMapFull { width: u32, height: u32 },
+    /// A file of an asset cannot be used: which, and the line or the name that is wrong.
+    #[error("{path}: {problem}")]
+    File { path: String, problem: String },
 }
 
 /// Meshes, lights and collides a ship on at most `threads` threads, the calling one included.

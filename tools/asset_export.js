@@ -545,7 +545,7 @@ function build(request) {
     if (out) { const temporary = `${out}.new`; fs.writeFileSync(temporary, bytes); fs.renameSync(temporary, out); }
     return {
       origin: recipe.origin, size: hull.size, bytes: bytes.length, notes,
-      parts: packed.length, lamps: b.lamps.length, low: b.low.length, screens: screens.map(s => s.name),
+      parts: packed.map(p => ({ name: p.name, group: p.group, solid: p.solid, size: p.grid.size.map(n => n * p.s * HULL_VOXEL_M), at: p.at.map((v, k) => v - origin[k]) })), lamps: b.lamps.length, low: b.low.length, screens: screens.map(s => s.name),
     };
   } catch (e) { throw new Problem(explain(e, sources, mockups)); }
 }

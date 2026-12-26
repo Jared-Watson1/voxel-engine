@@ -3065,6 +3065,7 @@ dependencies = [
  "glam",
  "png",
  "vx_core",
+ "vx_engine",
  "vx_voxel",
  "vx_worldgen",
 ]

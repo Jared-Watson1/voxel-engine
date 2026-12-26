@@ -95,6 +95,13 @@ pub(crate) fn is_glass(grid: &PartGrid, cell: u8) -> bool {
 impl Faces {
     pub fn new(model: &ShipModel) -> Result<Self, ShipError> {
         profiling::scope!("ship mesh");
+        let mut quads = Self::merged(model);
+        let light_map = pack(&mut quads)?;
+        Ok(Self { quads, light_map })
+    }
+
+    /// The faces, not yet placed on the light map.
+    pub fn merged(model: &ShipModel) -> Vec<Quad> {
         let mut quads = Vec::new();
         let hull = &model.hull;
         let texels = |cells: [u32; 2]| cells.map(|c| c + 1);
@@ -122,8 +129,7 @@ impl Faces {
         }
         // Solid ranges first; one range per grid, room and glass.
         quads.sort_by_key(|q| (q.is_glass(), q.grid, q.room));
-        let light_map = pack(&mut quads)?;
-        Ok(Self { quads, light_map })
+        quads
     }
 
     pub fn into_mesh(self, model: &ShipModel, light: ShipLightMap) -> ShipMesh {

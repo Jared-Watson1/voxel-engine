@@ -1,0 +1,7 @@
+{
+  "files": [
+    "box.js"
+  ],
+  "make": "BOX.build()",
+  "origin": "BOX.at(0,0,0)"
+}

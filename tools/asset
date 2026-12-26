@@ -6,12 +6,14 @@ tools/asset new <name> --files a.js,b.js --make "<expression>"
 tools/asset show <name> [--watch]   build it and open it in the engine; --watch builds again on every save
 tools/asset check <name>|--all      faces, memory, light, rooms and parts, with what to do about them
 tools/asset build <name>|--all      read the drawing again
+tools/asset parts <name>            the names in a drawing that its recipe and sheet can use
 tools/asset list                    every asset, and whether its drawing has changed since
 
 More for `new`: --state <name>="<expression>" (another state of it, such as flying), --origin, and
 --voxel for a lone part whose voxels are not 1/32 m (1 for 0.125 m). The drawings are looked for in
 --mockups, $VX_MOCKUPS and the vault, and are only read. An asset is the folder assets/models/<name>:
-recipe.json (yours to edit), art.vxm (made by build) and sheet.ron (by hand, optional).
+recipe.json (yours to edit), art.vxm (made by build) and sheet.ron (by hand, optional): rooms, doors,
+what moves, seats, flight. tools/test_asset/box/sheet.ron explains every field of a sheet.
 Needs node and Python 3, no packages.
 """
 
@@ -127,7 +129,7 @@ def art_hash(folder):
 
 def report(name, got, took):
     w, h, d = (n * 0.125 for n in got["size"])
-    say(f"{name}: {got['parts']} parts, {got['lamps']} lamps, {w:g} x {h:g} x {d:g} m of hull, "
+    say(f"{name}: {len(got['parts'])} parts, {got['lamps']} lamps, {w:g} x {h:g} x {d:g} m of hull, "
         f"art.vxm {got['bytes'] / 1000:.0f} kB, in {took:.1f} s")
     for n in got["notes"]:
         say(f"  note: {n}")
@@ -208,7 +210,8 @@ def cmd_check(o):
     for name in of:
         folder = folder_of(name)
         if art_hash(folder) is None:
-            raise Failed(f"{name} has no art.vxm yet: tools/asset build {name}")
+            say(f"{name} has no art.vxm yet: tools/asset build {name}")
+            continue
         if drawings and stale(folder, drawings):
             say(f"{name}: the drawing or the recipe has changed since, this is the old one: tools/asset build {name}")
     run = [sys.executable, str(ROOT / "tools/dev"), "cargo", "run", "-q", "--profile", "fast", "--bin",
@@ -239,6 +242,17 @@ def cmd_list(o):
         print(f"{name:16} {state:26} {sheet:9} {make}")
     if not names():
         say("no assets yet")
+
+
+def cmd_parts(o):
+    folder = folder_of(o.name)
+    got = export(recipe_text(folder), mockups(o.mockups))
+    print(f"{'part':24} {'group':12} {'size in m':20} {'corner in vox':22}")
+    for p in got["parts"]:
+        size = " x ".join(f"{v:.2f}" for v in p["size"])
+        at = "(" + ", ".join(f"{v:.1f}" for v in p["at"]) + ")"
+        print(f"{p['name']:24} {p['group'] or '-':12} {size:20} {at:22}{'' if p['solid'] else ' not solid'}")
+    print(f"screens: {', '.join(got['screens']) or 'none'}")
 
 
 def cmd_show(o):
@@ -320,6 +334,9 @@ def main():
         s.add_argument("--all", action="store_true")
         s.set_defaults(run=run)
     sub.add_parser("list", parents=[common]).set_defaults(run=cmd_list)
+    s = sub.add_parser("parts", parents=[common])
+    s.add_argument("name")
+    s.set_defaults(run=cmd_parts)
     s = sub.add_parser("show", parents=[common])
     s.add_argument("name")
     s.add_argument("--watch", action="store_true")
@@ -332,6 +349,10 @@ def main():
         return 1
     except KeyboardInterrupt:
         return 130
+    except BrokenPipeError:
+        # Whoever read the output has seen enough, as `head` does.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 1
     return 0
 
 
