@@ -149,7 +149,7 @@ impl Running {
         let primitives = self
             .egui_ctx
             .tessellate(full_output.shapes, pixels_per_point);
-        let panel = self.draw_panel(game, args);
+        self.draw_panel(game, args);
         sections.egui_ms = ms_since(egui_start) - self.take_game_ms(&mut sections);
 
         let draw_list_start = Instant::now();
@@ -216,7 +216,7 @@ impl Running {
                 exposure: self.exposure.control(),
                 ships,
                 ship_light: ship_light.filter(|_| !args.no_shadows),
-                panel: panel.as_ref().map(|primitives| EguiFrame {
+                panel: self.panel_waiting.as_ref().map(|primitives| EguiFrame {
                     primitives,
                     textures_delta: std::mem::take(&mut self.panel_textures),
                     pixels_per_point: 1.0,
@@ -233,6 +233,9 @@ impl Running {
         sections.render_ms = ms_since(render_start) - rendered.acquire_ms;
         self.sections = sections;
         let status = rendered.status;
+        if status == FrameStatus::Presented {
+            self.panel_waiting = None;
+        }
         let cpu_ms = frame_start.elapsed().as_secs_f64() * 1.0e3 - rendered.acquire_ms;
         if status != self.last_status {
             match status {
@@ -355,20 +358,16 @@ impl Running {
         ms
     }
 
-    /// Lets the game draw its instruments while a ship with screens is near (D90). `None` leaves
-    /// their texture as it is; what egui changed of its own textures then waits for the next time,
-    /// because it says so only once.
-    fn draw_panel<G: Game>(
-        &mut self,
-        game: &mut G,
-        args: &EngineArgs,
-    ) -> Option<Vec<egui::ClippedPrimitive>> {
+    /// Lets the game draw its instruments while a ship with screens is near (D90). Without new ones
+    /// their texture stays as it is; what egui changed of its own textures then waits for the next
+    /// time, because it says so only once.
+    fn draw_panel<G: Game>(&mut self, game: &mut G, args: &EngineArgs) {
         let eye_m = self.view.camera.position.m;
         let now_s = self.started.elapsed().as_secs_f64();
         if now_s - self.panel_drawn_s < PANEL_EVERY_S
             || !self.ships.screens_near(eye_m, PANEL_RANGE_M)
         {
-            return None;
+            return;
         }
         profiling::scope!("panel");
         let (w, h) = vx_render::PANEL_SIZE;
@@ -388,8 +387,9 @@ impl Running {
         self.panel_textures.append(output.textures_delta);
         if drawn {
             self.panel_drawn_s = now_s;
+            let primitives = panel_ctx.tessellate(output.shapes, output.pixels_per_point);
+            self.panel_waiting = Some(primitives);
         }
-        drawn.then(|| panel_ctx.tessellate(output.shapes, output.pixels_per_point))
     }
 
     /// Moves the camera of a scripted flight and of the fly mode; the walker's stands already.

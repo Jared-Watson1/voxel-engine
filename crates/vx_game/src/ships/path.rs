@@ -30,6 +30,21 @@ pub fn off_round_m_s(globe: &Globe, centre_m: DVec3, velocity_m_s: DVec3) -> f64
     v.distance(level.normalize_or_zero() * round_m_s)
 }
 
+/// How much faster a ship goes over the ground than one in a round orbit that goes its way, below 0
+/// when it is slower: the speed that the computer slows it to (D94). `None` where no speed that way
+/// keeps a height.
+pub fn over_round_m_s(globe: &Globe, centre_m: DVec3, velocity_m_s: DVec3) -> Option<f64> {
+    let up = centre_m.normalize_or(DVec3::Y);
+    let level = velocity_m_s - up * velocity_m_s.dot(up);
+    let turning = globe.spin_rad_s.cross(centre_m);
+    let round_sq = globe.mu_m3_s2 / centre_m.length();
+    // The speed that makes up the round one together with the turning of the planet.
+    let along = level.normalize_or_zero().dot(turning);
+    let inside = along * along + round_sq - turning.length_squared();
+    let round_m_s = inside.max(0.0).sqrt() - along;
+    (inside >= 0.0 && round_m_s >= 0.0).then(|| level.length() - round_m_s)
+}
+
 /// The path from a place and a velocity in the frame that turns with the planet. `None` lower than
 /// a body falls freely.
 pub fn round(globe: &Globe, centre_m: DVec3, velocity_m_s: DVec3) -> Option<Round> {
@@ -99,6 +114,22 @@ mod tests {
             let off = |v: DVec3| off_round_m_s(&GLOBE, at, v - GLOBE.spin_rad_s.cross(at));
             assert!(off(way * v) < 1.0e-6);
             assert!((off(way * (v - 3.0) + DVec3::X * 4.0) - 5.0).abs() < 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn a_ship_faster_than_an_orbit_is_so_either_way_round() {
+        let at = DVec3::X * (R + 2.0e5);
+        let v = (GLOBE.mu_m3_s2 / at.length()).sqrt();
+        let over = |v: DVec3| over_round_m_s(&GLOBE, at, v - GLOBE.spin_rad_s.cross(at)).unwrap();
+        for way in [DVec3::Z, DVec3::NEG_Z] {
+            assert!((over(way * (v + 700.0)) - 700.0).abs() < 1.0e-6);
+            assert!((over(way * (v - 50.0) + DVec3::X * 900.0) + 50.0).abs() < 1.0e-6);
+        }
+        // One that hangs over its place is slowed by nobody, however high.
+        for r in [6.0e5, 7.0e5, 9.0e5] {
+            let over = over_round_m_s(&GLOBE, DVec3::X * r, DVec3::ZERO);
+            assert!(over.is_none_or(|over| over < 0.0), "{over:?} at {r}");
         }
     }
 

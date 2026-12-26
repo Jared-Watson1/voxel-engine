@@ -1,6 +1,9 @@
 //! What stands between the camera and a ship: the air, the water, the planet, or nothing, since
 //! the ship is out of view.
 
+use vx_core::FaceKind;
+use vx_core::ship_mesh::STRENGTH_ONE;
+
 use super::*;
 use crate::WaterView;
 
@@ -304,6 +307,55 @@ fn a_ship_out_of_sight_costs_no_pass() {
         let casts = ship.casters.first().is_some_and(|c| !c.draws.is_empty());
         assert_eq!(casts, expected.1 == 1, "{name}");
     }
+}
+
+/// The ship's own light and its panes come up over a way, not in the frame that stops drawing it
+/// plain.
+#[test]
+fn the_light_of_a_ship_comes_in_from_nothing() {
+    let radius_m = 30.0;
+    let detail = |width_rad: f32| Sight::detail(2.0 * radius_m / width_rad, radius_m);
+    assert_eq!((detail(15.9e-3), detail(32.1e-3)), (0.0, 1.0));
+    assert_eq!(Sight::detail(0.0, radius_m), 1.0);
+    assert!((detail(24.0e-3) - 0.5).abs() < 1.0e-3);
+    let mut before = 0.0;
+    for i in 0..=100 {
+        let now = detail((16.0 + 0.16 * i as f32) * 1.0e-3);
+        assert!(now >= before && now - before < 0.02, "{before} {now}");
+        before = now;
+    }
+
+    // In the picture, a hull that is all lamp, at night. Its window would be less than a pixel.
+    let mut mesh = model::ship(false);
+    for v in &mut mesh.vertices {
+        (v.kind, v.strength) = (FaceKind::Lamp as u8, 3 * STRENGTH_ONE);
+    }
+    let Some(mut t) = Test::sized(&mesh, 1920, 1080) else {
+        return;
+    };
+    let radius_m = t.scene.passes.ship.meshes[0].radius_m;
+    let mut light_at = |width_rad: f32| {
+        let distance = 2.0 * radius_m / width_rad + radius_m;
+        let eye = Eye {
+            at: Vec3::new(distance, 1.5, 0.0),
+            towards: Vec3::NEG_X,
+        };
+        let mut frame = t.frame(eye, night());
+        frame.exposure = crate::ExposureControl::Fixed { ev: 4.0 };
+        let mut draw = t.draw(eye);
+        let mut sum = |lamps: f32| {
+            draw.lamps = lamps;
+            let shot = t.shoot("detail", &frame, std::slice::from_ref(&draw));
+            shot.hdr.iter().map(|c| c[0] + c[1] + c[2]).sum::<f32>()
+        };
+        // For the same part of the picture.
+        (sum(1.0) - sum(0.0)) * distance * distance
+    };
+    let [plain, first, middle, full] = [15.0e-3, 17.0e-3, 24.0e-3, 33.0e-3].map(&mut light_at);
+    let shares = [plain, first, middle].map(|light| light / full);
+    assert!(full > 0.0 && plain == 0.0, "{plain} {full}");
+    assert!(shares[1] < 0.03, "{shares:?}");
+    assert!((shares[2] - 0.5).abs() < 0.1, "{shares:?}");
 }
 
 /// A ship of a few pixels is its solid outside alone: no light of its own, no panes, no shadow map

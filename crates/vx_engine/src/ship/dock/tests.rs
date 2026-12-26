@@ -6,7 +6,7 @@ use crate::control::player::{BODY_RADIUS_M, STEP_S};
 use crate::ship::flight::tests::Rig;
 use crate::ship::level_pose;
 use crate::ship::model::SpotKind;
-use crate::ship::testship::{docking_ship, station_ship};
+use crate::ship::testship::{docking_ship, station_ship, with_port_door};
 use crate::ship::trial::{Meshes, SILL_M, Trial, jobs, standing, wait};
 
 /// Height of the feet over the floor of either test ship at rest.
@@ -366,6 +366,52 @@ fn a_walker_whom_neither_ship_has_goes_back() {
     assert_eq!(d.t.view.aboard(), Some(d.station));
     assert!(d.t.view.player.local_feet_m().distance(stood) < 1.0e-3);
     assert!(d.t.view.player.grounded);
+}
+
+/// In the back room of a station with a second door, open to port, with a ship at its dock.
+fn at_a_second_door(pose: Pose) -> Trial {
+    let mut t = Trial::of(|| with_port_door(station_ship(true)), pose);
+    let jobs = jobs();
+    let mut away = pose;
+    away.position_m *= 1.01;
+    let ship = t.ships.spawn(&jobs, docking_ship, away);
+    wait(&mut t.ships, &jobs, &mut Meshes::default());
+    t.ships.dock_now(ship, t.id);
+    for (ship, door) in [(ship, 0), (t.id, 0), (t.id, 1)] {
+        t.ships.set_door(ship, door, true);
+    }
+    t.view.sit(&t.ships, t.id, 0);
+    t.view.stand_up(&t.ships);
+    t.steps(130, MoveInput::default());
+    assert_eq!(t.ships.door(t.id, 1), 1.0);
+    for (x, z) in [(-0.375, -1.4), (-0.375, 0.1), (-1.0, 0.625)] {
+        assert!(t.walk_to(x, z, false), "stuck at {}", t.feet());
+    }
+    t
+}
+
+/// A docked ship on the ground keeps nobody in: its second door leads out, and in again.
+#[test]
+fn a_second_door_leads_out_of_a_docked_ship_on_the_ground() {
+    let mut t = at_a_second_door(standing(0.3, 0.0));
+    assert!(t.walk_to(-5.0, 0.625, false), "stuck at {}", t.feet());
+    assert!(t.on_ground() && t.view.player.grounded);
+    let over_m = t.view.player.feet().m.length() - crate::ship::trial::R;
+    assert!((over_m - BODY_RADIUS_M).abs() < 0.01, "{over_m}");
+    assert!(t.walk_to(-1.0, 0.625, false), "stuck at {}", t.feet());
+    assert_eq!(t.view.aboard(), Some(t.id));
+    assert!((t.feet().y - FEET_Y).abs() < 1.0e-3, "{}", t.feet());
+}
+
+/// High up the same door leads nowhere.
+#[test]
+fn a_second_door_in_orbit_lets_nobody_out() {
+    let mut pose = standing(0.9, 0.0);
+    pose.position_m += pose.position_m.normalize() * 362_000.0;
+    let mut t = at_a_second_door(pose);
+    assert!(!t.walk_to(-5.0, 0.625, false));
+    assert_eq!(t.view.aboard(), Some(t.id));
+    assert!(t.feet().x > -2.5, "{}", t.feet());
 }
 
 /// The other ship is gone, or the own one is put elsewhere, while somebody is in the hatch.

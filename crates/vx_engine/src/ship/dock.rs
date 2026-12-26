@@ -206,6 +206,15 @@ impl Joint<'_> {
             && q.z.abs() < self.half_width_m + PASSAGE_M
     }
 
+    /// Whether `p` is in the passage between the two openings, where the ground outside does not
+    /// reach.
+    pub fn holds(&self, p: DVec3) -> bool {
+        let q = self.local(p);
+        q.x.abs() < PASSAGE_M
+            && (0.0..3.0 * PASSAGE_M).contains(&q.y)
+            && q.z.abs() < self.half_width_m
+    }
+
     /// Signed distance to the other ship and to the sill between the two.
     pub fn distance_m(&self, p: DVec3) -> f64 {
         let sill = ShipBox {

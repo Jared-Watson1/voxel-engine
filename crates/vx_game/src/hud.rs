@@ -22,6 +22,11 @@ const MARKER_SIZE_PT: f32 = 7.0;
 /// Radius of a sighted landmark's ring.
 const LANDMARK_RING_PT: f32 = 5.0;
 
+/// Middle of the first prompt under the crosshair, and in the seat over it: under it is the panel.
+const PROMPTS_PT: f32 = 46.0;
+const PROMPTS_SEATED_PT: f32 = -174.0;
+const PROMPT_EVERY_PT: f32 = 32.0;
+
 /// The keys of the pilot's seat.
 const PILOT_HELP: &str = "W S ahead and back   A D turn   Space C up and down   arrows drift   Shift fast\nR engines   G legs   B ball turret   L lamps   X flight computer   1 2 3 courses   E stand up";
 
@@ -365,9 +370,7 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     }
 
     for (i, prompt) in d.prompts.iter().enumerate() {
-        // In the seat over the panel, which it would hide.
-        let first = if d.seated { -150.0 } else { 46.0 };
-        let p = c + Vec2::Y * (first + 32.0 * i as f32);
+        let p = c + Vec2::Y * prompt_pt(d.seated, i);
         let line = match prompt.key {
             Some(key) => format!("{key}   {}", prompt.text),
             None => prompt.text.clone(),
@@ -461,6 +464,16 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     }
 }
 
+/// The middle of the prompt `i`, down from the crosshair.
+fn prompt_pt(seated: bool, i: usize) -> f32 {
+    let first = if seated {
+        PROMPTS_SEATED_PT
+    } else {
+        PROMPTS_PT
+    };
+    first + PROMPT_EVERY_PT * i as f32
+}
+
 fn speed_line(m_s: f64, scale: f64) -> String {
     let text = speed_text(m_s);
     if (scale - 1.0).abs() > 0.01 {
@@ -481,6 +494,13 @@ fn speed_text(m_s: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_prompt_reaches_the_crosshair() {
+        let last = prompt_pt(true, crate::pilot::MOST_PROMPTS - 1);
+        assert!(last + 0.5 * PROMPT_EVERY_PT < -2.0 * CROSSHAIR_PT);
+        assert!(prompt_pt(false, 0) - 0.5 * PROMPT_EVERY_PT > 2.0 * CROSSHAIR_PT);
+    }
 
     #[test]
     fn speeds_pick_their_unit() {

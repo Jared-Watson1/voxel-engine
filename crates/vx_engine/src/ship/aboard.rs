@@ -25,6 +25,9 @@ pub(crate) const UP_TURN_RAD_S: f64 = std::f64::consts::FRAC_PI_2;
 const LEAVE_M: f64 = 0.3;
 /// Somebody pressed against a shut door is not in its way, whatever the rounding.
 pub(super) const AT_THE_DOOR_M: f64 = 0.02;
+/// Whoever steps out of a docked ship this near the ground stands on the ground from there on.
+/// Further up there is nothing to stand on.
+const GROUND_NEAR_M: f64 = 1.5;
 /// Within this distance of a ramp the walker stands on slopes up to 65 degrees.
 const RAMP_NEAR_M: f64 = 0.5;
 /// Cosine of 65 degrees.
@@ -373,7 +376,7 @@ impl ViewController {
         }
         let start = walker.clone();
         walk(walker, input, heading, (dt_s, g_m_s2), ships, ground);
-        match walker.footing() {
+        let out_of = match walker.footing() {
             Footing::Ground => {
                 if let Some((ship, pose)) = ships.taking_in(walker.local_feet_m()) {
                     let ship_m_s = ships.velocity_at(ship, walker.local_feet_m());
@@ -381,20 +384,25 @@ impl ViewController {
                     walker.board(ship, before, pose, ship_m_s);
                     self.camera.change_base(before.orientation);
                 }
+                None
             }
-            Footing::Aboard { ship, .. } if ships.is_docked(ship) => {
+            Footing::Aboard { ship, pose } if ships.is_docked(ship) => {
                 let feet = walker.local_feet_m();
                 let joints = ships.joints(ship);
                 if let Some(joint) = joints.iter().find(|j| j.is_crossed(feet)) {
                     walker.cross(joint.to, joint.pose, &joint.into);
                     self.camera.change_base(joint.before.orientation);
                     self.kept = Some((joint.to, walker.local_feet_m()));
+                    None
                 } else if ships.deck(ship).is_some_and(|deck| deck.keeps(feet))
                     || joints.iter().any(|j| j.keeps(feet))
                 {
                     self.kept = Some((ship, feet));
+                    None
+                } else if ground(walker.feet().m) < GROUND_NEAR_M {
+                    Some((ship, pose))
                 } else {
-                    // Neither ship has them, and outside there is nothing to stand on: back to the
+                    // Neither ship has them, and out here there is nothing to stand on: back to the
                     // last place that one had, mostly that of the step before.
                     *walker = start;
                     walker.halt();
@@ -404,21 +412,23 @@ impl ViewController {
                     {
                         walker.settle(walker.footing(), last);
                     }
+                    None
                 }
             }
             Footing::Aboard { ship, pose } | Footing::Seated { ship, pose, .. } => {
                 let seated = matches!(walker.footing(), Footing::Seated { .. });
                 // A ship that is taken away leaves whoever was in it where they were.
                 let left = |deck: &Deck| !seated && !deck.keeps(walker.local_feet_m());
-                if ships.deck(ship).is_none_or(left) {
-                    let ship_m_s = ships.velocity_at(ship, walker.feet().m);
-                    // The picture goes on from where the ship was at the start of the step.
-                    let before = ships.pose_before(ship).unwrap_or(pose);
-                    walker.leave(before, ship_m_s);
-                    self.camera.turn_base(before.orientation);
-                    self.camera.change_base(DQuat::IDENTITY);
-                }
+                ships.deck(ship).is_none_or(left).then_some((ship, pose))
             }
+        };
+        if let Some((ship, pose)) = out_of {
+            let ship_m_s = ships.velocity_at(ship, walker.feet().m);
+            // The picture goes on from where the ship was at the start of the step.
+            let before = ships.pose_before(ship).unwrap_or(pose);
+            walker.leave(before, ship_m_s);
+            self.camera.turn_base(before.orientation);
+            self.camera.change_base(DQuat::IDENTITY);
         }
     }
 }
@@ -458,15 +468,15 @@ pub(super) fn walk(
     };
     let up_at = |_| up;
     let joints = ships.joints(ship);
-    if deck.indoors(feet) || !joints.is_empty() {
-        // Docked ships are one floor to the walker.
-        let field = |p| {
-            let others = joints.iter().map(|j| j.distance_m(p));
-            others.fold(deck.distance_m(p), f64::min)
-        };
-        walker.step(input, heading, dt_s, g_m_s2, gait, &up_at, &field);
+    // Docked ships are one floor to the walker.
+    let floors = |p| {
+        let others = joints.iter().map(|j| j.distance_m(p));
+        others.fold(deck.distance_m(p), f64::min)
+    };
+    if deck.indoors(feet) || joints.iter().any(|j| j.holds(feet)) {
+        walker.step(input, heading, dt_s, g_m_s2, gait, &up_at, &floors);
     } else {
-        let field = |p| deck.distance_m(p).min(ground(pose.point_out(p)));
+        let field = |p| floors(p).min(ground(pose.point_out(p)));
         walker.step(input, heading, dt_s, g_m_s2, gait, &up_at, &field);
     }
 }

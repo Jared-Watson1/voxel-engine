@@ -164,8 +164,6 @@ pub struct Ships {
     pub(super) next_id: u32,
     pub(super) physics: Physics,
     pub(super) ground: GroundPatches,
-    /// The planet of the last step.
-    pub(super) globe: Option<Globe>,
     /// The ships in docks, on their way in or on their way out.
     pub(super) links: Vec<Link>,
     /// The planet of the last step, `None` while there is none.
@@ -175,6 +173,8 @@ pub struct Ships {
     pub(super) draws: Vec<ShipDraw>,
     /// Meshes of ships taken away.
     pub(super) to_free: Vec<ShipHandle>,
+    /// Builds of ships taken away before they were there, for a job to free.
+    pub(super) to_drop: Vec<Box<dyn Send>>,
     /// Main thread time since the last frame's picture, and that of the last frame.
     pub(super) spent: Spent,
     pub(super) last_frame: Spent,
@@ -254,12 +254,12 @@ impl Ships {
             next_id: 0,
             physics: Physics::new(),
             ground: GroundPatches::default(),
-            globe: None,
             links: Vec::new(),
             sky: None,
             draw,
             draws: Vec::new(),
             to_free: Vec::new(),
+            to_drop: Vec::new(),
             spent: Spent::default(),
             last_frame: Spent::default(),
             upload_ms_max: 0.0,
@@ -338,7 +338,14 @@ impl Ships {
         if let Some(i) = self.ships.iter().position(|s| s.id == id) {
             let ship = self.ships.remove(i);
             self.to_free.extend(ship.body.map(|b| b.mesh));
-            self.to_free.extend(ship.arriving.map(|(_, mesh)| mesh));
+            if let Some((ready, mesh)) = ship.arriving {
+                self.to_free.push(mesh);
+                self.to_drop.push(ready);
+            }
+            // It may hold a finished build.
+            if let Some(building) = ship.building {
+                self.to_drop.push(Box::new(building));
+            }
             if let Some(flown) = ship.flown {
                 self.physics.remove_ship(flown);
             }
@@ -383,9 +390,9 @@ impl Ships {
         Some(&self.get(id)?.state)
     }
 
-    /// The planet that the ships fly round, once they have flown over one.
+    /// The planet that the ships flew round in the last step, `None` while there is none.
     pub fn globe(&self) -> Option<Globe> {
-        self.globe
+        self.sky.as_ref().map(Sky::globe)
     }
 
     /// The controls as they are held. During and right after a course the engines, the flight
@@ -423,15 +430,21 @@ impl Ships {
     }
 
     /// Puts `kg` into the tank, up to what it holds. Between two steps, so that a flight stays the
-    /// same on every machine: from the game's part of a fixed step.
+    /// same on every machine: from the game's part of a fixed step. A thing that only stands takes
+    /// none.
     pub fn add_fuel(&mut self, id: ShipId, kg: f64) {
         let Some(ship) = self.ships.iter_mut().find(|s| s.id == id) else {
             return;
         };
+        if ship.only_stands() {
+            return;
+        }
         if let Some(flown) = ship.flown {
             let state = &ship.state;
             (self.physics).load(flown, state.fuel_kg + kg.max(0.0), state.cargo_kg);
             ship.take_state(&self.physics);
+            // The physics is awake by it, a parked ship is still held.
+            ship.disturbed = true;
         }
     }
 

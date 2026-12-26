@@ -57,8 +57,10 @@ fn a_mesh_is_copied_over_frames() {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     ships.remove(id);
+    assert_eq!(ships.to_drop.len(), 1, "its build is kept for a job");
     ships.poll(&jobs, 0.01, &mut meshes);
     assert_eq!(meshes.freed, [ShipHandle(2)]);
+    assert!(ships.to_drop.is_empty());
 }
 
 #[test]

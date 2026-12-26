@@ -567,9 +567,10 @@ fn by_courses(mut rig: Rig, stage: Stage) {
     let wanted = stage.courses();
     assert_eq!(rig.results.missed_courses(wanted), Vec::<String>::new());
     assert!(!rig.results.hull_on_ground);
+    let to_orbit_s = rig.results.courses[0].seconds;
+    rig.results.in_orbit_after(to_orbit_s);
+    assert_eq!(rig.results.late_to_orbit(), None);
     if stage == Stage::All {
-        let to_orbit_s = rig.results.courses[0].seconds;
-        rig.results.in_orbit_after(to_orbit_s);
         assert_eq!(rig.results.missed_goals(), Vec::<String>::new());
     }
 }
@@ -702,6 +703,10 @@ fn a_course_that_does_not_arrive_fails_the_run() {
             ..first.clone()
         })
         .into();
+    assert_eq!(script.missed().as_deref(), Some("never in orbit"));
+    script.results.in_orbit_after(171.0);
+    assert_eq!(script.missed().as_deref(), Some("171 s to orbit"));
+    script.results.in_orbit_after(169.0);
     assert_eq!(script.missed(), None);
     script.results.landed_off_m = 11.0;
     assert_eq!(script.missed().as_deref(), Some("landed 11 m off"));

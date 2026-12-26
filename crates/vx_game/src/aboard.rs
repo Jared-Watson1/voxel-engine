@@ -30,6 +30,9 @@ const FEET_M: f64 = 0.4;
 const DROP_M: f64 = 0.5;
 /// For a lever of the switch panel to flip.
 const LEVER_S: f64 = 0.12;
+/// A ship this much faster than an orbit is told to slow down to it. The computer ends a little
+/// under it.
+const OVER_ORBIT_M_S: f64 = 10.0;
 /// The pilot seat.
 const SEAT: usize = 0;
 
@@ -129,6 +132,11 @@ impl Hauler {
             readings: None,
             shown: None,
         }
+    }
+
+    #[cfg(test)]
+    pub fn options(&self) -> &Options {
+        &self.options
     }
 
     /// The middle of the ship as it is drawn, once it has its place.
@@ -701,6 +709,11 @@ pub fn see(
         tank: state.fuel_kg / model.physics.tank.capacity_kg.max(1.0),
         reserve: model.physics.tank.reserve_thrust > 0.0,
         orbit_here: globe.is_some_and(|globe| path::is_free(&globe, centre_m(state))),
+        over_orbit: globe.is_some_and(|globe| {
+            path::is_free(&globe, centre_m(state))
+                && path::over_round_m_s(&globe, centre_m(state), state.velocity_m_s)
+                    .is_some_and(|over| over > OVER_ORBIT_M_S)
+        }),
         on_course: state.course.is_some(),
         touchdowns: state.touchdowns,
         touchdown_m_s: state.touchdown_m_s,
@@ -794,6 +807,7 @@ mod tests {
             tank: 1.0,
             reserve: false,
             orbit_here: false,
+            over_orbit: false,
             on_course: false,
             touchdowns: 0,
             touchdown_m_s: 0.0,

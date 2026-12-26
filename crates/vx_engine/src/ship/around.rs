@@ -204,6 +204,10 @@ impl Sky {
             globe: terrain.globe(),
         }
     }
+
+    pub fn globe(&self) -> Globe {
+        self.globe
+    }
 }
 
 /// The surroundings of the ships at one moment.

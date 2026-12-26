@@ -85,6 +85,9 @@ struct Running {
     /// The egui context of the instruments (D90) and its texture changes not yet drawn.
     panel_ctx: egui::Context,
     panel_textures: egui::TexturesDelta,
+    /// The instruments as they were drawn last, until a frame has shown them: the game draws them
+    /// again only once they change, and the surface may skip a frame.
+    panel_waiting: Option<Vec<egui::ClippedPrimitive>>,
     /// When the instruments were drawn last, in seconds since `started`.
     panel_drawn_s: f64,
     view: ViewController,
@@ -427,6 +430,7 @@ impl Running {
             egui_state,
             panel_ctx: egui::Context::default(),
             panel_textures: egui::TexturesDelta::default(),
+            panel_waiting: None,
             panel_drawn_s: f64::NEG_INFINITY,
             view: ViewController::new(camera, player, !args.automated()),
             ships: Ships::new(!args.no_ships),

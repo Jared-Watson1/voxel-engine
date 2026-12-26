@@ -246,14 +246,18 @@ impl Results {
         Some(self.orbit_s? - self.lifted_s?)
     }
 
+    /// What is missed of the way up by a course, in every trip that has one.
+    pub fn late_to_orbit(&self) -> Option<String> {
+        match self.to_orbit_s() {
+            Some(s) if s <= TO_ORBIT_S => None,
+            Some(s) => Some(format!("{s:.0} s to orbit")),
+            None => Some("never in orbit".into()),
+        }
+    }
+
     /// What the whole trip did not do well enough, beyond what every trip has to.
     pub fn missed_goals(&self) -> Vec<String> {
         let mut missed = Vec::new();
-        match self.to_orbit_s() {
-            Some(s) if s <= TO_ORBIT_S => {}
-            Some(s) => missed.push(format!("{s:.0} s to orbit")),
-            None => missed.push("never in orbit".into()),
-        }
         for run in &self.courses {
             let name = run.to.name();
             let limit = COURSES_S.iter().find(|(to, _)| *to == run.to);
