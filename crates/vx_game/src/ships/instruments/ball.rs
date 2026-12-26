@@ -235,7 +235,8 @@ fn ship_symbol(p: &Painter, c: Pos2, r: f32) {
 
 fn heading_box(p: &Painter, c: Pos2, r: f32, heading_rad: f64) {
     let deg = (heading_rad.to_degrees().rem_euclid(360.0).round() as u32) % 360;
-    let r = Rect::from_center_size(c + vec2(0.0, r * 0.6), vec2(150.0, 40.0));
+    let k = r / REF_R;
+    let r = Rect::from_center_size(c + vec2(0.0, r * 0.6), vec2(150.0, 40.0) * k);
     p.rect_filled(
         r,
         egui::CornerRadius::same(6),
@@ -245,7 +246,7 @@ fn heading_box(p: &Painter, c: Pos2, r: f32, heading_rad: f64) {
         r.center(),
         Align2::CENTER_CENTER,
         format!("HDG {deg:03}"),
-        FontId::monospace(30.0),
+        FontId::monospace(30.0 * k),
         CREAM,
     );
 }

@@ -23,4 +23,7 @@ pub mod spot {
 pub mod drive {
     /// The ball turret: 0 drawn in, 1 let out below the belly.
     pub const TURRET: usize = 0;
+    /// The levers of the switch panel, 0 down, 1 up: flight computer, legs, ball, screen, pump,
+    /// cooling, lamps.
+    pub const LEVERS: std::ops::Range<usize> = 1..8;
 }

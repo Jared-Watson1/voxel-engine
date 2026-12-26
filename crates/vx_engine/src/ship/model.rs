@@ -332,8 +332,7 @@ impl ShipModel {
     pub(crate) fn stands_still(&self, piece: u16) -> bool {
         let is_ramp = |d: &Door| d.ramp.is_some_and(|r| r.piece == piece);
         piece == 0
-            || self.pieces[usize::from(piece)].motions.is_empty()
-                && !self.doors.iter().any(is_ramp)
+            || self.pieces[usize::from(piece)].motions.is_empty() && !self.doors.iter().any(is_ramp)
     }
 
     /// Height of the soles in ship space, legs out and no load; 0 for a ship without legs.

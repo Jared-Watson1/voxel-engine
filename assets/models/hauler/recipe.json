@@ -1,5 +1,5 @@
 {
-  "files": ["voxel.js", "cockpit.js", "kit.js", "parts.js", "hauler4.js", "./plain.js"],
+  "files": ["voxel.js", "cockpit.js", "kit.js", "parts.js", "cockpit5.js", "hauler5.js", "./plain.js"],
   "make": "PLAIN.build({landed:true})",
   "states": {
     "flying": "PLAIN.build({landed:false})"

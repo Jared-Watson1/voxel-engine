@@ -52,6 +52,11 @@ fn the_parts_of_the_sheet_have_the_numbers_the_game_uses() {
     assert_eq!(turret.motions, [(Drive::Game(drive::TURRET), out)]);
     assert_eq!(turret.blocks.len(), 1);
 
+    let levers = ship.pieces.iter().filter(|p| p.name.starts_with("lever "));
+    let drives: Vec<_> = levers.flat_map(|p| &p.motions).map(|m| m.0).collect();
+    let expected: Vec<_> = drive::LEVERS.map(Drive::Game).collect();
+    assert_eq!(drives, expected);
+
     // Each leg and engine moves the pieces that stand where the physics has it.
     for (i, leg) in ship.physics.legs.iter().enumerate() {
         let feet = ship.pieces.iter().filter(|p| {
@@ -93,11 +98,27 @@ fn the_screens_show_their_places_of_the_instrument_texture() {
         let [a, b, c, _] = screen.corners_m;
         let drawn = a.distance(b) / b.distance(c);
         let texels = f64::from(w) / f64::from(h);
-        // The mockup's canvases stretch by as much on their quads, the warning lights by 11 %.
         assert!(
-            (drawn / texels - 1.0).abs() < 0.12,
+            (drawn / texels - 1.0).abs() < 0.02,
             "{name}: {drawn} for {texels}"
         );
+    }
+}
+
+#[test]
+fn the_screens_lie_on_the_panels_before_the_pilot() {
+    let ship = hauler();
+    let seat = &ship.seats[0];
+    for (screen, (name, _)) in ship.screens.iter().zip(SCREENS) {
+        let piece = &ship.pieces[usize::from(screen.piece)];
+        assert!(piece.rest.is_turned(), "{name} lies on {}", piece.name);
+        let [a, b, c, _] = screen.corners_m;
+        let to_eye = seat.eye_m - 0.5 * (a + c);
+        let faces = (b - a).cross(c - b).normalize().dot(to_eye.normalize());
+        assert!(faces > 0.5, "{name} looks away from the pilot: {faces}");
+        // Below the horizon by more than half the way to the lower edge of the view.
+        let down = (-to_eye.y).atan2(to_eye.x.hypot(to_eye.z)).abs();
+        assert!(down > 0.25, "{name} stands in the view: {down}");
     }
 }
 
@@ -127,12 +148,18 @@ fn the_engines_lift_the_laden_ship_and_push_it_past_180_m_s() {
 }
 
 #[test]
-fn a_full_tank_hovers_for_40_minutes() {
+fn a_full_tank_hovers_for_97_minutes_and_a_dry_one_keeps_a_third() {
     let p = hauler().physics;
+    let fast = p.handling.fast.unwrap();
+    assert_eq!((fast.accel_m_s2, fast.top_m_s), (40.0, 6000.0));
+    let thrust_n: f64 = p.thrusters.iter().filter(|t| t.main).map(|t| t.max_n).sum();
+    assert_eq!(thrust_n, 1_800_000.0);
+    // The reserve lifts a dry ship with a full hold.
+    assert!(p.tank.reserve_thrust * thrust_n > 1.05 * G * (p.dry_mass_kg + 12_000.0));
     // The mass falls as exp(-g burn t).
     let empty = (p.dry_mass_kg + p.tank.capacity_kg) / p.dry_mass_kg;
     let minutes = empty.ln() / (G * p.tank.burn_kg_n_s) / 60.0;
-    assert!((minutes - 40.0).abs() < 0.1, "{minutes}");
+    assert!((minutes - 97.25).abs() < 0.1, "{minutes}");
 }
 
 #[test]

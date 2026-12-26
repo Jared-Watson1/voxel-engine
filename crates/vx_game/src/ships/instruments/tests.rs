@@ -3,7 +3,7 @@ use glam::{DQuat, DVec3};
 use std::collections::HashMap;
 use std::sync::Arc;
 use vx_core::Pose;
-use vx_engine::ship::physics::{Controls, FlightMode, LegState, ShipState, ThrusterState};
+use vx_engine::ship::physics::{LegState, ThrusterState};
 
 use super::*;
 use crate::ships::cockpit_shell::SHEET;
@@ -53,19 +53,14 @@ fn aux() -> Aux {
         turret_out: 0.0,
         door_open: false,
         heat: 0.2,
+        thrust: 0.5,
+        orbit: None,
+        lowest_point_m: None,
     }
 }
 
 fn read(s: &ShipState, c: &Controls, h: f64, a: &Aux) -> Readings {
-    Readings::from(
-        s,
-        c,
-        DVec3::Y,
-        DVec3::NEG_Z,
-        h,
-        a,
-        &mut HeadingHold::default(),
-    )
+    Readings::from(s, c, DVec3::Y, DVec3::NEG_Z, h, a, &mut Held::default())
 }
 
 #[test]
@@ -134,7 +129,6 @@ fn heat_follows_thrust_over_twenty_seconds() {
         h.step(1.0, 1.0 / 60.0);
     }
     assert!(h.value > 0.999);
-    assert!((mean_thrust(&state()) - 0.5).abs() < 1e-12);
 }
 
 #[test]
@@ -145,7 +139,7 @@ fn lights_come_from_the_state() {
         ..Controls::default()
     };
     let on = |r: &Readings| r.lights().map(|l| l.1);
-    // ENGINES, FLIGHT COMPUTER, GEAR DOWN, BALL OUT, LOW FUEL, ENGINE HOT, HEAVY LOAD, DOOR OPEN
+    // ENGINES, COMPUTER, GEAR DOWN, BALL OUT, LOW FUEL, ENGINE HOT, HEAVY LOAD, DOOR OPEN
     assert_eq!(
         on(&read(&s, &c, 3.0, &aux())),
         [true, true, true, false, false, false, false, false]
@@ -167,10 +161,10 @@ fn lights_come_from_the_state() {
 
 #[test]
 fn heading_is_held_near_the_vertical() {
-    let mut hold = HeadingHold::default();
+    let mut hold = Held::default();
     let mut s = state();
     let c = Controls::default();
-    let go = |s: &ShipState, hold: &mut HeadingHold| {
+    let go = |s: &ShipState, hold: &mut Held| {
         Readings::from(s, &c, DVec3::Y, DVec3::NEG_Z, 3.0, &aux(), hold)
     };
     s.pose.orientation = DQuat::from_rotation_y(-1.0) * DQuat::from_rotation_x(0.5);
@@ -192,16 +186,193 @@ fn angles_come_in_tenths_of_a_degree() {
     assert_eq!(a, read(&s, &Controls::default(), 3.0, &aux()));
 }
 
-#[test]
-fn speed_dial_reaches_the_boost_speed() {
+/// The ship at a speed over the ground and a height, read by instruments that keep their ranges.
+fn at_speed(held: &mut Held, speed_m_s: f64, climb_m_s: f64, height_m: f64) -> Readings {
     let mut s = state();
-    s.velocity_m_s = DVec3::new(0.0, 0.0, -180.0);
-    let r = read(&s, &Controls::default(), 3.0, &aux());
-    assert_eq!(r.speed_m_s, 180.0);
-    assert!(
-        r.speed_m_s / SPEED_MAX_M_S < 1.0,
-        "the needle is not pegged"
+    s.velocity_m_s = DVec3::new(0.0, climb_m_s, -speed_m_s);
+    let c = Controls::default();
+    Readings::from(&s, &c, DVec3::Y, DVec3::NEG_Z, height_m, &aux(), held)
+}
+
+#[test]
+fn a_dial_steps_its_range_once_and_does_not_flicker() {
+    for (ranges, unit) in [
+        (SPEED_RANGES_M_S, 0),
+        (HEIGHT_RANGES_M, 1),
+        (CLIMB_RANGES_M_S, 2),
+    ] {
+        let mut held = Held::default();
+        let mut show = |value: f64| {
+            let of = |n: usize| if n == unit { value } else { 0.0 };
+            let r = at_speed(&mut held, of(0), of(2), of(1)).ranges;
+            [r.speed, r.height, r.climb][unit]
+        };
+        // Up through the first change, then to and fro across it.
+        let (up, down) = (0.95 * ranges[0], 0.8 * ranges[0]);
+        assert_eq!(show(0.93 * ranges[0]), 0);
+        assert_eq!(show(up), 1);
+        for _ in 0..5 {
+            assert_eq!(show(up * 0.95), 1);
+            assert_eq!(show(up * 1.05), 1);
+        }
+        assert_eq!(show(down), 1);
+        assert_eq!(show(0.7 * ranges[0]), 0);
+        assert_eq!(show(up * 0.95), 0);
+        // A jump goes the whole way at once.
+        assert_eq!(show(ranges[2] * 0.99), 2);
+        assert_eq!(show(0.8 * ranges[1]), 2);
+        assert_eq!(show(0.7 * ranges[1]), 1);
+        assert_eq!(show(0.0), 0);
+    }
+}
+
+#[test]
+fn the_dials_name_their_range_and_count_in_it() {
+    let mut held = Held::default();
+    let mut show = |speed, climb, height| {
+        let r = at_speed(&mut held, speed, climb, height);
+        let of = |d: Dial| (d.range, d.num);
+        [speed_dial(&r), climb_dial(&r), height_dial(&r)].map(of)
+    };
+    let text = |d: [(&str, &str); 3]| d.map(|(a, b)| (a.to_owned(), b.to_owned()));
+    assert_eq!(
+        show(90.0, -3.0, 142.0),
+        text([
+            ("0-200 M/S", "090"),
+            ("\u{b1}10 M/S", "-03"),
+            ("0-400 M", "140")
+        ])
     );
+    assert_eq!(
+        show(1612.0, 64.0, 5234.0),
+        text([
+            ("0-2000 M/S", "1610"),
+            ("\u{b1}100 M/S", "+64"),
+            ("0-40 KM", "05.23")
+        ])
+    );
+    assert_eq!(
+        show(3790.0, 402.0, 361_840.0),
+        text([
+            ("0-6000 M/S", "3790"),
+            ("\u{b1}1000 M/S", "+400"),
+            ("0-400 KM", "361.8")
+        ])
+    );
+}
+
+#[test]
+fn thrust_is_that_of_the_main_engines() {
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let model = vx_engine::ship::load(&crate::ships::hauler_path(&assets)).unwrap();
+    let mut s = state();
+    s.thrusters = vec![ThrusterState::default(); model.physics.thrusters.len()];
+    for (t, engine) in s.thrusters.iter_mut().zip(&model.physics.thrusters) {
+        t.thrust = if engine.main { 1.0 } else { 0.0 };
+    }
+    assert_eq!(mean_thrust(&model.physics.thrusters, &s), 1.0);
+}
+
+fn on_course(course: Course, phase: Phase, left_m: f64, left_s: f64) -> Readings {
+    let mut s = state();
+    s.course = Some(Progress {
+        course,
+        phase,
+        left_s,
+        left_m,
+    });
+    read(&s, &Controls::default(), 3.0, &aux())
+}
+
+#[test]
+fn the_green_screen_tells_the_course() {
+    let orbit = Course::Orbit { height_m: 60_000.0 };
+    let r = on_course(orbit, Phase::Climb, 412_300.0, 731.0);
+    let text = screens::course_text(&r);
+    assert_eq!(
+        (text.by, text.name.as_str(), text.phase),
+        ("AUTO", "ORBIT", "CLIMB")
+    );
+    assert_eq!(
+        text.rows,
+        [("WAY", "412 KM".into()), ("TIME", "12 MIN".into())]
+    );
+    assert_eq!(r.lights()[1].0, "AUTOPILOT");
+
+    let pose = Pose::body_fixed(DVec3::ZERO, DQuat::IDENTITY);
+    let meet = Course::Meet {
+        pose,
+        from_m: DVec3::X,
+    };
+    let text = screens::course_text(&on_course(meet, Phase::Approach, 8_430.0, 7260.0));
+    assert_eq!((text.name.as_str(), text.phase), ("DOCK", "APPROACH"));
+    assert_eq!(
+        text.rows,
+        [("WAY", "8.4 KM".into()), ("TIME", "2 H 01".into())]
+    );
+
+    let land = Course::Land {
+        at_m: DVec3::ZERO,
+        ahead: DVec3::X,
+    };
+    let text = screens::course_text(&on_course(land, Phase::Settle, 38.0, 22.0));
+    assert_eq!((text.name.as_str(), text.phase), ("LAND", "SETTLE"));
+    assert_eq!(text.rows, [("WAY", "40 M".into()), ("TIME", "20 S".into())]);
+}
+
+#[test]
+fn the_panel_says_orbit_and_docked_and_no_course() {
+    let c = Controls::default();
+    let mut s = state();
+    s.mode = FlightMode::Orbit;
+    let a = Aux {
+        orbit: Some(OrbitReading {
+            height_m: 60_240.0,
+            period_s: 1931.0,
+        }),
+        ..aux()
+    };
+    let r = read(&s, &c, 60_240.0, &a);
+    assert_eq!((r.lights()[1].0, r.lights()[1].1), ("ORBIT", true));
+    let text = screens::course_text(&r);
+    assert_eq!(text.name, "ORBIT");
+    assert_eq!(
+        text.rows,
+        [("HEIGHT", "60 KM".into()), ("PERIOD", "32 MIN".into())]
+    );
+    // Without numbers it still says so.
+    let text = screens::course_text(&read(&s, &c, 60_240.0, &aux()));
+    assert_eq!((text.name.as_str(), text.rows.len()), ("ORBIT", 0));
+
+    s.mode = FlightMode::Docked;
+    let r = read(&s, &c, 0.0, &aux());
+    assert_eq!(
+        (r.lights()[1].0, screens::course_text(&r).name.as_str()),
+        ("DOCKED", "DOCKED")
+    );
+
+    s.mode = FlightMode::Fast;
+    let low = |lowest_m| Aux {
+        lowest_point_m: Some(lowest_m),
+        ..aux()
+    };
+    let text = screens::course_text(&read(&s, &c, 3.0, &low(52_100.0)));
+    assert_eq!((text.name.as_str(), text.by), ("NO COURSE", "BY HAND"));
+    assert_eq!(text.rows, [("LOWEST", "52 KM".into())]);
+    let text = screens::course_text(&read(&s, &c, 3.0, &low(-9.0e5)));
+    assert_eq!(text.rows, [("LOWEST", "GROUND".into())]);
+}
+
+/// A screen of the sheet without a drawing would show the bare texture.
+#[test]
+fn every_screen_of_the_sheet_has_a_drawing() {
+    let (out, _ctx) = run_sheet(&some_states()[0]);
+    for (name, [l, t, w, h]) in SCREENS {
+        let rect = Rect::from_min_size(Pos2::new(l as f32, t as f32), vec2(w as f32, h as f32));
+        let shapes = out.shapes.iter().filter(|s| s.clip_rect == rect);
+        assert!(shapes.count() >= 2, "{name}");
+    }
+    out.drop_without_applying_deltas();
 }
 
 /// Cost of one frame of drawing and tessellating, for the number in the report:
@@ -209,7 +380,7 @@ fn speed_dial_reaches_the_boost_speed() {
 #[test]
 #[ignore = "prints a measurement"]
 fn sheet_cost() {
-    let states = three_states();
+    let states = some_states();
     let ctx = Context::default();
     let frame = |r: &Readings| {
         let input = RawInput {
@@ -253,7 +424,7 @@ fn run_sheet(r: &Readings) -> (egui::FullOutput, Context) {
     (out, ctx)
 }
 
-fn three_states() -> Vec<Readings> {
+fn some_states() -> Vec<Readings> {
     let mut s = state();
     let parked = read(&s, &Controls::default(), 0.0, &aux());
     s.pose.orientation =
@@ -295,12 +466,26 @@ fn three_states() -> Vec<Readings> {
             ..aux()
         },
     );
-    vec![parked, flying, wild]
+    let mut held = Held::default();
+    let mut orbit = at_speed(&mut held, 3795.0, -120.0, 61_200.0);
+    orbit.mode = FlightMode::Orbit;
+    orbit.orbit = Some(OrbitReading {
+        height_m: 61_000.0,
+        period_s: 1920.0,
+    });
+    let mut trip = at_speed(&mut held, 1610.0, 320.0, 361_800.0);
+    trip.course = Some(CourseReading {
+        name: "DOCK",
+        phase: "TURN ROUND",
+        left_s: 720.0,
+        left_m: 218_000.0,
+    });
+    vec![parked, flying, wild, orbit, trip]
 }
 
 #[test]
 fn every_shape_stays_in_its_own_rectangle() {
-    for r in three_states() {
+    for r in some_states() {
         let (out, _ctx) = run_sheet(&r);
         let rects: Vec<Rect> = SCREENS
             .iter()
@@ -412,13 +597,13 @@ fn rasterise(ctx: &Context, out: egui::FullOutput) -> Vec<u8> {
     ppm
 }
 
-/// Writes `sheet-0.ppm` to 2 into the folder named by `VX_COCKPIT_PICTURES`, for looking at.
+/// Writes `sheet-0.ppm` and on into the folder named by `VX_COCKPIT_PICTURES`, for looking at.
 #[test]
 fn sheet_pictures() {
     let Ok(dir) = std::env::var("VX_COCKPIT_PICTURES") else {
         return;
     };
-    for (n, r) in three_states().iter().enumerate() {
+    for (n, r) in some_states().iter().enumerate() {
         let (out, ctx) = run_sheet(r);
         std::fs::write(format!("{dir}/sheet-{n}.ppm"), rasterise(&ctx, out)).unwrap();
     }

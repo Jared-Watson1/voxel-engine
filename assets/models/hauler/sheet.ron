@@ -1,4 +1,4 @@
-// The hauler "07", hull B. Places are in hull voxels from the drawing hauler4.js: x from the centre
+// The hauler "07", hull B. Places are in hull voxels from the drawing hauler5.js: x from the centre
 // plane to starboard, y with the cabin floor at 14 and the soles at -4, z back from the nose.
 // tools/test_asset/box/sheet.ron explains the fields.
 (
@@ -12,7 +12,7 @@
     ],
 
     // The drawing has the ship landed, with the door open, the engines level and the ball drawn in.
-    // The strokes are those of `pose` in hauler4.js.
+    // The strokes are those of `pose` in hauler5.js.
     pieces: [
         // Slides aft into the wall.
         (name: "door", parts: ["door"], motions: [(Door("side"), Slide(by: (vox: (0, 0, 12))))]),
@@ -105,6 +105,43 @@
             blocks: [(vox: (-8.5, 6, 58, 8.5, 23, 75))],
         ),
         (name: "shutter", parts: ["shutter"], motions: [(Game(0), Show(above: 0.05))]),
+        // The levers of the switch panel, drawn up, which is on. A pivot counts from the lever's own
+        // corner, along the panel. Their order is that of `drive::LEVERS` in vx_game.
+        (
+            name: "lever auto",
+            parts: ["lever auto"],
+            motions: [(Game(1), Turn(pivot: (vox: (0.5, 0.9, 0)), axis: "starboard", from_deg: 98, to_deg: 0))],
+        ),
+        (
+            name: "lever gear",
+            parts: ["lever gear"],
+            motions: [(Game(2), Turn(pivot: (vox: (0.5, 0.9, 0)), axis: "starboard", from_deg: 98, to_deg: 0))],
+        ),
+        (
+            name: "lever ball",
+            parts: ["lever ball"],
+            motions: [(Game(3), Turn(pivot: (vox: (0.5, 0.9, 0)), axis: "starboard", from_deg: 98, to_deg: 0))],
+        ),
+        (
+            name: "lever page",
+            parts: ["lever page"],
+            motions: [(Game(4), Turn(pivot: (vox: (0.5, 0.9, 0)), axis: "starboard", from_deg: 98, to_deg: 0))],
+        ),
+        (
+            name: "lever pump",
+            parts: ["lever pump"],
+            motions: [(Game(5), Turn(pivot: (vox: (0.5, 0.9, 0)), axis: "starboard", from_deg: 98, to_deg: 0))],
+        ),
+        (
+            name: "lever cool",
+            parts: ["lever cool"],
+            motions: [(Game(6), Turn(pivot: (vox: (0.5, 0.9, 0)), axis: "starboard", from_deg: 98, to_deg: 0))],
+        ),
+        (
+            name: "lever lamps",
+            parts: ["lever lamps"],
+            motions: [(Game(7), Turn(pivot: (vox: (0.5, 0.9, 0)), axis: "starboard", from_deg: 98, to_deg: 0))],
+        ),
     ],
 
     doors: [
@@ -117,9 +154,9 @@
         ),
     ],
 
-    // The eye of the cockpit's mockup.
+    // The eye and the first look of the cockpit's mockup, EYE in cockpit5.js.
     seats: [
-        (name: "pilot", eye: (vox: (0.1, 26.2, 21.8)), facing: "ahead", down_deg: 12, stand: (vox: (8, 14, 24.5))),
+        (name: "pilot", eye: (vox: (0, 25, 17.5)), facing: "ahead", down_deg: 11, stand: (vox: (12, 14, 20.5))),
     ],
 
     // Their order is that of `spot` in vx_game's ships module.
@@ -129,31 +166,29 @@
         (target: (vox: (20.5, 14, 36, 22, 30, 48)), what: Door("side"), reach_m: 6),
         (target: (vox: (42, -4, 37, 49, 2, 47)), what: Door("side"), reach_m: 3),
         (target: (vox: (20, 19, 48, 22, 28, 52)), what: Door("side"), reach_m: 2.5),
-        (target: (vox: (-3.5, 14, 20.5, 3.5, 25, 28)), what: Seat("pilot"), reach_m: 2),
+        (target: (vox: (-3.5, 14, 16.4, 3.5, 25, 24)), what: Seat("pilot"), reach_m: 2),
         // The switch by the door.
         (target: (vox: (15.5, 21, 50.5, 18, 28, 53)), what: Game(0), reach_m: 2),
     ],
 
     // `cockpit_shell::SCREENS` in vx_game has the same places in texels, in this order.
     screens: [
-        (drawn: "ship", uv: (0, 0, 0.208984375, 0.3515625), room: "cockpit"), // ship
-        (drawn: "map", uv: (0.212890625, 0, 0.447265625, 0.37890625), room: "cockpit"), // map
-        (drawn: "fuel", uv: (0.451171875, 0, 0.603515625, 0.359375), room: "cockpit"), // fuel
-        (drawn: "ball", uv: (0.607421875, 0, 0.783203125, 0.3515625), room: "cockpit"), // ball
-        (drawn: "speed", uv: (0.787109375, 0, 0.92578125, 0.27734375), room: "cockpit"), // speed
-        (drawn: "height", uv: (0, 0.38671875, 0.138671875, 0.6640625), room: "cockpit"), // height
-        (drawn: "climb", uv: (0.142578125, 0.38671875, 0.28125, 0.6640625), room: "cockpit"), // climb
-        (drawn: "heat", uv: (0.28515625, 0.38671875, 0.423828125, 0.6640625), room: "cockpit"), // heat
-        (drawn: "ann", uv: (0, 0.671875, 0.76171875, 0.73046875), room: "cockpit"), // ann
-        (drawn: "screen", uv: (0, 0.73828125, 0.09375, 0.783203125), room: "cockpit"), // auto
-        (drawn: "screen 2", uv: (0.09765625, 0.73828125, 0.19140625, 0.783203125), room: "cockpit"), // gear
-        (drawn: "screen 3", uv: (0.1953125, 0.73828125, 0.2890625, 0.783203125), room: "cockpit"), // ball switch
-        (drawn: "screen 4", uv: (0.29296875, 0.73828125, 0.38671875, 0.783203125), room: "cockpit"), // page
-        (drawn: "screen 5", uv: (0.390625, 0.73828125, 0.484375, 0.783203125), room: "cockpit"), // pump
-        (drawn: "screen 6", uv: (0.48828125, 0.73828125, 0.58203125, 0.783203125), room: "cockpit"), // cool
-        (drawn: "screen 7", uv: (0.5859375, 0.73828125, 0.6796875, 0.783203125), room: "cockpit"), // lamps
-        (drawn: "screen 8", uv: (0.578125, 0.38671875, 0.74609375, 0.4296875), room: "cockpit"), // jettison
-        (drawn: "screen 9", uv: (0.427734375, 0.38671875, 0.57421875, 0.60546875), room: "cockpit"), // note
+        (drawn: "ship", uv: (0, 0, 0.234375, 0.396484375), room: "cockpit"), // ship
+        (drawn: "map", uv: (0.23828125, 0, 0.51171875, 0.462890625), room: "cockpit"), // map
+        (drawn: "fuel", uv: (0.73828125, 0, 0.9140625, 0.453125), room: "cockpit"), // fuel
+        (drawn: "ball", uv: (0.515625, 0, 0.734375, 0.4375), room: "cockpit"), // ball
+        (drawn: "speed", uv: (0, 0.46875, 0.15625, 0.78125), room: "cockpit"), // speed
+        (drawn: "height", uv: (0.16015625, 0.46875, 0.31640625, 0.78125), room: "cockpit"), // height
+        (drawn: "climb", uv: (0.3203125, 0.46875, 0.4765625, 0.78125), room: "cockpit"), // climb
+        (drawn: "heat", uv: (0.48046875, 0.46875, 0.63671875, 0.78125), room: "cockpit"), // heat
+        (drawn: "ann", uv: (0, 0.7890625, 0.76171875, 0.85546875), room: "cockpit"), // ann
+        (drawn: "screen", uv: (0, 0.86328125, 0.09375, 0.912109375), room: "cockpit"), // auto
+        (drawn: "screen 2", uv: (0.09765625, 0.86328125, 0.19140625, 0.912109375), room: "cockpit"), // gear
+        (drawn: "screen 3", uv: (0.1953125, 0.86328125, 0.2890625, 0.912109375), room: "cockpit"), // ball switch
+        (drawn: "screen 4", uv: (0.29296875, 0.86328125, 0.38671875, 0.912109375), room: "cockpit"), // page
+        (drawn: "screen 5", uv: (0.390625, 0.86328125, 0.484375, 0.912109375), room: "cockpit"), // pump
+        (drawn: "screen 6", uv: (0.48828125, 0.86328125, 0.58203125, 0.912109375), room: "cockpit"), // cool
+        (drawn: "screen 7", uv: (0.5859375, 0.86328125, 0.6796875, 0.912109375), room: "cockpit"), // lamps
     ],
 
     slots: [
@@ -176,6 +211,7 @@
         inertia_half: (4.5, 1.9, 8.3),
         hull: [
             (vox: (-22.5, 9, -7, 22.5, 39, 130)),
+            (vox: (-4.5, 8, -7, -1.5, 9, -2)), // the sensor under the nose
             (vox: (-8.5, 6, 47, 8.5, 9, 75)), // the ball and its gun, drawn in
             (vox: (-27, 3.4, 20.5, -15, 18, 32.5)), // the housing of the leg front port, down to its stowed foot
             (vox: (-27, 3.4, 92.5, -15, 18, 104.5)), // the housing of the leg rear port, down to its stowed foot
@@ -191,7 +227,7 @@
                 name: "front port",
                 at: (vox: (-34, 36, 16.5)),
                 direction: "up",
-                max_n: 185000,
+                max_n: 450000,
                 response_s: 0.3,
                 swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
                 main: true,
@@ -200,7 +236,7 @@
                 name: "rear port",
                 at: (vox: (-34, 36, 104.5)),
                 direction: "up",
-                max_n: 185000,
+                max_n: 450000,
                 response_s: 0.3,
                 swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
                 main: true,
@@ -209,7 +245,7 @@
                 name: "front starboard",
                 at: (vox: (34, 36, 16.5)),
                 direction: "up",
-                max_n: 185000,
+                max_n: 450000,
                 response_s: 0.3,
                 swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
                 main: true,
@@ -218,7 +254,7 @@
                 name: "rear starboard",
                 at: (vox: (34, 36, 104.5)),
                 direction: "up",
-                max_n: 185000,
+                max_n: 450000,
                 response_s: 0.3,
                 swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
                 main: true,
@@ -287,8 +323,9 @@
             spin_damping_n_m_s: 100000,
         ),
         floats: [(m: (-2.6, 0.85, 0, 2.6, 4.1, 15.6))],
-        // A full tank hovers the ship without cargo for 40 minutes: ln(38.4 / 28.4) / (9.81 * 2400).
-        tank: (capacity_kg: 10000, centre: (0, 1.7, 7.6), burn_kg_n_s: 0.00001281),
+        // A full tank gives the ship without cargo 57 km/s, ln(38.4 / 28.4) / burn, or 97 minutes of
+        // hovering. Dry, 30 % of the thrust is left (D96, D97).
+        tank: (capacity_kg: 10000, centre: (0, 1.7, 7.6), burn_kg_n_s: 0.00000527, reserve_thrust: 0.3),
         // The middle of the crates.
         hold: (vox: (-1, 22, 92.5)),
         handling: (
@@ -301,6 +338,7 @@
             turn_rad_s: 0.5,
             lean_rad: 0.6,
             hard_landing_m_s: 4,
+            fast: (accel_m_s2: 40, top_m_s: 6000),
         ),
     ),
 )

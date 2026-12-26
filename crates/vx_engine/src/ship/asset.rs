@@ -420,7 +420,9 @@ fn pieces(art: &Art, sheet: &Sheet, frame: Frame, names: &mut Names) -> (Vec<Pie
                     let part = &art.parts[p].name;
                     names.wrong(
                         pattern,
-                        format!("{user}: the part \"{part}\" lies turned another way than the rest"),
+                        format!(
+                            "{user}: the part \"{part}\" lies turned another way than the rest"
+                        ),
                     );
                 }
             }
@@ -477,13 +479,13 @@ fn pieces(art: &Art, sheet: &Sheet, frame: Frame, names: &mut Names) -> (Vec<Pie
     names.all_different("pieces", &all);
     names.all_different("thrusters", &thruster_names);
     names.all_different("legs", &leg_names);
-    for p in 0..art.parts.len() {
+    for (p, piece) in piece_of.iter_mut().enumerate() {
         let lies = turn_of(p);
-        if piece_of[p] != 0 || !lies.is_turned() {
+        if *piece != 0 || !lies.is_turned() {
             continue;
         }
         let drawn = &pieces[sheet.pieces.len() + 1..];
-        let there = drawn.iter().position(|piece| piece.rest == lies);
+        let there = drawn.iter().position(|other| other.rest == lies);
         let index = there.map_or(pieces.len(), |i| sheet.pieces.len() + 1 + i);
         if index == pieces.len() {
             pieces.push(Piece {
@@ -492,7 +494,7 @@ fn pieces(art: &Art, sheet: &Sheet, frame: Frame, names: &mut Names) -> (Vec<Pie
                 ..Piece::default()
             });
         }
-        piece_of[p] = index as u16;
+        *piece = index as u16;
     }
     (pieces, piece_of)
 }
@@ -519,10 +521,7 @@ fn under(corners_m: &[DVec3; 4], pieces: &[Piece], parts: &[Part], sheet_pieces:
         .normalize_or_zero();
     let middle = 0.5 * (low_left + up_right);
     let mut best = (0, ON_PANEL_M);
-    for part in parts
-        .iter()
-        .filter(|p| usize::from(p.piece) > sheet_pieces)
-    {
+    for part in parts.iter().filter(|p| usize::from(p.piece) > sheet_pieces) {
         let rest = pieces[usize::from(part.piece)].rest;
         if (rest.turn.inverse() * out).abs().max_element() < FLAT {
             continue;

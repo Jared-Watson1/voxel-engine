@@ -3,7 +3,9 @@
 
 use egui::{Align2, Color32, Painter, Rect};
 
-use super::{AMBER, BEZEL, CREAM, GREEN, ORANGE, Pen, Readings, counter};
+use vx_engine::ship::physics::FlightMode;
+
+use super::{AMBER, BEZEL, CREAM, GREEN, LOW_FUEL, ORANGE, Pen, Readings, counter, time, way};
 
 /// Dark glass with a glow in the colour of the tube and fine scan lines.
 fn tube(pen: &mut Pen, w: f32, h: f32, glass: Color32) {
@@ -21,7 +23,7 @@ fn tube(pen: &mut Pen, w: f32, h: f32, glass: Color32) {
 
 pub(super) fn ship(p: &Painter, rect: Rect, i: &Readings) {
     let mut pen = Pen::new(p, rect, 285.0);
-    tube(&mut pen, 285.0, 240.0, Color32::from_rgb(34, 21, 9));
+    tube(&mut pen, 285.0, 241.0, Color32::from_rgb(34, 21, 9));
     pen.text("SHIP", 18.0, 26.0, 20.0, AMBER, Align2::LEFT_CENTER);
     pen.text("HULL OK", 267.0, 26.0, 20.0, AMBER, Align2::RIGHT_CENTER);
     let hull = [
@@ -59,47 +61,107 @@ pub(super) fn ship(p: &Painter, rect: Rect, i: &Readings) {
             pen.path(&[(x - 10.0, 152.0), (x + 10.0, 152.0)], AMBER, 2.5, false);
         }
     }
-    pen.text("MASS", 18.0, 184.0, 18.0, AMBER, Align2::LEFT_CENTER);
+    pen.text("MASS", 18.0, 178.0, 21.0, AMBER, Align2::LEFT_CENTER);
     pen.text(
         &format!("{:.1} T", i.mass_t),
         267.0,
-        184.0,
-        24.0,
+        178.0,
+        28.0,
         AMBER,
         Align2::RIGHT_CENTER,
     );
-    pen.text("CARGO", 18.0, 218.0, 18.0, AMBER, Align2::LEFT_CENTER);
+    pen.text("CARGO", 18.0, 212.0, 21.0, AMBER, Align2::LEFT_CENTER);
     let cargo = if i.cargo_t > 0.05 {
         format!("{:.1} T", i.cargo_t)
     } else {
         "EMPTY".to_owned()
     };
-    pen.text(&cargo, 267.0, 218.0, 24.0, AMBER, Align2::RIGHT_CENTER);
+    pen.text(&cargo, 267.0, 212.0, 28.0, AMBER, Align2::RIGHT_CENTER);
 }
 
-/// No orbit exists yet, so the course screen shows the planet and says so, dimly.
+/// The course that the ship flies, else its orbit, else that there is none. The planet beside it is
+/// a sign, not a map.
 pub(super) fn map(p: &Painter, rect: Rect, i: &Readings) {
     let mut pen = Pen::new(p, rect, 320.0);
-    tube(&mut pen, 320.0, 258.0, Color32::from_rgb(8, 26, 17));
+    tube(&mut pen, 320.0, 271.0, Color32::from_rgb(8, 26, 17));
+    let text = course_text(i);
+    pen.text("COURSE", 18.0, 28.0, 22.0, GREEN, Align2::LEFT_CENTER);
+    pen.text(text.by, 302.0, 28.0, 22.0, GREEN, Align2::RIGHT_CENTER);
+
     let dim = Color32::from_rgb(52, 120, 78);
-    pen.text("COURSE", 18.0, 26.0, 20.0, GREEN, Align2::LEFT_CENTER);
-    let mode = if i.computer { "AUTO" } else { "BY HAND" };
-    pen.text(mode, 302.0, 26.0, 20.0, GREEN, Align2::RIGHT_CENTER);
-    let (x, y) = (100.0, 142.0);
+    let round = i.mode == FlightMode::Orbit || i.course.is_some();
+    let (x, y) = (74.0, 106.0);
     for s in [1.0, 0.62, 0.2] {
-        pen.ellipse(x, y, 46.0 * s, 46.0, dim, 2.5);
+        pen.ellipse(x, y, 36.0 * s, 36.0, dim, 2.5);
     }
-    for dy in [-24.0, 0.0, 24.0_f32] {
-        let r = (46.0 * 46.0 - dy * dy).sqrt();
+    for dy in [-19.0, 0.0, 19.0_f32] {
+        let r = (36.0 * 36.0 - dy * dy).sqrt();
         pen.ellipse(x, y + dy, r, r * 0.18, dim, 2.5);
     }
-    pen.ellipse(x, y, 68.0, 68.0, dim, 2.5);
-    pen.text("NO ORBIT", 242.0, 142.0, 24.0, dim, Align2::CENTER_CENTER);
+    let col = if round { GREEN } else { dim };
+    pen.ellipse(x, y, 52.0, 52.0, col, 2.5);
+    if round {
+        pen.disc(x + 45.0, y - 26.0, 6.0, GREEN);
+    }
+
+    let name = if text.name.len() > 5 { 24.0 } else { 40.0 };
+    let col = if round { GREEN } else { dim };
+    pen.text(&text.name, 302.0, 86.0, name, col, Align2::RIGHT_CENTER);
+    pen.text(text.phase, 302.0, 126.0, 24.0, GREEN, Align2::RIGHT_CENTER);
+    for (n, (label, value)) in text.rows.iter().enumerate() {
+        let y = 186.0 + 40.0 * n as f32;
+        pen.text(label, 18.0, y, 22.0, GREEN, Align2::LEFT_CENTER);
+        pen.text(value, 302.0, y, 30.0, GREEN, Align2::RIGHT_CENTER);
+    }
+}
+
+/// What the green screen says.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(super) struct CourseText {
+    /// Who flies.
+    pub by: &'static str,
+    pub name: String,
+    pub phase: &'static str,
+    pub rows: Vec<(&'static str, String)>,
+}
+
+pub(super) fn course_text(i: &Readings) -> CourseText {
+    if let Some(course) = &i.course {
+        return CourseText {
+            by: "AUTO",
+            name: course.name.into(),
+            phase: course.phase,
+            rows: vec![("WAY", way(course.left_m)), ("TIME", time(course.left_s))],
+        };
+    }
+    let (by, name) = match i.mode {
+        FlightMode::Orbit => ("BY ITSELF", "ORBIT"),
+        FlightMode::Docked => ("HELD", "DOCKED"),
+        _ => ("BY HAND", "NO COURSE"),
+    };
+    let mut rows = Vec::new();
+    if let Some(orbit) = i.orbit.filter(|_| i.mode == FlightMode::Orbit) {
+        rows.push(("HEIGHT", way(orbit.height_m)));
+        rows.push(("PERIOD", time(orbit.period_s)));
+    } else if let Some(lowest_m) = i.lowest_point_m {
+        let lowest = if lowest_m > 0.0 {
+            way(lowest_m)
+        } else {
+            "GROUND".into()
+        };
+        rows.push(("LOWEST", lowest));
+    }
+    CourseText {
+        by,
+        name: name.into(),
+        phase: "",
+        rows,
+    }
 }
 
 pub(super) fn fuel(p: &Painter, rect: Rect, i: &Readings) {
     let pen = Pen::new(p, rect, 208.0);
-    pen.fill(0.0, 0.0, 208.0, 245.0, Color32::from_rgb(27, 24, 20));
+    pen.fill(0.0, 0.0, 208.0, 268.0, Color32::from_rgb(27, 24, 20));
     pen.text("FUEL", 36.0, 20.0, 17.0, CREAM, Align2::CENTER_CENTER);
     pen.fill(18.0, 36.0, 36.0, 176.0, Color32::from_rgb(12, 10, 8));
     for n in 0..=10 {
@@ -118,19 +180,20 @@ pub(super) fn fuel(p: &Painter, rect: Rect, i: &Readings) {
     pen.fill(18.0, y, 36.0, 212.0 - y, Color32::from_rgb(255, 169, 77));
     pen.fill(18.0, y, 8.0, 212.0 - y, Color32::from_rgb(122, 61, 16));
     pen.fill(14.0, y - 3.0, 44.0, 5.0, CREAM);
-    pen.text("REACH KM", 152.0, 48.0, 15.0, CREAM, Align2::CENTER_CENTER);
-    counter(&pen, 152.0 - 4.0 * 26.0 * 0.86 / 2.0, 78.0, "----", 26.0);
-    pen.text("MOON", 152.0, 116.0, 15.0, CREAM, Align2::CENTER_CENTER);
-    pen.fill(108.0, 128.0, 88.0, 32.0, Color32::from_rgb(58, 48, 36));
-    pen.text(
-        "--",
-        152.0,
-        145.0,
-        20.0,
-        Color32::from_rgb(139, 127, 105),
-        Align2::CENTER_CENTER,
-    );
-    pen.text("THRUST", 152.0, 184.0, 15.0, CREAM, Align2::CENTER_CENTER);
+    pen.text("KG", 152.0, 48.0, 17.0, CREAM, Align2::CENTER_CENTER);
+    let kg = format!("{:05}", i.fuel_kg);
+    counter(&pen, 152.0 - 5.0 * 22.0 * 0.86 / 2.0, 78.0, &kg, 22.0);
+    let (word, col) = if i.fuel_kg <= 0.0 {
+        ("DRY", Color32::from_rgb(255, 90, 58))
+    } else if i.fuel < LOW_FUEL {
+        ("LOW", Color32::from_rgb(255, 192, 77))
+    } else {
+        ("OK", Color32::from_rgb(63, 166, 107))
+    };
+    pen.fill(108.0, 112.0, 88.0, 38.0, col);
+    let ink = Color32::from_rgb(12, 20, 14);
+    pen.text(word, 152.0, 131.0, 24.0, ink, Align2::CENTER_CENTER);
+    pen.text("THRUST", 152.0, 188.0, 17.0, CREAM, Align2::CENTER_CENTER);
     let lit = (i.thrust * 10.0).round() as usize;
     for n in 0..10 {
         let col = if n < lit {
@@ -138,13 +201,13 @@ pub(super) fn fuel(p: &Painter, rect: Rect, i: &Readings) {
         } else {
             Color32::from_rgb(58, 48, 36)
         };
-        pen.fill(104.0 + n as f32 * 10.0, 196.0, 7.0, 18.0, col);
+        pen.fill(104.0 + n as f32 * 10.0, 206.0, 7.0, 24.0, col);
     }
     pen.text(
         &format!("{:.0} %", i.fuel * 100.0),
-        36.0,
-        232.0,
-        21.0,
+        40.0,
+        240.0,
+        26.0,
         CREAM,
         Align2::CENTER_CENTER,
     );

@@ -1,6 +1,7 @@
 // What the engine needs of the hauler beyond its drawing (D83): plainer shapes for the three
-// costliest parts, the shutter under the turret as a part of its own, and small repairs. The rest
-// of the ship is hauler4.js as it was drawn.
+// costliest parts, the shutter under the turret as a part of its own, the levers of the cockpit as
+// parts, and small repairs. The rest of the ship is hauler5.js as it was drawn, with the low panel
+// of cockpit5.js (D100).
 'use strict';
 const PLAIN = (() => {
   const { C, grid, turn } = KIT, H = HAULER;
@@ -62,8 +63,35 @@ const PLAIN = (() => {
     return turn(grid(6, 10, 3, (g, id, b) => { b(0, 0, 1, 5, 9, 2, id('dark')); b(1, 1, 0, 4, 4, 0, id('white')); b(1, 6, 0, 4, 8, 0, id('#ffb545', { e: 1.1 })); }), 3);
   }
 
+  /// A lever of the switch panel, up as `lever(true)` of cockpit.js draws it.
+  function lever() {
+    return grid(5, 9, 6, (g, id, b) => {
+      const c = id('#d9d4c8');
+      b(2, 4, 0, 2, 4, 1, c);
+      b(1, 5, 1, 3, 6, 3, c);
+      b(1, 7, 2, 3, 8, 4, id('#d46f22'));
+    });
+  }
+
+  /// The tilted panels and the levers on the lowest one, each a group that its matrix turns.
+  function cockpit(ship) {
+    const pose = ship.pose(1);
+    ship.groups = Object.fromEntries(Object.entries(pose).filter(([name]) => name.startsWith('face')));
+    const origin = at(0, 0, 0);
+    for (const { key, mat } of ship.switches) {
+      // Its corner is put on the ship's origin, so that the sheet counts from the lever.
+      const m = Array.from(mat);
+      for (let k = 0; k < 3; k++) m[12 + k] -= m[k] * origin[0] + m[4 + k] * origin[1] + m[8 + k] * origin[2];
+      ship.groups[`lever ${key}`] = m;
+      ship.props.push({ g: lever(), s: COCKPIT5.s, at: origin, grp: `lever ${key}`, name: `lever ${key}` });
+    }
+  }
+
+  const drawn = o => H.build({ hull: 'B', crew: 'berths', cargo: false, pit: 'low', ...o });
+
   function build(o) {
-    const ship = H.build({ hull: 'B', crew: 'berths', cargo: false, ...o }), g = ship.g;
+    const ship = drawn(o), g = ship.g;
+    cockpit(ship);
     if (!o.landed) return ship;
     // A deck across the opening of the belly, one cell thick. It lies inside the ball or under the
     // shutter wherever the ball is, and keeps daylight and the walker from the hole: parts that
@@ -75,7 +103,7 @@ const PLAIN = (() => {
     }
     // The floor that closes round the ball when it is out: what the flying ship has there and the
     // landed one has not.
-    const out = H.build({ hull: 'B', crew: 'berths', cargo: false, landed: false });
+    const out = drawn({ landed: false });
     const shutter = new Grid(20, 3, 20), low = [-10, 11, 56];
     const floor = colour(shutter, 'steel2'), under = colour(shutter, 'hullDark');
     for (let z = 0; z < 20; z++) for (let y = 0; y < 3; y++) for (let x = 0; x < 20; x++) {

@@ -9,7 +9,9 @@ mod tests;
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, vec2};
 use glam::DVec3;
-use vx_engine::ship::physics::{Controls, ShipState};
+use vx_engine::ship::physics::{
+    Controls, Course, FlightMode, Phase, Progress, ShipState, Thruster,
+};
 
 use super::cockpit_shell::SCREENS;
 
@@ -27,17 +29,20 @@ pub const HOT: f64 = 0.8;
 pub const HEAVY_CARGO_KG: f64 = 5000.0;
 /// Time constant of the engine heat.
 pub const HEAT_TIME_S: f64 = 20.0;
-/// Full scale of the speed dial; red from [`SPEED_RED_M_S`] (the hauler cruises at 90, boosts to 180).
-pub const SPEED_MAX_M_S: f64 = 200.0;
-pub const SPEED_RED_M_S: f64 = 180.0;
-/// Full scale of the height dial's needle; the counter shows more.
-pub const HEIGHT_MAX_M: f64 = 400.0;
-/// The climb dial reads from minus to plus this.
-pub const CLIMB_MAX_M_S: f64 = 10.0;
+/// Full scales of the speed dial, which changes them by itself: low flight, the climb, an orbit.
+pub const SPEED_RANGES_M_S: [f64; 3] = [200.0, 2000.0, 6000.0];
+pub const HEIGHT_RANGES_M: [f64; 3] = [400.0, 40_000.0, 400_000.0];
+/// The climb dial reads from minus to plus these.
+pub const CLIMB_RANGES_M_S: [f64; 3] = [10.0, 100.0, 1000.0];
+/// Shares of a range from which the next one is shown, and below which it is left again.
+const RANGE_UP: f64 = 0.95;
+const RANGE_DOWN: f64 = 0.8;
 /// The heading is held while the nose is within this angle of straight up or down.
 const VERTICAL_HOLD_RAD: f64 = 5.0 * std::f64::consts::PI / 180.0;
 /// What the counters can show.
-const HEIGHT_COUNTER_MAX_M: f64 = 99_999.0;
+const HEIGHT_COUNTER_MAX_M: f64 = 999_900.0;
+const SPEED_COUNTER_MAX_M_S: f64 = 9995.0;
+const CLIMB_COUNTER_MAX_M_S: f64 = 995.0;
 
 /// What the game knows about the ship besides its state and controls.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,6 +53,52 @@ pub struct Aux {
     pub door_open: bool,
     /// Engine heat, 0 to 1, from [`HeatEase`].
     pub heat: f64,
+    /// Mean share of the thrust of the main engines.
+    pub thrust: f64,
+    pub orbit: Option<OrbitReading>,
+    /// The lowest point of the path of a ship in free fall, over the ground; negative where the
+    /// path meets it.
+    pub lowest_point_m: Option<f64>,
+}
+
+/// The course that the ship flies by itself, as the green screen names it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CourseReading {
+    pub name: &'static str,
+    pub phase: &'static str,
+    pub left_s: f64,
+    pub left_m: f64,
+}
+
+impl From<&Progress> for CourseReading {
+    fn from(progress: &Progress) -> Self {
+        let name = match progress.course {
+            Course::Orbit { .. } => "ORBIT",
+            Course::Meet { .. } => "DOCK",
+            Course::Land { .. } => "LAND",
+        };
+        let phase = match progress.phase {
+            Phase::Lift => "LIFT OFF",
+            Phase::Climb => "CLIMB",
+            Phase::Go => "ON THE WAY",
+            Phase::TurnRound => "TURN ROUND",
+            Phase::Brake => "BRAKE",
+            Phase::Approach => "APPROACH",
+            Phase::Settle => "SETTLE",
+        };
+        Self {
+            name,
+            phase,
+            left_s: time_step(progress.left_s),
+            left_m: way_step(progress.left_m),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrbitReading {
+    pub height_m: f64,
+    pub period_s: f64,
 }
 
 /// Engine heat: the mean thrust eased over [`HEAT_TIME_S`].
@@ -63,30 +114,57 @@ impl HeatEase {
     }
 }
 
-/// The last heading that was read with the nose clear of the vertical.
+/// What the instruments keep from one reading to the next.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct HeadingHold {
-    pub last_rad: f64,
+pub struct Held {
+    /// The last heading that was read with the nose clear of the vertical.
+    pub heading_rad: f64,
+    pub ranges: DialRanges,
 }
 
-/// Mean share of the greatest thrust over all thrusters.
-pub fn mean_thrust(state: &ShipState) -> f64 {
-    if state.thrusters.is_empty() {
-        return 0.0;
+/// Which of its ranges each dial shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DialRanges {
+    pub speed: usize,
+    pub height: usize,
+    pub climb: usize,
+}
+
+/// The range for a value on a dial that shows the range `now`.
+fn step_range(mut now: usize, value: f64, ranges: &[f64]) -> usize {
+    while now + 1 < ranges.len() && value >= RANGE_UP * ranges[now] {
+        now += 1;
     }
-    state.thrusters.iter().map(|t| t.thrust).sum::<f64>() / state.thrusters.len() as f64
+    while now > 0 && value < RANGE_DOWN * ranges[now - 1] {
+        now -= 1;
+    }
+    now
+}
+
+/// Mean share of the greatest thrust over the main engines.
+pub fn mean_thrust(thrusters: &[Thruster], state: &ShipState) -> f64 {
+    let mains = thrusters.iter().zip(&state.thrusters).filter(|t| t.0.main);
+    let (sum, count) = mains.fold((0.0, 0), |(sum, n), t| (sum + t.1.thrust, n + 1));
+    sum / f64::from(count.max(1))
 }
 
 /// Everything the sheet shows, rounded the way it is read: numbers change in whole steps so the
 /// counters do not flicker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Readings {
-    /// Speed over the ground, whole metres per second.
+    pub mode: FlightMode,
+    /// Speed over the ground: whole metres per second, steps of 5 from 1,000.
     pub speed_m_s: f64,
-    /// Height over the ground: whole metres, steps of 5 m from 100 m.
+    /// Height over the ground: whole metres, steps of 5 m from 100 m, 10 m from 1 km and 100 m
+    /// from 10 km.
     pub height_m: f64,
-    /// Whole metres per second, 0 inside a dead band of half a metre per second.
+    /// Whole metres per second, 0 inside a dead band of half a metre per second, steps of 5
+    /// from 100.
     pub climb_m_s: f64,
+    pub ranges: DialRanges,
+    pub course: Option<CourseReading>,
+    pub orbit: Option<OrbitReading>,
+    pub lowest_point_m: Option<f64>,
     /// Engine heat in whole percent, as a share.
     pub heat: f64,
     /// Nose up is positive.
@@ -97,7 +175,9 @@ pub struct Readings {
     pub heading_rad: f64,
     /// Fuel in whole percent, as a share.
     pub fuel: f64,
-    /// Mean thrust, as a share.
+    /// In steps of 10 kg.
+    pub fuel_kg: f64,
+    /// Mean thrust of the main engines in tenths.
     pub thrust: f64,
     pub mass_t: f64,
     pub cargo_t: f64,
@@ -118,7 +198,7 @@ impl Readings {
         north: DVec3,
         height_m: f64,
         aux: &Aux,
-        hold: &mut HeadingHold,
+        held: &mut Held,
     ) -> Self {
         let up = up.normalize_or(DVec3::Y);
         let v = state.velocity_m_s;
@@ -133,9 +213,9 @@ impl Readings {
         if north_h.length_squared() > 1e-12 && nose_h.length() > VERTICAL_HOLD_RAD.sin() {
             let north_h = north_h.normalize();
             let east = north_h.cross(up);
-            hold.last_rad = nose.dot(east).atan2(nose.dot(north_h));
+            held.heading_rad = nose.dot(east).atan2(nose.dot(north_h));
         }
-        let heading = hold.last_rad;
+        let heading = held.heading_rad;
         let gear_down = if state.legs.is_empty() {
             controls.gear_down
         } else {
@@ -146,22 +226,39 @@ impl Readings {
         } else {
             0.0
         };
+        let speed_m_s = in_steps(ground_speed, &[(1000.0, 1.0)], 5.0).min(SPEED_COUNTER_MAX_M_S);
+        let height_m = height_step(height_m.clamp(0.0, HEIGHT_COUNTER_MAX_M));
+        let climb_m_s = if climb.abs() < 0.5 {
+            0.0
+        } else {
+            in_steps(climb, &[(100.0, 1.0)], 5.0)
+                .clamp(-CLIMB_COUNTER_MAX_M_S, CLIMB_COUNTER_MAX_M_S)
+        };
+        let ranges = &mut held.ranges;
+        ranges.speed = step_range(ranges.speed, speed_m_s, &SPEED_RANGES_M_S);
+        ranges.height = step_range(ranges.height, height_m, &HEIGHT_RANGES_M);
+        ranges.climb = step_range(ranges.climb, climb_m_s.abs(), &CLIMB_RANGES_M_S);
         Self {
-            speed_m_s: ground_speed.round().min(999.0),
-            height_m: hold_height(height_m),
-            climb_m_s: if climb.abs() < 0.5 {
-                0.0
-            } else {
-                climb.round().clamp(-99.0, 99.0)
-            },
+            mode: state.mode,
+            speed_m_s,
+            height_m,
+            climb_m_s,
+            ranges: *ranges,
+            course: state.course.as_ref().map(CourseReading::from),
+            orbit: aux.orbit.map(|o| OrbitReading {
+                height_m: way_step(o.height_m),
+                period_s: time_step(o.period_s),
+            }),
+            lowest_point_m: aux.lowest_point_m.map(way_step),
             heat: (aux.heat.clamp(0.0, 1.0) * 100.0).round() / 100.0,
             pitch_rad: tenth_degree(pitch),
             roll_rad: tenth_degree(roll),
             heading_rad: tenth_degree(heading),
             fuel: (fuel * 100.0).round() / 100.0,
-            thrust: mean_thrust(state),
-            mass_t: state.mass_kg / 1000.0,
-            cargo_t: state.cargo_kg / 1000.0,
+            fuel_kg: (state.fuel_kg / 10.0).round() * 10.0,
+            thrust: (aux.thrust * 10.0).round() / 10.0,
+            mass_t: (state.mass_kg / 100.0).round() / 10.0,
+            cargo_t: (state.cargo_kg / 100.0).round() / 10.0,
             engines: controls.engines,
             computer: controls.computer,
             gear_down,
@@ -171,14 +268,25 @@ impl Readings {
         }
     }
 
+    /// Who flies, for the second light: its name, and whether it is lit.
+    fn pilot_light(&self) -> (&'static str, bool) {
+        match self.mode {
+            FlightMode::Orbit => ("ORBIT", true),
+            FlightMode::Docked => ("DOCKED", true),
+            _ if self.course.is_some() => ("AUTOPILOT", true),
+            _ => ("COMPUTER", self.computer),
+        }
+    }
+
     /// The eight warning lights, in the order of the strip: name, on, colour.
     pub fn lights(&self) -> [(&'static str, bool, Color32); 8] {
         let ok = Color32::from_rgb(88, 214, 141);
         let warn = Color32::from_rgb(255, 192, 77);
         let bad = Color32::from_rgb(255, 90, 58);
+        let (pilot, flies) = self.pilot_light();
         [
             ("ENGINES", self.engines, ok),
-            ("FLIGHT COMPUTER", self.computer, ok),
+            (pilot, flies, ok),
             ("GEAR DOWN", self.gear_down, warn),
             ("BALL OUT", self.ball_out, warn),
             ("LOW FUEL", self.fuel < LOW_FUEL, bad),
@@ -194,12 +302,45 @@ fn tenth_degree(a: f64) -> f64 {
     (a.to_degrees() * 10.0).round() / 10.0 * std::f64::consts::PI / 180.0
 }
 
-fn hold_height(h_m: f64) -> f64 {
-    let h = h_m.clamp(0.0, HEIGHT_COUNTER_MAX_M);
-    if h < 100.0 {
-        h.round()
+/// `v` in the step of the first limit that its size is below, else in steps of `beyond`.
+fn in_steps(v: f64, limits: &[(f64, f64)], beyond: f64) -> f64 {
+    let step = limits.iter().find(|(limit, _)| v.abs() < *limit);
+    let step = step.map_or(beyond, |s| s.1);
+    (v / step).round() * step
+}
+
+fn height_step(h_m: f64) -> f64 {
+    in_steps(h_m, &[(100.0, 1.0), (1000.0, 5.0), (10_000.0, 10.0)], 100.0)
+}
+
+/// A long way, as [`way`] writes it.
+fn way_step(m: f64) -> f64 {
+    in_steps(m, &[(1000.0, 10.0), (10_000.0, 100.0)], 1000.0)
+}
+
+/// A time left, as [`time`] writes it.
+fn time_step(s: f64) -> f64 {
+    in_steps(s, &[(120.0, 5.0)], 60.0)
+}
+
+fn way(m: f64) -> String {
+    if m.abs() < 1000.0 {
+        format!("{m:.0} M")
+    } else if m.abs() < 10_000.0 {
+        format!("{:.1} KM", m / 1000.0)
     } else {
-        (h / 5.0).round() * 5.0
+        format!("{:.0} KM", m / 1000.0)
+    }
+}
+
+fn time(s: f64) -> String {
+    let minutes = (s / 60.0).round() as u32;
+    if s < 120.0 {
+        format!("{s:.0} S")
+    } else if minutes < 100 {
+        format!("{minutes} MIN")
+    } else {
+        format!("{} H {:02}", minutes / 60, minutes % 60)
     }
 }
 
@@ -213,84 +354,22 @@ pub fn draw(painter: &Painter, i: &Readings) {
             "map" => screens::map(&p, rect, i),
             "fuel" => screens::fuel(&p, rect, i),
             "ball" => ball::draw(&p, rect, i),
-            "speed" => dial(
-                &p,
-                rect,
-                &Dial {
-                    label: "SPEED",
-                    unit: "METRES / SEC",
-                    min: 0.0,
-                    max: SPEED_MAX_M_S,
-                    red_from: SPEED_RED_M_S,
-                    value: i.speed_m_s,
-                    num: format!("{:03}", i.speed_m_s as u32),
-                },
-            ),
-            "height" => dial(
-                &p,
-                rect,
-                &Dial {
-                    label: "HEIGHT",
-                    unit: "METRES",
-                    min: 0.0,
-                    max: HEIGHT_MAX_M,
-                    red_from: 0.85 * HEIGHT_MAX_M,
-                    value: i.height_m,
-                    num: format!("{:05}", i.height_m as u32),
-                },
-            ),
-            "climb" => dial(
-                &p,
-                rect,
-                &Dial {
-                    label: "CLIMB",
-                    unit: "METRES / SEC",
-                    min: -CLIMB_MAX_M_S,
-                    max: CLIMB_MAX_M_S,
-                    red_from: 0.7 * CLIMB_MAX_M_S,
-                    value: i.climb_m_s,
-                    num: format!(
-                        "{}{:02}",
-                        if i.climb_m_s < 0.0 { '-' } else { '+' },
-                        i.climb_m_s.abs() as u32
-                    ),
-                },
-            ),
-            "heat" => dial(
-                &p,
-                rect,
-                &Dial {
-                    label: "ENGINE",
-                    unit: "HEAT %",
-                    min: 0.0,
-                    max: 100.0,
-                    red_from: 85.0,
-                    value: i.heat * 100.0,
-                    num: format!("{:03}", (i.heat * 100.0).round()),
-                },
-            ),
+            "speed" => dial(&p, rect, &speed_dial(i)),
+            "height" => dial(&p, rect, &height_dial(i)),
+            "climb" => dial(&p, rect, &climb_dial(i)),
+            "heat" => dial(&p, rect, &heat_dial(i)),
             "ann" => annunciators(&p, rect, i),
-            "jettison" => plate(
-                &p,
-                rect,
-                "JETTISON CARGO",
-                Color32::from_rgb(194, 58, 36),
-                30.0,
-            ),
-            "note" => note(&p, rect),
-            "auto" => plate(&p, rect, "AUTO", PLATE, 30.0),
-            "gear" => plate(&p, rect, "GEAR", PLATE, 30.0),
-            "ball switch" => plate(&p, rect, "BALL", PLATE, 30.0),
-            "page" => plate(&p, rect, "SCREEN", PLATE, 30.0),
-            "pump" => plate(&p, rect, "PUMP", PLATE, 30.0),
-            "cool" => plate(&p, rect, "COOLING", PLATE, 30.0),
-            "lamps" => plate(&p, rect, "LAMPS", PLATE, 30.0),
+            "auto" => plate(&p, rect, "AUTO"),
+            "gear" => plate(&p, rect, "GEAR"),
+            "ball switch" => plate(&p, rect, "BALL"),
+            "page" => plate(&p, rect, "SCREEN"),
+            "pump" => plate(&p, rect, "PUMP"),
+            "cool" => plate(&p, rect, "COOLING"),
+            "lamps" => plate(&p, rect, "LAMPS"),
             _ => {}
         }
     }
 }
-
-const PLATE: Color32 = Color32::from_rgb(27, 24, 20);
 
 /// Drawing in the units of the original canvas: `k` scales them to sheet points.
 pub(super) struct Pen<'a> {
@@ -413,13 +492,76 @@ pub(super) fn counter(pen: &Pen, x: f32, y: f32, s: &str, z: f32) {
 
 struct Dial {
     label: &'static str,
-    unit: &'static str,
+    /// The range with its unit, as it stands on the dial.
+    range: String,
     /// Scale ends, the value from which the ticks are red, and the needle's value (clamped).
     min: f64,
     max: f64,
     red_from: f64,
     value: f64,
     num: String,
+}
+
+fn speed_dial(i: &Readings) -> Dial {
+    let max = SPEED_RANGES_M_S[i.ranges.speed];
+    Dial {
+        label: "SPEED",
+        range: format!("0-{max} M/S"),
+        min: 0.0,
+        max,
+        red_from: 0.9 * max,
+        value: i.speed_m_s,
+        num: format!("{:03}", i.speed_m_s),
+    }
+}
+
+/// In metres near the ground, else in kilometres.
+fn height_dial(i: &Readings) -> Dial {
+    let max_m = HEIGHT_RANGES_M[i.ranges.height];
+    let km = i.height_m / 1000.0;
+    let (max, unit, value, num) = if i.ranges.height == 0 {
+        (max_m, "M", i.height_m, format!("{:03}", i.height_m))
+    } else if km < 10.0 {
+        (max_m / 1000.0, "KM", km, format!("{km:05.2}"))
+    } else {
+        (max_m / 1000.0, "KM", km, format!("{km:05.1}"))
+    };
+    Dial {
+        label: "HEIGHT",
+        range: format!("0-{max} {unit}"),
+        min: 0.0,
+        max,
+        red_from: f64::INFINITY,
+        value,
+        num,
+    }
+}
+
+fn climb_dial(i: &Readings) -> Dial {
+    let max = CLIMB_RANGES_M_S[i.ranges.climb];
+    let sign = if i.climb_m_s < 0.0 { '-' } else { '+' };
+    Dial {
+        label: "CLIMB",
+        range: format!("\u{b1}{max} M/S"),
+        min: -max,
+        max,
+        red_from: f64::INFINITY,
+        value: i.climb_m_s,
+        num: format!("{sign}{:02}", i.climb_m_s.abs()),
+    }
+}
+
+fn heat_dial(i: &Readings) -> Dial {
+    let percent = (i.heat * 100.0).round();
+    Dial {
+        label: "ENGINE",
+        range: "HEAT %".into(),
+        min: 0.0,
+        max: 100.0,
+        red_from: 100.0 * HOT,
+        value: percent,
+        num: format!("{percent:03}"),
+    }
 }
 
 fn dial(p: &Painter, rect: Rect, d: &Dial) {
@@ -451,22 +593,22 @@ fn dial(p: &Painter, rect: Rect, d: &Dial) {
         let s = format!("{:.0}", d.min + (d.max - d.min) * n as f64 / 4.0);
         pen.text(
             &s,
-            R + a.cos() * (R - 38.0),
+            R + a.cos() * (R - 46.0),
             R + a.sin() * (R - 38.0),
-            17.0,
+            20.0,
             CREAM,
             Align2::CENTER_CENTER,
         );
     }
     pen.text(
-        d.unit,
+        &d.range,
         R,
-        R * 1.78,
-        12.0,
+        R * 1.76,
+        16.0,
         Color32::from_rgb(184, 169, 136),
         Align2::CENTER_CENTER,
     );
-    let z = 24.0;
+    let z = if d.num.len() > 4 { 23.0 } else { 26.0 };
     let w = d.num.chars().count() as f32 * z * 0.86;
     counter(&pen, R - w / 2.0, R * 1.46, &d.num, z);
     let a = ang(((d.value - d.min) / (d.max - d.min)).clamp(0.0, 1.0) as f32);
@@ -486,7 +628,8 @@ fn dial(p: &Painter, rect: Rect, d: &Dial) {
 
 fn annunciators(p: &Painter, rect: Rect, i: &Readings) {
     let pen = Pen::new(p, rect, 1040.0);
-    pen.fill(0.0, 0.0, 1040.0, 40.0, Color32::from_rgb(13, 11, 9));
+    let h = rect.height() / pen.k;
+    pen.fill(0.0, 0.0, 1040.0, h, Color32::from_rgb(13, 11, 9));
     let w = 1040.0 / 8.0;
     for (n, (name, on, col)) in i.lights().into_iter().enumerate() {
         let x = n as f32 * w;
@@ -494,7 +637,7 @@ fn annunciators(p: &Painter, rect: Rect, i: &Readings) {
             x + 3.0,
             4.0,
             w - 6.0,
-            32.0,
+            h - 8.0,
             if on {
                 col
             } else {
@@ -506,36 +649,17 @@ fn annunciators(p: &Painter, rect: Rect, i: &Readings) {
         } else {
             Color32::from_rgb(139, 127, 105)
         };
-        pen.text(name, x + w / 2.0, 21.0, 12.0, ink, Align2::CENTER_CENTER);
+        pen.text(name, x + w / 2.0, h / 2.0, 19.0, ink, Align2::CENTER_CENTER);
     }
 }
 
-fn plate(p: &Painter, rect: Rect, label: &str, bg: Color32, size: f32) {
-    p.rect_filled(rect, CornerRadius::ZERO, bg);
-    let col = if bg == PLATE {
-        CREAM
-    } else {
-        Color32::from_rgb(255, 243, 223)
-    };
+fn plate(p: &Painter, rect: Rect, label: &str) {
+    p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(27, 24, 20));
     p.text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::monospace(size),
-        col,
+        FontId::monospace(38.0),
+        CREAM,
     );
-}
-
-fn note(p: &Painter, rect: Rect) {
-    p.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(234, 217, 143));
-    let ink = Color32::from_rgb(58, 51, 38);
-    for (n, s) in ["LEFT PUMP", "STICKS. HIT IT."].into_iter().enumerate() {
-        p.text(
-            rect.center() + vec2(0.0, (n as f32 - 0.5) * 54.0),
-            Align2::CENTER_CENTER,
-            s,
-            FontId::monospace(30.0),
-            ink,
-        );
-    }
 }

@@ -438,7 +438,8 @@ fn turned_fillings(part: &Part, rest: Rest, cells: &Cells) -> BTreeMap<usize, Fi
     let points = (edge * TURNED_POINTS).ceil().max(1.0) as usize;
     let share = (edge / points as f64).powi(3) as f32;
     // The face of a cell that each of the part's faces looks along most.
-    let faces = mesh::FACES.map(|f| mesh::nearest_face(rest.turn * DVec3::from_array(f.map(f64::from))));
+    let faces =
+        mesh::FACES.map(|f| mesh::nearest_face(rest.turn * DVec3::from_array(f.map(f64::from))));
     let [w, h] = [part.grid.size.x as usize, part.grid.size.y as usize];
     let mut sums = BTreeMap::<usize, Filling>::new();
     for (i, &paint) in part.grid.cells.iter().enumerate().filter(|(_, c)| **c != 0) {
@@ -452,7 +453,11 @@ fn turned_fillings(part: &Part, rest: Rest, cells: &Cells) -> BTreeMap<usize, Fi
             lamp: share * f.lamp,
             ..Filling::default()
         };
-        for (face, _) in bare_faces(part, &paints, i).iter().enumerate().filter(|b| *b.1) {
+        for (face, _) in bare_faces(part, &paints, i)
+            .iter()
+            .enumerate()
+            .filter(|b| *b.1)
+        {
             one.glow_faces[usize::from(faces[face])] += share / edge as f32;
         }
         let voxel = [i % w, i / w % h, i / (w * h)];
@@ -574,7 +579,10 @@ mod tests {
             sum
         };
         let (upright, turned) = (sum(&test_ship()), sum(&model));
-        assert!((turned / upright - 1.0).abs() < 1e-3, "{turned} of {upright}");
+        assert!(
+            (turned / upright - 1.0).abs() < 1e-3,
+            "{turned} of {upright}"
+        );
 
         let field = HullField::new(&model, 2);
         // The middle of its plate, before and after the turn.
@@ -582,7 +590,11 @@ mod tests {
         let plate = part.at_m + DVec3::new(16.0, 23.5, 12.0) * part.voxel_m;
         let lies = model.pieces[3].rest.point_out(plate);
         assert!(field.distance_m(lies) < 0.05, "{}", field.distance_m(lies));
-        assert!(field.distance_m(plate) > 0.05, "{}", field.distance_m(plate));
+        assert!(
+            field.distance_m(plate) > 0.05,
+            "{}",
+            field.distance_m(plate)
+        );
     }
 
     #[test]

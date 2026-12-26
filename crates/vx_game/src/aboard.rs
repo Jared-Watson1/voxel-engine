@@ -15,7 +15,7 @@ use vx_engine::{Ctx, PlayerMode, STAGE_GAME, geometry};
 use winit::keyboard::KeyCode;
 
 use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused, mode_name};
-use crate::ships::instruments::{self, Aux, HeadingHold, HeatEase, Readings, mean_thrust};
+use crate::ships::instruments::{self, Aux, HeatEase, Held, Readings, mean_thrust};
 use crate::ships::{drive, hauler_path, spot};
 
 /// How far from the start the hauler may stand.
@@ -26,6 +26,8 @@ const SPACING_M: f64 = 8.0;
 const FEET_M: f64 = 0.4;
 /// Drop onto its legs of a ship that is set upright.
 const DROP_M: f64 = 0.5;
+/// For a lever of the switch panel to flip.
+const LEVER_S: f64 = 0.12;
 /// The pilot seat.
 const SEAT: usize = 0;
 
@@ -79,7 +81,8 @@ pub struct Hauler {
     /// The flight computer found the ground too steep.
     too_steep: bool,
     heat: HeatEase,
-    heading: HeadingHold,
+    held: Held,
+    levers: [f64; drive::LEVERS.end - drive::LEVERS.start],
     readings: Option<Readings>,
     /// What the screens show, so that equal readings are not drawn twice.
     shown: Option<Readings>,
@@ -99,7 +102,8 @@ impl Hauler {
             seen: None,
             too_steep: false,
             heat: HeatEase::default(),
-            heading: HeadingHold::default(),
+            held: Held::default(),
+            levers: [0.0; drive::LEVERS.end - drive::LEVERS.start],
             readings: None,
             shown: None,
         }
@@ -344,7 +348,8 @@ impl Hauler {
         let (Some(state), Some(model)) = (ctx.ships.state(id), ctx.ships.model(id)) else {
             return;
         };
-        self.heat.step(mean_thrust(state), dt_s);
+        let thrust = mean_thrust(&model.physics.thrusters, state);
+        self.heat.step(thrust, dt_s);
         let glows = engine_glows(model, state);
         let up = geometry::radial_up(state.pose.position_m);
         let north = geometry::tangent_axes(up).1;
@@ -354,6 +359,10 @@ impl Hauler {
             turret_out: self.pilot.turret(),
             door_open: ctx.ships.door(id, 0) > 0.0,
             heat: self.heat.value,
+            thrust,
+            // The path round the planet comes with the fast law (D94).
+            orbit: None,
+            lowest_point_m: None,
         };
         let readings = Readings::from(
             state,
@@ -362,11 +371,26 @@ impl Hauler {
             north,
             height_m,
             &aux,
-            &mut self.heading,
+            &mut self.held,
         );
+        let up = [
+            readings.computer,
+            self.controls.gear_down,
+            self.pilot.turret() > 0.0,
+            // The course screen has one page.
+            true,
+            readings.engines,
+            readings.engines,
+            self.lamps,
+        ];
         self.readings = Some(readings);
         for (piece, glow) in glows {
             ctx.ships.set_glow(id, piece, glow);
+        }
+        for ((lever, up), n) in self.levers.iter_mut().zip(up).zip(drive::LEVERS) {
+            let way = if up { dt_s } else { -dt_s } / LEVER_S;
+            *lever = (*lever + way).clamp(0.0, 1.0);
+            ctx.ships.set_drive(id, n, *lever);
         }
     }
 
