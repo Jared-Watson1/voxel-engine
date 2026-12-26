@@ -53,13 +53,21 @@ const PLAIN = (() => {
 
   /// The door at the collar's outer end slides to the bow, into a pocket on the collar's side.
   function hatch(ship, index) {
-    const g = ship.g, plate = g.id(KIT.C.hullDark), stripe = g.id(KIT.C.orange), lamp = g.id('#ffb545', { e: 1.2 });
-    for (let x = POCKET[0]; x <= POCKET[1]; x++) for (let z = HATCH_Z - HATCH_W - 1; z < HATCH_Z; z++) for (let y = -1; y <= HATCH_H; y++) g.a[index(x, y, z)] = y === 4 || y === 5 ? stripe : plate;
+    const g = ship.g, [panel, line, edge, stripe] = ['hull', 'hullLine', 'hullDark', 'orange'].map(c => g.id(KIT.C[c])), lamp = g.id('#ffb545', { e: 1.2 });
+    for (let x = POCKET[0]; x <= POCKET[1]; x++) for (let z = HATCH_Z - HATCH_W - 1; z < HATCH_Z; z++) for (let y = -1; y <= HATCH_H; y++) {
+      const rim = [x === POCKET[0], z === HATCH_Z - HATCH_W - 1, y === -1 || y === HATCH_H].filter(Boolean).length;
+      g.a[index(x, y, z)] = rim || z === HATCH_Z - 1 ? edge : y === 4 || y === 5 ? stripe : y === 11 || z === HATCH_Z - 7 ? line : panel;
+    }
     // The wheel looks into the ship.
     ship.props.push({ g: turn(PART.hatchDoor(), 3), s: F, at: [S.CX + LEAF_X, S.Y0, S.Z0 + HATCH_Z], grp: 'hatch', name: 'hatch leaf' });
+    // Within the leaf and one voxel into the walls round it: no daylight comes through the joints of
+    // the leaf's faces or past its edges.
+    const seal = new Grid(1, 66, 50);
+    seal.box(0, 0, 0, 0, 65, 49, seal.id(KIT.C.dark));
+    ship.props.push({ g: seal, s: F, at: [S.CX + LEAF_X + 3 * F, S.Y0 - F, S.Z0 + HATCH_Z - F], grp: 'hatch', name: 'hatch seal' });
     // Switches: inside by the leaf, outside on the pocket.
-    const panel = turn(PART.doorPanel(), 2);
-    ship.props.push({ g: panel, s: F, at: [S.CX + POCKET[0] - 4, S.Y0 + 9, S.Z0 + HATCH_Z - .02], name: 'hatch panel' });
+    const switches = turn(PART.doorPanel(), 2);
+    ship.props.push({ g: switches, s: F, at: [S.CX + POCKET[0] - 4, S.Y0 + 9, S.Z0 + HATCH_Z - .02], name: 'hatch panel' });
     const light = (x, y, z, k, r, c) => ({ p: [S.CX + x, S.Y0 + y, S.Z0 + z], c, k, r });
     for (const x of [46, 62]) {
       ship.lamps.push(light(x, 14, S.HATCH[1].z, 1.1, 10, [1, .8, .56]));

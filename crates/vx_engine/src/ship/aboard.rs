@@ -24,7 +24,7 @@ pub(crate) const UP_TURN_RAD_S: f64 = std::f64::consts::FRAC_PI_2;
 /// How far beyond the ship's space somebody aboard stays aboard.
 const LEAVE_M: f64 = 0.3;
 /// Somebody pressed against a shut door is not in its way, whatever the rounding.
-const AT_THE_DOOR_M: f64 = 0.02;
+pub(super) const AT_THE_DOOR_M: f64 = 0.02;
 /// Within this distance of a ramp the walker stands on slopes up to 65 degrees.
 const RAMP_NEAR_M: f64 = 0.5;
 /// Cosine of 65 degrees.
@@ -366,6 +366,11 @@ impl ViewController {
         self.player.glide(dt_s);
         let heading = self.camera.local_forward();
         let walker = &mut self.player;
+        if let Footing::Aboard { ship, .. } = walker.footing()
+            && let Some(feet) = ships.inwards(ship, walker.local_feet_m())
+        {
+            walker.settle(walker.footing(), feet);
+        }
         let start = walker.clone();
         walk(walker, input, heading, (dt_s, g_m_s2), ships, ground);
         match walker.footing() {
@@ -383,12 +388,22 @@ impl ViewController {
                 if let Some(joint) = joints.iter().find(|j| j.is_crossed(feet)) {
                     walker.cross(joint.to, joint.pose, &joint.into);
                     self.camera.change_base(joint.before.orientation);
-                } else if !(ships.deck(ship).is_some_and(|deck| deck.keeps(feet))
-                    || joints.iter().any(|j| j.keeps(feet)))
+                    self.kept = Some((joint.to, walker.local_feet_m()));
+                } else if ships.deck(ship).is_some_and(|deck| deck.keeps(feet))
+                    || joints.iter().any(|j| j.keeps(feet))
                 {
-                    // Neither ship has them, and outside there is nothing to stand on.
+                    self.kept = Some((ship, feet));
+                } else {
+                    // Neither ship has them, and outside there is nothing to stand on: back to the
+                    // last place that one had, mostly that of the step before.
                     *walker = start;
                     walker.halt();
+                    if let Some((of, last)) = self.kept
+                        && of == ship
+                        && last != walker.local_feet_m()
+                    {
+                        walker.settle(walker.footing(), last);
+                    }
                 }
             }
             Footing::Aboard { ship, pose } | Footing::Seated { ship, pose, .. } => {

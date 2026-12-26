@@ -6,6 +6,7 @@ pub mod player;
 
 use glam::DVec3;
 use vx_core::WorldPos;
+use vx_physics::ShipId;
 use winit::keyboard::KeyCode;
 
 use crate::harness::flight::Flight;
@@ -37,6 +38,8 @@ pub struct ViewController {
     pub(crate) fly_clearance: bool,
     /// While the eye glides to a seat: the directions the view turns from and to, in ship space.
     pub(crate) turning: Option<(DVec3, DVec3)>,
+    /// The last place of the feet that a docked ship had, in its space.
+    pub(crate) kept: Option<(ShipId, DVec3)>,
     lens: Lens,
 }
 
@@ -50,6 +53,7 @@ impl ViewController {
             flight: None,
             fly_clearance,
             turning: None,
+            kept: None,
             lens: Lens {
                 on_foot_rad,
                 from_rad: on_foot_rad,

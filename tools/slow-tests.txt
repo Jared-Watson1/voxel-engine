@@ -15,7 +15,11 @@ vx_engine scene::world::tests::without_a_crossfade_every_level_change_in_view_is
 vx_engine ship::flight::speed::ground_is_there_on_arrival
 vx_engine ship::mothership_tests::a_walker_goes_through_the_collar_into_the_docked_hauler_and_back
 vx_engine ship::mothership_tests::the_collar_has_a_floor_from_the_haulers_place_to_the_corridor
+vx_engine ship::mothership_tests::the_hauler_undocks_from_the_main_ship
 vx_game discovery::tests::the_horizon_hides_a_form
+vx_physics tests::fast::a_range_ahead_is_flown_over
+vx_physics tests::fast::a_ship_sinks_gently_onto_a_range
+vx_physics tests::fast::an_orbit_left_alone_comes_back
 vx_render ao::tests::ao_pass_times_at_1080p
 vx_render atmosphere::ring_tests::the_orbit_ring_is_under_twice_the_median_step
 vx_render atmosphere::tests::gpu_pass_times_at_1080p

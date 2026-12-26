@@ -2,7 +2,7 @@ use vx_physics::Controls;
 
 use super::*;
 use crate::control::camera::MoveInput;
-use crate::control::player::{BODY_RADIUS_M, Footing, STEP_S};
+use crate::control::player::{BODY_RADIUS_M, STEP_S};
 use crate::ship::flight::tests::Rig;
 use crate::ship::level_pose;
 use crate::ship::model::SpotKind;
@@ -351,27 +351,78 @@ fn the_ramp_stays_in_while_docked() {
     assert!(t.ships.deck(t.id).unwrap().ramp_bounds().is_some());
 }
 
-/// A collar with a hole in its wall: whoever is pushed out of it stays between the ships.
+/// Whoever gets out where no walk can goes back to where they stood.
 #[test]
-fn a_walker_whom_neither_ship_has_stays() {
+fn a_walker_whom_neither_ship_has_goes_back() {
     let mut d = Docked::new(true, 0.0);
     d.doors(true);
     d.go_to_the_hatch();
     d.go(3.0, HATCH_Z);
     let station = d.t.ships.state(d.station).unwrap().pose;
-    let inside = d.t.view.player.local_feet_m();
-    // Through the wall by hand, as no walk can.
-    let Footing::Aboard { .. } = d.t.view.player.footing() else {
-        panic!("not aboard");
-    };
-    let outside = station.point_out(inside + DVec3::Z * 2.5);
+    let stood = d.t.view.player.local_feet_m();
     let into = Pose::body_fixed(DVec3::Z * 2.5, DQuat::IDENTITY);
     d.t.view.player.cross(d.station, station, &into);
-    let feet = d.t.view.player.feet().m;
-    assert!(feet.distance(outside) < 1.0e-6);
-    d.t.steps(600, MoveInput::default());
+    d.t.steps(120, MoveInput::default());
     assert_eq!(d.t.view.aboard(), Some(d.station));
-    assert!(d.t.view.player.feet().m.distance(feet) < 0.01);
+    assert!(d.t.view.player.local_feet_m().distance(stood) < 1.0e-3);
+    assert!(d.t.view.player.grounded);
+}
+
+/// The other ship is gone, or the own one is put elsewhere, while somebody is in the hatch.
+#[test]
+fn a_door_that_shuts_at_once_leaves_whoever_is_in_it_inside() {
+    for (door_outside, x) in [(true, 1.55), (true, 1.8), (true, 2.0), (false, 4.0)] {
+        for removed in [true, false] {
+            let mut d = Docked::new(door_outside, 0.0);
+            d.doors(true);
+            d.go_to_the_hatch();
+            assert!(d.t.walk_to(x, HATCH_Z, false), "{}", d.t.feet());
+            let ship = d.t.view.aboard().unwrap();
+            let other = if ship == d.station { d.t.id } else { d.station };
+            // Without the trial where its own ship goes.
+            if removed && other == d.station {
+                d.t.ships.remove(other);
+            } else {
+                let mut away = d.t.pose();
+                away.position_m = away.point_out(DVec3::Y * 500.0);
+                d.t.ships.place(d.t.id, away);
+            }
+            let eye = d.t.view.player.local_eye_m();
+            d.t.steps(1, MoveInput::default());
+            let glided = d.t.view.player.local_eye_m().distance(eye);
+            assert!(glided < 0.05, "a jump of {glided} m");
+            d.t.steps(240, MoveInput::default());
+            assert_eq!(
+                (d.t.view.aboard(), d.t.ships.door(ship, 0)),
+                (Some(ship), 0.0)
+            );
+            let deck = d.t.ships.deck(ship).unwrap();
+            let feet = d.t.view.player.local_feet_m();
+            assert!(deck.room_at(feet).is_some(), "{x}: {feet}");
+            assert!((feet.y - FEET_Y).abs() < 1.0e-3, "{x}: {feet}");
+        }
+    }
+}
+
+#[test]
+fn the_pilot_stays_in_the_seat_while_the_ship_leaves() {
+    let mut d = Docked::new(true, 0.8);
+    d.t.view.sit(&d.t.ships, d.t.id, 0);
+    d.t.steps(100, MoveInput::default());
+    let eye = d.t.view.player.local_eye_m();
+    let look = d.t.view.camera.local_forward();
+    assert_eq!(d.t.ships.undock(d.t.id), Ok(()));
+    let from = d.t.pose().position_m;
+    let mut steps = 0;
+    while d.t.ships.docking(d.t.id).is_some() {
+        d.t.steps(1, MoveInput::default());
+        steps += 1;
+        assert!(steps < 1500, "never out");
+        assert_eq!(d.t.view.seat(), Some((d.t.id, 0)));
+        assert_eq!(d.t.view.player.local_eye_m(), eye);
+        assert!(look.distance(d.t.view.camera.local_forward()) < 1.0e-9);
+    }
+    assert!((9.99..10.02).contains(&d.t.pose().position_m.distance(from)));
 }
 
 #[test]
@@ -424,6 +475,28 @@ impl Flight {
         let at = self.docked.point_out(centre) + outer.dir_out(off_m);
         let pose = Pose::body_fixed(at - orientation * centre, orientation);
         self.rig.launch(pose, outer.dir_out(velocity_m_s));
+        self.engines(true);
+        self.rig.steps(1);
+        self.rig.ships.docking(self.rig.id).is_some()
+    }
+
+    /// The same at its docked place, turning at `spin_rad_s` about its up.
+    fn is_caught_turning(&mut self, spin_rad_s: f64) -> bool {
+        self.rig.launch(self.docked, DVec3::ZERO);
+        let flown = self.rig.ships.get(self.rig.id).unwrap().flown.unwrap();
+        let physics = &mut self.rig.ships.physics;
+        let centre = physics.ship(flown).unwrap().centre_of_mass_m;
+        // A pair of pushes that only turns, first to see how much one does.
+        let mut turn = |impulse_n_s: f64| {
+            for side in [-1.0, 1.0] {
+                let at = self.docked.point_out(centre + DVec3::X * side);
+                let push = self.docked.dir_out(DVec3::NEG_Z * side * impulse_n_s);
+                physics.push(flown, push, at);
+            }
+            physics.ship(flown).unwrap().spin_rad_s.length()
+        };
+        let one = turn(1.0);
+        turn(spin_rad_s / one - 1.0);
         self.engines(true);
         self.rig.steps(1);
         self.rig.ships.docking(self.rig.id).is_some()
@@ -491,6 +564,8 @@ fn a_ship_too_far_too_fast_or_too_much_turned_flies_on() {
     assert!(!f.is_caught(DVec3::ZERO, still.0, DVec3::Z * 0.25));
     let turn = DQuat::from_axis_angle(DVec3::Y, 2.1_f64.to_radians());
     assert!(!f.is_caught(DVec3::ZERO, turn, still.1));
+    assert!(!f.is_caught_turning(2.5_f64.to_radians()));
+    assert!(f.is_caught_turning(1.5_f64.to_radians()));
     // And one that is taken elsewhere leaves its dock.
     assert!(f.is_caught(DVec3::ZERO, still.0, still.1));
     f.rig.steps(300);
@@ -576,4 +651,71 @@ fn an_undocked_ship_is_pushed_off_and_given_back() {
     f.rig.steps(120);
     assert_ne!(f.rig.state().mode, FlightMode::Docked);
     assert!(f.rig.state().pose.position_m.distance(last.position_m) > 0.3);
+}
+
+#[test]
+fn a_new_world_leaves_a_docked_ship_and_its_doors_alone() {
+    let mut f = Flight::new();
+    let id = f.rig.id;
+    assert!(f.is_caught(DVec3::ZERO, DQuat::IDENTITY, DVec3::ZERO));
+    f.rig.steps(250);
+    for ship in [id, f.station] {
+        f.rig.ships.set_door(ship, 0, true);
+    }
+    f.rig.steps(130);
+    let is_as_before = |f: &Flight| {
+        assert_eq!(f.rig.state().pose, f.docked);
+        assert_eq!(f.rig.ships.docking(id), Some(Docking::Docked));
+        assert_eq!([id, f.station].map(|s| f.rig.ships.door(s, 0)), [1.0; 2]);
+    };
+    f.rig.ships.change_worlds();
+    let scene = f.rig.scene.take();
+    for _ in 0..60 {
+        f.rig.steps(1);
+        is_as_before(&f);
+    }
+    f.rig.scene = scene;
+    for _ in 0..240 {
+        f.rig.steps(1);
+        is_as_before(&f);
+    }
+}
+
+/// Neither a new world nor a short fall shuts a door; the air does.
+#[test]
+fn a_short_loss_of_the_ground_leaves_a_door_open() {
+    let mut rig = Rig::over(crate::scene::tests::scene(), docking_ship, 1.1);
+    let id = rig.id;
+    rig.until("asleep", |r| r.state().asleep);
+    rig.ships.set_door(id, 0, true);
+    rig.steps(130);
+    // To rest again; the longest time off the ground on the way.
+    let settle = |rig: &mut Rig| {
+        let longest_s = std::cell::Cell::new(0.0_f64);
+        rig.steps(1);
+        rig.until("asleep again", |r| {
+            assert_eq!(r.ships.door(id, 0), 1.0);
+            longest_s.set(longest_s.get().max(r.ships.get(id).unwrap().clear_s));
+            r.state().asleep
+        });
+        longest_s.get()
+    };
+    rig.ships.change_worlds();
+    let scene = rig.scene.take();
+    rig.steps(60);
+    rig.scene = scene;
+    let new_world_s = settle(&mut rig);
+
+    let mut pose = rig.state().pose;
+    pose.position_m += rig.up * 0.6;
+    rig.ships.place(id, pose);
+    let fall_s = settle(&mut rig);
+    println!("off the ground: {new_world_s:.3} s in a new world, {fall_s:.3} s in a fall");
+    assert!((0.1..OFF_THE_GROUND_S).contains(&fall_s), "{fall_s}");
+
+    pose.position_m += rig.up * 60.0;
+    rig.ships.place(id, pose);
+    rig.until("in the air", |r| r.ships.get(id).unwrap().clear_s > 0.0);
+    rig.steps(200);
+    assert_eq!(rig.ships.door(id, 0), 0.0);
 }

@@ -51,7 +51,7 @@ impl Ships {
                 ship.state.velocity_m_s = (pose.position_m - ship.state.pose.position_m) / dt_s;
                 ship.state.pose = pose;
             }
-            ship.look_for_land(field);
+            ship.time_off_the_ground(dt_s, field);
             ship.step_doors(dt_s, player, field, &self.links);
             ship.arrange();
         }
@@ -245,14 +245,23 @@ impl Ship {
         self.take_state(physics);
     }
 
-    /// Finds out whether a thing with docks that only stands does so on land.
-    fn look_for_land(&mut self, ground: Option<&dyn Fn(DVec3) -> f64>) {
-        if let (Some(body), Some(ground), true) = (&self.body, ground, self.only_stands())
-            && !body.model.docks.is_empty()
-        {
-            let centre_m = self.state.pose.point_out(body.centre_m);
-            self.on_land = ground(centre_m) < body.radius_m;
-        }
+    /// Counts how long a ship with docks has been off the ground, for its doors. A thing that only
+    /// stands is on it when the ground is within its sphere.
+    fn time_off_the_ground(&mut self, dt_s: f64, ground: Option<&dyn Fn(DVec3) -> f64>) {
+        let Some(body) = self.body.as_ref().filter(|b| !b.model.docks.is_empty()) else {
+            return;
+        };
+        let state = &self.state;
+        let is_down = if self.only_stands() {
+            let centre_m = state.pose.point_out(body.centre_m);
+            ground.is_none_or(|ground| ground(centre_m) < body.radius_m)
+        } else {
+            state.waits_for_ground
+                || state.hull_on_ground
+                || state.afloat > 0.0
+                || state.legs.iter().any(|leg| leg.on_ground)
+        };
+        self.clear_s = if is_down { 0.0 } else { self.clear_s + dt_s };
     }
 
     /// The walker's feet and up in ship space. Whoever is aboard stands there, wherever the ship has

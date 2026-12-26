@@ -77,8 +77,8 @@ pub(super) struct Ship {
     pub(super) held: Vec<(Drive, f64)>,
     pub(super) glows: Vec<f32>,
     pub(super) lamps: bool,
-    /// A thing that only stands does so on or close to the ground, not up in space.
-    pub(super) on_land: bool,
+    /// Seconds since it was last on the ground or on water, or waited for its ground.
+    pub(super) clear_s: f64,
     /// Something moved since the deck was arranged.
     pub(super) moved: bool,
     pub(super) asset: Option<Asset>,
@@ -285,7 +285,7 @@ impl Ships {
             held: Vec::new(),
             glows: Vec::new(),
             lamps: true,
-            on_land: true,
+            clear_s: 0.0,
             moved: false,
             asset,
             building: None,

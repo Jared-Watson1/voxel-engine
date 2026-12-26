@@ -6,6 +6,7 @@ use glam::{DVec2, DVec3};
 use rapier3d_f64::na::RealField;
 use vx_core::Pose;
 
+use crate::computer::Climbs;
 use crate::forces::Weight;
 use crate::ground::{Patches, sin_cos};
 use crate::{ShipBox, ShipDesc, ShipState, Surroundings};
@@ -33,17 +34,58 @@ const CLIMB_ACCEL_M_S2: f64 = 3.0;
 const CLIMB_DELAY_S: f64 = 0.7;
 /// Share of the greatest level acceleration that braking before a slope counts on.
 const BRAKE_SHARE: f64 = 0.7;
+/// Time ahead in which the sink of a ship heeds higher ground.
+const SOON_S: f64 = 20.0;
+/// Weight that the calm law counts on at least, also far up where a ship weighs next to nothing.
+const LEAST_WEIGHT_M_S2: f64 = 1.0;
 
 /// The parts of a ship's state that the computer reads.
 pub(crate) struct Senses<'a> {
     pub desc: &'a ShipDesc,
     pub state: &'a ShipState,
     pub weight: &'a Weight,
-    /// Share of its thrust that each thruster still gives.
+    /// Share of its thrust that each thruster can give now.
     pub limits: &'a [f64],
+    /// What the main thrusters push along the ship's up without turning it, for the fast law.
+    pub balanced_n: f64,
     pub ground: &'a Patches,
     pub around: &'a dyn Surroundings,
     pub dt_s: f64,
+}
+
+impl Senses<'_> {
+    /// The ship can turn without its engines.
+    pub fn has_jets(&self) -> bool {
+        self.desc.thrusters.iter().any(|t| !t.main)
+    }
+
+    /// What the main thrusters can give together, less what is broken and, with an empty tank,
+    /// what that takes.
+    pub fn thrust_n(&self) -> f64 {
+        (self.desc.thrusters.iter().zip(self.limits))
+            .filter(|(t, _)| t.main)
+            .map(|(t, limit)| t.max_n * limit)
+            .sum()
+    }
+
+    /// Which way is up, and the weight of a kilogram along it. Round a planet up is away from its
+    /// middle: gravity as a flying ship feels it leans with the speed and ends in an orbit. `None`
+    /// where nothing pulls.
+    pub fn up(&self) -> Option<(DVec3, f64)> {
+        let centre = self.weight.centre_out_m();
+        let gravity = (self.around).gravity_m_s2(centre, self.state.velocity_m_s);
+        if self.around.globe().is_some() {
+            let up = centre.try_normalize()?;
+            return Some((up, (-gravity.dot(up)).max(LEAST_WEIGHT_M_S2)));
+        }
+        let g = gravity.length();
+        (g > 0.0 && g.is_finite()).then(|| (-gravity / g, g))
+    }
+
+    /// The tank is empty and what thrust that leaves does not carry the ship (D97).
+    pub fn is_falling_dry(&self, gravity: f64) -> bool {
+        self.state.fuel_kg <= 0.0 && self.thrust_n() <= self.weight.mass_kg * gravity
+    }
 }
 
 /// A point of the way ahead: the place at the ship's height and the ground's height under it.
@@ -123,13 +165,9 @@ fn reach<'a>(boxes: impl Iterator<Item = &'a ShipBox>, from_m: DVec3, way: DVec3
 /// Height of the lowest part of a ship over what is under it, as the flight computer sees it.
 /// Endless without gravity, where nothing is under it.
 pub(crate) fn height_m(senses: &Senses) -> f64 {
-    let centre = senses.weight.centre_out_m();
-    let gravity = (senses.around).gravity_m_s2(centre, senses.state.velocity_m_s);
-    let g = gravity.length();
-    if !(g > 0.0 && g.is_finite()) {
+    let Some((up, g)) = senses.up() else {
         return f64::INFINITY;
-    }
-    let up = -gravity / g;
+    };
     View::new(senses, up, g, heading(&senses.state.pose, up)).height_m
 }
 
@@ -231,23 +269,72 @@ pub(crate) struct Course {
     pub delay_s: f64,
 }
 
-/// Time to gain `rise_m` from a climb of `climb_m_s` on, up to `most_m_s`. A ship that still sinks
-/// needs it also for ground under it, and none when it stops sinking above that.
-fn climb_time(rise_m: f64, climb_m_s: f64, most_m_s: f64) -> f64 {
-    let a = CLIMB_ACCEL_M_S2;
-    let from = climb_m_s.min(most_m_s);
-    let rise_m = rise_m - from.min(0.0) * CLIMB_DELAY_S;
-    if rise_m <= from.min(0.0) * from / (-2.0 * a) {
-        return 0.0;
+/// What a ship can do about the ground ahead, and how far it keeps from that.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Means {
+    pub climb_m_s: f64,
+    /// Acceleration of a climb and the time until it begins.
+    pub climb_accel_m_s2: f64,
+    pub climb_delay_s: f64,
+    pub brake_m_s2: f64,
+    /// Clearance wanted over the ground, and the share of it that has to be there before the hull
+    /// arrives.
+    pub room_m: f64,
+    pub least_clear: f64,
+    /// Distance the hull keeps from ground too high to fly over.
+    pub hold_off_m: f64,
+    /// How much a round planet falls away, per metre of distance squared.
+    pub bend_per_m: f64,
+}
+
+impl Means {
+    /// Those of the calm law for a level flight at `speed_m_s`.
+    fn calm(senses: &Senses, view: &View, climbs: &Climbs, speed_m_s: f64) -> Self {
+        let handling = &senses.desc.handling;
+        let rises = climbs.rise();
+        Self {
+            climb_m_s: climbs.up_m_s,
+            climb_accel_m_s2: if rises {
+                CLIMB_ACCEL_M_S2.max(climbs.accel_m_s2)
+            } else {
+                CLIMB_ACCEL_M_S2
+            },
+            climb_delay_s: CLIMB_DELAY_S,
+            brake_m_s2: BRAKE_SHARE * handling.accel_m_s2,
+            room_m: 3.0 + 0.25 * speed_m_s,
+            least_clear: LEAST_CLEAR,
+            hold_off_m: HOLD_OFF_M,
+            bend_per_m: if rises { bend_per_m(senses, view) } else { 0.0 },
+        }
     }
-    let until = (most_m_s - from) / a;
-    let gained = (from + 0.5 * a * until) * until;
-    let climbing = if gained >= rise_m {
-        ((from * from + 2.0 * a * rise_m).max(0.0).sqrt() - from) / a
+
+    /// Time to gain `rise_m` from a climb of `climb_m_s` on, up to `most_m_s`. A ship that still
+    /// sinks needs it also for ground under it, and none when it stops sinking above that.
+    fn climb_time(&self, rise_m: f64, climb_m_s: f64, most_m_s: f64) -> f64 {
+        let (a, delay_s) = (self.climb_accel_m_s2, self.climb_delay_s);
+        let from = climb_m_s.min(most_m_s);
+        let rise_m = rise_m - from.min(0.0) * delay_s;
+        if rise_m <= from.min(0.0) * from / (-2.0 * a) {
+            return 0.0;
+        }
+        let until = (most_m_s - from) / a;
+        let gained = (from + 0.5 * a * until) * until;
+        let climbing = if gained >= rise_m {
+            ((from * from + 2.0 * a * rise_m).max(0.0).sqrt() - from) / a
+        } else {
+            until + (rise_m - gained) / most_m_s
+        };
+        climbing + delay_s
+    }
+}
+
+/// Half the curvature of the planet under a ship, 0 without one.
+pub(crate) fn bend_per_m(senses: &Senses, view: &View) -> f64 {
+    if senses.around.globe().is_some() {
+        0.5 / view.keel_m.length().max(1.0)
     } else {
-        until + (rise_m - gained) / most_m_s
-    };
-    climbing + CLIMB_DELAY_S
+        0.0
+    }
 }
 
 /// A way with a steady turn: a circle that starts in the direction of flight, or a line.
@@ -296,10 +383,19 @@ impl Way {
 
 /// What one way asks for.
 #[derive(Debug, Clone, Copy)]
-struct Asks {
-    climb_m_s: f64,
-    speed_m_s: f64,
+pub(crate) struct Asks {
+    pub climb_m_s: f64,
+    pub speed_m_s: f64,
+    /// Height of the keel over the highest ground that the ship comes to in [`SOON_S`].
+    pub over_m: f64,
 }
+
+/// What an empty sky asks for.
+pub(crate) const NOTHING_ASKED: Asks = Asks {
+    climb_m_s: f64::NEG_INFINITY,
+    speed_m_s: f64::INFINITY,
+    over_m: f64::INFINITY,
+};
 
 /// The ground ahead, measured point by point.
 #[derive(Debug, Clone)]
@@ -329,11 +425,50 @@ struct Flown<'a> {
     arriving: f64,
     front_m: f64,
     side_m: f64,
-    climb_most_m_s: f64,
-    brake_m_s2: f64,
+    means: Means,
 }
 
-impl Flown<'_> {
+impl<'a> Flown<'a> {
+    /// `means` go with the speed over the ground. `None` for a ship that goes nowhere.
+    fn new(
+        senses: &Senses,
+        view: &'a View,
+        course: &'a Course,
+        means: impl FnOnce(f64) -> Means,
+    ) -> Option<Self> {
+        // A slow ship looks where its pilot wants to go: beside a wall it goes on seeing it.
+        let wish = course.wanted_m_s.normalize_or_zero();
+        let heading = view.pace + wish;
+        if heading.length() < 0.3 {
+            return None;
+        }
+        let heading = heading.normalize();
+        let speed = view.pace.dot(heading).max(0.0);
+        let along = view.starboard * heading.x + view.bow * heading.y;
+        let aside = along.cross(view.up);
+        let hull = |direction: DVec3| {
+            let direction = senses.state.pose.dir_in(direction);
+            let boxes = senses.desc.hull.iter().chain(&senses.desc.floats);
+            reach(boxes, senses.weight.centre_m, direction)
+        };
+        Some(Self {
+            view,
+            course,
+            along,
+            aside,
+            speed,
+            // A ship held back by a wall goes on climbing for the speed it would have.
+            arriving: if course.climb_m_s < 0.0 {
+                speed
+            } else {
+                speed.max(course.wanted_m_s.dot(heading))
+            },
+            front_m: hull(along),
+            side_m: hull(aside).max(hull(-aside)),
+            means: means(speed),
+        })
+    }
+
     /// Height that the ship loses in `time_s` with the keys as they are.
     fn sinks_m(&self, time_s: f64) -> f64 {
         let sink = -self.view.climb.min(self.course.climb_m_s);
@@ -345,37 +480,39 @@ impl Flown<'_> {
     fn ask(&self, looks: &[Option<Look>], way: Way) -> Asks {
         let view = self.view;
         let sinking = self.course.climb_m_s < 0.0;
-        let room = view.told_m.min(3.0 + 0.25 * self.speed);
-        let mut asks = Asks {
-            climb_m_s: f64::NEG_INFINITY,
-            speed_m_s: f64::INFINITY,
-        };
+        let means = &self.means;
+        let room = view.told_m.min(means.room_m);
+        let mut asks = NOTHING_ASKED;
         for look in looks.iter().flatten() {
             let to = look.at_m - view.keel_m;
-            let ground = to.dot(view.up) - look.clear_m;
+            let at = DVec2::new(to.dot(self.along), to.dot(self.aside));
+            let ground = to.dot(view.up) - look.clear_m + means.bend_per_m * at.length_squared();
+            let step = ground + view.told_m;
             // Ground no higher than that under the ship is in nobody's way, and none that a
             // landing ship steps over.
-            let step = ground + view.told_m;
             if step <= if sinking { LOW_STEP_M } else { 0.0 } {
                 continue;
             }
-            let at = DVec2::new(to.dot(self.along), to.dot(self.aside));
             let Some((distance, off)) = way.passes(at) else {
                 continue;
             };
             if off > self.side_m + 2.0 + 0.15 * distance {
                 continue;
             }
+            if distance - self.front_m < SOON_S * self.speed {
+                asks.over_m = asks.over_m.min(-ground);
+            }
             // A ship on its way down needs no more room over a low step than the step is high.
             let room = if sinking { room.min(step) } else { room };
             let rise = ground + room;
-            let needed = ground + LEAST_CLEAR * room;
-            let gap =
-                |needed: f64| (distance - self.front_m - needed.clamp(0.0, HOLD_OFF_M)).max(0.0);
+            let needed = ground + means.least_clear * room;
+            let gap = |needed: f64| {
+                (distance - self.front_m - needed.clamp(0.0, means.hold_off_m)).max(0.0)
+            };
             let time = |gap: f64| (gap - 0.5 * self.arriving).max(5.0) / self.arriving.max(0.1);
             let stop = |gap: f64| {
                 let gap = (gap - self.course.delay_s * self.speed).max(0.0);
-                (2.0 * self.brake_m_s2 * gap).sqrt()
+                (2.0 * means.brake_m_s2 * gap).sqrt()
             };
             if sinking {
                 // The key down is a wish to land: before higher ground the ship stops in good
@@ -387,17 +524,17 @@ impl Flown<'_> {
                 }
                 if self.speed > 1.15 * stop + 0.5 {
                     let least = rise / time(gap(needed));
-                    asks.climb_m_s = asks.climb_m_s.max(least.min(self.climb_most_m_s));
+                    asks.climb_m_s = asks.climb_m_s.max(least.min(means.climb_m_s));
                 }
                 continue;
             }
             let gap = gap(needed);
             if rise > 0.0 && self.arriving > 0.1 {
                 let least = rise / time(gap);
-                asks.climb_m_s = asks.climb_m_s.max(least.min(self.climb_most_m_s));
+                asks.climb_m_s = asks.climb_m_s.max(least.min(means.climb_m_s));
             }
             if needed > 0.0 || view.climb < 0.0 {
-                let climbs = climb_time(needed, view.climb, 0.9 * self.climb_most_m_s);
+                let climbs = means.climb_time(needed, view.climb, 0.9 * means.climb_m_s);
                 if climbs > 0.0 {
                     asks.speed_m_s = asks.speed_m_s.min((gap / climbs).max(stop(gap)));
                 }
@@ -412,46 +549,24 @@ impl Lookout {
     ///
     /// The ways looked at are those the ship can take from here: straight on, on in the turn it is
     /// in, into the turn that is asked for, and what lies between.
-    pub fn ahead(&mut self, senses: &Senses, view: &View, course: &Course) -> Ahead {
-        let handling = &senses.desc.handling;
+    pub fn ahead(
+        &mut self,
+        senses: &Senses,
+        view: &View,
+        course: &Course,
+        climbs: &Climbs,
+    ) -> Ahead {
         let wanted = course.wanted_turn_rad_s;
-        // A slow ship looks where its pilot wants to go: beside a wall it goes on seeing it.
-        let wish = course.wanted_m_s.normalize_or_zero();
-        let heading = view.pace + wish;
-        if heading.length() < 0.3 {
+        let means = |speed: f64| Means::calm(senses, view, climbs, speed);
+        let Some(flown) = Flown::new(senses, view, course, means) else {
             return Ahead {
                 climb_m_s: f64::NEG_INFINITY,
                 speed_m_s: f64::INFINITY,
                 must_m_s: f64::INFINITY,
                 turn_rad_s: wanted,
             };
-        }
-        let heading = heading.normalize();
-        let speed = view.pace.dot(heading).max(0.0);
-        let along = view.starboard * heading.x + view.bow * heading.y;
-        let aside = along.cross(view.up);
-        let hull = |direction: DVec3| {
-            let direction = senses.state.pose.dir_in(direction);
-            let boxes = senses.desc.hull.iter().chain(&senses.desc.floats);
-            reach(boxes, senses.weight.centre_m, direction)
         };
-        let flown = Flown {
-            view,
-            course,
-            along,
-            aside,
-            speed,
-            // A ship held back by a wall goes on climbing for the speed it would have.
-            arriving: if course.climb_m_s < 0.0 {
-                speed
-            } else {
-                speed.max(course.wanted_m_s.dot(heading))
-            },
-            front_m: hull(along),
-            side_m: hull(aside).max(hull(-aside)),
-            climb_most_m_s: handling.climb_m_s,
-            brake_m_s2: BRAKE_SHARE * handling.accel_m_s2,
-        };
+        let speed = flown.speed;
         let least = wanted.min(course.turn_rad_s).min(0.0);
         let most = wanted.max(course.turn_rad_s).max(0.0);
         let turns = most - least > 1.0e-3;
@@ -508,11 +623,31 @@ impl Lookout {
         }
     }
 
+    /// The climb and the speed that clear what is on the one way of `course`, by the `means` of
+    /// the fast law. Measures one more point of it if it `looks`.
+    pub fn over(
+        &mut self,
+        senses: &Senses,
+        view: &View,
+        course: &Course,
+        means: Means,
+        looks: bool,
+    ) -> Asks {
+        let Some(flown) = Flown::new(senses, view, course, |_| means) else {
+            return NOTHING_ASKED;
+        };
+        let turn = course.turn_rad_s;
+        if looks {
+            self.look(senses, &flown, course.delay_s, (turn, turn));
+        }
+        flown.ask(&self.looks, Way::new(turn, flown.speed))
+    }
+
     /// Measures one point on one of the ways from the `turns.0` to the `turns.1`.
     fn look(&mut self, senses: &Senses, flown: &Flown, delay_s: f64, turns: (f64, f64)) {
         let speed = flown.speed;
-        let braking_m = speed * speed / (2.0 * flown.brake_m_s2) + delay_s * speed;
-        let far = flown.front_m + HOLD_OFF_M + braking_m + speed + 30.0;
+        let braking_m = speed * speed / (2.0 * flown.means.brake_m_s2) + delay_s * speed;
+        let far = flown.front_m + flown.means.hold_off_m + braking_m + speed + 30.0;
         // Spread evenly however long the row is, closer near the ship, and as wide as the hull.
         self.count = self.count.wrapping_add(1);
         let count = f64::from(self.count);

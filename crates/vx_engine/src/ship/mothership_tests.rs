@@ -2,13 +2,13 @@
 
 use std::path::Path;
 
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use vx_core::{Budgets, Pose, WorldPos};
 use vx_physics::ShipBox;
 
 use super::build::{BuiltShip, build};
 use super::check::inspect;
-use super::dock::docked_at;
+use super::dock::{Docking, docked_at};
 use super::load;
 use super::model::ShipModel;
 use super::trial::{Meshes, Trial, jobs, standing, wait};
@@ -119,7 +119,7 @@ fn a_walker_goes_through_the_collar_into_the_docked_hauler_and_back() {
 }
 
 #[test]
-fn the_shut_hatch_stops_the_walker_at_either_end() {
+fn the_shut_hatch_stops_the_walker_in_the_collar() {
     let mut t = trial(at(50.0, 70.0));
     t.face(DVec3::X);
     let input = MoveInput {
@@ -146,26 +146,92 @@ fn the_docked_hauler_lies_as_drawn() {
     assert!(at.dir_out(DVec3::NEG_Z).distance(DVec3::Z) < 1e-12);
 }
 
-/// How deep two boxes lie in each other, negative for a gap.
-fn overlap(a: &ShipBox, b: &ShipBox) -> f64 {
-    (a.half_m + b.half_m - (a.centre_m - b.centre_m).abs()).min_element()
+/// Lower bound of the distance between the box `a`, turned and then moved, and `b`: the widest gap
+/// along a face normal of either or an edge of both.
+fn gap_m(a: &ShipBox, turn: DQuat, shift: DVec3, b: &ShipBox) -> f64 {
+    let own = DVec3::AXES.map(|axis| turn * axis);
+    let edges = own
+        .into_iter()
+        .flat_map(|u| DVec3::AXES.map(|v| u.cross(v).normalize_or_zero()));
+    let way = turn * a.centre_m + shift - b.centre_m;
+    own.into_iter()
+        .chain(DVec3::AXES)
+        .chain(edges)
+        .map(|n| {
+            let reach = own[0].dot(n).abs() * a.half_m.x
+                + own[1].dot(n).abs() * a.half_m.y
+                + own[2].dot(n).abs() * a.half_m.z;
+            way.dot(n).abs() - reach - b.half_m.dot(n.abs())
+        })
+        .fold(f64::NEG_INFINITY, f64::max)
 }
 
+/// A hauler is caught up to 0.5 m and 2 degrees off its docked place (D99): it must not touch the
+/// main ship before.
 #[test]
-fn the_coarse_hulls_leave_room_for_the_docked_hauler() {
+fn the_coarse_hulls_leave_room_for_a_hauler_that_arrives_off_its_place() {
     let (hauler, main) = (asset("hauler"), asset("mothership"));
-    let at = docked_at(&hauler.docks[0], &main.docks[0]);
-    for own in &hauler.physics.hull {
-        // Half a turn: a box stays a box.
-        let there = ShipBox {
-            centre_m: at.point_out(own.centre_m),
-            half_m: at.dir_out(own.half_m).abs(),
-        };
-        for hull in &main.physics.hull {
-            let deep = overlap(&there, hull);
-            assert!(deep < 0.0, "{there:?} in {hull:?} by {deep} m");
+    let (own, other) = (hauler.docks[0], main.docks[0]);
+    let docked_turn = docked_at(&own, &other).orientation;
+    let mut least = (f64::INFINITY, String::new());
+    for i in 0..27 {
+        let axis = DVec3::new(f64::from(i % 3), f64::from(i / 3 % 3), f64::from(i / 9)) - 1.0;
+        let off = DQuat::from_scaled_axis(axis.normalize_or_zero() * 2f64.to_radians());
+        // It turns about its dock.
+        let turn = off * docked_turn;
+        let shift = other.centre_m - turn * own.centre_m;
+        for a in &hauler.physics.hull {
+            for b in &main.physics.hull {
+                let gap = gap_m(a, turn, shift, b);
+                if gap < least.0 {
+                    least = (gap, format!("{a:?} and {b:?}, turned about {axis}"));
+                }
+            }
         }
     }
+    println!("least gap {:.3} m: {}", least.0, least.1);
+    assert!(least.0 >= 0.5, "{} m between {}", least.0, least.1);
+}
+
+/// The pilot leaves the main ship, and the hulls keep their distance on the way.
+#[test]
+fn the_hauler_undocks_from_the_main_ship() {
+    let mut t = trial(at(0.0, 70.0));
+    let hauler = t.ships.ships[1].id;
+    for ship in [t.id, hauler] {
+        t.ships.set_door(ship, 0, true);
+    }
+    t.steps(300, MoveInput::default());
+    walk(&mut t, 86.0, 70.0);
+    t.view.sit(&t.ships, hauler, 0);
+    t.steps(100, MoveInput::default());
+    assert_eq!(t.ships.undock(hauler), Ok(()));
+    let (own, main) = (
+        asset("hauler").physics.hull,
+        asset("mothership").physics.hull,
+    );
+    let mut least_m = f64::INFINITY;
+    let mut steps = 0;
+    while t.ships.docking(hauler).is_some() {
+        t.steps(1, MoveInput::default());
+        steps += 1;
+        assert!(steps < 2000, "never out");
+        if t.ships.docking(hauler) != Some(Docking::Leaving) || steps % 60 != 0 {
+            continue;
+        }
+        assert_eq!((t.ships.door(t.id, 0), t.ships.door(hauler, 0)), (0.0, 0.0));
+        let (outer, pose) = (t.pose(), t.ships.state(hauler).unwrap().pose);
+        let turn = outer.orientation.inverse() * pose.orientation;
+        let shift = outer.point_in(pose.position_m);
+        let gaps = own
+            .iter()
+            .flat_map(|a| main.iter().map(move |b| gap_m(a, turn, shift, b)));
+        let gap = gaps.fold(f64::INFINITY, f64::min);
+        least_m = least_m.min(gap);
+    }
+    println!("least gap on the way out {least_m:.3} m");
+    assert!((0.5..100.0).contains(&least_m), "{least_m}");
+    assert_eq!(t.view.seat(), Some((hauler, 0)));
 }
 
 /// Middle of every voxel of the shell, with its size.

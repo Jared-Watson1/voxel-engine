@@ -9,10 +9,10 @@ use glam::{DMat3, DQuat, DVec3};
 use vx_core::Pose;
 use vx_physics::{FlightMode, ShipBox, ShipId};
 
-use super::aboard::Deck;
+use super::aboard::{AT_THE_DOOR_M, Deck};
 use super::fleet::{Ship, Ships};
 use super::model::{Dock, ShipModel};
-use crate::control::player::{HEAD_ABOVE_FEET_M, Player, PlayerMode, smooth};
+use crate::control::player::{BODY_RADIUS_M, HEAD_ABOVE_FEET_M, Player, PlayerMode, smooth};
 
 /// A ship this near its docked place, this slow against it and turned from it by less than two
 /// degrees is drawn in.
@@ -20,6 +20,8 @@ const CAPTURE_M: f64 = 0.5;
 const CAPTURE_M_S: f64 = 0.2;
 /// Sine of half of two degrees.
 const CAPTURE_HALF_SIN: f64 = 0.017_452_406;
+/// Half of the fastest spin, two degrees a second, at which it is drawn in.
+const CAPTURE_HALF_SPIN_RAD_S: f64 = std::f64::consts::PI / 180.0;
 /// For a ship to be drawn in.
 const DRAWN_IN_S: f64 = 2.0;
 /// Speed at which a ship is pushed off, after a second of push, and how far until it is given back.
@@ -35,6 +37,11 @@ const PASSAGE_M: f64 = 1.0;
 /// floor in the gap between them, and the edges of both are rounded in their fields.
 const SILL_M: f64 = 0.3;
 const SILL_THICKNESS_M: f64 = 0.2;
+/// A ship is off the ground after this long without touching it: one that rocks on its hull or is
+/// put onto the ground of a new world keeps its door open.
+const OFF_THE_GROUND_S: f64 = 0.5;
+/// Between a shut door and somebody it has moved inwards.
+const CLEAR_OF_THE_DOOR_M: f64 = 0.05;
 /// How far inwards from a dock its collar is looked for, and in what steps and at what height.
 const COLLAR_WITHIN_M: f64 = 6.0;
 const COLLAR_STEP_M: f64 = 0.1;
@@ -75,6 +82,7 @@ impl Caught {
         self.off_m.length() < CAPTURE_M
             && self.velocity_m_s.length() < CAPTURE_M_S
             && self.turn.length() < CAPTURE_HALF_SIN
+            && self.turning.length() < CAPTURE_HALF_SPIN_RAD_S
     }
 
     /// What is left of the way after `for_s`: it starts with the motion the ship had and ends at
@@ -311,6 +319,29 @@ impl Ships {
         held.filter_map(joint).collect()
     }
 
+    /// Where feet at `feet_m` aboard go when the door of an empty dock was shut on them or before
+    /// them: inwards, clear of it. No door does so but one whose dock is suddenly empty.
+    pub(super) fn inwards(&self, id: ShipId, feet_m: DVec3) -> Option<DVec3> {
+        let ship = self.get(id)?;
+        let body = ship.body.as_ref()?;
+        body.model.docks.iter().enumerate().find_map(|(i, dock)| {
+            let door = body.model.doors.get(dock.door)?;
+            let is_shut = self.door(id, dock.door) == 0.0;
+            if !is_shut || self.links.iter().any(|l| l.takes(id, i)) {
+                return None;
+            }
+            let q = axes(dock).inverse() * (feet_m - dock.centre_m);
+            let middle = (door.way.centre_m - dock.centre_m).dot(dock.outward);
+            let inner = middle - door.way.half_m.dot(dock.outward.abs());
+            let reached = inner - BODY_RADIUS_M + AT_THE_DOOR_M;
+            let is_in = (reached..PASSAGE_M).contains(&q.x)
+                && (-PASSAGE_M..3.0 * PASSAGE_M).contains(&q.y)
+                && q.z.abs() < half_width_m(&body.model, dock)? + BODY_RADIUS_M;
+            let to = inner - BODY_RADIUS_M - CLEAR_OF_THE_DOOR_M;
+            is_in.then(|| feet_m + dock.outward * (to - q.x))
+        })
+    }
+
     /// Moves the ships at docks on by `dt_s`, after the flight, and catches those that have come
     /// close enough.
     pub(super) fn step_docks(&mut self, dt_s: f64, player: &Player) {
@@ -485,7 +516,7 @@ impl Ships {
     }
 
     /// Ends a link whose other half is not there any more. The doors at it are shut at once: there
-    /// is nothing behind them.
+    /// is nothing behind them. Whoever is in one is moved by [`Ships::inwards`].
     fn let_go(&mut self, link: &Link) {
         self.release(link.ship, DVec3::ZERO);
         for (id, dock) in [(link.ship, link.dock), (link.other, link.other_dock)] {
@@ -535,21 +566,16 @@ impl Ship {
         }
         let link = of_door.find_map(|(i, _)| links.iter().find(|l| l.takes(self.id, i)));
         DoorUse {
-            may_open: link.map_or(self.is_down(), |l| l.is_held() && !l.leaves),
+            may_open: link.map_or(self.is_down(door), |l| l.is_held() && !l.leaves),
             docked: link.is_some(),
         }
     }
 
-    /// On the ground or on water, or not yet known.
-    fn is_down(&self) -> bool {
-        if self.only_stands() {
-            return self.on_land;
-        }
-        let state = &self.state;
-        state.waits_for_ground
-            || state.hull_on_ground
-            || state.afloat > 0.0
-            || state.legs.iter().any(|leg| leg.on_ground)
+    /// Whether a door that no ship is docked to may be open: on the ground. One that is open stays
+    /// so over a short loss of it.
+    fn is_down(&self, door: usize) -> bool {
+        let is_open = self.doors.get(door).is_some_and(|d| d.share > 0.0);
+        self.clear_s == 0.0 || (is_open && self.clear_s < OFF_THE_GROUND_S)
     }
 }
 
