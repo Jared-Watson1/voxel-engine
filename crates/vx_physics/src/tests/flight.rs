@@ -108,6 +108,7 @@ fn thrust_equal_to_the_weight_holds_the_height() {
         let weight_n = physics.ship(id).unwrap().mass_kg * G;
         let controls = physics.controls_mut(id).unwrap();
         controls.engines = true;
+        controls.computer = false;
         controls.up = weight_n / 600_000.0;
         run(&mut physics, &site, 3.0);
         physics.place(id, site.above(50.0), DVec3::ZERO);
@@ -128,6 +129,7 @@ fn thrust_follows_its_response_and_its_limit() {
     physics.limit_thruster(id, 1, 0.25);
     let controls = physics.controls_mut(id).unwrap();
     controls.engines = true;
+    controls.computer = false;
     controls.up = 1.0;
     run(&mut physics, &site, 0.2);
     let thrust = physics.ship(id).unwrap().thrusters[0].thrust;
@@ -185,6 +187,7 @@ fn main_thrusters_burn_the_fuel_and_stop_without_it() {
     assert_eq!((state.fuel_kg, state.mass_kg), (4000.0, 34_000.0));
     let controls = physics.controls_mut(id).unwrap();
     controls.engines = true;
+    controls.computer = false;
     controls.up = 1.0;
     // 600 kN burn 60 kg/s; the thrust that is missing at first is that of one response time.
     run(&mut physics, &site, 10.0);

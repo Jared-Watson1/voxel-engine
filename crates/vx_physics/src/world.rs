@@ -9,6 +9,7 @@ use rapier3d_f64::math;
 use rapier3d_f64::pipeline::PhysicsWorld;
 use vx_core::Pose;
 
+use crate::computer::{Answer, Computer, LEGS_IN_M_S, Senses};
 use crate::forces::{self, Load, Moment, ThrusterTarget, Weight};
 use crate::ground::{Bounds, Ground, Patches, from_lib, pose_to_lib, rotation_from_lib, to_lib};
 use crate::legs::{self, Anchor};
@@ -48,6 +49,7 @@ struct Ship {
     /// Share of its thrust that each thruster still gives.
     limits: Vec<f64>,
     targets: Vec<ThrusterTarget>,
+    computer: Computer,
     anchors: Vec<Anchor>,
     still_s: f64,
     /// Seconds since the ship last touched ground or water, endless if it did not since it was
@@ -64,6 +66,9 @@ struct Before {
     gravity_m_s2: DVec3,
     /// Out of the ground or water that carries the ship.
     out_of: Option<DVec3>,
+    spin_rad_s: DVec3,
+    /// What the thrusters give in the step.
+    thrust: Load,
 }
 
 /// All ships and the ground under them.
@@ -159,6 +164,7 @@ impl Physics {
             weight,
             limits: vec![1.0; desc.thrusters.len()],
             targets: vec![ThrusterTarget::default(); desc.thrusters.len()],
+            computer: Computer::default(),
             anchors: vec![None; desc.legs.len()],
             still_s: 0.0,
             clear_s: None,
@@ -209,6 +215,7 @@ impl Physics {
         ship.weight.turn_to(&pose);
         ship.anchors.fill(None);
         ship.clear_s = None;
+        ship.computer.reset();
         ship.state.hull_on_ground = false;
         ship.state.afloat = 0.0;
         for leg in &mut ship.state.legs {
@@ -490,7 +497,7 @@ impl Ship {
             self.seen = self.controls;
             self.still_s = 0.0;
         }
-        self.run_thrusters(lib, dt_s);
+        self.run_thrusters(lib, ground, around, dt_s);
         let pose = self.state.pose;
         self.weight.turn_to(&pose);
         let now = Moment {
@@ -507,10 +514,7 @@ impl Ship {
         } else {
             DVec3::ZERO
         };
-        let mut load = Load {
-            force_n: gravity * self.weight.mass_kg,
-            torque_n_m: DVec3::ZERO,
-        };
+        let mut load = Load::default();
         for (thruster, state) in self.desc.thrusters.iter().zip(&self.state.thrusters) {
             if state.thrust > 0.0 {
                 load.push(
@@ -520,8 +524,11 @@ impl Ship {
                 );
             }
         }
+        let thrust = load;
+        load.force_n += gravity * self.weight.mass_kg;
+        let down = self.legs_go_down();
         for (leg, state) in self.desc.legs.iter().zip(&mut self.state.legs) {
-            legs::deploy(leg, state, self.controls.gear_down, dt_s);
+            legs::deploy(leg, state, down, dt_s);
         }
         let under = legs::push_ship(
             &self.desc.legs,
@@ -550,22 +557,35 @@ impl Ship {
             velocity_m_s: now.velocity_m_s,
             gravity_m_s2: gravity,
             out_of: under.or(on_water),
+            spin_rad_s: now.spin_rad_s,
+            thrust,
         }
     }
 
     /// Moves thrust and swing towards their targets, burns fuel and refills on the ground.
-    fn run_thrusters(&mut self, lib: &mut PhysicsWorld, dt_s: f64) {
-        let engines = self.controls.engines;
-        self.state.mode = if engines {
-            FlightMode::Manual
+    fn run_thrusters(
+        &mut self,
+        lib: &mut PhysicsWorld,
+        ground: &Patches,
+        around: &dyn Surroundings,
+        dt_s: f64,
+    ) {
+        self.state.mode = if self.controls.engines {
+            let senses = Senses {
+                desc: &self.desc,
+                state: &self.state,
+                weight: &self.weight,
+                limits: &self.limits,
+                ground,
+                around,
+                dt_s,
+            };
+            (self.computer).steer(&self.controls, &senses, &mut self.targets)
         } else {
+            self.computer.reset();
+            self.targets.fill(ThrusterTarget::default());
             FlightMode::Off
         };
-        if engines {
-            forces::steer(&self.desc, &self.controls, &self.limits, &mut self.targets);
-        } else {
-            self.targets.fill(ThrusterTarget::default());
-        }
         let has_fuel = self.state.fuel_kg > 0.0;
         let mut main_n = 0.0;
         for (i, thruster) in self.desc.thrusters.iter().enumerate() {
@@ -589,6 +609,11 @@ impl Ship {
             self.state.fuel_kg = fuel;
             self.weigh(lib);
         }
+    }
+
+    /// The lever, but fast air keeps the legs in.
+    fn legs_go_down(&self) -> bool {
+        self.controls.gear_down && self.state.velocity_m_s.length() < LEGS_IN_M_S
     }
 
     fn refills(&self) -> bool {
@@ -640,6 +665,15 @@ impl Ship {
                 }
             }
         }
+        let mass = self.weight.mass_kg;
+        let answer = Answer {
+            thrust_m_s2: before.thrust.force_n / mass,
+            thrust_rad_s2: self.weight.spin_from(before.thrust.torque_n_m),
+            ship_m_s2: felt,
+            ship_rad_s2: (self.state.spin_rad_s - before.spin_rad_s) / dt_s,
+        };
+        let contact = self.stands() || self.state.afloat > 0.0;
+        self.computer.learn(&answer, contact, dt_s);
         let on_hull = self
             .state
             .hull_on_ground
@@ -674,7 +708,7 @@ impl Ship {
             && state
                 .legs
                 .iter()
-                .all(|l| l.out == f64::from(u8::from(self.controls.gear_down)));
+                .all(|l| l.out == f64::from(u8::from(self.legs_go_down())));
         self.still_s = if still { self.still_s + dt_s } else { 0.0 };
         if self.still_s >= REST_S {
             self.water_seen = self.water_heights(around).collect();

@@ -1,6 +1,7 @@
 //! The physics against answers known from elsewhere, at the origin and on the surface of a
 //! 300 km planet, where down is not -Y.
 
+mod computer;
 mod flight;
 mod ground;
 mod rest;
@@ -27,6 +28,9 @@ pub struct Site {
     pub density: f64,
     /// Height of the water over the site's origin.
     pub water_m: Option<f64>,
+    /// Height of the ground by x and z that the ships are told, which may differ from the patches
+    /// laid.
+    pub told: fn(f64, f64) -> f64,
 }
 
 impl Site {
@@ -36,6 +40,7 @@ impl Site {
             gravity: G,
             density: 0.0,
             water_m: None,
+            told: |_, _| 0.0,
         }
     }
 
@@ -118,7 +123,8 @@ impl Surroundings for Site {
     }
 
     fn above_ground_m(&self, p_m: DVec3) -> f64 {
-        self.pose.point_in(p_m).y
+        let p = self.pose.point_in(p_m);
+        p.y - (self.told)(p.x, p.z)
     }
 }
 

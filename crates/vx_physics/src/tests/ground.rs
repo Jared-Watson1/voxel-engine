@@ -225,6 +225,7 @@ fn rough_scene(order: impl Iterator<Item = i32>) -> Vec<ShipState> {
     physics.place(b, start, site.pose.dir_out(DVec3::new(1.0, 0.0, -25.0)));
     let controls = physics.controls_mut(b).unwrap();
     controls.engines = true;
+    controls.computer = false;
     controls.up = 0.4;
     let mut states = Vec::new();
     for _ in 0..120 * 10 {
@@ -299,6 +300,7 @@ fn a_step_over_16_patches_is_quick() {
     site.lay(&mut physics, rough);
     let controls = physics.controls_mut(id).unwrap();
     controls.engines = true;
+    controls.computer = false;
     controls.up = 0.1;
     time(&mut physics, "on its legs");
     physics.controls_mut(id).unwrap().gear_down = false;
