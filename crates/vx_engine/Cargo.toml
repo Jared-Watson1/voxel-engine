@@ -18,7 +18,9 @@ png.workspace = true
 profiling.workspace = true
 puffin = { workspace = true, optional = true }
 puffin_http = { workspace = true, optional = true }
+ron.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 vx_core.workspace = true

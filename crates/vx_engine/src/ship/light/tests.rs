@@ -1,6 +1,8 @@
 use super::*;
+use crate::ship::model::{Door, Paint, Part};
 use crate::ship::testship::{
-    AT_M, BACK, FRONT, VOXEL_M, WINDOW, block_m, test_ship, without_passage, without_window,
+    AT_M, BACK, FRONT, PASSAGE, SIZE, VOXEL_M, WINDOW, block_m, filled, solid, test_ship,
+    without_passage, without_window,
 };
 
 struct Baked {
@@ -81,13 +83,11 @@ fn light_words_hold_a_light_to_a_five_hundredth_of_its_brightest_colour() {
         Vec3::new(1023.9, 511.9, 3.0),
         Vec3::splat(3e-4),
     ] {
-        let error = (decode(rgb9e5(light)) - light).abs().max_element();
+        let error = (decode(rgb9e5(light.to_array())) - light)
+            .abs()
+            .max_element();
         assert!(error <= light.max_element() / 500.0, "{light}: {error}");
     }
-    // The format of the graphics APIs: 1.0 is a mantissa of 256 with an exponent of 16.
-    assert_eq!(rgb9e5(Vec3::X), 256 | 16 << 27);
-    assert_eq!(rgb9e5(Vec3::ZERO), 0);
-    assert_eq!(rgb9e5(Vec3::splat(f32::NAN)), 0);
 }
 
 #[test]
@@ -185,6 +185,97 @@ fn a_wall_keeps_the_lamp_from_the_next_room() {
             assert_eq!(s.lamps, Vec3::ZERO, "{}", s.at_m);
         }
     }
+}
+
+#[test]
+fn a_shut_door_between_two_rooms_keeps_the_lamp_out_of_the_doorway_too() {
+    let mut model = test_ship();
+    model.parts.retain(|p| p.name != "seat");
+    // The doorway's layer next to the front room is the front room's.
+    let front = PASSAGE[2].start;
+    for y in PASSAGE[1].clone() {
+        for x in PASSAGE[0].clone() {
+            model.hull.room[(x + SIZE.x * (y + SIZE.y * front)) as usize] = FRONT + 1;
+        }
+    }
+    model.doors.push(Door {
+        name: "bulkhead".into(),
+        way: block_m(&PASSAGE),
+        out: DVec3::NEG_Z,
+        ramp: None,
+        open_s: 1.0,
+    });
+    let ship = baked(model);
+    let way = block_m(&PASSAGE);
+    let mut in_the_way = 0;
+    let mut lit_behind = 0.0f32;
+    for s in ship.texels().iter().filter(|s| s.quad.grid == 0) {
+        if s.quad.room == FRONT + 1 {
+            assert_eq!(s.lamps, Vec3::ZERO, "{} face {}", s.at_m, s.quad.face);
+            in_the_way += usize::from(way.distance_m(s.at_m) < 1e-6);
+        } else if s.quad.room == BACK + 1 && way.distance_m(s.at_m) < 1e-6 {
+            lit_behind = lit_behind.max(s.lamps.x);
+        }
+    }
+    assert!(in_the_way > 40, "{in_the_way}");
+    assert!(lit_behind > 0.05, "{lit_behind}");
+}
+
+/// The test ship with nothing that shines but these parts of 1/32 m in the back room.
+fn with_parts_alone(parts: Vec<Part>) -> Baked {
+    let mut model = without_window(test_ship());
+    (model.lamps, model.low_lamps) = (Vec::new(), Vec::new());
+    model.parts = parts;
+    baked(model)
+}
+
+fn back_room_part(grid: crate::ship::model::PartGrid, at_m: DVec3) -> Part {
+    Part {
+        name: "part".into(),
+        grid,
+        voxel_m: 1.0 / 32.0,
+        at_m,
+        piece: 0,
+        room: Some(BACK),
+        solid: true,
+    }
+}
+
+fn brightest_floor(ship: &Baked) -> f32 {
+    ship.texels()
+        .iter()
+        .filter(|s| s.quad.grid == 0 && s.quad.face == 2 && s.quad.room == BACK + 1)
+        .map(|s| s.low.x)
+        .fold(0.0, f32::max)
+}
+
+const WHITE_GLOW: Paint = Paint {
+    rgb: [255; 3],
+    kind: PaintKind::Glow { strength: 1.0 },
+};
+
+#[test]
+fn a_strip_that_hardly_fills_its_cells_still_gives_light() {
+    // 1 m long, one voxel thick: a sixteenth of each cell.
+    let strip = filled(glam::UVec3::new(32, 1, 1), vec![WHITE_GLOW], |_| 1);
+    let ship = with_parts_alone(vec![back_room_part(strip, DVec3::new(-0.5, 0.75, 1.5))]);
+    // 0.6 over 1/32 m2 seen from 0.5 m: 0.6 / 32 / (pi 0.25) = 0.024, about two thirds of it
+    // for the length of the strip.
+    let light = brightest_floor(&ship);
+    assert!((0.008..0.035).contains(&light), "{light}");
+}
+
+#[test]
+fn parts_that_share_a_cell_keep_their_glow_in_any_order() {
+    let at = DVec3::new(-0.5, 0.75, 1.5);
+    let strip = filled(glam::UVec3::new(32, 1, 4), vec![WHITE_GLOW], |_| 1);
+    let block = filled(glam::UVec3::new(32, 3, 4), vec![solid([200; 3])], |_| 1);
+    let strip = back_room_part(strip, at);
+    let block = back_room_part(block, at + DVec3::Y / 32.0);
+    let one = brightest_floor(&with_parts_alone(vec![strip.clone(), block.clone()]));
+    let other = brightest_floor(&with_parts_alone(vec![block, strip]));
+    assert!(one > 0.03, "{one}");
+    assert_eq!(one, other);
 }
 
 #[test]

@@ -43,12 +43,12 @@ Versions are the latest stable on crates.io when added (2026-10-26). All pure Ru
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | vx_core, vx_render, vx_worldgen | `Pod` uniform and vertex structs (engineering rule 9); the atlas cache file's raw channel arrays (M3) | M0 |
 | pollster | 1.0.1 | Apache-2.0 OR MIT | vx_render | resolves adapter, device and error scope futures on native | M0 |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 | vx_engine, vx_game | errors in the engine's app and in games | M0 |
-| thiserror | 2.0.21 | MIT OR Apache-2.0 | vx_core, vx_voxel, vx_universe, vx_render | errors in library crates | M0 |
+| thiserror | 2.0.21 | MIT OR Apache-2.0 | vx_core, vx_voxel, vx_universe, vx_render, vx_engine (ships) | errors in library crates | M0 |
 | tracing, tracing-subscriber | 0.1.44, 0.3.23 | MIT | vx_core, vx_worldgen, vx_render, vx_engine, vx_game (tracing), vx_engine (tracing-subscriber) | logs; the atlas cache's write failures (M3) | M0 |
 | profiling | 1.0.18 | MIT OR Apache-2.0 | vx_voxel, vx_worldgen, vx_render, vx_engine | profiler scopes, zero cost without the `profile` feature | M0 |
 | puffin, puffin_http | 0.20.0, 0.17.0 | MIT OR Apache-2.0 | vx_engine (`profile` feature, which the feature of vx_game turns on) | profiler backend and server; tracy-client was not used because it compiles C++ | M0 |
 | notify | 8.2.1 | CC0-1.0 | vx_core | file watching for shader and config hot reload (9.0 is a release candidate) | M0 |
-| serde, ron | 1.0.229, 0.12.2 | MIT OR Apache-2.0 | vx_core, vx_universe | `WorldConfig` and star system config files (D11) | M0 |
+| serde, ron | 1.0.229, 0.12.2 | MIT OR Apache-2.0 | vx_core, vx_universe, vx_engine (ron: ship sheets, D83) | `WorldConfig` and star system config files (D11) | M0 |
 | transvoxel-data | 0.2.1 | MIT | vx_voxel | Lengyel's Transvoxel cell tables for the vendored extraction in `vx_voxel::transvoxel` (D22, D26); the `transvoxel` 2.0.0 crate itself was removed in M2 (its extraction is vendored with attribution, MIT OR Apache-2.0); the vault still lists the license of Lengyel's original tables as unverified | M2 |
 | png | 0.18.1 | MIT OR Apache-2.0 | vx_engine, vx_tools | screenshot encoding on a worker thread; the atlas viewer's channel images (M3) | M0 |
 | rapier3d-f64 | =0.36.1 | Apache-2.0 | vx_physics | hull contacts and integration of the ships (D7, D82); default features off, `dim3`, `f64`, `std`, `enhanced-determinism`; pinned because every minor version changes its API; no `cc` or `cmake` in its tree; brings its own `glam` 0.33, converted inside `vx_physics` | M5 |
@@ -68,7 +68,7 @@ crates/vx_engine       the library a game builds on: window, loop, startup threa
 crates/vx_engine/examples/digger.rs   a second, small game on the engine
 crates/vx_game         this game: key bindings, brush, waypoints, landmarks, HUD, its flags and usage text
 crates/vx_tools        planet atlas viewer, chunk inspector, headless benchmarks
-assets/                   shaders (WGSL), config (RON), CC0 textures, data tables; no hand authored meshes
+assets/                   shaders (WGSL), config (RON), CC0 textures, data tables, voxel models from drawings (models/, D83); no hand authored meshes
 ```
 
 M2 state: `vx_core` (frames, `camera_relative`, reverse-Z `Projection`, `FixedStep`, `WorldConfig` with the LOD and render origin fields, `PlanetParams` with `TerrainParams` and `AtmosphereParams`, `FileWatcher`, the `JobSystem`, `Budgets` and `BudgetMonitor`, the 16 byte `PackedVertex` with the transition flag and `secondary_position_voxels`), `vx_voxel` (`ChunkKey` with levels, `Face`, the dense `Chunk`, `SampleBlock` and `transition_slab`, `ChunkStore`, `Brush`, the `LodTree`, `mesh_chunk_lod` through the vendored `transvoxel` module), `vx_worldgen` (`PlanetSampler` with its cube sphere height grid and tile cache, `material_textures`), `vx_universe` (`SimClock`, Kepler orbits, `RotationState`, `StarSystem` and `SystemConfig`), `vx_render` (device, persistent chunk table, compute culling with the horizon test and transition ranges, G-buffer terrain, Hillaire LUTs, deferred lighting, tonemap, GPU pass timings, egui, hot reload of every shader, frame capture), `vx_engine` (the planet `World` driven by the octree, render origin, brushes and picking, the indexed edit log and edit batches in `edits`, the radial `FlyCamera`, the kinematic `Player` on the signed distance field, the `Sky` clock, `geometry` for compass and bearings, scripted surface loop, descent and walk test, overlay, automation flags), `vx_game` (the waypoints, the `hud`) and `vx_tools` (`bench-chunk` on the planet) have code. `vx_physics` was an empty stub until M5. `vx_render` depends on `vx_core` only; `vx_worldgen` depends on `vx_voxel`; `vx_universe` on `vx_core`.
@@ -147,12 +147,15 @@ cargo run --release -p vx_game -- --no-vegetation --walk-test   without plants a
 cargo run --release -p vx_game -- --walk --no-overlay --latitude -36.7498 --longitude 15.8557 --heading 68 --screenshot valley.png   a chosen viewpoint (--pitch applies with --altitude too)
 cargo run --release -p vx_game -- --altitude 0.12 --pitch -15 --no-overlay --no-hud --latitude 34.1277 --longitude 84.7024 --heading 180 --screenshot valley-air.png   the meandering river from the air (M4.5); --altitude 3 --pitch -18 for the range behind it
 cargo run --release -p vx_tools -- bench-chunk --level 3        generate, transition slabs and mesh per surface chunk, cold and warm cache (also --atlas-cells, --placeholder, --radius-km 10)
+tools/asset new <name> --files a.js,b.js --make "<expression>"   a designer's drawing becomes an asset in assets/models (D83); also build, check, show --watch, parts, list
+tools/dev cargo run --profile fast --bin vx_tools -- model hauler   what tools/asset check runs: faces, memory, light, rooms and warnings of an asset
 tools/dev check                                                 lint and quick tests of what changed (iterating)
 tools/dev gate                                                  every check, remembered for the exact files
 tools/dev slot claim <branch>                                   a warm worktree for an agent (also slot release, slot list)
 tools/dev bench walk -- --walk-test                             a GPU measurement on a quiet machine at 1080p
 tools/dev times                                                 rewrite the list of slow tests that check leaves out
 python3 -m unittest tools/test_dev.py                           the tests of tools/dev
+python3 -m unittest tools/test_asset.py                         the tests of tools/asset (needs node)
 ```
 
 Controls: a left click captures the mouse (Esc releases it; Esc quits when it is free), or hold the right mouse button to look. V switches walk and fly. Walk: WASD, Space jumps, Shift sprints. Fly: WASD, Space or E up and Q or C down (away from and towards the planet), Shift boost (x4), Control precision (/4), scroll to scale the cruise speed, which follows the altitude sublinearly (D47). Left click digs or places, B switches, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab cycles the active one, Backspace removes it. H toggles the HUD, F3 the debug overlay (off by default in interactive runs). , and . slow or speed up time (the slowest step pauses), - and = change the exposure, F12 screenshot.

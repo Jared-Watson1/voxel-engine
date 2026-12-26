@@ -95,6 +95,13 @@ pub(crate) fn is_glass(grid: &PartGrid, cell: u8) -> bool {
 impl Faces {
     pub fn new(model: &ShipModel) -> Result<Self, ShipError> {
         profiling::scope!("ship mesh");
+        let mut quads = Self::merged(model);
+        let light_map = pack(&mut quads)?;
+        Ok(Self { quads, light_map })
+    }
+
+    /// The faces, not yet placed on the light map.
+    pub fn merged(model: &ShipModel) -> Vec<Quad> {
         let mut quads = Vec::new();
         let hull = &model.hull;
         let texels = |cells: [u32; 2]| cells.map(|c| c + 1);
@@ -122,8 +129,7 @@ impl Faces {
         }
         // Solid ranges first; one range per grid, room and glass.
         quads.sort_by_key(|q| (q.is_glass(), q.grid, q.room));
-        let light_map = pack(&mut quads)?;
-        Ok(Self { quads, light_map })
+        quads
     }
 
     pub fn into_mesh(self, model: &ShipModel, light: ShipLightMap) -> ShipMesh {
@@ -234,10 +240,12 @@ fn pack(quads: &mut [Quad]) -> Result<(u32, u32), ShipError> {
         .iter()
         .map(|q| u64::from(q.texels[0]) * u64::from(q.texels[1]))
         .sum();
-    let full = ShipError::LightMapFull { texels };
     let widest = quads.iter().map(|q| q.texels[0]).max().unwrap_or(1);
-    if widest > MAX_LIGHT_MAP.0 || texels > u64::from(MAX_LIGHT_MAP.0 * MAX_LIGHT_MAP.1) {
-        return Err(full);
+    if widest > MAX_LIGHT_MAP.0 {
+        return Err(ShipError::LightMapFull {
+            width: widest,
+            height: quads.iter().map(|q| q.texels[1]).max().unwrap_or(1),
+        });
     }
     let mut order: Vec<usize> = (0..quads.len()).collect();
     order.sort_by_key(|&i| {
@@ -265,7 +273,7 @@ fn pack(quads: &mut [Quad]) -> Result<(u32, u32), ShipError> {
             return Ok((width, height));
         }
         if width == MAX_LIGHT_MAP.0 {
-            return Err(full);
+            return Err(ShipError::LightMapFull { width, height });
         }
         width *= 2;
     }

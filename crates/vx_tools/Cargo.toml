@@ -10,6 +10,7 @@ license.workspace = true
 glam.workspace = true
 png.workspace = true
 vx_core.workspace = true
+vx_engine.workspace = true
 vx_voxel.workspace = true
 vx_worldgen.workspace = true
 

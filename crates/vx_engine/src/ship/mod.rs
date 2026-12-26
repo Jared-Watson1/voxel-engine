@@ -2,19 +2,26 @@
 
 mod aboard;
 mod aim;
+mod art;
+mod asset;
 pub mod build;
+pub mod check;
 mod delivery;
 mod door;
+mod doorway;
 pub mod field;
 mod fleet;
 mod light;
 mod mesh;
 pub mod model;
+mod sheet;
+#[cfg(test)]
 pub(crate) mod testship;
 #[cfg(test)]
 pub(crate) mod trial;
 
 pub use aim::Aim;
+pub use asset::{load, load_drawing};
 pub(crate) use fleet::FleetStats;
 pub use fleet::{ShipFacts, Ships, level_pose};
 

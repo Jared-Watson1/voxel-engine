@@ -1,0 +1,4 @@
+*.vxm binary
+# The hash of a drawing counts its bytes.
+tools/test_asset/** -text
+assets/models/*/recipe.json -text

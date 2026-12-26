@@ -26,6 +26,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: python3 -m unittest tools/test_dev.py
+      - run: python3 -m unittest tools/test_asset.py
       - run: tools/dev lint
 
   test:

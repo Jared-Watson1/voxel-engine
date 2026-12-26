@@ -7,19 +7,13 @@ use std::time::Instant;
 
 use vx_core::{CancelToken, FileWatcher, JobSystem, Priority};
 
+use super::asset::load;
 use super::build::{BuiltShip, ShipError, build};
 use super::model::ShipModel;
 use crate::scene::world::STAGE_SHIPS;
 
 /// Threads one build may take from the machine.
 const BUILD_THREADS: usize = 4;
-
-/// Reads the folder of an asset; runs in a job.
-/// TODO(D83): `super::asset::load(dir)` once m5-assets is merged. Until then every folder holds
-/// the test ship.
-fn load(_dir: &Path) -> Result<ShipModel, ShipError> {
-    Ok(super::testship::test_ship())
-}
 
 /// A model with everything made from it.
 pub(super) struct Ready {

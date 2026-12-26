@@ -1,0 +1,153 @@
+// A sheet with every field there is, for the box that tools/test_asset/box.js draws. Copy what is
+// needed into assets/models/<name>/sheet.ron and leave out the rest: every list may be missing.
+// `tools/asset parts <name>` prints the names of a drawing's parts, groups and screens, and
+// `tools/asset check <name>` finds mistakes.
+//
+// Ship space: x to starboard, y up, z astern, from the origin of recipe.json.
+//   A place:     (1.5, 0, 2) in metres, or (vox: (12, 0, 16)) in hull voxels of 0.125 m.
+//   A box:       (cells: (x0, y0, z0, x1, y1, z1)) from cell to cell, both included, as in the
+//                drawing's box(); or its two corners as (vox: ...) or (m: ...).
+//   A direction: "ahead", "astern", "port", "starboard", "up", "down", or (x, y, z).
+(
+    // The folder's name if left out.
+    name: "test box",
+
+    // Which part of the drawing's inside is which room. A cell in no box goes to the nearest.
+    rooms: [
+        (name: "fore", space: (cells: (-3, 0, 1, 2, 3, 4))),
+        (name: "aft", space: (cells: (-3, 0, 5, 2, 3, 8))),
+    ],
+
+    // Corrections, by a part's name or group; * stands for any letters.
+    //   room:  a room's name or "outside", where the engine guesses wrong.
+    //   solid: whether the walker and the light stop at it.
+    //   shift: moves it from where it was drawn.
+    parts: [
+        (name: "crate", room: "aft", solid: true, shift: (vox: (1, 0, 0))),
+    ],
+
+    // Another surface for a colour of the drawing: one of roughness (0 polished, 1 dull), opacity
+    // (glass), glow and lamp (strength up to 3.9; a lamp goes out with the ship's lights).
+    paints: [
+        (colour: "#7a5c33", roughness: 0.9),
+    ],
+
+    // What moves as one: parts by name or group, and what moves them, the first innermost.
+    //   What:   Door("name"), LegStowed("name"), LegPressed("name"), Swing("thruster"), Game(number).
+    //   How:    Slide(by), Turn(pivot, axis, from_deg, to_deg), Show(above).
+    //   blocks: what the walker bumps into, as the parts of a piece are not solid.
+    pieces: [
+        (
+            name: "leaf",
+            parts: ["door"],
+            motions: [
+                (Door("side"), Slide(by: (vox: (0, 0, 2)))),
+                (LegStowed("strut"), Turn(pivot: (vox: (0, 0, 0)), axis: "up", from_deg: 0, to_deg: 90)),
+                (LegPressed("strut"), Slide(by: (0, 0.1, 0))),
+                (Swing("jet"), Show(above: 0.5)),
+                (Game(3), Show(above: 0.1)),
+            ],
+            blocks: [(cells: (3, 0, 2, 3, 2, 3))],
+        ),
+    ],
+
+    // Lights besides those of the drawing; drawn_lamps: false leaves the drawing's out. The low
+    // ones stay on when the lamps are off.
+    drawn_lamps: true,
+    lamps: [(at: (vox: (0, 3.5, 2)), colour: (1, 1, 1), strength: 1, reach_m: 0.5)],
+    low_lamps: [],
+
+    // `way` fills the hole in the wall from side to side, `out` points through it.
+    doors: [
+        (
+            name: "side",
+            way: (cells: (3, 0, 2, 4, 2, 3)),
+            out: "starboard",
+            open_s: 1.5,
+            ramp: (top: (vox: (4.5, 0, 3)), foot: (vox: (8, -3, 3)), width_m: 0.25, piece: "leaf"),
+        ),
+    ],
+
+    // Where the eye is, where it looks, and where the feet stand after getting up.
+    seats: [
+        (name: "pilot", eye: (vox: (0, 3, 3)), facing: "ahead", stand: (vox: (0, 0, 4))),
+    ],
+
+    // What the player can look at and use: Door("name"), Seat("name") or Game(number).
+    spots: [
+        (target: (cells: (3, 1, 2, 3, 1, 2)), what: Door("side"), reach_m: 2),
+        (target: (vox: (-1, 0, 2, 1, 2, 4)), what: Seat("pilot"), reach_m: 2),
+        (target: (m: (0, 0, 0, 0.1, 0.1, 0.1)), what: Game(7), reach_m: 2),
+    ],
+
+    // Instruments: placed as a screen of the drawing, or by corners (lower left, lower right, upper
+    // right, upper left). `uv` is the part of the instrument picture: left, top, right, bottom.
+    screens: [
+        (drawn: "dial", uv: (0, 0, 0.5, 1), room: "fore"),
+        (
+            corners: ((0, 0, 0.2), (0.1, 0, 0.2), (0.1, 0.1, 0.2), (0, 0.1, 0.2)),
+            uv: (0.5, 0, 1, 1),
+            room: "aft",
+        ),
+    ],
+
+    // Mounts for modules that come later.
+    slots: [(name: "roof", at: (vox: (0, 5, 5)))],
+
+    // How it flies. Left out, it only stands there.
+    physics: (
+        dry_mass_kg: 1000,
+        centre_of_mass: (vox: (0, 2, 5)),
+        // Half the size of a solid box that would be as hard to turn.
+        inertia_half: (0.5, 0.4, 0.6),
+        // What touches the ground.
+        hull: [(cells: (-4, -1, 0, 4, 4, 9))],
+        thrusters: [
+            (
+                name: "jet",
+                at: (vox: (0, 0, 10)),
+                // Where it pushes the ship.
+                direction: "up",
+                max_n: 20000,
+                response_s: 0.3,
+                swing: (axis: "starboard", min_deg: 0, max_deg: 90, rate_deg_s: 45),
+                main: true,
+            ),
+        ],
+        legs: [
+            (
+                name: "strut",
+                hip: (vox: (0, -1, 5)),
+                length_m: 1,
+                travel_m: 0.3,
+                spring_n_m: 50000,
+                damping_n_s_m: 8000,
+                foot_radius_m: 0.2,
+                friction: 0.8,
+                deploy_s: 2,
+            ),
+        ],
+        air: (
+            // Seen from the side, from above and from ahead.
+            drag_area_m2: (1, 2, 0.5),
+            lift_area_m2: 0.5,
+            centre: (vox: (0, 2, 5)),
+            spin_damping_n_m_s: 100,
+        ),
+        floats: [(cells: (-4, -1, 0, 4, 1, 9))],
+        tank: (capacity_kg: 100, centre: (vox: (0, 1, 8)), burn_kg_n_s: 0.0001),
+        // Where the cargo's weight sits.
+        hold: (vox: (0, 1, 6)),
+        handling: (
+            cruise_m_s: 50,
+            boost_m_s: 100,
+            hover_m_s: 10,
+            hover_below_m: 50,
+            climb_m_s: 10,
+            accel_m_s2: 5,
+            turn_rad_s: 1,
+            lean_rad: 0.3,
+            hard_landing_m_s: 4,
+        ),
+    ),
+)

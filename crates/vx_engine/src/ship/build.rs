@@ -2,7 +2,6 @@
 //! collision field (D83, D84, D86). One job builds a ship; the work inside it is split over
 //! scoped threads, because a job that waited for other jobs would never end with one worker.
 
-use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
 use glam::DVec3;
@@ -20,31 +19,25 @@ pub struct BuiltShip {
 }
 
 /// Why a model cannot be built.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ShipError {
     /// The model contradicts itself: the part, or the list, and what is wrong with it.
+    #[error("ship model, {place}: {problem}")]
     Model {
         place: String,
         problem: &'static str,
     },
-    /// The faces need more than [`MAX_LIGHT_MAP`].
-    LightMapFull { texels: u64 },
+    /// The faces need more than [`MAX_LIGHT_MAP`]: the size they would take.
+    #[error(
+        "the ship's faces need a light map of {width} x {height} texels, more than {} x {}",
+        MAX_LIGHT_MAP.0,
+        MAX_LIGHT_MAP.1
+    )]
+    LightMapFull { width: u32, height: u32 },
+    /// A file of an asset cannot be used: which, and the line or the name that is wrong.
+    #[error("{path}: {problem}")]
+    File { path: String, problem: String },
 }
-
-impl fmt::Display for ShipError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Model { place, problem } => write!(f, "ship model, {place}: {problem}"),
-            Self::LightMapFull { texels } => write!(
-                f,
-                "the ship's faces need {texels} texels of light, more than fit in {} x {}",
-                MAX_LIGHT_MAP.0, MAX_LIGHT_MAP.1
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ShipError {}
 
 /// Meshes, lights and collides a ship on at most `threads` threads, the calling one included.
 /// Takes seconds: for a job, never for the main thread (D9). The result does not depend on
@@ -110,6 +103,12 @@ fn check(model: &ShipModel) -> Result<(), ShipError> {
         grid(&part.name, &part.grid, part.voxel_m, part.at_m)?;
         if part.piece as usize >= model.pieces.len() {
             return fail(&part.name, "its piece is not there");
+        }
+        if part.solid && part.piece != 0 {
+            return fail(
+                &part.name,
+                "it moves, so it cannot be solid: give its piece `blocks`",
+            );
         }
         if part.room.is_some_and(|r| r as usize >= model.rooms.len()) {
             return fail(&part.name, "its room is not there");
@@ -248,9 +247,31 @@ pub(crate) struct Filling {
     pub colour: glam::Vec3,
     /// By glows and lamps.
     pub glowing: f32,
+    /// Free surface of the glowing voxels by direction, in faces of the cell.
+    pub glow_faces: [f32; 6],
     /// Linear colour times strength times share of its glows, and of its lamps.
     pub glow: glam::Vec3,
     pub lamp: glam::Vec3,
+}
+
+impl Filling {
+    /// Two parts in one cell.
+    pub fn add(&mut self, other: &Self) {
+        self.any += other.any;
+        self.opaque += other.opaque;
+        self.colour += other.colour;
+        self.glowing += other.glowing;
+        for (own, more) in self.glow_faces.iter_mut().zip(other.glow_faces) {
+            *own += more;
+        }
+        self.glow += other.glow;
+        self.lamp += other.lamp;
+    }
+
+    /// Share of the cell's face that its glowing voxels cover, seen from their broadest side.
+    pub fn glow_cover(&self) -> f32 {
+        self.glow_faces.iter().copied().fold(0.0, f32::max).min(1.0)
+    }
 }
 
 /// Share of a cell above which a solid part counts as filling it.
@@ -325,11 +346,28 @@ pub(crate) fn fillings(part: &Part, cells: &Cells, mut each: impl FnMut(usize, &
         .collect();
     let [nx, ny, nz] = [0, 1, 2].map(|k| axes[k].count);
     let mut sums = vec![Filling::default(); nx * ny * nz];
+    let strides = [1, size[0], size[0] * size[1]];
     for (i, &paint) in part.grid.cells.iter().enumerate() {
         if paint == 0 {
             continue;
         }
         let f = &paints[paint as usize - 1];
+        let free = |face: usize| {
+            let k = face / 2;
+            let at = i / strides[k] % size[k];
+            let next = if face.is_multiple_of(2) {
+                (at + 1 < size[k]).then(|| i + strides[k])
+            } else {
+                (at > 0).then(|| i - strides[k])
+            };
+            let next = next.map_or(0, |n| part.grid.cells[n]);
+            next == 0 || paints[next as usize - 1].opaque == 0.0
+        };
+        let bare: [bool; 6] = if f.glowing > 0.0 {
+            std::array::from_fn(free)
+        } else {
+            [false; 6]
+        };
         for &(z, lz) in &axes[2].overlaps[i / (size[0] * size[1])] {
             for &(y, ly) in &axes[1].overlaps[i / size[0] % size[1]] {
                 for &(x, lx) in &axes[0].overlaps[i % size[0]] {
@@ -341,6 +379,12 @@ pub(crate) fn fillings(part: &Part, cells: &Cells, mut each: impl FnMut(usize, &
                     s.colour += share * f.colour;
                     s.glow += share * f.glow;
                     s.lamp += share * f.lamp;
+                    for (face, area) in s.glow_faces.iter_mut().enumerate() {
+                        if bare[face] {
+                            // The part of the voxel in this cell holds that part of its face.
+                            *area += share / edge as f32;
+                        }
+                    }
                 }
             }
         }
@@ -380,13 +424,14 @@ mod tests {
 
     #[test]
     fn a_model_that_contradicts_itself_is_an_error() {
-        let spoiled: [fn(&mut ShipModel); 9] = [
+        let spoiled: [fn(&mut ShipModel); 10] = [
             |m| m.hull.grid.cells.truncate(7),
             |m| m.hull.room.truncate(7),
             |m| m.hull.inside[0] = 200,
             |m| m.hull.room[0] = 3,
             |m| m.parts[0].grid.cells[0] = 9,
             |m| m.parts[0].piece = 3,
+            |m| m.parts[2].solid = true,
             |m| m.parts[1].room = Some(2),
             |m| m.parts[1].at_m.x = 1e7,
             |m| m.screens[0].room = 2,
