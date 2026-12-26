@@ -90,6 +90,15 @@ const LEAST_AIM_M_S2: f64 = 0.3;
 /// For more it turns about the radial, and turns back when it would need the lesser ones.
 const LEAN_RAD: [f64; 2] = [0.75, 0.6];
 const PITCH_RAD: [f64; 2] = [0.35, 0.2];
+/// In an orbit the nose goes down until the horizon lies this far below it, but no further than the
+/// second, at this rate, and faster and slower with the last.
+const HORIZON_BELOW_NOSE_RAD: f64 = 0.1745;
+const MOST_NOSE_DOWN_RAD: f64 = 0.4363;
+const NOSE_RAD_S: f64 = 0.045;
+const NOSE_RAD_S2: f64 = 0.015;
+const NOSE_GAIN: f64 = 0.3;
+/// Turn that holds the nose at most.
+const NOSE_TURNS_RAD_S2: f64 = 0.05;
 /// Cosine of the angle over which fixed engines turn to their push first and to the bow after.
 const MAST_FIRST: f64 = 0.94;
 /// Share of the thrust along the ground from which that has a direction to turn to, for a push up
@@ -410,6 +419,50 @@ impl<'a> Place<'a> {
     }
 }
 
+/// The nose of a ship in its orbit: how far it points down, and how fast it goes on down.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Nose {
+    down_rad: f64,
+    rate_rad_s: f64,
+}
+
+impl Nose {
+    /// Goes on to a pitch without a jerk.
+    fn lower(mut self, to_rad: f64, dt_s: f64) -> Self {
+        let rate = (NOSE_GAIN * (to_rad - self.down_rad)).clamp(-NOSE_RAD_S, NOSE_RAD_S);
+        let change = NOSE_RAD_S2 * dt_s;
+        self.rate_rad_s += (rate - self.rate_rad_s).clamp(-change, change);
+        self.down_rad += self.rate_rad_s * dt_s;
+        self
+    }
+}
+
+/// How far a ship in orbit points its nose down, so that the pilot has the horizon in view.
+fn view_pitch_rad(globe: &Globe, radius_m: f64) -> f64 {
+    let flat = globe.radius_m;
+    let sight_m = (radius_m * radius_m - flat * flat).max(0.0).sqrt();
+    (RealField::atan2(sight_m, flat) - HORIZON_BELOW_NOSE_RAD).clamp(0.0, MOST_NOSE_DOWN_RAD)
+}
+
+/// Turns a ship in its orbit by its jets alone, level round the planet but for its nose.
+fn hold_nose(senses: &Senses, along: DVec3, up: DVec3, turns: DVec3, nose: &Nose) -> Wish {
+    let pose = &senses.state.pose;
+    let starboard = along.cross(up);
+    let wanted = turn_about(starboard, -nose.down_rad) * upright(along, up);
+    let turning = turns - starboard * nose.rate_rad_s;
+    let agility = Agility::in_space(senses, pose.dir_out(DVec3::Y), 0.0);
+    let spin = turn_to(senses, &agility, wanted, turning, DVec3::ZERO) - pose.dir_in(air(senses).1);
+    let greatest = agility.spin_rad_s2.min(DVec3::splat(NOSE_TURNS_RAD_S2));
+    Wish {
+        axes: [DVec3::X, DVec3::Y, DVec3::NEG_Z],
+        push_m_s2: DVec3::ZERO,
+        spin_rad_s2: spin.clamp(-greatest, greatest),
+        turn: agility.turn,
+        least_to_swing: LEAST_TO_SWING,
+        engines_out: true,
+    }
+}
+
 /// How the ship comes to a round orbit and stays there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Round {
@@ -425,7 +478,7 @@ enum Round {
     /// In the orbit, coming level.
     Levels { radius_m: f64, aim: Option<DVec3> },
     /// Falls freely.
-    Falls { radius_m: f64 },
+    Falls { radius_m: f64, nose: Nose },
 }
 
 #[derive(Debug, Clone)]
@@ -822,10 +875,16 @@ impl Fast {
                 short: false,
             },
             Round::No => return None,
-            Round::Falls { radius_m } if (r - radius_m).abs() < ORBIT_OFF_M => {
-                return Some((FlightMode::Orbit, None));
+            Round::Falls { radius_m, nose } if (r - radius_m).abs() < ORBIT_OFF_M => {
+                if !jets {
+                    return Some((FlightMode::Orbit, None));
+                }
+                let nose = nose.lower(view_pitch_rad(globe, r), senses.dt_s);
+                self.round = Round::Falls { radius_m, nose };
+                let wish = hold_nose(senses, along, up, turns, &nose);
+                return Some((FlightMode::Orbit, Some(wish)));
             }
-            Round::Falls { radius_m } => Round::Trims {
+            Round::Falls { radius_m, .. } => Round::Trims {
                 radius_m,
                 aim: None,
                 short: false,
@@ -916,7 +975,8 @@ impl Fast {
                 spin < STOPPED_RAD_S && !burns
             };
             if steady && holds {
-                self.round = Round::Falls { radius_m };
+                let nose = Nose::default();
+                self.round = Round::Falls { radius_m, nose };
                 return Some((FlightMode::Orbit, None));
             }
             return Some((FlightMode::Fast, Some(wish)));
