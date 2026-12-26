@@ -6,8 +6,8 @@
 use glam::DVec3;
 use vx_core::{FixedStep, WorldPos};
 
-use crate::camera::MoveInput;
-use crate::flight::tangent_axes;
+use crate::control::camera::MoveInput;
+use crate::control::geometry::tangent_axes;
 
 /// Fixed simulation step of the character, so the motion is the same at any frame rate (rule 8).
 pub const STEP_S: f64 = 1.0 / 120.0;

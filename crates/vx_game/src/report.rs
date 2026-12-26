@@ -8,11 +8,11 @@ use vx_render::{CullStats, GpuInfo, GpuMemory, PoolStats, VegetationStats};
 use vx_worldgen::AtlasReport;
 
 use crate::args::Args;
-use crate::bench_line::{BenchLine, fixed};
-use crate::nav;
-use crate::river_coverage::RiverCoverageTrack;
-use crate::stats::Summary;
 use crate::world::{COVERAGE_RANGE_M, VIEW_COMMIT_RANGE_M, WorldStats};
+use vx_engine::control::geometry as nav;
+use vx_engine::harness::bench_line::{BenchLine, fixed};
+use vx_engine::harness::river_coverage::RiverCoverageTrack;
+use vx_engine::harness::stats::Summary;
 
 /// What the measured frames of a run add up to.
 #[derive(Debug, Default, Clone, Copy)]

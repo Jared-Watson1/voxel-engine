@@ -3,30 +3,18 @@
 
 mod app;
 mod args;
-mod bench_line;
-mod camera;
-mod capture;
 mod discovery;
-mod edits;
 mod exposure;
-mod flight;
 mod hud;
 mod local_air;
-mod nav;
 mod overlay;
-mod player;
-mod profiler;
 mod report;
-mod resolution;
-mod river_coverage;
-mod river_walk;
 mod rivers;
 mod shadows;
 mod sky;
-mod stats;
-mod surface_map;
 mod vegetation;
 mod water_looks;
+mod waypoints;
 mod world;
 
 use tracing_subscriber::EnvFilter;
@@ -46,7 +34,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     #[cfg(feature = "profile")]
-    let _profiler = profiler::start()?;
+    let _profiler = vx_engine::harness::profiler::start()?;
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);

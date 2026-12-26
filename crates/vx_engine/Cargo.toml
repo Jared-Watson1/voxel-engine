@@ -1,0 +1,27 @@
+[package]
+name = "vx_engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+profile = ["dep:puffin", "dep:puffin_http", "profiling/profile-with-puffin"]
+
+[dependencies]
+anyhow.workspace = true
+glam.workspace = true
+png.workspace = true
+profiling.workspace = true
+puffin = { workspace = true, optional = true }
+puffin_http = { workspace = true, optional = true }
+tracing.workspace = true
+vx_core.workspace = true
+vx_render.workspace = true
+vx_universe.workspace = true
+vx_voxel.workspace = true
+vx_worldgen.workspace = true
+
+[lints]
+workspace = true

@@ -7,20 +7,18 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-profile = ["dep:puffin", "dep:puffin_http", "profiling/profile-with-puffin"]
+profile = ["vx_engine/profile"]
 
 [dependencies]
 anyhow.workspace = true
 egui.workspace = true
 egui-winit.workspace = true
 glam.workspace = true
-png.workspace = true
 profiling.workspace = true
-puffin = { workspace = true, optional = true }
-puffin_http = { workspace = true, optional = true }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 vx_core.workspace = true
+vx_engine.workspace = true
 vx_render.workspace = true
 vx_universe.workspace = true
 vx_voxel.workspace = true

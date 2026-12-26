@@ -6,7 +6,7 @@
 
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 
-use crate::nav::Marker;
+use vx_engine::control::geometry::Marker;
 
 /// Degrees of heading the compass strip shows either side of the centre.
 const COMPASS_HALF_SPAN_DEG: f64 = 90.0;
@@ -232,7 +232,7 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         }
     }
     for l in &d.landmarks {
-        let turn = crate::nav::turn_deg(d.heading_deg, l.bearing_deg);
+        let turn = vx_engine::control::geometry::turn_deg(d.heading_deg, l.bearing_deg);
         let clamped = turn.clamp(-COMPASS_HALF_SPAN_DEG, COMPASS_HALF_SPAN_DEG);
         let x = strip.center().x + clamped as f32 * px_per_deg;
         painter.circle_stroke(
@@ -242,7 +242,7 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         );
     }
     for w in &d.waypoints {
-        let turn = crate::nav::turn_deg(d.heading_deg, w.bearing_deg);
+        let turn = vx_engine::control::geometry::turn_deg(d.heading_deg, w.bearing_deg);
         let clamped = turn.clamp(-COMPASS_HALF_SPAN_DEG, COMPASS_HALF_SPAN_DEG);
         let x = strip.center().x + clamped as f32 * px_per_deg;
         let colour = if w.active { accent } else { dim };

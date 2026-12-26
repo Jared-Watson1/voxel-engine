@@ -24,13 +24,12 @@ impl BenchLine {
         self
     }
 
-    #[cfg(test)]
+    /// The line's tag.
     pub fn tag(&self) -> &'static str {
         self.tag
     }
 
     /// The keys in the order they were added.
-    #[cfg(test)]
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.fields.iter().map(|(key, _)| *key)
     }

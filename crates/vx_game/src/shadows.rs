@@ -12,10 +12,10 @@ use vx_core::LightingParams;
 use vx_core::shadow::{CascadeInputs, CascadeState, MAX_CASCADES, fit_cascades};
 use vx_render::{GpuTimings, Renderer, ShadowLight, ShadowMaps, ShadowView};
 
-use crate::bench_line::{BenchLine, fixed};
-use crate::camera::FlyCamera;
 use crate::sky::Sky;
 use crate::world::World;
+use vx_engine::control::camera::FlyCamera;
+use vx_engine::harness::bench_line::{BenchLine, fixed};
 
 /// The light the cascades follow this frame at body fixed `camera_m`: the dominant light's
 /// shadow light (D43: the sun, or the moon once it outweighs the sun's twilight; none when that

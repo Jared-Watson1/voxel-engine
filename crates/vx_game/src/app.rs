@@ -28,28 +28,30 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::args::Args;
-use crate::camera::{FlyCamera, MoveInput};
-use crate::capture::{self, CaptureOutcome};
 use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
 use crate::exposure::{self, Exposure};
-use crate::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop, tangent_axes};
 use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
 use crate::local_air::LocalAir;
-use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
-use crate::player::{self, Player, PlayerMode};
 use crate::report::{
     BenchInputs, BenchPeaks, DiscoveryCounts, RiverCounts, RiverWalkCounts, WorldInputs,
     bench_report,
 };
-use crate::resolution::{DynamicResolution, FrameGpuTime, ResolutionState};
-use crate::river_walk::RiverWalk;
 use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
 use crate::shadows::{ShadowBench, Shadows};
 use crate::sky::{Sky, clock_text, star_records};
-use crate::stats::{FrameSamples, Summary};
 use crate::water_looks::WaterLooks;
+use crate::waypoints::Waypoints;
 use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, StreamView, World};
+use vx_engine::control::camera::{FlyCamera, MoveInput};
+use vx_engine::control::geometry as nav;
+use vx_engine::control::geometry::tangent_axes;
+use vx_engine::control::player::{self, Player, PlayerMode};
+use vx_engine::harness::capture::{self, CaptureOutcome};
+use vx_engine::harness::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop};
+use vx_engine::harness::river_walk::RiverWalk;
+use vx_engine::harness::stats::{FrameSamples, Summary};
+use vx_engine::scene::resolution::{DynamicResolution, FrameGpuTime, ResolutionState};
 
 const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
 const NEAR_PLANE_M: f32 = 0.05;
@@ -1949,7 +1951,7 @@ impl Running {
             shader_error: self.shader_error.clone(),
             world_error: self.world_error.clone(),
             last_capture: self.last_capture.clone(),
-            profiler: crate::profiler::status(),
+            profiler: vx_engine::harness::profiler::status(),
         }
     }
 
@@ -2369,7 +2371,7 @@ fn spawn_startup(
                     let _ = tiles_tx.send((Arc::new(corridors), Arc::new(looks)));
                     if let Some((layer_means, cache_dir, map_tx)) = map_job {
                         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-                        let map = crate::surface_map::load_or_bake(
+                        let map = vx_engine::scene::surface_map::load_or_bake(
                             &sampler,
                             layer_means,
                             cache_dir.as_deref(),

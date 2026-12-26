@@ -10,6 +10,8 @@
 use glam::DVec3;
 use vx_core::WorldPos;
 
+use crate::control::geometry::tangent_axes;
+
 /// Height of the loop above the terrain, as a multiple of the level 0 chunk extent.
 const LOOP_HEIGHT_CHUNK_EXTENTS: f64 = 2.0;
 /// Downward pitch of the loop's view in radians (about 18 degrees).
@@ -271,18 +273,6 @@ impl Descent {
     }
 }
 
-/// East and north unit vectors of the tangent plane at `up` (north towards body +Y; at the poles
-/// any perpendicular pair).
-pub fn tangent_axes(up: DVec3) -> (DVec3, DVec3) {
-    let east = DVec3::Y.cross(up);
-    let east = if east.length_squared() < 1.0e-12 {
-        up.any_orthonormal_vector()
-    } else {
-        east.normalize()
-    };
-    (east, up.cross(east))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,15 +336,5 @@ mod tests {
         }
         let arc_m = first.m.normalize().angle_between(last.m.normalize()) * R;
         assert!((arc_m - 3000.0).abs() < 1.0, "{arc_m}");
-    }
-
-    #[test]
-    fn tangent_axes_are_orthonormal_even_at_the_poles() {
-        for up in [DVec3::Y, DVec3::NEG_Y, DVec3::new(0.6, 0.0, 0.8)] {
-            let (e, n) = tangent_axes(up);
-            assert!(e.dot(up).abs() < 1.0e-12 && n.dot(up).abs() < 1.0e-12);
-            assert!(e.dot(n).abs() < 1.0e-12);
-            assert!((e.length() - 1.0).abs() < 1.0e-12 && (n.length() - 1.0).abs() < 1.0e-12);
-        }
     }
 }

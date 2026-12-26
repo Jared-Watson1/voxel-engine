@@ -8,6 +8,7 @@ members = [
     "crates/vx_render",
     "crates/vx_physics",
     "crates/vx_tools",
+    "crates/vx_engine",
     "crates/vx_game",
 ]
 
@@ -25,6 +26,7 @@ vx_worldgen = { path = "crates/vx_worldgen" }
 vx_universe = { path = "crates/vx_universe" }
 vx_render = { path = "crates/vx_render" }
 vx_physics = { path = "crates/vx_physics" }
+vx_engine = { path = "crates/vx_engine" }
 
 anyhow = "1.0.104"
 bytemuck = { version = "1.25.2", features = ["derive"] }

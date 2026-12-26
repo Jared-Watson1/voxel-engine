@@ -2992,6 +2992,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "vx_engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "glam",
+ "png",
+ "profiling",
+ "puffin",
+ "puffin_http",
+ "tracing",
+ "vx_core",
+ "vx_render",
+ "vx_universe",
+ "vx_voxel",
+ "vx_worldgen",
+]
+
+[[package]]
 name = "vx_game"
 version = "0.1.0"
 dependencies = [
@@ -2999,13 +3017,11 @@ dependencies = [
  "egui",
  "egui-winit",
  "glam",
- "png",
  "profiling",
- "puffin",
- "puffin_http",
  "tracing",
  "tracing-subscriber",
  "vx_core",
+ "vx_engine",
  "vx_render",
  "vx_universe",
  "vx_voxel",
