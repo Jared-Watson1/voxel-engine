@@ -325,7 +325,7 @@ fn the_exposure_does_not_see_the_screens() {
     let mut frame = t.frame(eye, night());
     frame.exposure = crate::ExposureControl::Auto { bias_ev: 0.0 };
     t.scene.passes.post.set_adaptation_step(Some(1.0));
-    let mut settled = |t: &mut Test, name: &str| {
+    let settled = |t: &mut Test, name: &str| {
         for _ in 0..15 {
             t.shoot(name, &frame, std::slice::from_ref(&draw));
         }
