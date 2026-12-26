@@ -20,7 +20,9 @@ use winit::keyboard::KeyCode;
 use super::goals::{Found, Goal, Search};
 use super::helm::Helm;
 use super::measure::{CourseRun, Results};
-use super::{Script, Stage, Step, Trip, in_orbit_at, no_way, nose_off_deg, patience_s, trips};
+use super::{
+    Script, Stage, Step, Trip, in_orbit_at, level_way, no_way, nose_off_deg, patience_s, trips,
+};
 use crate::aboard::{Player, see};
 use crate::courses::{self, Destination, Places, Press};
 use crate::mothership::{NOT_YET, berth};
@@ -783,4 +785,16 @@ fn the_whole_trip_fails_on_each_of_its_goals() {
     let at = |key: &str| line.find(key).unwrap();
     assert!(at("valley_course_arrival_m_s") < at("main_course_s=330.0"));
     assert!(at("orbit_course_frame_max_ms") < at("came_back=1"));
+}
+
+#[test]
+fn the_way_on_a_deck_follows_the_deck_of_a_ship_on_its_nose() {
+    let position_m = DVec3::new(0.0, 6.6e5, 0.0);
+    for degrees in [0.0, 40.0, 83.0, 180.0] {
+        let turn = DQuat::from_rotation_x(f64::to_radians(degrees));
+        let ship = Pose::body_fixed(position_m, turn);
+        let (feet, to) = (DVec3::new(1.0, 0.4, 2.0), DVec3::new(-2.0, 0.0, 6.0));
+        let way = level_way(ship.point_out(feet), ship.point_out(to), Some(ship));
+        assert!(ship.dir_in(way).distance(DVec3::new(-3.0, 0.0, 4.0)) < 1.0e-6);
+    }
 }

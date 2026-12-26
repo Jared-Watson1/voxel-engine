@@ -123,7 +123,7 @@ enum Step {
     Rise,
     /// Holds W until the ship is in orbit.
     Orbit,
-    /// On the way to the main ship: until it is this near, metres, with the view on it.
+    /// On the way to the main ship: until it is this near, metres.
     Close(f64),
     /// On foot to a point of the main ship's space, on either side of its hatch.
     Over(DVec3),
@@ -478,9 +478,7 @@ impl Script {
                     return Err("the ship is not on its way to the main ship".into());
                 }
                 let to = hauler.main_ship_ahead_m(ctx).ok_or("no main ship")?;
-                let way = to - ctx.view.camera.position.m;
-                ctx.view.face(way);
-                Ok(way.length() < near_m)
+                Ok(to.distance(ctx.view.camera.position.m) < near_m)
             }
             Step::Over(to) => {
                 let main = hauler.main_ship().ok_or("no main ship")?;
@@ -657,15 +655,21 @@ fn spot(ctx: &Ctx, ship: ShipId, what: SpotKind) -> Result<DVec3, String> {
     nearest.ok_or_else(|| "the ship has no such spot".into())
 }
 
+/// The way along the floor: on a deck the one of its ship, which may stand on its head in the air.
+fn level_way(feet: DVec3, to: DVec3, deck: Option<Pose>) -> DVec3 {
+    let up = deck.map_or_else(|| geometry::radial_up(feet), |ship| ship.dir_out(DVec3::Y));
+    let way = to - feet;
+    way - up * way.dot(up)
+}
+
 /// Holds W towards a point of ship space; `true`, with the key let go, once it is near.
 fn walk_to(ctx: &mut Ctx, ship: ShipId, to: DVec3, near_m: f64) -> bool {
     let Some(pose) = ctx.ships.pose(ship) else {
         return false;
     };
     let feet = ctx.view.player.feet().m;
-    let up = geometry::radial_up(feet);
-    let way = pose.point_out(to) - feet;
-    let level = way - up * way.dot(up);
+    let deck = ctx.view.aboard().and_then(|id| ctx.ships.pose(id));
+    let level = level_way(feet, pose.point_out(to), deck);
     let there = level.length() <= near_m;
     ctx.view.hold_key(KeyCode::KeyW, !there);
     if !there {
