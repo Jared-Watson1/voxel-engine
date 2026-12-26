@@ -11,7 +11,7 @@ use vx_physics::{ShipBox, ShipId};
 use super::door::{DoorState, Placed, Slab, place_pieces};
 use super::field::HullField;
 use super::fleet::Ships;
-use super::model::{Door, ShipModel};
+use super::model::{Door, Drive, ShipModel};
 use crate::control::ViewController;
 use crate::control::camera::MoveInput;
 use crate::control::geometry::radial_up;
@@ -159,9 +159,9 @@ pub(crate) fn arrange(
     field: &Arc<HullField>,
     doors: &[DoorState],
     state: &vx_physics::ShipState,
-    drives: &[f64],
+    held: &[(Drive, f64)],
 ) -> (Vec<Placed>, Deck) {
-    let pieces = place_pieces(model, doors, state, drives);
+    let pieces = place_pieces(model, doors, state, held);
     let deck = Deck::new(model, field, doors, &pieces);
     (pieces, deck)
 }

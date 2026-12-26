@@ -61,8 +61,8 @@ pub trait Game: Sized + 'static {
     /// Input that egui took neither for the debug overlay nor for the game's own widgets, which
     /// share one context; Tab and the loss of the focus always come here. [`Handled::No`] leaves a
     /// key, a scroll or a look to the engine: the movement keys move the view, a scroll scales
-    /// the fly speed and a look turns the view. The right button turns the view whatever the answer, unless the hook clears
-    /// [`Shell::looking`].
+    /// the fly speed and a look turns the view. The right button makes the mouse look whatever the
+    /// answer to its click, unless the hook clears [`Shell::looking`].
     ///
     /// A game that takes over the movement keys calls `ctx.view.release_keys()` at that moment:
     /// the view never sees the release of a key answered with [`Handled::Yes`], so a key held

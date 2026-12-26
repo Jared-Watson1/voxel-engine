@@ -110,7 +110,7 @@ impl Sky {
 
     /// Jumps the clock so the local solar time at body fixed `position` is `time_of_day` (0 is
     /// midnight, 0.25 sunrise at the equinox, 0.5 noon), searching forward within one day.
-    pub(crate) fn set_local_time(&mut self, position: DVec3, time_of_day: f64) {
+    pub fn set_local_time(&mut self, position: DVec3, time_of_day: f64) {
         let period = self.config().planet.params.rotation_period_s.abs();
         let start = self.clock.time_s();
         let steps = 720;

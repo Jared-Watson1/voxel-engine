@@ -201,14 +201,17 @@ impl Placed {
     }
 }
 
-/// The value of a drive, 0 to 1.
+/// The value of a drive, 0 to 1: what is `held`, else what the ship's state says.
 fn drive_share(
     drive: Drive,
     model: &ShipModel,
     doors: &[DoorState],
     state: &ShipState,
-    game: &[f64],
+    held: &[(Drive, f64)],
 ) -> f64 {
+    if let Some((_, share)) = held.iter().find(|(d, _)| *d == drive) {
+        return share.clamp(0.0, 1.0);
+    }
     let share = match drive {
         Drive::Door(i) => doors.get(i).map(|d| d.share),
         Drive::LegStowed(i) => state.legs.get(i).map(|l| 1.0 - l.out),
@@ -222,7 +225,7 @@ fn drive_share(
             .get(i)
             .zip(model.physics.thrusters.get(i).and_then(|t| t.swing))
             .map(|(now, s)| (now.swing_rad - s.min_rad) / (s.max_rad - s.min_rad).max(1.0e-6)),
-        Drive::Game(i) => game.get(i).copied(),
+        Drive::Game(_) => None,
     };
     share.unwrap_or(0.0).clamp(0.0, 1.0)
 }
@@ -233,7 +236,7 @@ pub(crate) fn place_pieces(
     model: &ShipModel,
     doors: &[DoorState],
     state: &ShipState,
-    game: &[f64],
+    held: &[(Drive, f64)],
 ) -> Vec<Placed> {
     let mut pieces: Vec<Placed> = model
         .pieces
@@ -241,7 +244,7 @@ pub(crate) fn place_pieces(
         .map(|piece| {
             let mut placed = Placed::REST;
             for &(drive, motion) in &piece.motions {
-                let share = drive_share(drive, model, doors, state, game);
+                let share = drive_share(drive, model, doors, state, held);
                 match motion {
                     Motion::Slide { by_m } => placed.offset_m += by_m * share,
                     Motion::Turn {

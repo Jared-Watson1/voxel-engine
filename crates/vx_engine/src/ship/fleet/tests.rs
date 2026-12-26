@@ -123,6 +123,20 @@ fn rooms_are_drawn_from_near_and_nothing_with_no_ships() {
     assert!(hidden.draws(at).is_empty());
 }
 
+/// The leaf slides 1.25 m on its door's drive.
+#[test]
+fn a_held_drive_moves_its_piece_and_lets_go() {
+    let mut t = Trial::new(standing(0.9, 0.0));
+    let eye = t.pose().position_m;
+    let mut slid = |share: Option<f64>| {
+        t.ships.hold_drive(t.id, Drive::Door(0), share);
+        t.ships.begin_frame(0.0);
+        t.ships.draws(eye)[0].pieces[1].offset_m.z
+    };
+    assert_eq!(slid(Some(0.5)), 0.625);
+    assert_eq!(slid(None), 0.0);
+}
+
 #[test]
 fn a_level_pose_points_its_bow_ahead() {
     let origin = DVec3::new(3.0, 4.0, -5.0) * 100.0;

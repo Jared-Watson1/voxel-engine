@@ -18,7 +18,7 @@ use super::aboard::{Deck, arrange};
 use super::delivery::{Delivery, build_asset, start_build};
 use super::door::{DoorState, Placed};
 use super::field::HullField;
-use super::model::ShipModel;
+use super::model::{Drive, ShipModel};
 use crate::control::player::{Player, PlayerMode};
 
 /// What a light map value of 1 stands for: 300 lux, a lit living room, see `ShipDraw::lamp_scale`.
@@ -72,7 +72,8 @@ struct Ship {
     controls: Controls,
     body: Option<Body>,
     doors: Vec<DoorState>,
-    drives: Vec<f64>,
+    /// Values of drives set from outside, which win over the state.
+    held: Vec<(Drive, f64)>,
     glows: Vec<f32>,
     lamps: bool,
     /// Something moved since the deck was arranged.
@@ -236,7 +237,7 @@ impl Ships {
             controls: Controls::default(),
             body: None,
             doors: Vec::new(),
-            drives: Vec::new(),
+            held: Vec::new(),
             glows: Vec::new(),
             lamps: true,
             moved: false,
@@ -324,10 +325,16 @@ impl Ships {
 
     /// Sets `Drive::Game(drive)`, 0 to 1.
     pub fn set_drive(&mut self, id: ShipId, drive: usize, share: f64) {
+        self.hold_drive(id, Drive::Game(drive), Some(share));
+    }
+
+    /// Shows a drive at `share` whatever the ship does, to look at its pieces; `None` lets go.
+    /// The state stays: a leg shown stowed still stands.
+    pub fn hold_drive(&mut self, id: ShipId, drive: Drive, share: Option<f64>) {
         if let Some(ship) = self.get_mut(id) {
-            let value = grown(&mut ship.drives, drive, 0.0);
-            ship.moved |= *value != share;
-            *value = share;
+            ship.held.retain(|(d, _)| *d != drive);
+            ship.held.extend(share.map(|share| (drive, share)));
+            ship.moved = true;
         }
     }
 
@@ -475,8 +482,9 @@ impl Ships {
             .map(|(_, deck, pose)| (deck, pose))
     }
 
-    /// Signed distance to the nearest ship after the last step, a lower bound of it from afar.
-    pub(super) fn distance_m(&self, p_m: DVec3) -> f64 {
+    /// Signed distance to the nearest ship at a body fixed point after the last step, a lower
+    /// bound of it from afar; infinite without ships.
+    pub fn distance_m(&self, p_m: DVec3) -> f64 {
         let each = self.ships.iter().filter_map(|ship| {
             let over_m = ship.sphere_distance_m(p_m)?;
             // Never a small number away from a surface, which would read as one.
@@ -574,7 +582,7 @@ impl Ship {
         }
         self.state = resting_state(self.state.pose, Some(&model.physics));
         self.doors.resize(model.doors.len(), DoorState::default());
-        let (pieces, deck) = arrange(&model, &field, &self.doors, &self.state, &self.drives);
+        let (pieces, deck) = arrange(&model, &field, &self.doors, &self.state, &self.held);
         self.moved = false;
         self.body = Some(Body {
             model,
@@ -637,7 +645,7 @@ impl Ship {
                 &body.field,
                 &self.doors,
                 &self.state,
-                &self.drives,
+                &self.held,
             );
             self.moved = false;
         }
