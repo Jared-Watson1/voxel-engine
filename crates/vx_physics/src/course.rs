@@ -83,7 +83,7 @@ pub enum Refusal {
     TooSlow { needs_m_s: f64, top_m_s: f64 },
     #[error("{needs_kg:.0} kg of fuel needed, {has_kg:.0} kg in the tank")]
     Fuel { needs_kg: f64, has_kg: f64 },
-    /// It would take hours, or the pose to meet lies where ground may be.
+    /// It would take hours, the pose to meet lies where ground may be, or the course is not finite.
     #[error("the ship would not get there")]
     NoWay,
 }

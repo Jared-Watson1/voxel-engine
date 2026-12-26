@@ -210,9 +210,7 @@ fn straight(place: &Place, goes: f64, calm: bool, step_s: f64) -> DVec3 {
     let handling = &place.senses.desc.handling;
     let (goes, most) = if calm {
         let climbs = Climbs::at(handling, place.height_m, place.accel(place.up));
-        let h = place.height_m;
-        let near = (0.35 * h).min((3.0 * h).sqrt().max(climbs.least_sink(h)));
-        let sink = near.min(climbs.sink_at(handling, h)).max(0.6);
+        let sink = climbs.most_sink_m_s(handling, place.height_m);
         (goes.clamp(-sink, climbs.up_m_s), climbs.accel_m_s2)
     } else {
         (goes, place.accel(place.up * goes.signum()))

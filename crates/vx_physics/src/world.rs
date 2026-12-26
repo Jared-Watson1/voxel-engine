@@ -511,7 +511,7 @@ impl Ship {
         }
         let globe = around.globe().ok_or(Refusal::NoPlanet)?;
         if !course.is_finite() {
-            return Err(Refusal::NoPlanet);
+            return Err(Refusal::NoWay);
         }
         let mut senses = Senses {
             desc: &self.desc,

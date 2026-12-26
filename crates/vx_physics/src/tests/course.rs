@@ -893,6 +893,13 @@ fn a_course_that_would_not_get_there_is_refused() {
         from_m,
     };
     for (course, goes) in [
+        (meets(f64::NAN, DVec3::ZERO), false),
+        (
+            Course::Orbit {
+                height_m: f64::INFINITY,
+            },
+            false,
+        ),
         (meets(1400.0, DVec3::ZERO), false),
         (meets(1600.0, DVec3::Y * -200.0), false),
         (meets(1600.0, DVec3::X * 60.0), true),

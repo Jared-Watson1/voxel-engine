@@ -183,7 +183,8 @@ pub(crate) struct Flight {
     pub underside: Underside,
 }
 
-fn smooth(x: f64) -> f64 {
+/// From 0 to 1 without a kink at the ends.
+pub(crate) fn smooth(x: f64) -> f64 {
     let x = x.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
 }
@@ -549,16 +550,7 @@ impl Flight {
         let climbs = Climbs::at(handling, view.height_m, spare_m_s2);
         // The height at which the sink of now has ended.
         let height = (view.clear_m + self.climb.speed.x.min(0.0) * 0.6).max(0.0);
-        let sink = (SINK_PER_M * height)
-            .min(
-                (2.0 * SINK_BRAKE_M_S2 * height)
-                    .sqrt()
-                    .max(climbs.least_sink(height)),
-            )
-            .clamp(
-                LEAST_SINK_M_S,
-                climbs.sink_at(handling, height).max(LEAST_SINK_M_S),
-            );
+        let sink = climbs.most_sink_m_s(handling, height);
         let mut goal = if up != 0.0 {
             self.rise_m = self.rise_m.filter(|r| up > 0.0 && *r > 0.0);
             up * climbs.up_m_s
@@ -810,13 +802,25 @@ impl Climbs {
         climbs
     }
 
+    /// Greatest sink for a ship whose sink of now ends at a height: near the ground slow enough to
+    /// touch down.
+    pub fn most_sink_m_s(&self, handling: &Handling, height_m: f64) -> f64 {
+        let brakes = (2.0 * SINK_BRAKE_M_S2 * height_m).sqrt();
+        (SINK_PER_M * height_m)
+            .min(brakes.max(self.least_sink(height_m)))
+            .clamp(
+                LEAST_SINK_M_S,
+                self.sink_at(handling, height_m).max(LEAST_SINK_M_S),
+            )
+    }
+
     /// They have risen above the ship's own.
     pub fn rise(&self) -> bool {
         self.accel_m_s2 > CLIMB_ACCEL_M_S2
     }
 
     /// Above [`RISES_FROM_M`] the limits that rise look after the way the ship needs to brake.
-    pub fn least_sink(&self, height_m: f64) -> f64 {
+    fn least_sink(&self, height_m: f64) -> f64 {
         if self.top_accel_m_s2 > CLIMB_ACCEL_M_S2 && height_m > RISES_FROM_M {
             f64::INFINITY
         } else {

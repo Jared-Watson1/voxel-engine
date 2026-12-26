@@ -16,7 +16,7 @@ use vx_core::Pose;
 
 use crate::agility::{Agility, Arc, turned};
 use crate::allocate::Wish;
-use crate::computer::{CALM_BELOW_M, Climbs, Flight, axis, turn_between, turn_to};
+use crate::computer::{CALM_BELOW_M, Climbs, Flight, axis, smooth, turn_between, turn_to};
 use crate::forces::{self, Load, Moment};
 use crate::ground::turn_about;
 use crate::guide::Order;
@@ -253,11 +253,6 @@ fn shortest_turn(from: DVec3, to: DVec3) -> DQuat {
 /// The turn of the horizon for a ship that flies past below it.
 fn horizon_turn(velocity_m_s: DVec3, centre_m: DVec3) -> DVec3 {
     centre_m.cross(velocity_m_s) / centre_m.length_squared()
-}
-
-fn smooth(x: f64) -> f64 {
-    let x = x.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
 }
 
 impl<'a> Place<'a> {
