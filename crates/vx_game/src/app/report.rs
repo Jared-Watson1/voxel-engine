@@ -1,30 +1,22 @@
-//! What a frame and a run report: the budgets, the overlay, the long frame log, the BENCH lines
-//! and the HUD.
+//! What a frame and a run report: the budgets, the overlay, the long frame log and the BENCH
+//! lines.
 
-use std::time::Instant;
-
-use glam::DVec3;
 use vx_core::{BudgetUse, Budgets, QualityPreset};
-use vx_voxel::{BrushOp, DISTANCE_UNITS_PER_VOXEL};
 use vx_worldgen::AtlasStage;
 
 use super::Running;
-use crate::discovery::Seen;
-use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
 use vx_engine::args::EngineArgs;
-use vx_engine::control::geometry as nav;
-use vx_engine::control::player::PlayerMode;
+use vx_engine::harness::bench_line::BenchLine;
 use vx_engine::harness::flight::Flight;
 use vx_engine::harness::report::{
-    BenchInputs, DiscoveryCounts, RiverCounts, RiverWalkCounts, WorldInputs, bench_report,
+    BenchInputs, RiverCounts, RiverWalkCounts, WorldInputs, bench_report,
 };
 use vx_engine::harness::stats::Summary;
 use vx_engine::scene::PlanetScene;
 use vx_engine::scene::resolution::ResolutionState;
 use vx_engine::scene::rivers::RiverSet;
-use vx_engine::scene::sky::{Sky, clock_text};
+use vx_engine::scene::sky::clock_text;
 use vx_engine::scene::world::{STAGE_GENERATE, STAGE_MESH};
-use vx_engine::ui::markers::distance_text;
 use vx_engine::ui::overlay::OverlayData;
 
 impl Running {
@@ -38,12 +30,13 @@ impl Running {
             .gpu_timings()
             .map_or(f64::NAN, |t| t.total_ms());
         tracing::warn!(
-            "long frame {frame_ms:.1} ms: cpu {cpu_ms:.1} (polls {:.1}, update {:.1}, egui {:.1}, \
-             draw list {:.1}, render {:.1}), acquire {acquire_ms:.1}; world update {:.1} ms, \
+            "long frame {frame_ms:.1} ms: cpu {cpu_ms:.1} (polls {:.1}, update {:.1}, game {:.1}, \
+             egui {:.1}, draw list {:.1}, render {:.1}), acquire {acquire_ms:.1}; world update {:.1} ms, \
              upload {:.2} MB in {:.1} ms, {} queued, lod max {:.1}, rebases {}, rebase max {:.1}; \
              last gpu {gpu:.1} ms; frame {}",
             s.polls_ms,
             s.update_ms,
+            s.game_ms,
             s.egui_ms,
             s.draw_list_ms,
             s.render_ms,
@@ -58,13 +51,13 @@ impl Running {
         );
         tracing::warn!(
             "camera {:.1} m from the centre, {} mode, feet {:.1} {:.1} {:.1}, speed {:.2} m/s, grounded {}",
-            self.camera.position.m.length(),
-            self.player.mode.name(),
-            self.player.feet.m.x,
-            self.player.feet.m.y,
-            self.player.feet.m.z,
-            self.player.speed_m_s(),
-            self.player.grounded
+            self.view.camera.position.m.length(),
+            self.view.player.mode.name(),
+            self.view.player.feet.m.x,
+            self.view.player.feet.m.y,
+            self.view.player.feet.m.z,
+            self.view.player.speed_m_s(),
+            self.view.player.grounded
         );
     }
 
@@ -156,7 +149,7 @@ impl Running {
     }
 
     /// What the startup thread is doing while there is no world yet.
-    fn startup_status(&self) -> Option<String> {
+    pub(super) fn startup_status(&self) -> Option<String> {
         if self.scene.is_some() {
             return None;
         }
@@ -186,16 +179,15 @@ impl Running {
             .map_or(&self.no_rivers, PlanetScene::rivers)
     }
 
-    pub(super) fn overlay_data(&self, args: &EngineArgs) -> OverlayData {
+    pub(super) fn overlay_data(
+        &self,
+        args: &EngineArgs,
+        game_rows: Vec<(&'static str, String)>,
+        controls: &'static str,
+    ) -> OverlayData {
         let info = self.renderer.info();
         let (w, h) = self.renderer.surface_size();
         let config = self.scene.as_ref().map(|w| *w.config());
-        let brush = match self.brush.op {
-            BrushOp::Dig => format!("dig, {:.0} voxels", self.brush.radius_voxels),
-            BrushOp::Place(m) => {
-                format!("place {}, {:.0} voxels", m.name(), self.brush.radius_voxels)
-            }
-        };
         let cpu_ms_max = if args.automated() {
             self.peaks.cpu_ms_max
         } else {
@@ -207,12 +199,12 @@ impl Running {
             cpu_ms: self.samples.mean_cpu_ms(),
             cpu_ms_max,
             sections: self.sections,
-            camera_m: self.camera.position.m,
-            speed_m_s: self.camera.speed_m_s,
+            camera_m: self.view.camera.position.m,
+            speed_m_s: self.view.camera.speed_m_s,
             altitude_m: self
                 .scene
                 .as_ref()
-                .map_or(0.0, |w| w.altitude_m(self.camera.position.m)),
+                .map_or(0.0, |w| w.altitude_m(self.view.camera.position.m)),
             voxel_size_m: config.map(|c| c.voxel_size_m),
             lod: config.map(|c| (c.lod_levels, c.lod_radius_chunks)),
             planet_radius_km: self.scene.as_ref().map(|w| w.planet().radius_km),
@@ -232,7 +224,7 @@ impl Running {
                 let sky = scene.sky();
                 format!(
                     "{} local, warp {}x, t = {:.0} s",
-                    clock_text(sky.local_time(self.camera.position.m)),
+                    clock_text(sky.local_time(self.view.camera.position.m)),
                     sky.warp(),
                     sky.time_s()
                 )
@@ -275,8 +267,9 @@ impl Running {
                     String::new()
                 }
             )),
-            brush,
-            flight_progress: self.flight.as_ref().map(Flight::progress),
+            game_rows,
+            controls,
+            flight_progress: self.view.flight.as_ref().map(Flight::progress),
             adapter: format!("{} ({})", info.adapter, info.backend),
             present_mode: info.present_mode.clone(),
             resolution: (w, h),
@@ -335,7 +328,12 @@ impl Running {
     }
 
     /// Everything the report of this run is built from, as it stands now.
-    fn bench_inputs(&self, args: &EngineArgs, summary: Summary) -> BenchInputs {
+    fn bench_inputs(
+        &self,
+        args: &EngineArgs,
+        summary: Summary,
+        game_lines: Vec<BenchLine>,
+    ) -> BenchInputs {
         let rivers = self.rivers();
         let (river_uploads, river_evictions) = rivers.churn();
         BenchInputs {
@@ -359,7 +357,7 @@ impl Running {
             scene_size: self.renderer.scene_size(),
             render_scale: self.renderer.render_scale(),
             dynamic_resolution: self.dynamic_resolution.is_some(),
-            feet_m: self.player.feet.m,
+            feet_m: self.view.player.feet.m,
             atlas_report: self.atlas_report.clone(),
             rivers: RiverCounts {
                 tiles: rivers.tile_count(),
@@ -380,164 +378,17 @@ impl Running {
                     outside_samples: w.outside_samples,
                 }),
             shadow: self.shadow_bench.report(),
-            discovery: self.discovery.as_ref().map(|d| {
-                let (sighted, found) = d.counts();
-                DiscoveryCounts {
-                    landmarks: d.table().entries().len(),
-                    sighted,
-                    found,
-                    update_us_sum: d.update_us_sum,
-                    update_us_max: d.update_us_max,
-                    updates: d.updates,
-                    hud_us_mean: d.hud_us_mean(),
-                    hud_us_max: d.hud_us_max(),
-                }
-            }),
+            game_lines,
         }
     }
 
-    pub(super) fn report_bench(&self, args: &EngineArgs) {
+    pub(super) fn report_bench(&self, args: &EngineArgs, game_lines: Vec<BenchLine>) {
         let Some(summary) = Summary::from_samples(&self.bench_samples) else {
             tracing::error!("benchmark collected no frames");
             return;
         };
-        for line in bench_report(&self.bench_inputs(args, summary)) {
+        for line in bench_report(&self.bench_inputs(args, summary, game_lines)) {
             println!("{line}");
         }
-    }
-}
-
-/// The game's part: what its HUD shows.
-impl Running {
-    pub(super) fn hud_data(&self) -> HudData {
-        let camera_m = self.camera.position.m;
-        let (w, h) = self.renderer.surface_size();
-        let view_proj = self.camera.view_proj();
-        let radius_m = self.scene.as_ref().map_or(0.0, |w| w.planet().radius_m());
-        let from = match self.player.mode {
-            PlayerMode::Walk => self.player.feet.m,
-            PlayerMode::Fly => camera_m,
-        };
-        let waypoints = self
-            .waypoints
-            .iter()
-            .enumerate()
-            .map(|(i, p)| HudWaypoint {
-                name: p.name.clone(),
-                marker: nav::project(view_proj, camera_m, p.position.m, w, h),
-                bearing_deg: nav::bearing_deg(from, p.position.m),
-                distance_m: match self.player.mode {
-                    PlayerMode::Walk => nav::surface_distance_m(from, p.position.m, radius_m),
-                    PlayerMode::Fly => (p.position.m - from).length(),
-                },
-                active: self.waypoints.active() == Some(i),
-            })
-            .collect();
-        let brush = match self.brush.op {
-            BrushOp::Dig => format!("dig {:.0}", self.brush.radius_voxels),
-            BrushOp::Place(m) => format!("place {} {:.0}", m.name(), self.brush.radius_voxels),
-        };
-        let (landmarks, notice, landmark_list) = self.hud_landmarks(from, radius_m, w, h);
-        let sky = self.scene.as_ref().map(PlanetScene::sky);
-        HudData {
-            mode: self.player.mode.name(),
-            grounded: self.player.grounded,
-            heading_deg: nav::heading_deg(camera_m, self.camera.forward()),
-            speed_m_s: self.camera.speed_m_s,
-            speed_scale: self.camera.speed_scale,
-            altitude_m: self.scene.as_ref().map_or(0.0, |w| {
-                // On foot the eye's clearance from the nearest terrain, while the resident field
-                // can measure it (its samples saturate a few voxels out); in flight, or beyond
-                // that, the height over the sampler's surface.
-                let clearance_m = w.distance_m_at(camera_m);
-                let saturation_m = (f64::from(i8::MAX) - 1.0) / f64::from(DISTANCE_UNITS_PER_VOXEL)
-                    * w.config().voxel_size_m;
-                if self.player.mode == PlayerMode::Walk && clearance_m < saturation_m {
-                    clearance_m
-                } else {
-                    w.altitude_m(camera_m)
-                }
-            }),
-            elevation_m: camera_m.length() - radius_m,
-            time_text: sky.map_or_else(String::new, |s| clock_text(s.local_time(camera_m))),
-            warp: sky.map_or(1.0, Sky::warp),
-            brush,
-            waypoints,
-            landmarks,
-            notice,
-            landmark_list,
-            cursor_captured: self.cursor_captured,
-            pixels_per_point: self.egui_ctx.pixels_per_point(),
-            status: self.startup_status(),
-        }
-    }
-
-    /// Sighted landmarks as faint markers, the newest discovery notice, and the list of sighted
-    /// and found landmarks when it is open (D70).
-    fn hud_landmarks(
-        &self,
-        from: DVec3,
-        radius_m: f64,
-        w: u32,
-        h: u32,
-    ) -> (
-        Vec<HudLandmark>,
-        Option<hud::HudNotice>,
-        Option<Vec<String>>,
-    ) {
-        let Some(d) = &self.discovery else {
-            return (Vec::new(), None, None);
-        };
-        let begin = Instant::now();
-        let camera_m = self.camera.position.m;
-        let view_proj = self.camera.view_proj();
-        let distance = |p: DVec3| match self.player.mode {
-            PlayerMode::Walk => nav::surface_distance_m(from, p, radius_m),
-            PlayerMode::Fly => (p - from).length(),
-        };
-        let mut markers = Vec::new();
-        let mut list = d.show_list.then(Vec::new);
-        for (e, seen) in d.log() {
-            let top = e.dir * (radius_m + e.top_m());
-            if seen == Seen::Sighted {
-                markers.push(HudLandmark {
-                    name: e.name.clone(),
-                    marker: nav::project(view_proj, camera_m, top, w, h),
-                    bearing_deg: nav::bearing_deg(from, top),
-                    distance_m: distance(top),
-                });
-            }
-            if let Some(list) = &mut list {
-                list.push(format!(
-                    "{:<8} {} ({}) {}",
-                    if seen == Seen::Found {
-                        "found"
-                    } else {
-                        "sighted"
-                    },
-                    e.name,
-                    e.kind.name(),
-                    distance_text(distance(top))
-                ));
-            }
-        }
-        if let Some(list) = &mut list {
-            let (sighted, found) = d.counts();
-            list.insert(
-                0,
-                format!(
-                    "Landmarks: {found} found, {sighted} sighted of {}",
-                    d.table().entries().len()
-                ),
-            );
-        }
-        let now_s = self.started.elapsed().as_secs_f64();
-        let notice = d.notice(now_s).map(|(n, left)| hud::HudNotice {
-            text: n.text.clone(),
-            found: n.found,
-            fade: left as f32,
-        });
-        d.record_hud_us(begin.elapsed().as_secs_f64() * 1.0e6);
-        (markers, notice, list)
     }
 }

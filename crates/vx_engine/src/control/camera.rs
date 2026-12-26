@@ -33,7 +33,7 @@ pub fn cruise_speed_m_s(altitude_m: f64) -> f64 {
 /// Movement keys held this frame, in camera local axes; up and down follow the local vertical.
 /// `boost` (Shift) multiplies the fly speed and sprints on foot, `slow` (Control) divides the
 /// fly speed (D47).
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MoveInput {
     pub forward: bool,
     pub back: bool,

@@ -3,6 +3,7 @@
 
 pub mod args;
 pub mod control;
+pub mod game;
 pub mod harness;
 pub mod scene;
 pub mod ui;

@@ -42,19 +42,6 @@ pub struct RiverWalkCounts {
     pub outside_samples: u32,
 }
 
-/// The landmarks sighted and found (D70), and the time spent on them in microseconds.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DiscoveryCounts {
-    pub landmarks: usize,
-    pub sighted: usize,
-    pub found: usize,
-    pub update_us_sum: f64,
-    pub update_us_max: f64,
-    pub updates: u64,
-    pub hud_us_mean: f64,
-    pub hud_us_max: f64,
-}
-
 /// Everything the report reads.
 pub struct BenchInputs {
     pub args: EngineArgs,
@@ -82,15 +69,15 @@ pub struct BenchInputs {
     pub river_walk: RiverWalkCounts,
     /// The BENCH-SHADOW line, from `ShadowBench::report`.
     pub shadow: BenchLine,
-    /// Absent without a discovery table.
-    pub discovery: Option<DiscoveryCounts>,
+    /// The game's own lines (`Game::bench_lines`).
+    pub game_lines: Vec<BenchLine>,
 }
 
-/// The report's lines in the order they print. The discovery line needs a discovery table and
-/// the planet line a world; the others are always there.
+/// The report's lines in the order they print: the game's come after BENCH-STREAM. The planet line
+/// needs a world; the engine's others are always there.
 pub fn bench_report(i: &BenchInputs) -> Vec<BenchLine> {
     let mut lines = vec![frame_line(i), stream_line(i)];
-    lines.extend(i.discovery.as_ref().map(discovery_line));
+    lines.extend(i.game_lines.iter().cloned());
     lines.extend(
         i.world
             .as_ref()
@@ -375,22 +362,6 @@ fn stream_line(i: &BenchInputs) -> BenchLine {
     line
 }
 
-/// The landmarks of the session (D70).
-fn discovery_line(d: &DiscoveryCounts) -> BenchLine {
-    let mut line = BenchLine::new("BENCH-DISCOVERY");
-    line.push("landmarks", d.landmarks)
-        .push("sighted", d.sighted)
-        .push("found", d.found)
-        .push(
-            "update_us_mean",
-            fixed(d.update_us_sum / d.updates.max(1) as f64, 2),
-        )
-        .push("update_us_max", fixed(d.update_us_max, 2))
-        .push("hud_us_mean", fixed(d.hud_us_mean, 2))
-        .push("hud_us_max", fixed(d.hud_us_max, 2));
-    line
-}
-
 /// The planet's physical character (D69): the preset and what it sets.
 fn planet_line(preset: Option<&str>, p: &PlanetParams) -> BenchLine {
     let mut line = BenchLine::new("BENCH-PLANET");
@@ -458,7 +429,7 @@ fn gpu_mean(peaks: &BenchPeaks, sum: f64) -> f64 {
 
 #[cfg(test)]
 impl BenchInputs {
-    /// A run with a world, a planet and a discovery table, on the default flags.
+    /// A run with a world and a planet, on the default flags and without a line of the game's.
     fn sample() -> Self {
         Self {
             args: EngineArgs::parse_with(std::iter::empty(), "", &mut |_, _| Ok(false))
@@ -504,7 +475,7 @@ impl BenchInputs {
             rivers: RiverCounts::default(),
             river_walk: RiverWalkCounts::default(),
             shadow: crate::scene::shadows::ShadowBench::default().report(),
-            discovery: Some(DiscoveryCounts::default()),
+            game_lines: Vec::new(),
         }
     }
 }
@@ -528,7 +499,6 @@ mod tests {
     fn report_leaves_out_the_lines_without_a_source() {
         let inputs = BenchInputs {
             world: None,
-            discovery: None,
             ..BenchInputs::sample()
         };
         let tags: Vec<&str> = bench_report(&inputs).iter().map(BenchLine::tag).collect();
@@ -540,6 +510,26 @@ mod tests {
                 "BENCH-SHADOW",
                 "BENCH-VEGETATION",
                 "BENCH-SURFACE-MAP"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_lines_of_the_game_follow_the_stream_line() {
+        let inputs = BenchInputs {
+            game_lines: vec![BenchLine::new("BENCH-A"), BenchLine::new("BENCH-B")],
+            ..BenchInputs::sample()
+        };
+        let lines = bench_report(&inputs);
+        let tags: Vec<&str> = lines.iter().take(5).map(BenchLine::tag).collect();
+        assert_eq!(
+            tags,
+            [
+                "BENCH",
+                "BENCH-STREAM",
+                "BENCH-A",
+                "BENCH-B",
+                "BENCH-PLANET"
             ]
         );
     }

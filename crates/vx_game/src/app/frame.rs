@@ -7,10 +7,10 @@ use vx_core::Budgets;
 use vx_render::{EguiFrame, FrameInput, FrameStatus, PlanetView};
 
 use super::Running;
-use crate::hud;
 use vx_engine::args::EngineArgs;
 use vx_engine::control::camera::{FlyCamera, MoveInput};
-use vx_engine::control::player::{self, PlayerMode};
+use vx_engine::control::player::{self, PlayerMode, STEP_S};
+use vx_engine::game::Game;
 use vx_engine::harness::flight::Flight;
 use vx_engine::harness::peaks::BenchPeaks;
 use vx_engine::harness::stats::FrameSections;
@@ -31,7 +31,7 @@ const LONG_FRAME_MS: f64 = 2.0 * Budgets::FRAME_MS;
 
 impl Running {
     /// Runs one frame. Returns an exit code when automation has finished.
-    pub(super) fn frame(&mut self, args: &EngineArgs) -> Option<i32> {
+    pub(super) fn frame<G: Game>(&mut self, game: &mut G, args: &EngineArgs) -> Option<i32> {
         profiling::scope!("frame");
         let frame_start = Instant::now();
         let dt_s = (frame_start - self.last_frame).as_secs_f64();
@@ -39,53 +39,62 @@ impl Running {
         self.frame_index += 1;
 
         let ms_since = |t: Instant| t.elapsed().as_secs_f64() * 1.0e3;
+        // The input hooks since the last frame ran outside of it and are in no other section.
+        let mut sections = FrameSections::default();
+        self.take_game_ms(&mut sections);
         self.poll_files(args);
-        self.poll_startup(args);
-        let mut sections = FrameSections {
-            polls_ms: ms_since(frame_start),
-            ..Default::default()
-        };
+        self.poll_startup(game, args);
+        sections.polls_ms = ms_since(frame_start) - self.take_game_ms(&mut sections);
 
         let update_start = Instant::now();
         {
             profiling::scope!("update");
             let (w, h) = self.renderer.surface_size();
-            self.camera.projection.aspect = w as f32 / h as f32;
+            self.view.camera.projection.aspect = w as f32 / h as f32;
             if let Some(scene) = &mut self.scene {
                 scene.advance_sky(dt_s);
             }
             self.scripted_walk(args);
             self.update_camera(dt_s);
+            for _ in 0..self.fixed_step.advance(dt_s) {
+                self.hook(args, |ctx| game.fixed_update(ctx, STEP_S));
+            }
             let measuring = matches!(self.automation, Automation::Measuring { .. });
             if let Some(scene) = &mut self.scene {
                 if measuring && args.walk_test {
-                    scripted::record_walk(&mut self.peaks, scene, &self.player, self.frame_index);
+                    scripted::record_walk(
+                        &mut self.peaks,
+                        scene,
+                        &self.view.player,
+                        self.frame_index,
+                    );
                 }
-                scene.update(&self.camera, dt_s, &mut self.renderer);
+                scene.update(&self.view.camera, dt_s, &mut self.renderer);
                 if measuring && args.edit_test {
                     scripted::scripted_edit(
                         &mut self.peaks,
                         scene,
-                        &self.camera,
+                        &self.view.camera,
                         args.start_brush_radius_voxels(),
                         self.frame_index,
                     );
                 }
             }
-            self.update_discovery(args);
+            self.hook(args, |ctx| game.update(ctx, dt_s));
         }
-        sections.update_ms = ms_since(update_start);
+        sections.update_ms = ms_since(update_start) - self.take_game_ms(&mut sections);
 
         let egui_start = Instant::now();
         let raw_input = self.egui_state.take_egui_input(&self.window);
-        let overlay_data = self.show_overlay.then(|| self.overlay_data(args));
-        let hud_data = self.show_hud.then(|| self.hud_data());
+        let overlay_data = self
+            .shell
+            .show_overlay
+            .then(|| self.overlay_data(args, game.overlay_rows(), G::CONTROLS));
+        let egui_ctx = self.egui_ctx.clone();
         let full_output = {
             profiling::scope!("egui");
-            self.egui_ctx.run_pass(raw_input, |ctx| {
-                if let Some(d) = &hud_data {
-                    hud::draw(ctx, d);
-                }
+            egui_ctx.run_pass(raw_input, |ctx| {
+                self.hook(args, |game_ctx| game.ui(game_ctx, ctx));
                 if let Some(d) = &overlay_data {
                     overlay::draw(ctx, d);
                 }
@@ -97,10 +106,10 @@ impl Running {
         let primitives = self
             .egui_ctx
             .tessellate(full_output.shapes, pixels_per_point);
-        sections.egui_ms = ms_since(egui_start);
+        sections.egui_ms = ms_since(egui_start) - self.take_game_ms(&mut sections);
 
         let draw_list_start = Instant::now();
-        let camera_m = self.camera.position.m;
+        let camera_m = self.view.camera.position.m;
         let (camera_offset_m, planet) = match &self.scene {
             Some(scene) => (
                 (camera_m - scene.origin()).as_vec3(),
@@ -116,15 +125,15 @@ impl Running {
         let sun = sky.map_or_else(vx_render::SunLight::default, Sky::sun_light);
         let moon = sky.and_then(|sky| sky.moon_light(camera_m));
         let night = sky.map_or_else(vx_render::NightView::default, Sky::night_view);
-        let shadow = self
-            .shadows
-            .frame_view(&mut self.renderer, self.scene.as_ref(), &self.camera);
+        let shadow =
+            self.shadows
+                .frame_view(&mut self.renderer, self.scene.as_ref(), &self.view.camera);
         sections.draw_list_ms = ms_since(draw_list_start);
         let render_start = Instant::now();
         let rendered = {
             profiling::scope!("render");
             self.renderer.render(FrameInput {
-                view_proj: self.camera.view_proj(),
+                view_proj: self.view.camera.view_proj(),
                 camera_offset_m,
                 planet,
                 sun,
@@ -216,7 +225,7 @@ impl Running {
                             let altitude_m = self
                                 .scene
                                 .as_ref()
-                                .map_or(0.0, |w| w.altitude_m(self.camera.position.m));
+                                .map_or(0.0, |w| w.altitude_m(self.view.camera.position.m));
                             tracing::warn!(
                                 "gpu spike {total:.1} ms at {:.1} km: {passes}; frame {}",
                                 altitude_m / 1000.0,
@@ -276,9 +285,17 @@ impl Running {
                 .unwrap_or_else(capture::default_path);
             capture::spawn_write(image, path, self.capture_tx.clone());
         }
-        let exit = self.poll_captures_and_automation(args);
+        let exit = self.poll_captures_and_automation(game, args);
         profiling::finish_frame!();
-        exit
+        exit.or(self.quit.then_some(0))
+    }
+
+    /// Counts the hooks run since the last call as the game's section and returns their
+    /// milliseconds, for the section around them to leave out.
+    fn take_game_ms(&mut self, sections: &mut FrameSections) -> f64 {
+        let ms = std::mem::take(&mut self.game_ms);
+        sections.game_ms += ms;
+        ms
     }
 
     fn update_camera(&mut self, dt_s: f64) {
@@ -286,40 +303,47 @@ impl Running {
         let Some(scene) = &self.scene else {
             return;
         };
-        if let Some(flight) = &mut self.flight {
+        if let Some(flight) = &mut self.view.flight {
             // The flight holds its start pose until measuring begins, so streaming settles there.
             let sampler = scene.sampler();
             let (position, target) = flight.advance(if measuring { dt_s } else { 0.0 }, |dir| {
                 sampler.height_m(dir)
             });
-            let speed_scale = self.camera.speed_scale;
-            self.camera = FlyCamera::looking_at(position, target, self.camera.projection);
-            self.camera.speed_scale = speed_scale;
+            let speed_scale = self.view.camera.speed_scale;
+            self.view.camera = FlyCamera::looking_at(position, target, self.view.camera.projection);
+            self.view.camera.speed_scale = speed_scale;
         } else {
             let field = |p: DVec3| scene.distance_m_at(p);
-            match self.player.mode {
+            match self.view.player.mode {
                 PlayerMode::Walk => {
                     profiling::scope!("player");
                     let g = scene.planet().surface_gravity_m_s2;
-                    self.player
-                        .advance(self.input, self.camera.forward(), dt_s, g, &field);
-                    self.camera.position.m = self.player.eye_m();
-                    let altitude = scene.altitude_m(self.camera.position.m);
-                    self.camera.stop();
-                    self.camera.update(MoveInput::default(), dt_s, altitude);
-                    self.camera.speed_m_s = self.player.speed_m_s();
+                    self.view.player.advance(
+                        self.view.input,
+                        self.view.camera.forward(),
+                        dt_s,
+                        g,
+                        &field,
+                    );
+                    self.view.camera.position.m = self.view.player.eye_m();
+                    let altitude = scene.altitude_m(self.view.camera.position.m);
+                    self.view.camera.stop();
+                    self.view
+                        .camera
+                        .update(MoveInput::default(), dt_s, altitude);
+                    self.view.camera.speed_m_s = self.view.player.speed_m_s();
                 }
                 PlayerMode::Fly => {
-                    let altitude = scene.altitude_m(self.camera.position.m);
-                    self.camera.update(self.input, dt_s, altitude);
+                    let altitude = scene.altitude_m(self.view.camera.position.m);
+                    self.view.camera.update(self.view.input, dt_s, altitude);
                     // Automated runs keep the M2 start pose for comparable numbers and captures.
-                    if self.fly_clearance {
-                        let before = self.camera.position.m;
+                    if self.view.fly_clearance {
+                        let before = self.view.camera.position.m;
                         let cleared = player::keep_clear(before, player::FLY_CLEARANCE_M, &field);
                         if cleared != before {
-                            self.camera.cancel_velocity_against(cleared - before);
+                            self.view.camera.cancel_velocity_against(cleared - before);
                         }
-                        self.camera.position.m = cleared;
+                        self.view.camera.position.m = cleared;
                     }
                 }
             }
@@ -331,7 +355,7 @@ impl Running {
         let Automation::Measuring { since } = self.automation else {
             return;
         };
-        if !args.walk_test || self.player.mode != PlayerMode::Walk {
+        if !args.walk_test || self.view.player.mode != PlayerMode::Walk {
             return;
         }
         let t_s = since.elapsed().as_secs_f64();
@@ -340,15 +364,19 @@ impl Running {
                 walk,
                 &mut self.river_walk_heading,
                 scene.sampler(),
-                self.player.feet.m,
+                self.view.player.feet.m,
                 self.frame_index,
-                &mut self.camera,
+                &mut self.view.camera,
             );
         }
-        self.input = scripted::scripted_walk(t_s);
+        self.view.input = scripted::scripted_walk(t_s);
     }
 
-    fn poll_captures_and_automation(&mut self, args: &EngineArgs) -> Option<i32> {
+    fn poll_captures_and_automation<G: Game>(
+        &mut self,
+        game: &G,
+        args: &EngineArgs,
+    ) -> Option<i32> {
         while let Ok(outcome) = self.capture_rx.try_recv() {
             match outcome {
                 Ok(path) => {
@@ -380,8 +408,8 @@ impl Running {
             rivers_pending: scene.is_some_and(PlanetScene::rivers_pending),
             exposure_settled: self.exposure.settled(readout),
             bench_seconds: args.bench_seconds,
-            has_flight: self.flight.is_some(),
-            flight_done: self.flight.as_ref().is_some_and(Flight::done),
+            has_flight: self.view.flight.is_some(),
+            flight_done: self.view.flight.as_ref().is_some_and(Flight::done),
             has_screenshot: args.screenshot.is_some(),
         };
         let (after, action) = before.advance(now, &inputs);
@@ -417,7 +445,7 @@ impl Running {
                 None
             }
             AutomationAction::Report => {
-                self.report_bench(args);
+                self.report_bench(args, game.bench_lines());
                 None
             }
             AutomationAction::Capture => {

@@ -1,0 +1,524 @@
+//! The game on the engine: walking and flying over the planet with a brush in hand, waypoints and
+//! the landmarks found. Its key bindings are in [`action`].
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use glam::DVec3;
+use vx_core::WorldPos;
+use vx_engine::control::geometry as nav;
+use vx_engine::control::player::PlayerMode;
+use vx_engine::game::{Ctx, Game, Handled, InputEvent, Shell};
+use vx_engine::harness::bench_line::BenchLine;
+use vx_engine::scene::PlanetScene;
+use vx_engine::scene::edits::{
+    BRUSH_RADIUS_MAX_VOXELS, BRUSH_RADIUS_MIN_VOXELS, BRUSH_REACH_CHUNKS, apply_brush_along_view,
+};
+use vx_engine::scene::sky::{Sky, clock_text};
+use vx_engine::ui::markers::distance_text;
+use vx_voxel::{BrushOp, DISTANCE_UNITS_PER_VOXEL, Material};
+use winit::event::MouseButton;
+use winit::keyboard::KeyCode;
+
+use crate::args::{GameArgs, USAGE};
+use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
+use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
+use crate::waypoints::Waypoints;
+
+/// Exposure change per key press in stops.
+const EXPOSURE_STEP_EV: f32 = 0.5;
+
+/// What a bound key does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Action {
+    Escape,
+    ToggleMode,
+    DropWaypoint,
+    CycleWaypoint,
+    RemoveWaypoint,
+    SwitchBrush,
+    /// Voxels added to the brush radius.
+    StepBrushRadius(f64),
+    ToggleHud,
+    ToggleLandmarks,
+    ToggleOverlay,
+    Screenshot,
+    /// Steps along the warp speeds.
+    StepWarp(i32),
+    /// Stops added to the exposure.
+    StepExposure(f32),
+}
+
+/// The binding of a pressed key. `repeat` is a key held down, which only the brush radius and the
+/// exposure follow. The movement keys are the engine's.
+fn action(code: KeyCode, repeat: bool) -> Option<Action> {
+    let once = match code {
+        KeyCode::BracketLeft => return Some(Action::StepBrushRadius(-1.0)),
+        KeyCode::BracketRight => return Some(Action::StepBrushRadius(1.0)),
+        KeyCode::Minus => return Some(Action::StepExposure(-EXPOSURE_STEP_EV)),
+        KeyCode::Equal => return Some(Action::StepExposure(EXPOSURE_STEP_EV)),
+        KeyCode::Escape => Action::Escape,
+        KeyCode::KeyV => Action::ToggleMode,
+        KeyCode::KeyN => Action::DropWaypoint,
+        KeyCode::Tab => Action::CycleWaypoint,
+        KeyCode::Backspace => Action::RemoveWaypoint,
+        KeyCode::KeyB => Action::SwitchBrush,
+        KeyCode::KeyH => Action::ToggleHud,
+        KeyCode::KeyL => Action::ToggleLandmarks,
+        KeyCode::F3 => Action::ToggleOverlay,
+        KeyCode::F12 => Action::Screenshot,
+        KeyCode::Comma => Action::StepWarp(-1),
+        KeyCode::Period => Action::StepWarp(1),
+        _ => return None,
+    };
+    (!repeat).then_some(once)
+}
+
+/// Esc frees a captured cursor and quits with a free one.
+fn escape(shell: &mut Shell) {
+    if shell.cursor_captured {
+        shell.cursor_captured = false;
+    } else {
+        shell.quit = true;
+    }
+}
+
+/// The brush in the player's hand.
+#[derive(Debug, Clone, Copy)]
+struct BrushSettings {
+    op: BrushOp,
+    radius_voxels: f64,
+}
+
+impl BrushSettings {
+    /// Between digging and placing rock.
+    fn switch(&mut self) {
+        self.op = match self.op {
+            BrushOp::Dig => BrushOp::Place(Material::ROCK),
+            BrushOp::Place(_) => BrushOp::Dig,
+        };
+    }
+
+    fn step_radius(&mut self, voxels: f64) {
+        self.radius_voxels =
+            (self.radius_voxels + voxels).clamp(BRUSH_RADIUS_MIN_VOXELS, BRUSH_RADIUS_MAX_VOXELS);
+    }
+
+    fn overlay_text(&self) -> String {
+        match self.op {
+            BrushOp::Dig => format!("dig, {:.0} voxels", self.radius_voxels),
+            BrushOp::Place(m) => format!("place {}, {:.0} voxels", m.name(), self.radius_voxels),
+        }
+    }
+
+    fn hud_text(&self) -> String {
+        match self.op {
+            BrushOp::Dig => format!("dig {:.0}", self.radius_voxels),
+            BrushOp::Place(m) => format!("place {} {:.0}", m.name(), self.radius_voxels),
+        }
+    }
+}
+
+/// The state of a session.
+pub struct VoxelGame {
+    brush: BrushSettings,
+    waypoints: Waypoints,
+    /// The landmarks of the current world sighted and found (D70), once there is a world.
+    discovery: Option<DiscoveryState>,
+    show_hud: bool,
+    /// `--landmark-list`: open the list of landmarks of each new world.
+    landmark_list_at_start: bool,
+}
+
+impl Game for VoxelGame {
+    type Args = GameArgs;
+    const TITLE: &'static str = "Voxel Engine";
+    const USAGE: &'static str = USAGE;
+    const CONTROLS: &'static str = "RMB look, WASD move, Space/E up, Q/C down, Shift boost, Ctrl slow, scroll speed, LMB brush, B dig/place, [ ] radius, \
+         , . time, - = exposure, F12 screenshot";
+
+    fn parse_arg(
+        args: &mut GameArgs,
+        flag: &str,
+        _rest: &mut dyn Iterator<Item = String>,
+    ) -> anyhow::Result<bool> {
+        Ok(args.take_flag(flag))
+    }
+
+    fn init(ctx: &mut Ctx, args: GameArgs) -> Self {
+        Self::new(args, ctx.args.start_brush_radius_voxels())
+    }
+
+    fn scene_ready(&mut self, ctx: &mut Ctx) {
+        let Some(scene) = ctx.scene.as_deref() else {
+            return;
+        };
+        // The first world marks its start; the waypoints outlive a rebuilt one.
+        if self.discovery.is_none() {
+            let eye = ctx.view.camera.position.m;
+            let ground = eye - ctx.view.camera.up() * scene.altitude_m(eye);
+            self.waypoints.add("Start", WorldPos::body_fixed(ground));
+        }
+        let mut state = DiscoveryState::new(Arc::clone(scene.discovery()));
+        state.show_list = self.landmark_list_at_start;
+        self.discovery = Some(state);
+    }
+
+    fn input(&mut self, ctx: &mut Ctx, event: &InputEvent) -> Handled {
+        match *event {
+            InputEvent::Key {
+                code,
+                pressed: true,
+                repeat,
+            } => match action(code, repeat) {
+                Some(action) => self.act(ctx, action),
+                None => return Handled::No,
+            },
+            InputEvent::Click {
+                button: MouseButton::Left,
+                pressed: true,
+            } => self.click(ctx),
+            _ => return Handled::No,
+        }
+        Handled::Yes
+    }
+
+    /// Sighted and found landmarks (D70): found ones become named waypoints. An automated run
+    /// starts once the world has settled, so a notice is still showing at its screenshot.
+    fn update(&mut self, ctx: &mut Ctx, _dt_s: f64) {
+        if ctx.shell.automated && !ctx.shell.settled {
+            return;
+        }
+        let (Some(scene), Some(discovery)) = (ctx.scene.as_deref(), &mut self.discovery) else {
+            return;
+        };
+        let eye = ctx.view.camera.position.m;
+        for event in discovery.update(eye, scene.sampler().atlas(), ctx.shell.now_s) {
+            match event {
+                DiscoveryEvent::Found(id) => {
+                    let e = &discovery.table().entries()[id as usize];
+                    let radius_m = discovery.table().radius_m();
+                    tracing::info!("found {} ({}, rank {})", e.name, e.kind.name(), e.rank);
+                    self.waypoints.add(
+                        e.name.clone(),
+                        WorldPos::body_fixed(e.dir * (radius_m + e.top_m())),
+                    );
+                }
+                DiscoveryEvent::Sighted(id) => {
+                    let e = &discovery.table().entries()[id as usize];
+                    tracing::info!("sighted {} ({}, rank {})", e.name, e.kind.name(), e.rank);
+                }
+            }
+        }
+    }
+
+    fn ui(&mut self, ctx: &Ctx, egui: &egui::Context) {
+        if self.show_hud {
+            hud::draw(egui, &self.hud_data(ctx, egui.pixels_per_point()));
+        }
+    }
+
+    fn overlay_rows(&self) -> Vec<(&'static str, String)> {
+        vec![("brush", self.brush.overlay_text())]
+    }
+
+    fn bench_lines(&self) -> Vec<BenchLine> {
+        self.discovery
+            .iter()
+            .map(DiscoveryState::bench_line)
+            .collect()
+    }
+}
+
+impl VoxelGame {
+    fn new(args: GameArgs, brush_radius_voxels: f64) -> Self {
+        Self {
+            brush: BrushSettings {
+                op: BrushOp::Dig,
+                radius_voxels: brush_radius_voxels,
+            },
+            waypoints: Waypoints::default(),
+            discovery: None,
+            show_hud: !args.no_hud,
+            landmark_list_at_start: args.landmark_list,
+        }
+    }
+
+    fn act(&mut self, ctx: &mut Ctx, action: Action) {
+        match action {
+            Action::Escape => escape(ctx.shell),
+            Action::ToggleMode => ctx.view.toggle_mode(),
+            Action::DropWaypoint => self.drop_waypoint(ctx),
+            Action::CycleWaypoint => self.waypoints.cycle(),
+            Action::RemoveWaypoint => self.waypoints.remove_active(),
+            Action::SwitchBrush => self.brush.switch(),
+            Action::StepBrushRadius(voxels) => self.brush.step_radius(voxels),
+            Action::ToggleHud => self.show_hud = !self.show_hud,
+            Action::ToggleLandmarks => {
+                if let Some(d) = &mut self.discovery {
+                    d.show_list = !d.show_list;
+                }
+            }
+            Action::ToggleOverlay => ctx.shell.show_overlay = !ctx.shell.show_overlay,
+            Action::Screenshot => ctx.shell.capture = true,
+            Action::StepWarp(steps) => {
+                if let Some(scene) = ctx.scene.as_deref_mut() {
+                    scene.sky_mut().step_warp(steps);
+                }
+            }
+            Action::StepExposure(stops) => ctx.shell.exposure_step_ev += stops,
+        }
+    }
+
+    /// The left button: a brush while the mouse turns the view, else it captures the cursor.
+    fn click(&self, ctx: &mut Ctx) {
+        if !(ctx.shell.cursor_captured || ctx.shell.looking) {
+            ctx.shell.cursor_captured = true;
+        } else if let Some(scene) = ctx.scene.as_deref_mut() {
+            let BrushSettings { op, radius_voxels } = self.brush;
+            apply_brush_along_view(scene, &ctx.view.camera, op, radius_voxels, 0.0);
+        }
+    }
+
+    /// Drops a waypoint at the aimed surface point within the brush reach, or at the feet.
+    fn drop_waypoint(&mut self, ctx: &Ctx) {
+        let Some(scene) = ctx.scene.as_deref() else {
+            return;
+        };
+        let reach = BRUSH_REACH_CHUNKS * scene.config().chunk_extent_m();
+        let (eye, direction) = ctx.view.aim();
+        let at = scene
+            .raycast(eye, direction, reach)
+            .unwrap_or(match ctx.view.player.mode {
+                PlayerMode::Walk => ctx.view.player.feet.m,
+                PlayerMode::Fly => eye.m,
+            });
+        self.waypoints.drop_at(WorldPos::body_fixed(at));
+    }
+
+    fn hud_data(&self, ctx: &Ctx, pixels_per_point: f32) -> HudData {
+        let (camera, player) = (&ctx.view.camera, &ctx.view.player);
+        let scene = ctx.scene.as_deref();
+        let camera_m = camera.position.m;
+        let (w, h) = ctx.renderer.surface_size();
+        let view_proj = camera.view_proj();
+        let radius_m = scene.map_or(0.0, |w| w.planet().radius_m());
+        let from = match player.mode {
+            PlayerMode::Walk => player.feet.m,
+            PlayerMode::Fly => camera_m,
+        };
+        let waypoints = self
+            .waypoints
+            .iter()
+            .enumerate()
+            .map(|(i, p)| HudWaypoint {
+                name: p.name.clone(),
+                marker: nav::project(view_proj, camera_m, p.position.m, w, h),
+                bearing_deg: nav::bearing_deg(from, p.position.m),
+                distance_m: match player.mode {
+                    PlayerMode::Walk => nav::surface_distance_m(from, p.position.m, radius_m),
+                    PlayerMode::Fly => (p.position.m - from).length(),
+                },
+                active: self.waypoints.active() == Some(i),
+            })
+            .collect();
+        let (landmarks, notice, landmark_list) = self.hud_landmarks(ctx, from, radius_m, w, h);
+        let sky = scene.map(PlanetScene::sky);
+        HudData {
+            mode: player.mode.name(),
+            grounded: player.grounded,
+            heading_deg: nav::heading_deg(camera_m, camera.forward()),
+            speed_m_s: camera.speed_m_s,
+            speed_scale: camera.speed_scale,
+            altitude_m: scene.map_or(0.0, |w| {
+                // On foot the eye's clearance from the nearest terrain, while the resident field
+                // can measure it (its samples saturate a few voxels out); in flight, or beyond
+                // that, the height over the sampler's surface.
+                let clearance_m = w.distance_m_at(camera_m);
+                let saturation_m = (f64::from(i8::MAX) - 1.0) / f64::from(DISTANCE_UNITS_PER_VOXEL)
+                    * w.config().voxel_size_m;
+                if player.mode == PlayerMode::Walk && clearance_m < saturation_m {
+                    clearance_m
+                } else {
+                    w.altitude_m(camera_m)
+                }
+            }),
+            elevation_m: camera_m.length() - radius_m,
+            time_text: sky.map_or_else(String::new, |s| clock_text(s.local_time(camera_m))),
+            warp: sky.map_or(1.0, Sky::warp),
+            brush: self.brush.hud_text(),
+            waypoints,
+            landmarks,
+            notice,
+            landmark_list,
+            cursor_captured: ctx.shell.cursor_captured,
+            pixels_per_point,
+            status: ctx.shell.status.clone(),
+        }
+    }
+
+    /// Sighted landmarks as faint markers, the newest discovery notice, and the list of sighted
+    /// and found landmarks when it is open (D70).
+    fn hud_landmarks(
+        &self,
+        ctx: &Ctx,
+        from: DVec3,
+        radius_m: f64,
+        w: u32,
+        h: u32,
+    ) -> (
+        Vec<HudLandmark>,
+        Option<hud::HudNotice>,
+        Option<Vec<String>>,
+    ) {
+        let Some(d) = &self.discovery else {
+            return (Vec::new(), None, None);
+        };
+        let begin = Instant::now();
+        let camera_m = ctx.view.camera.position.m;
+        let view_proj = ctx.view.camera.view_proj();
+        let distance = |p: DVec3| match ctx.view.player.mode {
+            PlayerMode::Walk => nav::surface_distance_m(from, p, radius_m),
+            PlayerMode::Fly => (p - from).length(),
+        };
+        let mut markers = Vec::new();
+        let mut list = d.show_list.then(Vec::new);
+        for (e, seen) in d.log() {
+            let top = e.dir * (radius_m + e.top_m());
+            if seen == Seen::Sighted {
+                markers.push(HudLandmark {
+                    name: e.name.clone(),
+                    marker: nav::project(view_proj, camera_m, top, w, h),
+                    bearing_deg: nav::bearing_deg(from, top),
+                    distance_m: distance(top),
+                });
+            }
+            if let Some(list) = &mut list {
+                list.push(format!(
+                    "{:<8} {} ({}) {}",
+                    if seen == Seen::Found {
+                        "found"
+                    } else {
+                        "sighted"
+                    },
+                    e.name,
+                    e.kind.name(),
+                    distance_text(distance(top))
+                ));
+            }
+        }
+        if let Some(list) = &mut list {
+            let (sighted, found) = d.counts();
+            list.insert(
+                0,
+                format!(
+                    "Landmarks: {found} found, {sighted} sighted of {}",
+                    d.table().entries().len()
+                ),
+            );
+        }
+        let notice = d.notice(ctx.shell.now_s).map(|(n, left)| hud::HudNotice {
+            text: n.text.clone(),
+            found: n.found,
+            fade: left as f32,
+        });
+        d.record_hud_us(begin.elapsed().as_secs_f64() * 1.0e6);
+        (markers, notice, list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_held_down_acts_once() {
+        for (code, want) in [
+            (KeyCode::KeyV, Action::ToggleMode),
+            (KeyCode::KeyN, Action::DropWaypoint),
+            (KeyCode::Tab, Action::CycleWaypoint),
+            (KeyCode::Backspace, Action::RemoveWaypoint),
+            (KeyCode::KeyB, Action::SwitchBrush),
+            (KeyCode::KeyH, Action::ToggleHud),
+            (KeyCode::KeyL, Action::ToggleLandmarks),
+            (KeyCode::F3, Action::ToggleOverlay),
+            (KeyCode::F12, Action::Screenshot),
+            (KeyCode::Comma, Action::StepWarp(-1)),
+            (KeyCode::Period, Action::StepWarp(1)),
+            (KeyCode::Escape, Action::Escape),
+        ] {
+            assert_eq!(action(code, false), Some(want), "{code:?}");
+            assert_eq!(action(code, true), None, "{code:?} repeated");
+        }
+    }
+
+    #[test]
+    fn the_brush_radius_and_the_exposure_follow_a_held_key() {
+        for (code, want) in [
+            (KeyCode::BracketLeft, Action::StepBrushRadius(-1.0)),
+            (KeyCode::BracketRight, Action::StepBrushRadius(1.0)),
+            (KeyCode::Minus, Action::StepExposure(-EXPOSURE_STEP_EV)),
+            (KeyCode::Equal, Action::StepExposure(EXPOSURE_STEP_EV)),
+        ] {
+            assert_eq!(action(code, false), Some(want), "{code:?}");
+            assert_eq!(action(code, true), Some(want), "{code:?} repeated");
+        }
+    }
+
+    /// The movement keys stay unbound, so the engine's defaults move the view.
+    #[test]
+    fn the_movement_keys_are_the_engines() {
+        for code in [
+            KeyCode::KeyW,
+            KeyCode::KeyA,
+            KeyCode::KeyS,
+            KeyCode::KeyD,
+            KeyCode::KeyE,
+            KeyCode::KeyQ,
+            KeyCode::KeyC,
+            KeyCode::Space,
+            KeyCode::ShiftLeft,
+            KeyCode::ControlLeft,
+        ] {
+            assert_eq!(action(code, false), None, "{code:?}");
+        }
+    }
+
+    #[test]
+    fn escape_frees_the_cursor_before_it_quits() {
+        let mut shell = Shell {
+            cursor_captured: true,
+            ..Default::default()
+        };
+        escape(&mut shell);
+        assert!(!shell.cursor_captured && !shell.quit);
+        escape(&mut shell);
+        assert!(shell.quit);
+    }
+
+    #[test]
+    fn the_brush_stays_in_its_range_and_names_itself() {
+        let mut brush = BrushSettings {
+            op: BrushOp::Dig,
+            radius_voxels: 3.0,
+        };
+        assert_eq!(brush.overlay_text(), "dig, 3 voxels");
+        brush.switch();
+        assert_eq!(brush.overlay_text(), "place rock, 3 voxels");
+        assert_eq!(brush.hud_text(), "place rock 3");
+        brush.step_radius(-100.0);
+        assert_eq!(brush.radius_voxels, BRUSH_RADIUS_MIN_VOXELS);
+        brush.step_radius(100.0);
+        assert_eq!(brush.radius_voxels, BRUSH_RADIUS_MAX_VOXELS);
+        brush.switch();
+        assert_eq!(brush.op, BrushOp::Dig);
+    }
+
+    #[test]
+    fn there_is_no_discovery_line_without_a_table() {
+        let game = VoxelGame::new(GameArgs::default(), 3.0);
+        assert!(game.bench_lines().is_empty());
+        let rows = game.overlay_rows();
+        assert_eq!(rows, [("brush", "dig, 3 voxels".to_string())]);
+    }
+}

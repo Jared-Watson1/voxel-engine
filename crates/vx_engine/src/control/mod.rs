@@ -3,3 +3,137 @@
 pub mod camera;
 pub mod geometry;
 pub mod player;
+
+use glam::DVec3;
+use vx_core::WorldPos;
+use winit::keyboard::KeyCode;
+
+use crate::harness::flight::Flight;
+use camera::{FlyCamera, MoveInput};
+use player::{Player, PlayerMode};
+
+/// The player's view: the camera, the walker under it and the movement keys that drive both.
+pub struct ViewController {
+    pub camera: FlyCamera,
+    pub player: Player,
+    /// The movement keys held.
+    pub input: MoveInput,
+    /// The scripted flight that moves the camera instead of the keys.
+    pub flight: Option<Flight>,
+    /// Whether the fly camera keeps clear of the terrain.
+    pub fly_clearance: bool,
+}
+
+impl ViewController {
+    pub fn new(camera: FlyCamera, player: Player, fly_clearance: bool) -> Self {
+        Self {
+            camera,
+            player,
+            input: MoveInput::default(),
+            flight: None,
+            fly_clearance,
+        }
+    }
+
+    /// The eye and the direction it looks in, for a pick ray.
+    pub fn aim(&self) -> (WorldPos, DVec3) {
+        (self.camera.position, self.camera.forward())
+    }
+
+    /// Switches between the fly camera and the walker, not during a scripted flight. Leaving
+    /// flight drops the character from the eye position; leaving the ground keeps the eye where
+    /// it is.
+    pub fn toggle_mode(&mut self) {
+        if self.flight.is_some() {
+            return;
+        }
+        self.player.mode = match self.player.mode {
+            PlayerMode::Fly => {
+                self.player.stand_under_eye(self.camera.position.m);
+                PlayerMode::Walk
+            }
+            PlayerMode::Walk => PlayerMode::Fly,
+        };
+    }
+
+    /// Holds or releases a movement key; other keys do nothing.
+    pub fn set_key(&mut self, code: KeyCode, pressed: bool) {
+        let input = &mut self.input;
+        match code {
+            KeyCode::KeyW => input.forward = pressed,
+            KeyCode::KeyS => input.back = pressed,
+            KeyCode::KeyA => input.left = pressed,
+            KeyCode::KeyD => input.right = pressed,
+            KeyCode::Space | KeyCode::KeyE => input.up = pressed,
+            KeyCode::KeyQ | KeyCode::KeyC => input.down = pressed,
+            KeyCode::ShiftLeft | KeyCode::ShiftRight => input.boost = pressed,
+            KeyCode::ControlLeft | KeyCode::ControlRight => input.slow = pressed,
+            _ => {}
+        }
+    }
+
+    pub fn release_keys(&mut self) {
+        self.input = MoveInput::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harness::flight::FastFlight;
+    use vx_core::Projection;
+
+    /// A walker and a camera on a 10 km planet.
+    fn view() -> ViewController {
+        let eye = DVec3::Y * 10_000.0;
+        let projection = Projection {
+            fov_y_rad: 1.0,
+            aspect: 1.5,
+            near_m: 0.05,
+        };
+        let position = WorldPos::body_fixed(eye);
+        let mut player = Player::new(PlayerMode::Walk, position);
+        player.stand_under_eye(eye);
+        let camera = FlyCamera::looking_at(position, eye + DVec3::X, projection);
+        ViewController::new(camera, player, true)
+    }
+
+    #[test]
+    fn release_keys_leaves_nothing_held() {
+        let mut view = view();
+        for code in [KeyCode::KeyW, KeyCode::Space, KeyCode::ShiftLeft] {
+            view.set_key(code, true);
+        }
+        assert!(view.input.forward && view.input.up && view.input.boost);
+        view.set_key(KeyCode::Space, false);
+        assert!(view.input.forward && !view.input.up);
+        view.release_keys();
+        assert_eq!(view.input, MoveInput::default());
+    }
+
+    #[test]
+    fn the_mode_toggles_except_on_a_scripted_flight() {
+        let mut view = view();
+        view.toggle_mode();
+        assert_eq!(view.player.mode, PlayerMode::Fly);
+        view.camera.position.m *= 1.5;
+        view.toggle_mode();
+        assert_eq!(view.player.mode, PlayerMode::Walk);
+        let below = view.camera.position.m.length() - view.player.feet.m.length();
+        assert!((below - player::EYE_ABOVE_FEET_M).abs() < 1.0e-6, "{below}");
+        let (up, ahead) = (view.camera.up(), view.camera.forward());
+        view.flight = Some(Flight::Fast(FastFlight::new(
+            10_000.0, up, ahead, 300.0, 300.0, 30.0,
+        )));
+        view.toggle_mode();
+        assert_eq!(view.player.mode, PlayerMode::Walk);
+    }
+
+    #[test]
+    fn the_aim_is_the_eye_and_the_view_direction() {
+        let view = view();
+        let (from, direction) = view.aim();
+        assert_eq!(from, view.camera.position);
+        assert_eq!(direction, view.camera.forward());
+    }
+}

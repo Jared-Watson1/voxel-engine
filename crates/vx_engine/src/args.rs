@@ -3,11 +3,13 @@ use std::path::PathBuf;
 use anyhow::{Context, bail};
 use vx_core::{AdapterKind, QualityPreset, Weather};
 
+use crate::game::SceneDesc;
 use crate::scene::edits::{BRUSH_RADIUS_MAX_VOXELS, BRUSH_RADIUS_MIN_VOXELS, BRUSH_RADIUS_VOXELS};
 use crate::scene::exposure::Exposure;
 
-/// The command line options any game on the engine has. Every scale value still comes from the config files; the overrides
-/// below replace single fields for one run and are validated against the same ranges.
+/// The command line options any game on the engine has. Every scale value still comes from the
+/// config files; the overrides below replace single fields for one run and are validated against
+/// the same ranges.
 #[derive(Debug, Clone)]
 pub struct EngineArgs {
     pub assets_dir: PathBuf,
@@ -156,6 +158,15 @@ impl EngineArgs {
                 "the automatic choice for the adapter",
             )
         }
+    }
+
+    /// Fills in the planet the game asks for; a flag of the command line wins over it. The config
+    /// parsers put these fields over the files, on every reload too.
+    pub fn with_scene(mut self, desc: SceneDesc) -> Self {
+        self.seed = self.seed.or(desc.seed);
+        self.radius_km = self.radius_km.or(desc.radius_km);
+        self.lod_levels = self.lod_levels.or(desc.lod_levels);
+        self
     }
 
     /// Automatic in interactive runs and with `--auto-exposure` (then `--exposure` is the

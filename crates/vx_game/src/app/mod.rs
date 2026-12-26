@@ -11,36 +11,32 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
 use glam::DVec3;
-use vx_core::{BudgetMonitor, FileWatcher, JobSystem, Projection, QualityPreset, WorldPos};
+use vx_core::{
+    BudgetMonitor, FileWatcher, FixedStep, JobSystem, Projection, QualityPreset, WorldPos,
+};
 use vx_render::{FrameStatus, GpuTimings, RenderSettings, Renderer, SHADER_FILES};
-use vx_voxel::{BrushOp, Material};
 use vx_worldgen::{AtlasProgress, AtlasReport};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{
-    DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent,
+    DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent,
 };
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
-use crate::args::GameArgs;
-use crate::discovery::{DiscoveryState, Event as DiscoveryEvent};
-use crate::waypoints::Waypoints;
 use startup::{Startup, spawn_startup};
 use vx_engine::args::EngineArgs;
-use vx_engine::control::camera::{FlyCamera, MoveInput};
-use vx_engine::control::player::{Player, PlayerMode};
+use vx_engine::control::ViewController;
+use vx_engine::control::camera::FlyCamera;
+use vx_engine::control::player::{MAX_STEPS_PER_FRAME, Player, PlayerMode, STEP_S};
+use vx_engine::game::{Ctx, Game, Handled, InputEvent, Shell};
 use vx_engine::harness::Automation;
 use vx_engine::harness::capture::{self, CaptureOutcome};
-use vx_engine::harness::flight::Flight;
 use vx_engine::harness::peaks::BenchPeaks;
 use vx_engine::harness::river_walk::RiverWalk;
 use vx_engine::harness::stats::{FrameSamples, FrameSections};
 use vx_engine::scene::PlanetScene;
-use vx_engine::scene::edits::{
-    BRUSH_RADIUS_MAX_VOXELS, BRUSH_RADIUS_MIN_VOXELS, BRUSH_REACH_CHUNKS, apply_brush_along_view,
-};
 use vx_engine::scene::exposure::Exposure;
 use vx_engine::scene::resolution::DynamicResolution;
 use vx_engine::scene::rivers::RiverSet;
@@ -51,20 +47,20 @@ const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
 const NEAR_PLANE_M: f32 = 0.05;
 /// Pixel scroll deltas (trackpads) per scroll line.
 const PIXELS_PER_SCROLL_LINE: f64 = 40.0;
-/// Exposure change per key press in stops.
-const EXPOSURE_STEP_EV: f32 = 0.5;
 
-pub struct App {
+pub struct App<G: Game> {
     args: EngineArgs,
-    game_args: GameArgs,
-    running: Option<Running>,
+    /// The game's options until [`Game::init`] takes them.
+    game_args: G::Args,
+    running: Option<(Running, G)>,
     exit_code: i32,
 }
 
-impl App {
-    pub fn new(args: EngineArgs, game_args: GameArgs) -> Self {
+impl<G: Game> App<G> {
+    pub fn new(args: EngineArgs, game_args: G::Args) -> Self {
+        let desc = G::scene(&args, &game_args);
         Self {
-            args,
+            args: args.with_scene(desc),
             game_args,
             running: None,
             exit_code: 0,
@@ -81,20 +77,17 @@ struct Running {
     renderer: Renderer,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
-    camera: FlyCamera,
+    view: ViewController,
     camera_placed: bool,
-    player: Player,
-    waypoints: Waypoints,
-    /// The landmarks sighted and found this session (D70).
-    discovery: Option<DiscoveryState>,
-    input: MoveInput,
-    looking: bool,
-    cursor_captured: bool,
-    show_hud: bool,
-    /// `--landmark-list`: open the list of landmarks of each new world.
-    landmark_list_at_start: bool,
-    show_overlay: bool,
-    fly_clearance: bool,
+    shell: Shell,
+    /// What the window's cursor is, which follows `Shell::cursor_captured`.
+    cursor_grabbed: bool,
+    /// A hook asked to leave the loop.
+    quit: bool,
+    /// The time spent in hooks since it was last taken, for `FrameSections::game_ms`.
+    game_ms: f64,
+    /// The steps of [`Game::fixed_update`].
+    fixed_step: FixedStep,
     world_path: PathBuf,
     system_path: PathBuf,
     shader_dir: PathBuf,
@@ -120,8 +113,6 @@ struct Running {
     river_walk_heading: Option<DVec3>,
     world_error: Option<String>,
     shader_error: Option<String>,
-    brush: BrushSettings,
-    flight: Option<Flight>,
     budget_monitor: BudgetMonitor,
     last_frame: Instant,
     started: Instant,
@@ -151,13 +142,17 @@ struct Running {
     dynamic_resolution: Option<DynamicResolution>,
 }
 
-impl ApplicationHandler for App {
+impl<G: Game> ApplicationHandler for App<G> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.running.is_some() {
             return;
         }
-        match Running::new(event_loop, &self.args, &self.game_args) {
-            Ok(running) => self.running = Some(running),
+        match Running::new(event_loop, &self.args, G::TITLE) {
+            Ok(mut running) => {
+                let game_args = std::mem::take(&mut self.game_args);
+                let game = running.hook(&self.args, |ctx| G::init(ctx, game_args));
+                self.running = Some((running, game));
+            }
             Err(e) => {
                 tracing::error!("startup failed: {e:#}");
                 self.exit_code = 1;
@@ -167,35 +162,40 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(running) = &mut self.running else {
+        let Some((running, game)) = &mut self.running else {
             return;
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => running.renderer.resize(size.width, size.height),
             WindowEvent::RedrawRequested => {
-                if let Some(code) = running.frame(&self.args) {
+                if let Some(code) = running.frame(game, &self.args) {
                     self.exit_code = code;
                     event_loop.exit();
                 }
             }
             // Measurement and capture runs ignore input so the camera stays where it was placed.
             _ if self.args.automated() => {}
-            event => running.input_event(event_loop, event),
+            event => {
+                running.input_event(game, &self.args, event);
+                if running.quit {
+                    event_loop.exit();
+                }
+            }
         }
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        if let (Some(running), DeviceEvent::MouseMotion { delta }) = (&mut self.running, event)
-            && (running.looking || running.cursor_captured)
+        if let (Some((running, _)), DeviceEvent::MouseMotion { delta }) = (&mut self.running, event)
+            && (running.shell.looking || running.shell.cursor_captured)
             && !self.args.automated()
         {
-            running.camera.look(delta.0, delta.1);
+            running.view.camera.look(delta.0, delta.1);
         }
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(running) = &self.running {
+        if let Some((running, _)) = &self.running {
             running.window.request_redraw();
         }
     }
@@ -209,99 +209,59 @@ impl ApplicationHandler for App {
 }
 
 impl Running {
-    fn input_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
-        // egui consumes every Tab for focus navigation, so the waypoint key is read before it.
+    /// Runs a hook of the game and serves what it asked of the window and the loop.
+    fn hook<R>(&mut self, args: &EngineArgs, hook: impl FnOnce(&mut Ctx) -> R) -> R {
+        let begin = Instant::now();
+        self.shell.now_s = self.started.elapsed().as_secs_f64();
+        self.shell.settled = self.automation != Automation::WaitingForWorld;
+        self.shell.status = self.startup_status();
+        let result = hook(&mut Ctx {
+            scene: self.scene.as_mut(),
+            view: &mut self.view,
+            renderer: &mut self.renderer,
+            jobs: &self.jobs,
+            args,
+            shell: &mut self.shell,
+        });
+        self.game_ms += begin.elapsed().as_secs_f64() * 1.0e3;
+        self.serve_shell();
+        result
+    }
+
+    fn serve_shell(&mut self) {
+        let asked = self.shell.take_requests();
+        self.quit |= asked.quit;
+        if asked.capture {
+            self.request_capture(None);
+        }
+        if asked.exposure_step_ev != 0.0 {
+            self.exposure.step(asked.exposure_step_ev);
+        }
+        self.apply_cursor_capture();
+    }
+
+    fn input_event<G: Game>(&mut self, game: &mut G, args: &EngineArgs, event: WindowEvent) {
+        // egui consumes every Tab for focus navigation, so the game reads it before egui, which
+        // never sees it.
         if let WindowEvent::KeyboardInput { event: key, .. } = &event
             && key.physical_key == PhysicalKey::Code(KeyCode::Tab)
         {
-            if key.state == ElementState::Pressed && !key.repeat {
-                self.waypoints.cycle();
-            }
+            self.key_event(game, args, key);
             return;
         }
         let response = self.egui_state.on_window_event(&self.window, &event);
         match event {
-            WindowEvent::KeyboardInput { event, .. } if !response.consumed => {
-                let pressed = event.state == ElementState::Pressed;
-                if let PhysicalKey::Code(code) = event.physical_key {
-                    match code {
-                        KeyCode::Escape if pressed && !event.repeat => {
-                            if self.cursor_captured {
-                                self.set_cursor_captured(false);
-                            } else {
-                                event_loop.exit();
-                            }
-                        }
-                        KeyCode::KeyV if pressed && !event.repeat => self.toggle_mode(),
-                        KeyCode::KeyN if pressed && !event.repeat => self.drop_waypoint(),
-                        KeyCode::Backspace if pressed && !event.repeat => {
-                            self.waypoints.remove_active();
-                        }
-                        KeyCode::KeyH if pressed && !event.repeat => self.show_hud = !self.show_hud,
-                        KeyCode::KeyL if pressed && !event.repeat => {
-                            if let Some(d) = &mut self.discovery {
-                                d.show_list = !d.show_list;
-                            }
-                        }
-                        KeyCode::F3 if pressed && !event.repeat => {
-                            self.show_overlay = !self.show_overlay;
-                        }
-                        KeyCode::F12 if pressed && !event.repeat => self.request_capture(None),
-                        KeyCode::KeyB if pressed && !event.repeat => {
-                            self.brush.op = match self.brush.op {
-                                BrushOp::Dig => BrushOp::Place(Material::ROCK),
-                                BrushOp::Place(_) => BrushOp::Dig,
-                            };
-                        }
-                        KeyCode::BracketLeft if pressed => {
-                            self.brush.radius_voxels =
-                                (self.brush.radius_voxels - 1.0).max(BRUSH_RADIUS_MIN_VOXELS);
-                        }
-                        KeyCode::BracketRight if pressed => {
-                            self.brush.radius_voxels =
-                                (self.brush.radius_voxels + 1.0).min(BRUSH_RADIUS_MAX_VOXELS);
-                        }
-                        KeyCode::Comma if pressed && !event.repeat => {
-                            if let Some(scene) = &mut self.scene {
-                                scene.sky_mut().step_warp(-1);
-                            }
-                        }
-                        KeyCode::Period if pressed && !event.repeat => {
-                            if let Some(scene) = &mut self.scene {
-                                scene.sky_mut().step_warp(1);
-                            }
-                        }
-                        KeyCode::Minus if pressed => self.exposure.step(-EXPOSURE_STEP_EV),
-                        KeyCode::Equal if pressed => self.exposure.step(EXPOSURE_STEP_EV),
-                        _ => self.set_key(code, pressed),
-                    }
+            WindowEvent::KeyboardInput { event: key, .. } if !response.consumed => {
+                self.key_event(game, args, &key);
+            }
+            WindowEvent::MouseInput { button, state, .. } => {
+                let pressed = state == ElementState::Pressed;
+                if button == MouseButton::Right {
+                    self.shell.looking = pressed && !response.consumed;
                 }
-            }
-            WindowEvent::MouseInput {
-                button: MouseButton::Right,
-                state,
-                ..
-            } => {
-                self.looking = state == ElementState::Pressed && !response.consumed;
-            }
-            WindowEvent::MouseInput {
-                button: MouseButton::Left,
-                state: ElementState::Pressed,
-                ..
-            } if !response.consumed => {
-                if self.cursor_captured || self.looking {
-                    if let Some(scene) = &mut self.scene {
-                        let brush = self.brush;
-                        apply_brush_along_view(
-                            scene,
-                            &self.camera,
-                            brush.op,
-                            brush.radius_voxels,
-                            0.0,
-                        );
-                    }
-                } else {
-                    self.set_cursor_captured(true);
+                if !response.consumed {
+                    let click = InputEvent::Click { button, pressed };
+                    self.hook(args, |ctx| game.input(ctx, &click));
                 }
             }
             WindowEvent::MouseWheel { delta, .. } if !response.consumed => {
@@ -309,24 +269,41 @@ impl Running {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
                     MouseScrollDelta::PixelDelta(p) => p.y / PIXELS_PER_SCROLL_LINE,
                 };
-                self.camera.scroll(lines);
+                let scroll = InputEvent::Scroll { lines };
+                if self.hook(args, |ctx| game.input(ctx, &scroll)) == Handled::No {
+                    self.view.camera.scroll(lines);
+                }
             }
             WindowEvent::Focused(false) => {
-                self.input = MoveInput::default();
-                self.looking = false;
-                self.set_cursor_captured(false);
+                self.view.release_keys();
+                self.shell.looking = false;
+                self.shell.cursor_captured = false;
+                self.apply_cursor_capture();
+                self.hook(args, |ctx| game.input(ctx, &InputEvent::FocusLost));
             }
             _ => {}
         }
     }
 
-    fn new(
-        event_loop: &ActiveEventLoop,
-        args: &EngineArgs,
-        game_args: &GameArgs,
-    ) -> anyhow::Result<Self> {
+    /// Offers a key to the game; one it leaves drives the view.
+    fn key_event<G: Game>(&mut self, game: &mut G, args: &EngineArgs, key: &KeyEvent) {
+        let PhysicalKey::Code(code) = key.physical_key else {
+            return;
+        };
+        let pressed = key.state == ElementState::Pressed;
+        let event = InputEvent::Key {
+            code,
+            pressed,
+            repeat: key.repeat,
+        };
+        if self.hook(args, |ctx| game.input(ctx, &event)) == Handled::No {
+            self.view.set_key(code, pressed);
+        }
+    }
+
+    fn new(event_loop: &ActiveEventLoop, args: &EngineArgs, title: &str) -> anyhow::Result<Self> {
         let attributes = Window::default_attributes()
-            .with_title("Voxel Engine")
+            .with_title(title)
             .with_inner_size(PhysicalSize::new(args.width, args.height));
         let window = Arc::new(event_loop.create_window(attributes)?);
         let mut renderer = Renderer::new(
@@ -404,16 +381,33 @@ impl Running {
                 near_m: NEAR_PLANE_M,
             },
         );
+        let player = Player::new(
+            if args.walk || args.walk_test {
+                PlayerMode::Walk
+            } else if args.automated() || args.altitude_km.is_some() {
+                PlayerMode::Fly
+            } else {
+                PlayerMode::Walk
+            },
+            WorldPos::body_fixed(DVec3::ZERO),
+        );
 
         Ok(Self {
             window,
             renderer,
             egui_ctx,
             egui_state,
-            camera,
+            view: ViewController::new(camera, player, !args.automated()),
             camera_placed: false,
-            input: MoveInput::default(),
-            looking: false,
+            shell: Shell {
+                show_overlay: args.automated() && !args.no_overlay,
+                automated: args.automated(),
+                ..Default::default()
+            },
+            cursor_grabbed: false,
+            quit: false,
+            game_ms: 0.0,
+            fixed_step: FixedStep::new(STEP_S, MAX_STEPS_PER_FRAME),
             world_path,
             system_path,
             shader_dir,
@@ -431,11 +425,6 @@ impl Running {
             start_altitude_km: args.altitude_km,
             world_error: None,
             shader_error: None,
-            brush: BrushSettings {
-                op: BrushOp::Dig,
-                radius_voxels: args.start_brush_radius_voxels(),
-            },
-            flight: None,
             budget_monitor: BudgetMonitor::new(),
             last_frame: Instant::now(),
             started: Instant::now(),
@@ -459,44 +448,14 @@ impl Running {
             start_pitch_deg: args.pitch_deg,
             river_walk: None,
             river_walk_heading: None,
-            player: Player::new(
-                if args.walk || args.walk_test {
-                    PlayerMode::Walk
-                } else if args.automated() || args.altitude_km.is_some() {
-                    PlayerMode::Fly
-                } else {
-                    PlayerMode::Walk
-                },
-                WorldPos::body_fixed(DVec3::ZERO),
-            ),
-            waypoints: Waypoints::default(),
-            discovery: None,
-            cursor_captured: false,
-            fly_clearance: !args.automated(),
-            show_hud: !game_args.no_hud,
-            landmark_list_at_start: game_args.landmark_list,
-            show_overlay: args.automated() && !args.no_overlay,
         })
     }
 
-    fn set_key(&mut self, code: KeyCode, pressed: bool) {
-        let input = &mut self.input;
-        match code {
-            KeyCode::KeyW => input.forward = pressed,
-            KeyCode::KeyS => input.back = pressed,
-            KeyCode::KeyA => input.left = pressed,
-            KeyCode::KeyD => input.right = pressed,
-            KeyCode::Space | KeyCode::KeyE => input.up = pressed,
-            KeyCode::KeyQ | KeyCode::KeyC => input.down = pressed,
-            KeyCode::ShiftLeft | KeyCode::ShiftRight => input.boost = pressed,
-            KeyCode::ControlLeft | KeyCode::ControlRight => input.slow = pressed,
-            _ => {}
-        }
-    }
-
-    /// Locks and hides the cursor (a left click) or frees it (Esc, focus loss).
-    fn set_cursor_captured(&mut self, captured: bool) {
-        if captured == self.cursor_captured {
+    /// Locks and hides the cursor or frees it, as the shell asks. The shell reads the window's
+    /// true state again after a grab the window refused.
+    fn apply_cursor_capture(&mut self) {
+        let captured = self.shell.cursor_captured;
+        if captured == self.cursor_grabbed {
             return;
         }
         let mode = if captured {
@@ -513,25 +472,11 @@ impl Running {
                     .is_err())
         {
             tracing::warn!("cursor grab {mode:?} unavailable: {e}");
+            self.shell.cursor_captured = self.cursor_grabbed;
             return;
         }
         self.window.set_cursor_visible(!captured);
-        self.cursor_captured = captured;
-    }
-
-    /// Switches between the fly camera and the walker. Leaving flight drops the character from
-    /// the eye position; leaving the ground keeps the eye where it is.
-    fn toggle_mode(&mut self) {
-        if self.flight.is_some() {
-            return;
-        }
-        self.player.mode = match self.player.mode {
-            PlayerMode::Fly => {
-                self.player.stand_under_eye(self.camera.position.m);
-                PlayerMode::Walk
-            }
-            PlayerMode::Walk => PlayerMode::Fly,
-        };
+        self.cursor_grabbed = captured;
     }
 
     fn request_capture(&mut self, path: Option<PathBuf>) {
@@ -540,62 +485,5 @@ impl Running {
             Ok(()) => self.capture_path = Some(path),
             Err(e) => tracing::error!("screenshot unavailable: {e}"),
         }
-    }
-}
-
-// The game's part: the brush in the player's hand, the waypoints and the discoveries. Its key
-// bindings are in `Running::input_event`, its HUD data in `report`.
-
-#[derive(Debug, Clone, Copy)]
-struct BrushSettings {
-    op: BrushOp,
-    radius_voxels: f64,
-}
-
-impl Running {
-    /// Sighted and found landmarks (D70): found ones become named waypoints. An automated run
-    /// starts once the world has settled, so a notice is still showing at its screenshot.
-    fn update_discovery(&mut self, args: &EngineArgs) {
-        if args.automated() && self.automation == Automation::WaitingForWorld {
-            return;
-        }
-        let (Some(scene), Some(discovery)) = (&self.scene, &mut self.discovery) else {
-            return;
-        };
-        let eye = self.camera.position.m;
-        let now_s = self.started.elapsed().as_secs_f64();
-        for event in discovery.update(eye, scene.sampler().atlas(), now_s) {
-            match event {
-                DiscoveryEvent::Found(id) => {
-                    let e = &discovery.table().entries()[id as usize];
-                    let radius_m = discovery.table().radius_m();
-                    tracing::info!("found {} ({}, rank {})", e.name, e.kind.name(), e.rank);
-                    self.waypoints.add(
-                        e.name.clone(),
-                        WorldPos::body_fixed(e.dir * (radius_m + e.top_m())),
-                    );
-                }
-                DiscoveryEvent::Sighted(id) => {
-                    let e = &discovery.table().entries()[id as usize];
-                    tracing::info!("sighted {} ({}, rank {})", e.name, e.kind.name(), e.rank);
-                }
-            }
-        }
-    }
-
-    /// Drops a waypoint at the aimed surface point within the brush reach, or at the feet.
-    fn drop_waypoint(&mut self) {
-        let Some(scene) = &self.scene else {
-            return;
-        };
-        let reach = BRUSH_REACH_CHUNKS * scene.config().chunk_extent_m();
-        let direction = self.camera.forward();
-        let at = scene
-            .raycast(self.camera.position, direction, reach)
-            .unwrap_or(match self.player.mode {
-                PlayerMode::Walk => self.player.feet.m,
-                PlayerMode::Fly => self.camera.position.m,
-            });
-        self.waypoints.drop_at(WorldPos::body_fixed(at));
     }
 }

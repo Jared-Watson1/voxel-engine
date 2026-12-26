@@ -60,12 +60,9 @@ impl Waypoints {
         self.list.iter()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.list.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 

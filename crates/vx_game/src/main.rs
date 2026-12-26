@@ -4,10 +4,13 @@
 mod app;
 mod args;
 mod discovery;
+mod game;
 mod hud;
 mod waypoints;
 
+use game::VoxelGame;
 use tracing_subscriber::EnvFilter;
+use vx_engine::game::parse_args;
 use winit::event_loop::{ControlFlow, EventLoop};
 
 fn main() -> anyhow::Result<()> {
@@ -18,7 +21,7 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let Some((args, game_args)) = args::parse(std::env::args().skip(1))? else {
+    let Some((args, game_args)) = parse_args::<VoxelGame>(std::env::args().skip(1))? else {
         println!("{}", args::USAGE);
         return Ok(());
     };
@@ -28,7 +31,7 @@ fn main() -> anyhow::Result<()> {
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = app::App::new(args, game_args);
+    let mut app = app::App::<VoxelGame>::new(args, game_args);
     event_loop.run_app(&mut app)?;
     match app.exit_code() {
         0 => Ok(()),

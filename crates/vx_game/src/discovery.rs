@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use glam::DVec3;
+use vx_engine::harness::bench_line::{BenchLine, fixed};
 use vx_worldgen::{Discovery, DiscoveryEntry, PlanetAtlas};
 
 /// Line of sight tests per frame; candidates take turns.
@@ -68,9 +69,9 @@ pub struct DiscoveryState {
     /// Whether the list of sighted and found landmarks is open (L).
     pub show_list: bool,
     /// Time spent in [`DiscoveryState::update`], for the BENCH-DISCOVERY line.
-    pub update_us_sum: f64,
-    pub update_us_max: f64,
-    pub updates: u64,
+    update_us_sum: f64,
+    update_us_max: f64,
+    updates: u64,
     /// Time spent gathering the HUD's landmark markers (sum, maximum, count), from `&self`.
     hud_us: std::cell::Cell<(f64, f64, u64)>,
 }
@@ -98,13 +99,24 @@ impl DiscoveryState {
         self.hud_us.set((sum + us, max.max(us), n + 1));
     }
 
-    pub fn hud_us_mean(&self) -> f64 {
-        let (sum, _, n) = self.hud_us.get();
-        sum / n.max(1) as f64
-    }
-
-    pub fn hud_us_max(&self) -> f64 {
-        self.hud_us.get().1
+    /// The BENCH-DISCOVERY line: the landmarks sighted and found, and the time spent on them in
+    /// microseconds.
+    pub fn bench_line(&self) -> BenchLine {
+        let (sighted, found) = self.counts();
+        let (hud_us_sum, hud_us_max, hud_updates) = self.hud_us.get();
+        let mean = |sum: f64, n: u64| sum / n.max(1) as f64;
+        let mut line = BenchLine::new("BENCH-DISCOVERY");
+        line.push("landmarks", self.table.entries().len())
+            .push("sighted", sighted)
+            .push("found", found)
+            .push(
+                "update_us_mean",
+                fixed(mean(self.update_us_sum, self.updates), 2),
+            )
+            .push("update_us_max", fixed(self.update_us_max, 2))
+            .push("hud_us_mean", fixed(mean(hud_us_sum, hud_updates), 2))
+            .push("hud_us_max", fixed(hud_us_max, 2));
+        line
     }
 
     pub fn table(&self) -> &Discovery {
@@ -269,6 +281,32 @@ mod tests {
         // Found only once.
         assert!(state.update(at, &atlas, 3.0).is_empty());
         assert_eq!(state.log().count(), 1);
+    }
+
+    /// Scripts read the keys and compare them between runs, so they and their order are pinned.
+    #[test]
+    fn the_bench_line_keeps_its_keys_in_order() {
+        let mut params = PlanetParams::default();
+        params.atlas.cells_per_face = 64;
+        let atlas = PlanetAtlas::placeholder(1, &params);
+        let state = DiscoveryState::new(Arc::new(Discovery::new(&atlas, &params, 1)));
+        state.record_hud_us(3.0);
+        state.record_hud_us(1.0);
+        let line = state.bench_line();
+        assert_eq!(line.tag(), "BENCH-DISCOVERY");
+        assert_eq!(
+            line.keys().collect::<Vec<_>>().join(" "),
+            "landmarks sighted found update_us_mean update_us_max hud_us_mean hud_us_max"
+        );
+        let text = line.to_string();
+        assert!(
+            text.contains(" update_us_mean=0.00 update_us_max=0.00 "),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(" hud_us_mean=2.00 hud_us_max=3.00"),
+            "{text}"
+        );
     }
 
     /// The line of sight test: the form is hidden from behind the horizon and visible from

@@ -12,7 +12,7 @@ use crate::control::geometry::tangent_axes;
 /// Fixed simulation step of the character, so the motion is the same at any frame rate (rule 8).
 pub const STEP_S: f64 = 1.0 / 120.0;
 /// Steps run in one frame at most; time beyond them is dropped (`FixedStep`).
-const MAX_STEPS_PER_FRAME: u32 = 8;
+pub const MAX_STEPS_PER_FRAME: u32 = 8;
 /// Radius of the sphere at the feet and of the sphere at the head.
 pub const BODY_RADIUS_M: f64 = 0.4;
 /// Height of the head sphere's centre above the feet sphere's centre: the body is 1.7 m tall.

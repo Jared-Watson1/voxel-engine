@@ -34,7 +34,9 @@ pub struct OverlayData {
     pub gpu_memory: Option<GpuMemory>,
     pub cull: Option<CullStats>,
     pub budgets: Vec<BudgetUse>,
-    pub brush: String,
+    /// The game's rows and its line of key help (`Game::overlay_rows`, `Game::CONTROLS`).
+    pub game_rows: Vec<(&'static str, String)>,
+    pub controls: &'static str,
     pub flight_progress: Option<f64>,
     pub adapter: String,
     pub present_mode: String,
@@ -75,9 +77,10 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                     ui,
                     "sections",
                     format!(
-                        "polls {:.2}, update {:.2}, egui {:.2}, draw list {:.2}, render {:.2} ms",
+                        "polls {:.2}, update {:.2}, game {:.2}, egui {:.2}, draw list {:.2}, render {:.2} ms",
                         d.sections.polls_ms,
                         d.sections.update_ms,
+                        d.sections.game_ms,
                         d.sections.egui_ms,
                         d.sections.draw_list_ms,
                         d.sections.render_ms
@@ -117,7 +120,9 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                 if let Some(air) = &d.air {
                     row(ui, "air", air.clone());
                 }
-                row(ui, "brush", d.brush.clone());
+                for (label, text) in &d.game_rows {
+                    row(ui, label, text.clone());
+                }
                 if let Some(p) = d.flight_progress {
                     row(ui, "flight", format!("{:.0} %", p * 100.0));
                 }
@@ -395,10 +400,9 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
             for error in [&d.shader_error, &d.world_error].into_iter().flatten() {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
-            ui.weak(
-                "RMB look, WASD move, Space/E up, Q/C down, Shift boost, Ctrl slow, scroll speed, LMB brush, B dig/place, [ ] radius, \
-                 , . time, - = exposure, F12 screenshot",
-            );
+            if !d.controls.is_empty() {
+                ui.weak(d.controls);
+            }
         });
 }
 

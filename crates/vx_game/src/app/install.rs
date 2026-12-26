@@ -13,10 +13,10 @@ use super::Running;
 use super::startup::{
     Startup, direction_at, parse_config, parse_system, rock_palette, spawn_startup,
 };
-use crate::discovery::DiscoveryState;
 use vx_engine::args::EngineArgs;
 use vx_engine::control::camera::FlyCamera;
 use vx_engine::control::geometry::tangent_axes;
+use vx_engine::game::Game;
 use vx_engine::harness::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop};
 use vx_engine::scene::resolution::DynamicResolution;
 use vx_engine::scene::sky::Sky;
@@ -89,7 +89,7 @@ impl Running {
         }
     }
 
-    pub(super) fn poll_startup(&mut self, args: &EngineArgs) {
+    pub(super) fn poll_startup<G: Game>(&mut self, game: &mut G, args: &EngineArgs) {
         if let Some(scene) = &mut self.scene
             && scene.poll_pending(&mut self.renderer)
         {
@@ -145,7 +145,7 @@ impl Running {
                     ));
                     self.atlas_report = Some(startup.atlas_report.clone());
                     let (config, system) = (startup.config, startup.system);
-                    self.replace_world(startup, args);
+                    self.replace_world(startup, game, args);
                     // Automated runs hold the sun where --time-of-day put it, so screenshots and
                     // GPU measurements do not depend on how long streaming took.
                     let warp = args.warp.or(args.automated().then_some(0.0));
@@ -155,12 +155,12 @@ impl Running {
                         scene.sky_mut().set_warp(warp);
                     }
                     let radius_m = system.planet.params.radius_m();
-                    let up = self.camera.up();
+                    let up = self.view.camera.up();
                     let flight = if args.flight_fast {
                         Some(Flight::Fast(FastFlight::new(
                             radius_m,
                             up,
-                            self.camera.forward(),
+                            self.view.camera.forward(),
                             args.fast_speed_m_s,
                             args.fast_height_m,
                             args.fast_seconds,
@@ -169,7 +169,7 @@ impl Running {
                         Some(Flight::Descent(Descent::new(
                             radius_m,
                             up,
-                            self.camera.forward(),
+                            self.view.camera.forward(),
                             args.descent_top_km * 1000.0,
                             args.descent_climb_s,
                         )))
@@ -187,7 +187,7 @@ impl Running {
                     if let Some(flight) = &flight {
                         tracing::info!("scripted flight of {:.0} s", flight.duration_s());
                     }
-                    self.flight = flight;
+                    self.view.flight = flight;
                 }
                 Err(e) => {
                     tracing::error!("startup failed: {e}");
@@ -238,7 +238,7 @@ impl Running {
         );
     }
 
-    fn replace_world(&mut self, startup: Startup, args: &EngineArgs) {
+    fn replace_world<G: Game>(&mut self, startup: Startup, game: &mut G, args: &EngineArgs) {
         let Startup {
             config,
             system,
@@ -313,7 +313,7 @@ impl Running {
                 surface_map: (!args.no_surface_map).then_some(surface_map),
                 weather: args.weather,
             },
-            self.camera.position.m,
+            self.view.camera.position.m,
         );
         if !self.camera_placed {
             // The configured heading belongs to the configured place seen from the ground (D73);
@@ -328,12 +328,10 @@ impl Running {
             self.place_camera(&mut scene, spawn_dir, heading_deg);
         }
         self.river_walk = river_walk;
-        let mut state = DiscoveryState::new(Arc::clone(scene.discovery()));
-        state.show_list = self.landmark_list_at_start;
-        self.discovery = Some(state);
         self.scene = Some(scene);
         self.world_since = Some(Instant::now());
         self.world_error = None;
+        self.hook(args, |ctx| game.scene_ready(ctx));
     }
 
     /// Stands on the surface at `dir` (from [`spawn_direction`]), at the requested local time,
@@ -377,14 +375,13 @@ impl Running {
                 )
             }
         };
-        self.camera =
-            FlyCamera::looking_at(WorldPos::body_fixed(eye), target, self.camera.projection);
+        self.view.camera = FlyCamera::looking_at(
+            WorldPos::body_fixed(eye),
+            target,
+            self.view.camera.projection,
+        );
         scene.set_origin(eye);
         self.camera_placed = true;
-        self.player.stand_under_eye(eye);
-        if self.waypoints.is_empty() {
-            self.waypoints
-                .add("Start", WorldPos::body_fixed(dir * ground));
-        }
+        self.view.player.stand_under_eye(eye);
     }
 }

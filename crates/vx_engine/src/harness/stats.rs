@@ -56,6 +56,9 @@ fn mean(v: &VecDeque<f64>) -> f64 {
 pub struct FrameSections {
     pub polls_ms: f64,
     pub update_ms: f64,
+    /// The game's hooks, the input since the last frame included; the sections around them leave
+    /// them out.
+    pub game_ms: f64,
     pub egui_ms: f64,
     pub draw_list_ms: f64,
     pub render_ms: f64,

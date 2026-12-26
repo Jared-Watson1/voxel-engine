@@ -1,5 +1,3 @@
-use vx_engine::args::EngineArgs;
-
 /// The command line options that belong to this game rather than to the engine.
 #[derive(Debug, Clone, Default)]
 pub struct GameArgs {
@@ -103,26 +101,27 @@ arriving at one finds it (a named waypoint); L lists the sighted and found ones.
 HUD, F3 the debug overlay. , and . slow or
 speed up time (the slowest step pauses), - and = change the exposure, F12 screenshot.";
 
-/// Parses the command line into the engine's and the game's options; `None` for `--help`.
-pub fn parse(it: impl Iterator<Item = String>) -> anyhow::Result<Option<(EngineArgs, GameArgs)>> {
-    let mut game = GameArgs::default();
-    let engine = EngineArgs::parse_with(it, USAGE, &mut |flag, _| {
+impl GameArgs {
+    /// Sets the option of a flag; `false` for one that is not the game's.
+    pub fn take_flag(&mut self, flag: &str) -> bool {
         match flag {
-            "--no-hud" => game.no_hud = true,
-            "--landmark-list" => game.landmark_list = true,
-            _ => return Ok(false),
+            "--no-hud" => self.no_hud = true,
+            "--landmark-list" => self.landmark_list = true,
+            _ => return false,
         }
-        Ok(true)
-    })?;
-    Ok(engine.map(|engine| (engine, game)))
+        true
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::game::VoxelGame;
+    use vx_engine::args::EngineArgs;
+    use vx_engine::game::parse_args;
 
     fn parse(s: &str) -> anyhow::Result<Option<(EngineArgs, GameArgs)>> {
-        super::parse(s.split_whitespace().map(String::from))
+        parse_args::<VoxelGame>(s.split_whitespace().map(String::from))
     }
 
     /// The first word of every usage line that starts with a flag.
