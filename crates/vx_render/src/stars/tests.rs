@@ -193,9 +193,8 @@ fn wgsl_u32_const(name: &str) -> u32 {
 #[test]
 fn the_shader_reads_the_layout_the_buckets_write() {
     assert_eq!(wgsl_u32_const("STAR_HEADER_QUADS") as usize, HEADER_QUADS);
-    // The RGB9E5 exponent offset of `star_light`: the bias plus the mantissa bits.
+    // The RGB9E5 exponent offset of `star_light`: the bias of 15 plus the 9 mantissa bits.
     assert!(NIGHT_WGSL.contains("i32(word >> 27u) - 24 + 127"));
-    assert_eq!(RGB9E5_BIAS + RGB9E5_MANTISSA_BITS, 24);
     assert!(NIGHT_WGSL.contains("var<storage, read> star_buckets: array<vec4<u32>>"));
     // The bucketing runs once per catalogue on the caller's thread.
     let stars = test_catalogue(6000, 9);
@@ -206,6 +205,12 @@ fn the_shader_reads_the_layout_the_buckets_write() {
         start.elapsed().as_secs_f64() * 1.0e3,
         words[0]
     );
+}
+
+/// The colour of an RGB9E5 word, as `star_light` in `night.wgsl`.
+fn rgb9e5_decode(word: u32) -> [f32; 3] {
+    let scale = 2.0_f32.powi((word >> 27) as i32 - 24);
+    [word & 511, (word >> 9) & 511, (word >> 18) & 511].map(|m| m as f32 * scale)
 }
 
 #[test]

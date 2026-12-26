@@ -1,9 +1,10 @@
-//! The shadow maps of the ships (D85) and the light's view of a ship.
+//! The shadow maps of the ships (D85), the light's view of a ship, and the uniform through which
+//! the lighting knows both the maps and the rooms.
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3, Vec4};
 
-use super::MAX_SHIP_SHADOWS;
+use super::{MAX_SHIP_SHADOWS, MAX_SHIPS};
 use crate::{SHADOW_FORMAT, ShadowLight};
 
 /// Edge of a ship's shadow map in texels (D85).
@@ -19,6 +20,22 @@ pub(crate) struct ShipShadowUniform {
     pub light: [f32; 4],
     /// Width of a texel per map in metres; the rest is 0.
     pub texel_m: [f32; 4],
+    /// Per ship, nearest first: camera relative metres into the box about its rooms, -1 to 1.
+    pub rooms: [[[f32; 4]; 3]; MAX_SHIPS],
+    /// x: ships in `rooms`. y: the one the camera is in. z: share of the camera that is. w: 0.
+    pub aboard: [f32; 4],
+}
+
+impl ShipShadowUniform {
+    /// Sets the rooms of ship `i`, in order, and the share of the camera that is `aboard` it.
+    pub(super) fn set_rooms(&mut self, i: usize, rows: [[f32; 4]; 3], aboard: f32) {
+        self.rooms[i] = rows;
+        self.aboard[0] = (i + 1) as f32;
+        if aboard > self.aboard[2] {
+            self.aboard[1] = i as f32;
+            self.aboard[2] = aboard;
+        }
+    }
 }
 
 /// The shadow maps, a 1 x 1 stub until the first ship is uploaded.

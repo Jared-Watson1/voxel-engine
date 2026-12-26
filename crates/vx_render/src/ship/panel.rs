@@ -13,7 +13,7 @@ pub const PANEL_SIZE: (u32, u32) = (2048, 1024);
 const PANEL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub(super) const PANEL_VIEW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-/// What the first instruments make.
+/// What the first ship or the first instruments make.
 struct Drawn {
     egui: egui_wgpu::Renderer,
     target: wgpu::TextureView,
@@ -77,7 +77,7 @@ impl Panel {
         &self.sampler
     }
 
-    /// Changes when the view is replaced: once, by the first instruments.
+    /// Changes when the view is replaced: once, by [`Panel::prepare`].
     pub(super) fn generation(&self) -> u64 {
         u64::from(self.drawn.is_some())
     }
@@ -92,6 +92,11 @@ impl Panel {
                 )
             })
             .sum()
+    }
+
+    /// Makes the texture and its renderer, which the first instruments would otherwise wait for.
+    pub(super) fn prepare(&mut self, device: &wgpu::Device) {
+        self.drawn(device);
     }
 
     fn drawn(&mut self, device: &wgpu::Device) -> &mut Drawn {

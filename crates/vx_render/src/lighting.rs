@@ -827,7 +827,14 @@ fn build(
     };
     let over = Some(wgpu::ColorTargetState {
         format: HDR_FORMAT,
-        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        blend: Some(wgpu::BlendState {
+            // Alpha holds what reaches the camera from the surface, for the light of the ships.
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                ..wgpu::BlendComponent::OVER
+            },
+            ..wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+        }),
         write_mask: wgpu::ColorWrites::ALL,
     });
     let variants = |make: &dyn Fn(bool, bool) -> wgpu::RenderPipeline| {

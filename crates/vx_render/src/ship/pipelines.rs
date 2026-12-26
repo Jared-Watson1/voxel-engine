@@ -202,8 +202,9 @@ impl Pipelines {
                 cache: None,
             })
         };
-        let add = wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::One,
+        // The lighting leaves in alpha what the water and the air let through (`fs_main`).
+        let add = |src_factor| wgpu::BlendComponent {
+            src_factor,
             dst_factor: wgpu::BlendFactor::One,
             operation: wgpu::BlendOperation::Add,
         };
@@ -224,8 +225,8 @@ impl Pipelines {
                 targets: &[(
                     HDR_FORMAT,
                     Some(wgpu::BlendState {
-                        color: add,
-                        alpha: add,
+                        color: add(wgpu::BlendFactor::DstAlpha),
+                        alpha: add(wgpu::BlendFactor::Zero),
                     }),
                 )],
                 depth: Some((DEPTH_FORMAT, wgpu::CompareFunction::Equal, false)),

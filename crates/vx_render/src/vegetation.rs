@@ -1759,25 +1759,28 @@ fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     }
 }
 
-/// The rows into every box of `ships` and their number; a box without a size keeps nothing clear.
+/// The rows into the boxes of `ships` nearest to the camera and their number; a box without a size
+/// keeps nothing clear.
 fn clear_boxes(ships: &[crate::ShipDraw]) -> ([[[f32; 4]; 3]; MAX_CLEAR_BOXES], u32) {
+    let mut boxes: Vec<(f32, [[f32; 4]; 3])> = ships
+        .iter()
+        .flat_map(|ship| {
+            ship.clear_of_plants
+                .map(|(centre, half)| (ship, centre, half))
+        })
+        .filter(|(_, _, half)| half.min_element() > 0.0)
+        .map(|(ship, centre, half)| {
+            let distance = (ship.offset_m + ship.rotation * centre).length() - half.length();
+            (distance, crate::ship::box_rows(ship, centre, half))
+        })
+        .collect();
+    boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+    boxes.truncate(MAX_CLEAR_BOXES);
     let mut rows = [[[0.0; 4]; 3]; MAX_CLEAR_BOXES];
-    let mut count = 0;
-    for ship in ships.iter().take(crate::MAX_SHIPS) {
-        for (centre, half) in ship.clear_of_plants {
-            if half.min_element() <= 0.0 {
-                continue;
-            }
-            let middle = ship.offset_m + ship.rotation * centre;
-            let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|a| ship.rotation * a);
-            for (row, (axis, half)) in rows[count].iter_mut().zip(axes.iter().zip(half.to_array()))
-            {
-                *row = (*axis / half).extend(-axis.dot(middle) / half).to_array();
-            }
-            count += 1;
-        }
+    for (row, (_, of)) in rows.iter_mut().zip(&boxes) {
+        *row = *of;
     }
-    (rows, count as u32)
+    (rows, boxes.len() as u32)
 }
 
 fn build_cull(

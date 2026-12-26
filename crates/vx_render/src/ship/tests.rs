@@ -4,6 +4,7 @@
 
 mod light;
 mod model;
+mod sight;
 
 use glam::{DVec3, Mat4, Quat, Vec3};
 use vx_core::{ShipMesh, ShipVertex};
@@ -186,7 +187,10 @@ fn morning() -> Vec3 {
 fn the_layouts_match_the_wgsl() {
     assert_eq!(
         wgsl_struct_layout(SHIP_WGSL, "Part"),
-        (size_of::<PartEntry>() as u32, vec![0, 16, 32, 48, 64])
+        (
+            size_of::<PartEntry>() as u32,
+            vec![0, 16, 32, 48, 64, 80, 96]
+        )
     );
     assert_eq!(
         wgsl_struct_layout(SHIP_WGSL, "ShadowView").0 as usize,
@@ -203,16 +207,22 @@ fn the_layouts_match_the_wgsl() {
             vec![
                 0,
                 std::mem::offset_of!(ShipShadowUniform, light) as u32,
-                std::mem::offset_of!(ShipShadowUniform, texel_m) as u32
+                std::mem::offset_of!(ShipShadowUniform, texel_m) as u32,
+                std::mem::offset_of!(ShipShadowUniform, rooms) as u32,
+                std::mem::offset_of!(ShipShadowUniform, aboard) as u32
             ]
         )
+    );
+    assert!(
+        crate::shadow::SHADOW_SAMPLE_WGSL.contains(&format!("array<RoomsBox, {MAX_SHIPS}>")),
+        "the shader's number of ships"
     );
 }
 
 #[test]
 fn a_mesh_that_contradicts_itself_is_refused() {
     let good = model::ship(true);
-    assert_eq!(check(&good), Ok(()));
+    assert!(check(&good).is_ok());
     let broken: [fn(&mut ShipMesh); 6] = [
         |m| m.indices.clear(),
         |m| m.indices[3] = m.vertices.len() as u32,
@@ -249,8 +259,8 @@ fn the_shadow_map_spans_the_sphere() {
     }
 }
 
-/// The pipelines with the code of the ships give a frame without ships the same bytes, and a
-/// frame that held one leaves nothing behind.
+/// The pipelines with the code of the ships give a frame without ships the same bytes but for the
+/// alpha, which holds what reaches the camera, and a frame that held one leaves nothing behind.
 #[test]
 fn without_ships_the_image_is_the_same_to_the_byte() {
     let Some(mut t) = Test::new(&model::ship(true)) else {
@@ -272,7 +282,17 @@ fn without_ships_the_image_is_the_same_to_the_byte() {
         let without = t.shoot(&format!("beach-{split}"), &frame, &[]);
         t.scene.passes.lighting.with_ships = Some(true);
         let with = t.shoot(&format!("beach-ship-code-{split}"), &frame, &[]);
-        assert!(without.hdr == with.hdr, "half resolution terms {split}");
+        let colour = |shot: &Shot| {
+            shot.hdr
+                .iter()
+                .map(|c| [c[0], c[1], c[2]])
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            colour(&without) == colour(&with),
+            "half resolution terms {split}"
+        );
+        assert!(without.hdr.iter().all(|c| c[3] == 1.0));
         plain.push(without);
     }
     t.scene.passes.lighting.with_ships = None;
@@ -394,6 +414,51 @@ fn a_pane_covers_what_lies_behind_by_its_opacity() {
     assert!((share / expected - 1.0).abs() < 0.03, "{share} {expected}");
 }
 
+/// Instruments that are white all over, drawn in one frame of `eye`.
+fn show_white(t: &mut Test, eye: Eye) {
+    let whole = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1024.0, 512.0));
+    let mut mesh = egui::Mesh::default();
+    mesh.add_colored_rect(whole, egui::Color32::WHITE);
+    let primitives = [egui::ClippedPrimitive {
+        clip_rect: whole,
+        primitive: egui::epaint::Primitive::Mesh(mesh),
+    }];
+    let mut textures_delta = egui::TexturesDelta::default();
+    let white = egui::ColorImage::filled([1, 1], egui::Color32::WHITE);
+    textures_delta
+        .set
+        .entry(egui::TextureId::default())
+        .or_default()
+        .push(egui::epaint::ImageDelta::full(
+            white,
+            egui::TextureOptions::LINEAR,
+        ));
+    let ui = EguiFrame {
+        primitives: &primitives,
+        textures_delta,
+        pixels_per_point: 2.0,
+    };
+    show(t, eye, ui);
+}
+
+/// One frame of `eye` that draws `ui` on the ship's screens.
+fn show(t: &mut Test, eye: Eye, mut ui: EguiFrame) {
+    let base = t.frame(eye, morning());
+    let draw = t.draw(eye);
+    let s = &mut t.scene;
+    s.passes
+        .ship
+        .update_panel_textures(&s.device, &s.queue, &mut ui);
+    let frame = FrameInput {
+        ships: std::slice::from_ref(&draw),
+        panel: Some(ui),
+        ..base
+    };
+    s.render(&frame, 1);
+    let callbacks = std::mem::take(&mut s.passes.panel_commands);
+    assert!(callbacks.is_empty(), "no callback was drawn");
+}
+
 /// The instruments land on the screen the right way round in their own colours: red at the top
 /// left, green at the bottom right.
 #[test]
@@ -444,25 +509,13 @@ fn the_screen_shows_the_instruments() {
         .entry(egui::TextureId::default())
         .or_default()
         .push(ImageDelta::full(white, egui::TextureOptions::LINEAR));
-    let mut ui = EguiFrame {
+    let ui = EguiFrame {
         primitives: &primitives,
         textures_delta,
         pixels_per_point: 2.0,
     };
-    let base = t.frame(eye, morning());
+    show(&mut t, eye, ui);
     let draw = t.draw(eye);
-    let s = &mut t.scene;
-    s.passes
-        .ship
-        .update_panel_textures(&s.device, &s.queue, &mut ui);
-    let frame = FrameInput {
-        ships: std::slice::from_ref(&draw),
-        panel: Some(ui),
-        ..base
-    };
-    s.render(&frame, 1);
-    let callbacks = std::mem::take(&mut s.passes.panel_commands);
-    assert!(callbacks.is_empty(), "no callback was drawn");
     // Later frames without new instruments keep the last ones.
     let base = t.frame(eye, morning());
     let shot = t.shoot("screen", &base, std::slice::from_ref(&draw));
@@ -490,10 +543,10 @@ fn the_nearest_ships_hold_the_shadow_maps() {
     };
     let frame = t.frame(OUTSIDE, morning());
     let at = |x: f32| ShipDraw {
-        offset_m: Vec3::new(x, -4.0, 0.0),
+        offset_m: turned() * (30.0 * OUTSIDE.towards + Vec3::Z * x),
         ..t.draw(OUTSIDE)
     };
-    let draws = [at(60.0), at(20.0), at(-30.0)];
+    let draws = [at(12.0), at(0.0), at(-12.0)];
     t.shoot("three", &frame, &draws);
     let ship = &t.scene.passes.ship;
     assert_eq!(ship.casters.len(), MAX_SHIP_SHADOWS);
