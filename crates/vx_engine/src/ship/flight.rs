@@ -5,10 +5,11 @@ use std::time::Instant;
 
 use glam::DVec3;
 use vx_core::Pose;
-use vx_physics::{Physics, ShipId};
+use vx_physics::{FlightMode, Physics, ShipId};
 
 use super::aboard::Deck;
 use super::around::{Around, Terrain};
+use super::dock::{DoorUse, Link};
 use super::fleet::{Ship, Ships, ms_since};
 use super::ground::Place;
 use crate::app::motion::Ground;
@@ -41,6 +42,7 @@ impl Ships {
             Some(terrain) => self.fly(dt_s, eye_m, &terrain),
             None => self.wait(),
         }
+        self.step_docks(dt_s, player);
         let field = ground.map(|ground| |p: DVec3| ground.distance_m(p));
         let field = field.as_ref().map(|f| f as &dyn Fn(DVec3) -> f64);
         for ship in &mut self.ships {
@@ -49,7 +51,8 @@ impl Ships {
                 ship.state.velocity_m_s = (pose.position_m - ship.state.pose.position_m) / dt_s;
                 ship.state.pose = pose;
             }
-            ship.step_doors(dt_s, player, field);
+            ship.look_for_land(field);
+            ship.step_doors(dt_s, player, field, &self.links);
             ship.arrange();
         }
         self.spend(begin);
@@ -212,7 +215,8 @@ impl Ship {
 
     /// Lifts a ship out of the ground of a new world, and puts one that stood back onto it.
     fn come_up(&mut self, terrain: &Terrain, physics: &mut Physics) {
-        let (Some(body), Some(flown), false) = (&self.body, self.flown, self.only_stands()) else {
+        let fixed = self.only_stands() || self.state.mode == FlightMode::Docked;
+        let (Some(body), Some(flown), false) = (&self.body, self.flown, fixed) else {
             return;
         };
         let desc = &body.model.physics;
@@ -241,19 +245,48 @@ impl Ship {
         self.take_state(physics);
     }
 
-    fn step_doors(&mut self, dt_s: f64, player: &Player, ground: Option<&dyn Fn(DVec3) -> f64>) {
-        let Some(body) = &self.body else { return };
-        let pose = self.state.pose;
-        // Whoever is aboard stands in the ship's space, wherever the ship has gone since their step.
-        let here = match player.footing() {
+    /// Finds out whether a thing with docks that only stands does so on land.
+    fn look_for_land(&mut self, ground: Option<&dyn Fn(DVec3) -> f64>) {
+        if let (Some(body), Some(ground), true) = (&self.body, ground, self.only_stands())
+            && !body.model.docks.is_empty()
+        {
+            let centre_m = self.state.pose.point_out(body.centre_m);
+            self.on_land = ground(centre_m) < body.radius_m;
+        }
+    }
+
+    /// The walker's feet and up in ship space. Whoever is aboard stands there, wherever the ship has
+    /// gone since their step.
+    pub(super) fn walker_here(&self, player: &Player) -> (DVec3, DVec3) {
+        let pose = &self.state.pose;
+        match player.footing() {
             Footing::Aboard { ship, .. } | Footing::Seated { ship, .. } if ship == self.id => {
                 (player.local_feet_m(), player.local_up())
             }
             _ => (pose.point_in(player.feet().m), pose.dir_in(player.up())),
-        };
+        }
+    }
+
+    fn step_doors(
+        &mut self,
+        dt_s: f64,
+        player: &Player,
+        ground: Option<&dyn Fn(DVec3) -> f64>,
+        links: &[Link],
+    ) {
+        let Some(body) = &self.body else { return };
+        let pose = self.state.pose;
+        let here = self.walker_here(player);
+        let uses: Vec<DoorUse> = (0..body.model.doors.len())
+            .map(|door| self.door_use(links, door))
+            .collect();
         let ground = ground.map(|g| move |p: DVec3| g(pose.point_out(p)));
         let ground = ground.as_ref().map(|g| g as &dyn Fn(DVec3) -> f64);
-        for (door, state) in body.model.doors.iter().zip(&mut self.doors) {
+        for ((door, state), used) in body.model.doors.iter().zip(&mut self.doors).zip(uses) {
+            state.open &= used.may_open;
+            // A ramp that stayed in does not come out under a door that is still open.
+            let ramp_in = used.docked || (state.ramp_in && state.share > 0.0);
+            self.moved |= std::mem::replace(&mut state.ramp_in, ramp_in) != ramp_in;
             let shutting = *state;
             let in_the_way = || {
                 player.mode == PlayerMode::Walk && {
@@ -269,4 +302,4 @@ impl Ship {
 #[cfg(test)]
 mod speed;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

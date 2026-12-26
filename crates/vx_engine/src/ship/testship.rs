@@ -263,6 +263,7 @@ pub(crate) fn test_ship() -> ShipModel {
             }),
             open_s: 1.0,
         }],
+        docks: Vec::new(),
         seats: vec![Seat {
             name: "pilot".into(),
             eye_m: DVec3::new(0.75, floor_m + 1.2, -1.75),
@@ -389,6 +390,85 @@ pub(crate) fn flying_ship() -> ShipModel {
             main: true,
         })
         .to_vec();
+    model
+}
+
+/// Half of the gap between two docked test ships, where neither has a floor.
+#[cfg(test)]
+pub(crate) const GAP_M: f64 = 0.0625;
+/// Cells of the test station's collar along its way out: 4.75 m.
+#[cfg(test)]
+const COLLAR: u32 = 38;
+
+/// The flying ship with a dock at its hatch.
+#[cfg(test)]
+pub(crate) fn docking_ship() -> ShipModel {
+    let mut model = flying_ship();
+    let hatch = block_m(&HATCH);
+    model.docks = vec![super::model::Dock {
+        door: 0,
+        centre_m: hatch.centre_m + DVec3::new(hatch.half_m.x + GAP_M, -hatch.half_m.y, 0.0),
+        outward: DVec3::X,
+        up: DVec3::Y,
+    }];
+    model
+}
+
+/// The test ship as a thing that only stands, with a collar of 4.75 m as a room of its own and a
+/// dock at the end of it. The door is at the collar's outer end or between collar and ship.
+#[cfg(test)]
+pub(crate) fn station_ship(door_outside: bool) -> ShipModel {
+    let mut model = test_ship();
+    let size = UVec3::new(SIZE.x + COLLAR, SIZE.y, SIZE.z);
+    let collar = model.rooms.len() as u8 + 1;
+    let old = model.hull.clone();
+    let [_, high, wide] = HATCH;
+    let opening = |c: UVec3| high.contains(&c.y) && wide.contains(&c.z);
+    let around = |c: UVec3| c.y < high.end + 2 && (wide.start - 2..wide.end + 2).contains(&c.z);
+    let index = |c: UVec3| (c.x + SIZE.x * (c.y + SIZE.y * c.z)) as usize;
+    let within = |c: UVec3| c.x < SIZE.x;
+    let grid = filled(size, old.grid.paints.clone(), |c| match () {
+        _ if within(c) => old.grid.cells[index(c)],
+        _ if around(c) && !opening(c) => HULL,
+        _ => 0,
+    });
+    let first = if door_outside { SIZE.x - 2 } else { SIZE.x - 1 };
+    let last = if door_outside { size.x - 1 } else { size.x };
+    let room = filled(size, Vec::new(), |c| match () {
+        _ if opening(c) && (first..last).contains(&c.x) => collar,
+        _ if within(c) => old.room[index(c)],
+        _ => 0,
+    });
+    model.hull.inside = (grid.cells.iter())
+        .map(|&c| u8::from(c == HULL) * INNER)
+        .collect();
+    model.hull.grid = grid;
+    model.hull.room = room.cells;
+    let hatch = block_m(&HATCH);
+    let length_m = f64::from(COLLAR) * VOXEL_M;
+    let low = hatch.centre_m + DVec3::new(hatch.half_m.x, -hatch.half_m.y, -hatch.half_m.z);
+    model.rooms.push(Room {
+        name: "collar".into(),
+        min_m: low,
+        max_m: low + DVec3::new(length_m, 2.0 * hatch.half_m.y, 2.0 * hatch.half_m.z),
+    });
+    // Neither ramp nor its piece, the last of each.
+    model.parts.pop();
+    model.pieces.pop();
+    model.doors[0].ramp = None;
+    if door_outside {
+        model.doors[0].way.centre_m.x += length_m;
+        model.spots[0].target.centre_m.x += length_m;
+        if let Some(leaf) = model.parts.last_mut() {
+            leaf.at_m.x += length_m;
+        }
+    }
+    model.docks = vec![super::model::Dock {
+        door: 0,
+        centre_m: DVec3::new(low.x + length_m + GAP_M, low.y, hatch.centre_m.z),
+        outward: DVec3::X,
+        up: DVec3::Y,
+    }];
     model
 }
 

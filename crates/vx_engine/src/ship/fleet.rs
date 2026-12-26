@@ -15,6 +15,7 @@ use vx_render::{Renderer, ShipDraw, ShipHandle};
 
 use super::aboard::{Deck, arrange};
 use super::delivery::{Delivery, build_asset, start_build};
+use super::dock::Link;
 use super::door::{DoorState, Placed};
 use super::field::HullField;
 use super::ground::GroundPatches;
@@ -76,6 +77,8 @@ pub(super) struct Ship {
     pub(super) held: Vec<(Drive, f64)>,
     pub(super) glows: Vec<f32>,
     pub(super) lamps: bool,
+    /// A thing that only stands does so on or close to the ground, not up in space.
+    pub(super) on_land: bool,
     /// Something moved since the deck was arranged.
     pub(super) moved: bool,
     pub(super) asset: Option<Asset>,
@@ -135,6 +138,8 @@ pub struct Ships {
     pub(super) next_id: u32,
     pub(super) physics: Physics,
     pub(super) ground: GroundPatches,
+    /// The ships in docks, on their way in or on their way out.
+    pub(super) links: Vec<Link>,
     /// `--no-ships` leaves them out of the picture; they are there all the same.
     pub(super) draw: bool,
     pub(super) draws: Vec<ShipDraw>,
@@ -218,6 +223,7 @@ impl Ships {
             next_id: 0,
             physics: Physics::new(),
             ground: GroundPatches::default(),
+            links: Vec::new(),
             draw,
             draws: Vec::new(),
             to_free: Vec::new(),
@@ -279,6 +285,7 @@ impl Ships {
             held: Vec::new(),
             glows: Vec::new(),
             lamps: true,
+            on_land: true,
             moved: false,
             asset,
             building: None,
@@ -343,8 +350,10 @@ impl Ships {
     }
 
     /// Moves a ship to `pose`, at rest, with everybody in it. Its fuel and its legs stay as they
-    /// are; from there it falls, unless it is a thing that only stands.
+    /// are; from there it falls, unless it is a thing that only stands. A docked ship leaves its
+    /// dock by it; a ship that others are docked to takes them along.
     pub fn place(&mut self, id: ShipId, pose: Pose) {
+        self.leave_dock(id);
         if let Some(ship) = self.ships.iter_mut().find(|s| s.id == id) {
             if let Some(flown) = ship.flown {
                 self.physics.place(flown, pose, DVec3::ZERO);
@@ -360,10 +369,11 @@ impl Ships {
             ship.before = pose;
             ship.moved = true;
         }
+        self.take_docked_along(id);
     }
 
     /// Opens or shuts a door over its time. It opens again while somebody stands in it or on its
-    /// ramp.
+    /// ramp. The door of a dock stays shut while [`Ships::door_may_open`] says no.
     pub fn set_door(&mut self, id: ShipId, door: usize, open: bool) {
         if let Some(ship) = self.get_mut(id) {
             grown(&mut ship.doors, door, DoorState::default()).open = open;

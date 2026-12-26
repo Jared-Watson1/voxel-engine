@@ -317,6 +317,7 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
         lamps,
         low_lamps,
         doors,
+        docks: Vec::new(),
         seats,
         spots,
         screens,

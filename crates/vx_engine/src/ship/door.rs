@@ -23,6 +23,8 @@ pub(crate) struct DoorState {
     /// 0 shut, 1 open.
     pub share: f64,
     pub open: bool,
+    /// The ramp stays in, whatever the door does: a ship is docked there (D99).
+    pub ramp_in: bool,
     /// How far below the ship's level the ramp points when it is all the way out.
     ramp_rad: f64,
     ground_rad: f64,
@@ -51,7 +53,7 @@ impl DoorState {
         let by = dt_s / door.open_s.max(dt_s);
         let target = f64::from(u8::from(self.open));
         self.share += (target - self.share).clamp(-by, by);
-        if let (Some(ramp), Some(ground), true) = (&door.ramp, ground, self.share > 0.0) {
+        if let (Some(ramp), Some(ground), true) = (&door.ramp, ground, self.ramp_is_out()) {
             self.look_in = self.look_in.saturating_sub(1);
             if self.look_in == 0 {
                 self.ground_rad = meet_ground(ramp, door.out, ground);
@@ -64,6 +66,10 @@ impl DoorState {
             self.ramp_rad += (self.ground_rad - self.ramp_rad).clamp(-most, most);
         }
         before != (self.share, self.ramp_rad)
+    }
+
+    fn ramp_is_out(&self) -> bool {
+        self.share > 0.0 && !self.ramp_in
     }
 }
 
@@ -116,7 +122,7 @@ pub(crate) struct Slab {
 impl Slab {
     /// `None` while the ramp is in.
     pub fn new(door: &Door, state: &DoorState) -> Option<Self> {
-        let ramp = door.ramp.as_ref().filter(|_| state.share > 0.0)?;
+        let ramp = door.ramp.as_ref().filter(|_| state.ramp_is_out())?;
         let (level, rest_rad, length_m) = at_rest(ramp, door.out);
         let rad = rest_rad + (state.ramp_rad - rest_rad) * state.share;
         let down = pointing(level, rad);
@@ -241,10 +247,22 @@ pub(crate) fn place_pieces(
     let mut pieces: Vec<Placed> = model
         .pieces
         .iter()
-        .map(|piece| {
+        .enumerate()
+        .map(|(i, piece)| {
             let mut placed = Placed::REST;
+            // The piece of a ramp that stays in lies as if its door were shut.
+            let ramp_in = |drive: Drive| {
+                let Drive::Door(k) = drive else { return false };
+                let of_ramp = (model.doors.get(k).and_then(|d| d.ramp))
+                    .is_some_and(|r| usize::from(r.piece) == i);
+                of_ramp && doors.get(k).is_some_and(|d| d.ramp_in)
+            };
             for &(drive, motion) in &piece.motions {
-                let share = drive_share(drive, model, doors, state, held);
+                let share = if ramp_in(drive) {
+                    0.0
+                } else {
+                    drive_share(drive, model, doors, state, held)
+                };
                 match motion {
                     Motion::Slide { by_m } => placed.offset_m += by_m * share,
                     Motion::Turn {
@@ -268,7 +286,9 @@ pub(crate) fn place_pieces(
         })
         .collect();
     for (door, state) in model.doors.iter().zip(doors) {
-        let Some(ramp) = &door.ramp else { continue };
+        let Some(ramp) = door.ramp.as_ref().filter(|_| !state.ramp_in) else {
+            continue;
+        };
         if let Some(piece) = pieces.get_mut(usize::from(ramp.piece)) {
             let (level, rest_rad, _) = at_rest(ramp, door.out);
             let axis = level.cross(DVec3::NEG_Y).normalize_or(DVec3::X);
