@@ -98,8 +98,8 @@ fn fog_irradiance() -> vec3<f32> {
 }
 
 // Visibility of the shadow light at camera relative `p` on a surface of unit normal `n`, `distance`
-// metres from the camera, behind the terrain, the ships and the fog but not the clouds, whose shadow the
-// terrain takes from the half resolution lighting.
+// metres from the camera, behind the terrain, the ships and the fog but not the clouds, whose
+// shadow the terrain takes from the half resolution lighting.
 fn sun_visibility_under_clouds(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
     var visibility = cascade_sun_visibility(p, n, distance);
     if visibility <= 0.0 {

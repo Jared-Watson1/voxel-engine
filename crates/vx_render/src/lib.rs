@@ -29,13 +29,12 @@
 //! Frame order, as `FramePasses::encode` records it: the shadow cascades (one compute pass culls
 //! and compacts every cascade layer of the frame, each into its own region of the compacted
 //! index buffer, then one depth pass per layer); the shadow maps of the ships (D85); the main
-//! view's cull and compaction, after the
-//! cascades because its region spans the whole buffer they drew from (D37); the G-buffer of the
-//! plants, the ships and the terrain; river depth; the AO prefilter, main and denoise passes; the far shadow (encodes
-//! nothing until D38); the atmosphere LUTs; the sky SH; the water's wave pattern (only when
-//! stale); lighting with the water; the instruments and the ships' own light, glass and screens
-//! (D84, D90); bloom; exposure; tonemap; the upscale (below a render scale
-//! of 1); egui. Each pass is timed with
+//! view's cull and compaction, after the cascades because its region spans the whole buffer they
+//! drew from (D37); the G-buffer of the plants, the ships and the terrain; river depth; the AO
+//! prefilter, main and denoise passes; the far shadow (encodes nothing until D38); the atmosphere
+//! LUTs; the sky SH; the water's wave pattern (only when stale); lighting with the water; the
+//! instruments and the ships' own light, glass and screens (D84, D90); bloom; exposure; tonemap;
+//! the upscale (below a render scale of 1); egui. Each pass is timed with
 //! timestamp queries at its boundaries when the adapter has them ([`GpuTimings`], with the
 //! budget groups of D46); [`GpuMemory`] counts every GPU resource by budgeted group.
 
@@ -512,9 +511,8 @@ impl GpuTimings {
     /// Names of the passes whose cost does not follow the scene's pixel count (M4.7): the
     /// shadow cascades and their culls, the main view's cull, the vegetation cull, the atmosphere
     /// LUTs and the sky SH (fixed sizes), the ships' shadow maps and instruments, the exposure
-    /// (reads the histogram), the upscale and
-    /// egui (the window's size). Dynamic resolution scales the rest
-    /// ([`GpuTimings::scene_scaled_ms`]).
+    /// (reads the histogram), the upscale and egui (the window's size). Dynamic resolution scales
+    /// the rest ([`GpuTimings::scene_scaled_ms`]).
     pub const FIXED_PASSES: [&'static str; 20] = [
         "shadow 0",
         "shadow 1",

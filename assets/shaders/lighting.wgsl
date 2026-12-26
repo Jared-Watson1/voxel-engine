@@ -197,6 +197,10 @@ struct Side {
     inside: bool,
 };
 
+// Distance from the camera within which the air before a face inside a ship counts less than that
+// outside: all of it may lie in the dark room the camera stands in.
+const ROOM_AIR_M: f32 = 40.0;
+
 fn side_of(w: f32) -> Side {
     var out: Side;
     out.inside = SHIPS && w >= 1.5;
@@ -929,10 +933,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // The water (D33, D42): where the pixel lies under it, and whether the camera does. Every
     // term is skipped with the water off (`water.view.z`, `--no-water`), which measures its share,
     // and for a face inside a ship, whose rooms stay dry below the level.
-    var dry = water.view.z <= 0.5;
+    var indoors = false;
     if SHIPS && depth > 0.0 {
-        dry = dry || side_of(textureLoad(normal_tex, coord, 0).w).inside;
+        indoors = side_of(textureLoad(normal_tex, coord, 0).w).inside;
     }
+    let dry = water.view.z <= 0.5 || indoors;
     var hit = no_water();
     var under = false;
     var b = 0.0;
@@ -1034,6 +1039,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             air = split_air;
         } else {
             air = air_path(uv, dir, distance, camera, camera_up, inside, lut_weight, atmosphere_radius_rad);
+        }
+        if indoors {
+            // The sun and the sky do not light the air of a room, so the first metres have none.
+            let share = smoothstep(0.0, ROOM_AIR_M, distance);
+            air.luminance *= share;
+            air.transmittance = mix(vec3<f32>(1.0), air.transmittance, share);
         }
         out = (shade.surface + shade.through * colour) * air.transmittance + air.luminance;
     } else {

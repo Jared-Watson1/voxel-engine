@@ -94,6 +94,16 @@ fn read_rgba8(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Textur
 
 /// Pixels of the G-buffer albedo the red box wrote.
 fn red_pixels(passes: &mut FramePasses, device: &wgpu::Device, queue: &wgpu::Queue) -> usize {
+    red_pixels_with(passes, device, queue, &[])
+}
+
+/// [`red_pixels`] in a frame with `ships`.
+fn red_pixels_with(
+    passes: &mut FramePasses,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    ships: &[crate::ShipDraw],
+) -> usize {
     let (width, height) = (320, 180);
     let display = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("display"),
@@ -110,14 +120,19 @@ fn red_pixels(passes: &mut FramePasses, device: &wgpu::Device, queue: &wgpu::Que
         view_formats: &[],
     });
     let view = display.create_view(&Default::default());
-    let frame = frame_input(
-        10_000.0,
-        30.0,
-        Vec3::new(0.3, 0.8, 0.5),
-        Vec3::new(0.0, 0.0, -1.0),
-        width,
-        height,
-    );
+    let frame = crate::FrameInput {
+        ships,
+        panel: None,
+        egui: None,
+        ..frame_input(
+            10_000.0,
+            30.0,
+            Vec3::new(0.3, 0.8, 0.5),
+            Vec3::new(0.0, 0.0, -1.0),
+            width,
+            height,
+        )
+    };
     for _ in 0..2 {
         passes.timer.begin_frame(device);
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -197,6 +212,32 @@ fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
     );
 
     passes.vegetation.set_placement(handle, placement);
+
+    // A ship's box (D91), turned with it, clears the plant whose foot is inside and no other. The
+    // decision is shared by every view of the cull, so the shadow lists follow it.
+    let foot = placement.offset_m;
+    let turn = glam::Quat::from_rotation_y(0.6);
+    let ship = |centre: Vec3, half: Vec3| crate::ShipDraw {
+        mesh: crate::ShipHandle(0),
+        offset_m: foot - turn * Vec3::new(5.0, 0.0, 2.0),
+        rotation: turn,
+        pieces: Vec::new(),
+        rooms: 0,
+        lamps: 0.0,
+        lamp_scale: 0.0,
+        clear_of_plants: [(Vec3::ZERO, Vec3::ZERO), (centre, half)],
+    };
+    let at_foot = Vec3::new(5.0, 0.0, 2.0);
+    let half = Vec3::new(3.0, 1.0, 0.5);
+    let mut with = |centre, half| {
+        red_pixels_with(&mut passes, &device, &queue, &[ship(centre, half)])
+    };
+    assert_eq!(with(at_foot, half), 0, "a plant stands in the ship");
+    assert_eq!(with(at_foot + Vec3::X * 2.9, half), 0);
+    assert_eq!(with(at_foot + Vec3::X * 3.1, half), drawn);
+    assert_eq!(with(at_foot + Vec3::Z * 0.6, half), drawn);
+    assert_eq!(with(at_foot + Vec3::Y * 1.1, half), drawn);
+    assert_eq!(with(at_foot, Vec3::ZERO), drawn, "a box without a size");
 
     // A level change crossfade (M4.8 S): a layer both levels scatter draws whole from the
     // incoming batch alone; one only this level scatters grows in and shrinks away.
