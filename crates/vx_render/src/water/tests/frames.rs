@@ -266,6 +266,7 @@ fn enabled(frame: &FrameInput<'static>) -> FrameInput<'static> {
             ..WaterView::default()
         },
         ships: &[],
+        ship_light: None,
         panel: None,
         egui: None,
         ..*frame
@@ -1048,6 +1049,7 @@ fn gpu_pass_times_at_1080p() {
                 ..frame.water
             },
             ships: &[],
+            ship_light: None,
             panel: None,
             egui: None,
             ..*frame
@@ -1144,6 +1146,7 @@ fn lighting_variant_times() {
             ..shore.water
         },
         ships: &[],
+        ship_light: None,
         panel: None,
         egui: None,
         ..shore
@@ -1525,6 +1528,7 @@ fn lighting_cost_breakdown() {
                     ..frame.water
                 },
                 ships: &[],
+                ship_light: None,
                 panel: None,
                 egui: None,
                 ..*frame

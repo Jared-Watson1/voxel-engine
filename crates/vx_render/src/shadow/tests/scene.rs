@@ -453,6 +453,7 @@ pub(crate) fn frame_input(
         night: NightView::default(),
         exposure: ExposureControl::Fixed { ev: 0.0 },
         ships: &[],
+        ship_light: None,
         panel: None,
         egui: None,
     }

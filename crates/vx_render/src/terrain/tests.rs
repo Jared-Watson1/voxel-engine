@@ -96,6 +96,7 @@ fn frame_input(view_proj: Mat4, camera_offset_m: Vec3, planet: PlanetView) -> Fr
         night: crate::NightView::default(),
         exposure: crate::ExposureControl::Fixed { ev: 0.0 },
         ships: &[],
+        ship_light: None,
         panel: None,
         egui: None,
     }

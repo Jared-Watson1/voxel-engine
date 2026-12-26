@@ -212,6 +212,7 @@ impl Running {
                 night,
                 exposure: self.exposure.control(),
                 ships: &[],
+                ship_light: None,
                 panel: None,
                 egui: Some(EguiFrame {
                     primitives: &primitives,

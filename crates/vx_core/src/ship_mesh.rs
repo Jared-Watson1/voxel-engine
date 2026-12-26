@@ -49,23 +49,30 @@ pub struct ShipVertex {
     pub light_uv: [u16; 2],
 }
 
-/// Triangles that share a piece and a room.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Triangles that share a piece, a room and a voxel grid.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShipRange {
     /// Index into the placements of a draw.
     pub piece: u16,
     /// Room the range is seen in, `None` for the outside of the hull and what is on it.
     pub room: Option<u8>,
     pub glass: bool,
+    /// Corner of the grid's first cell at rest and the edge of a cell: what the shade per voxel is
+    /// hashed from.
+    pub grid_corner_m: [f32; 3],
+    pub voxel_m: f32,
     pub first_index: u32,
     pub index_count: u32,
 }
+
+/// Greatest light map, 18.9 MB of the 64 MB of `Budgets::GPU_SHIP_BYTES`.
+pub const MAX_LIGHT_MAP: (u32, u32) = (2048, 1024);
 
 /// Light baked per texel of the merged faces (D77). A texel covers up to one hull voxel, and
 /// every face owns its texels, so light never bleeds round a corner or through a wall.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShipLightMap {
-    /// Texels, each side at most 2048.
+    /// Texels, at most [`MAX_LIGHT_MAP`].
     pub size: (u32, u32),
     /// Irradiance of the lamps with their bounces as `Rgb9e5Ufloat`, 1.0 being the irradiance a
     /// draw scales with `ShipDraw::lamp_scale`.

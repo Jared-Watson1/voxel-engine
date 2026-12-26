@@ -876,6 +876,9 @@ pub struct FrameInput<'a> {
     pub exposure: ExposureControl,
     /// The ships in view, at most [`MAX_SHIPS`] (D76).
     pub ships: &'a [ShipDraw],
+    /// The light the ship shadows follow (D85), there whatever the cascades do: a hull must keep
+    /// the sun out at any height and with `shadow` off.
+    pub ship_light: Option<ShadowLight>,
     /// The instruments, drawn into the texture the ships' screens show (D90); without it the
     /// texture keeps what it holds.
     pub panel: Option<EguiFrame<'a>>,

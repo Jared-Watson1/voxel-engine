@@ -40,7 +40,13 @@ pub const STAGE_RIVERS: Stage = Stage(2);
 /// the workers and the queue with the engine, so an automated run waits for them before it
 /// measures and its queue lengths count them.
 pub const STAGE_GAME: Stage = Stage(3);
-pub const STAGE_NAMES: [&str; 4] = ["generate", "mesh", "rivers", "game"];
+/// Building ships from their models (D76).
+#[expect(dead_code, reason = "the ship builder of M5 uses it")]
+pub const STAGE_SHIPS: Stage = Stage(4);
+/// Collision meshes of the ground near ships (D87).
+#[expect(dead_code, reason = "the ground under ships of M5 uses it")]
+pub const STAGE_SHIP_GROUND: Stage = Stage(5);
+pub const STAGE_NAMES: [&str; 6] = ["generate", "mesh", "rivers", "game", "ships", "ship ground"];
 
 /// Seconds between repeated pool full log lines.
 const POOL_FULL_LOG_INTERVAL_S: f64 = 2.0;
