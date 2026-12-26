@@ -6,21 +6,23 @@ use std::f64::consts::TAU;
 use std::sync::Arc;
 
 use glam::{DVec3, Vec3};
-use vx_core::PlanetParams;
-use vx_engine::ship::level_pose;
+use vx_core::{PlanetParams, Pose};
 use vx_engine::ship::model::{ShipModel, SpotKind};
 use vx_engine::ship::physics::{
-    FlightMode, Globe, Ground, GroundKey, Physics, ShipId, ShipState, Surroundings,
+    Controls, Course, CourseEnd, FlightMode, Globe, Ground, GroundKey, Phase, Physics, ShipId,
+    ShipState, Surroundings,
 };
+use vx_engine::ship::{CourseOver, level_pose};
 use vx_engine::{MoveInput, geometry};
 use vx_worldgen::{AtlasProgress, PlanetAtlas, PlanetSampler};
 use winit::keyboard::KeyCode;
 
 use super::goals::{Found, Goal, Search};
 use super::helm::Helm;
-use super::measure::Results;
-use super::{Script, Stage, Step, Trip, in_orbit_at, no_way, patience_s, trips};
+use super::measure::{CourseRun, Results};
+use super::{Script, Stage, Step, Trip, in_orbit_at, no_way, nose_off_deg, patience_s, trips};
 use crate::aboard::{Player, see};
+use crate::courses::{self, Destination, Places, Press};
 use crate::pilot::{Pilot, Seen};
 
 const STEP_S: f64 = 1.0 / 120.0;
@@ -111,7 +113,11 @@ struct Rig {
     pilot: Pilot,
     keys: MoveInput,
     seated: bool,
-    home: DVec3,
+    home: Pose,
+    /// Where it goes by itself, and how the last course ended.
+    heading_for: Option<Destination>,
+    ended: Option<(Destination, CourseOver)>,
+    results: Results,
     t: f64,
     since_print_s: f64,
 }
@@ -149,7 +155,10 @@ impl Rig {
             pilot: Pilot::default(),
             keys: MoveInput::default(),
             seated: false,
-            home,
+            home: pose,
+            heading_for: None,
+            ended: None,
+            results: Results::default(),
             t: 0.0,
             since_print_s: 0.0,
         }
@@ -165,6 +174,68 @@ impl Rig {
             seated: self.seated,
         };
         see(self.state(), &self.model, Some(GLOBE), player, 0.0)
+    }
+
+    fn controls(&mut self) -> Controls {
+        *self.physics.controls_mut(self.id).unwrap()
+    }
+
+    /// The key of a destination, as the hauler takes it.
+    fn choose(&mut self, to: Destination) {
+        let places = Places {
+            ship_m: self.state().pose.position_m,
+            valley: Some(self.home),
+            main_ship: None,
+        };
+        match courses::press(to, self.heading_for, &places, &self.seen()) {
+            Press::End => self.physics.end_course(self.id),
+            Press::Refused(why) => panic!("{why}"),
+            Press::Go(course) => {
+                let set = self.physics.set_course(self.id, course, &self.planet);
+                set.unwrap_or_else(|why| panic!("{why}"));
+                self.heading_for = Some(to);
+                self.pilot
+                    .begin_course(matches!(course, Course::Land { .. }));
+                self.keys = MoveInput::default();
+                // The engine starts them before it asks the physics.
+                let controls = self.physics.controls_mut(self.id).unwrap();
+                (controls.engines, controls.computer) = (true, true);
+            }
+        }
+    }
+
+    /// What `Ships` does with the controls before a step on a course.
+    fn lead_course(&mut self) {
+        let state = self.physics.ship(self.id).unwrap();
+        let (Some(progress), height_m) = (state.course, state.height_m) else {
+            return;
+        };
+        let lands =
+            matches!(progress.course, Course::Land { .. }) && progress.phase >= Phase::Brake;
+        let controls = self.physics.controls_mut(self.id).unwrap();
+        controls.gear_down = if lands && height_m < 200.0 {
+            true
+        } else if height_m > if lands { 250.0 } else { 20.0 } {
+            false
+        } else {
+            controls.gear_down
+        };
+    }
+
+    fn follow_course(&mut self, dt_s: f64) {
+        let Some(to) = self.heading_for else { return };
+        if self.state().course.is_none() {
+            let end = self.state().course_end.unwrap_or(CourseEnd::TakenBack);
+            self.heading_for = None;
+            self.ended = Some((to, end.into()));
+        }
+        let state = self.physics.ship(self.id).unwrap();
+        self.results.touch(state);
+        let (now, ended) = (self.heading_for, self.ended);
+        let looked = (self.results).look_at_course(now, ended, state, Some(GLOBE), dt_s);
+        if let Err(why) = looked {
+            println!("{why}");
+        }
     }
 
     fn hold(&mut self, key: KeyCode, held: bool) {
@@ -183,11 +254,14 @@ impl Rig {
         let dt_s = STEP_S * f64::from(STEPS);
         let seen = self.seen();
         let hard_m_s = self.model.physics.handling.hard_landing_m_s;
-        let controls = self.pilot.update(&self.keys, &seen, hard_m_s, dt_s);
+        let now = self.controls();
+        let controls = (self.pilot).update(&self.keys, &seen, &now, hard_m_s, dt_s);
         *self.physics.controls_mut(self.id).unwrap() = controls;
         for _ in 0..STEPS {
+            self.lead_course();
             self.physics.step(STEP_S, &self.planet);
         }
+        self.follow_course(dt_s);
         self.t += dt_s;
         self.since_print_s += dt_s;
         dt_s
@@ -195,7 +269,11 @@ impl Rig {
 
     /// Along the ground from the start.
     fn off_m(&self) -> f64 {
-        geometry::surface_distance_m(self.home, self.state().pose.position_m, GLOBE.radius_m)
+        geometry::surface_distance_m(
+            self.home.position_m,
+            self.state().pose.position_m,
+            GLOBE.radius_m,
+        )
     }
 
     fn print(&mut self, what: &str) {
@@ -218,7 +296,7 @@ impl Rig {
     fn take(&mut self, step: &Step, in_orbit: bool) {
         let mut helm = Helm::default();
         let begin = self.t;
-        let to = matches!(step, Step::Fly(..)).then_some(self.home);
+        let to = matches!(step, Step::Fly(..)).then_some(self.home.position_m);
         let name = format!("{step:?}");
         loop {
             let spent_s = self.t - begin;
@@ -239,6 +317,21 @@ impl Rig {
                     }
                     stick.there
                 }
+                Step::Press(key) if let Some(to) = Destination::of(*key) => {
+                    assert!(self.seated);
+                    self.choose(to);
+                    true
+                }
+                Step::Arrive(to) => match self.heading_for {
+                    Some(on_way) => {
+                        assert_eq!(on_way, *to);
+                        false
+                    }
+                    None => {
+                        assert_eq!(self.ended, Some((*to, CourseOver::Arrived)));
+                        true
+                    }
+                },
                 Step::Press(key) => {
                     assert!(self.pilot.press(*key, &seen).is_some());
                     true
@@ -358,14 +451,175 @@ fn the_orbit_has_to_last_from_its_step_to_the_look_at_it() {
 #[test]
 #[ignore = "needs the atlas of the shipped world"]
 fn the_keys_of_the_script_fly_over_the_shipped_world() {
+    to_orbit_and_home(Rig::new(Some(shipped_world())));
+}
+
+fn shipped_world() -> PlanetSampler {
     let planet = PlanetParams::default().with_radius_km(300.0);
     let dir = PlanetAtlas::default_cache_dir();
     let progress = AtlasProgress::default();
     let (atlas, _) = PlanetAtlas::load_or_build(dir.as_deref(), 12, &planet, 4, &progress);
-    to_orbit_and_home(Rig::new(Some(PlanetSampler::new(
-        12,
-        &planet,
-        1.0,
-        Arc::new(atlas),
-    ))));
+    PlanetSampler::new(12, &planet, 1.0, Arc::new(atlas))
+}
+
+/// Flies all of `--orbit-test --orbit-stage courses`.
+fn by_courses(mut rig: Rig) {
+    let steps = trips::orbit_by_courses();
+    for (now, step) in steps.iter().enumerate() {
+        rig.take(step, in_orbit_at(&steps, now));
+        // Nobody walks here whose drift could be measured.
+        if let Some(run) = rig.results.courses.last_mut() {
+            run.drift_m = Some(0.0);
+        }
+    }
+    let state = rig.state();
+    let off_m = state.pose.position_m.distance(rig.home.position_m);
+    println!("{}", rig.results.trip_line("courses"));
+    assert!(off_m < Stage::Courses.home_within_m(), "{off_m} m off");
+    let nose_deg = nose_off_deg(&rig.home, &state.pose);
+    assert!(nose_deg < Stage::Courses.nose_within_deg(), "{nose_deg}");
+    assert_eq!(state.touchdowns, 1);
+    assert_eq!(state.mode, FlightMode::Off);
+    let wanted = Stage::Courses.courses();
+    assert_eq!(rig.results.missed_courses(wanted), Vec::<String>::new());
+    assert!(!rig.results.hull_on_ground);
+}
+
+#[test]
+fn the_courses_fly_to_orbit_and_home() {
+    by_courses(Rig::new(None));
+}
+
+/// Up from the seat and down again as each phase begins, to orbit and back.
+#[test]
+fn whoever_stands_up_or_sits_down_in_any_phase_leaves_a_course_alone() {
+    let mut rig = Rig::new(None);
+    rig.seated = true;
+    rig.frame();
+    for to in [Destination::Orbit, Destination::Valley] {
+        rig.choose(to);
+        let begin = rig.t;
+        let mut phases = Vec::new();
+        while rig.heading_for.is_some() {
+            rig.frame();
+            let Some(phase) = rig.state().course.map(|p| p.phase) else {
+                continue;
+            };
+            if phases.last() != Some(&phase) {
+                phases.push(phase);
+                for seated in [false, true] {
+                    rig.seated = seated;
+                    for _ in 0..30 {
+                        rig.frame();
+                        let is_going = rig.heading_for == Some(to);
+                        // The last phase may be over within the second.
+                        assert!(is_going || phase == Phase::Settle, "{phase:?}");
+                    }
+                }
+            }
+            assert!(rig.t - begin < 600.0, "{phases:?}");
+        }
+        println!("{to:?}: {phases:?}");
+        assert_eq!(rig.ended, Some((to, CourseOver::Arrived)));
+        assert!(phases.len() >= 3, "{phases:?}");
+    }
+}
+
+#[test]
+fn a_key_takes_the_ship_from_a_course() {
+    let mut rig = Rig::new(None);
+    rig.seated = true;
+    rig.frame();
+    rig.choose(Destination::Orbit);
+    while rig.state().height_m < 1500.0 {
+        rig.frame();
+        assert!(rig.heading_for.is_some() && rig.t < 120.0);
+    }
+    // Neither R nor the legs' key ends it or stops the engines.
+    let seen = rig.seen();
+    for key in [KeyCode::KeyR, KeyCode::KeyG, KeyCode::KeyX] {
+        rig.pilot.press(key, &seen);
+        rig.frame();
+        assert!(rig.heading_for.is_some() && rig.controls().engines);
+    }
+    let (before, legs) = (rig.state().velocity_m_s, rig.controls().gear_down);
+    rig.keys.right = true;
+    let dt_s = rig.frame();
+    assert_eq!(rig.ended, Some((Destination::Orbit, CourseOver::TakenBack)));
+    let change_m_s2 = (rig.state().velocity_m_s - before).length() / dt_s;
+    assert!(change_m_s2 < 60.0, "{change_m_s2}");
+    for _ in 0..120 {
+        rig.frame();
+        let now = rig.controls();
+        assert!(now.engines && now.computer && now.gear_down == legs);
+        assert_ne!(rig.state().mode, FlightMode::Off);
+    }
+    // The key of the course that runs ends it too.
+    rig.keys.right = false;
+    rig.choose(Destination::Orbit);
+    rig.frame();
+    rig.choose(Destination::Orbit);
+    rig.frame();
+    assert_eq!(rig.ended, Some((Destination::Orbit, CourseOver::TakenBack)));
+    assert!(rig.controls().engines);
+}
+
+#[test]
+fn a_course_that_does_not_arrive_fails_the_run() {
+    let rig = Rig::new(None);
+    let state = rig.state();
+    let to = Destination::Orbit;
+    let look = |results: &mut Results, now, over: Option<CourseOver>| {
+        results.look_at_course(now, over.map(|over| (to, over)), state, Some(GLOBE), 0.5)
+    };
+    for over in [
+        CourseOver::TakenBack,
+        CourseOver::CannotLand,
+        CourseOver::SomeoneInTheWay,
+    ] {
+        let mut results = Results::default();
+        assert_eq!(look(&mut results, None, None), Ok(()));
+        assert_eq!(look(&mut results, Some(to), None), Ok(()));
+        assert!(look(&mut results, None, Some(over)).is_err());
+        assert!(!results.missed_courses(&[to]).is_empty());
+    }
+    let mut script = Script::new(Trip::Orbit(Stage::Courses), None, None);
+    let r = &mut script.results;
+    look(r, Some(to), None).unwrap();
+    look(r, None, Some(CourseOver::Arrived)).unwrap();
+    assert_eq!(r.courses[0].seconds, 1.0);
+    let told = script.missed().unwrap();
+    assert!(told.contains("courses to [Orbit]") && told.contains("no drift"));
+    let first = script.results.courses[0].clone();
+    script.results.courses = [to, Destination::Valley]
+        .map(|to| CourseRun {
+            to,
+            drift_m: Some(0.0),
+            arrival_m_s: 0.9,
+            orbit_m: Some(43_000.0),
+            ..first.clone()
+        })
+        .into();
+    assert_eq!(script.missed(), None);
+    script.results.landed_off_m = 11.0;
+    assert_eq!(script.missed().as_deref(), Some("landed 11 m off"));
+    script.results.landed_off_m = 9.0;
+    script.results.nose_off_deg = 6.0;
+    let told = script.missed();
+    assert_eq!(told.as_deref(), Some("the bow 6.0 degrees off"));
+    script.results.nose_off_deg = 4.0;
+    script.results.courses[0].orbit_m = Some(45_000.0);
+    script.results.courses[1].arrival_m_s = 1.2;
+    let told = script.missed();
+    let wanted = "an orbit 45.0 km up, 1.20 m/s at the river valley";
+    assert_eq!(told.as_deref(), Some(wanted));
+    let line = script.bench_line().to_string();
+    assert!(line.contains("orbit_course_s=1.0") && line.contains("valley_course_drift_mm=0.000"));
+}
+
+/// Worth a run before one of the game, see above.
+#[test]
+#[ignore = "needs the atlas of the shipped world"]
+fn the_courses_fly_over_the_shipped_world() {
+    by_courses(Rig::new(Some(shipped_world())));
 }

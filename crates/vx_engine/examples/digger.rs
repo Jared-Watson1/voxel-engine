@@ -47,6 +47,8 @@ struct Digger {
     placed: bool,
     /// `--fly-test`: the box flies by this script and the player stays out of it.
     script: Option<pilot::Script>,
+    /// Its second part.
+    trip: Option<pilot::RoundTrip>,
 }
 
 impl Game for Digger {
@@ -67,7 +69,8 @@ OPTIONS:
     --screenshot <path>     save a PNG once the world has settled, exit
     --bench-seconds <s>     measure frame times, print the BENCH lines, exit
     --walk-test             walk by script during the measurement
-    --fly-test              fly the box by script: up 30 m, 200 m along, down; prints BENCH-DIGGER
+    --fly-test              fly the box by script: up 30 m, 200 m along, down, then
+                            by courses to orbit and back; prints BENCH-DIGGER
     --no-overlay            hide the debug overlay of an automated run
     -h, --help              print this help
 The other options of the engine work too; `vx_game --help` lists them.
@@ -118,6 +121,7 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
             ship: None,
             placed: false,
             script: args.fly_test.then(pilot::Script::new),
+            trip: None,
         }
     }
 
@@ -188,6 +192,17 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
         let Some(state) = ctx.ships.state(id).cloned() else {
             return;
         };
+        if let Some(trip) = &mut self.trip {
+            let over = ctx.ships.course_over(id);
+            if let Some(course) = trip.step(over, &state, dt_s)
+                && let Err(why) = ctx.ships.set_course(id, course)
+            {
+                tracing::error!("no course: {why}");
+                ctx.shell.finished = true;
+            }
+            ctx.shell.finished |= trip.is_over();
+            return;
+        }
         let seated = ctx.view.seated_in(id);
         let keys = ctx.view.input.axes();
         let Some(controls) = ctx.ships.controls_mut(id) else {
@@ -196,7 +211,13 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
         match &mut self.script {
             Some(script) if ctx.shell.settled => {
                 let up = geometry::radial_up(state.pose.position_m);
-                ctx.shell.finished |= script.step(&state, (state.height_m, up), dt_s, controls);
+                if script.step(&state, (state.height_m, up), dt_s, controls) {
+                    if script.landed() {
+                        self.trip = Some(pilot::RoundTrip::new(state.pose));
+                    } else {
+                        ctx.shell.finished = true;
+                    }
+                }
             }
             Some(_) => {}
             // W and S ask for speed, A and D turn, Space and C climb and descend. Out of the seat
@@ -245,6 +266,12 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
                 .push("touchdown_m_s", fixed(script.touchdown_m_s, 2))
                 .push("along_m", fixed(script.along_m, 1))
                 .push("highest_m", fixed(script.highest_m, 1));
+            let trip = self.trip.as_ref();
+            let taken = |s: Option<f64>| fixed(s.unwrap_or(-1.0), 0);
+            line.push("orbit_s", taken(trip.and_then(|t| t.up_s)))
+                .push("home_s", taken(trip.and_then(|t| t.down_s)))
+                .push("orbit_m", fixed(trip.map_or(0.0, |t| t.highest_m), 0))
+                .push("home_off_m", fixed(trip.map_or(0.0, |t| t.off_m), 1));
         }
         vec![line]
     }

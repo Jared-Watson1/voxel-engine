@@ -8,7 +8,7 @@ use vx_core::Pose;
 use vx_physics::{FlightMode, Physics, ShipId, Surroundings as _};
 
 use super::aboard::Deck;
-use super::around::{Around, Terrain};
+use super::around::{Around, Sky, Terrain};
 use super::dock::{DoorUse, Link};
 use super::fleet::{Ship, Ships, ms_since};
 use super::ground::Place;
@@ -39,10 +39,14 @@ impl Ships {
             ship.before = ship.state.pose;
         }
         match ground.and_then(Ground::terrain) {
-            Some(terrain) => self.fly(dt_s, eye_m, &terrain),
+            Some(terrain) => {
+                self.lead_courses(dt_s);
+                self.fly(dt_s, eye_m, &terrain);
+            }
             None => self.wait(),
         }
         self.step_docks(dt_s, player);
+        self.finish_courses();
         let field = ground.map(|ground| |p: DVec3| ground.distance_m(p));
         let field = field.as_ref().map(|f| f as &dyn Fn(DVec3) -> f64);
         for ship in &mut self.ships {
@@ -60,6 +64,7 @@ impl Ships {
 
     /// Holds every ship where it is.
     fn wait(&mut self) {
+        self.sky = None;
         for ship in self.ships.iter_mut().filter(|s| !s.only_stands()) {
             if let Some(flown) = ship.flown {
                 self.physics.hold(flown, true);
@@ -103,22 +108,24 @@ impl Ships {
             }
             self.physics.hold(flown, !covered || ship.parked.is_some());
             if let Some(controls) = self.physics.controls_mut(flown) {
-                *controls = ship.controls;
+                *controls = ship.orders();
             }
             let centre = ship.state.pose.position_m;
             if ship.water.is_none_or(|(at, _)| at != centre) {
                 ship.water = Some((centre, terrain.water_radius_m(centre)));
             }
         }
-        let waters: Vec<_> = self.ships.iter().filter_map(|s| s.water).collect();
+        let waters = self.waters();
+        let sky = Sky::new(terrain);
         self.spent.ground_ms += ms_since(begin);
         let begin = Instant::now();
         {
             profiling::scope!("ships physics");
-            let around = Around::new(terrain, &waters);
+            let around = Around::new(&sky, &waters);
             self.globe = around.globe();
             self.physics.step(dt_s, &around);
         }
+        self.sky = Some(sky);
         self.spent.step_ms += ms_since(begin);
         for ship in &mut self.ships {
             if ship.parked.is_none() && !ship.only_stands() {
@@ -127,9 +134,15 @@ impl Ships {
         }
     }
 
+    /// The water at every ship, for [`Around`].
+    pub(super) fn waters(&self) -> Vec<(DVec3, Option<f64>)> {
+        self.ships.iter().filter_map(|s| s.water).collect()
+    }
+
     /// The world has been replaced: every ship stays where it is, with everybody in it, until its
-    /// new ground is there.
+    /// new ground is there. Courses end.
     pub(crate) fn change_worlds(&mut self) {
+        self.end_courses();
         self.ground.clear(&mut self.physics);
         for ship in &mut self.ships {
             ship.water = None;

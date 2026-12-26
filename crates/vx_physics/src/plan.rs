@@ -1,0 +1,208 @@
+//! What a course will take (D95, D97): the same guide flies a point with the ship's thrust and
+//! weight through the whole course in coarse steps.
+
+use glam::{DMat3, DQuat, DVec3};
+
+use crate::computer::{CALM_BELOW_M, Climbs};
+use crate::fast::Place;
+use crate::forces::Weight;
+use crate::ground::Patches;
+use crate::guide::Guide;
+use crate::lookout::{Senses, level};
+use crate::{Course, FlightMode, Globe, Phase};
+
+const STEP_S: f64 = 0.5;
+/// Steps that a plan has at most, an hour and more.
+const STEPS: usize = 8000;
+/// Every so many steps become a row.
+const STEPS_A_ROW: usize = 4;
+/// Time for the thrust to come on at a lift off and to go after a landing, and for the trim into
+/// an orbit.
+const LIFT_S: f64 = 3.0;
+const LAND_S: f64 = 3.0;
+const TRIM_S: f64 = 8.0;
+/// Off the speed of its orbit by less than this the point is in it.
+const ROUND_M_S: f64 = 3.0;
+/// The heights over the ground at the start and at the landing place count this far from them.
+const NEAR_M: f64 = 5000.0;
+
+#[derive(Debug, Clone, Copy)]
+struct Row {
+    /// [`Guide::left`], which falls along the course.
+    left: f64,
+    seconds: f64,
+    metres: f64,
+}
+
+/// Time and way left by what is left of a course.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Plan {
+    /// From the end to the start.
+    rows: Vec<Row>,
+    pub fuel_kg: f64,
+}
+
+impl Plan {
+    /// Flies the course of a guide from where the ship is, `height_m` over the ground.
+    pub fn new(mut guide: Guide, senses: &Senses, globe: &Globe, height_m: f64) -> Self {
+        let mut plan = Self::default();
+        let Some(limits) = senses.desc.handling.fast else {
+            return plan;
+        };
+        let none = Patches::default();
+        let mut state = senses.state.clone();
+        let start = senses.weight.centre_out_m();
+        // Distance from the planet's middle at which the ship would stand on the ground.
+        let stands_m = start.length() - height_m;
+        let keel_m = senses.around.above_ground_m(start) - height_m;
+        let mut at = start;
+        let (mut t, mut way_m, mut turned_s) = (0.0, 0.0, 0.0);
+        if state.mode == FlightMode::Landed || state.mode == FlightMode::Off || height_m < 1.0 {
+            t += LIFT_S;
+        }
+        let mut ends_s = 0.0;
+        for i in 0..STEPS {
+            let up = at.normalize_or(DVec3::Y);
+            let bow = level(state.velocity_m_s, up)
+                .try_normalize()
+                .unwrap_or_else(|| up.any_orthonormal_vector());
+            state.pose.orientation =
+                DQuat::from_mat3(&DMat3::from_cols(bow.cross(up), up, -bow)).normalize();
+            let weight = Weight::new(senses.desc, state.fuel_kg, state.cargo_kg, &state.pose);
+            state.pose.position_m = at - state.pose.dir_out(weight.centre_m);
+            let mut weight = weight;
+            weight.turn_to(&state.pose);
+            let now = Senses {
+                state: &state,
+                weight: &weight,
+                ground: &none,
+                dt_s: STEP_S,
+                ..*senses
+            };
+            let ground_m = match guide.course {
+                Course::Land { at_m, .. } if (at_m - at).length() < NEAR_M => {
+                    at_m.length() + keel_m
+                }
+                _ if (start - at).length() < NEAR_M => stands_m,
+                _ => globe.radius_m,
+            };
+            let height_m = (at.length() - ground_m).max(0.0);
+            let place = Place::new(&now, limits, up, height_m);
+            guide.rise(&place, globe);
+            if i % STEPS_A_ROW == 0 {
+                plan.rows.push(Row {
+                    left: guide.left(&now, globe),
+                    seconds: t,
+                    metres: way_m,
+                });
+            }
+            let phase = guide.phase;
+            let calm = height_m < CALM_BELOW_M && !guide.is_high();
+            let accel = if guide.phase <= Phase::Climb || calm {
+                let goes = if guide.phase <= Phase::Climb {
+                    guide.climb_m_s(&place, globe)
+                } else if height_m < 0.5 {
+                    ends_s = LAND_S;
+                    break;
+                } else {
+                    -place.sink()
+                };
+                straight(&place, goes, calm)
+            } else {
+                // A ship that turns round lies as it should after a while.
+                let off = if turned_s < guide.turn_s() { 1.0 } else { 0.0 };
+                let order = guide.order(&place, globe, off);
+                if guide.ended.is_some() {
+                    break;
+                }
+                if guide.trims(&place, globe) && place.off_round(globe) < ROUND_M_S {
+                    ends_s = TRIM_S;
+                    break;
+                }
+                if guide.phase == Phase::TurnRound {
+                    place.falls_m_s2()
+                } else {
+                    order.accel_m_s2
+                }
+            };
+            turned_s = if guide.phase == phase {
+                turned_s + STEP_S
+            } else {
+                0.0
+            };
+            let thrust = place.thrust_for(accel);
+            let burnt = thrust * weight.mass_kg * senses.desc.tank.burn_kg_n_s * STEP_S;
+            state.fuel_kg = (state.fuel_kg - burnt).max(0.0);
+            plan.fuel_kg += burnt;
+            let before = state.velocity_m_s;
+            state.velocity_m_s += accel * STEP_S;
+            let gone = (before + state.velocity_m_s) * (0.5 * STEP_S);
+            at += gone;
+            way_m += gone.length();
+            t += STEP_S;
+        }
+        t += ends_s;
+        plan.rows.push(Row {
+            left: 0.0,
+            seconds: t,
+            metres: way_m,
+        });
+        plan.rows.reverse();
+        let mut most = 0.0_f64;
+        for row in &mut plan.rows {
+            row.seconds = t - row.seconds;
+            row.metres = way_m - row.metres;
+            most = most.max(row.left);
+            row.left = most;
+        }
+        // The start counts from before the thrust comes on.
+        if let Some(first) = plan.rows.last_mut() {
+            first.seconds = t;
+        }
+        plan
+    }
+
+    pub fn seconds(&self) -> f64 {
+        self.rows.last().map_or(0.0, |r| r.seconds)
+    }
+
+    pub fn metres(&self) -> f64 {
+        self.rows.last().map_or(0.0, |r| r.metres)
+    }
+
+    /// Seconds and metres left when `left` is what is left of the course.
+    pub fn at(&self, left: f64) -> (f64, f64) {
+        let i = self.rows.partition_point(|r| r.left < left);
+        let (Some(high), Some(low)) = (self.rows.get(i), self.rows.get(i.saturating_sub(1))) else {
+            return (self.seconds(), self.metres());
+        };
+        let wide = high.left - low.left;
+        let share = if wide > 0.0 {
+            ((left - low.left) / wide).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let mix = |a: f64, b: f64| a + (b - a) * share;
+        (mix(low.seconds, high.seconds), mix(low.metres, high.metres))
+    }
+}
+
+/// Up or down at `goes` with what drift there is taken back.
+fn straight(place: &Place, goes: f64, calm: bool) -> DVec3 {
+    let handling = &place.senses.desc.handling;
+    let (goes, most) = if calm {
+        let climbs = Climbs::at(handling, place.height_m, place.accel(place.up));
+        let h = place.height_m;
+        let near = (0.35 * h).min((3.0 * h).sqrt().max(climbs.least_sink(h)));
+        let sink = near.min(climbs.sink_at(handling, h)).max(0.6);
+        (goes.clamp(-sink, climbs.up_m_s), climbs.accel_m_s2)
+    } else {
+        (goes, place.accel(place.up * goes.signum()))
+    };
+    let climb = 0.8 * (goes - place.climb_m_s);
+    let climb = climb.max(-1.0 / STEP_S * f64::max(place.climb_m_s - goes, 0.0));
+    let up = if climb > 0.0 { climb.min(most) } else { climb };
+    place.up * up
+        - (place.level_m_s * 0.5)
+            .clamp_length_max(place.accel(-place.level_m_s.normalize_or(place.up)))
+}

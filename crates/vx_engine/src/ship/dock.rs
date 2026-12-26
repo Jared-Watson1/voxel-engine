@@ -16,7 +16,7 @@ use crate::control::player::{BODY_RADIUS_M, HEAD_ABOVE_FEET_M, Player, PlayerMod
 
 /// A ship this near its docked place, this slow against it and turned from it by less than two
 /// degrees is drawn in.
-const CAPTURE_M: f64 = 0.5;
+pub(super) const CAPTURE_M: f64 = 0.5;
 const CAPTURE_M_S: f64 = 0.2;
 /// Sine of half of two degrees.
 const CAPTURE_HALF_SIN: f64 = 0.017_452_406;
@@ -125,6 +125,11 @@ pub(super) struct Link {
 impl Link {
     fn is_held(&self) -> bool {
         matches!(self.way, Way::Held)
+    }
+
+    /// It has been pushed off.
+    fn is_out(&self) -> bool {
+        matches!(self.way, Way::Out { .. })
     }
 
     /// Whether it takes up this dock of either ship.
@@ -278,10 +283,23 @@ impl Ships {
     }
 
     /// Whether a door obeys [`Ships::set_door`]. One that belongs to a dock opens only on the
-    /// ground, on water or docked; it shuts by itself elsewhere.
+    /// ground, on water or docked; it shuts by itself elsewhere. On a course all doors stay shut.
     pub fn door_may_open(&self, id: ShipId, door: usize) -> bool {
         self.get(id)
             .is_some_and(|ship| ship.door_use(&self.links, door).may_open)
+    }
+
+    /// Where the dock holds a ship that is at one or drawn in, unless it leaves already.
+    pub(super) fn goal_of_dock(&self, ship: ShipId) -> Option<Pose> {
+        let link = (self.links.iter()).find(|l| l.ship == ship && !l.is_out())?;
+        self.docking_pose(ship, link.dock, link.other, link.other_dock)
+    }
+
+    /// Calls off an undocking while the ship is still held or drawn in.
+    pub(super) fn stay_docked(&mut self, ship: ShipId) {
+        for link in &mut self.links {
+            link.leaves &= link.ship != ship || link.is_out();
+        }
     }
 
     fn dock_of(&self, id: ShipId, dock: usize) -> Option<Dock> {
@@ -460,7 +478,11 @@ impl Ships {
                             return None;
                         }
                         let caught = self.caught(ship, its, other, its_other);
-                        caught.is_near().then(|| Link {
+                        let is_wanted = || {
+                            let docked = compose(&other.state.pose, &docked_at(its, its_other));
+                            ship.trip.is_none_or(|trip| trip.may_dock_at(&docked))
+                        };
+                        (caught.is_near() && is_wanted()).then(|| Link {
                             ship: ship.id,
                             dock,
                             other: other.id,
@@ -560,15 +582,22 @@ impl Ship {
         let mut of_door = docks.enumerate().filter(|(_, d)| d.door == door).peekable();
         if of_door.peek().is_none() {
             return DoorUse {
-                may_open: true,
+                may_open: self.trip.is_none(),
                 docked: false,
             };
         }
         let link = of_door.find_map(|(i, _)| links.iter().find(|l| l.takes(self.id, i)));
         DoorUse {
-            may_open: link.map_or(self.is_down(door), |l| l.is_held() && !l.leaves),
+            may_open: link.map_or(self.trip.is_none() && self.is_down(door), |l| {
+                l.is_held() && !l.leaves
+            }),
             docked: link.is_some(),
         }
+    }
+
+    /// Whether a ship is at the dock before a door, or on its way in or out.
+    pub(super) fn is_door_at_dock(&self, links: &[Link], door: usize) -> bool {
+        self.door_use(links, door).docked
     }
 
     /// Whether a door that no ship is docked to may be open: on the ground. One that is open stays
@@ -580,4 +609,4 @@ impl Ship {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -23,7 +23,7 @@ const MARKER_SIZE_PT: f32 = 7.0;
 const LANDMARK_RING_PT: f32 = 5.0;
 
 /// The keys of the pilot's seat.
-const PILOT_HELP: &str = "W S ahead and back   A D turn   Space C up and down   arrows drift   Shift fast   R engines   G legs   B ball turret   L lamps   X flight computer   E stand up";
+const PILOT_HELP: &str = "W S ahead and back   A D turn   Space C up and down   arrows drift   Shift fast\nR engines   G legs   B ball turret   L lamps   X flight computer   1 2 3 courses   E stand up";
 
 pub struct HudWaypoint {
     pub name: String,
@@ -75,8 +75,10 @@ pub struct HudData {
     pub aboard: bool,
     /// The ship stands or swims: time to read the pilot's keys.
     pub on_ground: bool,
-    /// In the pilot's seat: the ship's mode, speed and height over the ground.
-    pub flight: Option<(&'static str, f64, f64)>,
+    /// In the pilot's seat, whose panel shows the speed and the height.
+    pub seated: bool,
+    /// Where the ship flies by itself, and how far it still is, away from the seat.
+    pub course: Option<String>,
     pub cursor_captured: bool,
     /// Pixels per egui point, to place markers computed in physical pixels.
     pub pixels_per_point: f32,
@@ -286,12 +288,30 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         text,
     );
 
+    // A text on a dark backing, around `p`.
+    let backed = |p: Pos2, line: &str, size: f32, colour: Color32| {
+        let galley = painter.layout(
+            line.to_owned(),
+            FontId::proportional(size),
+            colour,
+            f32::INFINITY,
+        );
+        let rect = galley.rect.translate(p - galley.rect.center());
+        painter.rect_filled(rect.expand2(Vec2::new(12.0, 6.0)), 4.0, back);
+        painter.galley(rect.min, galley, colour);
+    };
+
+    if let Some(course) = &d.course {
+        backed(strip.center_bottom() + Vec2::Y * 40.0, course, 18.0, text);
+    }
+
     if let Some(n) = &d.notice {
         let alpha = (n.fade * 4.0).min(1.0);
         let colour = if n.found { accent } else { faint };
         let colour = colour.gamma_multiply(alpha);
         let size = if n.found { 22.0 } else { 16.0 };
-        let p = Pos2::new(c.x, strip.bottom() + 52.0);
+        let under_course = if d.course.is_some() { 8.0 } else { 0.0 };
+        let p = Pos2::new(c.x, strip.bottom() + 52.0 + under_course);
         let galley = painter.layout_no_wrap(n.text.clone(), FontId::proportional(size), colour);
         let rect = galley
             .rect
@@ -346,16 +366,13 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
 
     for (i, prompt) in d.prompts.iter().enumerate() {
         // In the seat over the panel, which it would hide.
-        let first = if d.flight.is_some() { -150.0 } else { 46.0 };
+        let first = if d.seated { -150.0 } else { 46.0 };
         let p = c + Vec2::Y * (first + 32.0 * i as f32);
         let line = match prompt.key {
             Some(key) => format!("{key}   {}", prompt.text),
             None => prompt.text.clone(),
         };
-        let galley = painter.layout_no_wrap(line, FontId::proportional(18.0), text);
-        let rect = galley.rect.translate(p - galley.rect.center());
-        painter.rect_filled(rect.expand2(Vec2::new(12.0, 6.0)), 4.0, back);
-        painter.galley(rect.min, galley, text);
+        backed(p, &line, 18.0, text);
     }
 
     // Bottom left: mode, speed, altitude. Bottom right: time and warp, brush.
@@ -366,13 +383,10 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     } else {
         d.mode.to_string()
     };
-    let lines_left = match d.flight {
-        Some((mode, speed_m_s, height_m)) => vec![format!(
-            "{mode}  {}  {} up",
-            speed_text(speed_m_s),
-            distance_text(height_m)
-        )],
-        None => vec![
+    let lines_left = if d.seated {
+        Vec::new()
+    } else {
+        vec![
             mode,
             speed_line(d.speed_m_s, d.speed_scale),
             format!(
@@ -380,7 +394,7 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
                 distance_text(d.altitude_m),
                 distance_text(d.elevation_m)
             ),
-        ],
+        ]
     };
     for (i, line) in lines_left.iter().rev().enumerate() {
         painter.text(
@@ -411,7 +425,7 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         );
     }
 
-    // Active waypoint under the compass, and the key help at the bottom centre.
+    // Active waypoint under the compass, and the key help.
     if let Some(w) = d.waypoints.iter().find(|w| w.active) {
         painter.text(
             Pos2::new(strip.center().x, strip.bottom() + 24.0),
@@ -426,28 +440,25 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
             accent,
         );
     }
-    // The pilot's keys are a long line: over the ones in the corners.
-    let help_up = if d.flight.is_some() {
-        line_h + 6.0
-    } else {
-        0.0
-    };
-    let help = if d.flight.is_some() {
-        if d.on_ground { PILOT_HELP } else { "" }
-    } else if d.aboard {
-        ""
-    } else if d.cursor_captured {
-        "Esc releases the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
-    } else {
-        "Click to capture the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
-    };
-    painter.text(
-        Pos2::new(c.x, screen.bottom() - MARGIN_PT - help_up),
-        Align2::CENTER_BOTTOM,
-        help,
-        small,
-        dim,
-    );
+    if d.seated {
+        // Between the crosshair and the panel, which it would cover further down.
+        if d.on_ground {
+            backed(c + Vec2::Y * 30.0, PILOT_HELP, 12.0, dim);
+        }
+    } else if !d.aboard {
+        let help = if d.cursor_captured {
+            "Esc releases the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
+        } else {
+            "Click to capture the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
+        };
+        painter.text(
+            Pos2::new(c.x, screen.bottom() - MARGIN_PT),
+            Align2::CENTER_BOTTOM,
+            help,
+            small,
+            dim,
+        );
+    }
 }
 
 fn speed_line(m_s: f64, scale: f64) -> String {

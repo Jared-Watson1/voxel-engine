@@ -10,6 +10,13 @@ use winit::keyboard::KeyCode;
 const GEAR_IN_ABOVE_M: f64 = 60.0;
 /// And on the way down out again, a little lower, so that hovering between the two does nothing.
 const GEAR_OUT_BELOW_M: f64 = 55.0;
+/// Low down with the legs in, as a course that was taken back leaves a ship, they come out once it
+/// has sunk by this much.
+const LEGS_OUT_AFTER_M: f64 = 2.0;
+/// Legs that a landing by a course has out go in once a ship that was taken back has climbed by the
+/// first, or is over the second.
+const LEGS_IN_AFTER_M: f64 = 50.0;
+const LEGS_IN_ABOVE_M: f64 = 250.0;
 /// The ball turret hangs 2 m below the belly: under this height it is drawn in.
 const TURRET_ABOVE_M: f64 = 15.0;
 /// Seconds for the ball turret to go out or in.
@@ -46,6 +53,8 @@ pub struct Seen {
     pub reserve: bool,
     /// So high that an orbit is possible (D94).
     pub orbit_here: bool,
+    /// The ship flies itself, or is about to (D95).
+    pub on_course: bool,
     pub touchdowns: u32,
     pub touchdown_m_s: f64,
 }
@@ -89,8 +98,14 @@ pub struct Pilot {
     gear_down: bool,
     /// The pilot has moved the legs, which then stay out of the ship's own hands on the way up.
     gear_by_hand: bool,
-    /// The soles were above the height at which the legs go in.
-    high: bool,
+    /// Below this height of the soles the legs come out by themselves; `None` once they have.
+    legs_out_below_m: Option<f64>,
+    /// Above this height the legs that a course left out go in.
+    legs_in_above_m: Option<f64>,
+    /// A course has the engines, the flight computer and the legs, or had them until this frame.
+    on_course: bool,
+    /// That course leads down to the ground.
+    lands: bool,
     turret_wanted: bool,
     /// The ball turret, 0 drawn in.
     turret: f64,
@@ -111,7 +126,10 @@ impl Default for Pilot {
             computer: true,
             gear_down: true,
             gear_by_hand: false,
-            high: false,
+            legs_out_below_m: None,
+            legs_in_above_m: None,
+            on_course: false,
+            lands: false,
             turret_wanted: false,
             turret: 0.0,
             flown: false,
@@ -127,7 +145,8 @@ fn down(seen: &Seen) -> bool {
     seen.on_ground || seen.afloat
 }
 
-fn on_its_side(seen: &Seen) -> bool {
+/// It cannot take off.
+pub fn on_its_side(seen: &Seen) -> bool {
     seen.on_ground && seen.tilt_rad > ON_ITS_SIDE_RAD && seen.speed_m_s < 0.2
 }
 
@@ -159,6 +178,9 @@ impl Pilot {
     /// A key pressed in the seat; `None` for one that is not the pilot's.
     pub fn press(&mut self, code: KeyCode, seen: &Seen) -> Option<Option<Wish>> {
         match code {
+            KeyCode::KeyR | KeyCode::KeyG | KeyCode::KeyX if self.on_course => {
+                self.say("the ship flies itself: take it back first");
+            }
             KeyCode::KeyR if on_its_side(seen) => {
                 self.engines = false;
                 return Some(Some(Wish::Right));
@@ -207,6 +229,41 @@ impl Pilot {
         self.note = Some((text.into(), NOTE_S));
     }
 
+    /// The message there is now, for a player on foot.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// The ship has taken a course: what it then does with the engines, the flight computer and
+    /// the legs is taken over in [`Pilot::update`], also from one that is over by then.
+    pub fn begin_course(&mut self, lands: bool) {
+        self.on_course = true;
+        self.lands = lands;
+    }
+
+    /// Goes on from the controls as a course has them, or has left them.
+    fn take_over(&mut self, now: &Controls, seen: &Seen) {
+        let height_m = seen.height_m;
+        self.engines = now.engines;
+        self.computer = now.computer;
+        self.gear_down = now.gear_down;
+        self.gear_by_hand = false;
+        self.legs_out_below_m = if height_m > GEAR_OUT_BELOW_M {
+            Some(GEAR_OUT_BELOW_M)
+        } else {
+            // A course has the legs in lower down. They stay so until the ship sinks.
+            (!self.gear_down).then_some(height_m - LEGS_OUT_AFTER_M)
+        };
+        let is_out_high_up = self.gear_down && height_m > GEAR_OUT_BELOW_M;
+        self.legs_in_above_m = is_out_high_up
+            .then_some((height_m + LEGS_IN_AFTER_M).min(LEGS_IN_ABOVE_M.max(height_m)));
+        if !seen.on_course && !down(seen) {
+            // The prompts go on from where the course was leading.
+            self.knows_ahead = true;
+            self.sinks = self.lands;
+        }
+    }
+
     pub fn engines(&self) -> bool {
         self.engines
     }
@@ -216,11 +273,13 @@ impl Pilot {
         self.turret
     }
 
-    /// What goes on by itself in `dt_s`, and the controls that the ship gets.
+    /// What goes on by itself in `dt_s`, and the controls that the ship gets. `now` are those that
+    /// it has, which count during a course and right after it.
     pub fn update(
         &mut self,
         keys: &MoveInput,
         seen: &Seen,
+        now: &Controls,
         hard_landing_m_s: f64,
         dt_s: f64,
     ) -> Controls {
@@ -234,6 +293,10 @@ impl Pilot {
             self.say(&format!("hard landing: {:.1} m/s", seen.touchdown_m_s));
         }
         self.touchdowns = seen.touchdowns;
+        if self.on_course || seen.on_course {
+            self.take_over(now, seen);
+        }
+        self.on_course = seen.on_course;
         // A pilot who slipped out while the door was shutting could never get back in.
         if !seen.aboard && down(seen) {
             self.engines = false;
@@ -242,14 +305,20 @@ impl Pilot {
         self.computer |= !seen.seated;
         self.flown |= self.engines && !down(seen) && seen.height_m > 1.0;
 
-        if seen.height_m > GEAR_IN_ABOVE_M && !self.high {
-            self.high = true;
+        let is_armed = |below_m: f64| below_m >= GEAR_OUT_BELOW_M;
+        if seen.height_m > GEAR_IN_ABOVE_M && !self.legs_out_below_m.is_some_and(is_armed) {
+            self.legs_out_below_m = Some(GEAR_OUT_BELOW_M);
             if !self.gear_by_hand {
                 self.gear_down = false;
             }
-        } else if seen.height_m < GEAR_OUT_BELOW_M && self.high {
-            self.high = false;
+        } else if self.legs_out_below_m.is_some_and(|m| seen.height_m < m) {
+            self.legs_out_below_m = None;
+            self.legs_in_above_m = None;
             self.gear_down = true;
+        }
+        if self.legs_in_above_m.is_some_and(|m| seen.height_m > m) {
+            self.legs_in_above_m = None;
+            self.gear_down &= self.gear_by_hand;
         }
         if self.gear_down || seen.height_m < TURRET_ABOVE_M {
             self.turret_wanted = false;
@@ -291,12 +360,26 @@ impl Pilot {
         self.engines && !docked(seen)
     }
 
-    /// What the seat tells the pilot, the next step first.
-    pub fn prompts(&self, seen: &Seen, too_steep: bool) -> Vec<Prompt> {
-        let mut lines = Vec::new();
-        if let Some((note, _)) = &self.note {
-            lines.push(Prompt::words(note.clone()));
+    /// What the seat tells the pilot, the next step first. `courses` tells of the
+    /// course there is and how to end it, or which there are.
+    pub fn prompts(&self, seen: &Seen, too_steep: bool, courses: Vec<Prompt>) -> Vec<Prompt> {
+        let mut lines = Vec::from_iter(self.note().map(Prompt::words));
+        if seen.on_course {
+            lines.extend(courses);
+            lines.push(Prompt::key("E", "stand up and walk about"));
+            return lines;
         }
+        lines.extend(self.by_hand(seen, too_steep));
+        if !on_its_side(seen) {
+            let last = lines.iter().position(|line| line.key == Some("E"));
+            let at = last.unwrap_or(lines.len());
+            lines.splice(at..at, courses);
+        }
+        lines
+    }
+
+    fn by_hand(&self, seen: &Seen, too_steep: bool) -> Vec<Prompt> {
+        let mut lines = Vec::new();
         let stop = Prompt::key("R", "stop the engines");
         let lift = Prompt::key("Space", "hold to lift off");
         // A note may be about the tank itself.
@@ -304,6 +387,9 @@ impl Pilot {
         if docked(seen) {
             if seen.door > 0.0 {
                 lines.push(Prompt::words("docked: the way over is open"));
+            }
+            if !self.engines {
+                lines.push(Prompt::key("R", "start the engines"));
             }
             lines.push(Prompt::key("E", "stand up"));
         } else if on_its_side(seen) {
@@ -386,10 +472,10 @@ pub fn mode_name(mode: FlightMode) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn parked() -> Seen {
+    pub fn parked() -> Seen {
         Seen {
             aboard: true,
             seated: true,
@@ -405,12 +491,13 @@ mod tests {
             fuel_kg: 100.0,
             reserve: false,
             orbit_here: false,
+            on_course: false,
             touchdowns: 0,
             touchdown_m_s: 0.0,
         }
     }
 
-    fn at(height_m: f64) -> Seen {
+    pub fn at(height_m: f64) -> Seen {
         Seen {
             mode: FlightMode::Hover,
             height_m,
@@ -420,8 +507,12 @@ mod tests {
         }
     }
 
+    fn with(pilot: &mut Pilot, keys: &MoveInput, seen: &Seen) -> Controls {
+        pilot.update(keys, seen, &Controls::default(), 4.0, 0.1)
+    }
+
     fn step(pilot: &mut Pilot, seen: &Seen) -> Controls {
-        pilot.update(&MoveInput::default(), seen, 4.0, 0.1)
+        with(pilot, &MoveInput::default(), seen)
     }
 
     fn flying() -> Pilot {
@@ -431,7 +522,7 @@ mod tests {
     }
 
     fn first(pilot: &Pilot, seen: &Seen) -> (Option<&'static str>, String) {
-        let prompt = pilot.prompts(seen, false).remove(0);
+        let prompt = pilot.prompts(seen, false, Vec::new()).remove(0);
         (prompt.key, prompt.text)
     }
 
@@ -505,7 +596,7 @@ mod tests {
         };
         step(&mut pilot, &dry);
         assert!(first(&pilot, &dry).1.contains("tank is empty"));
-        assert_eq!(pilot.prompts(&dry, false)[1].key, Some("R"));
+        assert_eq!(pilot.prompts(&dry, false, Vec::new())[1].key, Some("R"));
     }
 
     #[test]
@@ -583,17 +674,17 @@ mod tests {
             boost: true,
             ..MoveInput::default()
         };
-        let c = pilot.update(&keys, &at(80.0), 4.0, 0.1);
+        let c = with(&mut pilot, &keys, &at(80.0));
         assert_eq!((c.ahead, c.turn, c.starboard, c.up), (1.0, 1.0, -1.0, 1.0));
         assert!(c.boost && c.pitch == 0.0 && c.roll == 0.0);
         pilot.press(KeyCode::KeyX, &at(80.0));
-        let c = pilot.update(&keys, &at(80.0), 4.0, 0.1);
+        let c = with(&mut pilot, &keys, &at(80.0));
         assert_eq!((c.ahead, c.pitch, c.roll), (0.0, -1.0, -1.0));
         let up = Seen {
             seated: false,
             ..at(80.0)
         };
-        let c = pilot.update(&keys, &up, 4.0, 0.1);
+        let c = with(&mut pilot, &keys, &up);
         assert!(c.engines && !c.boost);
         assert_eq!([c.ahead, c.turn, c.up, c.pitch, c.roll], [0.0; 5]);
     }
@@ -611,16 +702,20 @@ mod tests {
             forward: true,
             ..MoveInput::default()
         };
-        pilot.update(&ahead, &at(20.0), 4.0, 0.1);
+        with(&mut pilot, &ahead, &at(20.0));
         assert_eq!(first(&pilot, &at(20.0)).0, Some("C"));
-        assert!(pilot.prompts(&at(20.0), true)[0].text.contains("steep"));
+        assert!(
+            pilot.prompts(&at(20.0), true, Vec::new())[0]
+                .text
+                .contains("steep")
+        );
         step(&mut pilot, &parked());
         assert_eq!(first(&pilot, &parked()).0, Some("R"));
         assert_eq!(first(&pilot, &parked()).1, "stop the engines");
     }
 
     fn texts(pilot: &Pilot, seen: &Seen) -> Vec<(Option<&'static str>, String)> {
-        let prompts = pilot.prompts(seen, false).into_iter();
+        let prompts = pilot.prompts(seen, false, Vec::new()).into_iter();
         prompts.map(|p| (p.key, p.text)).collect()
     }
 
@@ -628,7 +723,7 @@ mod tests {
     fn the_prompts_lead_to_an_orbit_and_down_again() {
         let mut pilot = flying();
         let key = |pilot: &mut Pilot, keys: MoveInput, seen: &Seen| {
-            pilot.update(&keys, seen, 4.0, 0.1);
+            with(pilot, &keys, seen);
             texts(pilot, seen)
         };
         let up = MoveInput {
@@ -679,7 +774,7 @@ mod tests {
             down: true,
             ..MoveInput::default()
         };
-        pilot.update(&sinks, &at(100.0), 4.0, 0.1);
+        with(&mut pilot, &sinks, &at(100.0));
         step(&mut pilot, &at(90.0));
         let keys: Vec<_> = texts(&pilot, &at(90.0)).iter().map(|t| t.0).collect();
         assert_eq!(keys, [Some("C"), Some("Space")]);
@@ -708,8 +803,10 @@ mod tests {
         assert_eq!(texts(&pilot, &docked)[1..], told);
         // One that was caught with its engines off may start them.
         let mut still = Pilot::default();
-        assert_eq!(texts(&still, &docked), told);
+        let start = (Some("R"), "start the engines".into());
+        assert_eq!(texts(&still, &docked)[1], start);
         still.press(KeyCode::KeyR, &docked);
+        assert_eq!(texts(&still, &docked), told);
         assert!(still.engines() && door_refused(true, &docked).is_none());
         // On its way in or out, or with the door shut by hand.
         let shut = Seen {
@@ -785,5 +882,166 @@ mod tests {
             ..roof
         };
         assert_ne!(first(&pilot, &rolls).1, "set the ship upright");
+    }
+
+    const HELD: Controls = Controls {
+        engines: true,
+        computer: true,
+        gear_down: false,
+        ahead: 0.0,
+        starboard: 0.0,
+        up: 0.0,
+        turn: 0.0,
+        pitch: 0.0,
+        roll: 0.0,
+        boost: false,
+    };
+
+    fn on_course(height_m: f64) -> Seen {
+        Seen {
+            on_course: true,
+            ..at(height_m)
+        }
+    }
+
+    /// The pilot of a parked ship who chose a course, and what the course does since.
+    fn after_a_course(now: &Controls, seen: &Seen) -> (Pilot, Controls) {
+        let mut pilot = Pilot::default();
+        let keys = MoveInput::default();
+        step(&mut pilot, &parked());
+        pilot.begin_course(now.gear_down);
+        pilot.update(&keys, &on_course(seen.height_m), now, 4.0, 0.1);
+        let after = pilot.update(&keys, seen, now, 4.0, 0.1);
+        (pilot, after)
+    }
+
+    #[test]
+    fn a_course_that_ends_leaves_its_controls_to_the_pilot() {
+        for height_m in [21.0, 40.0, 57.0, 150.0, 4.0e4] {
+            for gear_down in [false, true] {
+                let now = Controls { gear_down, ..HELD };
+                let (mut pilot, after) = after_a_course(&now, &at(height_m));
+                assert_eq!(after, now, "at {height_m} m");
+                assert!(pilot.engines());
+                assert_eq!(step(&mut pilot, &at(height_m)), now, "at {height_m} m");
+            }
+        }
+        // One that was set and given up between two frames, with the engines still off.
+        let mut pilot = flying();
+        pilot.begin_course(false);
+        let off = Controls {
+            engines: false,
+            ..HELD
+        };
+        let after = pilot.update(&MoveInput::default(), &parked(), &off, 4.0, 0.1);
+        assert!(!after.engines && !pilot.engines());
+    }
+
+    #[test]
+    fn a_ship_taken_back_low_down_lands_on_its_legs() {
+        let (mut pilot, _) = after_a_course(&HELD, &at(40.0));
+        assert!(!step(&mut pilot, &at(45.0)).gear_down);
+        assert!(!step(&mut pilot, &at(39.0)).gear_down);
+        assert!(step(&mut pilot, &at(37.0)).gear_down);
+        // Up and away first, and then as ever.
+        let (mut pilot, _) = after_a_course(&HELD, &at(40.0));
+        assert!(!step(&mut pilot, &at(80.0)).gear_down);
+        assert!(!step(&mut pilot, &at(57.0)).gear_down);
+        assert!(step(&mut pilot, &at(54.0)).gear_down);
+    }
+
+    #[test]
+    fn legs_that_a_landing_left_out_go_in_on_the_way_up() {
+        let out = Controls {
+            gear_down: true,
+            ..HELD
+        };
+        for (taken_m, in_above_m) in [(57.0, 107.0), (100.0, 150.0), (230.0, 250.0)] {
+            let (mut pilot, _) = after_a_course(&out, &at(taken_m));
+            assert!(step(&mut pilot, &at(in_above_m - 1.0)).gear_down);
+            assert!(!step(&mut pilot, &at(in_above_m + 1.0)).gear_down);
+            assert!(!step(&mut pilot, &at(56.0)).gear_down);
+            assert!(step(&mut pilot, &at(54.0)).gear_down);
+            // Down first, and then as ever.
+            let (mut pilot, _) = after_a_course(&out, &at(taken_m));
+            assert!(step(&mut pilot, &at(50.0)).gear_down);
+            assert!(!step(&mut pilot, &at(61.0)).gear_down);
+        }
+        // In and out again by hand, they stay out.
+        let (mut pilot, _) = after_a_course(&out, &at(100.0));
+        pilot.press(KeyCode::KeyG, &at(100.0));
+        pilot.press(KeyCode::KeyG, &at(100.0));
+        assert!(step(&mut pilot, &at(300.0)).gear_down);
+    }
+
+    #[test]
+    fn the_prompts_after_a_course_fit_where_it_was_leading() {
+        // The legs are out on a landing.
+        for (lands, height_m, key) in [(true, 100.0, "C"), (false, 700.0, "Space")] {
+            let now = Controls {
+                gear_down: lands,
+                ..HELD
+            };
+            let seen = Seen {
+                mode: FlightMode::Cruise,
+                ..at(height_m)
+            };
+            let (pilot, _) = after_a_course(&now, &seen);
+            assert_eq!(first(&pilot, &seen).0, Some(key));
+        }
+    }
+
+    #[test]
+    fn the_keys_of_the_engines_and_legs_wait_for_the_end_of_a_course() {
+        let mut pilot = Pilot::default();
+        let keys = MoveInput::default();
+        pilot.begin_course(false);
+        for height_m in [0.0, 30.0, 2.0e4] {
+            let seen = on_course(height_m);
+            for key in [KeyCode::KeyR, KeyCode::KeyG, KeyCode::KeyX] {
+                pilot.press(key, &seen);
+                assert_eq!(pilot.update(&keys, &seen, &HELD, 4.0, 0.1), HELD);
+                assert!(first(&pilot, &seen).1.contains("take it back"));
+            }
+        }
+    }
+
+    #[test]
+    fn standing_up_and_sitting_down_gives_no_key_to_a_course() {
+        let mut pilot = Pilot::default();
+        pilot.begin_course(false);
+        let walks = MoveInput {
+            forward: true,
+            right: true,
+            ..MoveInput::default()
+        };
+        let up = Seen {
+            seated: false,
+            ..on_course(300.0)
+        };
+        assert_eq!(pilot.update(&walks, &up, &HELD, 4.0, 0.1), HELD);
+        let sits = pilot.update(&MoveInput::default(), &on_course(300.0), &HELD, 4.0, 0.1);
+        assert_eq!(sits, HELD);
+        let steers = pilot.update(&walks, &on_course(300.0), &HELD, 4.0, 0.1);
+        assert_eq!((steers.ahead, steers.turn), (1.0, 1.0));
+    }
+
+    #[test]
+    fn the_line_of_the_courses_comes_before_standing_up() {
+        let line = || vec![Prompt::words("courses")];
+        let told = |pilot: &Pilot, seen: &Seen| -> Vec<_> {
+            let prompts = pilot.prompts(seen, false, line()).into_iter();
+            prompts.map(|p| p.key).collect()
+        };
+        let mut pilot = Pilot::default();
+        assert_eq!(told(&pilot, &parked()), [Some("R"), None, Some("E")]);
+        let roof = Seen {
+            tilt_rad: 3.0,
+            ..parked()
+        };
+        assert_eq!(told(&pilot, &roof), [Some("R")]);
+        assert_eq!(told(&pilot, &on_course(500.0)), [None, Some("E")]);
+        pilot.press(KeyCode::KeyR, &parked());
+        assert_eq!(told(&pilot, &at(100.0)), [Some("W"), Some("A D"), None]);
     }
 }

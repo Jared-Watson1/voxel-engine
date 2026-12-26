@@ -69,13 +69,7 @@ impl Terrain<'_> {
 
     /// Distance of the water's surface over or under `p` from the planet's centre.
     pub fn water_radius_m(&self, p: DVec3) -> Option<f64> {
-        let river = (self.roughly_above_ground_m(p) < *FAR_M.end())
-            .then(|| self.sampler.river_at(p))
-            .flatten()
-            .filter(|r| r.depth_m > -BANK_M);
-        let standing = self.sampler.water_level_m(p);
-        let level = standing.into_iter().chain(river.map(|r| r.surface_m));
-        level.reduce(f64::max).map(|h| h + self.sampler.radius_m())
+        water_radius_m(self.sampler, p)
     }
 }
 
@@ -95,6 +89,17 @@ impl Terrain<'_> {
             free_m: (FREE_SHARE_OF_AIR * air_m).min(FREE_M).max(ground_m),
         }
     }
+}
+
+/// [`Terrain::water_radius_m`] of a sampler.
+fn water_radius_m(sampler: &PlanetSampler, p: DVec3) -> Option<f64> {
+    let river = (roughly_above_ground_m(sampler, p) < *FAR_M.end())
+        .then(|| sampler.river_at(p))
+        .flatten()
+        .filter(|r| r.depth_m > -BANK_M);
+    let standing = sampler.water_level_m(p);
+    let level = standing.into_iter().chain(river.map(|r| r.surface_m));
+    level.reduce(f64::max).map(|h| h + sampler.radius_m())
 }
 
 /// Distance of the surface of a level along `up` from the planet's centre. Between two heights the
@@ -181,26 +186,37 @@ fn seen_above_ground_m(sampler: &PlanetSampler, p: DVec3, away_m: f64) -> f64 {
     }
 }
 
-/// The surroundings of one step.
-pub(crate) struct Around<'a> {
-    terrain: &'a Terrain<'a>,
-    /// The water of each ship: its place and the radius of the surface there. The physics asks at
-    /// many points of a ship, and a ship is small against the bend of the surface.
-    waters: &'a [(DVec3, Option<f64>)],
+/// The planet without what lies on it, for questions between two steps too.
+#[derive(Clone)]
+pub(crate) struct Sky {
+    sampler: Arc<PlanetSampler>,
     scale_height_m: f64,
     globe: Globe,
 }
 
-impl<'a> Around<'a> {
-    pub fn new(terrain: &'a Terrain<'a>, waters: &'a [(DVec3, Option<f64>)]) -> Self {
+impl Sky {
+    pub fn new(terrain: &Terrain) -> Self {
         let air = &terrain.planet.atmosphere;
         let depth_m = air.height_fraction * terrain.planet.radius_m();
         Self {
-            terrain,
-            waters,
+            sampler: Arc::clone(terrain.sampler),
             scale_height_m: depth_m * air.rayleigh_scale_height_fraction,
             globe: terrain.globe(),
         }
+    }
+}
+
+/// The surroundings of the ships at one moment.
+pub(crate) struct Around<'a> {
+    sky: &'a Sky,
+    /// The water of each ship: its place and the radius of the surface there. The physics asks at
+    /// many points of a ship, and a ship is small against the bend of the surface.
+    waters: &'a [(DVec3, Option<f64>)],
+}
+
+impl<'a> Around<'a> {
+    pub fn new(sky: &'a Sky, waters: &'a [(DVec3, Option<f64>)]) -> Self {
+        Self { sky, waters }
     }
 
     /// The water of the ship nearest to `p` and its distance.
@@ -224,7 +240,7 @@ fn exp(x: f64) -> f64 {
 
 impl Surroundings for Around<'_> {
     fn gravity_m_s2(&self, p_m: DVec3, v_m_s: DVec3) -> DVec3 {
-        let globe = &self.globe;
+        let globe = &self.sky.globe;
         let r = p_m.length().max(1.0);
         let pull = p_m * (-globe.mu_m3_s2 / (r * r * r));
         let from_m = HELD_SHARE * globe.free_m;
@@ -237,26 +253,26 @@ impl Surroundings for Around<'_> {
     }
 
     fn globe(&self) -> Option<Globe> {
-        Some(self.globe)
+        Some(self.sky.globe)
     }
 
     fn air_density_kg_m3(&self, p_m: DVec3) -> f64 {
-        let height_m = p_m.length() - self.terrain.planet.radius_m();
-        SEA_LEVEL_DENSITY_KG_M3 * exp(-height_m / self.scale_height_m)
+        let height_m = p_m.length() - self.sky.globe.radius_m;
+        SEA_LEVEL_DENSITY_KG_M3 * exp(-height_m / self.sky.scale_height_m)
     }
 
     fn above_water_m(&self, p_m: DVec3) -> Option<f64> {
         let radius_m = match self.nearest_ship(p_m) {
             Some((away_m, water)) if away_m < SHIP_REACH_M => water,
             // A look ahead of the ship, where other water may lie.
-            _ => self.terrain.water_radius_m(p_m),
+            _ => water_radius_m(&self.sky.sampler, p_m),
         };
         Some(p_m.length() - radius_m?)
     }
 
     fn above_ground_m(&self, p_m: DVec3) -> f64 {
         let away_m = self.nearest_ship(p_m).map_or(f64::INFINITY, |(m, _)| m);
-        seen_above_ground_m(self.terrain.sampler, p_m, away_m)
+        seen_above_ground_m(&self.sky.sampler, p_m, away_m)
     }
 }
 

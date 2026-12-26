@@ -5,14 +5,38 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 
 use glam::DVec3;
-use vx_engine::ship::physics::{FlightMode, ShipId, ShipState};
+use vx_engine::ship::CourseOver;
+use vx_engine::ship::physics::{FlightMode, Globe, ShipId, ShipState};
 use vx_engine::{BenchLine, Ctx, fixed, geometry};
 
+use crate::courses::{Destination, ORBIT_M};
 use crate::pilot::{Seen, mode_name};
+use crate::ships::path;
 
 const LOG_EVERY_S: f64 = 0.1;
+/// The most speed against the goal at the end of a course, and how far off its height an orbit may
+/// be, as a share.
+const ARRIVES_M_S: f64 = 1.0;
+const HEIGHT_SHARE: f64 = 0.1;
 /// Below this speed a ship rests.
 pub const RESTS_M_S: f64 = 0.02;
+
+/// A course that the ship was sent on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CourseRun {
+    pub to: Destination,
+    pub over: Option<CourseOver>,
+    pub seconds: f64,
+    /// The most in the tank on the way, and what was gone of it at the end.
+    pub full_kg: f64,
+    pub fuel_kg: f64,
+    /// The largest drift of somebody who stood still aboard, once it was measured.
+    pub drift_m: Option<f64>,
+    /// Speed against the goal at the end: that into the ground, or what the orbit lacks.
+    pub arrival_m_s: f64,
+    /// Of the orbit at the end over the planet's radius.
+    pub orbit_m: Option<f64>,
+}
 
 /// What came of it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -39,11 +63,14 @@ pub struct Results {
     pub failed: Option<String>,
     /// From the start of the trip to the last landing.
     pub landed_off_m: f64,
+    /// Between the bow at the start and at the last landing.
+    pub nose_off_deg: f64,
     pub frame_max_s: f64,
     /// The hull has touched the ground.
     pub hull_on_ground: bool,
     /// Frames out of the orbit that the ship was to keep.
     pub orbit_misses: u32,
+    pub courses: Vec<CourseRun>,
     /// When the ship first left the ground, and when it was first in orbit.
     lifted_s: Option<f64>,
     orbit_s: Option<f64>,
@@ -74,12 +101,101 @@ impl Results {
         } else {
             full_kg
         };
-        self.hull_on_ground |= state.hull_on_ground;
         if state.touchdowns > self.touchdowns {
             self.touchdowns = state.touchdowns;
             self.touchdown_max_m_s = self.touchdown_max_m_s.max(state.touchdown_m_s);
             self.hard_landings += u32::from(state.touchdown_m_s > hard_m_s);
         }
+    }
+
+    /// Looks at the ship once a fixed step, for what may last no longer.
+    pub fn touch(&mut self, state: &ShipState) {
+        self.hull_on_ground |= state.hull_on_ground;
+    }
+
+    /// Looks once a frame at where the ship flies by itself, and at how the last course `ended`.
+    /// An error once one has ended in any other way than there.
+    pub fn look_at_course(
+        &mut self,
+        heading_for: Option<Destination>,
+        ended: Option<(Destination, CourseOver)>,
+        state: &ShipState,
+        globe: Option<Globe>,
+        dt_s: f64,
+    ) -> Result<(), String> {
+        let is_open = self.courses.last().is_some_and(|run| run.over.is_none());
+        if let (Some(to), false) = (heading_for, is_open) {
+            self.courses.push(CourseRun {
+                to,
+                over: None,
+                seconds: 0.0,
+                full_kg: state.fuel_kg,
+                fuel_kg: 0.0,
+                drift_m: None,
+                arrival_m_s: 0.0,
+                orbit_m: None,
+            });
+        }
+        let Some(run) = self.courses.last_mut().filter(|run| run.over.is_none()) else {
+            return Ok(());
+        };
+        run.seconds += dt_s;
+        run.full_kg = run.full_kg.max(state.fuel_kg);
+        run.fuel_kg = run.full_kg - state.fuel_kg;
+        if heading_for == Some(run.to) {
+            return Ok(());
+        }
+        let over = ended.filter(|(to, _)| *to == run.to).map(|(_, over)| over);
+        let over = over.unwrap_or(CourseOver::TakenBack);
+        run.over = Some(over);
+        run.arrival_m_s = match run.to {
+            Destination::Orbit => globe.map_or(f64::INFINITY, |globe| {
+                let centre_m = state.pose.point_out(state.centre_of_mass_m);
+                run.orbit_m = Some(centre_m.length() - globe.radius_m);
+                path::off_round_m_s(&globe, centre_m, state.velocity_m_s)
+            }),
+            Destination::Valley => state.touchdown_m_s,
+            Destination::MainShip => state.velocity_m_s.length(),
+        };
+        match over {
+            CourseOver::Arrived => Ok(()),
+            over => Err(format!("the course to {} ended: {over:?}", run.to.name())),
+        }
+    }
+
+    /// The largest drift of a look at somebody who stands still.
+    fn drifted(&mut self, drift_m: f64) {
+        self.drift_max_m = self.drift_max_m.max(drift_m);
+        if let Some(run) = self.courses.last_mut().filter(|run| run.over.is_none()) {
+            run.drift_m = Some(run.drift_m.unwrap_or(0.0).max(drift_m));
+        }
+    }
+
+    /// What was not done of the courses that a trip is made of.
+    pub fn missed_courses(&self, wanted: &[Destination]) -> Vec<String> {
+        let mut missed = Vec::new();
+        let went: Vec<Destination> = self.courses.iter().map(|run| run.to).collect();
+        if went != wanted {
+            missed.push(format!("courses to {went:?}"));
+        }
+        for run in &self.courses {
+            let name = run.to.name();
+            if run.over != Some(CourseOver::Arrived) {
+                missed.push(format!("no arrival at {name}"));
+            }
+            if run.arrival_m_s > ARRIVES_M_S {
+                missed.push(format!("{:.2} m/s at {name}", run.arrival_m_s));
+            }
+            if let Some(m) = run.orbit_m
+                && (m - ORBIT_M).abs() > HEIGHT_SHARE * ORBIT_M
+            {
+                missed.push(format!("an orbit {:.1} km up", m * 1.0e-3));
+            }
+            if run.drift_m.is_none() {
+                missed.push(format!("no drift measured on the way to {name}"));
+            }
+        }
+        missed
     }
 
     pub fn bench_line(&self) -> BenchLine {
@@ -141,6 +257,36 @@ impl Results {
             .push("afloat", u8::from(self.afloat))
             .push("hull_on_ground", u8::from(self.hull_on_ground))
             .push("orbit_misses", self.orbit_misses);
+        for (to, keys) in [
+            (
+                Destination::Orbit,
+                [
+                    "orbit_course_s",
+                    "orbit_course_fuel_kg",
+                    "orbit_course_drift_mm",
+                    "orbit_course_arrival_m_s",
+                ],
+            ),
+            (
+                Destination::Valley,
+                [
+                    "valley_course_s",
+                    "valley_course_fuel_kg",
+                    "valley_course_drift_mm",
+                    "valley_course_arrival_m_s",
+                ],
+            ),
+        ] {
+            let run = self.courses.iter().find(|run| run.to == to);
+            // -1 for what was not flown or measured.
+            let or_none = |value: Option<f64>, places| fixed(value.unwrap_or(-1.0), places);
+            let drift_mm = run.and_then(|r| r.drift_m).map(|m| m * 1.0e3);
+            let [seconds, fuel, drift, arrival] = keys;
+            line.push(seconds, or_none(run.map(|r| r.seconds), 1))
+                .push(fuel, or_none(run.map(|r| r.fuel_kg), 0))
+                .push(drift, or_none(drift_mm, 3))
+                .push(arrival, or_none(run.map(|r| r.arrival_m_s), 2));
+        }
         line
     }
 }
@@ -174,7 +320,7 @@ impl Still {
             let moved = now.eye_m - self.eye_m;
             tracing::warn!("the eye of somebody who stands still moved by {moved:.4} m");
         }
-        results.drift_max_m = results.drift_max_m.max(drift_m);
+        results.drifted(drift_m);
         results.eye_jump_max_m = results.eye_jump_max_m.max(jump_m);
         self.eye_m = now.eye_m;
     }

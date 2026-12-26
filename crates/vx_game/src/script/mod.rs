@@ -12,19 +12,20 @@ mod trips;
 use std::path::PathBuf;
 
 use glam::DVec3;
+use vx_core::Pose;
+use vx_engine::ship::CourseOver;
 use vx_engine::ship::model::{Room, SpotKind};
 use vx_engine::ship::physics::{FlightMode, ShipId};
 use vx_engine::{BenchLine, Ctx, geometry};
 use winit::keyboard::KeyCode;
 
 use crate::aboard::Hauler;
+use crate::courses::Destination;
 use crate::pilot::Seen;
 use goals::{Found, Goal, Search};
 use helm::Helm;
 use measure::{Log, Results, Still};
 
-/// How far from the start a trip to orbit may land.
-const HOME_WITHIN_M: f64 = 5000.0;
 /// The most that somebody who stands still may move in ship space.
 const DRIFT_M: f64 = 1.0e-3;
 /// The most that the ship may lean after a trip to orbit.
@@ -50,12 +51,39 @@ pub enum Stage {
     /// By the pilot's keys alone.
     #[default]
     Hand,
+    /// By the keys of the courses.
+    Courses,
 }
 
 impl Stage {
     fn name(self) -> &'static str {
         match self {
             Self::Hand => "hand",
+            Self::Courses => "courses",
+        }
+    }
+
+    /// How far from the start the trip may land.
+    fn home_within_m(self) -> f64 {
+        match self {
+            Self::Hand => 5000.0,
+            Self::Courses => 10.0,
+        }
+    }
+
+    /// How far the bow may point from where it did at the start.
+    fn nose_within_deg(self) -> f64 {
+        match self {
+            Self::Hand => 180.0,
+            Self::Courses => 5.0,
+        }
+    }
+
+    /// The courses that have to arrive, in their order.
+    fn courses(self) -> &'static [Destination] {
+        match self {
+            Self::Hand => &[],
+            Self::Courses => &[Destination::Orbit, Destination::Valley],
         }
     }
 }
@@ -89,6 +117,8 @@ enum Step {
     Rise,
     /// Holds W until the ship is in orbit.
     Orbit,
+    /// Until the ship has arrived by itself.
+    Arrive(Destination),
     /// The ship is still in its orbit.
     InOrbit,
     /// Holds C down to this height of the soles.
@@ -114,7 +144,7 @@ pub struct Script {
     helm: Helm,
     way: Option<Vec<DVec3>>,
     /// Where the hauler stood first.
-    home: Option<DVec3>,
+    home: Option<Pose>,
     search: Search,
     goal: Option<DVec3>,
     still: Option<Still>,
@@ -132,7 +162,7 @@ type Done = Result<bool, String>;
 /// Seconds that a step may take before the run gives up.
 fn patience_s(step: &Step) -> f64 {
     match step {
-        Step::Fly(Goal::Home, _) => 600.0,
+        Step::Fly(Goal::Home, _) | Step::Arrive(_) => 600.0,
         Step::Fly(..) | Step::Orbit | Step::Sink(_) => 240.0,
         Step::Land | Step::Rise => 120.0,
         Step::Climb(height_m) if *height_m > 1000.0 => 120.0,
@@ -140,11 +170,12 @@ fn patience_s(step: &Step) -> f64 {
     }
 }
 
-/// Whether the ship has to stay in its orbit all through the step `now`: after `Orbit`, up to and
-/// with `InOrbit`.
+/// Whether the ship has to stay in its orbit all through the step `now`: after it got there, up to
+/// and with `InOrbit`.
 fn in_orbit_at(steps: &[Step], now: usize) -> bool {
     let (before, rest) = steps.split_at(now.min(steps.len()));
-    before.contains(&Step::Orbit) && rest.contains(&Step::InOrbit)
+    let got_there = [Step::Orbit, Step::Arrive(Destination::Orbit)];
+    before.iter().any(|s| got_there.contains(s)) && rest.contains(&Step::InOrbit)
 }
 
 impl Script {
@@ -155,6 +186,7 @@ impl Script {
             steps: match trip {
                 Trip::Valley => trips::flight(),
                 Trip::Orbit(Stage::Hand) => trips::orbit_by_hand(),
+                Trip::Orbit(Stage::Courses) => trips::orbit_by_courses(),
             },
             now: 0,
             spent_s: 0.0,
@@ -199,7 +231,10 @@ impl Script {
         let done = match (hauler.ship(), hauler.seen()) {
             (Some(ship), Some(seen)) => {
                 self.look(ctx, ship, &seen, &step, dt_s);
-                self.take(ctx, hauler, ship, &seen, &step, dt_s)
+                match self.look_at_course(ctx, hauler, ship, dt_s) {
+                    Ok(()) => self.take(ctx, hauler, ship, &seen, &step, dt_s),
+                    Err(why) => Err(why),
+                }
             }
             _ => Err("there is no hauler".into()),
         };
@@ -234,12 +269,23 @@ impl Script {
         }
     }
 
+    /// A fixed step, after that of the ships.
+    pub fn fixed_update(&mut self, ctx: &Ctx, hauler: &Hauler) {
+        // Not before the run has begun.
+        if self.done || self.home.is_none() {
+            return;
+        }
+        if let Some(state) = hauler.ship().and_then(|ship| ctx.ships.state(ship)) {
+            self.results.touch(state);
+        }
+    }
+
     /// What a trip to orbit that went through to its end did not do well enough.
     fn missed(&self) -> Option<String> {
         let r = &self.results;
-        if self.trip == Trip::Valley {
+        let Trip::Orbit(stage) = self.trip else {
             return None;
-        }
+        };
         let checks = [
             (r.hard_landings > 0, "a hard landing".into()),
             (r.hull_on_ground, "the hull on the ground".into()),
@@ -249,8 +295,12 @@ impl Script {
                 format!("a lean of {:.1} degrees", r.slope_deg),
             ),
             (
-                r.landed_off_m > HOME_WITHIN_M,
+                r.landed_off_m > stage.home_within_m(),
                 format!("landed {:.0} m off", r.landed_off_m),
+            ),
+            (
+                r.nose_off_deg > stage.nose_within_deg(),
+                format!("the bow {:.1} degrees off", r.nose_off_deg),
             ),
             (
                 r.orbit_misses > 0,
@@ -265,8 +315,10 @@ impl Script {
                 format!("a drift of {:.3} mm", r.drift_max_m * 1.0e3),
             ),
         ];
-        let missed: Vec<String> = (checks.into_iter())
+        let checks = checks.into_iter();
+        let missed: Vec<String> = checks
             .filter_map(|(is_missed, what)| is_missed.then_some(what))
+            .chain(r.missed_courses(stage.courses()))
             .collect();
         (!missed.is_empty()).then(|| missed.join(", "))
     }
@@ -282,9 +334,15 @@ impl Script {
         let (Some(state), Some(model)) = (ctx.ships.state(ship), ctx.ships.model(ship)) else {
             return;
         };
-        self.home.get_or_insert(state.pose.position_m);
+        self.home.get_or_insert(state.pose);
         let hard_m_s = model.physics.handling.hard_landing_m_s;
         self.results.look(ctx, state, seen, hard_m_s);
+        // Whether the ship leans more once its engines run down.
+        let settles = matches!(step, Step::RunDown | Step::Creep(_));
+        if settles && !seen.afloat && self.trip != Trip::Valley {
+            let lean_deg = seen.tilt_rad.to_degrees();
+            self.results.slope_deg = self.results.slope_deg.max(lean_deg);
+        }
         if in_orbit_at(&self.steps, self.now) && seen.mode != FlightMode::Orbit {
             self.results.orbit_misses += 1;
         }
@@ -301,6 +359,21 @@ impl Script {
                 &format!("{step:?}"),
             );
         }
+    }
+
+    /// Writes down the course that the ship is on; an error once one ends without having arrived.
+    fn look_at_course(
+        &mut self,
+        ctx: &Ctx,
+        hauler: &Hauler,
+        ship: ShipId,
+        dt_s: f64,
+    ) -> Result<(), String> {
+        let Some(state) = ctx.ships.state(ship) else {
+            return Ok(());
+        };
+        let globe = ctx.ships.globe();
+        (self.results).look_at_course(hauler.heading_for(), hauler.ended(), state, globe, dt_s)
     }
 
     fn take(
@@ -363,8 +436,21 @@ impl Script {
                 Ok(true)
             }
             Step::Press(key) => match hauler.press(ctx, key) {
+                true if Destination::of(key).is_some_and(|to| hauler.heading_for() != Some(to)) => {
+                    Err(format!("no course: {}", hauler.note().unwrap_or("")))
+                }
                 true => Ok(true),
                 false => Err("the key does nothing".into()),
+            },
+            Step::Arrive(to) => match (hauler.heading_for(), hauler.ended()) {
+                (Some(on_way), _) if on_way == to => Ok(false),
+                (None, Some((ended, CourseOver::Arrived))) if ended == to => {
+                    if to == Destination::Valley {
+                        self.landed(ctx, ship, seen);
+                    }
+                    Ok(true)
+                }
+                other => Err(format!("the ship is not on its way there: {other:?}")),
             },
             Step::Running => Ok(seen.mode != FlightMode::Off && self.spent_s > 1.0),
             Step::RunDown => Ok(seen.mode == FlightMode::Off && seen.thrust < 0.01),
@@ -418,7 +504,7 @@ impl Script {
     fn look_for(&mut self, ctx: &Ctx, goal: Goal) -> Done {
         let scene = ctx.scene.as_deref().ok_or("there is no world")?;
         let home = self.home.ok_or("the start is not known")?;
-        match self.search.look(goal, home, scene.sampler()) {
+        match self.search.look(goal, home.position_m, scene.sampler()) {
             Found::NotYet => {}
             Found::Nothing => return Err("no such place around".into()),
             Found::At(place) => self.goal = Some(place),
@@ -452,7 +538,8 @@ impl Script {
             self.results.slope_deg = seen.tilt_rad.to_degrees();
         }
         if let (Some(home), Some(state)) = (self.home, ctx.ships.state(ship)) {
-            self.results.landed_off_m = home.distance(state.pose.position_m);
+            self.results.landed_off_m = home.position_m.distance(state.pose.position_m);
+            self.results.nose_off_deg = nose_off_deg(&home, &state.pose);
         }
     }
 
@@ -486,6 +573,12 @@ impl Script {
         let next = way[0];
         Ok(walk_to(ctx, ship, next, NEAR_M) && last)
     }
+}
+
+/// The turn between two bows along the ground.
+fn nose_off_deg(home: &Pose, now: &Pose) -> f64 {
+    let heading = |pose: &Pose| geometry::heading_deg(now.position_m, pose.dir_out(DVec3::NEG_Z));
+    geometry::turn_deg(heading(home), heading(now)).abs()
 }
 
 /// Why the walker does not get on: `feet_m` is where it stands in ship space.

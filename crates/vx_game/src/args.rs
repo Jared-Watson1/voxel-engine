@@ -83,7 +83,9 @@ OPTIONS:
                             --no-overlay --auto-exposure, or they are covered and dark indoors
     --orbit-test            by script from the valley to orbit, a walk aboard there, and back down to the
                             valley; report in the BENCH-TRIP line (about 12 minutes)
-    --orbit-stage <part>    the part of --orbit-test: hand, by the pilot's keys alone (default)
+    --orbit-stage <part>    the part of --orbit-test: hand, by the pilot's keys alone (default), or
+                            courses, by the keys 1 and 3 with a walk aboard on each way (about
+                            10 minutes)
     --edit-test             apply scripted brushes during the measurement
     --landmark-list         open the list of sighted and found landmarks (L toggles it)
     --brush-radius <voxels> brush radius at startup (default 3)
@@ -126,10 +128,11 @@ hold the right mouse button to look. V switches walk and fly. Walk: WASD, Space 
 sprints, E uses what is looked at (the door, the seat, the lamps). In the pilot's seat: R
 starts and stops the engines, W and S ahead and back, A and D turn, Space and C up and down
 (to orbit: hold Space up to 25 km, then W until in orbit; C comes down), Left and Right
-drift, Shift faster, G legs, B ball turret, L lamps, X flight computer off and on, E stands
-up. Fly: WASD, Space or E up, Q or C down (up is away from the planet, speed follows
-altitude), scroll to scale the speed. Left mouse button applies the brush, B switches dig
-and place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab
+drift, Shift faster, G legs, B ball turret, L lamps, X flight computer off and on, 1, 2 and 3
+fly the ship by itself to orbit, to the main ship and to the river valley (the same key
+again, or a flight key, takes it back), E stands up. Fly: WASD, Space or E up, Q or C down
+(up is away from the planet, speed follows altitude), scroll to scale the speed. Left mouse
+button applies the brush, B switches dig and place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab
 cycles the active one, Backspace removes it. Landmarks within sight show as faint marks with
 their name; arriving at one finds it (a named waypoint); L lists the sighted and found ones.
 H toggles the HUD, F3 the debug overlay. , and . slow or speed up time (the slowest step
@@ -152,7 +155,8 @@ impl GameArgs {
                 let stage = rest.next().context("--orbit-stage needs a part")?;
                 self.orbit_stage = match stage.as_str() {
                     "hand" => Stage::Hand,
-                    _ => anyhow::bail!("--orbit-stage is hand, not {stage}"),
+                    "courses" => Stage::Courses,
+                    _ => anyhow::bail!("--orbit-stage is hand or courses, not {stage}"),
                 };
             }
             "--flight-shots" => {
@@ -203,6 +207,8 @@ mod tests {
         let (_, game) = parse("--orbit-test --orbit-stage hand").unwrap().unwrap();
         assert!(VoxelGame::scripted(&game) && game.orbit_test && !game.flight_test);
         assert_eq!(game.orbit_stage, Stage::Hand);
+        let (_, game) = parse("--orbit-stage courses").unwrap().unwrap();
+        assert_eq!(game.orbit_stage, Stage::Courses);
         assert!(parse("--orbit-stage moon").is_err());
         assert!(parse("--orbit-stage").is_err());
     }

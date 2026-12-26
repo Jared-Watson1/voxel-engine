@@ -139,7 +139,7 @@ impl Game for VoxelGame {
     const USAGE: &'static str = USAGE;
     const CONTROLS: &'static str = "RMB look, WASD move, Space/E up, Q/C down, Shift boost, Ctrl slow, scroll speed, LMB brush, B dig/place, [ ] radius, \
          , . time, - = exposure, F12 screenshot; \
-         in the pilot's seat: R engines, WASD, Space/C up/down, arrows drift, G legs, B turret, L lamps, X computer, E stand up";
+         in the pilot's seat: R engines, WASD, Space/C up/down, arrows drift, G legs, B turret, L lamps, X computer, 1 2 3 courses, E stand up";
 
     fn parse_arg(
         args: &mut GameArgs,
@@ -205,6 +205,12 @@ impl Game for VoxelGame {
             _ => return Handled::No,
         }
         Handled::Yes
+    }
+
+    fn fixed_update(&mut self, ctx: &mut Ctx, _dt_s: f64) {
+        if let Some(script) = &mut self.script {
+            script.fixed_update(ctx, &self.hauler);
+        }
     }
 
     /// Sighted and found landmarks (D70): found ones become named waypoints. An automated run
@@ -410,7 +416,8 @@ impl VoxelGame {
             prompts: self.hauler.prompts(ctx),
             aboard: ctx.view.aboard().is_some(),
             on_ground: self.hauler.seen().is_some_and(|s| s.on_ground || s.afloat),
-            flight: self.hauler.flight_line(),
+            seated: ctx.view.seat().is_some(),
+            course: self.hauler.course_line(ctx),
             cursor_captured: ctx.shell.cursor_captured,
             pixels_per_point,
             status: ctx.shell.status.clone(),

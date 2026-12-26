@@ -6,6 +6,7 @@ use winit::keyboard::KeyCode;
 
 use super::Step;
 use super::goals::Goal;
+use crate::courses::Destination;
 
 /// Height to which the way down from an orbit goes before the ship looks for its place.
 const LOW_M: f64 = 300.0;
@@ -115,6 +116,41 @@ pub fn orbit_by_hand() -> Vec<Step> {
     steps
 }
 
+/// Through the rooms to the engine and back to the seat, standing still in two of them.
+fn walk_aboard() -> Vec<Step> {
+    use Step::{Room, Still};
+    let mut steps = vec![Room("crew"), Still(4.0), Room("passage"), Room("hold")];
+    steps.extend([Still(8.0), Room("crew"), Room("cockpit")]);
+    steps
+}
+
+/// From the valley to an orbit and back by the keys of the courses, with a walk aboard on each way.
+pub fn orbit_by_courses() -> Vec<Step> {
+    use Step::{Arrive, Creep, Door, InOrbit, Near, Press, Refused, RunDown, Shot, StandUp};
+    use Step::{Use, Wait};
+    let mut steps = vec![at(63.0, -4.0, 42.0), Use(DOOR), Door(true)];
+    steps.extend(go_in());
+    steps.extend(sit());
+    steps.extend([Shot("seat"), Press(KeyCode::Digit1), Wait(0.5), StandUp]);
+    // Whoever walks past the door while it shuts would keep it open.
+    steps.extend([Door(false), Shot("away")]);
+    steps.extend(walk_aboard());
+    steps.extend(sit());
+    steps.extend([Shot("climb"), Arrive(Destination::Orbit), Shot("orbit")]);
+    steps.extend([StandUp, Near(DOOR), Use(DOOR), Wait(1.5), Refused]);
+    steps.extend(sit());
+    steps.extend([InOrbit, Press(KeyCode::Digit3), Wait(5.0), Shot("back")]);
+    steps.push(StandUp);
+    steps.extend(walk_aboard());
+    steps.extend(sit());
+    steps.extend([Shot("down"), Arrive(Destination::Valley), Shot("landed")]);
+    steps.extend([Press(KeyCode::KeyR), RunDown, Creep(3.0), StandUp]);
+    steps.push(Wait(0.5));
+    steps.extend(go_out(63.0));
+    steps.push(Shot("home"));
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,7 +172,7 @@ mod tests {
     #[test]
     fn the_hauler_has_every_room_and_spot_of_the_scripts() {
         let model = hauler();
-        for steps in [flight(), orbit_by_hand()] {
+        for steps in [flight(), orbit_by_hand(), orbit_by_courses()] {
             for step in &steps {
                 match step {
                     Step::Use(what) | Step::Near(what) => {

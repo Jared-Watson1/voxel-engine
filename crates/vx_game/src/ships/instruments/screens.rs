@@ -131,7 +131,9 @@ pub(super) fn course_text(i: &Readings) -> CourseText {
             by: "AUTO",
             name: course.name.into(),
             phase: course.phase,
-            rows: vec![("WAY", way(course.left_m)), ("TIME", time(course.left_s))],
+            rows: course.left.map_or_else(Vec::new, |left| {
+                vec![("WAY", way(left.way_m)), ("TIME", time(left.time_s))]
+            }),
         };
     }
     let (by, name) = match i.mode {

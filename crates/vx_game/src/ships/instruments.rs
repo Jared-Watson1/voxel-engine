@@ -9,9 +9,7 @@ mod tests;
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, vec2};
 use glam::DVec3;
-use vx_engine::ship::physics::{
-    Controls, Course, FlightMode, Phase, Progress, ShipState, Thruster,
-};
+use vx_engine::ship::physics::{Controls, FlightMode, Progress, ShipState, Thruster};
 
 use super::cockpit_shell::SCREENS;
 
@@ -59,6 +57,7 @@ pub struct Aux {
     /// The lowest point of the path that a ship above the air would fall along, over the planet's
     /// radius; negative where the path meets it.
     pub lowest_point_m: Option<f64>,
+    pub course: Option<CourseReading>,
 }
 
 /// The course that the ship flies by itself, as the green screen names it.
@@ -66,31 +65,22 @@ pub struct Aux {
 pub struct CourseReading {
     pub name: &'static str,
     pub phase: &'static str,
-    pub left_s: f64,
-    pub left_m: f64,
+    /// `None` before the ship is on its way.
+    pub left: Option<Left>,
 }
 
-impl From<&Progress> for CourseReading {
+/// What is left of a course, in the steps in which it is read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Left {
+    pub way_m: f64,
+    pub time_s: f64,
+}
+
+impl From<&Progress> for Left {
     fn from(progress: &Progress) -> Self {
-        let name = match progress.course {
-            Course::Orbit { .. } => "ORBIT",
-            Course::Meet { .. } => "DOCK",
-            Course::Land { .. } => "LAND",
-        };
-        let phase = match progress.phase {
-            Phase::Lift => "LIFT OFF",
-            Phase::Climb => "CLIMB",
-            Phase::Go => "ON THE WAY",
-            Phase::TurnRound => "TURN ROUND",
-            Phase::Brake => "BRAKE",
-            Phase::Approach => "APPROACH",
-            Phase::Settle => "SETTLE",
-        };
         Self {
-            name,
-            phase,
-            left_s: time_step(progress.left_s),
-            left_m: way_step(progress.left_m),
+            way_m: way_step(progress.left_m),
+            time_s: time_step(progress.left_s),
         }
     }
 }
@@ -245,7 +235,7 @@ impl Readings {
             height_m,
             climb_m_s,
             ranges: *ranges,
-            course: state.course.as_ref().map(CourseReading::from),
+            course: aux.course,
             orbit: aux.orbit.map(|o| OrbitReading {
                 height_m: way_step(o.height_m),
                 period_s: time_step(o.period_s),
@@ -324,7 +314,7 @@ fn time_step(s: f64) -> f64 {
     in_steps(s, &[(120.0, 5.0)], 60.0)
 }
 
-fn way(m: f64) -> String {
+pub fn way(m: f64) -> String {
     if m.abs() < 1000.0 {
         format!("{m:.0} M")
     } else if m.abs() < 10_000.0 {
@@ -334,7 +324,7 @@ fn way(m: f64) -> String {
     }
 }
 
-fn time(s: f64) -> String {
+pub fn time(s: f64) -> String {
     let minutes = (s / 60.0).round() as u32;
     if s < 120.0 {
         format!("{s:.0} S")
