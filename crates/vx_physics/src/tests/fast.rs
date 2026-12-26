@@ -409,6 +409,37 @@ fn an_orbit_left_alone_comes_back() {
     assert!(off < 500.0 && away < 3000.0);
 }
 
+/// The horizon lies 28 degrees down at 40 km: the nose goes down to 10 degrees above it, softly, and
+/// up again for a pilot.
+#[test]
+fn the_nose_goes_down_to_the_horizon_in_an_orbit() {
+    let mut ship = in_orbit("freighter", freighter(), valley());
+    let down = |ship: &Flown| {
+        let pose = ship.state().pose;
+        let sine = -(pose.dir_out(DVec3::NEG_Z)).dot(pose.position_m.normalize());
+        sine.asin().to_degrees()
+    };
+    let steady = |ship: &Flown| ship.state().spin_rad_s;
+    let fuel = ship.state().fuel_kg;
+    let (mut last, mut spin) = (down(&ship), steady(&ship));
+    let (mut rate, mut change) = (0.0_f64, 0.0_f64);
+    ship.until(30.0, Controls::default(), |s, now| {
+        assert_eq!(now.mode, FlightMode::Orbit);
+        rate = rate.max((down(s) - last).abs() / DT_S);
+        change = change.max((steady(s) - spin).length() / DT_S);
+        (last, spin) = (down(s), steady(s));
+        false
+    });
+    println!("nose {last:.2} degrees down, {rate:.2} degrees/s, {change:.4} rad/s2");
+    assert_near("nose down, degrees", last, 18.07, 0.3);
+    assert!(rate < 3.0 && change < 0.06);
+    assert!(fuel - ship.state().fuel_kg < 1.0e-3);
+    let now = ship.until(10.0, keys(0.0, 1.0), |_, _| false);
+    println!("nose {:.2} degrees down with the key up", down(&ship));
+    assert_eq!(now.mode, FlightMode::Fast);
+    assert!(down(&ship).abs() < 1.0, "{}", down(&ship));
+}
+
 #[test]
 fn letting_go_holds_speed_and_height() {
     let (up, ahead) = valley();

@@ -11,11 +11,14 @@ use crate::guide::Guide;
 use crate::lookout::{Senses, level};
 use crate::{Course, FlightMode, Globe, Phase};
 
-const STEP_S: f64 = 0.5;
-/// Steps that a plan has at most, an hour and more.
-const STEPS: usize = 8000;
+/// Steps, and those far up, where little changes from one to the next.
+const STEP_S: f64 = 1.0;
+const FAR_STEP_S: f64 = 2.0;
+const FAR_M: f64 = 60_000.0;
+/// Steps that a plan has at most.
+const STEPS: usize = 3000;
 /// Every so many steps become a row.
-const STEPS_A_ROW: usize = 4;
+const STEPS_A_ROW: usize = 2;
 /// Time for the thrust to come on at a lift off and to go after a landing, and for the trim into
 /// an orbit.
 const LIFT_S: f64 = 3.0;
@@ -62,6 +65,8 @@ impl Plan {
         }
         let mut ends_s = 0.0;
         for i in 0..STEPS {
+            let is_far = at.length() - globe.radius_m > FAR_M && guide.phase < Phase::Approach;
+            let step_s = if is_far { FAR_STEP_S } else { STEP_S };
             let up = at.normalize_or(DVec3::Y);
             let bow = level(state.velocity_m_s, up)
                 .try_normalize()
@@ -76,7 +81,7 @@ impl Plan {
                 state: &state,
                 weight: &weight,
                 ground: &none,
-                dt_s: STEP_S,
+                dt_s: step_s,
                 ..*senses
             };
             let ground_m = match guide.course {
@@ -84,6 +89,7 @@ impl Plan {
                     at_m.length() + keel_m
                 }
                 _ if (start - at).length() < NEAR_M => stands_m,
+                Course::Land { at_m, .. } => at_m.length() + keel_m,
                 _ => globe.radius_m,
             };
             let height_m = (at.length() - ground_m).max(0.0);
@@ -107,7 +113,7 @@ impl Plan {
                 } else {
                     -place.sink()
                 };
-                straight(&place, goes, calm)
+                straight(&place, goes, calm, step_s)
             } else {
                 // A ship that turns round lies as it should after a while.
                 let off = if turned_s < guide.turn_s() { 1.0 } else { 0.0 };
@@ -126,20 +132,20 @@ impl Plan {
                 }
             };
             turned_s = if guide.phase == phase {
-                turned_s + STEP_S
+                turned_s + step_s
             } else {
                 0.0
             };
             let thrust = place.thrust_for(accel);
-            let burnt = thrust * weight.mass_kg * senses.desc.tank.burn_kg_n_s * STEP_S;
+            let burnt = thrust * weight.mass_kg * senses.desc.tank.burn_kg_n_s * step_s;
             state.fuel_kg = (state.fuel_kg - burnt).max(0.0);
             plan.fuel_kg += burnt;
             let before = state.velocity_m_s;
-            state.velocity_m_s += accel * STEP_S;
-            let gone = (before + state.velocity_m_s) * (0.5 * STEP_S);
+            state.velocity_m_s += accel * step_s;
+            let gone = (before + state.velocity_m_s) * (0.5 * step_s);
             at += gone;
             way_m += gone.length();
-            t += STEP_S;
+            t += step_s;
         }
         t += ends_s;
         plan.rows.push(Row {
@@ -188,7 +194,7 @@ impl Plan {
 }
 
 /// Up or down at `goes` with what drift there is taken back.
-fn straight(place: &Place, goes: f64, calm: bool) -> DVec3 {
+fn straight(place: &Place, goes: f64, calm: bool, step_s: f64) -> DVec3 {
     let handling = &place.senses.desc.handling;
     let (goes, most) = if calm {
         let climbs = Climbs::at(handling, place.height_m, place.accel(place.up));
@@ -200,7 +206,7 @@ fn straight(place: &Place, goes: f64, calm: bool) -> DVec3 {
         (goes, place.accel(place.up * goes.signum()))
     };
     let climb = 0.8 * (goes - place.climb_m_s);
-    let climb = climb.max(-1.0 / STEP_S * f64::max(place.climb_m_s - goes, 0.0));
+    let climb = climb.max(-1.0 / step_s * f64::max(place.climb_m_s - goes, 0.0));
     let up = if climb > 0.0 { climb.min(most) } else { climb };
     place.up * up
         - (place.level_m_s * 0.5)
