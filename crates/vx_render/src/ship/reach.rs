@@ -9,6 +9,8 @@ const LEAST_WIDTH_RAD: f32 = 0.5e-3;
 /// Width over distance under which a ship is plain: sixteen pixels. Of a plain ship only the solid
 /// outside is drawn, without its own light, its panes and its rooms.
 const LEAST_DETAIL_RAD: f32 = 16.0e-3;
+/// From there to this width, 32 pixels, its own light and its panes come in.
+const FULL_DETAIL_RAD: f32 = 32.0e-3;
 /// The same as the first for its shadow: two pixels.
 const LEAST_SHADOW_RAD: f32 = 2.0e-3;
 /// Diameters behind a ship to which its shadow reaches, `SHIP_SHADOW_REACH` of
@@ -31,6 +33,15 @@ impl Sight {
     /// Whether the sphere, `distance` from the camera to its surface, is too small for detail.
     pub(super) fn is_plain(distance: f32, radius_m: f32) -> bool {
         2.0 * radius_m < LEAST_DETAIL_RAD * distance
+    }
+
+    /// Share of its own light and its panes that a ship shows, 0 as long as it is plain: whole
+    /// lamps and windows would come up in one frame.
+    pub(super) fn detail(distance: f32, radius_m: f32) -> f32 {
+        let width_rad = 2.0 * radius_m / distance.max(radius_m);
+        let t = (width_rad - LEAST_DETAIL_RAD) / (FULL_DETAIL_RAD - LEAST_DETAIL_RAD);
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     /// Whether the shadow the sphere throws away from the unit direction `light` can show, on the

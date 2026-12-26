@@ -402,6 +402,7 @@ impl ShipPass {
             let seen = sight.sees(centre, mesh.radius_m);
             let aboard = mesh.aboard(ship.rotation.inverse() * -ship.offset_m);
             let plain = Sight::is_plain(distance, mesh.radius_m);
+            let detail = Sight::detail(distance, mesh.radius_m);
             // The lighting looks at the rooms of each at every pixel.
             if !plain && with_rooms < MAX_SHIPS {
                 uniform.set_rooms(with_rooms, mesh.rooms_view(ship), aboard);
@@ -464,7 +465,12 @@ impl ShipPass {
                 parts.push(PartEntry {
                     rows: [0, 1, 2].map(|i| place.row(i).to_array()),
                     grid: [x, y, z, range.voxel_m],
-                    light: [piece.glow, ship.lamps, ship.lamp_scale, shows],
+                    light: [
+                        piece.glow,
+                        ship.lamps,
+                        ship.lamp_scale * detail,
+                        shows * detail,
+                    ],
                     level: water.plane.to_array(),
                     absorption: water.absorption_per_m.extend(0.0).to_array(),
                 });

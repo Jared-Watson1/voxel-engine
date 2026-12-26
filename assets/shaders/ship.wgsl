@@ -50,7 +50,8 @@ struct Part {
     // The corner of the range's voxel grid and its cell's edge.
     grid: vec4<f32>,
     // x: factor on what glows. y: share of the lamps that is on. z: illuminance of a light map
-    // value of 1. w: share of a pane that shows through the air in front of the ship.
+    // value of 1. w: share of a pane that shows through the air in front of the ship. The last two
+    // fall to 0 as the ship gets small.
     light: vec4<f32>,
     // The water about the ship: a camera relative p lies `level.xyz . p + level.w` over it.
     level: vec4<f32>,
