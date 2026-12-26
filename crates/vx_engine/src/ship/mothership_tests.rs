@@ -4,16 +4,20 @@ use std::path::Path;
 
 use glam::{DQuat, DVec3};
 use vx_core::{Budgets, Pose, WorldPos};
-use vx_physics::ShipBox;
+use vx_physics::{Course, ShipBox};
 
 use super::build::{BuiltShip, build};
 use super::check::inspect;
+use super::course::CourseOver;
 use super::dock::{Docking, docked_at};
+use super::flight::tests::Rig;
+use super::level_pose;
 use super::load;
 use super::model::ShipModel;
 use super::trial::{Meshes, Trial, jobs, standing, wait};
 use crate::control::camera::MoveInput;
-use crate::control::player::BODY_RADIUS_M;
+use crate::control::player::{BODY_RADIUS_M, STEP_S};
+use crate::scene::tests::scene;
 
 const VOXEL_M: f64 = 0.125;
 
@@ -307,4 +311,81 @@ fn it_only_stands() {
     assert!(model.physics.legs.is_empty() && model.physics.thrusters.is_empty());
     assert!(super::fleet::stands_only(&model.physics));
     assert!(model.doors[0].ramp.is_none());
+}
+
+/// The hauler flies a course to the hatch over real terrain, is caught, takes on fuel and goes home
+/// with both doors shut.
+#[test]
+fn the_hauler_comes_by_a_course_is_filled_and_goes_home() {
+    let mut rig = Rig::over(scene(), || asset("hauler"), 4.0);
+    let id = rig.id;
+    rig.until("asleep", |r| r.state().asleep);
+    let home = rig.state().pose;
+    let up = rig.up;
+    let ahead = home.dir_out(DVec3::NEG_Z);
+    let berth = level_pose(home.position_m + up * 20_000.0, ahead);
+    let jobs = jobs();
+    let main = (rig.ships).spawn(&jobs, || asset("mothership"), berth);
+    wait(&mut rig.ships, &jobs, &mut Meshes::default());
+    rig.ships.begin_frame(0.0);
+    rig.view.sit(&rig.ships, id, 0);
+    let from_m = berth.dir_out(DVec3::X * 100.0);
+    let pose = rig.ships.docking_pose(id, 0, main, 0).unwrap();
+    let fly = |rig: &mut Rig, course| {
+        rig.ships.set_course(id, course).unwrap();
+        let mut last_m_s = 0.0;
+        for step in 0.. {
+            if rig.ships.course(id).is_none() {
+                println!("{:.0} s, {last_m_s:.3} m/s", f64::from(step) * STEP_S);
+                break;
+            }
+            last_m_s = rig.state().velocity_m_s.length();
+            rig.steps(1);
+            assert!(step < 120 * 400, "{:?}", rig.state());
+            if rig.state().waits_for_ground {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        assert_eq!(rig.ships.course_over(id), Some(CourseOver::Arrived));
+        last_m_s
+    };
+    let arrival_m_s = fly(&mut rig, Course::Meet { pose, from_m });
+    assert!(arrival_m_s < 0.2, "{arrival_m_s}");
+    rig.until("held", |r| r.ships.docking(id) == Some(Docking::Docked));
+    for ship in [id, main] {
+        rig.ships.set_door(ship, 0, true);
+    }
+    // 200 kg/s, while the doors open.
+    let before_kg = rig.state().fuel_kg;
+    let capacity_kg = asset("hauler").physics.tank.capacity_kg;
+    assert!(before_kg < capacity_kg - 100.0, "{before_kg}");
+    let missing_kg = capacity_kg - before_kg;
+    rig.ships.add_fuel(id, 50.0);
+    assert!((rig.state().fuel_kg - before_kg - 50.0).abs() < 1.0e-6);
+    for _ in 0..(missing_kg / 200.0 / STEP_S) as u32 + 240 {
+        rig.ships.add_fuel(id, 200.0 * STEP_S);
+        rig.steps(1);
+        assert_eq!(rig.state().pose, pose);
+        assert_eq!(rig.ships.docking(id), Some(Docking::Docked));
+    }
+    assert_eq!(rig.state().fuel_kg, capacity_kg);
+    assert_eq!((rig.ships.door(id, 0), rig.ships.door(main, 0)), (1.0, 1.0));
+    let land = Course::Land {
+        at_m: home.position_m,
+        ahead,
+    };
+    fly(&mut rig, land);
+    assert_eq!((rig.ships.door(id, 0), rig.ships.door(main, 0)), (0.0, 0.0));
+    let off_m = rig.state().pose.position_m.distance(home.position_m);
+    assert!(off_m < 1.0, "{off_m}");
+    assert_eq!(rig.view.seat(), Some((id, 0)));
+
+    // Put to its place with the engines off and the player far below, it is held there too.
+    rig.view.stand_up(&rig.ships);
+    let feet = home.point_out(DVec3::new(20.0, 3.0, 0.0));
+    rig.view.place(WorldPos::body_fixed(feet), ahead);
+    rig.ships.controls_mut(id).unwrap().engines = false;
+    rig.ships.place(id, pose);
+    rig.until("held", |r| r.ships.docking(id) == Some(Docking::Docked));
+    assert_eq!((rig.state().pose, rig.view.aboard()), (pose, None));
 }

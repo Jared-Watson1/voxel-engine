@@ -28,8 +28,8 @@ pub struct Places {
     pub ship_m: DVec3,
     /// The hauler where it stood first.
     pub valley: Option<Pose>,
-    /// The course to the dock of the main ship, once that ship is in the world.
-    pub main_ship: Option<Course>,
+    /// The course to the dock of the main ship, or why there is none.
+    pub main_ship: Result<Course, &'static str>,
 }
 
 /// What the key of a destination does.
@@ -79,14 +79,18 @@ impl Destination {
         }
     }
 
-    fn course(self, places: &Places) -> Option<Course> {
+    /// Why there is none, in the words of the seat.
+    fn course(self, places: &Places) -> Result<Course, &'static str> {
         match self {
-            Self::Orbit => Some(Course::Orbit { height_m: ORBIT_M }),
+            Self::Orbit => Ok(Course::Orbit { height_m: ORBIT_M }),
             Self::MainShip => places.main_ship,
-            Self::Valley => places.valley.map(|pose| Course::Land {
-                at_m: pose.position_m,
-                ahead: pose.dir_out(DVec3::NEG_Z),
-            }),
+            Self::Valley => match places.valley {
+                Some(pose) => Ok(Course::Land {
+                    at_m: pose.position_m,
+                    ahead: pose.dir_out(DVec3::NEG_Z),
+                }),
+                None => Err("the river valley is not here yet"),
+            },
         }
     }
 
@@ -112,11 +116,11 @@ pub fn press(to: Destination, running: Option<Destination>, places: &Places, see
     }
     match to.course(places) {
         // By hand the ship may be in another orbit than that of the course.
-        Some(_) if to != Destination::Orbit && to.is_there(places, seen) => {
+        Ok(_) if to != Destination::Orbit && to.is_there(places, seen) => {
             Press::Refused(format!("the ship is at {} already", to.name()))
         }
-        Some(course) => Press::Go(course),
-        None => Press::Refused(format!("{} is not here yet", to.name())),
+        Ok(course) => Press::Go(course),
+        Err(why) => Press::Refused(why.into()),
     }
 }
 
@@ -157,7 +161,7 @@ pub fn prompts(
         return vec![Prompt::words(line(to, &state)), back];
     }
     let open = Destination::ALL.into_iter();
-    let open = open.filter(|to| to.course(places).is_some() && !to.is_there(places, seen));
+    let open = open.filter(|to| to.course(places).is_ok() && !to.is_there(places, seen));
     let keys: Vec<String> = open
         .map(|to| format!("{} to {}", to.key(), to.name()))
         .collect();
@@ -220,6 +224,7 @@ mod tests {
     use vx_engine::ship::physics::Progress;
 
     use super::*;
+    use crate::mothership::{NONE_HERE, NOT_YET};
     use crate::pilot::tests::{at, parked};
 
     fn places() -> Places {
@@ -227,7 +232,7 @@ mod tests {
         Places {
             ship_m: valley.position_m,
             valley: Some(valley),
-            main_ship: None,
+            main_ship: Err(NOT_YET),
         }
     }
 
@@ -282,7 +287,11 @@ mod tests {
             told(&places, &high),
             "by itself:  1 to orbit,  3 to the river valley"
         );
-        places.main_ship = Some(berth());
+        places.main_ship = Err(NONE_HERE);
+        let refused = press(Destination::MainShip, None, &places, &high);
+        assert_eq!(refused, Press::Refused(NONE_HERE.into()));
+        assert!(!told(&places, &high).contains('2'));
+        places.main_ship = Ok(berth());
         assert_eq!(
             press(Destination::MainShip, None, &places, &high),
             Press::Go(berth())

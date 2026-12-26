@@ -124,10 +124,9 @@ fn walk_aboard() -> Vec<Step> {
     steps
 }
 
-/// From the valley to an orbit and back by the keys of the courses, with a walk aboard on each way.
-pub fn orbit_by_courses() -> Vec<Step> {
-    use Step::{Arrive, Creep, Door, InOrbit, Near, Press, Refused, RunDown, Shot, StandUp};
-    use Step::{Use, Wait};
+/// Aboard in the valley, and to an orbit by its key.
+fn up_by_course() -> Vec<Step> {
+    use Step::{Arrive, Door, Near, Press, Refused, Shot, StandUp, Use, Wait};
     let mut steps = vec![at(63.0, -4.0, 42.0), Use(DOOR), Door(true)];
     steps.extend(go_in());
     steps.extend(sit());
@@ -139,8 +138,13 @@ pub fn orbit_by_courses() -> Vec<Step> {
     steps.extend([Shot("climb"), Arrive(Destination::Orbit), Shot("orbit")]);
     steps.extend([StandUp, Near(DOOR), Use(DOOR), Wait(1.5), Refused]);
     steps.extend(sit());
-    steps.extend([InOrbit, Press(KeyCode::Digit3), Wait(5.0), Shot("back")]);
-    steps.push(StandUp);
+    steps
+}
+
+/// In the seat on the course to the valley: until it is there, and out of the door.
+fn home_by_course() -> Vec<Step> {
+    use Step::{Arrive, Creep, Press, RunDown, Shot, StandUp, Wait};
+    let mut steps = vec![Wait(5.0), Shot("back"), StandUp];
     steps.extend(walk_aboard());
     steps.extend(sit());
     steps.extend([Shot("down"), Arrive(Destination::Valley), Shot("landed")]);
@@ -148,6 +152,57 @@ pub fn orbit_by_courses() -> Vec<Step> {
     steps.push(Wait(0.5));
     steps.extend(go_out(63.0));
     steps.push(Shot("home"));
+    steps
+}
+
+/// From the valley to an orbit and back by the keys of the courses, with a walk aboard on each way.
+pub fn orbit_by_courses() -> Vec<Step> {
+    let mut steps = up_by_course();
+    steps.extend([Step::InOrbit, Step::Press(KeyCode::Digit3)]);
+    steps.extend(home_by_course());
+    steps
+}
+
+/// On the floor of the main ship, in its voxels.
+fn over(x: f64, z: f64) -> Step {
+    Step::Over(DVec3::new(x, 0.0, z) / 8.0)
+}
+
+/// From the docked hauler, which begins at x = 72.5, through the hatch into the cabin and back.
+fn visit() -> Vec<Step> {
+    use Step::{Look, Near, Shot, StandUp, Wait};
+    let [_, _, inside] = go_in();
+    let mut steps = vec![StandUp, Wait(0.5), Near(DOOR), inside, over(82.0, 70.0)];
+    steps.extend([Look(DVec3::NEG_X), Shot("way-over")]);
+    steps.extend([over(60.0, 70.0), over(0.0, 70.0), over(0.0, 100.0)]);
+    steps.extend([Shot("corridor"), over(0.0, 125.5), over(20.0, 125.5)]);
+    steps.extend([over(20.0, 134.0), Shot("cabin")]);
+    steps.extend([Look(DVec3::new(1.0, -0.15, 0.0)), Shot("window")]);
+    // The planet begins 63 degrees below the horizon.
+    steps.extend([Look(DVec3::new(0.4, -0.9, 0.0)), Shot("planet")]);
+    steps.extend([over(20.0, 125.5), over(0.0, 125.5), over(0.0, 70.0)]);
+    steps.extend([Look(DVec3::X), Shot("hatch"), over(60.0, 70.0)]);
+    steps.extend([over(82.0, 70.0), Shot("back-aboard")]);
+    steps
+}
+
+/// All of it: to an orbit, on to the main ship, into its rooms, and home to the valley.
+pub fn whole_trip() -> Vec<Step> {
+    use Step::{Arrive, Close, Door, InOrbit, Press, Shot, StandUp, Wait};
+    let mut steps = up_by_course();
+    steps.extend([InOrbit, Press(KeyCode::Digit2), Wait(5.0), Shot("on")]);
+    steps.push(StandUp);
+    steps.extend(walk_aboard());
+    steps.extend(sit());
+    steps.extend([Close(200.0), Shot("main-ship")]);
+    steps.extend([Arrive(Destination::MainShip), Shot("caught")]);
+    // Both open once the dock has drawn the ship in.
+    steps.extend([Door(true), Wait(1.0), Shot("docked")]);
+    steps.extend(visit());
+    steps.extend(sit());
+    // As above, whoever walks past the door would keep the ship at the dock.
+    steps.extend([Shot("filled"), Press(KeyCode::Digit3), Door(false)]);
+    steps.extend(home_by_course());
     steps
 }
 
@@ -172,7 +227,7 @@ mod tests {
     #[test]
     fn the_hauler_has_every_room_and_spot_of_the_scripts() {
         let model = hauler();
-        for steps in [flight(), orbit_by_hand(), orbit_by_courses()] {
+        for steps in [flight(), orbit_by_hand(), orbit_by_courses(), whole_trip()] {
             for step in &steps {
                 match step {
                     Step::Use(what) | Step::Near(what) => {

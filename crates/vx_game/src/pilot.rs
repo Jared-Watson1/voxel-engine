@@ -23,6 +23,8 @@ const TURRET_ABOVE_M: f64 = 15.0;
 const TURRET_S: f64 = 2.5;
 /// Thrust below this share has run down.
 const THRUST_GONE: f64 = 0.02;
+/// A tank this full is not said to fill.
+const FULL: f64 = 0.999;
 /// Tilt from which a ship that lies still cannot take off again.
 const ON_ITS_SIDE_RAD: f64 = 0.785;
 /// How long a message stays.
@@ -49,6 +51,8 @@ pub struct Seen {
     pub thrust: f64,
     pub tilt_rad: f64,
     pub fuel_kg: f64,
+    /// Share of the tank that is full.
+    pub tank: f64,
     /// The engines keep a share of their thrust with an empty tank (D97).
     pub reserve: bool,
     /// So high that an orbit is possible (D94).
@@ -388,6 +392,10 @@ impl Pilot {
             if seen.door > 0.0 {
                 lines.push(Prompt::words("docked: the way over is open"));
             }
+            if seen.tank < FULL {
+                let percent = (seen.tank * 100.0).floor();
+                lines.push(Prompt::words(format!("the tank fills: {percent:.0} %")));
+            }
             if !self.engines {
                 lines.push(Prompt::key("R", "start the engines"));
             }
@@ -489,6 +497,7 @@ pub mod tests {
             thrust: 0.0,
             tilt_rad: 0.0,
             fuel_kg: 100.0,
+            tank: 1.0,
             reserve: false,
             orbit_here: false,
             on_course: false,
@@ -808,6 +817,14 @@ pub mod tests {
         still.press(KeyCode::KeyR, &docked);
         assert_eq!(texts(&still, &docked), told);
         assert!(still.engines() && door_refused(true, &docked).is_none());
+        let fills = Seen {
+            tank: 0.629,
+            ..docked
+        };
+        assert_eq!(
+            texts(&still, &fills)[1],
+            (None, "the tank fills: 62 %".into())
+        );
         // On its way in or out, or with the door shut by hand.
         let shut = Seen {
             door: 0.0,

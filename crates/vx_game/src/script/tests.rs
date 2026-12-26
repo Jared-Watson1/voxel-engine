@@ -5,7 +5,7 @@
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
-use glam::{DVec3, Vec3};
+use glam::{DQuat, DVec3, Vec3};
 use vx_core::{PlanetParams, Pose};
 use vx_engine::ship::model::{ShipModel, SpotKind};
 use vx_engine::ship::physics::{
@@ -23,6 +23,7 @@ use super::measure::{CourseRun, Results};
 use super::{Script, Stage, Step, Trip, in_orbit_at, no_way, nose_off_deg, patience_s, trips};
 use crate::aboard::{Player, see};
 use crate::courses::{self, Destination, Places, Press};
+use crate::mothership::{NOT_YET, berth};
 use crate::pilot::{Pilot, Seen};
 
 const STEP_S: f64 = 1.0 / 120.0;
@@ -114,6 +115,8 @@ struct Rig {
     keys: MoveInput,
     seated: bool,
     home: Pose,
+    /// The hauler's place at the main ship and the course there, once that ship is there.
+    main_ship: Option<(Pose, Course)>,
     /// Where it goes by itself, and how the last course ended.
     heading_for: Option<Destination>,
     ended: Option<(Destination, CourseOver)>,
@@ -156,6 +159,7 @@ impl Rig {
             keys: MoveInput::default(),
             seated: false,
             home: pose,
+            main_ship: None,
             heading_for: None,
             ended: None,
             results: Results::default(),
@@ -185,12 +189,13 @@ impl Rig {
         let places = Places {
             ship_m: self.state().pose.position_m,
             valley: Some(self.home),
-            main_ship: None,
+            main_ship: self.main_ship.map(|(_, course)| course).ok_or(NOT_YET),
         };
         match courses::press(to, self.heading_for, &places, &self.seen()) {
             Press::End => self.physics.end_course(self.id),
             Press::Refused(why) => panic!("{why}"),
             Press::Go(course) => {
+                self.leave_the_dock();
                 let set = self.physics.set_course(self.id, course, &self.planet);
                 set.unwrap_or_else(|why| panic!("{why}"));
                 self.heading_for = Some(to);
@@ -222,6 +227,51 @@ impl Rig {
         };
     }
 
+    /// Hangs the main ship of the assets at its place.
+    fn with_main_ship(mut self) -> Self {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let main = vx_engine::ship::load(&crate::ships::mothership_path(&assets)).unwrap();
+        let at = berth(&GLOBE, self.home.position_m).unwrap();
+        let (its, dock) = (self.model.docks[0], main.docks[0]);
+        // The docks face each other, both on the starboard side: half a turn about the up.
+        assert_eq!((its.outward, dock.outward), (DVec3::X, DVec3::X));
+        let turn = at.orientation * DQuat::from_rotation_y(std::f64::consts::PI);
+        let docked = Pose::body_fixed(at.point_out(dock.centre_m) - turn * its.centre_m, turn);
+        let from_m = at.dir_out(dock.outward) * 100.0;
+        let course = Course::Meet {
+            pose: docked,
+            from_m,
+        };
+        self.main_ship = Some((docked, course));
+        self
+    }
+
+    /// What `Ships` does at a dock: catches the ship within 0.5 m, 0.2 m/s and 2 degrees.
+    fn catch(&mut self) {
+        let Some((docked, _)) = self.main_ship else {
+            return;
+        };
+        let state = self.state();
+        let turned = state.pose.orientation.angle_between(docked.orientation);
+        let centre = self.model.docks[0].centre_m;
+        let off_m = state.pose.point_out(centre) - docked.point_out(centre);
+        let is_near = off_m.length() < 0.5 && turned < 2.0_f64.to_radians();
+        let is_wanted = (state.course).is_some_and(|c| matches!(c.course, Course::Meet { .. }));
+        if is_wanted && is_near && state.velocity_m_s.length() < 0.2 {
+            self.physics.dock(self.id, docked);
+        }
+    }
+
+    /// Pushed off and 10 m out.
+    fn leave_the_dock(&mut self) {
+        if let (Some((docked, _)), FlightMode::Docked) = (self.main_ship, self.state().mode) {
+            let out = docked.dir_out(DVec3::NEG_X);
+            let pose = Pose::body_fixed(docked.position_m + out * 10.0, docked.orientation);
+            self.physics.undock(self.id, out);
+            self.physics.place(self.id, pose, out);
+        }
+    }
+
     fn follow_course(&mut self, dt_s: f64) {
         let Some(to) = self.heading_for else { return };
         if self.state().course.is_none() {
@@ -230,7 +280,6 @@ impl Rig {
             self.ended = Some((to, end.into()));
         }
         let state = self.physics.ship(self.id).unwrap();
-        self.results.touch(state);
         let (now, ended) = (self.heading_for, self.ended);
         let looked = (self.results).look_at_course(now, ended, state, Some(GLOBE), dt_s);
         if let Err(why) = looked {
@@ -260,6 +309,13 @@ impl Rig {
         for _ in 0..STEPS {
             self.lead_course();
             self.physics.step(STEP_S, &self.planet);
+            let state = self.physics.ship(self.id).unwrap();
+            self.results.touch(state);
+            self.catch();
+        }
+        if self.state().mode == FlightMode::Docked {
+            let fuel_kg = self.state().fuel_kg + 200.0 * dt_s;
+            self.physics.load(self.id, fuel_kg, 0.0);
         }
         self.follow_course(dt_s);
         self.t += dt_s;
@@ -353,6 +409,16 @@ impl Rig {
                     true
                 }
                 Step::Wait(s) | Step::Still(s) | Step::Creep(s) => spent_s >= *s,
+                Step::Close(near_m) => {
+                    assert_eq!(self.heading_for, Some(Destination::MainShip));
+                    let (docked, _) = self.main_ship.unwrap();
+                    self.state().pose.position_m.distance(docked.position_m) < *near_m
+                }
+                Step::Over(to) if spent_s >= WALK_S => {
+                    assert_eq!(seen.mode, FlightMode::Docked);
+                    self.results.crossed_to(to.x < 72.5 / 8.0);
+                    true
+                }
                 Step::Shot(_) => true,
                 _ => spent_s >= WALK_S,
             };
@@ -462,9 +528,13 @@ fn shipped_world() -> PlanetSampler {
     PlanetSampler::new(12, &planet, 1.0, Arc::new(atlas))
 }
 
-/// Flies all of `--orbit-test --orbit-stage courses`.
-fn by_courses(mut rig: Rig) {
-    let steps = trips::orbit_by_courses();
+/// Flies all of `--orbit-test` in the stage that goes by the keys of the courses.
+fn by_courses(mut rig: Rig, stage: Stage) {
+    let steps = match stage {
+        Stage::All => trips::whole_trip(),
+        Stage::Courses => trips::orbit_by_courses(),
+        Stage::Hand => panic!("no courses in it"),
+    };
     for (now, step) in steps.iter().enumerate() {
         rig.take(step, in_orbit_at(&steps, now));
         // Nobody walks here whose drift could be measured.
@@ -474,20 +544,38 @@ fn by_courses(mut rig: Rig) {
     }
     let state = rig.state();
     let off_m = state.pose.position_m.distance(rig.home.position_m);
-    println!("{}", rig.results.trip_line("courses"));
-    assert!(off_m < Stage::Courses.home_within_m(), "{off_m} m off");
+    println!("{}", rig.results.trip_line(stage.name()));
+    assert!(off_m < stage.home_within_m(), "{off_m} m off");
     let nose_deg = nose_off_deg(&rig.home, &state.pose);
-    assert!(nose_deg < Stage::Courses.nose_within_deg(), "{nose_deg}");
+    assert!(nose_deg < stage.nose_within_deg(), "{nose_deg}");
     assert_eq!(state.touchdowns, 1);
     assert_eq!(state.mode, FlightMode::Off);
-    let wanted = Stage::Courses.courses();
+    let wanted = stage.courses();
     assert_eq!(rig.results.missed_courses(wanted), Vec::<String>::new());
     assert!(!rig.results.hull_on_ground);
+    if stage == Stage::All {
+        let to_orbit_s = rig.results.courses[0].seconds;
+        rig.results.in_orbit_after(to_orbit_s);
+        assert_eq!(rig.results.missed_goals(), Vec::<String>::new());
+    }
+}
+
+/// To orbit, to the main ship as it ships and home, with every goal of the trip.
+#[test]
+fn the_whole_trip_keeps_its_goals() {
+    by_courses(Rig::new(None).with_main_ship(), Stage::All);
+}
+
+/// Worth a run before one of the game, see above.
+#[test]
+#[ignore = "needs the atlas of the shipped world"]
+fn the_whole_trip_over_the_shipped_world() {
+    by_courses(Rig::new(Some(shipped_world())).with_main_ship(), Stage::All);
 }
 
 #[test]
 fn the_courses_fly_to_orbit_and_home() {
-    by_courses(Rig::new(None));
+    by_courses(Rig::new(None), Stage::Courses);
 }
 
 /// Up from the seat and down again as each phase begins, to orbit and back.
@@ -621,5 +709,59 @@ fn a_course_that_does_not_arrive_fails_the_run() {
 #[test]
 #[ignore = "needs the atlas of the shipped world"]
 fn the_courses_fly_over_the_shipped_world() {
-    by_courses(Rig::new(Some(shipped_world())));
+    by_courses(Rig::new(Some(shipped_world())), Stage::Courses);
+}
+
+#[test]
+fn the_whole_trip_fails_on_each_of_its_goals() {
+    type Spoil = fn(&mut Results);
+    let run = |to, seconds, arrival_m_s| CourseRun {
+        to,
+        over: Some(CourseOver::Arrived),
+        seconds,
+        full_kg: 0.0,
+        fuel_kg: 0.0,
+        drift_m: Some(0.0),
+        arrival_m_s,
+        orbit_m: None,
+        frame_max_s: 0.0,
+    };
+    let mut script = Script::new(Trip::Orbit(Stage::All), None, None);
+    let r = &mut script.results;
+    r.courses = vec![
+        run(Destination::Orbit, 175.0, 0.5),
+        run(Destination::MainShip, 330.0, 0.2),
+        run(Destination::Valley, 400.0, 0.9),
+    ];
+    r.in_orbit_after(170.0);
+    r.crossed_to(false);
+    assert!(!r.came_back);
+    r.crossed_to(true);
+    r.crossed_to(false);
+    r.filled_kg = 900.0;
+    let good = r.clone();
+    assert_eq!(script.missed(), None);
+    let misses: [(Spoil, &str); 9] = [
+        (|r| r.in_orbit_after(171.0), "171 s to orbit"),
+        (|r| r.courses[1].seconds = 331.0, "331 s to the main ship"),
+        (
+            |r| r.courses[2].seconds = 401.0,
+            "401 s to the river valley",
+        ),
+        (|r| r.courses[1].arrival_m_s = 0.25, "0.25 m/s at the dock"),
+        (|r| r.drift_max_m = 1.5e-3, "a drift of 1.500 mm"),
+        (|r| r.landed_off_m = 11.0, "landed 11 m off"),
+        (|r| r.crossed = false, "never in the main ship"),
+        (|r| r.came_back = false, "never back from the main ship"),
+        (|r| r.filled_kg = 0.0, "no fuel from the main ship"),
+    ];
+    for (spoil, told) in misses {
+        script.results = good.clone();
+        spoil(&mut script.results);
+        assert_eq!(script.missed().as_deref(), Some(told));
+    }
+    let line = script.bench_line().to_string();
+    let at = |key: &str| line.find(key).unwrap();
+    assert!(at("valley_course_arrival_m_s") < at("main_course_s=330.0"));
+    assert!(at("orbit_course_frame_max_ms") < at("came_back=1"));
 }
