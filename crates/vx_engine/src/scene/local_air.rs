@@ -75,18 +75,12 @@ fn site(atlas: &PlanetAtlas, dir: DVec3, solar_time: f64) -> AirSite {
 }
 
 impl LocalAir {
-    /// The air of a run, holding `forced` when a state is given.
+    /// The air of a scene, holding `forced` when a state is given.
     pub fn new(forced: Option<Weather>) -> Self {
         Self {
             forced,
             ..Default::default()
         }
-    }
-
-    /// Forgets the air of a world that is gone; the next one starts at its own.
-    pub fn reset(&mut self) {
-        self.now = None;
-        self.next_sample_s = 0.0;
     }
 
     /// Follows the camera for `dt_s` seconds of real time and returns the renderer's view.

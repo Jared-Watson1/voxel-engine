@@ -1,4 +1,4 @@
-//! The shadow cascades on the game side (D37): each frame the cascade fit of `vx_core::shadow`
+//! The shadow cascades on the scene side (D37): each frame the cascade fit of `vx_core::shadow`
 //! from the camera, its height above the ground and the dominant light of D43 (the sun by day,
 //! the moon at night), turned into the renderer's camera relative [`ShadowView`]; and the
 //! BENCH-SHADOW line with the shadow passes' means and p95.
@@ -14,8 +14,8 @@ use vx_render::{GpuTimings, Renderer, ShadowLight, ShadowMaps, ShadowView};
 
 use crate::control::camera::FlyCamera;
 use crate::harness::bench_line::{BenchLine, fixed};
+use crate::scene::PlanetScene;
 use crate::scene::sky::Sky;
-use crate::scene::world::World;
 
 /// The light the cascades follow this frame at body fixed `camera_m`: the dominant light's
 /// shadow light (D43: the sun, or the moon once it outweighs the sun's twilight; none when that
@@ -81,20 +81,19 @@ impl Shadows {
         }
     }
 
-    /// The frame's shadows for the camera over `world` under `sky`: sizes the renderer's array
-    /// from the world's lighting parameters and fits the cascades. `None` with shadows off,
-    /// before the world and the sky exist, with no shadow light or above the fade heights; the
+    /// The frame's shadows for the camera over `scene`: sizes the renderer's array
+    /// from the scene's lighting parameters and fits the cascades. `None` with shadows off,
+    /// before the scene exists, with no shadow light or above the fade heights; the
     /// cascades are then forgotten, so they render whole the frame shadows return instead of
     /// being read with an old light direction (after a night, the previous dusk's).
     pub fn frame_view(
         &mut self,
         renderer: &mut Renderer,
-        world: Option<&World>,
-        sky: Option<&Sky>,
+        scene: Option<&PlanetScene>,
         camera: &FlyCamera,
     ) -> Option<ShadowView> {
         self.pending = None;
-        let view = self.fit(renderer, world, sky, camera);
+        let view = self.fit(renderer, scene, camera);
         if view.is_none() {
             self.committed = [CascadeState::default(); MAX_CASCADES];
         }
@@ -104,20 +103,19 @@ impl Shadows {
     fn fit(
         &mut self,
         renderer: &mut Renderer,
-        world: Option<&World>,
-        sky: Option<&Sky>,
+        scene: Option<&PlanetScene>,
         camera: &FlyCamera,
     ) -> Option<ShadowView> {
-        let (world, sky) = (world?, sky?);
+        let scene = scene?;
         if !self.enabled {
             return None;
         }
-        let params = world.config().lighting;
+        let params = scene.config().lighting;
         let maps = shadow_maps(&params);
         self.track_maps(maps);
         renderer.set_shadow_maps(maps);
         let camera_m = camera.position.m;
-        let (direction, light) = shadow_light(sky, camera_m)?;
+        let (direction, light) = shadow_light(scene.sky(), camera_m)?;
         let projection = camera.projection;
         let inputs = CascadeInputs {
             camera_m,
@@ -128,7 +126,7 @@ impl Shadows {
             // The height over the generated surface beneath the camera: the eye height on foot,
             // the clearance in flight. Edits are ignored; they move it by a few metres where
             // the split factors act only above about 13 m.
-            height_above_ground_m: world.altitude_m(camera_m).max(0.0),
+            height_above_ground_m: scene.altitude_m(camera_m).max(0.0),
             frame: self.frame,
         };
         let mut states = self.committed;

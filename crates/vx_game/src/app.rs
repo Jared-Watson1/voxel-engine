@@ -45,13 +45,13 @@ use vx_engine::harness::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, Surf
 use vx_engine::harness::river_walk::RiverWalk;
 use vx_engine::harness::stats::{FrameSamples, Summary};
 use vx_engine::scene::exposure::{self, Exposure};
-use vx_engine::scene::local_air::LocalAir;
 use vx_engine::scene::resolution::{DynamicResolution, FrameGpuTime, ResolutionState};
-use vx_engine::scene::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
+use vx_engine::scene::rivers::{RIVER_TILE_CELLS, RiverSet};
 use vx_engine::scene::shadows::{ShadowBench, Shadows};
 use vx_engine::scene::sky::{Sky, clock_text, star_records};
 use vx_engine::scene::water_looks::WaterLooks;
-use vx_engine::scene::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, StreamView, World};
+use vx_engine::scene::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES};
+use vx_engine::scene::{PlanetScene, RiverWater, SceneParts};
 
 const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
 const NEAR_PLANE_M: f32 = 0.05;
@@ -117,10 +117,6 @@ impl App {
         self.exit_code
     }
 }
-
-/// The planet's river corridors, built a tile at a time near the camera (D52), and the looks of
-/// the water bodies (D57), whose palette the corridor vertices index; made on the startup thread.
-type RiverWater = (Arc<RiverCorridors>, Arc<WaterLooks>);
 
 /// The renderer's form of a planet's rock column (M4.8, `rock_tint` in `terrain.wgsl`).
 fn rock_palette(column: &RockColumn) -> vx_render::RockPalette {
@@ -250,21 +246,13 @@ struct Running {
     jobs: JobSystem,
     startup_tx: Sender<Result<Startup, String>>,
     startup_rx: Receiver<Result<Startup, String>>,
-    /// The river corridors and water looks of the current world while the startup thread still
-    /// builds them.
-    pending_rivers: Option<Receiver<RiverWater>>,
-    /// The surface map until it arrives from the startup thread (M4.8 A).
-    pending_surface_map: Option<Receiver<vx_render::SurfaceMap>>,
     /// Progress of the atlas build on the startup thread, for the HUD.
     atlas_progress: Arc<AtlasProgress>,
     atlas_report: Option<AtlasReport>,
     atlas_stats: Option<String>,
-    rivers: RiverSet,
-    world: Option<World>,
-    sky: Option<Sky>,
+    /// The planet with its sky, water and air, once the startup thread has handed it over.
+    scene: Option<PlanetScene>,
     exposure: Exposure,
-    /// The local air at the camera (D60).
-    air: LocalAir,
     start_time_of_day: Option<f64>,
     start_altitude_km: Option<f64>,
     start_pitch_deg: Option<f64>,
@@ -416,13 +404,13 @@ impl Running {
                                 (self.brush.radius_voxels + 1.0).min(BRUSH_RADIUS_MAX_VOXELS);
                         }
                         KeyCode::Comma if pressed && !event.repeat => {
-                            if let Some(sky) = &mut self.sky {
-                                sky.step_warp(-1);
+                            if let Some(scene) = &mut self.scene {
+                                scene.sky_mut().step_warp(-1);
                             }
                         }
                         KeyCode::Period if pressed && !event.repeat => {
-                            if let Some(sky) = &mut self.sky {
-                                sky.step_warp(1);
+                            if let Some(scene) = &mut self.scene {
+                                scene.sky_mut().step_warp(1);
                             }
                         }
                         KeyCode::Minus if pressed => self.exposure.step(-EXPOSURE_STEP_EV),
@@ -563,16 +551,11 @@ impl Running {
             jobs,
             startup_tx,
             startup_rx,
-            pending_rivers: None,
-            pending_surface_map: None,
             atlas_progress,
             atlas_report: None,
             atlas_stats: None,
-            rivers: RiverSet::default(),
-            world: None,
-            sky: None,
+            scene: None,
             exposure: args.exposure(),
-            air: LocalAir::new(args.weather),
             start_time_of_day: args.time_of_day,
             start_altitude_km: args.altitude_km,
             world_error: None,
@@ -688,12 +671,12 @@ impl Running {
         if args.automated() && self.automation == Automation::WaitingForWorld {
             return;
         }
-        let (Some(world), Some(discovery)) = (&self.world, &mut self.discovery) else {
+        let (Some(scene), Some(discovery)) = (&self.scene, &mut self.discovery) else {
             return;
         };
         let eye = self.camera.position.m;
         let now_s = self.started.elapsed().as_secs_f64();
-        for event in discovery.update(eye, world.sampler().atlas(), now_s) {
+        for event in discovery.update(eye, scene.sampler().atlas(), now_s) {
             match event {
                 DiscoveryEvent::Found(id) => {
                     let e = &discovery.table().entries()[id as usize];
@@ -714,12 +697,12 @@ impl Running {
 
     /// Drops a waypoint at the aimed surface point within the brush reach, or at the feet.
     fn drop_waypoint(&mut self) {
-        let Some(world) = &self.world else {
+        let Some(scene) = &self.scene else {
             return;
         };
-        let reach = BRUSH_REACH_CHUNKS * world.config().chunk_extent_m();
+        let reach = BRUSH_REACH_CHUNKS * scene.config().chunk_extent_m();
         let direction = self.camera.forward();
-        let at = world
+        let at = scene
             .raycast(self.camera.position, direction, reach)
             .unwrap_or(match self.player.mode {
                 PlayerMode::Walk => self.player.feet.m,
@@ -740,14 +723,14 @@ impl Running {
     /// on the hit; a place is pulled back by half a radius so the blob sits on the surface.
     /// `side_offset_radii` shifts the centre along the camera's right axis in brush radii.
     fn apply_brush_along_view(&mut self, op: BrushOp, side_offset_radii: f64) -> usize {
-        let Some(world) = &mut self.world else {
+        let Some(scene) = &mut self.scene else {
             return 0;
         };
-        let config = *world.config();
+        let config = *scene.config();
         let direction = self.camera.orientation() * DVec3::NEG_Z;
         let right = self.camera.orientation() * DVec3::X;
         let reach = BRUSH_REACH_CHUNKS * config.chunk_extent_m();
-        let Some(hit) = world.raycast(self.camera.position, direction, reach) else {
+        let Some(hit) = scene.raycast(self.camera.position, direction, reach) else {
             return 0;
         };
         let radius_m = self.brush.radius_voxels * config.voxel_size_m;
@@ -762,7 +745,7 @@ impl Running {
             },
             op,
         };
-        world.apply_brush(&brush)
+        scene.apply_brush(&brush)
     }
 
     /// Runs one frame. Returns an exit code when automation has finished.
@@ -781,42 +764,19 @@ impl Running {
             ..Default::default()
         };
 
-        // The sphere the terrain never dips below, for the terrain and river horizon tests.
-        let occluder_radius_m = self
-            .world
-            .as_ref()
-            .map_or(0.0, |world| world.sampler().shell_m().0);
         let update_start = Instant::now();
         {
             profiling::scope!("update");
             let (w, h) = self.renderer.surface_size();
             self.camera.projection.aspect = w as f32 / h as f32;
-            if let Some(sky) = &mut self.sky {
-                sky.advance(dt_s);
+            if let Some(scene) = &mut self.scene {
+                scene.advance_sky(dt_s);
             }
             self.scripted_walk(args);
             self.update_camera(dt_s);
             self.record_walk(args);
-            if let Some(world) = &mut self.world {
-                let rebases_before = world.stats().rebases;
-                let view = StreamView::new(
-                    self.camera.forward(),
-                    f64::from(self.camera.projection.fov_y_rad),
-                    f64::from(self.camera.projection.aspect),
-                );
-                world.update(self.camera.position, view, &mut self.renderer);
-                let rebased = world.stats().rebases != rebases_before;
-                let cull = RiverCull::new(
-                    self.camera.position.m,
-                    self.camera.view_proj(),
-                    occluder_radius_m,
-                );
-                self.rivers
-                    .update(&cull, world.origin(), rebased, &mut self.renderer);
-            }
-            if let (Some(world), Some(sky)) = (&self.world, &self.sky) {
-                let air = self.air.update(world, sky, self.camera.position.m, dt_s);
-                self.renderer.set_air(&air);
+            if let Some(scene) = &mut self.scene {
+                scene.update(&self.camera, dt_s, &mut self.renderer);
             }
             self.scripted_edit(args);
             self.update_discovery(args);
@@ -848,32 +808,24 @@ impl Running {
 
         let draw_list_start = Instant::now();
         let camera_m = self.camera.position.m;
-        let (camera_offset_m, planet) = match &self.world {
-            Some(world) => (
-                (camera_m - world.origin()).as_vec3(),
+        let (camera_offset_m, planet) = match &self.scene {
+            Some(scene) => (
+                (camera_m - scene.origin()).as_vec3(),
                 PlanetView {
                     centre_m: (-camera_m).as_vec3(),
-                    radius_m: world.planet().radius_m() as f32,
-                    occluder_radius_m: occluder_radius_m as f32,
+                    radius_m: scene.planet().radius_m() as f32,
+                    occluder_radius_m: scene.occluder_radius_m() as f32,
                 },
             ),
             None => (Vec3::ZERO, PlanetView::default()),
         };
-        let sun = self
-            .sky
-            .as_ref()
-            .map_or_else(vx_render::SunLight::default, Sky::sun_light);
-        let moon = self.sky.as_ref().and_then(|sky| sky.moon_light(camera_m));
-        let night = self
-            .sky
-            .as_ref()
-            .map_or_else(vx_render::NightView::default, Sky::night_view);
-        let shadow = self.shadows.frame_view(
-            &mut self.renderer,
-            self.world.as_ref(),
-            self.sky.as_ref(),
-            &self.camera,
-        );
+        let sky = self.scene.as_ref().map(PlanetScene::sky);
+        let sun = sky.map_or_else(vx_render::SunLight::default, Sky::sun_light);
+        let moon = sky.and_then(|sky| sky.moon_light(camera_m));
+        let night = sky.map_or_else(vx_render::NightView::default, Sky::night_view);
+        let shadow = self
+            .shadows
+            .frame_view(&mut self.renderer, self.scene.as_ref(), &self.camera);
         sections.draw_list_ms = ms_since(draw_list_start);
         let render_start = Instant::now();
         let rendered = {
@@ -885,17 +837,17 @@ impl Running {
                 sun,
                 moon,
                 water: vx_render::WaterView {
-                    enabled: self.world.is_some() && !args.no_water,
+                    enabled: self.scene.is_some() && !args.no_water,
                     // Wrapped in f64 to the wave pattern's own period, so the f32 stays exact
                     // and the pattern never jumps.
-                    time_s: self.sky.as_ref().map_or(0.0, |s| {
+                    time_s: sky.map_or(0.0, |s| {
                         s.time_s().rem_euclid(vx_render::WATER_TIME_PERIOD_S) as f32
                     }),
                     camera_altitude_m: self
-                        .world
+                        .scene
                         .as_ref()
                         .map(|w| camera_m.length() - w.planet().radius_m()),
-                    carve_fade: self.world.as_ref().map(|w| {
+                    carve_fade: self.scene.as_ref().map(|w| {
                         let c = w.config();
                         vx_render::CarveFade {
                             lod_radius_chunks: c.lod_radius_chunks as f32,
@@ -969,7 +921,7 @@ impl Running {
                                 .collect::<Vec<_>>()
                                 .join(", ");
                             let altitude_m = self
-                                .world
+                                .scene
                                 .as_ref()
                                 .map_or(0.0, |w| w.altitude_m(self.camera.position.m));
                             tracing::warn!(
@@ -1040,7 +992,7 @@ impl Running {
     /// swapchain image, and what the world did (uploads, octree, rebase, jobs finished).
     fn log_long_frame(&self, frame_ms: f64, cpu_ms: f64, acquire_ms: f64) {
         let s = &self.sections;
-        let world = self.world.as_ref().map(World::stats);
+        let world = self.scene.as_ref().map(PlanetScene::stats);
         let gpu = self
             .renderer
             .gpu_timings()
@@ -1078,12 +1030,12 @@ impl Running {
 
     fn update_camera(&mut self, dt_s: f64) {
         let measuring = matches!(self.automation, Automation::Measuring { .. });
-        let Some(world) = &self.world else {
+        let Some(scene) = &self.scene else {
             return;
         };
         if let Some(flight) = &mut self.flight {
             // The flight holds its start pose until measuring begins, so streaming settles there.
-            let sampler = world.sampler();
+            let sampler = scene.sampler();
             let (position, target) = flight.advance(if measuring { dt_s } else { 0.0 }, |dir| {
                 sampler.height_m(dir)
             });
@@ -1091,21 +1043,21 @@ impl Running {
             self.camera = FlyCamera::looking_at(position, target, self.camera.projection);
             self.camera.speed_scale = speed_scale;
         } else {
-            let field = |p: DVec3| world.distance_m_at(p);
+            let field = |p: DVec3| scene.distance_m_at(p);
             match self.player.mode {
                 PlayerMode::Walk => {
                     profiling::scope!("player");
-                    let g = world.planet().surface_gravity_m_s2;
+                    let g = scene.planet().surface_gravity_m_s2;
                     self.player
                         .advance(self.input, self.camera.forward(), dt_s, g, &field);
                     self.camera.position.m = self.player.eye_m();
-                    let altitude = world.altitude_m(self.camera.position.m);
+                    let altitude = scene.altitude_m(self.camera.position.m);
                     self.camera.stop();
                     self.camera.update(MoveInput::default(), dt_s, altitude);
                     self.camera.speed_m_s = self.player.speed_m_s();
                 }
                 PlayerMode::Fly => {
-                    let altitude = world.altitude_m(self.camera.position.m);
+                    let altitude = scene.altitude_m(self.camera.position.m);
                     self.camera.update(self.input, dt_s, altitude);
                     // Automated runs keep the M2 start pose for comparable numbers and captures.
                     if self.fly_clearance {
@@ -1125,7 +1077,7 @@ impl Running {
         let camera_m = self.camera.position.m;
         let (w, h) = self.renderer.surface_size();
         let view_proj = self.camera.view_proj();
-        let radius_m = self.world.as_ref().map_or(0.0, |w| w.planet().radius_m());
+        let radius_m = self.scene.as_ref().map_or(0.0, |w| w.planet().radius_m());
         let from = match self.player.mode {
             PlayerMode::Walk => self.player.feet.m,
             PlayerMode::Fly => camera_m,
@@ -1150,13 +1102,14 @@ impl Running {
             BrushOp::Place(m) => format!("place {} {:.0}", m.name(), self.brush.radius_voxels),
         };
         let (landmarks, notice, landmark_list) = self.hud_landmarks(from, radius_m, w, h);
+        let sky = self.scene.as_ref().map(PlanetScene::sky);
         HudData {
             mode: self.player.mode.name(),
             grounded: self.player.grounded,
             heading_deg: nav::heading_deg(camera_m, self.camera.forward()),
             speed_m_s: self.camera.speed_m_s,
             speed_scale: self.camera.speed_scale,
-            altitude_m: self.world.as_ref().map_or(0.0, |w| {
+            altitude_m: self.scene.as_ref().map_or(0.0, |w| {
                 // On foot the eye's clearance from the nearest terrain, while the resident field
                 // can measure it (its samples saturate a few voxels out); in flight, or beyond
                 // that, the height over the sampler's surface.
@@ -1170,11 +1123,8 @@ impl Running {
                 }
             }),
             elevation_m: camera_m.length() - radius_m,
-            time_text: self
-                .sky
-                .as_ref()
-                .map_or_else(String::new, |s| clock_text(s.local_time(camera_m))),
-            warp: self.sky.as_ref().map_or(1.0, Sky::warp),
+            time_text: sky.map_or_else(String::new, |s| clock_text(s.local_time(camera_m))),
+            warp: sky.map_or(1.0, Sky::warp),
             brush,
             waypoints,
             landmarks,
@@ -1257,7 +1207,7 @@ impl Running {
 
     /// What the startup thread is doing while there is no world yet.
     fn startup_status(&self) -> Option<String> {
-        if self.world.is_some() {
+        if self.scene.is_some() {
             return None;
         }
         if let Some(e) = &self.world_error {
@@ -1301,14 +1251,14 @@ impl Running {
     /// `--river-walk`: turns the view along the river, downstream along the bank, a little down
     /// so the water stays in the frame. The river function is sampled every few frames.
     fn steer_river_walk(&mut self) {
-        let (Some(walk), Some(world)) = (&mut self.river_walk, &self.world) else {
+        let (Some(walk), Some(scene)) = (&mut self.river_walk, &self.scene) else {
             return;
         };
         let feet = self.player.feet.m.normalize_or_zero();
         if self.river_walk_heading.is_none()
             || self.frame_index.is_multiple_of(RIVER_WALK_STEER_FRAMES)
         {
-            self.river_walk_heading = walk.steer(world.sampler(), feet);
+            self.river_walk_heading = walk.steer(scene.sampler(), feet);
         }
         if let Some(heading) = self.river_walk_heading {
             let pitch = RIVER_WALK_PITCH_DEG.to_radians();
@@ -1320,7 +1270,7 @@ impl Running {
         if !args.walk_test || !matches!(self.automation, Automation::Measuring { .. }) {
             return;
         }
-        let Some(world) = &self.world else {
+        let Some(scene) = &self.scene else {
             return;
         };
         let feet = self.player.feet.m;
@@ -1332,14 +1282,14 @@ impl Running {
                 feet.z,
                 self.player.speed_m_s(),
                 self.player.grounded,
-                world.distance_m_at(feet) - player::BODY_RADIUS_M
+                scene.distance_m_at(feet) - player::BODY_RADIUS_M
             );
         }
         let p = &mut self.peaks;
         p.walk_start_m.get_or_insert(feet);
         p.walk_frames += 1;
         p.walk_grounded_frames += u32::from(self.player.grounded);
-        let penetration_m = player::BODY_RADIUS_M - world.distance_m_at(feet);
+        let penetration_m = player::BODY_RADIUS_M - scene.distance_m_at(feet);
         p.walk_penetration_m_max = p.walk_penetration_m_max.max(penetration_m);
     }
 
@@ -1366,8 +1316,8 @@ impl Running {
             BudgetUse::ms("frame", self.samples.mean_frame_ms(), Budgets::FRAME_MS),
             BudgetUse::ms("main thread", cpu_ms, Budgets::MAIN_THREAD_MS),
         ];
-        if let Some(world) = &self.world {
-            let s = world.stats();
+        if let Some(scene) = &self.scene {
+            let s = scene.stats();
             let generate = self.jobs.stats(STAGE_GENERATE).mean_ms;
             let mesh = self.jobs.stats(STAGE_MESH).mean_ms;
             uses.push(BudgetUse::ms(
@@ -1510,33 +1460,10 @@ impl Running {
     }
 
     fn poll_startup(&mut self, args: &Args) {
-        if let Some(rx) = &self.pending_surface_map {
-            match rx.try_recv() {
-                Ok(map) => {
-                    self.renderer.set_surface_map(&map);
-                    self.pending_surface_map = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    tracing::error!("the surface map was not built");
-                    self.pending_surface_map = None;
-                }
-            }
-        }
-        if let Some(rx) = &self.pending_rivers {
-            match rx.try_recv() {
-                Ok((corridors, looks)) => {
-                    looks.install(&mut self.renderer);
-                    self.rivers = RiverSet::from_corridors(corridors, looks, self.jobs.clone());
-                    self.pending_rivers = None;
-                    self.world_since = Some(Instant::now());
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    tracing::error!("the river corridors were not indexed");
-                    self.pending_rivers = None;
-                }
-            }
+        if let Some(scene) = &mut self.scene
+            && scene.poll_pending(&mut self.renderer)
+        {
+            self.world_since = Some(Instant::now());
         }
         while let Ok(result) = self.startup_rx.try_recv() {
             match result {
@@ -1593,9 +1520,9 @@ impl Running {
                     // GPU measurements do not depend on how long streaming took.
                     let warp = args.warp.or(args.automated().then_some(0.0));
                     if let Some(warp) = warp
-                        && let Some(sky) = &mut self.sky
+                        && let Some(scene) = &mut self.scene
                     {
-                        sky.set_warp(warp);
+                        scene.sky_mut().set_warp(warp);
                     }
                     let radius_m = system.planet.params.radius_m();
                     let up = self.camera.up();
@@ -1651,7 +1578,7 @@ impl Running {
         self.renderer
             .set_ao_enabled(!args.no_ao && config.lighting.ambient_occlusion);
         let unchanged = self
-            .world
+            .scene
             .as_ref()
             .is_some_and(|w| w.config().quality == config.quality && w.config().display == display);
         if !unchanged {
@@ -1696,16 +1623,9 @@ impl Running {
             ..
         } = startup;
         let planet = system.planet.params;
-        // The star system can change on its own (a hot edit of the orbit or the moon); the new
-        // sky keeps the running clock and warp so the sun does not jump.
-        if self.sky.as_ref().is_none_or(|s| *s.config() != system) {
-            let previous = self.sky.as_ref().map(|s| (s.time_s(), s.warp()));
-            let mut sky = Sky::new(system);
-            if let Some((time_s, warp)) = previous {
-                sky.set_time_s(time_s);
-                sky.set_warp(warp);
-            }
-            self.sky = Some(sky);
+        // The star system can change on its own (a hot edit of the orbit or the moon).
+        if let Some(scene) = &mut self.scene {
+            scene.set_system(system);
         }
         self.renderer
             .set_vegetation_params(&vx_engine::scene::vegetation::params(
@@ -1722,8 +1642,9 @@ impl Running {
                 &planet,
             ));
         self.apply_display(&config, args);
-        if let Some(mut old) = self.world.take() {
-            if old.config_matches(&config) && old.planet_matches(&planet) {
+        let mut running_sky = None;
+        if let Some(mut old) = self.scene.take() {
+            if old.matches(&config, &planet) {
                 // Lighting and atmosphere edits change only how the world is drawn.
                 self.renderer
                     .set_post_params(&self.exposure.post_params(&config.lighting));
@@ -1734,13 +1655,12 @@ impl Running {
                     self.renderer
                         .set_atmosphere(&planet.atmosphere, planet.radius_m());
                 }
-                old.set_look(config.lighting, planet.atmosphere);
-                old.set_display(config.quality, config.display);
-                self.world = Some(old);
+                old.set_look(&config, &planet);
+                self.scene = Some(old);
                 return;
             }
             old.release(&mut self.renderer);
-            self.rivers.release(&mut self.renderer);
+            running_sky = Some(old.into_sky());
             tracing::info!("world or planet config changed, rebuilding the world");
         }
         self.renderer
@@ -1751,8 +1671,20 @@ impl Running {
         self.renderer.set_lighting_params(&config.lighting);
         self.renderer.set_surface_params(&config.lighting);
         self.renderer.set_water_level_map(&water_map);
-        let mut world = World::new(config, sampler, self.jobs.clone(), self.camera.position.m);
-        world.set_flora(flora);
+        let mut scene = PlanetScene::new(
+            SceneParts {
+                config,
+                sampler,
+                flora,
+                discovery,
+                sky: running_sky.unwrap_or_else(|| Sky::new(system)),
+                jobs: self.jobs.clone(),
+                rivers,
+                surface_map: (!args.no_surface_map).then_some(surface_map),
+                weather: args.weather,
+            },
+            self.camera.position.m,
+        );
         if !self.camera_placed {
             // The configured heading belongs to the configured place seen from the ground (D73);
             // a start that moved to another continent faces the sun.
@@ -1763,34 +1695,25 @@ impl Running {
                     && direction_at(s.latitude_deg, s.longitude_deg).dot(spawn_dir) > 1.0 - 1.0e-12
             });
             let heading_deg = args.heading_deg.or(kept.map(|s| s.heading_deg));
-            self.place_camera(&mut world, spawn_dir, heading_deg);
+            self.place_camera(&mut scene, spawn_dir, heading_deg);
         }
-        self.air.reset();
-        self.rivers = RiverSet::default();
-        self.pending_rivers = Some(rivers);
-        self.pending_surface_map = (!args.no_surface_map).then_some(surface_map);
         self.river_walk = river_walk;
-        let mut state = DiscoveryState::new(discovery);
+        let mut state = DiscoveryState::new(Arc::clone(scene.discovery()));
         state.show_list = args.landmark_list;
         self.discovery = Some(state);
-        self.world = Some(world);
+        self.scene = Some(scene);
         self.world_since = Some(Instant::now());
         self.world_error = None;
     }
 
     /// Stands on the surface at `dir` (from [`spawn_direction`]), at the requested local time,
     /// facing `heading_deg`, or the sun along the horizon (in the morning, the sunrise).
-    fn place_camera(&mut self, world: &mut World, dir: DVec3, heading_deg: Option<f64>) {
-        if let Some(sky) = &mut self.sky {
-            let time_of_day = self.start_time_of_day.unwrap_or(START_TIME_OF_DAY);
-            sky.set_local_time(dir, time_of_day);
-        }
-        let radius = world.planet().radius_m();
-        let ground = radius + world.sampler().height_m(dir);
-        let sun = self
-            .sky
-            .as_ref()
-            .map_or(tangent_axes(dir).0, |s| s.snapshot().sun_direction);
+    fn place_camera(&mut self, scene: &mut PlanetScene, dir: DVec3, heading_deg: Option<f64>) {
+        let time_of_day = self.start_time_of_day.unwrap_or(START_TIME_OF_DAY);
+        scene.sky_mut().set_local_time(dir, time_of_day);
+        let radius = scene.planet().radius_m();
+        let ground = radius + scene.sampler().height_m(dir);
+        let sun = scene.sky().snapshot().sun_direction;
         let heading = match heading_deg {
             Some(deg) => {
                 let (east, north) = tangent_axes(dir);
@@ -1826,7 +1749,7 @@ impl Running {
         };
         self.camera =
             FlyCamera::looking_at(WorldPos::body_fixed(eye), target, self.camera.projection);
-        world.set_origin(eye);
+        scene.set_origin(eye);
         self.camera_placed = true;
         self.player.stand_under_eye(eye);
         if self.waypoints.is_empty() {
@@ -1838,7 +1761,7 @@ impl Running {
     fn overlay_data(&self, args: &Args) -> OverlayData {
         let info = self.renderer.info();
         let (w, h) = self.renderer.surface_size();
-        let config = self.world.as_ref().map(|w| *w.config());
+        let config = self.scene.as_ref().map(|w| *w.config());
         let brush = match self.brush.op {
             BrushOp::Dig => format!("dig, {:.0} voxels", self.brush.radius_voxels),
             BrushOp::Place(m) => {
@@ -1850,6 +1773,8 @@ impl Running {
         } else {
             self.samples.max_cpu_ms()
         };
+        let no_rivers = RiverSet::default();
+        let rivers = self.scene.as_ref().map_or(&no_rivers, PlanetScene::rivers);
         OverlayData {
             frame_ms: self.samples.mean_frame_ms(),
             cpu_ms: self.samples.mean_cpu_ms(),
@@ -1858,13 +1783,13 @@ impl Running {
             camera_m: self.camera.position.m,
             speed_m_s: self.camera.speed_m_s,
             altitude_m: self
-                .world
+                .scene
                 .as_ref()
                 .map_or(0.0, |w| w.altitude_m(self.camera.position.m)),
             voxel_size_m: config.map(|c| c.voxel_size_m),
             lod: config.map(|c| (c.lod_levels, c.lod_radius_chunks)),
-            planet_radius_km: self.world.as_ref().map(|w| w.planet().radius_km),
-            planet: self.world.as_ref().map(|w| {
+            planet_radius_km: self.scene.as_ref().map(|w| w.planet().radius_km),
+            planet: self.scene.as_ref().map(|w| {
                 let p = w.planet();
                 format!(
                     "{}, gravity {} m/s^2, relief {:.0} m, age {} Gyr, activity {}",
@@ -1876,7 +1801,8 @@ impl Running {
                 )
             }),
             seed: config.map(|c| c.seed),
-            time: self.sky.as_ref().map_or_else(String::new, |sky| {
+            time: self.scene.as_ref().map_or_else(String::new, |scene| {
+                let sky = scene.sky();
                 format!(
                     "{} local, warp {}x, t = {:.0} s",
                     clock_text(sky.local_time(self.camera.position.m)),
@@ -1885,10 +1811,10 @@ impl Running {
                 )
             }),
             exposure: self.exposure.label(self.renderer.exposure_readout()),
-            air: self.world.as_ref().and_then(|w| self.air.label(w)),
+            air: self.scene.as_ref().and_then(PlanetScene::air_label),
             gpu_timings: self.renderer.gpu_timings(),
             workers: self.jobs.worker_count(),
-            world: self.world.as_ref().map(|w| w.stats().clone()),
+            world: self.scene.as_ref().map(|w| w.stats().clone()),
             pool: Some(self.renderer.pool_stats()),
             gpu_memory: Some(self.renderer.gpu_memory()),
             cull: self.renderer.cull_stats(),
@@ -1896,7 +1822,7 @@ impl Running {
             atlas: self.atlas_stats.clone(),
             vegetation: Some({
                 let v = self.renderer.vegetation_stats();
-                let w = self.world.as_ref().map(|w| w.stats());
+                let w = self.scene.as_ref().map(|w| w.stats());
                 format!(
                     "vegetation: {} of {} k instances in {} batches, {} drawn ({:.2} M triangles, {} frames old), scatter {:.2} ms (max {:.2}), {} uploads refused",
                     v.instances / 1000,
@@ -1912,12 +1838,12 @@ impl Running {
             }),
             rivers: Some(format!(
                 "rivers: {} of {} tiles resident, {} drawn, {} vertices{}",
-                self.rivers.resident_count(),
-                self.rivers.tile_count(),
-                self.rivers.visible_count(),
-                self.rivers.vertex_count(),
-                if self.rivers.upload_failures() > 0 {
-                    format!(", {} uploads refused", self.rivers.upload_failures())
+                rivers.resident_count(),
+                rivers.tile_count(),
+                rivers.visible_count(),
+                rivers.vertex_count(),
+                if rivers.upload_failures() > 0 {
+                    format!(", {} uploads refused", rivers.upload_failures())
                 } else {
                     String::new()
                 }
@@ -1978,19 +1904,17 @@ impl Running {
         match self.automation {
             // An automated run without a world would wait out the settle timeout and then
             // measure or capture an empty planet: fail at once instead.
-            Automation::WaitingForWorld if self.world.is_none() && self.world_error.is_some() => {
+            Automation::WaitingForWorld if self.scene.is_none() && self.world_error.is_some() => {
                 tracing::error!("automated run aborted: the world failed to start");
                 Some(1)
             }
             Automation::WaitingForWorld => {
-                let settled = self.world.as_ref().is_some_and(World::is_settled)
-                    && self.pending_rivers.is_none()
-                    && self.pending_surface_map.is_none()
-                    && self.rivers.is_complete();
+                let settled = self.scene.as_ref().is_some_and(PlanetScene::is_settled);
+                let rivers_pending = self.scene.as_ref().is_some_and(PlanetScene::rivers_pending);
                 // The corridors follow the world on the startup thread (over a minute under load),
                 // so the settle timeout counts once they are in.
                 let timed_out = match self.world_since {
-                    Some(since) if self.pending_rivers.is_none() => {
+                    Some(since) if !rivers_pending => {
                         since.elapsed().as_secs_f64() > SETTLE_TIMEOUT_S
                     }
                     _ => self.started.elapsed().as_secs_f64() > STARTUP_TIMEOUT_S,
@@ -2023,8 +1947,8 @@ impl Running {
                     self.automation = if args.bench_seconds.is_some() || self.flight.is_some() {
                         self.bench_samples.clear();
                         self.peaks = BenchPeaks::default();
-                        if let Some(world) = &mut self.world {
-                            world.reset_peaks();
+                        if let Some(scene) = &mut self.scene {
+                            scene.reset_peaks();
                         }
                         Automation::Measuring {
                             since: Instant::now(),
@@ -2080,10 +2004,10 @@ impl Running {
         if frame_ms > Budgets::FRAME_MS {
             p.frames_over_target += 1;
         }
-        let Some(world) = &self.world else {
+        let Some(scene) = &self.scene else {
             return;
         };
-        let s = world.stats();
+        let s = scene.stats();
         let jobs = self.jobs.queued_total();
         p.samples += 1;
         p.jobs_queued_sum += jobs as f64;
@@ -2102,12 +2026,14 @@ impl Running {
 
     /// Everything the report of this run is built from, as it stands now.
     fn bench_inputs(&self, args: &Args, summary: Summary) -> BenchInputs {
-        let (river_uploads, river_evictions) = self.rivers.churn();
+        let no_rivers = RiverSet::default();
+        let rivers = self.scene.as_ref().map_or(&no_rivers, PlanetScene::rivers);
+        let (river_uploads, river_evictions) = rivers.churn();
         BenchInputs {
             args: args.clone(),
             summary,
             peaks: self.peaks,
-            world: self.world.as_ref().map(|w| WorldInputs {
+            world: self.scene.as_ref().map(|w| WorldInputs {
                 config: *w.config(),
                 planet: *w.planet(),
                 stats: w.stats().clone(),
@@ -2127,13 +2053,13 @@ impl Running {
             feet_m: self.player.feet.m,
             atlas_report: self.atlas_report.clone(),
             rivers: RiverCounts {
-                tiles: self.rivers.tile_count(),
-                drawn: self.rivers.visible_count(),
-                resident: self.rivers.resident_count(),
-                upload_failures: self.rivers.upload_failures(),
+                tiles: rivers.tile_count(),
+                drawn: rivers.visible_count(),
+                resident: rivers.resident_count(),
+                upload_failures: rivers.upload_failures(),
                 uploads: river_uploads,
                 evictions: river_evictions,
-                builds: self.rivers.build_count(),
+                builds: rivers.build_count(),
             },
             river_walk: self
                 .river_walk
