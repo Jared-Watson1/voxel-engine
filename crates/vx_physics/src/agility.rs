@@ -5,7 +5,7 @@
 use glam::{DVec2, DVec3};
 use std::f64::consts::PI;
 
-use crate::allocate::balances;
+use crate::allocate::{SAME_CENTRE_M, balances};
 use crate::ground::sin_cos;
 use crate::lookout::Senses;
 
@@ -111,8 +111,6 @@ impl Agility {
 const REACHED_SHARE: f64 = 0.85;
 /// Halvings of the way from up to the end of the swing.
 const HALVINGS: u32 = 6;
-/// A centre of mass that moved less than this leaves the arc as it was.
-const SAME_CENTRE_M: f64 = 0.05;
 
 /// The directions in which the engines push without a lean of the ship: angles from its up, ahead
 /// above 0 and back below. Engines that push away from the centre of mass reach less far than they

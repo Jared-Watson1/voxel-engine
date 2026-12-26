@@ -9,6 +9,7 @@ use rapier3d_f64::math;
 use rapier3d_f64::pipeline::PhysicsWorld;
 use vx_core::Pose;
 
+use crate::allocate::Balance;
 use crate::computer::{Answer, Computer, LEGS_IN_M_S};
 use crate::forces::{self, Load, Moment, ThrusterTarget, Weight};
 use crate::ground::{Bounds, Ground, Patches, from_lib, pose_to_lib, rotation_from_lib, to_lib};
@@ -50,6 +51,7 @@ struct Ship {
     /// Share of its thrust that each thruster still gives, and what of that the tank allows.
     limits: Vec<f64>,
     fuelled: Vec<f64>,
+    balance: Balance,
     targets: Vec<ThrusterTarget>,
     computer: Computer,
     anchors: Vec<Anchor>,
@@ -172,6 +174,7 @@ impl Physics {
             weight,
             limits: vec![1.0; desc.thrusters.len()],
             fuelled: vec![1.0; desc.thrusters.len()],
+            balance: Balance::default(),
             targets: vec![ThrusterTarget::default(); desc.thrusters.len()],
             computer: Computer::default(),
             anchors: vec![None; desc.legs.len()],
@@ -578,7 +581,8 @@ impl Ship {
         // The turning of the planet acts on the speed in the middle of the step. Taken at its
         // start it would feed an orbit energy.
         let gravity = if around.globe().is_some() {
-            around.gravity_m_s2(centre, now.velocity_m_s + gravity * (0.5 * dt_s))
+            let middle = around.gravity_m_s2(centre, now.velocity_m_s + gravity * (0.5 * dt_s));
+            if middle.is_finite() { middle } else { gravity }
         } else {
             gravity
         };
@@ -647,15 +651,20 @@ impl Ship {
                 self.limits[i]
             };
         }
-        let senses = Senses {
+        let mut senses = Senses {
             desc: &self.desc,
             state: &self.state,
             weight: &self.weight,
             limits: &self.fuelled,
+            balanced_n: self.balance.thrust_n,
             ground,
             around,
             dt_s,
         };
+        if self.desc.handling.fast.is_some() && !self.balance.holds(&senses) {
+            self.balance = Balance::new(&senses);
+            senses.balanced_n = self.balance.thrust_n;
+        }
         let (mode, flown_by_m) = if self.controls.engines {
             (self.computer).steer(&self.controls, &senses, &mut self.targets)
         } else {
@@ -822,6 +831,7 @@ impl Physics {
             state: &ship.state,
             weight: &ship.weight,
             limits: &ship.fuelled,
+            balanced_n: ship.balance.thrust_n,
             ground: &self.ground,
             around,
             dt_s: 1.0 / 120.0,

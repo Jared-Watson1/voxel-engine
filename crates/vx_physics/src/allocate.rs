@@ -23,6 +23,10 @@ pub(crate) const LEAST_TO_SWING: f64 = 0.02;
 const ROUNDS: usize = 24;
 /// The same for a search from nothing.
 const COLD_ROUNDS: usize = 96;
+/// Halvings in the search for the greatest balanced push.
+const BALANCE_HALVINGS: u32 = 6;
+/// A centre of mass that moved less than this leaves the balance as it was.
+pub(crate) const SAME_CENTRE_M: f64 = 0.05;
 /// A push counts as balanced with less than this left over, as shares of the push and as a turn.
 const UNBALANCED_SHARE: f64 = 0.06;
 const UNBALANCED_RAD_S2: f64 = 0.15;
@@ -264,6 +268,44 @@ pub(crate) fn balances(senses: &Senses, push_m_s2: DVec3) -> bool {
     let push = DVec3::new(left[0], left[1], left[2]).length();
     let spin = DVec3::new(left[3], left[4], left[5]).length();
     push < UNBALANCED_SHARE * push_m_s2.length() && spin < UNBALANCED_RAD_S2
+}
+
+/// What the main thrusters push along the ship's up without turning it: less than all they have
+/// when one of them is broken. Found anew when a limit or the centre of mass changes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Balance {
+    pub thrust_n: f64,
+    centre_m: DVec3,
+    limits: Vec<f64>,
+}
+
+impl Balance {
+    pub fn new(senses: &Senses) -> Self {
+        let all = DVec3::Y * (senses.thrust_n() / senses.weight.mass_kg);
+        let (mut good, mut bad) = (0.0, 1.0);
+        if balances(senses, all) {
+            good = 1.0;
+        } else {
+            for _ in 0..BALANCE_HALVINGS {
+                let middle = 0.5 * (good + bad);
+                if balances(senses, all * middle) {
+                    good = middle;
+                } else {
+                    bad = middle;
+                }
+            }
+        }
+        Self {
+            thrust_n: good * senses.thrust_n(),
+            centre_m: senses.weight.centre_m,
+            limits: senses.limits.to_vec(),
+        }
+    }
+
+    pub fn holds(&self, senses: &Senses) -> bool {
+        self.centre_m.distance(senses.weight.centre_m) < SAME_CENTRE_M
+            && self.limits == senses.limits
+    }
 }
 
 /// Unit direction an engine's force turns towards.

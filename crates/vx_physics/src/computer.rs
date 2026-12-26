@@ -79,6 +79,8 @@ const HARD_BRAKE_ROOM_M: f64 = 3.0;
 const SPEED_AT_GROUND_M_S: f64 = 1.0;
 const SPEED_PER_M: f64 = 2.5;
 const LANDING_SPEED_PER_M: f64 = 1.0;
+/// Share of its level acceleration that a ship out of fast flight counts on to slow down in time.
+const SLOWS_SHARE: f64 = 0.7;
 /// Engines that start this low over the ground let the ship stand.
 const STANDS_BELOW_M: f64 = 0.3;
 /// A level key asks the lookout for at least this share of the hover speed.
@@ -173,6 +175,8 @@ pub(crate) struct Flight {
     /// The axis up as the computer takes it.
     pub up: f64,
     pub lookout: Lookout,
+    /// Came out of fast flight and still goes faster than this law cruises.
+    arrives: bool,
     pub underside: Underside,
 }
 
@@ -273,7 +277,7 @@ impl Computer {
         if fast::flies(senses, view.height_m, self.flight.is_some()) {
             let calm = self.flight.take();
             let fast = (self.fast).get_or_insert_with(|| Fast::start(senses, up, calm.as_ref()));
-            let (mode, wish) = fast.fly(controls, senses, view.height_m);
+            let (mode, wish) = fast.fly(controls, senses, &view);
             return (mode, Some(view.height_m), wish);
         }
         let mut starts = self.flight.is_none();
@@ -352,6 +356,7 @@ impl Flight {
             let_go: false,
             up: 0.0,
             lookout: Lookout::default(),
+            arrives: false,
             underside: Underside::new(desc),
         };
         flight.take_lean(pose, up);
@@ -363,6 +368,9 @@ impl Flight {
         self.take_over(senses, view, fast.rise_m(senses));
         self.mode = FlightMode::Cruise;
         self.power = 1.0;
+        self.lookout = fast.lookout.clone();
+        self.arrives = true;
+        self.turn_rad_s = fast.turn_rad_s;
         self.cruise_m_s = self.pace.speed.y;
         self.pace.accel = DVec2::new(
             fast.accel_m_s2.dot(view.starboard),
@@ -419,7 +427,8 @@ impl Flight {
             wanted_turn_rad_s: self.wanted_turn(controls, handling, view),
             delay_s: 0.8 / (brakes_with * brakes_with),
         };
-        let ahead = self.lookout.ahead(senses, view, &course);
+        let climbs = Climbs::at(handling, view.height_m, agility.spare_m_s2);
+        let ahead = self.lookout.ahead(senses, view, &course, &climbs);
 
         let hold = settling || lifting;
         self.steer_climb(senses, view, &ahead, agility.spare_m_s2, settling, lifting);
@@ -534,6 +543,12 @@ impl Flight {
             goal = ahead.climb_m_s;
             self.rise_m = None;
         }
+        // The speed goes before the height does.
+        self.arrives &= view.pace.length() > handling.cruise_m_s;
+        if self.arrives {
+            let slows_s = view.pace.length() / (SLOWS_SHARE * handling.accel_m_s2);
+            goal = goal.max(-view.clear_m / slows_s);
+        }
         goal = goal.max(-sink);
         if lifting {
             self.climb = Command::default();
@@ -546,7 +561,10 @@ impl Flight {
             let brake = (1.3 * brake).min(spare_m_s2.max(CLIMB_ACCEL_M_S2));
             (brake, HARD_JERK_M_S3)
         } else if urgent {
-            (URGENT_CLIMB_ACCEL_M_S2, URGENT_JERK_M_S3)
+            (
+                URGENT_CLIMB_ACCEL_M_S2.max(climbs.accel_m_s2),
+                URGENT_JERK_M_S3.max(climbs.jerk_m_s3),
+            )
         } else {
             (climbs.accel_m_s2, climbs.jerk_m_s3)
         };
@@ -751,6 +769,11 @@ impl Climbs {
             climbs.jerk_m_s3 *= climbs.accel_m_s2 / CLIMB_ACCEL_M_S2;
         }
         climbs
+    }
+
+    /// They have risen above the ship's own.
+    pub fn rise(&self) -> bool {
+        self.accel_m_s2 > CLIMB_ACCEL_M_S2
     }
 
     /// Above [`RISES_FROM_M`] the limits that rise look after the way the ship needs to brake.
