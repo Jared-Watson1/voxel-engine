@@ -1,0 +1,25 @@
+//! The ships of this game (D76, D83): where their files lie, and the numbers that their sheets
+//! leave to the game.
+
+pub mod cockpit_shell;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+
+/// The folder of the hauler, for `vx_engine::ship::load`, below the folder of the assets.
+pub fn hauler_path(assets_dir: &Path) -> PathBuf {
+    assets_dir.join("models/hauler")
+}
+
+/// Numbers of `SpotKind::Game`.
+pub mod spot {
+    /// The switch by the door for the lamps of the rooms.
+    pub const LAMPS: usize = 0;
+}
+
+/// Numbers of `Drive::Game`.
+pub mod drive {
+    /// The ball turret: 0 drawn in, 1 let out below the belly.
+    pub const TURRET: usize = 0;
+}
