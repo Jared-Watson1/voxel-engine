@@ -10,9 +10,11 @@ mod desc;
 mod fast;
 mod forces;
 mod ground;
+mod guide;
 mod legs;
 mod lookout;
 mod phase;
+mod plan;
 mod state;
 #[cfg(test)]
 mod tests;

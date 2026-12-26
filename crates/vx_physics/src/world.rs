@@ -13,8 +13,10 @@ use crate::allocate::Balance;
 use crate::computer::{Answer, Computer, LEGS_IN_M_S};
 use crate::forces::{self, Load, Moment, ThrusterTarget, Weight};
 use crate::ground::{Bounds, Ground, Patches, from_lib, pose_to_lib, rotation_from_lib, to_lib};
+use crate::guide::Guide;
 use crate::legs::{self, Anchor};
 use crate::lookout::{self, Senses};
+use crate::plan::Plan;
 use crate::{
     Controls, Course, CourseEnd, FlightMode, GroundKey, LegState, Progress, Refusal, ShipDesc,
     ShipId, ShipState, Surroundings, ThrusterState,
@@ -37,6 +39,8 @@ const BOUNCE_S: f64 = 1.0;
 /// Refuelling on the ground with the engines off, and the share of the tank it goes up to.
 const REFILL_KG_S: f64 = 20.0;
 const REFILL_SHARE: f64 = 0.25;
+/// A course is taken with this much more fuel than it is to burn.
+const SPARE_FUEL: f64 = 1.1;
 
 struct Ship {
     desc: ShipDesc,
@@ -62,6 +66,7 @@ struct Ship {
     /// Height of the floats above the water when the ship fell asleep.
     water_seen: Vec<Option<f64>>,
     docked: bool,
+    guide: Option<Guide>,
 }
 
 /// What of a ship the reading of a step's result needs from before it.
@@ -182,6 +187,7 @@ impl Physics {
             clear_s: None,
             water_seen: Vec::new(),
             docked: false,
+            guide: None,
             desc,
             state,
         };
@@ -210,7 +216,8 @@ impl Physics {
         self.ships.get_mut(&id).map(|s| &mut s.controls)
     }
 
-    /// Puts a ship somewhere else, without a turn. Fuel, cargo, legs and thrusters stay.
+    /// Puts a ship somewhere else, without a turn. Fuel, cargo, legs and thrusters stay; a course
+    /// ends.
     pub fn place(&mut self, id: ShipId, pose: Pose, velocity_m_s: DVec3) {
         if !(pose.position_m.is_finite()
             && pose.orientation.is_finite()
@@ -229,6 +236,7 @@ impl Physics {
         ship.anchors.fill(None);
         ship.clear_s = None;
         ship.computer.reset();
+        ship.end_course(CourseEnd::TakenBack);
         ship.state.hull_on_ground = false;
         ship.state.afloat = 0.0;
         for leg in &mut ship.state.legs {
@@ -307,35 +315,56 @@ impl Physics {
         }
     }
 
-    /// Sends a ship on a course, or says why not. A course on its way gives way to the new one.
+    /// Sends a ship on a course, or says why not. A course on its way gives way to the new one. A
+    /// ship that is held goes once it may move.
     pub fn set_course(
         &mut self,
         id: ShipId,
-        _course: Course,
+        course: Course,
         around: &dyn Surroundings,
     ) -> Result<Progress, Refusal> {
         let ship = self.ships.get(&id).ok_or(Refusal::NoShip)?;
         if ship.docked {
             return Err(Refusal::Docked);
         }
-        if ship.desc.handling.fast.is_none() {
-            return Err(Refusal::NoFastFlight);
+        let (mut guide, plan) = ship.plan(course, &self.ground, around)?;
+        guide.follow_plan(plan);
+        let progress = guide.progress();
+        if let Some(ship) = self.ships.get_mut(&id) {
+            ship.guide = Some(guide);
+            ship.state.course = Some(progress);
+            ship.state.course_end = None;
+            ship.wake();
         }
-        around.globe().ok_or(Refusal::NoPlanet)?;
-        Err(Refusal::NoPlanet)
+        Ok(progress)
+    }
+
+    /// The fuel in kilograms that a course needs from where the ship is, with a tenth to spare
+    /// (D97), or why it would not be taken. A ship may ask while it is docked.
+    pub fn course_needs(
+        &self,
+        id: ShipId,
+        course: Course,
+        around: &dyn Surroundings,
+    ) -> Result<f64, Refusal> {
+        let ship = self.ships.get(&id).ok_or(Refusal::NoShip)?;
+        let (_, plan) = ship.plan(course, &self.ground, around)?;
+        Ok(SPARE_FUEL * plan.fuel_kg)
     }
 
     /// Gives the ship back to the pilot; it goes on as it flies.
     pub fn end_course(&mut self, id: ShipId) {
-        if let Some(ship) = self.ships.get_mut(&id)
-            && ship.state.course.take().is_some()
-        {
-            ship.state.course_end = Some(CourseEnd::TakenBack);
+        if let Some(ship) = self.ships.get_mut(&id) {
+            ship.end_course(CourseEnd::TakenBack);
         }
     }
 
-    /// Holds a ship at a pose, in mode [`FlightMode::Docked`], until [`Physics::undock`].
+    /// Holds a ship at a pose, in mode [`FlightMode::Docked`], until [`Physics::undock`]. A course
+    /// has arrived with that.
     pub fn dock(&mut self, id: ShipId, pose: Pose) {
+        if let Some(ship) = self.ships.get_mut(&id) {
+            ship.end_course(CourseEnd::Arrived);
+        }
         self.place(id, pose, DVec3::ZERO);
         if let Some(ship) = self.ships.get_mut(&id) {
             ship.docked = true;
@@ -468,6 +497,49 @@ impl Physics {
 }
 
 impl Ship {
+    /// A guide for a course and what the course will take, if the ship can fly it.
+    fn plan(
+        &self,
+        course: Course,
+        ground: &Patches,
+        around: &dyn Surroundings,
+    ) -> Result<(Guide, Plan), Refusal> {
+        if self.desc.handling.fast.is_none() {
+            return Err(Refusal::NoFastFlight);
+        }
+        let globe = around.globe().ok_or(Refusal::NoPlanet)?;
+        if !course.is_finite() {
+            return Err(Refusal::NoPlanet);
+        }
+        let mut senses = Senses {
+            desc: &self.desc,
+            state: &self.state,
+            weight: &self.weight,
+            limits: &self.limits,
+            balanced_n: 0.0,
+            ground,
+            around,
+            dt_s: 0.0,
+        };
+        senses.balanced_n = Balance::new(&senses).thrust_n;
+        let height_m = lookout::height_m(&senses);
+        let guide = Guide::new(course, &self.controls, &senses, &globe, height_m);
+        let plan = Plan::new(guide.clone(), &senses, &globe, height_m);
+        let (needs_kg, has_kg) = (SPARE_FUEL * plan.fuel_kg, self.state.fuel_kg);
+        if needs_kg > has_kg {
+            return Err(Refusal::Fuel { needs_kg, has_kg });
+        }
+        Ok((guide, plan))
+    }
+
+    fn end_course(&mut self, end: CourseEnd) {
+        if self.guide.take().is_some() {
+            self.state.course = None;
+            self.state.course_end = Some(end);
+            self.computer.take_back();
+        }
+    }
+
     fn wake(&mut self) {
         self.state.asleep = false;
         self.still_s = 0.0;
@@ -651,6 +723,10 @@ impl Ship {
                 self.limits[i]
             };
         }
+        let globe = around.globe();
+        if (self.guide.as_mut()).is_some_and(|g| globe.is_none() || g.is_taken(&self.controls)) {
+            self.end_course(CourseEnd::TakenBack);
+        }
         let mut senses = Senses {
             desc: &self.desc,
             state: &self.state,
@@ -666,13 +742,23 @@ impl Ship {
             senses.balanced_n = self.balance.thrust_n;
         }
         let (mode, flown_by_m) = if self.controls.engines {
-            (self.computer).steer(&self.controls, &senses, &mut self.targets)
+            let guide = self.guide.as_mut();
+            (self.computer).steer(&self.controls, &senses, &mut self.targets, guide)
         } else {
             self.computer.reset();
             self.targets.fill(ThrusterTarget::default());
             (FlightMode::Off, None)
         };
         let height_m = flown_by_m.unwrap_or_else(|| lookout::height_m(&senses));
+        let mut ended = None;
+        if let (Some(guide), Some(globe)) = (&mut self.guide, &globe) {
+            guide.count(&senses, globe);
+            self.state.course = Some(guide.progress());
+            ended = guide.ended;
+        }
+        if let Some(end) = ended {
+            self.end_course(end);
+        }
         self.state.mode = mode;
         self.state.height_m = height_m;
         self.state.too_steep = self.computer.too_steep();

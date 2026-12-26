@@ -3,6 +3,7 @@
 
 mod ahead;
 mod computer;
+mod course;
 mod fast;
 mod flight;
 mod ground;
