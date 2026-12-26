@@ -8,7 +8,7 @@ use vx_core::Pose;
 use vx_physics::{FlightMode, Physics, ShipId, Surroundings as _};
 
 use super::aboard::Deck;
-use super::around::{Around, Terrain};
+use super::around::{Around, Sky, Terrain};
 use super::dock::{DoorUse, Link};
 use super::fleet::{Ship, Ships, ms_since};
 use super::ground::Place;
@@ -40,7 +40,7 @@ impl Ships {
         }
         match ground.and_then(Ground::terrain) {
             Some(terrain) => {
-                self.lead_courses(dt_s, &terrain);
+                self.lead_courses(dt_s);
                 self.fly(dt_s, eye_m, &terrain);
             }
             None => self.wait(),
@@ -64,7 +64,7 @@ impl Ships {
 
     /// Holds every ship where it is.
     fn wait(&mut self) {
-        self.has_planet = false;
+        self.sky = None;
         for ship in self.ships.iter_mut().filter(|s| !s.only_stands()) {
             if let Some(flown) = ship.flown {
                 self.physics.hold(flown, true);
@@ -75,7 +75,6 @@ impl Ships {
 
     /// The step of the physics over the ground there is so far (D81, D87).
     fn fly(&mut self, dt_s: f64, eye_m: DVec3, terrain: &Terrain) {
-        self.has_planet = true;
         for ship in &mut self.ships {
             if std::mem::take(&mut ship.moved_worlds) {
                 ship.come_up(terrain, &mut self.physics);
@@ -116,21 +115,28 @@ impl Ships {
                 ship.water = Some((centre, terrain.water_radius_m(centre)));
             }
         }
-        let waters: Vec<_> = self.ships.iter().filter_map(|s| s.water).collect();
+        let waters = self.waters();
+        let sky = Sky::new(terrain);
         self.spent.ground_ms += ms_since(begin);
         let begin = Instant::now();
         {
             profiling::scope!("ships physics");
-            let around = Around::new(terrain, &waters);
+            let around = Around::new(&sky, &waters);
             self.globe = around.globe();
             self.physics.step(dt_s, &around);
         }
+        self.sky = Some(sky);
         self.spent.step_ms += ms_since(begin);
         for ship in &mut self.ships {
             if ship.parked.is_none() && !ship.only_stands() {
                 ship.take_state(&self.physics);
             }
         }
+    }
+
+    /// The water at every ship, for [`Around`].
+    pub(super) fn waters(&self) -> Vec<(DVec3, Option<f64>)> {
+        self.ships.iter().filter_map(|s| s.water).collect()
     }
 
     /// The world has been replaced: every ship stays where it is, with everybody in it, until its

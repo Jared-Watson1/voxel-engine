@@ -13,8 +13,9 @@ const BRAKE_FROM_M: f64 = 61.0;
 /// A flight that takes longer than this is given up.
 const LIMIT_S: f64 = 240.0;
 /// The orbit that the ship flies to by itself, how long it stays there, and the time after which
-/// the way there or back is given up.
-const ORBIT_M: f64 = 3_000.0;
+/// the way there or back is given up. The land counts as 9.1 km high on a planet this small, and
+/// just above that the box finds no orbit.
+const ORBIT_M: f64 = 20_000.0;
 const STAY_S: f64 = 5.0;
 const COURSE_LIMIT_S: f64 = 600.0;
 
@@ -386,14 +387,13 @@ mod tests {
                 radius_m: RADIUS_M,
                 mu_m3_s2: PULL_M3_S2,
                 spin_rad_s: DVec3::ZERO,
-                clear_m: 100.0,
-                free_m: 400.0,
+                clear_m: 9_147.0,
+                free_m: 9_147.0,
             })
         }
     }
 
     #[test]
-    #[ignore = "vx_physics refuses every course until m5-courses is merged"]
     fn the_box_flies_to_orbit_and_home_by_courses() {
         let mut physics = Physics::new();
         // A floor of 400 m around the pole; the planet bends away by 2 m at its corners.
@@ -420,6 +420,6 @@ mod tests {
         let fuel_kg = physics.ship(id).unwrap().fuel_kg;
         println!("{trip:?}, {fuel_kg:.0} kg left");
         assert!(trip.up_s.is_some() && trip.down_s.is_some());
-        assert!((trip.highest_m - ORBIT_M).abs() < 600.0 && trip.off_m < 10.0);
+        assert!((trip.highest_m - ORBIT_M).abs() < 500.0 && trip.off_m < 1.0);
     }
 }
