@@ -101,7 +101,7 @@ impl Flight {
     /// down then waits until it is given anew.
     pub fn leave_steep_ground(&mut self, asked: &Controls, senses: &Senses, view: &View) {
         let up = axis(asked.up);
-        let dry = senses.state.fuel_kg <= 0.0;
+        let dry = senses.is_falling_dry(view.gravity);
         let upright = senses.state.pose.dir_out(DVec3::Y).dot(view.up) > 0.6;
         let stands = view.contact && senses.state.afloat <= 0.0 && upright;
         let speed = view.pace.length();
@@ -189,7 +189,7 @@ impl Flight {
             && axis(controls.ahead) == 0.0
             && axis(controls.starboard) == 0.0
             && self.contact_s > SETTLE_AFTER_S;
-        let dry = senses.state.fuel_kg <= 0.0;
+        let dry = senses.is_falling_dry(view.gravity);
         let slow = view.pace.length() < 2.0;
         if up > 0.0 || self.clear_s > 0.3 {
             self.ending = false;

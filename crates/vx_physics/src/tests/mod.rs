@@ -3,6 +3,7 @@
 
 mod ahead;
 mod computer;
+mod fast;
 mod flight;
 mod ground;
 mod pilot;
@@ -15,7 +16,7 @@ use glam::{DQuat, DVec3, Vec3};
 use vx_core::Pose;
 
 use crate::{
-    AirShape, Ground, GroundKey, Handling, Leg, Physics, ShipBox, ShipDesc, ShipId, ShipState,
+    AirShape, Globe, Ground, GroundKey, Handling, Leg, Physics, ShipBox, ShipDesc, ShipId, ShipState,
     Surroundings, Tank, Thruster,
 };
 
@@ -194,6 +195,79 @@ impl Surroundings for Site {
     fn above_ground_m(&self, p_m: DVec3) -> f64 {
         let p = self.pose.point_in(p_m);
         p.y - (self.told)(p.x, p.z)
+    }
+}
+
+/// A planet of 300 km that turns once an hour about +Y, smooth and dry, with air (D92).
+#[derive(Clone, Copy)]
+pub struct Turning;
+
+impl Turning {
+    pub const GLOBE: Globe = Globe {
+        radius_m: 3.0e5,
+        mu_m3_s2: G * 3.0e5 * 3.0e5,
+        spin_rad_s: DVec3::new(0.0, std::f64::consts::TAU / 3600.0, 0.0),
+        clear_m: 0.0,
+        free_m: 25_000.0,
+    };
+
+    /// Level at a height with the bow along `ahead`.
+    pub fn at(up: DVec3, height_m: f64, ahead: DVec3) -> Pose {
+        let up = up.normalize();
+        let aft = -(ahead - up * ahead.dot(up)).normalize();
+        let turn = glam::DMat3::from_cols(up.cross(aft), up, aft);
+        Pose::body_fixed(
+            up * (Self::GLOBE.radius_m + height_m),
+            DQuat::from_mat3(&turn),
+        )
+    }
+
+    /// Ground 1.6 km wide under a place, bent like the planet.
+    pub fn lay(physics: &mut Physics, under: DVec3) {
+        let up = under.normalize();
+        let origin = up * Self::GLOBE.radius_m;
+        let x = up.any_orthonormal_vector();
+        let z = x.cross(up);
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..65_u32 * 65 {
+            let (a, c) = (f64::from(i % 65) - 32.0, f64::from(i / 65) - 32.0);
+            let at = origin + (x * a + z * c) * 25.0;
+            vertices.push((at.normalize() * Self::GLOBE.radius_m - origin).as_vec3());
+            if i % 65 < 64 && i / 65 < 64 {
+                triangles.push([i, i + 65, i + 1]);
+                triangles.push([i + 1, i + 65, i + 66]);
+            }
+        }
+        let ground = Ground::build(origin, &vertices, &triangles);
+        physics.set_ground(GroundKey([7, 7, 7, 7]), ground);
+    }
+}
+
+impl Surroundings for Turning {
+    fn gravity_m_s2(&self, p_m: DVec3, v_m_s: DVec3) -> DVec3 {
+        let r = p_m.length();
+        let spin = Self::GLOBE.spin_rad_s;
+        let turning = -spin.cross(spin.cross(p_m)) - 2.0 * spin.cross(v_m_s);
+        let share = ((r - Self::GLOBE.radius_m - 2000.0) / 23_000.0).clamp(0.0, 1.0);
+        let share = share * share * (3.0 - 2.0 * share);
+        p_m * (-Self::GLOBE.mu_m3_s2 / (r * r * r)) + turning * share
+    }
+
+    fn air_density_kg_m3(&self, p_m: DVec3) -> f64 {
+        1.225 * (-(p_m.length() - Self::GLOBE.radius_m) / 2400.0).exp()
+    }
+
+    fn above_water_m(&self, _: DVec3) -> Option<f64> {
+        None
+    }
+
+    fn above_ground_m(&self, p_m: DVec3) -> f64 {
+        p_m.length() - Self::GLOBE.radius_m
+    }
+
+    fn globe(&self) -> Option<Globe> {
+        Some(Self::GLOBE)
     }
 }
 

@@ -10,7 +10,8 @@ use glam::{DMat3, DQuat, DVec2, DVec3};
 use vx_core::Pose;
 
 use crate::agility::Agility;
-use crate::allocate::{Allocator, Wish};
+use crate::allocate::{Allocator, LEAST_TO_SWING, Wish};
+use crate::fast::{self, Fast};
 use crate::forces::ThrusterTarget;
 use crate::ground::{sin_cos, turn_about};
 use crate::lookout::{Ahead, Course, Lookout, Senses, View, heading, level};
@@ -61,6 +62,9 @@ const TURN_LEAN_SHARE: f64 = 0.9;
 const MANUAL_SPIN_RAD_S2: f64 = 0.6;
 /// Time over which the push of air on the hull is measured.
 const AIR_EASE_S: f64 = 0.25;
+/// Greatest push of the air that is believed, and that of a ship that comes down from fast flight.
+const MAX_AIR_M_S2: f64 = 8.0;
+const MAX_FAST_AIR_M_S2: f64 = 25.0;
 /// Greatest sink by height, and what is left of it at the ground.
 const SINK_PER_M: f64 = 0.35;
 const SINK_BRAKE_M_S2: f64 = 1.5;
@@ -96,7 +100,9 @@ pub(crate) struct Answer {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Computer {
     allocator: Allocator,
+    /// The calm law while it flies, and the fast one (D93). Never both.
     flight: Option<Flight>,
+    fast: Option<Fast>,
     /// Acceleration and turn that air and water give the ship.
     air_m_s2: DVec3,
     air_rad_s2: DVec3,
@@ -194,18 +200,28 @@ impl Computer {
         *self = Self::default();
     }
 
+    #[cfg(test)]
+    pub fn fast(&self) -> Option<&Fast> {
+        self.fast.as_ref()
+    }
+
     /// The ship hovers over a slope it slid on.
     pub fn too_steep(&self) -> bool {
         self.flight.as_ref().is_some_and(|f| f.too_steep)
     }
 
     /// Learns from a step what the air did. In contact the ground would count as air.
-    pub fn learn(&mut self, answer: &Answer, contact: bool, dt_s: f64) {
+    pub fn learn(&mut self, answer: &Answer, contact: bool, is_fast: bool, dt_s: f64) {
+        let most = if is_fast {
+            MAX_FAST_AIR_M_S2
+        } else {
+            MAX_AIR_M_S2
+        };
         let (push, spin) = if contact {
             (DVec3::ZERO, DVec3::ZERO)
         } else {
             (
-                (answer.ship_m_s2 - answer.thrust_m_s2).clamp_length_max(8.0),
+                (answer.ship_m_s2 - answer.thrust_m_s2).clamp_length_max(most),
                 (answer.ship_rad_s2 - answer.thrust_rad_s2).clamp_length_max(1.0),
             )
         };
@@ -225,7 +241,7 @@ impl Computer {
         let (mode, height_m, wish) = if controls.computer {
             self.fly(controls, senses)
         } else {
-            self.flight = None;
+            (self.flight, self.fast) = (None, None);
             (FlightMode::Manual, None, Some(by_hand(controls, senses)))
         };
         match wish {
@@ -243,21 +259,31 @@ impl Computer {
         controls: &Controls,
         senses: &Senses,
     ) -> (FlightMode, Option<f64>, Option<Wish>) {
-        let centre = senses.weight.centre_out_m();
-        let gravity = (senses.around).gravity_m_s2(centre, senses.state.velocity_m_s);
-        let g = gravity.length();
-        if !(g > 0.0 && g.is_finite()) {
+        let Some((up, g)) = senses.up() else {
             // No up to fly by.
-            self.flight = None;
+            (self.flight, self.fast) = (None, None);
             return (FlightMode::Manual, None, Some(by_hand(controls, senses)));
+        };
+        let pose = &senses.state.pose;
+        if let Some(flight) = &mut self.flight {
+            flight.keep_bow(pose, up);
         }
-        let up = -gravity / g;
-        let starts = self.flight.is_none();
+        let bow = (self.flight.as_ref()).map_or_else(|| heading(pose, up), |f| f.bow);
+        let mut view = View::new(senses, up, g, bow);
+        if fast::flies(senses, view.height_m, self.flight.is_some()) {
+            let calm = self.flight.take();
+            let fast = (self.fast).get_or_insert_with(|| Fast::start(senses, up, calm.as_ref()));
+            let (mode, wish) = fast.fly(controls, senses, view.height_m);
+            return (mode, Some(view.height_m), wish);
+        }
+        let mut starts = self.flight.is_none();
         let flight = self
             .flight
-            .get_or_insert_with(|| Flight::start(senses.desc, &senses.state.pose, up));
-        flight.keep_bow(&senses.state.pose, up);
-        let mut view = View::new(senses, up, g, flight.bow);
+            .get_or_insert_with(|| Flight::start(senses.desc, pose, up));
+        if let Some(fast) = self.fast.take() {
+            flight.follow(&fast, senses, &view);
+            starts = false;
+        }
         flight.feel_hull(senses, &mut view);
         flight.look_under(controls, senses, &mut view);
         if starts && !view.contact && view.height_m > STANDS_BELOW_M {
@@ -294,6 +320,8 @@ fn by_hand(controls: &Controls, senses: &Senses) -> Wish {
             -axis(controls.roll),
         ) * MANUAL_SPIN_RAD_S2,
         turn: DVec3::ONE,
+        least_to_swing: LEAST_TO_SWING,
+        engines_out: false,
     }
 }
 
@@ -328,6 +356,26 @@ impl Flight {
         };
         flight.take_lean(pose, up);
         flight
+    }
+
+    /// Goes on from the fast law with the motion, the lean and the thrust there are.
+    fn follow(&mut self, fast: &Fast, senses: &Senses, view: &View) {
+        self.take_over(senses, view, fast.rise_m(senses));
+        self.mode = FlightMode::Cruise;
+        self.power = 1.0;
+        self.cruise_m_s = self.pace.speed.y;
+        self.pace.accel = DVec2::new(
+            fast.accel_m_s2.dot(view.starboard),
+            fast.accel_m_s2.dot(view.bow),
+        );
+        self.climb.accel.x = fast.accel_m_s2.dot(view.up);
+    }
+
+    /// The acceleration that the calm law asks for now, without gravity.
+    pub fn accel_m_s2(&self, up: DVec3) -> DVec3 {
+        let turning = DVec2::new(-self.pace.speed.y, self.pace.speed.x) * self.turn_rad_s;
+        let along = self.pace.accel + turning;
+        self.bow.cross(up) * along.x + self.bow * along.y + up * self.climb.accel.x
     }
 
     /// Starts the lean from the one the ship has.
@@ -433,6 +481,8 @@ impl Flight {
             push_m_s2: DVec3::new(given.x, lift * self.carried, given.y) * self.power,
             spin_rad_s2: spin.clamp(-most, most) * self.power,
             turn: agility.turn,
+            least_to_swing: LEAST_TO_SWING,
+            engines_out: false,
         }
     }
 
@@ -450,14 +500,15 @@ impl Flight {
             *rise -= view.climb * dt_s;
         }
         let up = self.up;
+        let climbs = Climbs::at(handling, view.height_m, spare_m_s2);
         // The height at which the sink of now has ended.
         let height = (view.clear_m + self.climb.speed.x.min(0.0) * 0.6).max(0.0);
         let sink = (SINK_PER_M * height)
             .min((2.0 * SINK_BRAKE_M_S2 * height).sqrt())
-            .clamp(LEAST_SINK_M_S, handling.climb_m_s.max(LEAST_SINK_M_S));
+            .clamp(LEAST_SINK_M_S, climbs.sink_at(handling, height).max(LEAST_SINK_M_S));
         let mut goal = if up != 0.0 {
             self.rise_m = self.rise_m.filter(|r| up > 0.0 && *r > 0.0);
-            up * handling.climb_m_s
+            up * climbs.up_m_s
         } else if settling {
             -LEAST_SINK_M_S
         } else if let Some(rise) = self.rise_m {
@@ -488,7 +539,7 @@ impl Flight {
         } else if urgent {
             (URGENT_CLIMB_ACCEL_M_S2, URGENT_JERK_M_S3)
         } else {
-            (CLIMB_ACCEL_M_S2, JERK_M_S3)
+            (climbs.accel_m_s2, climbs.jerk_m_s3)
         };
         let lag = (self.climb.speed.x - view.climb).clamp(-MAX_LAG_M_S, MAX_LAG_M_S);
         self.climb.speed.x = view.climb + lag;
@@ -622,17 +673,95 @@ impl Flight {
         let mast = mast / size;
         let aft = level(-self.bow, mast).normalize();
         let wanted = DQuat::from_mat3(&DMat3::from_cols(mast.cross(aft), mast, aft));
-        let pose = &senses.state.pose;
-        let off = wanted * pose.orientation.inverse();
-        let off = DVec3::new(off.x, off.y, off.z) * if off.w < 0.0 { -2.0 } else { 2.0 };
-        let off = pose.dir_in(off);
-        // No faster than the ship can stop again at the end.
-        let stops = (off.abs() * agility.spin_rad_s2).to_array().map(f64::sqrt);
-        let most = DVec3::from_array(stops).min(DVec3::splat(MAX_RIGHTING_RAD_S));
-        let back = (off * agility.turn * ATTITUDE_GAIN).clamp(-most, most);
         let spin = view.up * self.turn_rad_s + mast.cross(out(self.lean_rate)) / size;
         let ahead = view.up * turn_accel + mast.cross(out(lean_accel)) / size;
-        let error = pose.dir_in(spin - senses.state.spin_rad_s) + back;
-        pose.dir_in(ahead) + error * agility.turn * SPIN_GAIN
+        turn_to(senses, agility, wanted, spin, ahead)
     }
+}
+
+/// The part of a turn from one attitude to another about the outer axes, twice the sine of half
+/// its angle long: about the angle for a small turn, and never nothing for a large one.
+pub(crate) fn turn_between(from: DQuat, to: DQuat) -> DVec3 {
+    let off = to * from.inverse();
+    DVec3::new(off.x, off.y, off.z) * if off.w < 0.0 { -2.0 } else { 2.0 }
+}
+
+/// The angular acceleration about the ship's axes that brings it to `wanted`, an attitude that
+/// itself turns with `spin` and speeds up its turn with `ahead`, both about the outer axes.
+pub(crate) fn turn_to(
+    senses: &Senses,
+    agility: &Agility,
+    wanted: DQuat,
+    spin: DVec3,
+    ahead: DVec3,
+) -> DVec3 {
+    let pose = &senses.state.pose;
+    let off = pose.dir_in(turn_between(pose.orientation, wanted));
+    // No faster than the ship can stop again at the end.
+    let stops = (off.abs() * agility.spin_rad_s2).to_array().map(f64::sqrt);
+    let most = DVec3::from_array(stops).min(DVec3::splat(MAX_RIGHTING_RAD_S));
+    let back = (off * agility.turn * ATTITUDE_GAIN).clamp(-most, most);
+    let error = pose.dir_in(spin - senses.state.spin_rad_s) + back;
+    pose.dir_in(ahead) + error * agility.turn * SPIN_GAIN
+}
+
+/// How fast the calm law climbs and sinks at a height. Below [`RISES_FROM_M`] and for ships
+/// without fast flight these are the ship's own limits; from there on they rise (D93).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Climbs {
+    pub up_m_s: f64,
+    pub accel_m_s2: f64,
+    jerk_m_s3: f64,
+    /// Greatest acceleration at the top of the calm law.
+    top_accel_m_s2: f64,
+}
+
+/// Where the limits begin to rise, where the calm law ends, and the climb it reaches there.
+const RISES_FROM_M: f64 = 200.0;
+pub(crate) const CALM_BELOW_M: f64 = 1000.0;
+const TOP_CLIMB_M_S: f64 = 120.0;
+/// Share of the acceleration that slowing down with the falling limit takes.
+const SINK_SHARE: f64 = 0.6;
+/// Share of the thrust left over the weight that a climb may count on.
+const SPARE_SHARE: f64 = 0.7;
+
+impl Climbs {
+    pub fn at(handling: &Handling, height_m: f64, spare_m_s2: f64) -> Self {
+        let mut climbs = Self {
+            up_m_s: handling.climb_m_s,
+            accel_m_s2: CLIMB_ACCEL_M_S2,
+            jerk_m_s3: JERK_M_S3,
+            top_accel_m_s2: CLIMB_ACCEL_M_S2,
+        };
+        if handling.fast.is_some() {
+            let share = risen(height_m);
+            climbs.top_accel_m_s2 =
+                (handling.accel_m_s2.min(SPARE_SHARE * spare_m_s2)).max(CLIMB_ACCEL_M_S2);
+            climbs.up_m_s += (TOP_CLIMB_M_S - climbs.up_m_s).max(0.0) * share;
+            climbs.accel_m_s2 += (climbs.top_accel_m_s2 - CLIMB_ACCEL_M_S2) * share;
+            climbs.jerk_m_s3 *= climbs.accel_m_s2 / CLIMB_ACCEL_M_S2;
+        }
+        climbs
+    }
+
+    /// Greatest sink at a height, from which the ship slows down in time for the limits further
+    /// down.
+    pub fn sink_at(&self, handling: &Handling, height_m: f64) -> f64 {
+        let slow = handling.climb_m_s;
+        if handling.fast.is_none() {
+            return slow;
+        }
+        let share = risen(height_m);
+        // The acceleration summed up over the way down to where the limits end.
+        let summed = (CLIMB_ACCEL_M_S2 * share
+            + 0.5 * (self.top_accel_m_s2 - CLIMB_ACCEL_M_S2) * share * share)
+            * (CALM_BELOW_M - RISES_FROM_M);
+        let brakes = (slow * slow + 2.0 * SINK_SHARE * summed).sqrt();
+        brakes.min(slow + (TOP_CLIMB_M_S - slow).max(0.0) * share)
+    }
+}
+
+/// How far the limits have risen at a height, 0 to 1.
+fn risen(height_m: f64) -> f64 {
+    ((height_m - RISES_FROM_M) / (CALM_BELOW_M - RISES_FROM_M)).clamp(0.0, 1.0)
 }

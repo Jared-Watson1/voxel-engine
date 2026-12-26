@@ -33,17 +33,49 @@ const CLIMB_ACCEL_M_S2: f64 = 3.0;
 const CLIMB_DELAY_S: f64 = 0.7;
 /// Share of the greatest level acceleration that braking before a slope counts on.
 const BRAKE_SHARE: f64 = 0.7;
+/// Weight that the calm law counts on at least, also far up where a ship weighs next to nothing.
+const LEAST_WEIGHT_M_S2: f64 = 1.0;
 
 /// The parts of a ship's state that the computer reads.
 pub(crate) struct Senses<'a> {
     pub desc: &'a ShipDesc,
     pub state: &'a ShipState,
     pub weight: &'a Weight,
-    /// Share of its thrust that each thruster still gives.
+    /// Share of its thrust that each thruster can give now.
     pub limits: &'a [f64],
     pub ground: &'a Patches,
     pub around: &'a dyn Surroundings,
     pub dt_s: f64,
+}
+
+impl Senses<'_> {
+    /// What the main thrusters can give together, less what is broken and, with an empty tank,
+    /// what that takes.
+    pub fn thrust_n(&self) -> f64 {
+        (self.desc.thrusters.iter().zip(self.limits))
+            .filter(|(t, _)| t.main)
+            .map(|(t, limit)| t.max_n * limit)
+            .sum()
+    }
+
+    /// Which way is up, and the weight of a kilogram along it. Round a planet up is away from its
+    /// middle: gravity as a flying ship feels it leans with the speed and ends in an orbit. `None`
+    /// where nothing pulls.
+    pub fn up(&self) -> Option<(DVec3, f64)> {
+        let centre = self.weight.centre_out_m();
+        let gravity = (self.around).gravity_m_s2(centre, self.state.velocity_m_s);
+        if self.around.globe().is_some() {
+            let up = centre.try_normalize()?;
+            return Some((up, (-gravity.dot(up)).max(LEAST_WEIGHT_M_S2)));
+        }
+        let g = gravity.length();
+        (g > 0.0 && g.is_finite()).then(|| (-gravity / g, g))
+    }
+
+    /// The tank is empty and what thrust that leaves does not carry the ship (D97).
+    pub fn is_falling_dry(&self, gravity: f64) -> bool {
+        self.state.fuel_kg <= 0.0 && self.thrust_n() <= self.weight.mass_kg * gravity
+    }
 }
 
 /// A point of the way ahead: the place at the ship's height and the ground's height under it.
@@ -123,13 +155,9 @@ fn reach<'a>(boxes: impl Iterator<Item = &'a ShipBox>, from_m: DVec3, way: DVec3
 /// Height of the lowest part of a ship over what is under it, as the flight computer sees it.
 /// Endless without gravity, where nothing is under it.
 pub(crate) fn height_m(senses: &Senses) -> f64 {
-    let centre = senses.weight.centre_out_m();
-    let gravity = (senses.around).gravity_m_s2(centre, senses.state.velocity_m_s);
-    let g = gravity.length();
-    if !(g > 0.0 && g.is_finite()) {
+    let Some((up, g)) = senses.up() else {
         return f64::INFINITY;
-    }
-    let up = -gravity / g;
+    };
     View::new(senses, up, g, heading(&senses.state.pose, up)).height_m
 }
 
