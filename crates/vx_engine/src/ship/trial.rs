@@ -6,6 +6,7 @@ use vx_physics::ShipId;
 use vx_render::ShipHandle;
 
 use super::aboard::walk;
+use super::around::Terrain;
 use super::fleet::{ShipMeshes, Ships, level_pose};
 use super::model::ShipModel;
 use super::testship::test_ship;
@@ -111,6 +112,10 @@ impl Ground for Sphere {
 
     fn gravity_m_s2(&self) -> f64 {
         G
+    }
+
+    fn terrain(&self) -> Option<Terrain<'_>> {
+        None
     }
 }
 

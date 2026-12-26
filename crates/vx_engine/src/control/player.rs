@@ -153,7 +153,14 @@ pub struct Player {
     jump_held: bool,
     /// Time left of a step up's hold (see `STEP_HOLD_S`).
     step_hold_s: f64,
+    /// Level velocity of the ship last stepped off, kept while in the air. The keys work against
+    /// it.
+    carried_m_s: DVec3,
     glide: Option<Glide>,
+    /// The eye and the up before the last step, `None` after a jump to another place.
+    last: Option<(DVec3, DVec3)>,
+    /// How far between the last two steps the picture is.
+    shown: f64,
 }
 
 impl Player {
@@ -170,7 +177,10 @@ impl Player {
             ground_normal: radial_up(feet.m),
             jump_held: false,
             step_hold_s: 0.0,
+            carried_m_s: DVec3::ZERO,
             glide: None,
+            last: None,
+            shown: 1.0,
         }
     }
 
@@ -189,6 +199,7 @@ impl Player {
     }
 
     /// The eye in the body fixed frame.
+    #[cfg(test)]
     pub(crate) fn eye_m(&self) -> DVec3 {
         self.out(self.local_eye_m())
     }
@@ -207,6 +218,31 @@ impl Player {
         let eye = self.at_m + self.up * EYE_ABOVE_FEET_M;
         self.glide
             .map_or(eye, |g| eye + g.offset_m * smooth(g.left_s / GLIDE_S))
+    }
+
+    /// Keeps the eye as it is, for the pictures between it and the next step.
+    pub(crate) fn mark(&mut self) {
+        self.last = Some((self.local_eye_m(), self.up));
+    }
+
+    /// Sets how far between the last two steps the picture is.
+    pub(crate) fn show(&mut self, alpha: f64) {
+        self.shown = alpha;
+    }
+
+    /// The eye, body fixed, and the up, in the frame of the footing, of this frame's picture.
+    pub(crate) fn drawn_eye(&self) -> (DVec3, DVec3) {
+        let (eye, up) = (self.local_eye_m(), self.up);
+        let (eye, up) = self.last.map_or((eye, up), |(last_eye, last_up)| {
+            let between = |a: DVec3, b: DVec3| a + (b - a) * self.shown;
+            let turned = if last_up == up {
+                up
+            } else {
+                between(last_up, up).normalize_or(up)
+            };
+            (between(last_eye, eye), turned)
+        });
+        (self.out(eye), up)
     }
 
     /// Turns the frame of the footing into the body fixed one.
@@ -231,17 +267,19 @@ impl Player {
     }
 
     /// Goes over to the frame of a ship, without moving. `ship_m_s` is the ship's own velocity at
-    /// the feet.
-    pub(crate) fn board(&mut self, ship: ShipId, pose: Pose, ship_m_s: DVec3) {
+    /// the feet, `before` its pose at the start of the step.
+    pub(crate) fn board(&mut self, ship: ShipId, before: Pose, pose: Pose, ship_m_s: DVec3) {
         self.velocity_m_s -= ship_m_s;
         self.drive_m_s -= ship_m_s;
+        self.carried_m_s = DVec3::ZERO;
+        self.last = (self.last).map(|(eye, up)| (before.point_in(eye), before.dir_in(up)));
         self.at_m = pose.point_in(self.at_m);
         self.turn_vectors(pose.orientation.inverse());
         self.footing = Footing::Aboard { ship, pose };
     }
 
     /// Goes over to the body fixed frame, without moving; the way back from [`Player::board`].
-    pub(crate) fn leave(&mut self, ship_m_s: DVec3) {
+    pub(crate) fn leave(&mut self, before: Pose, ship_m_s: DVec3) {
         let Some(pose) = self.footing.pose().copied() else {
             return;
         };
@@ -249,6 +287,8 @@ impl Player {
         self.turn_vectors(pose.orientation);
         self.velocity_m_s += ship_m_s;
         self.drive_m_s += ship_m_s;
+        self.carried_m_s = ship_m_s;
+        self.last = (self.last).map(|(eye, up)| (before.point_out(eye), before.dir_out(up)));
         self.footing = Footing::Ground;
     }
 
@@ -305,6 +345,7 @@ impl Player {
     pub(crate) fn stand_at(&mut self, feet_m: DVec3, up_at: &impl Fn(DVec3) -> DVec3) {
         self.footing = Footing::Ground;
         self.glide = None;
+        self.last = None;
         self.at_m = feet_m;
         self.up = up_at(feet_m);
         self.rest(false);
@@ -313,6 +354,7 @@ impl Player {
     fn rest(&mut self, grounded: bool) {
         self.velocity_m_s = DVec3::ZERO;
         self.drive_m_s = DVec3::ZERO;
+        self.carried_m_s = DVec3::ZERO;
         self.step_hold_s = 0.0;
         self.grounded = grounded;
         self.ground_normal = self.up;
@@ -357,6 +399,7 @@ impl Player {
         let jump = input.up && !self.jump_held;
         self.jump_held = input.up;
 
+        let carried = self.carried_m_s - up * self.carried_m_s.dot(up);
         if self.grounded {
             // Walk level with the horizon: the push out carries the body up walkable slopes and
             // the ground snap down them. A velocity along the probed ground plane would gain a
@@ -364,8 +407,8 @@ impl Player {
             // wall, and launch the body.
             let along = (wish - up * wish.dot(up)).normalize_or_zero();
             let blend = 1.0 - (-dt_s / GROUND_ACCEL_TAU_S).exp();
-            let level = self.drive_m_s - up * self.drive_m_s.dot(up);
-            self.drive_m_s = level + (along * speed - level) * blend;
+            let level = self.drive_m_s - up * self.drive_m_s.dot(up) - carried;
+            self.drive_m_s = carried + level + (along * speed - level) * blend;
             self.velocity_m_s = self.drive_m_s;
             if jump {
                 self.velocity_m_s += up * JUMP_SPEED_M_S;
@@ -375,11 +418,12 @@ impl Player {
             let mut v = self.velocity_m_s - up * (g_m_s2 * dt_s);
             // Air control accelerates along the keys but never past the ground speed.
             let v_up = v.dot(up);
-            let mut tangent = v - up * v_up + wish * (speed * AIR_CONTROL_PER_S * dt_s);
+            let mut tangent = v - up * v_up - carried + wish * (speed * AIR_CONTROL_PER_S * dt_s);
             let tangent_speed = tangent.length();
             if tangent_speed > speed {
                 tangent *= speed / tangent_speed;
             }
+            tangent += carried;
             v = tangent + up * v_up.max(-TERMINAL_SPEED_M_S);
             self.drive_m_s = tangent;
             self.velocity_m_s = v;
@@ -387,8 +431,22 @@ impl Player {
 
         if gait.close {
             self.move_close(up, gait.steepest_cos, dt_s, field);
-            return;
+        } else {
+            self.move_open(up, dt_s, up_at, field);
         }
+        if self.grounded {
+            self.carried_m_s = DVec3::ZERO;
+        }
+    }
+
+    /// The step's move over open ground.
+    fn move_open(
+        &mut self,
+        up: DVec3,
+        dt_s: f64,
+        up_at: &impl Fn(DVec3) -> DVec3,
+        field: &impl Fn(DVec3) -> f64,
+    ) {
         let delta = self.velocity_m_s * dt_s;
         let start = self.at_m;
         let mut moved = sweep(start, delta, self.velocity_m_s, up_at, field);

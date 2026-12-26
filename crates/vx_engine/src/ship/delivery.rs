@@ -2,18 +2,27 @@
 //! (D9).
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::Instant;
 
+use glam::Vec3;
 use vx_core::{CancelToken, FileWatcher, JobSystem, Priority};
+use vx_physics::Physics;
 
+use super::aboard::arrange;
 use super::asset::load;
 use super::build::{BuiltShip, ShipError, build};
+use super::door::DoorState;
+use super::fleet::{Body, Ship, ShipFacts, ShipMeshes, Ships};
 use super::model::ShipModel;
 use crate::scene::world::STAGE_SHIPS;
 
 /// Threads one build may take from the machine.
 const BUILD_THREADS: usize = 4;
+
+/// Quiet after the last change of an asset's files before it is built again: a tool writes several.
+const SETTLE_S: f64 = 0.3;
 
 /// A model with everything made from it.
 pub(super) struct Ready {
@@ -62,6 +71,135 @@ pub(super) fn start_build(
 pub(super) fn build_asset(jobs: &JobSystem, dir: &Path) -> Receiver<Delivery> {
     let source = dir.to_path_buf();
     start_build(jobs, Some(dir.to_path_buf()), move || load(&source))
+}
+
+impl Ships {
+    /// Takes in what the build jobs have finished and starts those that changed files ask for.
+    /// At most one mesh is uploaded, because one copies up to 20 MB.
+    pub(crate) fn poll(&mut self, jobs: &JobSystem, dt_s: f64, meshes: &mut impl ShipMeshes) {
+        profiling::scope!("ships poll");
+        let begin = Instant::now();
+        for handle in self.to_free.drain(..) {
+            meshes.free(handle);
+        }
+        let mut uploaded = false;
+        for ship in &mut self.ships {
+            if !uploaded {
+                uploaded = ship.receive(meshes, &mut self.physics);
+            }
+            ship.follow_files(jobs, dt_s);
+        }
+        self.spent_ms += begin.elapsed().as_secs_f64() * 1.0e3;
+    }
+}
+
+impl Ship {
+    /// Takes a finished build; true when it uploaded a mesh.
+    fn receive(&mut self, meshes: &mut impl ShipMeshes, physics: &mut Physics) -> bool {
+        let Some(building) = &self.building else {
+            return false;
+        };
+        let delivery = match building.try_recv() {
+            Ok(delivery) => delivery,
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => Delivery {
+                ready: Err("the build ended without a ship".into()),
+                watcher: None,
+            },
+        };
+        self.building = None;
+        if let (Some(asset), Some(watcher)) = (&mut self.asset, delivery.watcher) {
+            asset.watcher = Some(watcher);
+        }
+        let ready = match delivery.ready {
+            Ok(ready) => *ready,
+            Err(e) => return self.fail(e),
+        };
+        let mesh = &ready.ship.mesh;
+        let handle = match meshes.upload(mesh) {
+            Ok(handle) => handle,
+            Err(e) => return self.fail(e),
+        };
+        self.error = None;
+        let facts = ShipFacts {
+            faces: mesh.indices.len() / 6,
+            texels: mesh.light.lamps.len(),
+            bytes: mesh.bytes(),
+            build_ms: ready.build_ms,
+        };
+        tracing::info!(
+            "ship {} built in {:.0} ms: {} faces, {:.1} MB",
+            ready.model.name,
+            facts.build_ms,
+            facts.faces,
+            facts.bytes as f64 / 1.0e6
+        );
+        let centre_m = Vec3::from_array(mesh.centre_m).as_dvec3();
+        let radius_m = f64::from(mesh.radius_m);
+        let model = ready.model;
+        let field = Arc::new(ready.ship.field);
+        let old = self.body.take();
+        if let Some(old) = &old {
+            meshes.free(old.mesh);
+        }
+        // New art leaves the flight alone.
+        if old.is_none_or(|old| old.model.physics != model.physics) {
+            self.take_off(&model, physics);
+        }
+        self.doors.resize(model.doors.len(), DoorState::default());
+        let (pieces, deck) = arrange(&model, &field, &self.doors, &self.state, &self.held);
+        self.moved = false;
+        self.water = None;
+        self.body = Some(Body {
+            model,
+            field,
+            mesh: handle,
+            centre_m,
+            radius_m,
+            facts,
+            pieces,
+            deck,
+        });
+        true
+    }
+
+    /// Gives the physics a ship of this model. One that is built again goes on with its pose, its
+    /// velocity, its load and its controls; it stops turning, its legs come out anew and its
+    /// engines start over.
+    fn take_off(&mut self, model: &ShipModel, physics: &mut Physics) {
+        let flown = physics.add_ship(model.physics.clone(), self.state.pose);
+        if let Some(old) = self.flown.replace(flown) {
+            let was = &self.state;
+            physics.place(flown, was.pose, was.velocity_m_s);
+            physics.load(flown, was.fuel_kg, was.cargo_kg);
+            physics.remove_ship(old);
+        }
+        self.parked = None;
+        let (mode, waits) = (self.state.mode, self.state.waits_for_ground);
+        physics.hold(flown, waits);
+        self.take_state(physics);
+        self.state.mode = mode;
+    }
+
+    fn fail(&mut self, error: String) -> bool {
+        tracing::error!("ship {} was not built: {error}", self.id.0);
+        self.error = Some(error);
+        false
+    }
+
+    /// Builds the asset again once its files have changed and come to rest.
+    fn follow_files(&mut self, jobs: &JobSystem, dt_s: f64) {
+        let Some(asset) = &mut self.asset else { return };
+        if asset.watcher.as_ref().is_some_and(|w| !w.poll().is_empty()) {
+            asset.changed_for_s = Some(0.0);
+        } else if let Some(s) = &mut asset.changed_for_s {
+            *s += dt_s;
+        }
+        if self.building.is_none() && asset.changed_for_s.is_some_and(|s| s >= SETTLE_S) {
+            asset.changed_for_s = None;
+            self.building = Some(build_asset(jobs, &asset.dir));
+        }
+    }
 }
 
 fn watch(dir: &Path) -> Option<FileWatcher> {

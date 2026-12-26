@@ -1,39 +1,25 @@
-//! The ships of a scene (D81, D86): built and uploaded without holding up the main thread, placed,
-//! with their doors and drives, and drawn. Until they fly they stand where [`Ships::place`] put
-//! them, whatever is under them.
+//! The ships of a scene (D81, D86) and what a game may do with them. `delivery` builds and uploads
+//! them, `flight` moves them and `draw` puts them in the picture.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
-use glam::{DQuat, DVec3, Vec3};
+use glam::{DQuat, DVec3};
 use vx_core::{FileWatcher, JobSystem, Pose, ShipMesh};
 use vx_physics::{
-    Controls, FlightMode, LegState, ShipBox, ShipDesc, ShipId, ShipState, ThrusterState,
+    Controls, FlightMode, LegState, Physics, ShipDesc, ShipId, ShipState, ThrusterState,
 };
-use vx_render::{PieceDraw, Renderer, ShipDraw, ShipHandle};
+use vx_render::{Renderer, ShipDraw, ShipHandle};
 
 use super::aboard::{Deck, arrange};
 use super::delivery::{Delivery, build_asset, start_build};
 use super::door::{DoorState, Placed};
 use super::field::HullField;
+use super::ground::GroundPatches;
 use super::model::{Drive, ShipModel};
-use crate::control::player::{Player, PlayerMode};
 
-/// What a light map value of 1 stands for, see `ShipDraw::lamp_scale`: about 1,500 lux, five times
-/// a lit living room. With honest 300 lux a room seen from the sunlit ground is black and the
-/// open door burns out from within, because one exposure has to hold both and does not do what an
-/// eye does. The look wins here; at night the automatic exposure takes the factor out again.
-const LAMP_SCALE: f32 = 0.012;
-/// Within this distance the rooms are drawn, seen through the door and the windows.
-const ROOMS_SEEN_M: f64 = 60.0;
-/// How far around a ship the walker meets it.
-const BESIDE_M: f64 = 1.5;
-/// How far under a hull no plant grows, for the legs and the ground between them.
-const CLEAR_BELOW_M: f64 = 3.0;
-/// Quiet after the last change of an asset's files before it is built again: a tool writes several.
-const SETTLE_S: f64 = 0.3;
 /// What a build came to, for a tool to show.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ShipFacts {
@@ -46,47 +32,56 @@ pub struct ShipFacts {
 }
 
 /// The files of an asset and the wait for them to come to rest after a change.
-struct Asset {
-    dir: PathBuf,
-    watcher: Option<FileWatcher>,
-    changed_for_s: Option<f64>,
+pub(super) struct Asset {
+    pub(super) dir: PathBuf,
+    pub(super) watcher: Option<FileWatcher>,
+    pub(super) changed_for_s: Option<f64>,
 }
 
 /// What there is once a ship is built and uploaded.
-struct Body {
-    model: ShipModel,
-    field: Arc<HullField>,
-    mesh: ShipHandle,
+pub(super) struct Body {
+    pub(super) model: ShipModel,
+    pub(super) field: Arc<HullField>,
+    pub(super) mesh: ShipHandle,
     /// Sphere around the ship with every piece in any position.
-    centre_m: DVec3,
-    radius_m: f64,
-    facts: ShipFacts,
-    pieces: Vec<Placed>,
-    deck: Deck,
+    pub(super) centre_m: DVec3,
+    pub(super) radius_m: f64,
+    pub(super) facts: ShipFacts,
+    pub(super) pieces: Vec<Placed>,
+    pub(super) deck: Deck,
 }
 
-struct Ship {
-    id: ShipId,
+pub(super) struct Ship {
+    pub(super) id: ShipId,
+    /// Its body in [`Ships::physics`], once it is built.
+    pub(super) flown: Option<ShipId>,
+    /// The controls it fell asleep with, once its ground was dropped. It stays as it is until
+    /// something wakes it, so that the ground's return moves nothing.
+    pub(super) parked: Option<Controls>,
+    /// Radius of the water's surface where the ship last asked for it, and the place.
+    pub(super) water: Option<(DVec3, Option<f64>)>,
+    /// The world was replaced since the last step.
+    pub(super) moved_worlds: bool,
     /// The pose of the step before the last.
-    before: Pose,
-    state: ShipState,
+    pub(super) before: Pose,
+    pub(super) state: ShipState,
     /// Between the two, for this frame's picture.
-    drawn: Pose,
-    controls: Controls,
-    body: Option<Body>,
-    doors: Vec<DoorState>,
+    pub(super) drawn: Pose,
+    pub(super) controls: Controls,
+    pub(super) body: Option<Body>,
+    pub(super) doors: Vec<DoorState>,
     /// Values of drives set from outside, which win over the state.
-    held: Vec<(Drive, f64)>,
-    glows: Vec<f32>,
-    lamps: bool,
+    pub(super) held: Vec<(Drive, f64)>,
+    pub(super) glows: Vec<f32>,
+    pub(super) lamps: bool,
     /// Something moved since the deck was arranged.
-    moved: bool,
-    asset: Option<Asset>,
-    building: Option<Receiver<Delivery>>,
-    error: Option<String>,
+    pub(super) moved: bool,
+    pub(super) asset: Option<Asset>,
+    pub(super) building: Option<Receiver<Delivery>>,
+    pub(super) error: Option<String>,
     /// Where a test wants it in the next step.
     #[cfg(test)]
-    next: Option<Pose>,
+    pub(super) next: Option<Pose>,
 }
 
 /// Where the meshes go: the renderer, or a counter in a test.
@@ -116,19 +111,21 @@ pub(crate) struct FleetStats {
 
 /// The ships, reached through [`Ctx::ships`](crate::Ctx::ships).
 pub struct Ships {
-    ships: Vec<Ship>,
-    next_id: u32,
+    pub(super) ships: Vec<Ship>,
+    pub(super) next_id: u32,
+    pub(super) physics: Physics,
+    pub(super) ground: GroundPatches,
     /// `--no-ships` leaves them out of the picture; they are there all the same.
-    draw: bool,
-    draws: Vec<ShipDraw>,
+    pub(super) draw: bool,
+    pub(super) draws: Vec<ShipDraw>,
     /// Meshes of ships taken away.
-    to_free: Vec<ShipHandle>,
+    pub(super) to_free: Vec<ShipHandle>,
     /// Main thread time since the last frame's picture.
-    spent_ms: f64,
-    main_ms: f64,
+    pub(super) spent_ms: f64,
+    pub(super) main_ms: f64,
 }
 
-/// A state at rest: legs out and on the ground, engines off, full tank.
+/// The state of a ship that no physics moves: legs out and on the ground, engines off, full tank.
 pub(crate) fn resting_state(pose: Pose, physics: Option<&ShipDesc>) -> ShipState {
     let fuel_kg = physics.map_or(0.0, |p| p.tank.capacity_kg);
     let dry_kg = physics.map_or(0.0, |p| p.dry_mass_kg);
@@ -190,6 +187,8 @@ impl Ships {
         Self {
             ships: Vec::new(),
             next_id: 0,
+            physics: Physics::new(),
+            ground: GroundPatches::default(),
             draw,
             draws: Vec::new(),
             to_free: Vec::new(),
@@ -237,6 +236,10 @@ impl Ships {
         self.next_id += 1;
         self.ships.push(Ship {
             id,
+            flown: None,
+            parked: None,
+            water: None,
+            moved_worlds: false,
             before: pose,
             state: resting_state(pose, None),
             drawn: pose,
@@ -261,14 +264,17 @@ impl Ships {
         if let Some(i) = self.ships.iter().position(|s| s.id == id) {
             let ship = self.ships.remove(i);
             self.to_free.extend(ship.body.map(|b| b.mesh));
+            if let Some(flown) = ship.flown {
+                self.physics.remove_ship(flown);
+            }
         }
     }
 
-    fn get(&self, id: ShipId) -> Option<&Ship> {
+    pub(super) fn get(&self, id: ShipId) -> Option<&Ship> {
         self.ships.iter().find(|s| s.id == id)
     }
 
-    fn get_mut(&mut self, id: ShipId) -> Option<&mut Ship> {
+    pub(super) fn get_mut(&mut self, id: ShipId) -> Option<&mut Ship> {
         self.ships.iter_mut().find(|s| s.id == id)
     }
 
@@ -306,11 +312,17 @@ impl Ships {
         Some(&mut self.get_mut(id)?.controls)
     }
 
-    /// Moves a ship to `pose`, at rest, with everybody in it.
+    /// Moves a ship to `pose`, at rest, with everybody in it. Its fuel and its legs stay as they
+    /// are; from there it falls, unless it is a thing that only stands.
     pub fn place(&mut self, id: ShipId, pose: Pose) {
-        if let Some(ship) = self.get_mut(id) {
-            let physics = ship.body.as_ref().map(|b| &b.model.physics);
-            ship.state = resting_state(pose, physics);
+        if let Some(ship) = self.ships.iter_mut().find(|s| s.id == id) {
+            if let Some(flown) = ship.flown {
+                self.physics.place(flown, pose, DVec3::ZERO);
+                ship.take_state(&self.physics);
+            }
+            ship.state.pose = pose;
+            ship.state.velocity_m_s = DVec3::ZERO;
+            ship.parked = None;
             ship.before = pose;
             ship.moved = true;
         }
@@ -359,9 +371,10 @@ impl Ships {
         }
     }
 
-    /// Everything spawned so far is built and uploaded, or has failed.
+    /// Everything spawned so far is built and uploaded, or has failed, and has its ground.
     pub(crate) fn settled(&self) -> bool {
-        self.ships.iter().all(|s| s.building.is_none())
+        let ready = |s: &Ship| s.building.is_none() && !s.state.waits_for_ground;
+        self.ships.iter().all(ready)
     }
 
     pub(crate) fn stats(&self) -> FleetStats {
@@ -373,90 +386,9 @@ impl Ships {
         }
     }
 
-    /// Takes in what the build jobs have finished and starts those that changed files ask for.
-    /// At most one mesh is uploaded, because one copies up to 20 MB.
-    pub(crate) fn poll(&mut self, jobs: &JobSystem, dt_s: f64, meshes: &mut impl ShipMeshes) {
-        profiling::scope!("ships poll");
-        let begin = Instant::now();
-        for handle in self.to_free.drain(..) {
-            meshes.free(handle);
-        }
-        let mut uploaded = false;
-        for ship in &mut self.ships {
-            if !uploaded {
-                uploaded = ship.receive(meshes);
-            }
-            ship.follow_files(jobs, dt_s);
-        }
-        self.spent_ms += begin.elapsed().as_secs_f64() * 1.0e3;
-    }
-
-    /// One fixed step of `dt_s`: doors, ramps and what they block. `ground` is the signed distance
-    /// to the planet in the body fixed frame, `None` before there is one.
-    pub(crate) fn step(
-        &mut self,
-        dt_s: f64,
-        player: &Player,
-        ground: Option<&dyn Fn(DVec3) -> f64>,
-    ) {
-        profiling::scope!("ships step");
-        let begin = Instant::now();
-        for ship in &mut self.ships {
-            ship.before = ship.state.pose;
-            #[cfg(test)]
-            if let Some(pose) = ship.next.take() {
-                ship.state.pose = pose;
-            }
-            ship.step_doors(dt_s, player, ground);
-            ship.arrange();
-        }
-        self.spend(begin);
-    }
-
     /// Counts the time since `begin` as the ships' of this frame.
     pub(crate) fn spend(&mut self, begin: Instant) {
         self.spent_ms += begin.elapsed().as_secs_f64() * 1.0e3;
-    }
-
-    /// Sets the poses of this frame's picture, a share `alpha` of a step after the step before the
-    /// last. Everything in the picture reads them from [`Ships::pose`].
-    pub(crate) fn begin_frame(&mut self, alpha: f64) {
-        let begin = Instant::now();
-        for ship in &mut self.ships {
-            let now = &ship.state.pose;
-            ship.drawn = if ship.before == *now {
-                *now
-            } else {
-                ship.before.between(now, alpha)
-            };
-            ship.arrange();
-        }
-        self.spend(begin);
-    }
-
-    /// The ships of this frame's picture, seen from `camera_m`.
-    pub(crate) fn draws(&mut self, camera_m: DVec3) -> &[ShipDraw] {
-        let begin = Instant::now();
-        self.draws.clear();
-        if self.draw {
-            let draws = self.ships.iter().filter_map(|s| s.draw(camera_m));
-            self.draws.extend(draws);
-        }
-        self.spend(begin);
-        self.main_ms = std::mem::take(&mut self.spent_ms);
-        &self.draws
-    }
-
-    /// Whether a ship with screens is within `range_m` of the eye.
-    pub(crate) fn screens_near(&self, eye_m: DVec3, range_m: f64) -> bool {
-        self.ships.iter().any(|ship| {
-            ship.body.as_ref().is_some_and(|b| {
-                let p = ship.drawn.point_in(eye_m);
-                !b.model.screens.is_empty()
-                    && p.distance(b.centre_m) < b.radius_m + range_m
-                    && b.deck.hull_distance_m(p) < range_m
-            })
-        })
     }
 
     pub(crate) fn deck(&self, id: ShipId) -> Option<&Deck> {
@@ -489,58 +421,6 @@ impl Ships {
             ))
         })
     }
-
-    /// The nearest ship that a walker at `feet_m` meets, after the last step.
-    pub(crate) fn beside(&self, feet_m: DVec3) -> Option<(&Deck, Pose)> {
-        let near = self.ships.iter().filter_map(|ship| {
-            let over_m = ship.sphere_distance_m(feet_m)?;
-            let deck = &ship.body.as_ref()?.deck;
-            (over_m < BESIDE_M).then_some((over_m, deck, ship.state.pose))
-        });
-        near.min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, deck, pose)| (deck, pose))
-    }
-
-    /// Signed distance to the nearest ship at a body fixed point after the last step, a lower
-    /// bound of it from afar; infinite without ships.
-    pub fn distance_m(&self, p_m: DVec3) -> f64 {
-        let each = self.ships.iter().filter_map(|ship| {
-            let over_m = ship.sphere_distance_m(p_m)?;
-            // Never a small number away from a surface, which would read as one.
-            if over_m > 1.0 {
-                return Some(over_m);
-            }
-            let deck = &ship.body.as_ref()?.deck;
-            Some(deck.distance_m(ship.state.pose.point_in(p_m)))
-        });
-        each.fold(f64::INFINITY, f64::min)
-    }
-
-    /// The ship that takes in a walker whose feet are at `feet_m`.
-    pub(super) fn taking_in(&self, feet_m: DVec3) -> Option<(ShipId, Pose)> {
-        self.ships.iter().find_map(|ship| {
-            let deck = &ship.body.as_ref()?.deck;
-            let pose = ship.state.pose;
-            let near = ship.sphere_distance_m(feet_m)? < 0.0;
-            (near && deck.takes_in(pose.point_in(feet_m))).then_some((ship.id, pose))
-        })
-    }
-
-    /// Velocity of the ship at the body fixed point `p_m`.
-    pub(super) fn velocity_at(&self, id: ShipId, p_m: DVec3) -> DVec3 {
-        self.state(id).map_or(DVec3::ZERO, |s| {
-            let arm = p_m - s.pose.point_out(s.centre_of_mass_m);
-            s.velocity_m_s + s.spin_rad_s.cross(arm)
-        })
-    }
-
-    /// Has a ship move to `pose` in its next step, as the physics will.
-    #[cfg(test)]
-    pub(crate) fn fly_to(&mut self, id: ShipId, pose: Pose) {
-        if let Some(ship) = self.get_mut(id) {
-            ship.next = Some(pose);
-        }
-    }
 }
 
 /// The element `i`, after filling up to it.
@@ -552,112 +432,28 @@ fn grown<T: Clone>(values: &mut Vec<T>, i: usize, fill: T) -> &mut T {
 }
 
 impl Ship {
-    /// Takes a finished build; true when it uploaded a mesh.
-    fn receive(&mut self, meshes: &mut impl ShipMeshes) -> bool {
-        let Some(building) = &self.building else {
-            return false;
-        };
-        let delivery = match building.try_recv() {
-            Ok(delivery) => delivery,
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Delivery {
-                ready: Err("the build ended without a ship".into()),
-                watcher: None,
-            },
-        };
-        self.building = None;
-        if let (Some(asset), Some(watcher)) = (&mut self.asset, delivery.watcher) {
-            asset.watcher = Some(watcher);
-        }
-        let ready = match delivery.ready {
-            Ok(ready) => *ready,
-            Err(e) => return self.fail(e),
-        };
-        let mesh = &ready.ship.mesh;
-        let handle = match meshes.upload(mesh) {
-            Ok(handle) => handle,
-            Err(e) => return self.fail(e),
-        };
-        self.error = None;
-        let facts = ShipFacts {
-            faces: mesh.indices.len() / 6,
-            texels: mesh.light.lamps.len(),
-            bytes: mesh.bytes(),
-            build_ms: ready.build_ms,
-        };
-        tracing::info!(
-            "ship {} built in {:.0} ms: {} faces, {:.1} MB",
-            ready.model.name,
-            facts.build_ms,
-            facts.faces,
-            facts.bytes as f64 / 1.0e6
-        );
-        let centre_m = Vec3::from_array(mesh.centre_m).as_dvec3();
-        let radius_m = f64::from(mesh.radius_m);
-        let model = ready.model;
-        let field = Arc::new(ready.ship.field);
-        if let Some(old) = self.body.take() {
-            meshes.free(old.mesh);
-        }
-        self.state = resting_state(self.state.pose, Some(&model.physics));
-        self.doors.resize(model.doors.len(), DoorState::default());
-        let (pieces, deck) = arrange(&model, &field, &self.doors, &self.state, &self.held);
-        self.moved = false;
-        self.body = Some(Body {
-            model,
-            field,
-            mesh: handle,
-            centre_m,
-            radius_m,
-            facts,
-            pieces,
-            deck,
-        });
-        true
+    /// A thing without legs and engines only stands where it was put, whatever is under it.
+    pub(super) fn only_stands(&self) -> bool {
+        self.body.as_ref().is_none_or(|b| {
+            let physics = &b.model.physics;
+            physics.legs.is_empty() && physics.thrusters.is_empty()
+        })
     }
 
-    fn fail(&mut self, error: String) -> bool {
-        tracing::error!("ship {} was not built: {error}", self.id.0);
-        self.error = Some(error);
-        false
-    }
-
-    /// Builds the asset again once its files have changed and come to rest.
-    fn follow_files(&mut self, jobs: &JobSystem, dt_s: f64) {
-        let Some(asset) = &mut self.asset else { return };
-        if asset.watcher.as_ref().is_some_and(|w| !w.poll().is_empty()) {
-            asset.changed_for_s = Some(0.0);
-        } else if let Some(s) = &mut asset.changed_for_s {
-            *s += dt_s;
-        }
-        if self.building.is_none() && asset.changed_for_s.is_some_and(|s| s >= SETTLE_S) {
-            asset.changed_for_s = None;
-            self.building = Some(build_asset(jobs, &asset.dir));
-        }
-    }
-
-    fn step_doors(&mut self, dt_s: f64, player: &Player, ground: Option<&dyn Fn(DVec3) -> f64>) {
-        let Some(body) = &self.body else { return };
-        let pose = self.state.pose;
-        let ground = ground.map(|g| move |p: DVec3| g(pose.point_out(p)));
-        let ground = ground.as_ref().map(|g| g as &dyn Fn(DVec3) -> f64);
-        for (door, state) in body.model.doors.iter().zip(&mut self.doors) {
-            let shutting = *state;
-            let in_the_way = || {
-                player.mode == PlayerMode::Walk
-                    && Deck::in_the_way(
-                        door,
-                        &shutting,
-                        pose.point_in(player.feet().m),
-                        pose.dir_in(player.up()),
-                    )
-            };
-            self.moved |= state.step(door, dt_s, in_the_way, ground);
-        }
+    /// Takes over what the physics made of the ship. Legs and engines that moved turn their pieces.
+    pub(super) fn take_state(&mut self, physics: &Physics) {
+        let Some(now) = self.flown.and_then(|flown| physics.ship(flown)) else {
+            return;
+        };
+        let was = &self.state;
+        let swings = |s: &ShipState, i: usize| s.thrusters.get(i).map(|t| t.swing_rad);
+        self.moved |= was.legs != now.legs
+            || (0..now.thrusters.len()).any(|i| swings(was, i) != swings(now, i));
+        self.state = now.clone();
     }
 
     /// Puts the pieces and the deck where the doors and the drives now have them.
-    fn arrange(&mut self) {
+    pub(super) fn arrange(&mut self) {
         if let (Some(body), true) = (&mut self.body, self.moved) {
             (body.pieces, body.deck) = arrange(
                 &body.model,
@@ -671,56 +467,10 @@ impl Ship {
     }
 
     /// Distance from the sphere around the ship, negative inside.
-    fn sphere_distance_m(&self, p_m: DVec3) -> Option<f64> {
+    pub(super) fn sphere_distance_m(&self, p_m: DVec3) -> Option<f64> {
         let body = self.body.as_ref()?;
         let centre = self.state.pose.point_out(body.centre_m);
         Some(centre.distance(p_m) - body.radius_m)
-    }
-
-    fn draw(&self, camera_m: DVec3) -> Option<ShipDraw> {
-        let body = self.body.as_ref()?;
-        let eye = self.drawn.point_in(camera_m);
-        let pieces = body.pieces.iter().enumerate().map(|(i, piece)| PieceDraw {
-            rotation: piece.rotation.as_quat(),
-            offset_m: piece.offset_m.as_vec3(),
-            visible: piece.visible,
-            glow: self.glows.get(i).copied().unwrap_or(1.0),
-        });
-        let near = eye.distance(body.centre_m) < body.radius_m + ROOMS_SEEN_M;
-        let clear = |b: ShipBox| (b.centre_m.as_vec3(), b.half_m.as_vec3());
-        let none = (Vec3::ZERO, Vec3::ZERO);
-        Some(ShipDraw {
-            mesh: body.mesh,
-            offset_m: (self.drawn.position_m - camera_m).as_vec3(),
-            rotation: self.drawn.orientation.as_quat(),
-            pieces: pieces.collect(),
-            rooms: if near { u64::MAX } else { 0 },
-            lamps: f32::from(u8::from(self.lamps)),
-            lamp_scale: LAMP_SCALE,
-            clear_of_plants: [
-                clear(with_ground(hull_bounds(&body.model))),
-                body.deck
-                    .ramp_bounds()
-                    .map_or(none, |b| clear(with_ground(b))),
-            ],
-        })
-    }
-}
-
-fn hull_bounds(model: &ShipModel) -> ShipBox {
-    let half_m = 0.5 * model.hull.grid.size.as_dvec3() * model.hull.voxel_m;
-    ShipBox {
-        centre_m: model.hull.at_m + half_m,
-        half_m,
-    }
-}
-
-/// The box and the ground under it.
-fn with_ground(b: ShipBox) -> ShipBox {
-    let down = DVec3::Y * 0.5 * CLEAR_BELOW_M;
-    ShipBox {
-        centre_m: b.centre_m - down,
-        half_m: b.half_m + down,
     }
 }
 

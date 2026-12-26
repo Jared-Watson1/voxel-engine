@@ -1,0 +1,217 @@
+use std::time::{Duration, Instant};
+
+use vx_core::{JobSystem, PackedVertex, PlanetParams, WorldConfig, WorldPos};
+use vx_render::{
+    ChunkFade, ChunkPlacement, InstanceHandle, InstancePlacement, MeshHandle, MeshUpload, PoolError,
+};
+use vx_voxel::{BrushOp, BrushShape};
+use vx_worldgen::PlanetAtlas;
+
+use super::*;
+use crate::scene::world::{ChunkPool, STAGE_NAMES, StreamView, World};
+
+/// Keeps what is drawn, with where it lies.
+#[derive(Default)]
+struct Drawn {
+    next: u16,
+    meshes: BTreeMap<u16, (Vec3, Vec<PackedVertex>, Vec<u32>)>,
+}
+
+impl ChunkPool for Drawn {
+    fn upload_mesh(
+        &mut self,
+        mesh: &MeshUpload,
+        p: ChunkPlacement,
+    ) -> Result<MeshHandle, PoolError> {
+        self.next += 1;
+        let mesh = (p.offset_m, mesh.vertices.to_vec(), mesh.indices.to_vec());
+        self.meshes.insert(self.next, mesh);
+        Ok(MeshHandle(self.next))
+    }
+
+    fn set_placement(&mut self, handle: MeshHandle, p: ChunkPlacement) {
+        if let Some(mesh) = self.meshes.get_mut(&handle.0) {
+            mesh.0 = p.offset_m;
+        }
+    }
+
+    fn set_fade(&mut self, _: MeshHandle, _: ChunkFade) {}
+
+    fn free_mesh(&mut self, handle: MeshHandle) {
+        self.meshes.remove(&handle.0);
+    }
+
+    fn upload_instances(
+        &mut self,
+        _: &[vx_core::PackedInstance],
+        _: InstancePlacement,
+    ) -> Result<InstanceHandle, PoolError> {
+        Ok(InstanceHandle(0))
+    }
+
+    fn set_instance_placement(&mut self, _: InstanceHandle, _: InstancePlacement) {}
+    fn set_instance_fade(&mut self, _: InstanceHandle, _: ChunkFade, _: u8) {}
+    fn free_instances(&mut self, _: InstanceHandle) {}
+    fn set_fade_clock(&mut self, _: u8) {}
+}
+
+/// Under a ship lies what is drawn, dug and all: the same vertices as the drawn level 0 chunks,
+/// on the surface that the walker feels.
+#[test]
+fn the_ground_of_a_ship_is_the_ground_that_is_drawn() {
+    let mut params = PlanetParams {
+        radius_km: 10.0,
+        ..PlanetParams::default()
+    };
+    params.atlas.cells_per_face = 64;
+    let config = WorldConfig {
+        lod_levels: 8,
+        lod_radius_chunks: 2.0,
+        ..WorldConfig::default()
+    };
+    let atlas = Arc::new(PlanetAtlas::placeholder(1, &params));
+    let sampler = Arc::new(PlanetSampler::new(1, &params, config.voxel_size_m, atlas));
+    let up = (0..500)
+        .map(|i| {
+            let a = f64::from(i) * 0.37;
+            DVec3::new(a.cos(), 0.6 * (a * 0.31).sin(), a.sin()).normalize()
+        })
+        .find(|&d| (40.0..400.0).contains(&sampler.height_m(d)))
+        .expect("a planet with land");
+    let ground = up * (params.radius_m() + sampler.height_m(up));
+    let jobs = JobSystem::new(4, &STAGE_NAMES);
+    let mut world = World::new(config, Arc::clone(&sampler), jobs, ground);
+    let mut drawn = Drawn::default();
+    world.apply_brush(&Brush {
+        shape: BrushShape::Sphere {
+            centre: WorldPos::body_fixed(ground),
+            radius_m: 4.0,
+        },
+        op: BrushOp::Dig,
+    });
+    let camera = WorldPos::body_fixed(ground + up * 5.0);
+    let deadline = Instant::now() + Duration::from_secs(600);
+    // Straight down with a wide lens: all that matters here is near.
+    while !world.is_settled() {
+        world.update(camera, StreamView::new(-up, 3.0, 1.0), &mut drawn);
+        std::thread::sleep(Duration::from_micros(200));
+        assert!(Instant::now() < deadline, "the world never settled");
+    }
+    let (mut patches, mut off, mut middle, mut edge) = (0, 0.0_f64, 0.0_f64, 0.0_f64);
+    for key in keys_in(ground, 8.0, config.voxel_size_m) {
+        let mesh = patch_mesh(&sampler, &world.edits().for_key(key), key);
+        if mesh.indices.is_empty() {
+            continue;
+        }
+        patches += 1;
+        let origin = key.origin_m(config.voxel_size_m);
+        let offset = (origin - world.origin()).as_vec3();
+        let places = |vertices: &[PackedVertex]| -> Vec<Vec3> {
+            vertices
+                .iter()
+                .map(|v| v.unpack().position_voxels)
+                .collect()
+        };
+        let mine = places(&mesh.vertices);
+        assert!(
+            drawn.meshes.values().any(|(at, vertices, indices)| {
+                *at == offset && places(vertices) == mine && *indices == mesh.indices
+            }),
+            "{key:?} is drawn in another way"
+        );
+        let out = |v: Vec3| origin + v.as_dvec3() * config.voxel_size_m;
+        for v in &mine {
+            off = off.max(world.distance_m_at(out(*v)).abs());
+        }
+        for t in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = t.map(|i| out(mine[i as usize]));
+            // The rim of the dig is an edge, which a mesh of 1 m triangles cuts.
+            let off = world.distance_m_at((a + b + c) / 3.0).abs();
+            let rim = ((a + b + c) / 3.0).distance(ground) - 4.0;
+            if rim.abs() > 1.5 {
+                middle = middle.max(off);
+            } else {
+                edge = edge.max(off);
+            }
+            // Seen from the air the corners go round against the clock.
+            let normal = (b - a).cross(c - a).normalize_or_zero();
+            let centre = (a + b + c) / 3.0;
+            let rises = world.distance_m_at(centre + normal * 0.2)
+                - world.distance_m_at(centre - normal * 0.2);
+            assert!(normal == DVec3::ZERO || rises > 0.0, "{normal} {rises}");
+        }
+    }
+    println!(
+        "{patches} patches: vertices {off:.4} m, middles {middle:.4} m off the field, {edge:.4} m at the rim"
+    );
+    assert!(patches > 0 && off < 0.02 && middle < 0.15, "{off} {middle}");
+}
+
+/// How far the height that the flight computer reads is from the ground the legs stand on.
+#[test]
+fn the_height_over_the_ground_agrees_with_the_ground() {
+    let scene = crate::scene::tests::scene();
+    let terrain = scene.terrain();
+    let r = terrain.planet.radius_m();
+    let mut bins = [(0_u32, 0.0_f64, 0.0_f64, 0.0_f64); 5];
+    let mut spent = Duration::ZERO;
+    for i in 0..60 {
+        let a = f64::from(i) * 0.61;
+        let up = DVec3::new(a.cos(), 0.7 * (a * 0.41).sin(), a.sin()).normalize();
+        if terrain.sampler.height_m(up) < 1.0 {
+            continue;
+        }
+        let ground = up * (r + terrain.sampler.height_m(up));
+        for key in keys_in(ground, 1.0, terrain.config.voxel_size_m) {
+            let mesh = patch_mesh(terrain.sampler, &[], key);
+            for v in &mesh.vertices {
+                let v = v.unpack();
+                let p = key.origin_m(terrain.config.voxel_size_m)
+                    + v.position_voxels.as_dvec3() * terrain.config.voxel_size_m;
+                let lean = v.normal.as_dvec3().dot(p.normalize()).acos().to_degrees();
+                let bin = &mut bins[((lean / 10.0) as usize).min(4)];
+                let begin = Instant::now();
+                let off = terrain.above_ground_m(p);
+                spent += begin.elapsed();
+                let rough = p.length() - r - terrain.sampler.height_m(p);
+                *bin = (
+                    bin.0 + 1,
+                    bin.1 + off * off,
+                    bin.2.max(off.abs()),
+                    bin.3.max(rough.abs()),
+                );
+            }
+        }
+    }
+    for (i, (n, sum, worst, rough)) in bins.iter().enumerate() {
+        let rms = (sum / f64::from((*n).max(1))).sqrt();
+        println!(
+            "slope from {} degrees: {n} vertices, rms {rms:.3} m, worst {worst:.3} m, height_m alone {rough:.3} m",
+            i * 10
+        );
+    }
+    let count: u32 = bins.iter().map(|b| b.0).sum();
+    println!(
+        "{:.1} us a look",
+        spent.as_secs_f64() * 1.0e6 / f64::from(count)
+    );
+    let flat = bins[0];
+    assert!(flat.0 > 100 && flat.2 < 0.5, "{flat:?}");
+    // Along a way at 180 m/s, as a flight looks at it.
+    let up = DVec3::new(0.6, 0.48, 0.64);
+    let along = up.any_orthonormal_vector();
+    let time = |look: &dyn Fn(DVec3) -> f64| {
+        let begin = Instant::now();
+        let sum: f64 = (0..2_000)
+            .map(|i| {
+                look((up * (r + 300.0) + along * (1.5 * f64::from(i))).normalize() * (r + 300.0))
+            })
+            .sum();
+        assert!(sum.is_finite());
+        begin.elapsed().as_secs_f64() * 1.0e6 / 2_000.0
+    };
+    let height_us = time(&|p| terrain.sampler.height_m(p));
+    let sample_us = time(&|p| terrain.sampler.sample(p.normalize() * r, 0).0);
+    let look_us = time(&|p| terrain.above_ground_m(p));
+    println!("on a way: height {height_us:.1} us, field {sample_us:.1} us, look {look_us:.1} us");
+}

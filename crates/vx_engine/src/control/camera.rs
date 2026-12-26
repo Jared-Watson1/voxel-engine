@@ -138,6 +138,11 @@ impl FlyCamera {
         self.local = level_orientation(forward, up, self.local_forward());
     }
 
+    /// Takes over how the frame of the view now lies; the view turns with it.
+    pub(crate) fn turn_base(&mut self, base: DQuat) {
+        self.base = base;
+    }
+
     /// Keeps the view in another frame from here on, without turning it.
     pub(crate) fn change_base(&mut self, base: DQuat) {
         if base == self.base {

@@ -1,6 +1,6 @@
 //! What moves in a frame, in the one order that keeps a picture whole (D81, D86): in each fixed
 //! step the ships, then the walker, then the game; after the last one the poses of the picture,
-//! and last the camera, at the walker's eye in those poses.
+//! and last the camera, at the walker's eye in those poses, as far between its own steps.
 
 use std::time::Instant;
 
@@ -11,12 +11,15 @@ use crate::control::ViewController;
 use crate::control::player::{PlayerMode, STEP_S};
 use crate::scene::PlanetScene;
 use crate::ship::Ships;
+use crate::ship::around::Terrain;
 
 /// The planet as a walker and a ship feel it.
 pub(crate) trait Ground {
     /// Signed distance to the ground at a body fixed point.
     fn distance_m(&self, p: DVec3) -> f64;
     fn gravity_m_s2(&self) -> f64;
+    /// What the ships fly over; `None` where nothing makes ground for them, and they stay put.
+    fn terrain(&self) -> Option<Terrain<'_>>;
 }
 
 impl Ground for PlanetScene {
@@ -26,6 +29,10 @@ impl Ground for PlanetScene {
 
     fn gravity_m_s2(&self) -> f64 {
         self.planet().surface_gravity_m_s2
+    }
+
+    fn terrain(&self) -> Option<Terrain<'_>> {
+        Some(PlanetScene::terrain(self))
     }
 }
 
@@ -58,13 +65,13 @@ pub(crate) fn run_steps(mover: &mut impl Mover, dt_s: f64) {
             ground,
             ..
         } = mover.moving();
-        let field = ground.map(|ground| |p: DVec3| ground.distance_m(p));
-        let field = field.as_ref().map(|f| f as &dyn Fn(DVec3) -> f64);
-        ships.step(STEP_S, &view.player, field);
-        if let (Some(ground), Some(field), true) = (ground, field, walks(view)) {
+        view.player.mark();
+        ships.step(STEP_S, &view.player, view.camera.position.m, ground);
+        if let (Some(ground), true) = (ground, walks(view)) {
+            let field = |p: DVec3| ground.distance_m(p);
             let at_ship = view.aboard().is_some() || ships.beside(view.player.feet().m).is_some();
             let begin = Instant::now();
-            view.step_walker(input, STEP_S, ground.gravity_m_s2(), ships, field);
+            view.step_walker(input, STEP_S, ground.gravity_m_s2(), ships, &field);
             // The plain walker is no cost of the ships.
             if at_ship {
                 ships.spend(begin);
@@ -78,10 +85,11 @@ pub(crate) fn run_steps(mover: &mut impl Mover, dt_s: f64) {
         ships,
         ground,
     } = mover.moving();
-    ships.begin_frame(clock.alpha());
+    let alpha = clock.alpha();
+    ships.begin_frame(alpha);
     // A passenger stays with the ship while the world is built again.
     if walks(view) && (ground.is_some() || view.aboard().is_some()) {
-        view.follow_ships(ships);
+        view.follow_ships(ships, alpha);
     }
 }
 
@@ -158,7 +166,7 @@ mod tests {
         assert!((119..=121).contains(&rig.game_steps), "{}", rig.game_steps);
         let walked = (rig.view.player.feet().m - start).length();
         assert!(walked > 1.0, "walked {walked} m");
-        assert_eq!(rig.view.camera.position.m, rig.view.player.eye_m());
+        assert_eq!(rig.view.camera.position.m, rig.view.player.drawn_eye().0);
 
         // The clock goes on for the game while the walker does not: flying, on a scripted flight,
         // which leaves the walk mode as it is, or without a world.

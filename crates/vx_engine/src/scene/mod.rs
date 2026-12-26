@@ -24,6 +24,7 @@ use vx_voxel::Brush;
 use vx_worldgen::{Discovery, Flora, PlanetSampler, RiverCorridors};
 
 use crate::control::camera::FlyCamera;
+use crate::ship::around::Terrain;
 use local_air::LocalAir;
 use rivers::{RiverCull, RiverSet};
 use sky::Sky;
@@ -194,6 +195,17 @@ impl PlanetScene {
     /// The generated planet; a job that reads it takes a clone.
     pub fn sampler(&self) -> &Arc<PlanetSampler> {
         self.world.sampler()
+    }
+
+    /// What the ships' flight reads.
+    pub(crate) fn terrain(&self) -> Terrain<'_> {
+        Terrain {
+            sampler: self.world.sampler(),
+            planet: self.world.planet(),
+            config: self.world.config(),
+            edits: self.world.edits(),
+            jobs: &self.jobs,
+        }
     }
 
     /// What grows on it.

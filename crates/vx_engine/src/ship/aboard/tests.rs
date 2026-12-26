@@ -156,11 +156,11 @@ fn boarding_moves_neither_eye_nor_view_and_takes_on_the_ships_motion() {
     let mut player = Player::new(PlayerMode::Walk, vx_core::WorldPos::body_fixed(feet));
     let (eye, up) = (player.eye_m(), player.up());
     let ship_m_s = DVec3::new(100.0, -40.0, 3.0);
-    player.board(ShipId(0), pose, ship_m_s);
+    player.board(ShipId(0), pose, pose, ship_m_s);
     assert!(player.eye_m().distance(eye) < 1.0e-8);
     assert!(player.up().distance(up) < 1.0e-12);
     assert!((player.speed_m_s() - ship_m_s.length()).abs() < 1.0e-9);
-    player.leave(ship_m_s);
+    player.leave(pose, ship_m_s);
     assert!(player.eye_m().distance(eye) < 1.0e-8);
     assert!(player.speed_m_s() < 1.0e-9);
 }
