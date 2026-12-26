@@ -430,19 +430,23 @@ impl Pilot {
             return lines;
         }
         lines.extend(self.by_hand(seen, too_steep));
-        if !on_its_side(seen) {
-            let last = lines.iter().position(|line| line.key == Some("E"));
-            let at = last.unwrap_or(lines.len());
-            lines.splice(at..at, courses);
-        }
+        let courses = if on_its_side(seen) {
+            Vec::new()
+        } else {
+            courses
+        };
         // Too many would reach the crosshair. What only tells how things are goes first, after a
-        // message: at a dock that the way is open, then how full the tank is.
+        // message: at a dock that the way is open, then how full the tank is. The line of the
+        // courses has their keys in its words and stays.
         let first = usize::from(self.note.is_some());
-        while lines.len() > MOST_PROMPTS
+        while lines.len() + courses.len() > MOST_PROMPTS
             && let Some(i) = (first..lines.len()).find(|&i| lines[i].key.is_none())
         {
             lines.remove(i);
         }
+        let last = lines.iter().position(|line| line.key == Some("E"));
+        let at = last.unwrap_or(lines.len());
+        lines.splice(at..at, courses);
         lines
     }
 
@@ -915,6 +919,57 @@ pub mod tests {
         let orbit = told(&pilot, &orbit);
         assert_eq!(orbit.len(), MOST_PROMPTS);
         assert!(orbit[1].contains("no hand") && orbit[4] == "hold to go down");
+    }
+
+    /// The line of the courses has keys in it: whatever else there is to tell, it stays.
+    #[test]
+    fn the_line_of_the_courses_is_never_left_out() {
+        let mut most = 0;
+        let docks = [
+            None,
+            Some(Docking::Closing),
+            Some(Docking::Docked),
+            Some(Docking::Leaving),
+        ];
+        for (docking, height_m, bits) in docks
+            .into_iter()
+            .flat_map(|d| [0.0, 5.0, 100.0, 4.0e4].map(|h| (d, h)))
+            .flat_map(|(d, h)| (0..256).map(move |bits| (d, h, bits)))
+        {
+            let is = |bit: u32| bits & (1 << bit) != 0;
+            let held = docking == Some(Docking::Docked);
+            let seen = Seen {
+                mode: match height_m {
+                    _ if held => FlightMode::Docked,
+                    h if h > 1.0e4 && is(0) => FlightMode::Orbit,
+                    h if h > 1.0e4 => FlightMode::Fast,
+                    _ => at(height_m).mode,
+                },
+                docking,
+                on_ground: height_m == 0.0 && docking.is_none(),
+                door: if is(1) { 1.0 } else { 0.0 },
+                tank: 0.5,
+                fuel_kg: if is(2) { 0.0 } else { 500.0 },
+                reserve: is(3),
+                over_orbit: is(4),
+                orbit_here: height_m > 1.0e4,
+                ..at(height_m)
+            };
+            let mut pilot = Pilot::default();
+            if is(5) {
+                pilot.press(KeyCode::KeyR, &parked());
+            }
+            if is(6) {
+                pilot.say("arrived");
+            }
+            let lines = pilot.prompts(&seen, is(7), vec![Prompt::words("courses")]);
+            let told: Vec<_> = lines.iter().map(|p| p.text.as_str()).collect();
+            assert!(told.contains(&"courses"), "{told:?}, {seen:?}");
+            assert!(told.len() <= MOST_PROMPTS, "{told:?}, {seen:?}");
+            assert!(!is(6) || told[0] == "arrived", "{told:?}");
+            most = most.max(told.len());
+        }
+        assert_eq!(most, MOST_PROMPTS);
     }
 
     #[test]
