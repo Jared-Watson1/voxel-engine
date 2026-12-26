@@ -34,6 +34,7 @@ vx_physics tests::course::the_least_orbit_is_reached_over_high_land_and_left_aga
 vx_physics tests::course::to_a_point_far_up_and_back
 vx_physics tests::course::with_a_full_hold_and_with_half_an_engine
 vx_physics tests::fast::a_range_ahead_is_flown_over
+vx_physics tests::fast::a_ship_let_go_beside_the_main_ship_stands
 vx_physics tests::fast::a_ship_sinks_gently_onto_a_range
 vx_physics tests::fast::an_orbit_left_alone_comes_back
 vx_physics tests::fast::an_orbit_that_stands_still_keeps_the_heading
