@@ -14,6 +14,8 @@ More for `new`: --state <name>="<expression>" (another state of it, such as flyi
 --mockups, $VX_MOCKUPS and the vault, and are only read. An asset is the folder assets/models/<name>:
 recipe.json (yours to edit), art.vxm (made by build) and sheet.ron (by hand, optional): rooms, doors,
 what moves, seats, flight. tools/test_asset/box/sheet.ron explains every field of a sheet.
+A file of the recipe that begins with ./ lies in that folder too, such as a plainer part to replace a
+costly one: "files": [..., "./plain.js"], "replace": {"ball": "PLAIN.ball()"}.
 Needs node and Python 3, no packages.
 """
 
@@ -91,11 +93,16 @@ def parse(text):
     return recipe
 
 
-def export(text, folder, out=None):
+def source_path(name, drawings, folder):
+    """A drawing; one that begins with ./ lies beside the recipe."""
+    return folder / name if name.startswith("./") else drawings / name
+
+
+def export(text, drawings, folder, out=None):
     """Runs the drawing. Returns what it holds; the art goes to `out`, whole or not at all."""
     if not shutil.which("node"):
         raise Failed("node is not installed, and the drawings are JavaScript: https://nodejs.org")
-    request = {"mockups": str(folder), "recipe": parse(text), "recipe_text": text, "out": out and str(out)}
+    request = {"mockups": str(drawings), "folder": str(folder), "recipe": parse(text), "recipe_text": text, "out": out and str(out)}
     r = subprocess.run(["node", str(EXPORT)], input=json.dumps(request), text=True, capture_output=True)
     if r.returncode:
         raise Failed(r.stderr.strip())
@@ -104,12 +111,12 @@ def export(text, folder, out=None):
     return json.loads(r.stdout)
 
 
-def source_hash(text, folder):
+def source_hash(text, drawings, folder):
     """The hash that asset_export.js writes into the art, None if a drawing is not there."""
     h = hashlib.sha256()
     sources = [("recipe.json", text.encode())]
     try:
-        sources += [(f, (folder / f).read_bytes()) for f in parse(text).get("files", [])]
+        sources += [(f, source_path(f, drawings, folder).read_bytes()) for f in parse(text).get("files", [])]
     except OSError:
         return None
     for name, data in sources:
@@ -138,7 +145,7 @@ def report(name, got, took):
 def build(name, o):
     folder = folder_of(name)
     start = time.monotonic()
-    got = export(recipe_text(folder), mockups(o.mockups), folder / "art.vxm")
+    got = export(recipe_text(folder), mockups(o.mockups), folder, folder / "art.vxm")
     report(name, got, time.monotonic() - start)
 
 
@@ -174,12 +181,12 @@ def cmd_new(o):
     drawings = mockups(o.mockups)
     start = time.monotonic()
     # Run it before anything is written, so that a mistake leaves no half made asset.
-    recipe["origin"] = export(json.dumps(recipe), drawings)["origin"]
+    recipe["origin"] = export(json.dumps(recipe), drawings, folder)["origin"]
     text = json.dumps(recipe, indent=2, ensure_ascii=False) + "\n"
     folder.mkdir(parents=True)
     try:
         (folder / "recipe.json").write_text(text)
-        report(o.name, export(text, drawings, folder / "art.vxm"), time.monotonic() - start)
+        report(o.name, export(text, drawings, folder, folder / "art.vxm"), time.monotonic() - start)
     except BaseException:
         shutil.rmtree(folder)
         raise
@@ -221,7 +228,7 @@ def cmd_check(o):
 
 
 def stale(folder, drawings):
-    return source_hash(recipe_text(folder), drawings) != art_hash(folder)
+    return source_hash(recipe_text(folder), drawings, folder) != art_hash(folder)
 
 
 def cmd_list(o):
@@ -246,7 +253,7 @@ def cmd_list(o):
 
 def cmd_parts(o):
     folder = folder_of(o.name)
-    got = export(recipe_text(folder), mockups(o.mockups))
+    got = export(recipe_text(folder), mockups(o.mockups), folder)
     print(f"{'part':24} {'group':12} {'size in m':20} {'corner in vox':22}")
     for p in got["parts"]:
         size = " x ".join(f"{v:.2f}" for v in p["size"])
@@ -289,7 +296,7 @@ def watch(o, folder, viewer):
 
     def now():
         try:
-            return source_hash(recipe_text(folder), drawings)
+            return source_hash(recipe_text(folder), drawings, folder)
         except (Failed, OSError):
             # A file in the middle of being saved.
             return None

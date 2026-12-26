@@ -1,5 +1,6 @@
 // From a designer's drawing to `art.vxm` (D83). Started by tools/asset, with a request on stdin:
-// {mockups, recipe, recipe_text, out}. Writes the art and prints what it holds as JSON; a problem
+// {mockups, folder, recipe, recipe_text, out}, where a file of the recipe that begins with ./ lies
+// in `folder`, the asset's own. Writes the art and prints what it holds as JSON; a problem
 // goes to stderr in plain words, with exit code 1. Node, no packages.
 //
 // The layout of art.vxm is read by crates/vx_engine/src/ship/art.rs. Both name FORMAT.
@@ -74,9 +75,10 @@ function where(error, sources) {
   const stack = String(error && error.stack || '');
   const at = /([^\s()/\\]+\.js|make|origin|replace|state [^:\n]*):(\d+)(?::(\d+))?/;
   let found = null;
+  const own = name => sources.has(name) ? name : `./${name}`;
   for (const line of stack.split('\n')) {
     const m = at.exec(line);
-    if (m && (sources.has(m[1]) || !m[1].endsWith('.js'))) { found = m; break; }
+    if (m && (sources.has(own(m[1])) || !m[1].endsWith('.js'))) { found = m; break; }
   }
   if (!found) return '';
   let column = +found[3] || 0;
@@ -85,7 +87,7 @@ function where(error, sources) {
     const caret = stack.split('\n').find(l => /^\s*\^+\s*$/.test(l));
     column = caret ? caret.indexOf('^') + 1 : 0;
   }
-  const code = ((sources.get(found[1]) || '').split('\n')[found[2] - 1] || '').slice(Math.max(0, column - 30), column + 50).trim();
+  const code = ((sources.get(own(found[1])) || '').split('\n')[found[2] - 1] || '').slice(Math.max(0, column - 30), column + 50).trim();
   return `${found[1]}, line ${found[2]}${column ? `, column ${column}` : ''}${code ? `, near: ${code}` : ''}`;
 }
 
@@ -363,12 +365,16 @@ function checkRecipe(r) {
   if (r.voxel !== undefined && !(r.voxel > 0)) fail('recipe.json: "voxel" has to be the edge of a lone part\'s voxel over 0.125 m, such as 0.25.');
 }
 
-function sourcesOf(mockups, files) {
+/// Where a file of the recipe lies.
+const placeOf = (f, mockups, folder) => f.startsWith('./') ? path.join(folder, f) : path.join(mockups, f);
+
+function sourcesOf(mockups, folder, files) {
   const sources = new Map();
   for (const f of files) {
     if (!f.endsWith('.js')) fail(`"${f}" cannot be loaded, only .js files can: move the builder out of the page into one.`);
-    if (path.isAbsolute(f) || f.split(/[\\/]/).includes('..')) fail(`"${f}" has to lie in ${mockups}.`);
-    try { sources.set(f, fs.readFileSync(path.join(mockups, f), 'utf8')); } catch (e) {
+    if (path.isAbsolute(f) || f.split(/[\\/]/).includes('..')) fail(`"${f}" has to lie in ${mockups}, or beside the recipe as ./${path.basename(f)}.`);
+    try { sources.set(f, fs.readFileSync(placeOf(f, mockups, folder), 'utf8')); } catch (e) {
+      if (f.startsWith('./')) fail(`${f} is not beside the recipe, in ${folder}.`);
       const there = fs.readdirSync(mockups).filter(n => n.endsWith('.js'));
       fail(`${f} is not in ${mockups}. There are: ${list(there)}.`);
     }
@@ -429,9 +435,9 @@ function lampsOf(set, name) {
 }
 
 function build(request) {
-  const { mockups, recipe, out } = request;
+  const { mockups, folder, recipe, out } = request;
   checkRecipe(recipe);
-  const sources = sourcesOf(mockups, recipe.files);
+  const sources = sourcesOf(mockups, folder, recipe.files);
   try {
     const drawing = new Drawing(recipe.files, sources);
     const read = (expression, what) => {

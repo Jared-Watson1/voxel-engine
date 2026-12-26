@@ -52,7 +52,7 @@ class AssetTest(unittest.TestCase):
 
     def export(self, recipe):
         try:
-            return asset.export(json.dumps(recipe), self.drawings)
+            return asset.export(json.dumps(recipe), self.drawings, self.root)
         except asset.Failed as e:
             return str(e)
 
@@ -143,7 +143,7 @@ class AssetTest(unittest.TestCase):
         recipe = json.dumps({"files": ["box.js", "mine.js"], "make": "MINE()"})
         arts = []
         for i in range(2):
-            asset.export(recipe, self.drawings, self.root / f"{i}.vxm")
+            asset.export(recipe, self.drawings, self.root, self.root / f"{i}.vxm")
             arts.append((self.root / f"{i}.vxm").read_bytes())
         self.assertEqual(*arts)
 
@@ -162,6 +162,21 @@ class AssetTest(unittest.TestCase):
                            ({"take": [{"name": "x", "cells": [0, 0, 5, 1, 1, 6]}]}, "empty there"),
                            ({"take": [{"name": "x", "state": "up", "part": "door"}]}, 'no state "up"')):
             self.assertIn(word, self.export({**base, **more}))
+
+    def test_a_file_beside_the_recipe_counts_as_a_drawing(self):
+        self.new()
+        folder = self.models / "box"
+        (folder / "plain.js").write_text("const PLAIN = { lid() { const g = new Grid(1, 1, 1); g.a[0] = g.id('#010203'); return g; } };")
+        recipe = json.loads((folder / "recipe.json").read_text())
+        recipe |= {"files": ["box.js", "./plain.js"], "replace": {"crate": "PLAIN.lid()"}}
+        (folder / "recipe.json").write_text(json.dumps(recipe))
+        self.assertEqual(self.run_asset("build", "box")[0], 0)
+        self.assertIn("up to date", self.run_asset("list")[1])
+        (folder / "plain.js").write_text("const PLAIN = {\n lid: () => null.x };")
+        self.assertIn("drawing changed", self.run_asset("list")[1])
+        self.assertIn("plain.js, line 2", self.run_asset("build", "box")[1])
+        (folder / "plain.js").unlink()
+        self.assertIn("./plain.js is not beside the recipe", self.run_asset("build", "box")[1])
 
     def test_calm_joins_colours_that_are_close(self):
         text = ("const MINE = () => { const g = new Grid(2, 1, 1); g.a[0] = g.id('#808080'); "
