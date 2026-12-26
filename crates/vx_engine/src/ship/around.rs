@@ -35,7 +35,8 @@ pub(crate) struct Terrain<'a> {
 impl Terrain<'_> {
     /// Height of `p` over the ground straight below, without edits. The sampler's height alone
     /// leaves out the fine detail of the field that the chunks hold, so the height is brought
-    /// onto the field's surface: a ship lands by this and stands on the chunks.
+    /// onto the field's surface: a ship lands by this and stands on the chunks. Cheap where the
+    /// sampler's tiles are warm, about ten times as dear where a fast ship reaches new ones.
     pub fn above_ground_m(&self, p: DVec3) -> f64 {
         let up = p.normalize_or_zero();
         let off = |r: f64| self.sampler.sample(up * r, 0).0;

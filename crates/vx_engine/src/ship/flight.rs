@@ -95,8 +95,7 @@ impl Ships {
                     })
             });
             if covered && ship.disturbed {
-                ship.parked = None;
-                ship.disturbed = false;
+                ship.unpark();
             }
             self.physics.hold(flown, !covered || ship.parked.is_some());
             if let Some(controls) = self.physics.controls_mut(flown) {
@@ -122,7 +121,7 @@ impl Ships {
         self.ground.clear(&mut self.physics);
         for ship in &mut self.ships {
             ship.water = None;
-            ship.parked = None;
+            ship.unpark();
             ship.moved_worlds = true;
         }
         self.wait();
@@ -200,7 +199,7 @@ impl Ship {
             radius_m: body.radius_m,
             velocity_m_s: state.velocity_m_s,
             asleep,
-            wanted: !asleep || centre_m.distance(eye_m) < GROUND_KEPT_M,
+            wanted: !asleep || self.disturbed || centre_m.distance(eye_m) < GROUND_KEPT_M,
         })
     }
 

@@ -14,7 +14,7 @@ use super::aboard::arrange;
 use super::asset::load;
 use super::build::{BuiltShip, ShipError, build};
 use super::door::DoorState;
-use super::fleet::{Body, Ship, ShipFacts, ShipMeshes, Ships};
+use super::fleet::{Body, Ship, ShipFacts, ShipMeshes, Ships, stands_only};
 use super::model::ShipModel;
 use crate::scene::world::STAGE_SHIPS;
 
@@ -143,8 +143,11 @@ impl Ship {
             meshes.free(old.mesh);
         }
         // New art leaves the flight alone.
+        let stood = old
+            .as_ref()
+            .is_none_or(|old| stands_only(&old.model.physics));
         if old.is_none_or(|old| old.model.physics != model.physics) {
-            self.take_off(&model, physics);
+            self.take_off(&model, stood, physics);
         }
         self.doors.resize(model.doors.len(), DoorState::default());
         let (pieces, deck) = arrange(&model, &field, &self.doors, &self.state, &self.held);
@@ -166,7 +169,9 @@ impl Ship {
     /// Gives the physics a ship of this model. One that is built again goes on with its pose, its
     /// velocity, its load and its controls; it stops turning, its legs come out anew and its
     /// engines start over.
-    fn take_off(&mut self, model: &ShipModel, physics: &mut Physics) {
+    ///
+    /// A ship that did not fly before waits until the first step has found its ground.
+    fn take_off(&mut self, model: &ShipModel, stood: bool, physics: &mut Physics) {
         let flown = physics.add_ship(model.physics.clone(), self.state.pose);
         if let Some(old) = self.flown.replace(flown) {
             let was = &self.state;
@@ -174,8 +179,9 @@ impl Ship {
             physics.load(flown, was.fuel_kg, was.cargo_kg);
             physics.remove_ship(old);
         }
-        self.parked = None;
-        let (mode, waits) = (self.state.mode, self.state.waits_for_ground);
+        self.unpark();
+        let mode = self.state.mode;
+        let waits = !stands_only(&model.physics) && (stood || self.state.waits_for_ground);
         physics.hold(flown, waits);
         self.take_state(physics);
         self.state.mode = mode;

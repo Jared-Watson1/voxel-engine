@@ -18,12 +18,15 @@ use crate::scene::world::STAGE_SHIP_GROUND;
 /// Ground is wanted this far around a ship's sphere and this far ahead on its way.
 const MARGIN_M: f64 = 4.0;
 const AHEAD_S: f64 = 3.0;
-/// At most this many patches with a surface are wanted at once.
-const MOST_PATCHES: usize = 64;
+/// At most this many patches with a surface are wanted at once around the ships and on their way.
+/// The patches in the ships' own spheres come on top, since a ship is held without them: a sphere
+/// of radius r reaches into at most `(2 r / chunk + 2)^3` chunks, so the number of ships bounds
+/// the memory.
+const MOST_AHEAD: usize = 64;
 /// At most this many places are looked at along the way of a fast ship.
 const MOST_LOOKS: f64 = 96.0;
-/// At most this many chunks are looked at for the first time in one look ahead, the soonest
-/// first; the next look goes on.
+/// At most this many chunks are looked at for the first time in one look ahead, the most urgent
+/// first; the next look goes on, so the ships' own spheres fill up whatever their number.
 const MOST_NEW: usize = 64;
 /// Steps between two looks ahead.
 const LOOK_EVERY_STEPS: u64 = 8;
@@ -55,6 +58,33 @@ impl Place {
         !self.asleep
             && self.centre_m.distance(other.centre_m)
                 < self.radius_m + other.radius_m + self.velocity_m_s.length() + 1.0
+    }
+}
+
+/// How soon a chunk is needed.
+#[derive(Debug, Clone, Copy)]
+struct Urgency {
+    /// Around a ship or on its way, not in its sphere.
+    ahead: bool,
+    when_s: f64,
+    /// From the ship, there and then, to the middle of the chunk.
+    distance_m: f64,
+}
+
+impl Urgency {
+    /// In the sphere of a ship now.
+    fn own(place: &Place) -> Self {
+        Self {
+            ahead: false,
+            when_s: if place.asleep { AHEAD_S } else { 0.0 },
+            distance_m: 0.0,
+        }
+    }
+
+    fn before(&self, other: &Self) -> std::cmp::Ordering {
+        (self.ahead.cmp(&other.ahead))
+            .then(self.when_s.total_cmp(&other.when_s))
+            .then(self.distance_m.total_cmp(&other.distance_m))
     }
 }
 
@@ -189,6 +219,13 @@ impl GroundPatches {
             .all(|key| self.patches.get(&key).is_some_and(|p| p.ready))
     }
 
+    /// Whether the ship's sphere is in a chunk that holds a surface.
+    #[cfg(test)]
+    pub fn reaches_surface(&self, place: &Place, terrain: &Terrain) -> bool {
+        keys_in(place.centre_m, place.radius_m, terrain.config.voxel_size_m)
+            .any(|key| self.patches.get(&key).is_some_and(|p| p.has_surface))
+    }
+
     /// Forgets everything, for another world.
     pub fn clear(&mut self, physics: &mut Physics) {
         for (key, patch) in std::mem::take(&mut self.patches) {
@@ -198,13 +235,23 @@ impl GroundPatches {
         self.edits_seen = 0;
     }
 
-    /// Wants the ground along the way of every ship, the soonest first and that of sleeping ships
-    /// last.
+    /// Wants the ground in the sphere of every ship, then as much of that around it and on its way
+    /// as the cap allows, by time and then by distance, that of sleeping ships last.
     fn look_ahead(&mut self, terrain: &Terrain, places: &[Option<Place>]) {
         let voxel_m = terrain.config.voxel_size_m;
-        let mut soonest: BTreeMap<ChunkKey, f64> = BTreeMap::new();
+        let extent_m = terrain.config.chunk_extent_m();
+        let mut urgent: BTreeMap<ChunkKey, Urgency> = BTreeMap::new();
+        let mut want = |key: ChunkKey, urgency: Urgency| {
+            let most = urgent.entry(key).or_insert(urgency);
+            if urgency.before(most).is_lt() {
+                *most = urgency;
+            }
+        };
         for place in places.iter().flatten().filter(|p| p.wanted) {
-            let half_chunk_m = 0.5 * terrain.config.chunk_extent_m();
+            for key in keys_in(place.centre_m, place.radius_m, voxel_m) {
+                want(key, Urgency::own(place));
+            }
+            let half_chunk_m = 0.5 * extent_m;
             let way_m = place.velocity_m_s.length() * AHEAD_S;
             let looks = (way_m / half_chunk_m).ceil().min(MOST_LOOKS);
             for look in 0..=looks as u32 {
@@ -212,25 +259,35 @@ impl GroundPatches {
                 let at = place.centre_m + place.velocity_m_s * ahead_s;
                 let when = if place.asleep { AHEAD_S } else { ahead_s };
                 for key in keys_in(at, place.radius_m + MARGIN_M, voxel_m) {
-                    let soon = soonest.entry(key).or_insert(when);
-                    *soon = soon.min(when);
+                    let middle = key.origin_m(voxel_m) + 0.5 * extent_m;
+                    let urgency = Urgency {
+                        ahead: true,
+                        when_s: when,
+                        distance_m: at.distance(middle),
+                    };
+                    want(key, urgency);
                 }
             }
         }
-        let mut wanted: Vec<(f64, ChunkKey)> = soonest.into_iter().map(|(k, s)| (s, k)).collect();
-        wanted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        let (mut surfaces, mut new) = (0, 0);
-        for (when_s, key) in wanted {
-            if surfaces == MOST_PATCHES || new == MOST_NEW {
+        let mut wanted: Vec<(ChunkKey, Urgency)> = urgent.into_iter().collect();
+        wanted.sort_by(|a, b| a.1.before(&b.1).then(a.0.cmp(&b.0)));
+        let (mut ahead, mut new) = (0, 0);
+        for (key, urgency) in wanted {
+            if ahead == MOST_AHEAD || new == MOST_NEW {
                 break;
             }
             if let Some(patch) = self.patches.get_mut(&key) {
                 patch.wanted = self.step;
             } else {
                 new += 1;
-                self.build(terrain, key, Priority::streaming((4.0 * when_s) as u64));
+                self.build(
+                    terrain,
+                    key,
+                    Priority::streaming((4.0 * urgency.when_s) as u64),
+                );
             }
-            surfaces += usize::from(self.patches.get(&key).is_some_and(|p| p.has_surface));
+            let has_surface = self.patches.get(&key).is_some_and(|p| p.has_surface);
+            ahead += usize::from(urgency.ahead && has_surface);
         }
     }
 
@@ -252,8 +309,9 @@ impl GroundPatches {
             },
         );
         if let (Some(old), Some(patch)) = (old, self.patches.get_mut(&key)) {
+            // Kept from now on for as long as any other, so that an edit reaches a ship whose
+            // ground was about to go.
             old.job.cancel();
-            patch.wanted = old.wanted;
             patch.ready |= old.ready;
         }
         if has_surface {

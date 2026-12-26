@@ -127,6 +127,11 @@ pub struct Ships {
     pub(super) main_ms: f64,
 }
 
+/// A thing without legs and engines, which nothing moves.
+pub(super) fn stands_only(physics: &ShipDesc) -> bool {
+    physics.legs.is_empty() && physics.thrusters.is_empty()
+}
+
 /// The state of a ship that no physics moves: legs out and on the ground, engines off, full tank.
 pub(crate) fn resting_state(pose: Pose, physics: Option<&ShipDesc>) -> ShipState {
     let fuel_kg = physics.map_or(0.0, |p| p.tank.capacity_kg);
@@ -326,7 +331,9 @@ impl Ships {
             }
             ship.state.pose = pose;
             ship.state.velocity_m_s = DVec3::ZERO;
-            ship.parked = None;
+            // The next step finds out whether its ground is there.
+            ship.state.waits_for_ground = !ship.only_stands();
+            ship.unpark();
             ship.before = pose;
             ship.moved = true;
         }
@@ -438,10 +445,13 @@ fn grown<T: Clone>(values: &mut Vec<T>, i: usize, fill: T) -> &mut T {
 impl Ship {
     /// A thing without legs and engines only stands where it was put, whatever is under it.
     pub(super) fn only_stands(&self) -> bool {
-        self.body.as_ref().is_none_or(|b| {
-            let physics = &b.model.physics;
-            physics.legs.is_empty() && physics.thrusters.is_empty()
-        })
+        (self.body.as_ref()).is_none_or(|b| stands_only(&b.model.physics))
+    }
+
+    /// Lets a parked ship go on from here.
+    pub(super) fn unpark(&mut self) {
+        self.parked = None;
+        self.disturbed = false;
     }
 
     /// Takes over what the physics made of the ship. Legs and engines that moved turn their pieces.
