@@ -233,6 +233,14 @@ class AssetTest(unittest.TestCase):
         idle = self.draw("const MINE = () => ({ ...BOX.build(), props: [] });")
         self.assertIn('groups["lean"] turns nothing', idle["notes"][0])
 
+    def test_a_shell_is_only_seen_and_may_be_larger_than_the_ships_lattice(self):
+        text = ("const MINE = (more = {}) => ({ ...BOX.build(), "
+                "props: [{ g: THINGS.crate(), s: 4, at: [5000, 5000, 5000], ...more }] });")
+        self.assertIn("cells", self.draw(text))
+        got = self.draw(text, "MINE({ shell: true })")
+        self.assertEqual(got["parts"][0]["solid"], False)
+        self.assertIn("cannot move", self.draw(text, "MINE({ shell: true, grp: 'door' })"))
+
     def test_a_file_beside_the_recipe_counts_as_a_drawing(self):
         self.new()
         folder = self.models / "box"

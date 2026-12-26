@@ -1,5 +1,6 @@
 //! The collision field of a ship: signed distances to the hull and its solid parts on the hull's
-//! lattice (D86). Doors, ramps and moving pieces are not in it; they are boxes of their own.
+//! lattice (D86). Doors, ramps and moving pieces are not in it; they are boxes of their own. Nor
+//! is a shell: its lattice would be far too large, and nobody walks there.
 
 use glam::DVec3;
 

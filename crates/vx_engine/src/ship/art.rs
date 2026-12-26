@@ -10,8 +10,9 @@ use super::build::ShipError;
 use super::model::{Paint, PaintKind, PartGrid};
 
 const MAGIC: &[u8] = b"VXMODEL\n";
-/// The one that is written. Format 1, without turned parts, is read too.
-const VERSION: u64 = 2;
+/// The one that is written. Format 1, without turned parts, and 2, without
+/// shells, are read too.
+const VERSION: u64 = 3;
 /// Cells of all grids together, a shared one counted for each part that has it, so that a broken
 /// file cannot ask for all memory.
 const MAX_CELLS: u64 = 256_000_000;
@@ -51,6 +52,8 @@ pub(crate) struct ArtPart {
     /// How its group lies: a turn about the hull's first corner, then a shift.
     pub turn: Option<(DQuat, DVec3)>,
     pub solid: bool,
+    /// See [`super::model::Part::shell`].
+    pub shell: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -113,7 +116,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Art, String> {
     for _ in 0..r.uint()? {
         let (name, group) = (r.text()?, r.text()?);
         let index = r.uint()? as usize;
-        let solid = r.uint()? != 0;
+        let flags = r.uint()?;
+        let (solid, shell) = (flags & 1 != 0, flags & 2 != 0);
         let grid = grids.get(index).ok_or(BROKEN)?;
         let voxel = r.positive()?;
         if !VOXEL_M.contains(&(voxel * voxel_m)) {
@@ -125,6 +129,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Art, String> {
             group,
             grid: grid.clone(),
             solid,
+            shell,
             voxel,
             at: r.point()?,
             turn: if version > 1 && r.uint()? != 0 {

@@ -74,6 +74,7 @@ fn part(name: &str, grid: PartGrid, at_m: DVec3, room: Option<u8>, solid: bool) 
         piece: 0,
         room,
         solid,
+        shell: false,
     }
 }
 

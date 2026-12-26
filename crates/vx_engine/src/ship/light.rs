@@ -3,16 +3,17 @@
 //!
 //! The light is solved on the hull's voxel faces and on the texels of the parts. A texel of the
 //! hull lies on a corner of voxel faces and takes the mean of those around it, so the light runs
-//! on over the edges of merged faces.
+//! on over the edges of merged faces. A shell is lit the same way, as a hull of its own that
+//! neither gives light to the ship's nor takes any from it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use glam::{DVec3, Vec3};
 use vx_core::ship_mesh::{ShipLightMap, rgb9e5};
 
 use super::build::in_blocks;
 use super::mesh::{FACES, Faces, Quad, axes, is_glass, looks_ahead};
-use super::model::{PaintKind, ShipModel};
+use super::model::{Hull, PaintKind, Part, ShipModel};
 use scene::{HULL, Hit, HullFace, RAYS, Scene, Sight, normal_of};
 
 mod scene;
@@ -84,6 +85,16 @@ pub(crate) fn bake(model: &ShipModel, faces: &Faces, threads: usize) -> ShipLigh
     profiling::scope!("ship light");
     let scene = Scene::new(model);
     let hull = HullLight::solve(&scene, threads);
+    let shells: BTreeMap<u32, (Scene, HullLight)> = (1..)
+        .zip(&model.parts)
+        .filter(|(_, part)| part.shell)
+        .map(|(grid, part)| {
+            let scene = Scene::new(&as_hull(part));
+            let light = HullLight::solve(&scene, threads);
+            (grid, (scene, light))
+        })
+        .collect();
+    let is_part = |quad: &Quad| quad.grid != 0 && !shells.contains_key(&quad.grid);
 
     // The texels of all faces in one row, each with the face it belongs to.
     let mut first_texel = Vec::with_capacity(faces.quads.len());
@@ -105,7 +116,7 @@ pub(crate) fn bake(model: &ShipModel, faces: &Faces, threads: usize) -> ShipLigh
     in_blocks(&mut on_parts, 256, threads, |first, block| {
         for (k, lit) in block.iter_mut().enumerate() {
             let (quad, texel) = place(first + k);
-            if quad.grid != 0 {
+            if is_part(quad) {
                 *lit = part_light(model, &scene, &hull, quad, texel);
             }
         }
@@ -118,7 +129,7 @@ pub(crate) fn bake(model: &ShipModel, faces: &Faces, threads: usize) -> ShipLigh
         let part = &model.parts[quad.grid as usize - 1];
         model.rest_of(part).is_turned()
     };
-    let openness = PartOpenness::new(on_faces.filter(|(quad, ..)| quad.grid != 0));
+    let openness = PartOpenness::new(on_faces.filter(|(quad, ..)| is_part(quad)));
     let mut texels = vec![Texel::default(); owner.len()];
     in_blocks(&mut texels, 1024, threads, |first, block| {
         for (k, out) in block.iter_mut().enumerate() {
@@ -126,6 +137,8 @@ pub(crate) fn bake(model: &ShipModel, faces: &Faces, threads: usize) -> ShipLigh
             let (quad, texel) = place(i);
             *out = if quad.grid == 0 {
                 scene.hull_texel(&hull.lit, quad, texel)
+            } else if let Some((scene, shell)) = shells.get(&quad.grid) {
+                scene.hull_texel(&shell.lit, quad, texel)
             } else {
                 let start = first_texel[owner[i] as usize];
                 let mut near = smooth_on_quad(&on_parts[start..], quad, texel);
@@ -151,6 +164,20 @@ pub(crate) fn bake(model: &ShipModel, faces: &Faces, threads: usize) -> ShipLigh
         map.openness[at] = texel.openness;
     }
     map
+}
+
+/// A shell as a ship without rooms, parts and lamps.
+fn as_hull(part: &Part) -> ShipModel {
+    ShipModel {
+        hull: Hull {
+            grid: part.grid.clone(),
+            voxel_m: part.voxel_m,
+            at_m: part.at_m,
+            room: vec![0; part.grid.cells.len()],
+            inside: vec![0; part.grid.cells.len()],
+        },
+        ..ShipModel::default()
+    }
 }
 
 impl Scene {

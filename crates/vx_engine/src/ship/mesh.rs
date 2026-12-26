@@ -123,6 +123,14 @@ impl Faces {
             let room = part.room.map_or(0, |r| r + 1);
             let cells = &part.grid.cells;
             let texels_per_voxel = part.voxel_m / hull.voxel_m;
+            let along = |c: u32| {
+                if part.shell {
+                    // Lit as the hull is, on its own lattice.
+                    c + 1
+                } else {
+                    texels_along(f64::from(c) * texels_per_voxel)
+                }
+            };
             merge(
                 i as u32 + 1,
                 &part.grid,
@@ -130,7 +138,7 @@ impl Faces {
                     shows(&part.grid, cells[voxel], front.map_or(0, |f| cells[f]))
                         .then_some((cells[voxel], room))
                 },
-                |cells| cells.map(|c| texels_along(f64::from(c) * texels_per_voxel)),
+                |cells| cells.map(along),
                 &mut quads,
             );
         }

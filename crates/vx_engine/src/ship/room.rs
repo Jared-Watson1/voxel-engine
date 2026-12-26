@@ -8,7 +8,7 @@ use super::site::EYE_M;
 /// Between the places tried.
 const STEP_M: f64 = 0.5;
 /// Air around the eye, and between it and a ceiling.
-const AIR_M: f64 = 0.3;
+const AIR_M: f64 = 0.25;
 
 /// Room of the hull's cell at `p`, `None` in a wall and outside.
 fn room_at(model: &ShipModel, p: DVec3) -> Option<usize> {
@@ -92,7 +92,11 @@ mod tests {
     #[test]
     fn the_eye_stands_in_the_room() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        for asset in ["assets/models/hauler", "assets/models/shuttle"] {
+        for asset in [
+            "assets/models/hauler",
+            "assets/models/shuttle",
+            "assets/models/mothership",
+        ] {
             let model = crate::ship::load(&root.join(asset)).unwrap();
             let built = crate::ship::build::build(&model, 4).unwrap();
             for (i, room) in model.rooms.iter().enumerate() {

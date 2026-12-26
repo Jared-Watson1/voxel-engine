@@ -85,6 +85,8 @@ pub(crate) struct Trial {
     pub id: ShipId,
     pub worst: Worst,
     pub ground: Box<dyn Ground>,
+    /// Height of the ship's floor over its origin.
+    pub floor_m: f64,
     /// Where the ship goes, by the time flown.
     pub path: Option<Path>,
     flown_s: f64,
@@ -187,6 +189,7 @@ impl Trial {
             view,
             id,
             ground: Box::new(Sphere),
+            floor_m: SILL_M,
             path: None,
             flown_s: 0.0,
             clock: FixedStep::new(STEP_S, MAX_STEPS_PER_FRAME),
@@ -274,7 +277,10 @@ impl Trial {
         assert!(feet.is_finite());
         let deck = self.ships.deck(self.id).unwrap();
         if deck.room_at(feet).is_some() {
-            assert!(feet.y > SILL_M + 0.4 - 2.0e-3, "under the floor: {feet}");
+            assert!(
+                feet.y > self.floor_m + 0.4 - 2.0e-3,
+                "under the floor: {feet}"
+            );
         }
         // On a slope the feet stand lower over the ground, measured along its normal.
         let height = self.ground.distance_m(self.view.player.feet().m);

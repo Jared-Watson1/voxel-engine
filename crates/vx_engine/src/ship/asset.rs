@@ -10,8 +10,8 @@ use super::art::{self, Art, ArtLamp, ArtPart};
 use super::build::ShipError;
 use super::doorway::{most, split};
 use super::model::{
-    Door, Drive, Hull, Lamp, Motion, Paint, PaintKind, Part, PartGrid, Piece, Ramp, Rest, Room,
-    Screen, Seat, ShipModel, Slot, Spot, SpotKind,
+    Dock, Door, Drive, Hull, Lamp, Motion, Paint, PaintKind, Part, PartGrid, Piece, Ramp, Rest,
+    Room, Screen, Seat, ShipModel, Slot, Spot, SpotKind,
 };
 use super::range;
 use super::sheet::{self, DriveSheet, Frame, MotionSheet, PhysicsSheet, Sheet, Span, SpotTarget};
@@ -183,7 +183,9 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
         cells: Vec::new(),
     };
     for (part, &piece) in art.parts.iter_mut().zip(&piece_of) {
-        let room = room_of(part, &art.hull, &room);
+        let room = (!part.shell)
+            .then(|| room_of(part, &art.hull, &room))
+            .flatten();
         parts.push(Part {
             name: part.name.clone(),
             grid: std::mem::replace(&mut part.grid, empty.clone()),
@@ -193,6 +195,7 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
             room,
             // What moves is met as the blocks of its piece.
             solid: part.solid && is_fixed(piece),
+            shell: part.shell,
         });
     }
     for s in &sheet.parts {
@@ -257,6 +260,7 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
         })
         .collect();
     let door_names: Vec<&str> = doors.iter().map(|d| d.name.as_str()).collect();
+    let docks = docks(&sheet, frame, &door_names, &mut names);
     let seat_names: Vec<&str> = seats.iter().map(|s| s.name.as_str()).collect();
     names.all_different("doors", &door_names);
     names.all_different("seats", &seat_names);
@@ -317,7 +321,7 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
         lamps,
         low_lamps,
         doors,
-        docks: Vec::new(),
+        docks,
         seats,
         spots,
         screens,
@@ -536,6 +540,28 @@ fn under(corners_m: &[DVec3; 4], pieces: &[Piece], parts: &[Part], sheet_pieces:
         }
     }
     best.0
+}
+
+fn docks(sheet: &Sheet, frame: Frame, doors: &[&str], names: &mut Names) -> Vec<Dock> {
+    let all: Vec<&str> = sheet.docks.iter().map(|d| d.name.as_str()).collect();
+    names.all_different("docks", &all);
+    let mut docks = Vec::with_capacity(all.len());
+    for d in &sheet.docks {
+        let user = format!("dock \"{}\"", d.name);
+        if d.outward.0.dot(d.up.0).abs() > 1e-6 {
+            names.wrong(
+                &d.name,
+                format!("{user}: up has to be at a right angle to outward"),
+            );
+        }
+        docks.push(Dock {
+            door: names.find("door", doors, &d.door, &user),
+            centre_m: d.centre.metres(frame),
+            outward: d.outward.0,
+            up: d.up.0,
+        });
+    }
+    docks
 }
 
 /// Centres of a grid's cells in ship space, in the order of its cells.

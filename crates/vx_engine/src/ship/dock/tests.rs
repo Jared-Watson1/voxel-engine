@@ -30,16 +30,21 @@ fn spawn_station(ships: &mut Ships, pose: Pose, door_outside: bool) -> ShipId {
     id
 }
 
-fn link(ship: ShipId, other: ShipId, at: Pose) -> Link {
-    Link {
-        ship,
-        dock: 0,
-        other,
-        other_dock: 0,
-        way: Way::Held,
-        leaves: false,
-        in_the_way: false,
-        at,
+impl Ships {
+    /// Puts `ship` to the first dock of `other` with its own first one, held there.
+    pub(crate) fn dock_now(&mut self, ship: ShipId, other: ShipId) {
+        let docked = self.docking_pose(ship, 0, other, 0).unwrap();
+        self.place(ship, docked);
+        self.links.push(Link {
+            ship,
+            dock: 0,
+            other,
+            other_dock: 0,
+            way: Way::Held,
+            leaves: false,
+            in_the_way: false,
+            at: compose(&inverse(&self.state(other).unwrap().pose), &docked),
+        });
     }
 }
 
@@ -54,10 +59,7 @@ impl Docked {
         let turned = DQuat::from_axis_angle(up, turn_rad) * pose.orientation;
         let at = Pose::body_fixed(pose.position_m + up * 50.0, turned);
         let station = spawn_station(&mut t.ships, at, door_outside);
-        let docked = t.ships.docking_pose(t.id, 0, station, 0).unwrap();
-        t.ships.place(t.id, docked);
-        let at = compose(&inverse(&at), &docked);
-        t.ships.links.push(link(t.id, station, at));
+        t.ships.dock_now(t.id, station);
         t.view.sit(&t.ships, t.id, 0);
         t.view.stand_up(&t.ships);
         t.steps(100, MoveInput::default());
@@ -116,7 +118,7 @@ fn docked_ships_face_each_other_with_one_up() {
 
 /// How the walker crosses.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Way2 {
+enum Pace {
     Walk,
     Sprint,
     Jump,
@@ -136,13 +138,13 @@ struct Seen {
     lowest_m: f64,
 }
 
-fn cross(d: &mut Docked, how: Way2, to_x: f64) -> Seen {
+fn cross(d: &mut Docked, how: Pace, to_x: f64) -> Seen {
     let mut seen = Seen {
         lowest_m: f64::INFINITY,
         ..Seen::default()
     };
     let out = (to_x - d.t.feet().x).signum();
-    let aside = if how == Way2::Slant { 0.12 } else { 0.0 };
+    let aside = if how == Pace::Slant { 0.12 } else { 0.0 };
     d.t.face(DVec3::new(out, 0.0, aside).normalize());
     d.t.steps(1, MoveInput::default());
     let look = d.camera();
@@ -155,8 +157,8 @@ fn cross(d: &mut Docked, how: Way2, to_x: f64) -> Seen {
         let before = d.t.view.aboard();
         d.t.step(MoveInput {
             forward: true,
-            boost: matches!(how, Way2::Sprint | Way2::Jump),
-            up: how == Way2::Jump && step % 100 < 50,
+            boost: matches!(how, Pace::Sprint | Pace::Jump),
+            up: how == Pace::Jump && step % 100 < 50,
             ..Default::default()
         });
         assert!(d.t.view.aboard().is_some(), "{how:?} at {}", d.t.feet());
@@ -176,7 +178,7 @@ fn cross(d: &mut Docked, how: Way2, to_x: f64) -> Seen {
         seen.turn_rad = seen.turn_rad.max(look.cross(d.camera()).length());
         let height = d.t.feet().y - FEET_Y;
         seen.lowest_m = seen.lowest_m.min(height);
-        if how != Way2::Jump {
+        if how != Pace::Jump {
             assert!(d.t.view.player.grounded, "{how:?} at {}", d.t.feet());
             seen.off_floor_m = seen.off_floor_m.max(height.abs());
         }
@@ -191,7 +193,7 @@ fn a_walker_crosses_and_comes_back() {
         d.doors(true);
         assert_eq!(d.shares(), [1.0; 2]);
         d.go_to_the_hatch();
-        for how in [Way2::Walk, Way2::Sprint, Way2::Jump, Way2::Slant] {
+        for how in [Pace::Walk, Pace::Sprint, Pace::Jump, Pace::Slant] {
             for (to_x, there) in [(STATION_ROOM_X + 0.7, d.station), (0.6, d.t.id)] {
                 let seen = cross(&mut d, how, to_x);
                 println!("{door_outside} {turn_rad} {how:?}: {seen:?}");
@@ -417,8 +419,8 @@ impl Flight {
     fn is_caught(&mut self, off_m: DVec3, turn: DQuat, velocity_m_s: DVec3) -> bool {
         let outer = self.rig.ships.state(self.station).unwrap().pose;
         let centre = self.rig.ships.dock_of(self.rig.id, 0).unwrap().centre_m;
-        let orientation = (outer.orientation * turn * outer.orientation.inverse())
-            * self.docked.orientation;
+        let orientation =
+            (outer.orientation * turn * outer.orientation.inverse()) * self.docked.orientation;
         let at = self.docked.point_out(centre) + outer.dir_out(off_m);
         let pose = Pose::body_fixed(at - orientation * centre, orientation);
         self.rig.launch(pose, outer.dir_out(velocity_m_s));
@@ -441,7 +443,11 @@ fn captured_softly() {
     let id = f.rig.id;
     let turn = |deg: f64| DQuat::from_axis_angle(DVec3::new(0.48, 0.6, 0.64), deg.to_radians());
     for (off_m, turned, velocity_m_s) in [
-        (DVec3::new(0.3, 0.2, -0.25), 1.8, DVec3::new(0.1, 0.0, -0.12)),
+        (
+            DVec3::new(0.3, 0.2, -0.25),
+            1.8,
+            DVec3::new(0.1, 0.0, -0.12),
+        ),
         (DVec3::new(0.45, 0.0, 0.0), -1.0, DVec3::NEG_X * 0.18),
         (DVec3::ZERO, 0.0, DVec3::ZERO),
     ] {
@@ -495,7 +501,10 @@ fn a_ship_too_far_too_fast_or_too_much_turned_flies_on() {
     f.engines(false);
     f.rig.steps(30);
     assert_eq!(f.rig.ships.docking(f.rig.id), None);
-    assert!(f.rig.state().velocity_m_s.length() > 1.0, "it does not fall");
+    assert!(
+        f.rig.state().velocity_m_s.length() > 1.0,
+        "it does not fall"
+    );
 }
 
 #[test]

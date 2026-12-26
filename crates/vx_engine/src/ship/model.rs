@@ -92,6 +92,9 @@ pub struct Part {
     pub room: Option<u8>,
     /// Blocks the walker and the light. Small things on a wall do not, and what moves cannot.
     pub solid: bool,
+    /// The outside of a ship much larger than its rooms, in voxels coarser than the hull's: lit on
+    /// its own lattice, and met by neither the walker nor the hull's light. Stands on piece 0.
+    pub shell: bool,
 }
 
 /// How a piece lies in the ship when it was not drawn along the axes, such as a tilted panel (D100).

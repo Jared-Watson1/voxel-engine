@@ -149,7 +149,8 @@ impl Deck {
     /// Whether a body with its feet at `feet_m` is in the doorway of `door` or on its ramp.
     pub fn in_the_way(door: &Door, state: &DoorState, feet_m: DVec3, up: DVec3) -> bool {
         let body = [0.0, 0.5, 1.0].map(|t| feet_m + up * (t * HEAD_ABOVE_FEET_M));
-        body.iter().any(|p| door.way.distance_m(*p) < BODY_RADIUS_M - AT_THE_DOOR_M)
+        body.iter()
+            .any(|p| door.way.distance_m(*p) < BODY_RADIUS_M - AT_THE_DOOR_M)
             || Slab::new(door, state).is_some_and(|r| r.room_distance_m(feet_m) <= 0.0)
     }
 

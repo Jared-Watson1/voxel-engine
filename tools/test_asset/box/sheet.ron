@@ -68,6 +68,12 @@
         ),
     ],
 
+    // Where another ship docks: the door that opens onto it, the middle of its sill on the outside,
+    // the way out and up. Docked ships have their centres in one place and look at each other.
+    docks: [
+        (name: "side", door: "side", centre: (vox: (4.5, 0, 3)), outward: "starboard", up: "up"),
+    ],
+
     // Where the eye is, where it looks (`down_deg: 12` starts the view that far lower, for a seat
     // with instruments; `view_deg: 66` is its vertical field of view, else that on foot), and where the feet stand after getting up.
     seats: [

@@ -140,7 +140,7 @@ fn axes(dock: &Dock) -> DQuat {
 }
 
 /// The pose in the space of a ship with the dock `other` of one that is docked there with `its`.
-fn docked_at(its: &Dock, other: &Dock) -> Pose {
+pub(super) fn docked_at(its: &Dock, other: &Dock) -> Pose {
     // Half a turn about the up: the docks face each other.
     let facing = DQuat::from_xyzw(0.0, 1.0, 0.0, 0.0);
     let turn = (axes(other) * facing * axes(its).inverse()).normalize();
@@ -394,8 +394,12 @@ impl Ships {
                 };
                 let Some(body) = &ship.body else { return false };
                 let (feet, up) = ship.walker_here(player);
-                let doorway = (body.model.doors.get(dock.door).zip(ship.doors.get(dock.door)))
-                    .is_some_and(|(door, state)| Deck::in_the_way(door, state, feet, up));
+                let doorway = (body
+                    .model
+                    .doors
+                    .get(dock.door)
+                    .zip(ship.doors.get(dock.door)))
+                .is_some_and(|(door, state)| Deck::in_the_way(door, state, feet, up));
                 // The collar belongs to the ship that stands.
                 let in_collar = || {
                     let room = collar(&body.deck, &dock);
@@ -417,22 +421,25 @@ impl Ships {
         model.docks.iter().enumerate().find_map(|(dock, its)| {
             standing().find_map(|other| {
                 let docks = &other.body.as_ref()?.model.docks;
-                docks.iter().enumerate().find_map(|(other_dock, its_other)| {
-                    if self.links.iter().any(|l| l.takes(other.id, other_dock)) {
-                        return None;
-                    }
-                    let caught = self.caught(ship, its, other, its_other);
-                    caught.is_near().then(|| Link {
-                        ship: ship.id,
-                        dock,
-                        other: other.id,
-                        other_dock,
-                        way: Way::In { caught, for_s: 0.0 },
-                        leaves: false,
-                        in_the_way: false,
-                        at: compose(&inverse(&other.state.pose), &state.pose),
+                docks
+                    .iter()
+                    .enumerate()
+                    .find_map(|(other_dock, its_other)| {
+                        if self.links.iter().any(|l| l.takes(other.id, other_dock)) {
+                            return None;
+                        }
+                        let caught = self.caught(ship, its, other, its_other);
+                        caught.is_near().then(|| Link {
+                            ship: ship.id,
+                            dock,
+                            other: other.id,
+                            other_dock,
+                            way: Way::In { caught, for_s: 0.0 },
+                            leaves: false,
+                            in_the_way: false,
+                            at: compose(&inverse(&other.state.pose), &state.pose),
+                        })
                     })
-                })
             })
         })
     }
@@ -519,10 +526,7 @@ impl Ships {
 impl Ship {
     pub(super) fn door_use(&self, links: &[Link], door: usize) -> DoorUse {
         let docks = self.body.iter().flat_map(|b| b.model.docks.iter());
-        let mut of_door = docks
-            .enumerate()
-            .filter(|(_, d)| d.door == door)
-            .peekable();
+        let mut of_door = docks.enumerate().filter(|(_, d)| d.door == door).peekable();
         if of_door.peek().is_none() {
             return DoorUse {
                 may_open: true,

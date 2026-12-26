@@ -48,6 +48,7 @@ fn part(name: &str, size: [u32; 3], rgb: [u8; 3], at_m: DVec3, piece: u16, solid
         piece,
         room,
         solid,
+        shell: false,
     }
 }
 

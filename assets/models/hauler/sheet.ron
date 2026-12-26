@@ -154,6 +154,11 @@
         ),
     ],
 
+    // On the skin at the door, where the main ship's collar ends.
+    docks: [
+        (name: "side", door: "side", centre: (vox: (20.5, 14, 42)), outward: "starboard", up: "up"),
+    ],
+
     // The eye and the lens of the cockpit's mockup, EYE in cockpit5.js; the look 1.5 degrees lower,
     // so that the last rows of the two screens are in the picture.
     seats: [
