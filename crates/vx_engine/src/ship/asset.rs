@@ -249,7 +249,7 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
         .map(|s| Seat {
             name: s.name.clone(),
             eye_m: s.eye.metres(frame),
-            facing: s.facing.0,
+            facing: tilted_down(s.facing.0, s.down_deg),
             stand_m: s.stand.metres(frame),
         })
         .collect();
@@ -712,6 +712,12 @@ fn still(hull: &Hull, parts: &[Part]) -> ShipDesc {
             hard_landing_m_s: 1.0,
         },
     }
+}
+
+/// `ahead` lowered by an angle; within 80 degrees, so that a heading is left.
+fn tilted_down(ahead: DVec3, down_deg: f64) -> DVec3 {
+    let down = down_deg.clamp(-80.0, 80.0).to_radians();
+    ahead * down.cos() + DVec3::NEG_Y * down.sin()
 }
 
 #[cfg(test)]

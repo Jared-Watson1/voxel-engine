@@ -119,7 +119,7 @@
 
     // The eye of the cockpit's mockup.
     seats: [
-        (name: "pilot", eye: (vox: (0.1, 24.2, 21.8)), facing: "ahead", stand: (vox: (8, 14, 24.5))),
+        (name: "pilot", eye: (vox: (0.1, 24.2, 21.8)), facing: "ahead", down_deg: 12, stand: (vox: (8, 14, 24.5))),
     ],
 
     // Their order is that of `spot` in vx_game's ships module.

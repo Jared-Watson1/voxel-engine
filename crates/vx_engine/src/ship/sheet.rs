@@ -362,6 +362,9 @@ pub(crate) struct SeatSheet {
     pub name: String,
     pub eye: Place,
     pub facing: Direction,
+    /// How far the view starts below that, for a seat with instruments.
+    #[serde(default)]
+    pub down_deg: f64,
     pub stand: Place,
 }
 

@@ -68,7 +68,8 @@
         ),
     ],
 
-    // Where the eye is, where it looks, and where the feet stand after getting up.
+    // Where the eye is, where it looks (`down_deg: 12` starts the view that far lower, for a seat
+    // with instruments), and where the feet stand after getting up.
     seats: [
         (name: "pilot", eye: (vox: (0, 3, 3)), facing: "ahead", stand: (vox: (0, 0, 4))),
     ],

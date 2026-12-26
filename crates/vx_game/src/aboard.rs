@@ -6,10 +6,10 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use anyhow::Context as _;
 use glam::DVec3;
-use vx_core::{CancelToken, Pose, Priority, WorldPos};
+use vx_core::{CancelToken, Priority, WorldPos};
 use vx_engine::ship::model::{Drive, SpotKind};
 use vx_engine::ship::physics::{Controls, ShipId, ShipState};
-use vx_engine::ship::site::{Bounds, Lens, Search, Viewer, on_its_legs};
+use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, on_its_legs};
 use vx_engine::ship::{Ships, level_pose, room};
 use vx_engine::{Ctx, PlayerMode, STAGE_GAME, geometry};
 
@@ -17,11 +17,11 @@ use crate::ships::instruments::{self, Aux, HeadingHold, HeatEase, Readings, mean
 use crate::ships::{drive, hauler_path, spot};
 
 /// How far from the start the hauler may stand.
-const REACH_M: f64 = 160.0;
+const REACH_M: f64 = 200.0;
 /// Between the places tried.
 const SPACING_M: f64 = 8.0;
-/// Its middle stays this far from the start, so that all of it is in the first view.
-const OFF_M: f64 = 32.0;
+/// The feet's centre over the ground.
+const FEET_M: f64 = 0.4;
 /// The pilot seat.
 const SEAT: usize = 0;
 
@@ -29,7 +29,7 @@ const SEAT: usize = 0;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Options {
     pub lamps_off: bool,
-    /// `outside` looks at the ship from the start, else the name of a room.
+    /// `outside` looks at the ship from before it, else the name of a room.
     pub aboard: Option<String>,
     pub sit: bool,
 }
@@ -62,8 +62,11 @@ impl Options {
 pub struct Hauler {
     options: Options,
     id: Option<ShipId>,
-    searching: Option<Receiver<Pose>>,
-    placed: bool,
+    searching: Option<Receiver<Site>>,
+    /// Where it stands, once it has a place.
+    site: Option<Site>,
+    /// The view that the options ask for is still to be set, once the ship is there.
+    to_look: bool,
     lamps: bool,
     pub controls: Controls,
     /// The ball turret, 0 drawn in.
@@ -82,7 +85,8 @@ impl Hauler {
             options,
             id: None,
             searching: None,
-            placed: false,
+            site: None,
+            to_look: true,
             controls: Controls::default(),
             turret: 0.0,
             heat: HeatEase::default(),
@@ -92,108 +96,121 @@ impl Hauler {
         }
     }
 
-    /// Where the hauler stands, once it has a place.
-    pub fn place_m(&self, ships: &Ships) -> Option<DVec3> {
-        let pose = ships.pose(self.id.filter(|_| self.placed)?)?;
-        Some(pose.position_m)
-    }
-
     /// The first world gets the hauler; a rebuilt one keeps it where it is.
     pub fn scene_ready(&mut self, ctx: &mut Ctx) {
+        let Some(scene) = ctx.scene.as_deref() else {
+            return;
+        };
         if self.id.is_some() || ctx.args.no_ships {
             return;
         }
-        let eye = ctx.view.camera.position.m;
-        let up = geometry::radial_up(eye);
-        // Out of sight until it is built and has its place.
-        let away = level_pose(eye + up * 2.0e3, up.any_orthonormal_vector());
-        let id = ctx
-            .ships
-            .spawn_asset(ctx.jobs, &hauler_path(&ctx.args.assets_dir), away);
+        let start = ctx.view.camera.position.m;
+        let up = geometry::radial_up(start);
+        // Out of sight until it has its place.
+        let away = level_pose(start + up * 2.0e3, up.any_orthonormal_vector());
+        let dir = hauler_path(&ctx.args.assets_dir);
+        let id = ctx.ships.spawn_asset(ctx.jobs, &dir, away);
         ctx.ships.set_lamps(id, self.lamps);
         ctx.ships.set_drive(id, drive::TURRET, self.turret);
         self.id = Some(id);
         ctx.shell.not_yet = true;
+
+        // The place is looked for while the ship is built, so that a player who starts beside it
+        // is there before the world has appeared.
+        let Some(flora) = scene.flora().map(Arc::clone) else {
+            return;
+        };
+        let sampler = Arc::clone(scene.sampler());
+        let sun = scene.sky().sun_direction();
+        let projection = ctx.view.camera.projection();
+        let half_height = f64::from(projection.fov_y_rad * 0.5).tan();
+        let lens = Lens {
+            half_width: half_height * f64::from(projection.aspect),
+            half_height,
+        };
+        let (tx, rx) = channel();
+        let job = move |_: &CancelToken| {
+            // The ship's own build reports an error of the files.
+            let Ok(model) = vx_engine::ship::load(&dir) else {
+                return;
+            };
+            let land = (&*sampler, &*flora);
+            let search = Search {
+                land: &land,
+                bounds: Bounds::of(&model),
+                sun,
+                lens,
+                reach_m: REACH_M,
+                spacing_m: SPACING_M,
+            };
+            let mut site = search.run(start);
+            site.pose = on_its_legs(&land, &model, site.pose);
+            tracing::info!(
+                "the hauler stands {:.0} m from the start: slope {:.1} degrees, {}",
+                site.middle_m.distance(start),
+                site.slope_deg,
+                if site.open { "open" } else { "trees near" }
+            );
+            // The game may have ended meanwhile.
+            let _ = tx.send(site);
+        };
+        ctx.jobs
+            .spawn(STAGE_GAME, Priority::streaming(0), CancelToken::new(), job);
+        self.searching = Some(rx);
     }
 
-    /// `true` in the frame in which the hauler gets its place.
-    pub fn update(&mut self, ctx: &mut Ctx, dt_s: f64) -> bool {
-        let Some(id) = self.id else { return false };
-        if self.placed || ctx.ships.error(id).is_some() {
+    /// The place of the hauler, in the frame in which it gets it.
+    pub fn update(&mut self, ctx: &mut Ctx, dt_s: f64) -> Option<DVec3> {
+        let id = self.id?;
+        if !self.to_look || ctx.ships.error(id).is_some() {
             // From the frame after the one that moved the view, which has asked for its chunks.
             ctx.shell.not_yet = false;
         }
-        let placed = !self.placed && self.find_a_place(ctx, id);
+        let placed = self.find_a_place(ctx, id);
+        if self.to_look
+            && let Some(site) = self.site
+            && ctx.ships.ready(id)
+        {
+            self.to_look = false;
+            self.look(ctx, id, &site);
+        }
         self.show_state(ctx, id, dt_s);
         placed
     }
 
-    /// Looks for a place near the start in a job, once the ship is built, and moves it there.
-    fn find_a_place(&mut self, ctx: &mut Ctx, id: ShipId) -> bool {
-        let (Some(scene), Some(model)) = (ctx.scene.as_deref(), ctx.ships.model(id)) else {
-            return false;
-        };
-        let Some(searching) = &self.searching else {
-            let Some(flora) = scene.flora().map(Arc::clone) else {
-                return false;
-            };
-            let sampler = Arc::clone(scene.sampler());
-            let model = model.clone();
-            let projection = ctx.view.camera.projection();
-            let half_height = f64::from(projection.fov_y_rad * 0.5).tan();
-            let lens = Lens {
-                half_width: half_height * f64::from(projection.aspect),
-                half_height,
-            };
-            let (start, ahead) = (ctx.view.camera.position.m, ctx.view.camera.forward());
-            let (tx, rx) = channel();
-            let job = move |_: &CancelToken| {
-                let land = (&*sampler, &*flora);
-                let search = Search {
-                    land: &land,
-                    bounds: Bounds::of(&model),
-                    viewer: Viewer::AtStart {
-                        ahead,
-                        off_m: OFF_M,
-                    },
-                    lens,
-                    reach_m: REACH_M,
-                    spacing_m: SPACING_M,
-                };
-                let site = search.run(start);
-                tracing::info!(
-                    "the hauler stands {:.0} m from the start: slope {:.1} degrees, {}",
-                    site.middle_m.distance(site.stand_m),
-                    site.slope_deg,
-                    if site.open { "open" } else { "not open" }
-                );
-                // The game may have ended meanwhile.
-                let _ = tx.send(on_its_legs(&land, &model, site.pose));
-            };
-            ctx.jobs
-                .spawn(STAGE_GAME, Priority::streaming(0), CancelToken::new(), job);
-            self.searching = Some(rx);
-            return false;
-        };
-        let pose = match searching.try_recv() {
-            Ok(pose) => pose,
-            Err(TryRecvError::Empty) => return false,
+    /// Moves the hauler to the place the search has found.
+    fn find_a_place(&mut self, ctx: &mut Ctx, id: ShipId) -> Option<DVec3> {
+        let site = match self.searching.as_ref()?.try_recv() {
+            Ok(site) => site,
+            Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => {
                 tracing::error!("the search for a place for the hauler failed");
                 self.searching = None;
-                self.placed = true;
-                return false;
+                self.to_look = false;
+                return None;
             }
         };
         self.searching = None;
-        self.placed = true;
-        ctx.ships.place(id, pose);
-        self.look(ctx, id, pose);
-        true
+        self.site = Some(site);
+        ctx.ships.place(id, site.pose);
+        // The start of the world config is the hauler's; one from the command line is the
+        // player's own, and measurements start where they always did.
+        let args = ctx.args;
+        let own = args.latitude_deg.is_some()
+            || args.longitude_deg.is_some()
+            || args.altitude_km.is_some()
+            || ctx.shell.automated;
+        if !own || self.options.aboard.as_deref() == Some("outside") {
+            let up = geometry::radial_up(site.stand_m);
+            let feet = WorldPos::body_fixed(site.stand_m + up * FEET_M);
+            ctx.view
+                .place(feet, site.middle_m - site.stand_m - up * EYE_M);
+        }
+        Some(site.middle_m)
     }
 
-    /// The view that `--aboard` and `--sit` ask for.
-    fn look(&self, ctx: &mut Ctx, id: ShipId, pose: Pose) {
+    /// The view into the ship that `--aboard` and `--sit` ask for.
+    fn look(&self, ctx: &mut Ctx, id: ShipId, site: &Site) {
         if self.options.sit {
             ctx.view.sit(ctx.ships, id, SEAT);
             return;
@@ -202,10 +219,9 @@ impl Hauler {
             return;
         };
         if name == "outside" {
-            let middle = pose.point_out(0.5 * (Bounds::of(model).low + Bounds::of(model).high));
-            ctx.view.face(middle - ctx.view.camera.position.m);
             return;
         }
+        let pose = site.pose;
         let air = |p: DVec3| ctx.ships.distance_m(pose.point_out(p));
         let index = model.rooms.iter().position(|r| r.name == *name);
         match index.and_then(|room| room::view(model, room, air)) {

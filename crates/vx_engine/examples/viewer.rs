@@ -10,7 +10,7 @@ use glam::DVec3;
 use vx_core::{CancelToken, Priority, WorldPos};
 use vx_engine::ship::model::{Drive, SpotKind};
 use vx_engine::ship::physics::ShipId;
-use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, Viewer as SeenFrom, on_its_legs};
+use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, on_its_legs};
 use vx_engine::ship::{Ships, level_pose, room};
 use vx_engine::{
     Ctx, EngineArgs, Game, Handled, InputEvent, PlayerMode, STAGE_GAME, SceneDesc, geometry,
@@ -339,7 +339,7 @@ impl Viewer {
                 let search = Search {
                     land: &land,
                     bounds: Bounds::of(&model),
-                    viewer: SeenFrom::InSun(sun),
+                    sun,
                     lens,
                     reach_m: 2_500.0,
                     spacing_m: 20.0,

@@ -15,12 +15,11 @@ const FLAT_DEG: f64 = 3.0;
 const GOOD_ENOUGH: usize = 6;
 /// Tree cover, 0 to 1, that still counts as open.
 const OPEN: f64 = 0.02;
-/// Trees around a place or a hidden view weigh as much as this much more slope.
+/// A hidden view weighs as much as this much more slope, and so do trees that cover [`WOODED`].
 const HIDDEN_DEG: f64 = 4.0;
+const WOODED: f64 = 0.15;
 /// The view comes from this far beside the sun, so that faces differ.
 const BESIDE_SUN_RAD: f64 = 0.6;
-/// Cosine of how far beside the view at the start a ship may stand.
-const IN_VIEW_COS: f64 = 0.6;
 /// Eye height over the ground.
 pub const EYE_M: f64 = 1.7;
 /// Share of the picture the asset may fill.
@@ -137,29 +136,23 @@ pub struct Site {
     pub fall_m: f64,
     /// Neither water nor trees around it, and nothing in the way of the view.
     pub open: bool,
+    /// What is not open about it, as degrees of slope.
+    hidden_deg: f64,
 }
 
 impl Site {
     /// What is wrong with it, as degrees of slope.
     fn fault_deg(&self) -> f64 {
-        self.slope_deg.max(FLAT_DEG) + if self.open { 0.0 } else { HIDDEN_DEG }
+        self.slope_deg.max(FLAT_DEG) + self.hidden_deg
     }
-}
-
-/// Who looks at the ship.
-#[derive(Debug, Clone, Copy)]
-pub enum Viewer {
-    /// Somebody who is put where the sun is behind them; the direction to it at the start.
-    InSun(DVec3),
-    /// Somebody at the start, who looks along `ahead` and is at least `off_m` away.
-    AtStart { ahead: DVec3, off_m: f64 },
 }
 
 /// The search for a place for one ship.
 pub struct Search<'a, L> {
     pub land: &'a L,
     pub bounds: Bounds,
-    pub viewer: Viewer,
+    /// To the sun at the start: it shines on the side that is seen.
+    pub sun: DVec3,
     pub lens: Lens,
     /// How far from the start it looks.
     pub reach_m: f64,
@@ -251,12 +244,6 @@ impl<L: Land> Search<'_, L> {
     /// The asset at `dir`; `None` in water, or where it is too steep to matter: over
     /// [`FLAT_DEG`] and over `least_deg`, the best fallback until now, is not looked at closely.
     fn at(&self, start: DVec3, dir: DVec3, least_deg: f64) -> Option<Site> {
-        if let Viewer::AtStart { ahead, off_m } = self.viewer {
-            let way = (dir - start) * self.land.radius_m();
-            if way.length() < off_m || way.dot(ahead) < way.length() * IN_VIEW_COS {
-                return None;
-            }
-        }
         if self.land.wet(dir) || self.grade_deg(dir) > 1.5 * least_deg.max(FLAT_DEG) {
             return None;
         }
@@ -265,16 +252,18 @@ impl<L: Land> Search<'_, L> {
             return None;
         }
         // The other side of the sun does as well, when something is in the way.
-        let turns: &[f64] = match self.viewer {
-            Viewer::InSun(_) => &[0.0, -2.0 * BESIDE_SUN_RAD, 0.5, -2.0 * BESIDE_SUN_RAD - 0.5],
-            Viewer::AtStart { .. } => &[0.0],
-        };
-        turns
-            .iter()
-            .map(|turn| self.stand(start, dir, *turn).0)
-            .find(|site| self.clear(site))
-            .map(|site| Site { open: true, ..site })
-            .or(Some(site))
+        [0.0, -2.0 * BESIDE_SUN_RAD, 0.5, -2.0 * BESIDE_SUN_RAD - 0.5]
+            .into_iter()
+            .map(|turn| self.stand(start, dir, turn).0)
+            .map(|site| {
+                let hidden_deg = self.hidden_deg(&site);
+                Site {
+                    open: hidden_deg == 0.0,
+                    hidden_deg,
+                    ..site
+                }
+            })
+            .min_by(|a, b| a.hidden_deg.total_cmp(&b.hidden_deg))
     }
 
     /// The slope across the middle of the asset, a cheap first look. A slope between the two
@@ -299,20 +288,12 @@ impl<L: Land> Search<'_, L> {
     /// The asset on the ground at `dir`, seen from beside the sun, `turn_rad` further round; and
     /// whether a part of it stands in water.
     fn stand(&self, start: DVec3, dir: DVec3, turn_rad: f64) -> (Site, bool) {
+        // The sun's bearing at the start holds here too: the clock is set to the same hour.
+        let (east, north) = tangent_axes(start);
+        let (x, y) = (self.sun.dot(east), self.sun.dot(north));
         let (east, north) = tangent_axes(dir);
-        let from = match self.viewer {
-            Viewer::InSun(sun) => {
-                // The sun's bearing at the start holds here too: the clock is set to the same hour.
-                let (east_there, north_there) = tangent_axes(start);
-                let (x, y) = (sun.dot(east_there), sun.dot(north_there));
-                let to_sun = (east * x + north * y).normalize_or(east);
-                DQuat::from_axis_angle(dir, BESIDE_SUN_RAD + turn_rad) * to_sun
-            }
-            Viewer::AtStart { .. } => {
-                let back = start - dir;
-                (back - dir * back.dot(dir)).normalize_or(east)
-            }
-        };
+        let to_sun = (east * x + north * y).normalize_or(east);
+        let from = DQuat::from_axis_angle(dir, BESIDE_SUN_RAD + turn_rad) * to_sun;
         // Seen from ahead and starboard, a little more from the side.
         let bow = DQuat::from_axis_angle(dir, 0.9) * from;
 
@@ -360,27 +341,24 @@ impl<L: Land> Search<'_, L> {
             let ground = self.ground(middle_m + from * away);
             ground + radial_up(ground) * EYE_M
         };
-        let at_start = matches!(self.viewer, Viewer::AtStart { .. });
-        while !at_start && away < 400.0 && !self.lens.holds(eye(away), middle_m, &corners) {
+        while away < 400.0 && !self.lens.holds(eye(away), middle_m, &corners) {
             away += 1.0;
         }
         let site = Site {
             pose,
-            stand_m: if at_start {
-                self.ground(start)
-            } else {
-                self.ground(middle_m + from * away)
-            },
+            stand_m: self.ground(middle_m + from * away),
             middle_m,
             slope_deg: rise.atan().to_degrees(),
             fall_m: highest - lowest,
             open: false,
+            hidden_deg: HIDDEN_DEG,
         };
         (site, wet)
     }
 
-    /// Whether the site is open, and the ground between it and the eye low and dry.
-    fn clear(&self, site: &Site) -> bool {
+    /// What trees around the site, and high or wet ground between it and the eye, are worth in
+    /// degrees of slope; 0 in the open.
+    fn hidden_deg(&self, site: &Site) -> f64 {
         let eye = site.stand_m + radial_up(site.stand_m) * EYE_M;
         let foot = self.ground(site.middle_m);
         let between = (0..=8).map(|i| foot.lerp(site.stand_m, f64::from(i) / 8.0));
@@ -391,22 +369,19 @@ impl<L: Land> Search<'_, L> {
             let line = eye.lerp(foot + dir * 0.5, share);
             self.land.wet(dir) || self.ground(p).length() > line.length() + 0.3
         });
-        if in_the_way {
-            return false;
-        }
         let (east, north) = tangent_axes(radial_up(foot));
-        let round_m = match self.viewer {
-            Viewer::InSun(_) => (foot - site.stand_m).length(),
-            Viewer::AtStart { .. } => 0.5 * (self.bounds.high - self.bounds.low).length() + 5.0,
-        };
+        let round_m = (foot - site.stand_m).length();
         let round = (0..8).map(|i| {
             let a = f64::from(i) * std::f64::consts::FRAC_PI_4;
             foot + (east * a.cos() + north * a.sin()) * round_m
         });
-        between
+        let covers = between
             .step_by(2)
             .chain(round)
-            .all(|p| self.land.cover(radial_up(p)) <= OPEN)
+            .map(|p| self.land.cover(radial_up(p)))
+            .map(|cover| if cover <= OPEN { 0.0 } else { cover });
+        let trees = covers.clone().sum::<f64>() / covers.count() as f64;
+        HIDDEN_DEG * (trees / WOODED + if in_the_way { 1.0 } else { 0.0 })
     }
 }
 
@@ -463,7 +438,7 @@ mod tests {
         Search {
             land,
             bounds: OUTPOST,
-            viewer: Viewer::InSun((east + north * 0.2 + start() * 0.4).normalize()),
+            sun: (east + north * 0.2 + start() * 0.4).normalize(),
             lens: LENS,
             reach_m: 2_500.0,
             spacing_m: 20.0,
@@ -511,36 +486,6 @@ mod tests {
         assert!((3.0..6.0).contains(&site.slope_deg), "{site:?}");
         assert!(site.open);
         assert!(site.pose.position_m.is_finite());
-    }
-
-    #[test]
-    fn a_ship_for_somebody_at_the_start_stands_before_them() {
-        let land = Coast {
-            flat_from_m: 200.0,
-            rise: 0.02,
-            lake_m: 0.0,
-        };
-        let (_, north) = tangent_axes(start());
-        let site = Search {
-            land: &land,
-            bounds: OUTPOST,
-            viewer: Viewer::AtStart {
-                ahead: north,
-                off_m: 90.0,
-            },
-            lens: LENS,
-            reach_m: 300.0,
-            spacing_m: 10.0,
-        }
-        .run(start() * R);
-        assert!(site.open, "{site:?}");
-        assert!((radial_up(site.stand_m) - start()).length() < 1.0e-9);
-        let way = site.middle_m - site.stand_m;
-        assert!((90.0 - 20.0..300.0).contains(&way.length()), "{way}");
-        assert!(way.normalize().dot(north) > 0.5);
-        // Its bow and its starboard side are towards the start.
-        let seen = site.pose.dir_in(-way);
-        assert!(seen.x > 0.0 && seen.z < 0.0, "{seen}");
     }
 
     #[test]
@@ -598,7 +543,7 @@ mod tests {
                 let search = Search {
                     land: &land,
                     bounds,
-                    viewer: Viewer::InSun((east + dir * 0.5).normalize()),
+                    sun: (east + dir * 0.5).normalize(),
                     lens: LENS,
                     reach_m: 2_500.0,
                     spacing_m: 20.0,

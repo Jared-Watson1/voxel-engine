@@ -194,9 +194,7 @@ impl Game for VoxelGame {
     /// Sighted and found landmarks (D70): found ones become named waypoints. An automated run
     /// starts once the world has settled, so a notice is still showing at its screenshot.
     fn update(&mut self, ctx: &mut Ctx, dt_s: f64) {
-        if self.hauler.update(ctx, dt_s)
-            && let Some(place) = self.hauler.place_m(ctx.ships)
-        {
+        if let Some(place) = self.hauler.update(ctx, dt_s) {
             self.waypoints.add("Hauler", WorldPos::body_fixed(place));
         }
         if ctx.shell.automated && !ctx.shell.settled {

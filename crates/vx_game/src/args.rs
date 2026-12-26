@@ -83,7 +83,7 @@ OPTIONS:
                             share of the G-buffer and shadow passes)
     --no-ships              play without the ships (the A/B that measures their share)
     --aboard <room>         start in a room of the hauler: cockpit, crew, passage, hold or engine;
-                            outside looks at it from the start
+                            outside looks at it from before it
     --sit                   start in the pilot seat
     --ship-lamps <on|off>   the lamps in the hauler's rooms at the start (default on)
     --no-surface-map        draw the far terrain without the planet surface map (neither loaded
