@@ -426,7 +426,9 @@ impl Script {
         // hard as the way left asks for, and in a turn because slower it is tighter.
         let nose = state.pose.dir_out(DVec3::NEG_Z);
         let speed = state.velocity_m_s.dot(nose);
-        let mut wanted = if stop && over {
+        // Near the place it stops, turns and goes on: a curve would lead round it for ever.
+        let turns_first = away_m < 200.0 && turn.abs() > 15.0;
+        let mut wanted = if stop && (over || turns_first) {
             0.0
         } else if turn.abs() > 40.0 {
             20.0

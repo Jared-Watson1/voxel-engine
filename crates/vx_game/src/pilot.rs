@@ -114,10 +114,6 @@ impl Default for Pilot {
     }
 }
 
-fn axis(plus: bool, minus: bool) -> f64 {
-    f64::from(i8::from(plus) - i8::from(minus))
-}
-
 fn down(seen: &Seen) -> bool {
     seen.on_ground || seen.afloat
 }
@@ -235,13 +231,11 @@ impl Pilot {
             ..Controls::default()
         };
         if seen.seated {
-            controls.up = axis(keys.up, keys.down);
-            controls.turn = axis(keys.right, keys.left);
+            let axes = keys.axes();
+            controls.up = axes.up;
+            controls.turn = axes.starboard;
             controls.boost = keys.boost;
-            let (ahead, side) = (
-                axis(keys.forward, keys.back),
-                axis(keys.arrow_right, keys.arrow_left),
-            );
+            let (ahead, side) = (axes.ahead, axes.drift);
             if self.computer {
                 controls.ahead = ahead;
                 controls.starboard = side;

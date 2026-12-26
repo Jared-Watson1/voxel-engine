@@ -10,7 +10,7 @@ use vx_core::{CancelToken, Priority, WorldPos};
 use vx_engine::ship::model::{Drive, ShipModel, SpotKind};
 use vx_engine::ship::physics::{Controls, FlightMode, ShipId, ShipState};
 use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, on_its_legs};
-use vx_engine::ship::{Ships, level_pose, room};
+use vx_engine::ship::{Aim, Ships, level_pose, room};
 use vx_engine::{Ctx, PlayerMode, STAGE_GAME, geometry};
 use winit::keyboard::KeyCode;
 
@@ -267,7 +267,7 @@ impl Hauler {
         ) else {
             return;
         };
-        let under = state.centre_of_mass_m.with_y(soles_y(model));
+        let under = state.centre_of_mass_m.with_y(model.soles_y_m());
         let up = geometry::radial_up(state.pose.position_m);
         let seen = Seen {
             seated: ctx.view.seat().is_some_and(|(ship, _)| ship == id),
@@ -410,32 +410,20 @@ impl Hauler {
 
     /// E: uses what the player looks at, or gets up from the seat.
     pub fn use_aimed(&mut self, ctx: &mut Ctx) {
-        let Some(aim) = ctx.ships.aim(ctx.view) else {
-            ctx.view.stand_up(ctx.ships);
-            return;
-        };
-        match aim.what {
-            SpotKind::Door(door) => {
-                let open = !is_open(ctx.ships, aim.ship, door);
-                if !(open && self.door_refused().is_some()) {
-                    ctx.ships.set_door(aim.ship, door, open);
-                }
-            }
-            SpotKind::Seat(seat) => ctx.view.sit(ctx.ships, aim.ship, seat),
-            SpotKind::Game(spot::LAMPS) => self.switch_lamps(ctx, aim.ship),
-            SpotKind::Game(_) => {}
+        // Shutting it is always right.
+        let open = self.id.is_some_and(|id| is_open(ctx.ships, id, 0));
+        let door_moves = open || self.door_refused().is_none();
+        let allow = |aim: &Aim| door_moves || !matches!(aim.what, SpotKind::Door(_));
+        let aim = ctx.ships.use_aimed(ctx.view, allow);
+        if let Some(Aim {
+            ship,
+            what: SpotKind::Game(spot::LAMPS),
+            ..
+        }) = aim
+        {
+            self.switch_lamps(ctx, ship);
         }
     }
-}
-
-/// Height of the soles in ship space, with the legs out and no load.
-fn soles_y(model: &ShipModel) -> f64 {
-    let legs = &model.physics.legs;
-    let lowest = legs
-        .iter()
-        .map(|leg| leg.hip_m.y - leg.length_m)
-        .reduce(f64::min);
-    lowest.unwrap_or(0.0)
 }
 
 /// Puts a ship that lies on its side back on its legs, over the same place and a little above the
