@@ -834,7 +834,7 @@ impl Physics {
         let flight = ship.state.velocity_m_s.normalize_or(up);
         Some(Inside {
             limits: place.limits(flight, up),
-            sink_m_s: place.sink(),
+            sink_m_s: place.sink_after(0.0),
             down_m_s2: place.accel(-up),
             air_m_s2: crate::fast::air(&senses).0.length(),
             thrust_m_s2: senses.thrust_n() / senses.weight.mass_kg,

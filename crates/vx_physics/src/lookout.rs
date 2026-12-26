@@ -58,6 +58,30 @@ impl Senses<'_> {
             .sum()
     }
 
+    /// What of it pushes along the ship's up without turning the ship: the stronger side gives no
+    /// more than the weaker one holds against.
+    pub fn balanced_n(&self) -> f64 {
+        let mains = || (self.desc.thrusters.iter().zip(self.limits)).filter(|(t, _)| t.main);
+        let lost_n = |lever: &dyn Fn(DVec3) -> f64| {
+            // Force and torque of those on either side of the centre of mass.
+            let mut sides = [(0.0, 0.0); 2];
+            for (t, limit) in mains() {
+                let arm = lever(t.position_m - self.weight.centre_m);
+                let side = &mut sides[usize::from(arm > 0.0)];
+                side.0 += t.max_n * limit;
+                side.1 += t.max_n * limit * arm.abs();
+            }
+            let [a, b] = sides;
+            let (weak, strong) = if a.1 < b.1 { (a, b) } else { (b, a) };
+            if strong.1 > 0.0 {
+                strong.0 * (1.0 - weak.1 / strong.1)
+            } else {
+                0.0
+            }
+        };
+        self.thrust_n() - lost_n(&|m| m.x).max(lost_n(&|m| m.z))
+    }
+
     /// Which way is up, and the weight of a kilogram along it. Round a planet up is away from its
     /// middle: gravity as a flying ship feels it leans with the speed and ends in an orbit. `None`
     /// where nothing pulls.

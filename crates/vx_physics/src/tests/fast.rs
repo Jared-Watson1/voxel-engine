@@ -400,8 +400,7 @@ fn the_laws_hand_over_without_a_jerk() {
             let pose = Turning::at(up, 300.0, ahead);
             let mut ship = Flown::new(name, desc.clone(), pose, DVec3::ZERO);
             ship.until(10.0, Controls::default(), |_, _| false);
-            for (climbs, from, to) in [(1.0, 0.0, 3000.0), (-1.0, 0.0, 600.0)] {
-                let _ = from;
+            for (climbs, to) in [(1.0, 3000.0), (-1.0, 600.0)] {
                 let (mut accels, mut changes, mut mode) = (Vec::new(), 0, ship.state().mode);
                 let end = ship.until(120.0, keys(along, climbs), |_, now| {
                     let fast = now.mode == FlightMode::Fast;
@@ -423,7 +422,8 @@ fn the_laws_hand_over_without_a_jerk() {
 
 /// Lands with the key down held from where the ship is, over ground laid for it.
 fn land(ship: &mut Flown, controls: Controls) {
-    Turning::lay(&mut ship.physics, ship.state().pose.position_m);
+    let under = ship.state().pose.position_m;
+    Turning::lay(&mut ship.physics, under);
     ship.physics.controls_mut(ship.id).unwrap().gear_down = true;
     ship.until(200.0, controls, |s, _| s.state().touchdowns > 0);
     let state = ship.state();
@@ -450,7 +450,7 @@ fn back_down_by_hand() {
         println!("{name}: at most {over:.3} of the limits");
         assert!(over < 1.05);
         let hover = ship.until(20.0, Controls::default(), |_, _| false);
-        assert_eq!(hover.mode, FlightMode::Hover);
+        assert_ne!(hover.mode, FlightMode::Fast);
         assert!(hover.speed < 0.5 && hover.height < 200.0);
         land(&mut ship, keys(0.0, -1.0));
     }

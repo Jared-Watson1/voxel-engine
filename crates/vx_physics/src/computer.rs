@@ -369,6 +369,8 @@ impl Flight {
             fast.accel_m_s2.dot(view.bow),
         );
         self.climb.accel.x = fast.accel_m_s2.dot(view.up);
+        // A key back that is held through brakes and does not fly the ship back.
+        self.braking = true;
     }
 
     /// The acceleration that the calm law asks for now, without gravity.
@@ -504,7 +506,7 @@ impl Flight {
         // The height at which the sink of now has ended.
         let height = (view.clear_m + self.climb.speed.x.min(0.0) * 0.6).max(0.0);
         let sink = (SINK_PER_M * height)
-            .min((2.0 * SINK_BRAKE_M_S2 * height).sqrt())
+            .min((2.0 * SINK_BRAKE_M_S2 * height).sqrt().max(climbs.least_sink(height)))
             .clamp(LEAST_SINK_M_S, climbs.sink_at(handling, height).max(LEAST_SINK_M_S));
         let mut goal = if up != 0.0 {
             self.rise_m = self.rise_m.filter(|r| up > 0.0 && *r > 0.0);
@@ -742,6 +744,15 @@ impl Climbs {
             climbs.jerk_m_s3 *= climbs.accel_m_s2 / CLIMB_ACCEL_M_S2;
         }
         climbs
+    }
+
+    /// Above [`RISES_FROM_M`] the limits that rise look after the way the ship needs to brake.
+    fn least_sink(&self, height_m: f64) -> f64 {
+        if self.top_accel_m_s2 > CLIMB_ACCEL_M_S2 && height_m > RISES_FROM_M {
+            f64::INFINITY
+        } else {
+            0.0
+        }
     }
 
     /// Greatest sink at a height, from which the ship slows down in time for the limits further
