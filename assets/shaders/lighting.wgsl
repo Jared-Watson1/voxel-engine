@@ -197,9 +197,45 @@ struct Side {
     inside: bool,
 };
 
-// Distance from the camera within which the air before a face inside a ship counts less than that
-// outside: all of it may lie in the dark room the camera stands in.
-const ROOM_AIR_M: f32 = 40.0;
+// How a face inside a ship is seen. From outside, the water ends where the ray enters the rooms;
+// the air counts over the whole way, whose part in the rooms is short. From within a room neither
+// is in front of it.
+struct RoomSight {
+    // Share of the camera that is in a room of the same ship.
+    aboard: f32,
+    // Distance along the ray at which it enters the rooms.
+    entry: f32,
+};
+
+// Metres a face may lie outside the box about its ship's rooms: a door slides that far.
+const ROOM_MARGIN_M: f32 = 1.0;
+
+// The sight along unit `dir` of an inside face at camera relative `pos`, `distance` metres away. A
+// face of none of the ships is seen as one outside is.
+fn room_sight(pos: vec3<f32>, dir: vec3<f32>, distance: f32) -> RoomSight {
+    var out: RoomSight;
+    out.aboard = 0.0;
+    out.entry = distance;
+    let count = min(u32(ship_shadow.aboard.x), 8u);
+    for (var i = 0u; i < count; i++) {
+        let box = ship_shadow.rooms[i];
+        let scale = vec3<f32>(length(box.row0.xyz), length(box.row1.xyz), length(box.row2.xyz));
+        let camera = vec3<f32>(box.row0.w, box.row1.w, box.row2.w);
+        let at = vec3<f32>(dot(box.row0.xyz, pos), dot(box.row1.xyz, pos), dot(box.row2.xyz, pos)) + camera;
+        if any(abs(at) > 1.0 + ROOM_MARGIN_M * scale) {
+            continue;
+        }
+        out.aboard = select(0.0, ship_shadow.aboard.z, i == u32(ship_shadow.aboard.y));
+        var along = vec3<f32>(dot(box.row0.xyz, dir), dot(box.row1.xyz, dir), dot(box.row2.xyz, dir));
+        along = select(along, vec3<f32>(1.0e-6), abs(along) < vec3<f32>(1.0e-6));
+        let a = (-1.0 - camera) / along;
+        let b = (1.0 - camera) / along;
+        let near = min(a, b);
+        out.entry = clamp(max(near.x, max(near.y, near.z)), 0.0, distance);
+        break;
+    }
+    return out;
+}
 
 fn side_of(w: f32) -> Side {
     var out: Side;
@@ -932,12 +968,19 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     // The water (D33, D42): where the pixel lies under it, and whether the camera does. Every
     // term is skipped with the water off (`water.view.z`, `--no-water`), which measures its share,
-    // and for a face inside a ship, whose rooms stay dry below the level.
+    // and for a face inside the ship the camera is in, whose rooms stay dry below the level.
     var indoors = false;
+    var sight: RoomSight;
+    sight.aboard = 0.0;
+    sight.entry = FAR;
     if SHIPS && depth > 0.0 {
         indoors = side_of(textureLoad(normal_tex, coord, 0).w).inside;
+        if indoors {
+            sight = room_sight(pos, dir, distance);
+        }
     }
-    let dry = water.view.z <= 0.5 || indoors;
+    // All water in front of an inside face fades with the camera's way in, as the air does.
+    let dry = water.view.z <= 0.5 || sight.aboard >= 1.0;
     var hit = no_water();
     var under = false;
     var b = 0.0;
@@ -955,6 +998,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         under = water.air.z > NO_WATER_BELOW && water.camera.w < water.air.z;
         if !under {
             hit = find_water(coord, ray, depth, depth_scale, b, t_ground, h_ground, WET_BAND_M);
+            // A level that meets the ray in a room is not there.
+            if indoors && hit.t >= sight.entry {
+                hit = no_water();
+            }
+        }
+        if indoors {
+            t_ground = min(t_ground, sight.entry);
         }
     }
     let wet = hit.t < FAR;
@@ -965,6 +1015,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let at = hit.t * ray;
         water_visibility = sun_visibility_under_clouds(at, normalize(camera_raw + at), hit.t) * through_clouds(at);
         shade = shade_water(coord, ray, hit, t_ground, h_ground);
+        if SHIPS {
+            shade.surface *= 1.0 - sight.aboard;
+            shade.through = mix(shade.through, vec3<f32>(1.0), sight.aboard);
+        }
         if hit.river && all(coord % vec2<i32>(COVERAGE_STRIDE) == vec2<i32>(0)) {
             atomicAdd(&river_coverage, 1u);
         }
@@ -999,8 +1053,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             m.night = select(1.0, 1.0 - side.cavity, side.inside);
             // Under a river the bed is wet ground (continuous with the wet bank where the surface
             // thins out at the shore) and keeps its gloss, which the water's transmission scales.
-            m.glossy = !under && (!wet || hit.river);
-            if !dry {
+            m.glossy = sight.aboard > 0.0 || (!under && (!wet || hit.river));
+            if !dry && !indoors {
                 let w = select(wetness(h_ground, hit.ground, wet_band_of(hit)), 1.0, hit.river) * water_fade(hit);
                 m.albedo *= mix(1.0, WET_ALBEDO, w);
                 m.roughness = mix(m.roughness, WET_ROUGHNESS, w);
@@ -1030,6 +1084,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     }
 
     var out = vec3<f32>(0.0);
+    // Share of the surface's light that reaches the camera, for the light the ships add to it.
+    var through = vec3<f32>(1.0);
     if surface || wet {
         // The atmosphere in front of the water surface or the terrain, applied once.
         var air: AirPath;
@@ -1041,10 +1097,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             air = air_path(uv, dir, distance, camera, camera_up, inside, lut_weight, atmosphere_radius_rad);
         }
         if indoors {
-            // The sun and the sky do not light the air of a room, so the first metres have none.
-            let share = smoothstep(0.0, ROOM_AIR_M, distance);
-            air.luminance *= share;
-            air.transmittance = mix(vec3<f32>(1.0), air.transmittance, share);
+            // The sun and the sky do not light the air of the rooms the camera is in.
+            air.luminance *= 1.0 - sight.aboard;
+            air.transmittance = mix(air.transmittance, vec3<f32>(1.0), sight.aboard);
+        }
+        if SHIPS {
+            through = shade.through * air.transmittance;
         }
         out = (shade.surface + shade.through * colour) * air.transmittance + air.luminance;
     } else {
@@ -1054,9 +1112,18 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
     if under {
-        out = under_water(out, ray, b, t_ground, water.air.z);
+        let seen = under_water(out, ray, b, t_ground, water.air.z);
+        if SHIPS {
+            out = mix(seen.radiance, out, sight.aboard);
+            through *= mix(seen.through, vec3<f32>(1.0), sight.aboard);
+        } else {
+            out = seen.radiance;
+        }
     }
-    return vec4<f32>(min(out * exposure.pre, vec3<f32>(HDR_MAX)), 1.0);
+    // One factor blends all three channels of the ships' light, so it is the mean: the lamps keep
+    // their colour in the water, and lose the right amount of light in sum for white ones.
+    let share = select(1.0, dot(through, vec3<f32>(1.0 / 3.0)), SHIPS);
+    return vec4<f32>(min(out * exposure.pre, vec3<f32>(HDR_MAX)), share);
 }
 
 // Half resolution pass: the cloud layer behind the pixel at the top left of each 2 x 2 quad, with
@@ -1104,7 +1171,8 @@ fn fs_clouds_half(in: VertexOut) -> @location(0) vec4<f32> {
 }
 
 // Blends `cloud_tex` over the lit image, less where the terrain pierces the layer, and the inside
-// of a closed deck over both. Drawn only while there are clouds.
+// of a closed deck over both. Drawn only while there are clouds. A room keeps them out, so they
+// fade on the inside faces of the ship the camera is in as the air does in `fs_main`.
 @fragment
 fn fs_clouds(in: VertexOut) -> @location(0) vec4<f32> {
     let coord = vec2<i32>(in.clip.xy);
@@ -1120,6 +1188,12 @@ fn fs_clouds(in: VertexOut) -> @location(0) vec4<f32> {
     if !camera_under_water() {
         let around = inside_deck();
         out = out * (1.0 - around.a) + vec4<f32>(around.rgb * exposure.pre, 1.0) * around.a;
+    }
+    if SHIPS && out.a > 0.0 && depth > 0.0 && side_of(textureLoad(normal_tex, coord, 0).w).inside {
+        let uv = in.clip.xy / frame.params.xy;
+        let pos = unproject(vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0), depth);
+        let distance = length(pos);
+        out *= 1.0 - room_sight(pos, pos / distance, distance).aboard;
     }
     // Nothing to blend over most of the ground.
     if out.a <= 0.0 {

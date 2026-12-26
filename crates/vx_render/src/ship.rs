@@ -13,6 +13,7 @@
 mod mesh;
 mod panel;
 mod pipelines;
+mod reach;
 mod shadow;
 #[cfg(test)]
 mod tests;
@@ -24,9 +25,11 @@ use vx_core::ShipMesh;
 use crate::timing::GpuTimer;
 use crate::{AirView, EguiFrame, FrameInput, FrameTargets, RenderError};
 use mesh::ShipGpu;
+pub(crate) use mesh::box_rows;
 pub use panel::PANEL_SIZE;
 use panel::Panel;
 use pipelines::{Layouts, Pipelines, buffer_entry, texture_entry};
+use reach::Sight;
 pub(crate) use shadow::ShipShadowUniform;
 use shadow::{SHADOW_MAP_SIZE, ShadowMaps};
 
@@ -37,8 +40,11 @@ pub(crate) const SHIP_WGSL: &str = include_str!("../../../assets/shaders/ship.wg
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ShipHandle(pub u32);
 
-/// Ships drawn in one frame at most; the nearest [`MAX_SHIP_SHADOWS`] cast a shadow.
+/// Ships whose rooms keep the water and the air out in one frame, the nearest: the inside of any
+/// further one is lit as its outside is. Every ship draws. Plants likewise stand clear of the
+/// nearest two boxes for each of these; those in a further ship show until it comes nearer.
 pub const MAX_SHIPS: usize = 8;
+/// Ships that cast a shadow in one frame, the nearest whose shadow can show.
 pub const MAX_SHIP_SHADOWS: usize = 2;
 
 /// A ship in a frame.
@@ -100,6 +106,26 @@ struct PartEntry {
     rows: [[f32; 4]; 3],
     grid: [f32; 4],
     light: [f32; 4],
+    /// The water about the ship, see [`WaterOver`].
+    level: [f32; 4],
+    absorption: [f32; 4],
+}
+
+/// The level of the sea or the lake about a ship.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct WaterOver {
+    /// Height of a camera relative `p` over the level: `plane.xyz . p + plane.w`.
+    pub plane: Vec4,
+    /// Absorption per metre and channel.
+    pub absorption_per_m: Vec3,
+}
+
+impl WaterOver {
+    /// No water: everything lies far over it.
+    const NONE: Self = Self {
+        plane: Vec4::new(0.0, 0.0, 0.0, 1.0e9),
+        absorption_per_m: Vec3::ZERO,
+    };
 }
 
 /// Matches `struct ShadowView` in `ship.wgsl`.
@@ -120,6 +146,8 @@ pub struct ShipStats {
     pub culled: u32,
     /// Ranges drawn, glass included.
     pub ranges: u32,
+    /// Shadow maps drawn.
+    pub shadows: u32,
 }
 
 /// A range to draw: the mesh in [`ShipPass::meshes`], its entry and its indices.
@@ -151,6 +179,8 @@ pub(crate) struct ShipPass {
     /// Group 2 of the light pass per frame parity, with the panel generation it was built for.
     light_groups: Option<(u64, [wgpu::BindGroup; 2])>,
     solid: Vec<Draw>,
+    /// Those of `solid` that hold a screen.
+    screens: Vec<Draw>,
     glass: Vec<Draw>,
     casters: Vec<Vec<Draw>>,
     /// Whether the frame draws or shadows any ship.
@@ -211,6 +241,7 @@ impl ShipPass {
             panel: Panel::new(device),
             light_groups: None,
             solid: Vec::new(),
+            screens: Vec::new(),
             glass: Vec::new(),
             casters: Vec::new(),
             active: false,
@@ -220,7 +251,8 @@ impl ShipPass {
         }
     }
 
-    /// Copies `mesh` to the GPU; the first one also makes the shadow maps.
+    /// Copies `mesh` to the GPU. The first one also makes the shadow maps and the instrument
+    /// texture, so that no frame has to.
     pub(crate) fn upload(
         &mut self,
         device: &wgpu::Device,
@@ -243,6 +275,7 @@ impl ShipPass {
             self.maps = ShadowMaps::new(device, SHADOW_MAP_SIZE);
             self.generation += 1;
         }
+        self.panel.prepare(device);
         Ok(ShipHandle(id))
     }
 
@@ -255,6 +288,7 @@ impl ShipPass {
 
     fn clear_draws(&mut self) {
         self.solid.clear();
+        self.screens.clear();
         self.glass.clear();
         self.casters.clear();
         self.active = false;
@@ -302,7 +336,7 @@ impl ShipPass {
     }
 
     /// Writes the frame's entries and shadow views and lists its draws. `frame_uniform` is the
-    /// terrain's, shared.
+    /// terrain's, shared; `water_over` gives the water at a camera relative position.
     pub(crate) fn prepare_frame(
         &mut self,
         device: &wgpu::Device,
@@ -310,6 +344,7 @@ impl ShipPass {
         frame: &FrameInput,
         air: &AirView,
         frame_uniform: &wgpu::Buffer,
+        water_over: impl Fn(Vec3) -> Option<WaterOver>,
     ) {
         self.clear_draws();
         if frame.ships.is_empty() || self.meshes.is_empty() {
@@ -328,32 +363,42 @@ impl ShipPass {
             })
             .collect();
         ships.sort_by(|a, b| a.3.total_cmp(&b.3));
-        ships.truncate(MAX_SHIPS);
 
-        let planes = crate::frustum_planes(frame.view_proj);
+        let sight = Sight {
+            planes: crate::frustum_planes(frame.view_proj),
+            planet: frame.planet,
+        };
+        let mut uniform = ShipShadowUniform::zeroed();
         let mut parts: Vec<PartEntry> = Vec::new();
         let mut glass: Vec<(f32, Draw)> = Vec::new();
         let mut shadows = Vec::new();
-        for (ship, mesh_index, centre, distance) in ships {
+        for (i, (ship, mesh_index, centre, distance)) in ships.into_iter().enumerate() {
             let mesh = &self.meshes[mesh_index];
-            let seen = planes
-                .iter()
-                .all(|&p| Vec4::from(p).dot(centre.extend(1.0)) >= -mesh.radius_m);
+            let seen = sight.sees(centre, mesh.radius_m);
+            let aboard = mesh.aboard(ship.rotation.inverse() * -ship.offset_m);
+            if i < MAX_SHIPS {
+                uniform.set_rooms(i, mesh.rooms_view(ship), aboard);
+            }
             if seen {
                 self.stats.drawn += 1;
             } else {
                 self.stats.culled += 1;
             }
-            let light = frame
-                .ship_light
-                .filter(|_| self.casters.len() < MAX_SHIP_SHADOWS);
+            let light = frame.ship_light.filter(|light| {
+                self.casters.len() < MAX_SHIP_SHADOWS
+                    && sight.sees_shadow(centre, mesh.radius_m, light.direction)
+            });
             if !seen && light.is_none() {
                 continue;
             }
             let to_camera = Mat4::from_rotation_translation(ship.rotation, ship.offset_m);
-            let through_air = through_air(air, frame.planet.centre_m, centre, distance);
+            // Nothing of the air and the water about the ship is between its rooms and their panes.
+            let outside = through_air(air, frame.planet.centre_m, centre, distance);
+            let through_air = outside + (1.0 - outside) * aboard;
+            let mut water = water_over(centre).unwrap_or(WaterOver::NONE);
+            water.absorption_per_m *= 1.0 - aboard;
             let mut casters = Vec::new();
-            for (range, &middle) in mesh.ranges.iter().zip(&mesh.middles) {
+            for (i, (range, &middle)) in mesh.ranges.iter().zip(&mesh.middles).enumerate() {
                 let piece = ship
                     .pieces
                     .get(usize::from(range.piece))
@@ -383,6 +428,8 @@ impl ShipPass {
                     rows: [0, 1, 2].map(|i| place.row(i).to_array()),
                     grid: [x, y, z, range.voxel_m],
                     light: [piece.glow, ship.lamps, ship.lamp_scale, through_air],
+                    level: water.plane.to_array(),
+                    absorption: water.absorption_per_m.extend(0.0).to_array(),
                 });
                 if casts {
                     casters.push(draw);
@@ -391,6 +438,9 @@ impl ShipPass {
                     glass.push((place.transform_point3(middle).length_squared(), draw));
                 } else if in_view {
                     self.solid.push(draw);
+                    if mesh.screens[i] {
+                        self.screens.push(draw);
+                    }
                 }
             }
             if let Some(light) = light {
@@ -406,6 +456,7 @@ impl ShipPass {
         glass.sort_by(|a, b| b.0.total_cmp(&a.0));
         self.glass.extend(glass.into_iter().map(|(_, draw)| draw));
         self.stats.ranges = (self.solid.len() + self.glass.len()) as u32;
+        self.stats.shadows = shadows.len() as u32;
         self.active = self.stats.drawn > 0 || !shadows.is_empty();
         if !self.active {
             return;
@@ -425,7 +476,6 @@ impl ShipPass {
         }
         queue.write_buffer(&self.parts, 0, bytemuck::cast_slice(&parts));
 
-        let mut uniform = ShipShadowUniform::zeroed();
         for (i, (view_proj, texel_m)) in shadows.iter().enumerate() {
             uniform.view_proj[i] = view_proj.to_cols_array_2d();
             uniform.texel_m[i] = *texel_m;
@@ -558,6 +608,7 @@ impl ShipPass {
         });
         pass.set_bind_group(2, &groups[parity], &[]);
         self.draw(&mut pass, &self.pipelines.light, &self.solid);
+        self.draw(&mut pass, &self.pipelines.mark, &self.screens);
         self.draw(&mut pass, &self.pipelines.glass, &self.glass);
     }
 

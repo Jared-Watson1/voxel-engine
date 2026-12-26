@@ -227,7 +227,8 @@ pub(crate) struct LightingPipelines {
     split: Variants,
     ambient: Variants,
     clouds_half: [wgpu::RenderPipeline; 2],
-    clouds: wgpu::RenderPipeline,
+    /// Without and with `SHIPS`.
+    clouds: [wgpu::RenderPipeline; 2],
 }
 
 /// A pipeline by weather, then by ships.
@@ -759,7 +760,7 @@ impl LightingPass {
         pass.set_bind_group(3, lights, &[]);
         pass.draw(0..3, 0..1);
         if self.clouds {
-            pass.set_pipeline(&self.pipelines.clouds);
+            pass.set_pipeline(&self.pipelines.clouds[ships]);
             pass.draw(0..3, 0..1);
         }
     }
@@ -827,7 +828,14 @@ fn build(
     };
     let over = Some(wgpu::ColorTargetState {
         format: HDR_FORMAT,
-        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        blend: Some(wgpu::BlendState {
+            // Alpha holds what reaches the camera from the surface, for the light of the ships.
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                ..wgpu::BlendComponent::OVER
+            },
+            ..wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+        }),
         write_mask: wgpu::ColorWrites::ALL,
     });
     let variants = |make: &dyn Fn(bool, bool) -> wgpu::RenderPipeline| {
@@ -876,14 +884,16 @@ fn build(
                 &[target(AMBIENT_FORMAT)],
             )
         }),
-        clouds: make(
-            "clouds over the image",
-            "fs_clouds",
-            false,
-            true,
-            false,
-            &[over],
-        ),
+        clouds: [false, true].map(|ships| {
+            make(
+                "clouds over the image",
+                "fs_clouds",
+                false,
+                true,
+                ships,
+                std::slice::from_ref(&over),
+            )
+        }),
     };
     match pollster::block_on(scope.pop()) {
         None => Ok(pipelines),

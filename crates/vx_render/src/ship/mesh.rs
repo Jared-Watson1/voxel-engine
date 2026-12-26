@@ -2,8 +2,9 @@
 
 use glam::Vec3;
 use vx_core::ship_mesh::MAX_LIGHT_MAP;
-use vx_core::{ShipMesh, ShipVertex};
+use vx_core::{FaceKind, ShipMesh};
 
+use super::ShipDraw;
 use super::pipelines::{Layouts, buffer_entry, texture_entry};
 
 /// An uploaded [`ShipMesh`].
@@ -14,6 +15,10 @@ pub(super) struct ShipGpu {
     pub ranges: Vec<vx_core::ShipRange>,
     /// Middle of each range's box at rest, by which glass sorts.
     pub middles: Vec<Vec3>,
+    /// The box about each room at rest.
+    pub rooms: Vec<(Vec3, Vec3)>,
+    /// Whether each range holds a screen.
+    pub screens: Vec<bool>,
     pub centre_m: Vec3,
     pub radius_m: f32,
     pub bytes: usize,
@@ -28,7 +33,7 @@ impl ShipGpu {
         id: u32,
         (layouts, sampler): (&Layouts, &wgpu::Sampler),
     ) -> Result<Self, String> {
-        check(mesh)?;
+        let (boxes, screens) = check(mesh)?;
         let filled = |label, contents: &[u8], usage| {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -105,7 +110,9 @@ impl ShipGpu {
             indices,
             group,
             ranges: mesh.ranges.clone(),
-            middles: mesh.ranges.iter().map(|r| middle(mesh, r)).collect(),
+            middles: boxes.iter().map(|(min, max)| 0.5 * (min + max)).collect(),
+            rooms: rooms(mesh, &boxes),
+            screens,
             centre_m: Vec3::from(mesh.centre_m),
             radius_m: mesh.radius_m,
             bytes: mesh.bytes(),
@@ -113,8 +120,58 @@ impl ShipGpu {
     }
 }
 
-/// What the GPU could not draw in `mesh`.
-pub(super) fn check(mesh: &ShipMesh) -> Result<(), String> {
+/// Way out of a room, within its wall, over which the camera counts as leaving it.
+const WAY_OUT_M: f32 = 0.25;
+
+impl ShipGpu {
+    /// Share of the camera, at `eye` in ship space, that is in a room: 1 in one, 0 outside.
+    pub(super) fn aboard(&self, eye: Vec3) -> f32 {
+        let out = |&(min, max): &(Vec3, Vec3)| (min - eye).max(eye - max).max_element();
+        let nearest = self.rooms.iter().map(out).fold(f32::INFINITY, f32::min);
+        (1.0 - nearest / WAY_OUT_M).clamp(0.0, 1.0)
+    }
+
+    /// Rows that take a camera relative position into the box about all rooms of the ship placed
+    /// by `draw`, -1 to 1 along each of its axes; without rooms everything is outside.
+    pub(super) fn rooms_view(&self, draw: &ShipDraw) -> [[f32; 4]; 3] {
+        let mut boxes = self.rooms.iter().copied();
+        let Some(first) = boxes.next() else {
+            return [[0.0, 0.0, 0.0, 1.0e9]; 3];
+        };
+        let (min, max) = boxes.fold(first, |a, b| (a.0.min(b.0), a.1.max(b.1)));
+        box_rows(draw, 0.5 * (min + max), 0.5 * (max - min))
+    }
+}
+
+/// Rows that take a camera relative position into the box of `centre` and half size `half` in the
+/// space of the ship placed by `draw`, -1 to 1 along each of its axes.
+pub(crate) fn box_rows(draw: &ShipDraw, centre: Vec3, half: Vec3) -> [[f32; 4]; 3] {
+    let middle = draw.offset_m + draw.rotation * centre;
+    [(Vec3::X, half.x), (Vec3::Y, half.y), (Vec3::Z, half.z)].map(|(axis, half)| {
+        let axis = draw.rotation * axis / half.max(1.0e-3);
+        axis.extend(-axis.dot(middle)).to_array()
+    })
+}
+
+/// The box about each room of `mesh`, from the `boxes` of its ranges.
+fn rooms(mesh: &ShipMesh, boxes: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
+    let mut rooms = std::collections::BTreeMap::<u8, (Vec3, Vec3)>::new();
+    for (range, &(min, max)) in mesh.ranges.iter().zip(boxes) {
+        // A moving piece may rest far out of its room.
+        if let (Some(room), 0, true) = (range.room, range.piece, range.index_count > 0) {
+            let of = rooms.entry(room).or_insert((min, max));
+            *of = (of.0.min(min), of.1.max(max));
+        }
+    }
+    rooms.into_values().collect()
+}
+
+/// Per range the box about it at rest, and whether it holds a screen.
+pub(super) type RangeFacts = (Vec<(Vec3, Vec3)>, Vec<bool>);
+
+/// What the pass must know of the ranges, or what the GPU could not draw in `mesh`. The one walk
+/// over the indices.
+pub(super) fn check(mesh: &ShipMesh) -> Result<RangeFacts, String> {
     let (w, h) = mesh.light.size;
     if w == 0 || h == 0 || w > MAX_LIGHT_MAP.0 || h > MAX_LIGHT_MAP.1 {
         return Err(format!("a light map of {w} x {h} texels"));
@@ -129,13 +186,8 @@ pub(super) fn check(mesh: &ShipMesh) -> Result<(), String> {
     if mesh.indices.is_empty() || mesh.ranges.is_empty() {
         return Err("no faces".into());
     }
-    if mesh
-        .indices
-        .iter()
-        .any(|&i| i as usize >= mesh.vertices.len())
-    {
-        return Err("an index past the vertices".into());
-    }
+    let mut boxes = Vec::with_capacity(mesh.ranges.len());
+    let mut screens = Vec::with_capacity(mesh.ranges.len());
     for (n, r) in mesh.ranges.iter().enumerate() {
         let end = r.first_index as usize + r.index_count as usize;
         if end > mesh.indices.len() || !r.index_count.is_multiple_of(3) {
@@ -147,18 +199,18 @@ pub(super) fn check(mesh: &ShipMesh) -> Result<(), String> {
                 r.piece, mesh.pieces
             ));
         }
+        let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let mut screen = false;
+        for &i in &mesh.indices[r.first_index as usize..end] {
+            let Some(vertex) = mesh.vertices.get(i as usize) else {
+                return Err(format!("range {n} has an index past the vertices"));
+            };
+            min = min.min(vertex.position_m.into());
+            max = max.max(vertex.position_m.into());
+            screen |= vertex.kind == FaceKind::Screen as u8;
+        }
+        boxes.push((min, max));
+        screens.push(screen);
     }
-    Ok(())
-}
-
-/// Middle of the box about a range's vertices.
-fn middle(mesh: &ShipMesh, range: &vx_core::ShipRange) -> Vec3 {
-    let first = range.first_index as usize;
-    let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-    for &i in &mesh.indices[first..first + range.index_count as usize] {
-        let ShipVertex { position_m, .. } = mesh.vertices[i as usize];
-        min = min.min(position_m.into());
-        max = max.max(position_m.into());
-    }
-    0.5 * (min + max)
+    Ok((boxes, screens))
 }

@@ -44,10 +44,9 @@ mod atmosphere;
 mod capture;
 mod clouds;
 mod cull;
-/// Sampled textures the lighting pass reaches in its fragment stage: 18 since the half
-/// resolution ambient target and the river attribute target (M4.6), over the WebGPU default of
-/// 16. Metal, Vulkan and DX12
-/// adapters on desktop offer far more.
+/// Sampled textures the lighting pass reaches in its fragment stage: 19 with the half
+/// resolution ambient target and the river attribute target (M4.6) and the ships' shadow maps
+/// (D85), over the WebGPU default of 16. Metal, Vulkan and DX12 adapters on desktop offer far more.
 pub(crate) const SAMPLED_TEXTURES_PER_STAGE: u32 = 24;
 
 mod lighting;
@@ -905,7 +904,7 @@ pub struct FrameInput<'a> {
     pub night: NightView,
     /// How the exposure is chosen (D41).
     pub exposure: ExposureControl,
-    /// The ships in view, at most [`MAX_SHIPS`] (D76).
+    /// The ships (D76). Any number draws; [`MAX_SHIPS`] says what only the nearest have.
     pub ships: &'a [ShipDraw],
     /// The light the ship shadows follow (D85), there whatever the cascades do: a hull must keep
     /// the sun out at any height and with `shadow` off.
@@ -2022,6 +2021,7 @@ impl FramePasses {
             frame,
             &self.air,
             self.terrain.frame_uniform(),
+            |p| self.water.water_over(frame, p),
         );
         self.ao.prepare_frame(queue, frame, (width, height));
         self.post.prepare_frame(queue, frame);

@@ -31,6 +31,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use glam::{Mat3, Vec3};
+use vx_core::ship_mesh::rgb9e5;
 use wgpu::util::DeviceExt;
 
 /// Generations of every star buffer, so no two buffers share one and a swap is never missed.
@@ -53,10 +54,6 @@ pub(crate) const HEADER_QUADS: usize = 2;
 const MAX_PER_BUCKET: usize = 255;
 /// Points on the margin's circle whose projections bound the cells it touches.
 const MARGIN_SAMPLES: usize = 24;
-/// The RGB9E5 format: mantissa bits, exponent bias, largest exponent.
-const RGB9E5_MANTISSA_BITS: i32 = 9;
-const RGB9E5_BIAS: i32 = 15;
-const RGB9E5_MAX_EXPONENT: i32 = 31;
 
 /// One star for [`crate::Renderer::set_star_catalogue`], from `vx_universe::starfield`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -172,33 +169,6 @@ pub(crate) fn buckets_near(d: Vec3, cells: usize, margin_rad: f32) -> Vec<usize>
         }
     }
     out
-}
-
-/// The RGB9E5 shared exponent word of `rgb` (non negative, at most 65408), red in the low bits.
-pub(crate) fn rgb9e5(rgb: [f32; 3]) -> u32 {
-    let max = rgb.iter().copied().fold(0.0_f32, f32::max);
-    if max <= 0.0 || !max.is_finite() {
-        return 0;
-    }
-    let floor_log2 = ((max.to_bits() >> 23) & 0xff) as i32 - 127;
-    let mut exponent = (floor_log2 + 1 + RGB9E5_BIAS).clamp(0, RGB9E5_MAX_EXPONENT);
-    let scale =
-        |e: i32| f32::from_bits(((e - RGB9E5_BIAS - RGB9E5_MANTISSA_BITS + 127) as u32) << 23);
-    let limit = (1 << RGB9E5_MANTISSA_BITS) - 1;
-    if (max / scale(exponent)).round() as i32 > limit && exponent < RGB9E5_MAX_EXPONENT {
-        exponent += 1;
-    }
-    let s = scale(exponent);
-    let m = rgb.map(|c| ((c.max(0.0) / s).round() as u32).min(limit as u32));
-    m[0] | (m[1] << 9) | (m[2] << 18) | ((exponent as u32) << 27)
-}
-
-/// The colour of an RGB9E5 word, as `star_light` in `night.wgsl`.
-#[cfg(test)]
-pub(crate) fn rgb9e5_decode(word: u32) -> [f32; 3] {
-    let exponent = (word >> 27) as i32;
-    let s = f32::from_bits(((exponent - RGB9E5_BIAS - RGB9E5_MANTISSA_BITS + 127) as u32) << 23);
-    [word & 511, (word >> 9) & 511, (word >> 18) & 511].map(|m| m as f32 * s)
 }
 
 /// FNV-1a over the catalogue's directions and illuminances: the moon's albedo pattern follows

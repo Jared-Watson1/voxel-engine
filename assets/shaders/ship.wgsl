@@ -1,11 +1,12 @@
 // The ships (D76, D77, D84, D85): one voxel mesh per ship, pulled from its vertex buffer and drawn
-// by range, each range placed by its own `Part`. Four uses of the one vertex function, so every
+// by range, each range placed by its own `Part`. Five uses of the one vertex function, so every
 // pass meets the same depth:
 //   `fs_gbuffer`  the solid faces in the terrain's G-buffer pass (D39). The normal's w holds
 //                 the cavity `1 - openness`, plus 2 for a face inside a room, which
 //                 `lighting.wgsl` decodes.
 //   `fs_light`    after the lighting, added where the depth is equal: the baked light of the
 //                 lamps, and what glows of itself, with the instruments on the screens.
+//   `fs_mark`     the screens again, into the alpha alone, for the metering.
 //   `fs_glass`    after that, blended over the image.
 //   `vs_shadow`   depth only, into the ship's own shadow map.
 // `vs_cover` and `fs_halve` build the mips of the instrument texture.
@@ -50,6 +51,10 @@ struct Part {
     // x: factor on what glows. y: share of the lamps that is on. z: illuminance of a light map
     // value of 1. w: share of the light the air in front of the ship lets through.
     light: vec4<f32>,
+    // The water about the ship: a camera relative p lies `level.xyz . p + level.w` over it.
+    level: vec4<f32>,
+    // rgb: its absorption per metre.
+    absorption: vec4<f32>,
 };
 
 struct ShadowView {
@@ -95,6 +100,17 @@ const VOXEL_SHADE: f32 = 0.08;
 // As in `lighting.wgsl`.
 const F0_DIELECTRIC: f32 = 0.04;
 const HDR_MAX: f32 = 60000.0;
+// The instruments are dimmed as the exposure rises, as those of a cockpit are by night: from this
+// `Exposure.pre` on, +5.6 EV or a cabin by day, they keep their brightness in the picture, down to
+// this share of their full light.
+const SCREEN_FULL_PRE: f32 = 48.5;
+const SCREEN_LEAST: f32 = 0.02;
+// A screen is black glass: it mirrors and scatters nothing.
+const SCREEN_ROUGHNESS: f32 = 0.1;
+// The alpha of a screen's pixels, 0 to 1 elsewhere: far enough under 0 that
+// `bloom.wgsl` finds it after its bilinear taps and through a pane. The exposure leaves these
+// pixels out, or it would follow the light that follows it.
+const SCREEN_MARK: f32 = -1000.0;
 
 struct VertexOut {
     @builtin(position) @invariant clip: vec4<f32>,
@@ -108,6 +124,8 @@ struct VertexOut {
     @location(4) uv: vec2<f32>,
     @location(5) @interpolate(flat) look: u32,
     @location(6) @interpolate(flat) light: vec4<f32>,
+    @location(7) @interpolate(flat) level: vec4<f32>,
+    @location(8) @interpolate(flat) absorption: vec3<f32>,
 };
 
 fn face_normal(face: u32) -> vec3<f32> {
@@ -143,6 +161,8 @@ fn vs_main(@builtin(instance_index) part: u32, @builtin(vertex_index) index: u32
     out.uv = uv / select(LIGHT_UV_PER_TEXEL, 65535.0, (v.look & 0xffu) == KIND_SCREEN);
     out.look = v.look;
     out.light = parts[part].light;
+    out.level = parts[part].level;
+    out.absorption = parts[part].absorption.rgb;
     return out;
 }
 
@@ -198,11 +218,15 @@ fn fs_gbuffer(in: VertexOut) -> GBuffer {
         openness = textureSampleLevel(openness_tex, light_sampler, at, 0.0).x;
     }
     var out: GBuffer;
-    out.albedo = vec4<f32>(select(albedo, vec3<f32>(0.0), only_glows(kind)), f32((in.look >> 8u) & 0xffu) / 255.0);
+    let roughness = select(f32((in.look >> 8u) & 0xffu) / 255.0, SCREEN_ROUGHNESS, kind == KIND_SCREEN);
+    out.albedo = vec4<f32>(select(albedo, vec3<f32>(0.0), only_glows(kind)), roughness);
     out.normal = vec4<f32>(normalize(in.normal), 1.0 - openness + select(0.0, 2.0, is_inside));
     return out;
 }
 
+// The pass multiplies the colour by the alpha of the image, what the water and the air in front of
+// the face let through (from the lighting), and sets the alpha to 0: of faces that coincide only the
+// first adds its light, the one whose surface the G-buffer holds.
 @fragment
 fn fs_light(in: VertexOut) -> @location(0) vec4<f32> {
     let kind = kind_of(in.look);
@@ -215,7 +239,7 @@ fn fs_light(in: VertexOut) -> @location(0) vec4<f32> {
     // Radiance times pi, in units of `lamp_scale`.
     var light = vec3<f32>(0.0);
     if kind == KIND_SCREEN {
-        light = shown * glow;
+        light = shown * (glow * clamp(SCREEN_FULL_PRE / exposure.pre, SCREEN_LEAST, 1.0));
     } else if kind == KIND_LAMP {
         light = own * lamps;
     } else {
@@ -227,8 +251,29 @@ fn fs_light(in: VertexOut) -> @location(0) vec4<f32> {
             light += own;
         }
     }
-    let radiance = light * (in.light.z * in.light.w / PI);
+    let radiance = light * (in.light.z / PI);
     return vec4<f32>(min(radiance * exposure.pre, vec3<f32>(HDR_MAX)), 0.0);
+}
+
+// Marks the pixels of screens for the metering once all light is in; the pass keeps the colour.
+@fragment
+fn fs_mark(in: VertexOut) -> @location(0) vec4<f32> {
+    if kind_of(in.look) != KIND_SCREEN {
+        discard;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, SCREEN_MARK);
+}
+
+// Share of the light of a camera relative `p` that the water before it lets through.
+fn through_water(p: vec3<f32>, level: vec4<f32>, absorption: vec3<f32>) -> vec3<f32> {
+    let there = dot(level.xyz, p) + level.w;
+    let here = level.w;
+    // The part of the way that lies under the level.
+    var share = select(0.0, 1.0, there < 0.0);
+    if (there < 0.0) != (here < 0.0) {
+        share = min(there, here) / (min(there, here) - max(there, here));
+    }
+    return exp(-absorption * (length(p) * share));
 }
 
 // A pane as seen from its own side: its tint under the sky's light covers what lies behind by the
@@ -237,8 +282,11 @@ fn fs_light(in: VertexOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_glass(in: VertexOut) -> @location(0) vec4<f32> {
     let opacity = f32((in.look >> 16u) & 0xffu) / 255.0;
+    // What the air and the water in front hide of the pane, they also hide of its shade.
+    let through = through_water(in.position_m, in.level, in.absorption) * in.light.w;
+    let shown = dot(through, vec3<f32>(1.0 / 3.0));
     if inside(in.look) {
-        return vec4<f32>(vec3<f32>(0.0), opacity);
+        return vec4<f32>(vec3<f32>(0.0), opacity * shown);
     }
     let sky = vec3<f32>(sky_sh.coefficients[0].w, sky_sh.coefficients[1].w, sky_sh.coefficients[2].w) / PI;
     let n = normalize(in.normal);
@@ -250,8 +298,9 @@ fn fs_glass(in: VertexOut) -> @location(0) vec4<f32> {
     // The mirrored ray sees the sky above the horizon and little below it.
     let seen = 0.2 + 0.8 * smoothstep(-0.2, 0.2, dot(reflect(-v, n), up));
     let tint = in.colour * (0.5 + 0.5 * dot(n, up));
-    let radiance = sky * (tint * opacity + seen * fresnel) * in.light.w;
-    return vec4<f32>(min(radiance * exposure.pre, vec3<f32>(HDR_MAX)), opacity + (1.0 - opacity) * fresnel);
+    let radiance = sky * (tint * opacity + seen * fresnel) * through;
+    let covers = (opacity + (1.0 - opacity) * fresnel) * shown;
+    return vec4<f32>(min(radiance * exposure.pre, vec3<f32>(HDR_MAX)), covers);
 }
 
 struct Cover {

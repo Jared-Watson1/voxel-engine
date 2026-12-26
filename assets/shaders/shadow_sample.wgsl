@@ -49,6 +49,17 @@ struct ShipShadow {
     light: vec4<f32>,
     // Width of a texel per map, metres. zw: 0.
     texel_m: vec4<f32>,
+    // Per ship, nearest first: the rows that take a camera relative position into the box about
+    // its rooms, -1 to 1 along each axis.
+    rooms: array<RoomsBox, 8>,
+    // x: ships in `rooms`. y: the one the camera is in. z: share of the camera that is, 0 outside.
+    aboard: vec4<f32>,
+};
+
+struct RoomsBox {
+    row0: vec4<f32>,
+    row1: vec4<f32>,
+    row2: vec4<f32>,
 };
 
 @group(3) @binding(16) var ship_shadow_maps: texture_depth_2d_array;

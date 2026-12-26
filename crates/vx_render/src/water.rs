@@ -42,6 +42,7 @@ use crate::atmosphere::AtmospherePass;
 use crate::lighting::{LightingPass, LightingSources};
 use crate::river::CarveFade;
 use crate::river_coverage::RiverCoverage;
+use crate::ship::WaterOver;
 use crate::{FrameInput, texel_bytes};
 
 pub(crate) const WATER_WGSL: &str = include_str!("../../../assets/shaders/water.wgsl");
@@ -752,6 +753,33 @@ impl WaterPass {
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
     }
 
+    /// The sea or the lake of the frame about the camera relative `p`, for the ship there; the
+    /// lighting decides per pixel on the same map, and on the rivers.
+    pub(crate) fn water_over(&self, frame: &FrameInput, p: Vec3) -> Option<WaterOver> {
+        if !frame.water.enabled {
+            return None;
+        }
+        let centre = frame.planet.centre_m.as_dvec3();
+        let to = p.as_dvec3() - centre;
+        let up = to.normalize();
+        // The height of `p` over the camera carries no rounding of the planet's radius.
+        let along = p.as_dvec3();
+        let rise = along.dot(along - 2.0 * centre) / (to.length() + centre.length());
+        let altitude_m = camera_altitude_m(frame) + rise;
+        let (level, _) = water_at(&self.level_nodes, self.level_cells, to)
+            .filter(|&(level, allowance)| level - altitude_m <= allowance)?;
+        let look = if level == 0.0 {
+            self.look.absorption_shallow_per_m
+        } else {
+            self.lake_look.absorption_shallow_per_m
+        };
+        let over = altitude_m - level - up.dot(along);
+        Some(WaterOver {
+            plane: up.as_vec3().extend(over as f32),
+            absorption_per_m: look,
+        })
+    }
+
     fn uniform(
         &mut self,
         frame: &FrameInput,
@@ -771,10 +799,7 @@ impl WaterPass {
             }
         };
         let phase = (origin + camera_offset).map(|c| c.rem_euclid(WAVE_PERIOD_M));
-        let altitude_m = frame
-            .water
-            .camera_altitude_m
-            .unwrap_or_else(|| centre.length() - f64::from(frame.planet.radius_m));
+        let altitude_m = camera_altitude_m(frame);
         let enabled = frame.water.enabled;
         let map = enabled && self.level_cells > 0;
         // Whether the camera is under water is decided here, in f64, from the water the lighting
@@ -946,6 +971,13 @@ fn build_pattern_pipeline(
 
 /// `NO_LEVEL` of `water.wgsl`: no water over the camera.
 const NO_LEVEL: f32 = -3.0e38;
+
+/// Altitude of the camera over the mean radius.
+fn camera_altitude_m(frame: &FrameInput) -> f64 {
+    frame.water.camera_altitude_m.unwrap_or_else(|| {
+        frame.planet.centre_m.as_dvec3().length() - f64::from(frame.planet.radius_m)
+    })
+}
 
 /// The water `water_at` of `water.wgsl` draws at the direction of `p` (relative to the planet
 /// centre) on a map of `cells` cells per face: the level, the bilinear blend of the four

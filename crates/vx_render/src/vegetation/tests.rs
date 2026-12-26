@@ -1,3 +1,5 @@
+mod ships;
+
 use glam::Vec3;
 use vx_core::flora::{MODEL_ORIGIN_XZ, MODEL_ORIGIN_Y};
 use vx_core::{Budgets, InstanceFields, ModelVertex, PackedInstance};
@@ -104,6 +106,22 @@ fn red_pixels_with(
     queue: &wgpu::Queue,
     ships: &[crate::ShipDraw],
 ) -> usize {
+    draw_ships(passes, device, queue, ships, None);
+    let albedo = read_rgba8(device, queue, passes.targets.albedo.texture());
+    albedo
+        .chunks_exact(4)
+        .filter(|p| p[0] > 150 && p[1] < 60 && p[2] < 60)
+        .count()
+}
+
+/// Two frames of the camera of [`red_pixels`].
+fn draw_ships(
+    passes: &mut FramePasses,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    ships: &[crate::ShipDraw],
+    shadow: Option<crate::ShadowView>,
+) {
     let (width, height) = (320, 180);
     let display = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("display"),
@@ -122,6 +140,7 @@ fn red_pixels_with(
     let view = display.create_view(&Default::default());
     let frame = crate::FrameInput {
         ships,
+        shadow,
         panel: None,
         egui: None,
         ..frame_input(
@@ -144,18 +163,21 @@ fn red_pixels_with(
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("poll");
     }
-    let albedo = read_rgba8(device, queue, passes.targets.albedo.texture());
-    albedo
-        .chunks_exact(4)
-        .filter(|p| p[0] > 150 && p[1] < 60 && p[2] < 60)
-        .count()
 }
 
-#[test]
-fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
+/// The passes with one red box in front of the camera of [`red_pixels`].
+struct OneBox {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    passes: FramePasses,
+    handle: InstanceHandle,
+    placement: InstancePlacement,
+}
+
+fn one_box() -> Option<OneBox> {
     let Some((device, queue)) = headless_device(wgpu::Features::empty()) else {
-        eprintln!("no GPU adapter available, skipping the vegetation G-buffer test");
-        return;
+        eprintln!("no GPU adapter available, skipping a vegetation test");
+        return None;
     };
     let pools = TerrainPoolConfig {
         vertex_bytes: 1 << 16,
@@ -195,6 +217,27 @@ fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
         .vegetation
         .upload(&queue, &[instance], placement)
         .expect("upload");
+    Some(OneBox {
+        device,
+        queue,
+        passes,
+        handle,
+        placement,
+    })
+}
+
+#[test]
+fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
+    let Some(OneBox {
+        device,
+        queue,
+        mut passes,
+        handle,
+        placement,
+    }) = one_box()
+    else {
+        return;
+    };
     let drawn = red_pixels(&mut passes, &device, &queue);
     assert!(drawn > 20, "the instance wrote {drawn} albedo pixels");
 
@@ -212,31 +255,6 @@ fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
     );
 
     passes.vegetation.set_placement(handle, placement);
-
-    // A ship's box (D91), turned with it, clears the plant whose foot is inside and no other. The
-    // decision is shared by every view of the cull, so the shadow lists follow it.
-    let foot = placement.offset_m;
-    let turn = glam::Quat::from_rotation_y(0.6);
-    let ship = |centre: Vec3, half: Vec3| crate::ShipDraw {
-        mesh: crate::ShipHandle(0),
-        offset_m: foot - turn * Vec3::new(5.0, 0.0, 2.0),
-        rotation: turn,
-        pieces: Vec::new(),
-        rooms: 0,
-        lamps: 0.0,
-        lamp_scale: 0.0,
-        clear_of_plants: [(Vec3::ZERO, Vec3::ZERO), (centre, half)],
-    };
-    let at_foot = Vec3::new(5.0, 0.0, 2.0);
-    let half = Vec3::new(3.0, 1.0, 0.5);
-    let mut with =
-        |centre, half| red_pixels_with(&mut passes, &device, &queue, &[ship(centre, half)]);
-    assert_eq!(with(at_foot, half), 0, "a plant stands in the ship");
-    assert_eq!(with(at_foot + Vec3::X * 2.9, half), 0);
-    assert_eq!(with(at_foot + Vec3::X * 3.1, half), drawn);
-    assert_eq!(with(at_foot + Vec3::Z * 0.6, half), drawn);
-    assert_eq!(with(at_foot + Vec3::Y * 1.1, half), drawn);
-    assert_eq!(with(at_foot, Vec3::ZERO), drawn, "a box without a size");
 
     // A level change crossfade (M4.8 S): a layer both levels scatter draws whole from the
     // incoming batch alone; one only this level scatters grows in and shrinks away.
@@ -297,11 +315,12 @@ fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
     let memory = passes.gpu_memory();
     assert!(memory.vegetation_bytes > 0);
     // The bound the budget test holds to counts the buffers the pass made.
+    let prepared = &passes.vegetation.models.as_ref().expect("models").prepared;
     assert_eq!(
         memory.vegetation_bytes,
         fixed_bytes(INITIAL_BATCHES) + prepared.uploaded_bytes() + prepared.atlas_bytes()
     );
-    assert!(memory.vegetation_bytes <= vegetation_bytes_at_most(&prepared));
+    assert!(memory.vegetation_bytes <= vegetation_bytes_at_most(prepared));
     assert!(
         memory.vegetation_bytes <= Budgets::GPU_VEGETATION_BYTES,
         "{} bytes over the vegetation budget",

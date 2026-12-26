@@ -2,7 +2,7 @@
 //! window with its pane, and the ray cast that says where the sun must fall.
 
 use glam::Vec3;
-use vx_core::ship_mesh::{FLAG_INSIDE, LIGHT_UV_PER_TEXEL, STRENGTH_ONE};
+use vx_core::ship_mesh::{FLAG_INSIDE, LIGHT_UV_PER_TEXEL, STRENGTH_ONE, rgb9e5};
 use vx_core::{FaceKind, ShipLightMap, ShipMesh, ShipRange, ShipVertex};
 
 /// The room's corners in ship space; its floor is at 0.
@@ -20,20 +20,6 @@ pub const CUBE: (Vec3, Vec3) = (Vec3::new(-0.5, 3.2, -0.5), Vec3::new(0.5, 4.2, 
 pub const RADIUS_M: f32 = 4.5;
 /// The screen on the -X wall: its corner and its width along -z.
 pub const SCREEN: (Vec3, f32, f32) = (Vec3::new(-1.98, 1.0, 0.8), 1.6, 0.8);
-
-/// `Rgb9e5Ufloat` of `c`, by the format's definition.
-pub fn rgb9e5(c: [f32; 3]) -> u32 {
-    let max = c[0].max(c[1]).max(c[2]);
-    if max <= 0.0 {
-        return 0;
-    }
-    let mut exponent = (max.log2().floor() as i32 + 1).max(-15);
-    if (max / 2.0_f32.powi(exponent - 9)).round() >= 512.0 {
-        exponent += 1;
-    }
-    let q = |v: f32| (v / 2.0_f32.powi(exponent - 9)).round() as u32;
-    q(c[0]) | q(c[1]) << 9 | q(c[2]) << 18 | ((exponent + 15) as u32) << 27
-}
 
 #[derive(Clone, Copy)]
 struct Look {

@@ -241,7 +241,7 @@ fn a_room_below_the_sea_shows_no_water() {
     assert!(sea.hdr != with.hdr, "the camera is not in the sea");
 }
 
-/// At night under the exposure the game picks, a lit room seen from outside and from within is far
+/// At night, under a fixed exposure of +8 EV, a lit room seen from outside and from within is far
 /// brighter than the hull about its window. For the eye: `VX_PREVIEW_DIR`.
 #[test]
 fn an_open_ship_at_night_shows_a_lit_room() {

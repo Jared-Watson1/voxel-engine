@@ -42,10 +42,12 @@ const LUMA: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 // A bilinear tap of the first level's source. The lighting clamps what it writes (D41), so a non
 // finite value is a fault; it is dropped rather than spread, tested on the bits so that no float
 // optimisation can fold the test away.
-fn source_tap(uv: vec2<f32>) -> vec3<f32> {
-    let c = textureSampleLevel(source, bloom_sampler, uv, 0.0).rgb;
+// The alpha is passed on.
+fn source_tap(uv: vec2<f32>) -> vec4<f32> {
+    let texel = textureSampleLevel(source, bloom_sampler, uv, 0.0);
+    let c = texel.rgb;
     let finite = (bitcast<vec3<u32>>(c) & vec3<u32>(0x7f800000u)) != vec3<u32>(0x7f800000u);
-    return select(vec3<f32>(0.0), clamp(c, vec3<f32>(0.0), vec3<f32>(HALF_MAX)), finite);
+    return vec4<f32>(select(vec3<f32>(0.0), clamp(c, vec3<f32>(0.0), vec3<f32>(HALF_MAX)), finite), texel.a);
 }
 
 // Karis's weight for a box of the first level, 1 / (1 + luma), so a box holding a firefly counts
@@ -54,8 +56,9 @@ fn box_weight(c: vec3<f32>, base: f32) -> f32 {
     return base * mix(1.0, 1.0 / (1.0 + dot(c, LUMA)), level.karis);
 }
 
-// The 13 tap downsample of destination texel `id`.
-fn downsample_value(id: vec2<u32>, size: vec2<u32>) -> vec3<f32> {
+// The 13 tap downsample of destination texel `id`, and in w the sum of the taps' alpha, under 0
+// where one of them holds a screen of a ship (`SCREEN_MARK` of `ship.wgsl`).
+fn downsample_value(id: vec2<u32>, size: vec2<u32>) -> vec4<f32> {
     let texel = 1.0 / vec2<f32>(textureDimensions(source));
     let uv = (vec2<f32>(id) + 0.5) / vec2<f32>(size);
     // The 13 taps in source texels around the destination texel's centre, each on a texel corner
@@ -65,19 +68,33 @@ fn downsample_value(id: vec2<u32>, size: vec2<u32>) -> vec3<f32> {
     //   f . g . h
     //   . i . j .
     //   k . l . m
-    let a = source_tap(uv + texel * vec2<f32>(-2.0, -2.0));
-    let b = source_tap(uv + texel * vec2<f32>(0.0, -2.0));
-    let c = source_tap(uv + texel * vec2<f32>(2.0, -2.0));
-    let d = source_tap(uv + texel * vec2<f32>(-1.0, -1.0));
-    let e = source_tap(uv + texel * vec2<f32>(1.0, -1.0));
-    let f = source_tap(uv + texel * vec2<f32>(-2.0, 0.0));
-    let g = source_tap(uv);
-    let h = source_tap(uv + texel * vec2<f32>(2.0, 0.0));
-    let i = source_tap(uv + texel * vec2<f32>(-1.0, 1.0));
-    let j = source_tap(uv + texel * vec2<f32>(1.0, 1.0));
-    let k = source_tap(uv + texel * vec2<f32>(-2.0, 2.0));
-    let l = source_tap(uv + texel * vec2<f32>(0.0, 2.0));
-    let m = source_tap(uv + texel * vec2<f32>(2.0, 2.0));
+    let a4 = source_tap(uv + texel * vec2<f32>(-2.0, -2.0));
+    let b4 = source_tap(uv + texel * vec2<f32>(0.0, -2.0));
+    let c4 = source_tap(uv + texel * vec2<f32>(2.0, -2.0));
+    let d4 = source_tap(uv + texel * vec2<f32>(-1.0, -1.0));
+    let e4 = source_tap(uv + texel * vec2<f32>(1.0, -1.0));
+    let f4 = source_tap(uv + texel * vec2<f32>(-2.0, 0.0));
+    let g4 = source_tap(uv);
+    let h4 = source_tap(uv + texel * vec2<f32>(2.0, 0.0));
+    let i4 = source_tap(uv + texel * vec2<f32>(-1.0, 1.0));
+    let j4 = source_tap(uv + texel * vec2<f32>(1.0, 1.0));
+    let k4 = source_tap(uv + texel * vec2<f32>(-2.0, 2.0));
+    let l4 = source_tap(uv + texel * vec2<f32>(0.0, 2.0));
+    let m4 = source_tap(uv + texel * vec2<f32>(2.0, 2.0));
+    let marks = a4.w + b4.w + c4.w + d4.w + e4.w + f4.w + g4.w + h4.w + i4.w + j4.w + k4.w + l4.w + m4.w;
+    let a = a4.rgb;
+    let b = b4.rgb;
+    let c = c4.rgb;
+    let d = d4.rgb;
+    let e = e4.rgb;
+    let f = f4.rgb;
+    let g = g4.rgb;
+    let h = h4.rgb;
+    let i = i4.rgb;
+    let j = j4.rgb;
+    let k = k4.rgb;
+    let l = l4.rgb;
+    let m = m4.rgb;
     // Five boxes of four taps: the centre box weighs a half, each corner box an eighth.
     let centre = (d + e + i + j) * 0.25;
     let top_left = (a + b + f + g) * 0.25;
@@ -90,7 +107,7 @@ fn downsample_value(id: vec2<u32>, size: vec2<u32>) -> vec3<f32> {
     let w3 = box_weight(bottom_left, 0.125);
     let w4 = box_weight(bottom_right, 0.125);
     let sum = centre * w0 + top_left * w1 + top_right * w2 + bottom_left * w3 + bottom_right * w4;
-    return sum / (w0 + w1 + w2 + w3 + w4);
+    return vec4<f32>(sum / (w0 + w1 + w2 + w3 + w4), marks);
 }
 
 @compute @workgroup_size(8, 8)
@@ -99,7 +116,7 @@ fn downsample(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= size) {
         return;
     }
-    textureStore(destination, id.xy, vec4<f32>(downsample_value(id.xy, size), 1.0));
+    textureStore(destination, id.xy, vec4<f32>(downsample_value(id.xy, size).rgb, 1.0));
 }
 
 struct Exposure {
@@ -144,8 +161,8 @@ var<workgroup> first_keys: array<u32, 64>;
 
 // `downsample` of the first level, binning each stored texel's luminance (the pre-exposure
 // divided out) into the frame's histogram: the histogram `exposure.wgsl` builds from the stored
-// level, bin for bin. Each row of eight texels adds its runs of equal bins to a shared histogram,
-// merged into the frame's once per bin.
+// level, bin for bin, but for the screens of a ship. Each row of eight texels adds its runs of
+// equal bins to a shared histogram, merged into the frame's once per bin.
 @compute @workgroup_size(8, 8)
 fn downsample_first(
     @builtin(global_invocation_id) id: vec3<u32>,
@@ -158,13 +175,15 @@ fn downsample_first(
     let size = textureDimensions(destination);
     var key = NO_BIN;
     if all(id.xy < size) {
-        let out = downsample_value(id.xy, size);
+        let value = downsample_value(id.xy, size);
+        let out = value.rgb;
         textureStore(destination, id.xy, vec4<f32>(out, 1.0));
         // The value as the rgba16float level stores it.
         let rg = unpack2x16float(pack2x16float(out.rg));
         let stored = vec3<f32>(rg, unpack2x16float(pack2x16float(vec2<f32>(out.b, 0.0))).x);
         let pre = select(1.0, previous.pre, finite(previous.pre) && previous.pre > 0.0);
-        key = bin_of(dot(stored, LUMA) / pre);
+        // A texel with light from a screen counts as black, which the metering leaves out.
+        key = select(bin_of(dot(stored, LUMA) / pre), 0u, value.w < 0.0);
     }
     first_keys[index] = key;
     workgroupBarrier();
