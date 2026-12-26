@@ -302,6 +302,43 @@ fn a_parked_ship_far_from_the_player_still_wakes() {
     }
 }
 
+#[test]
+fn fuel_for_a_parked_ship_wakes_it_and_it_parks_again() {
+    let mut rig = Rig::new(0.2);
+    let id = rig.id;
+    rig.until("asleep", |r| r.state().asleep);
+    let place = rig.state().pose.position_m;
+    rig.view.player.mode = PlayerMode::Fly;
+    rig.view.camera.position.m += rig.up * 5_000.0;
+    let is_parked = |r: &Rig| r.ships.get(id).unwrap().parked.is_some();
+    rig.until("parked", is_parked);
+    rig.ships.add_fuel(id, 10.0);
+    rig.until("awake", |r| !is_parked(r));
+    rig.until("parked again", |r| is_parked(r) && r.state().asleep);
+    assert!(rig.state().pose.position_m.distance(place) < 0.01);
+}
+
+#[test]
+fn a_thing_that_only_stands_takes_no_fuel() {
+    let mut rig = Rig::over(scene(), test_ship, 1.0);
+    let before = rig.state().clone();
+    rig.ships.add_fuel(rig.id, 10.0);
+    assert_eq!(rig.state(), &before);
+    assert!(!rig.ships.get(rig.id).unwrap().disturbed);
+}
+
+/// The planet that the ships report is the one they fly round, also while a new one is made.
+#[test]
+fn there_is_no_globe_between_two_worlds() {
+    let mut rig = Rig::new(0.2);
+    rig.steps(1);
+    assert!(rig.ships.globe().is_some());
+    rig.ships.change_worlds();
+    assert_eq!(rig.ships.globe(), None);
+    rig.steps(1);
+    assert!(rig.ships.globe().is_some());
+}
+
 /// In the air with the pilot in the seat, the world is built again.
 #[test]
 fn a_new_world_holds_a_ship_in_flight_until_its_ground_is_there() {

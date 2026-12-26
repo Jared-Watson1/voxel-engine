@@ -473,6 +473,34 @@ pub(crate) fn station_ship(door_outside: bool) -> ShipModel {
     model
 }
 
+/// The door of [`with_port_door`] in the back room: columns, rows and layers of the hull.
+#[cfg(test)]
+pub(crate) const PORT_DOOR: [std::ops::Range<u32>; 3] = [0..2, 2..18, 24..34];
+
+/// A ship with a second door, to port, that has neither a ramp nor a dock.
+#[cfg(test)]
+pub(crate) fn with_port_door(mut model: ShipModel) -> ShipModel {
+    let [across, high, along] = PORT_DOOR;
+    let size = model.hull.grid.size;
+    for (x, y, z) in along.flat_map(|z| {
+        let (across, high) = (across.clone(), high.clone());
+        high.flat_map(move |y| across.clone().map(move |x| (x, y, z)))
+    }) {
+        let i = (x + size.x * (y + size.y * z)) as usize;
+        model.hull.grid.cells[i] = 0;
+        model.hull.inside[i] = 0;
+        model.hull.room[i] = if x == 1 { BACK + 1 } else { 0 };
+    }
+    model.doors.push(Door {
+        name: "port door".into(),
+        way: block_m(&PORT_DOOR),
+        out: DVec3::NEG_X,
+        ramp: None,
+        open_s: 1.0,
+    });
+    model
+}
+
 /// A ship of the hauler's size: 132 x 66 x 152 hull cells with five rooms, 63 parts of 1/32 m
 /// voxels, 27 paints, 20 lamps, and a skin of plates that keeps the faces from merging too well.
 #[cfg(test)]

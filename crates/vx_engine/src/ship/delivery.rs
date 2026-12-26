@@ -76,6 +76,13 @@ pub(super) fn build_asset(jobs: &JobSystem, dir: &Path) -> Receiver<Delivery> {
     start_build(jobs, Some(dir.to_path_buf()), move || load(&source))
 }
 
+/// Frees what a build made in a job: that much memory takes up to 2.5 ms.
+fn give_back(jobs: &JobSystem, made: impl Send + 'static) {
+    let job = move |_: &CancelToken| drop(made);
+    let last = Priority::streaming(4);
+    jobs.spawn(STAGE_SHIPS, last, CancelToken::new(), job);
+}
+
 impl Ships {
     /// Takes in what the build jobs have finished and starts those that changed files ask for.
     /// At most one mesh moves on to the GPU, a part of it, because a whole one is up to 20 MB: its
@@ -86,6 +93,9 @@ impl Ships {
         let begin = Instant::now();
         for handle in self.to_free.drain(..) {
             meshes.free(handle);
+        }
+        for build in self.to_drop.drain(..) {
+            give_back(jobs, build);
         }
         let mut uploads = false;
         for ship in &mut self.ships {
@@ -115,10 +125,7 @@ impl Ship {
             let most = Budgets::SHIP_UPLOAD_BYTES_PER_FRAME;
             if meshes.fill(handle, &ready.mesh, most) {
                 let mesh = self.arrive(*ready, handle, meshes, physics);
-                // Giving back that much memory takes up to 2.5 ms.
-                let give_back = move |_: &CancelToken| drop(mesh);
-                let last = Priority::streaming(4);
-                jobs.spawn(STAGE_SHIPS, last, CancelToken::new(), give_back);
+                give_back(jobs, mesh);
             } else {
                 self.arriving = Some((ready, handle));
             }
