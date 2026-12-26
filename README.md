@@ -4,6 +4,8 @@ A from scratch voxel game engine in Rust and wgpu for procedurally generated pla
 
 Milestone M2.5 (the playable surface slice: walking and jumping on the terrain under radial gravity, a HUD with a compass and waypoints, digging that finds soil and rock) sits on top of M2 (small planet, surface to orbit, under a real sky), M1 and M0: a 10 km planet of seeded noise terrain as one voxel octree from 1 m voxels at the feet to the whole planet from orbit, Transvoxel transition cells between levels, a render origin that keeps everything exact in f32, a simulation clock with Keplerian rails for the star, the planet and a moon, the Hillaire atmosphere with deferred lighting and HDR, dig and place brushes at every level, named performance budgets in the overlay, and a headless chunk benchmark.
 
+The engine is the library crate `vx_engine`, and the game in `vx_game` is built on top of it.
+
 Engineering rules, the stack, the crate layout and the conventions are in [CLAUDE.md](CLAUDE.md). Design, research, decisions and the roadmap live outside the repo in the project's notes vault.
 
 ## Run

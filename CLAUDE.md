@@ -18,7 +18,7 @@ The look is based on the indie voxel game Lay of the Land (Jared, 2026-10-27). T
 
 ## Status
 
-On `main`: M0 to M4.8 (a planet from a cached atlas, landmarks, corridor rivers, vegetation, atmosphere and shadows, quality presets) and the M4.6 close: local air (D60), lakes and ice (D56, D62), the 300 km default world (D73), ground plants that reach further (D74). Open in M4.8: the High walk exit (8 % off M4.7), landmark ranking and near viewpoints, a measurement on the M1, Jared's walk through. Next: tributaries (D55) and braided threads, then M5, which waits on D7 and D65. Every milestone as built, with its numbers, is in the vault: `Product/Voxel Engine State Log — Milestones as Built.md`. Keep this section under ten lines; history goes there.
+On `main`: M0 to M4.8 (a planet from a cached atlas, landmarks, corridor rivers, vegetation, atmosphere and shadows, quality presets) and the M4.6 close: local air (D60), lakes and ice (D56, D62), the 300 km default world (D73), ground plants that reach further (D74). Open in M4.8: the High walk exit (8 % off M4.7), landmark ranking and near viewpoints, a measurement on the M1, Jared's walk through. Next: tributaries (D55) and braided threads, then M5: the engine split (D65) is done on branch `m5-engine-split`, the physics waits on D7. Every milestone as built, with its numbers, is in the vault: `Product/Voxel Engine State Log — Milestones as Built.md`. Keep this section under ten lines; history goes there.
 
 ## Stack (D1, accepted 2026-10-26)
 
@@ -37,20 +37,20 @@ Versions are the latest stable on crates.io when added (2026-10-26). All pure Ru
 | Crate | Version | License | Used by | Why | Added |
 |---|---|---|---|---|---|
 | wgpu | 30.0.1 | MIT OR Apache-2.0 | vx_render | graphics and compute on Metal, Vulkan, DX12 (D1) | M0 |
-| winit | 0.30.13 | Apache-2.0 | vx_render, vx_game | window and input; 0.30 because egui-winit 0.37 pins it (D1) | M0 |
-| egui, egui-wgpu, egui-winit | 0.37.0 | MIT OR Apache-2.0 | vx_render, vx_game | debug overlay; egui with `default_fonts` (D1) | M0 |
-| glam | 0.34.1 | MIT OR Apache-2.0 | vx_core, vx_voxel, vx_render, vx_game | f64 world math and f32 render math (D1, D4) | M0 |
+| winit | 0.30.13 | Apache-2.0 | vx_render, vx_engine, vx_game | window and input; 0.30 because egui-winit 0.37 pins it (D1) | M0 |
+| egui, egui-wgpu, egui-winit | 0.37.0 | MIT OR Apache-2.0 | vx_render (egui, egui-wgpu), vx_engine (egui, egui-winit), vx_game (egui) | debug overlay and HUD; egui with `default_fonts` (D1) | M0 |
+| glam | 0.34.1 | MIT OR Apache-2.0 | every crate but vx_physics | f64 world math and f32 render math (D1, D4) | M0 |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | vx_core, vx_render, vx_worldgen | `Pod` uniform and vertex structs (engineering rule 9); the atlas cache file's raw channel arrays (M3) | M0 |
 | pollster | 1.0.1 | Apache-2.0 OR MIT | vx_render | resolves adapter, device and error scope futures on native | M0 |
-| anyhow | 1.0.104 | MIT OR Apache-2.0 | vx_game | errors in the binary | M0 |
-| thiserror | 2.0.21 | MIT OR Apache-2.0 | vx_core, vx_render | errors in library crates | M0 |
-| tracing, tracing-subscriber | 0.1.44, 0.3.23 | MIT | vx_core, vx_render, vx_game, vx_worldgen (tracing) | logs; the atlas cache's write failures (M3) | M0 |
-| profiling | 1.0.18 | MIT OR Apache-2.0 | vx_voxel, vx_render, vx_game | profiler scopes, zero cost without the `profile` feature | M0 |
-| puffin, puffin_http | 0.20.0, 0.17.0 | MIT OR Apache-2.0 | vx_game (`profile` feature) | profiler backend and server; tracy-client was not used because it compiles C++ | M0 |
+| anyhow | 1.0.104 | MIT OR Apache-2.0 | vx_engine, vx_game | errors in the engine's app and in games | M0 |
+| thiserror | 2.0.21 | MIT OR Apache-2.0 | vx_core, vx_voxel, vx_universe, vx_render | errors in library crates | M0 |
+| tracing, tracing-subscriber | 0.1.44, 0.3.23 | MIT | vx_core, vx_worldgen, vx_render, vx_engine, vx_game (tracing), vx_engine (tracing-subscriber) | logs; the atlas cache's write failures (M3) | M0 |
+| profiling | 1.0.18 | MIT OR Apache-2.0 | vx_voxel, vx_worldgen, vx_render, vx_engine | profiler scopes, zero cost without the `profile` feature | M0 |
+| puffin, puffin_http | 0.20.0, 0.17.0 | MIT OR Apache-2.0 | vx_engine (`profile` feature, which the feature of vx_game turns on) | profiler backend and server; tracy-client was not used because it compiles C++ | M0 |
 | notify | 8.2.1 | CC0-1.0 | vx_core | file watching for shader and config hot reload (9.0 is a release candidate) | M0 |
-| serde, ron | 1.0.229, 0.12.2 | MIT OR Apache-2.0 | vx_core, vx_game | `WorldConfig` and scene config files (D11) | M0 |
+| serde, ron | 1.0.229, 0.12.2 | MIT OR Apache-2.0 | vx_core, vx_universe | `WorldConfig` and star system config files (D11) | M0 |
 | transvoxel-data | 0.2.1 | MIT | vx_voxel | Lengyel's Transvoxel cell tables for the vendored extraction in `vx_voxel::transvoxel` (D22, D26); the `transvoxel` 2.0.0 crate itself was removed in M2 (its extraction is vendored with attribution, MIT OR Apache-2.0); the vault still lists the license of Lengyel's original tables as unverified | M2 |
-| png | 0.18.1 | MIT OR Apache-2.0 | vx_game, vx_tools | screenshot encoding on a worker thread; the atlas viewer's channel images (M3) | M0 |
+| png | 0.18.1 | MIT OR Apache-2.0 | vx_engine, vx_tools | screenshot encoding on a worker thread; the atlas viewer's channel images (M3) | M0 |
 | fastnoise-lite | 1.1.1 | MIT | vx_worldgen (dev dependency) | the reference the vendored four lane OpenSimplex2S and OpenSimplex2 kernels in `vx_worldgen::simplex` are tested against bit for bit (D13, D29); the kernels themselves are vendored from this crate, MIT, attributed in the module; pulls only `num-traits` | M1, vendored at the M2 gate |
 
 ## Crate layout
@@ -63,18 +63,30 @@ crates/vx_worldgen     planet parameters, planet atlas (plates, uplift, erosion,
 crates/vx_universe     star system model, Keplerian propagation, spheres of influence, frames and rebasing, simulation time and warp
 crates/vx_render       wgpu device, frame graph, GPU driven terrain pass, far surface patches, atmosphere, ocean, shadows, post, debug draw, egui
 crates/vx_physics      rigid body integration, SDF terrain colliders, character controller, ship flight model, buoyancy
-crates/vx_game         the binary: window, input, app loop, player and ship states, camera, HUD, settings
+crates/vx_engine       the library a game builds on: window, loop, startup thread, planet scene, view and walker, overlay, measuring harness, the `Game` trait
+crates/vx_engine/examples/digger.rs   a second, small game on the engine
+crates/vx_game         this game: key bindings, brush, waypoints, landmarks, HUD, its flags and usage text
 crates/vx_tools        planet atlas viewer, chunk inspector, headless benchmarks
 assets/                   shaders (WGSL), config (RON), CC0 textures, data tables; no hand authored meshes
 ```
 
-M2 state: `vx_core` (frames, `camera_relative`, reverse-Z `Projection`, `FixedStep`, `WorldConfig` with the LOD and render origin fields, `PlanetParams` with `TerrainParams` and `AtmosphereParams`, `FileWatcher`, the `JobSystem`, `Budgets` and `BudgetMonitor`, the 16 byte `PackedVertex` with the transition flag and `secondary_position_voxels`), `vx_voxel` (`ChunkKey` with levels, `Face`, the dense `Chunk`, `SampleBlock` and `transition_slab`, `ChunkStore`, `Brush`, the `LodTree`, `mesh_chunk_lod` through the vendored `transvoxel` module), `vx_worldgen` (`PlanetSampler` with its cube sphere height grid and tile cache, `material_textures`), `vx_universe` (`SimClock`, Kepler orbits, `RotationState`, `StarSystem` and `SystemConfig`), `vx_render` (device, persistent chunk table, compute culling with the horizon test and transition ranges, G-buffer terrain, Hillaire LUTs, deferred lighting, tonemap, GPU pass timings, egui, hot reload of every shader, frame capture), `vx_game` (the planet `World` driven by the octree, render origin, brushes and picking, the indexed edit log and edit batches in `edits`, the radial `FlyCamera`, the kinematic `Player` on the signed distance field, the `Sky` clock, `nav` for compass, bearings and waypoints, the `hud`, scripted surface loop, descent and walk test, overlay, automation flags) and `vx_tools` (`bench-chunk` on the planet) have code. `vx_physics` is an empty stub until M5. `vx_render` depends on `vx_core` only; `vx_worldgen` depends on `vx_voxel`; `vx_universe` on `vx_core`.
+M2 state: `vx_core` (frames, `camera_relative`, reverse-Z `Projection`, `FixedStep`, `WorldConfig` with the LOD and render origin fields, `PlanetParams` with `TerrainParams` and `AtmosphereParams`, `FileWatcher`, the `JobSystem`, `Budgets` and `BudgetMonitor`, the 16 byte `PackedVertex` with the transition flag and `secondary_position_voxels`), `vx_voxel` (`ChunkKey` with levels, `Face`, the dense `Chunk`, `SampleBlock` and `transition_slab`, `ChunkStore`, `Brush`, the `LodTree`, `mesh_chunk_lod` through the vendored `transvoxel` module), `vx_worldgen` (`PlanetSampler` with its cube sphere height grid and tile cache, `material_textures`), `vx_universe` (`SimClock`, Kepler orbits, `RotationState`, `StarSystem` and `SystemConfig`), `vx_render` (device, persistent chunk table, compute culling with the horizon test and transition ranges, G-buffer terrain, Hillaire LUTs, deferred lighting, tonemap, GPU pass timings, egui, hot reload of every shader, frame capture), `vx_engine` (the planet `World` driven by the octree, render origin, brushes and picking, the indexed edit log and edit batches in `edits`, the radial `FlyCamera`, the kinematic `Player` on the signed distance field, the `Sky` clock, `geometry` for compass and bearings, scripted surface loop, descent and walk test, overlay, automation flags), `vx_game` (the waypoints, the `hud`) and `vx_tools` (`bench-chunk` on the planet) have code. `vx_physics` is an empty stub until M5. `vx_render` depends on `vx_core` only; `vx_worldgen` depends on `vx_voxel`; `vx_universe` on `vx_core`.
 
-M4.6 additions: `vx_core` (`FloraParams`, `PackedInstance`, the canopy bits of `PackedVertex`, `Budgets::VEGETATION_MS` and `GPU_VEGETATION_BYTES`), `vx_worldgen` (`hydro`, `ground`, `erosion_filter`, `flora` with the species, the scatter and `Flora::describe`, `planet_flora`, `RiverCorridors`, `PlanetSampler::river_at` and `ridge_at`), `vx_render` (`vegetation` with its cull, the corridor water with per body looks, the half resolution ambient), `vx_game` (`vegetation`, `water_looks`, `river_walk`, `RiverSet` building tiles on the `rivers` job stage), `vx_tools scenic --flora`.
+M4.6 additions: `vx_core` (`FloraParams`, `PackedInstance`, the canopy bits of `PackedVertex`, `Budgets::VEGETATION_MS` and `GPU_VEGETATION_BYTES`), `vx_worldgen` (`hydro`, `ground`, `erosion_filter`, `flora` with the species, the scatter and `Flora::describe`, `planet_flora`, `RiverCorridors`, `PlanetSampler::river_at` and `ridge_at`), `vx_render` (`vegetation` with its cull, the corridor water with per body looks, the half resolution ambient), `vx_engine` (`vegetation`, `water_looks`, `river_walk`, `RiverSet` building tiles on the `rivers` job stage), `vx_tools scenic --flora`.
 
-M3 additions: `vx_core` (`AtlasParams`, the reworked `TerrainParams`, `Budgets::WATER_MS`), `vx_voxel` (`Material` ids 6 to 12, `LodTree::with_shell_test`), `vx_worldgen` (`atlas` with `PlanetAtlas`, its channels on face grids with ghost rings, mips, the surface range pyramid, the placeholder and the cache file; `rivers::river_tiles`; the sampler reading the atlas), `vx_render` (`WaterLevelMap`, `WaterView`, the river mesh API, the river depth and water passes, `water.wgsl` and `river.wgsl`), `vx_game` (the atlas on the startup thread with HUD progress, the river tile set, the root count guard, the spawn on land), `vx_tools` (`atlas` viewer, `bench-chunk --atlas-cells --placeholder`). M3 close additions: `Budgets::GPU_WATER_BYTES` and `GPU_FRAME_TARGET_BYTES` with `Renderer::gpu_memory()`, `vx_render::TERRAIN_MATERIAL_IDS` (13) and `frustum_planes`, `vx_game::rivers::RiverCull`, the determinism scan's allow list in `vx_worldgen`.
+M3 additions: `vx_core` (`AtlasParams`, the reworked `TerrainParams`, `Budgets::WATER_MS`), `vx_voxel` (`Material` ids 6 to 12, `LodTree::with_shell_test`), `vx_worldgen` (`atlas` with `PlanetAtlas`, its channels on face grids with ghost rings, mips, the surface range pyramid, the placeholder and the cache file; `rivers::river_tiles`; the sampler reading the atlas), `vx_render` (`WaterLevelMap`, `WaterView`, the river mesh API, the river depth and water passes, `water.wgsl` and `river.wgsl`), `vx_engine` (the atlas on the startup thread with its progress for the HUD, the river tile set, the root count guard, the spawn on land), `vx_tools` (`atlas` viewer, `bench-chunk --atlas-cells --placeholder`). M3 close additions: `Budgets::GPU_WATER_BYTES` and `GPU_FRAME_TARGET_BYTES` with `Renderer::gpu_memory()`, `vx_render::TERRAIN_MATERIAL_IDS` (13) and `frustum_planes`, `vx_engine::scene::rivers::RiverCull`, the determinism scan's allow list in `vx_worldgen`.
 
-`vx` is short for Voxel Engine. Dependencies point downward only: `vx_game` depends on everything, `vx_core` on nothing in the workspace. `vx_render` never depends on `vx_worldgen` or `vx_physics`; it receives meshes and parameters.
+`vx` is short for Voxel Engine. Dependencies point downward only: `vx_core` depends on nothing in the workspace. `vx_render` never depends on `vx_worldgen` or `vx_physics`; it receives meshes and parameters. `vx_engine` depends on `vx_core`, `vx_voxel`, `vx_worldgen`, `vx_universe` and `vx_render`, and only games depend on `vx_engine`.
+
+### Where new work goes (D65)
+
+- `vx_physics`: forces and control laws, that is rigid bodies, thrusters, landing gear, lift and drag, and the flight computer, all from a plain description of a ship. It knows nothing of rendering, input or a particular ship. A game reaches it through `Game::fixed_update`.
+- `vx_engine`: what any game could use.
+- `vx_game`: the content and the rules of this game.
+
+A new game is a type that implements `vx_engine::Game` and a `main` that calls `vx_engine::run::<G>()`; `crates/vx_engine/examples/digger.rs` is the model.
+The engine calls the hooks (`init`, `scene_ready`, `input`, `fixed_update`, `update`, `ui`) on the main thread with a `Ctx`: the scene, the view, the renderer, the jobs, the flags and the shell.
+Heavy work goes to jobs (`Ctx::jobs`) or, inside the engine, to the startup thread, never into a hook (D9).
 
 ## Engineering rules
 
@@ -98,7 +110,7 @@ These follow from the pillars in the design document. The pillar order (performa
 - Comments only where they add information the code cannot: an invariant, a non obvious reason, a reference (paper, decision number, URL). No comments that restate the code. No pronouns in comments or docs (no "we", "I", "you"); describe the thing.
 - No emojis anywhere, including commit messages and UI strings. Avoid dashes inside sentences in docs and comments; use a period, comma, colon or parentheses.
 - Names: `snake_case` for modules and functions, types in `CamelCase`, SI units in names where the unit is not obvious (`radius_m`, `dt_s`, `altitude_km`). Frames in type names where it matters (`BodyFixedPos`, `SystemPos`).
-- Errors: `thiserror` in library crates, `anyhow` in the binary. No `unwrap()` outside tests and the first lines of `main` except on invariants that are documented as such.
+- Errors: `thiserror` in library crates, `anyhow` in `vx_engine` and in games. No `unwrap()` outside tests and the first lines of `main` except on invariants that are documented as such.
 - Public API of every crate is small and documented with `///`; internal modules are `pub(crate)`.
 - Tests next to the code (`#[cfg(test)]`), integration tests in `tests/` for cross crate behaviour (frames, pipeline), property style tests for SDF and meshing invariants (closed meshes, outward normals, no NaN).
 - Commit messages: a short imperative subject naming the milestone or system (`M0: reverse-Z projection and camera relative frame`), a body that says why, and the decision numbers touched.
@@ -127,6 +139,7 @@ cargo run --release -p vx_game -- --no-atlas-cache              build the planet
 cargo run --release -p vx_game -- --quality medium               a quality preset (low, medium, high, ultra); default: quality in world.ron, else high in automated runs, else medium on an integrated GPU, low on a software rasteriser, high otherwise
 cargo run --release -p vx_game -- --render-scale 0.75           render the scene at 0.75 of the window and upscale it (0.5 to 1.0; the HUD and overlay stay at full resolution)
 cargo run --release -p vx_game -- --dynamic-resolution --frame-time-target 8.3   adjust the render scale to hold a GPU time per frame
+cargo run --release -p vx_engine --example digger -- --hole-m 4   the second game on the engine (its own flags with --help)
 cargo run --release -p vx_tools -- atlas --radius-km 300 --seed 12 --out /tmp/atlas   build or load the atlas, write channel PNGs, print a BENCH-ATLAS line
 cargo run --release -p vx_tools -- scenic --radius-km 300 --seed 12   river valley viewpoints of the shipped world (D73) as --latitude --longitude --heading flags (also --shore, --lakes, and --flora for forests, the tree line, grassland and dry land)
 cargo run --release -p vx_game -- --no-vegetation --walk-test   without plants and rocks, the A/B of VEGETATION_MS

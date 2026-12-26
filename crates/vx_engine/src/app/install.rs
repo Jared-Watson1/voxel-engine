@@ -334,8 +334,8 @@ impl Running {
         self.hook(args, |ctx| game.scene_ready(ctx));
     }
 
-    /// Stands on the surface at `dir` (from [`spawn_direction`]), at the requested local time,
-    /// facing `heading_deg`, or the sun along the horizon (in the morning, the sunrise).
+    /// Stands on the surface at `dir` (from `startup::spawn_direction`), at the requested local
+    /// time, facing `heading_deg`, or the sun along the horizon (in the morning, the sunrise).
     fn place_camera(&mut self, scene: &mut PlanetScene, dir: DVec3, heading_deg: Option<f64>) {
         let time_of_day = self.start_time_of_day.unwrap_or(START_TIME_OF_DAY);
         scene.sky_mut().set_local_time(dir, time_of_day);
