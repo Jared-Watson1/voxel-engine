@@ -7,6 +7,11 @@ use glam::{DVec3, Mat4, Vec2, Vec4};
 /// Off screen markers sit this fraction of the half extent from the centre.
 const EDGE_FRACTION: f32 = 0.92;
 
+/// The unit up at a body fixed point of the planet, away from its centre.
+pub(crate) fn radial_up(p: DVec3) -> DVec3 {
+    p.normalize_or(DVec3::Y)
+}
+
 /// North and east at `position`: north is the body's +Y pole projected on the tangent plane,
 /// east is north turned a quarter turn clockwise seen from above (towards -Z on the prime
 /// meridian, vx_universe's convention). At the poles the +X axis stands in for north.

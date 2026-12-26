@@ -279,14 +279,15 @@ impl PlanetScene {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::mpsc::channel;
 
     use vx_worldgen::PlanetAtlas;
 
     use super::*;
 
-    fn scene() -> PlanetScene {
+    /// A scene of a small placeholder planet with nothing resident.
+    pub(crate) fn scene() -> PlanetScene {
         let mut params = PlanetParams {
             radius_km: 10.0,
             ..PlanetParams::default()

@@ -86,7 +86,7 @@ struct Running {
     quit: bool,
     /// The time spent in hooks since it was last taken, for `FrameSections::game_ms`.
     game_ms: f64,
-    /// The steps of [`Game::fixed_update`].
+    /// The clock of the walker's steps and of [`Game::fixed_update`], in real time.
     fixed_step: FixedStep,
     world_path: PathBuf,
     system_path: PathBuf,

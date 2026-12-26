@@ -3,12 +3,14 @@
 use std::time::Instant;
 
 use glam::{DVec3, Vec3};
-use vx_core::Budgets;
+use vx_core::{Budgets, FixedStep};
 use vx_render::{EguiFrame, FrameInput, FrameStatus, PlanetView};
 
 use super::Running;
 use crate::args::EngineArgs;
+use crate::control::ViewController;
 use crate::control::camera::{FlyCamera, MoveInput};
+use crate::control::geometry::radial_up;
 use crate::control::player::{self, PlayerMode, STEP_S};
 use crate::game::Game;
 use crate::harness::flight::Flight;
@@ -28,6 +30,49 @@ const GPU_SPIKE_LOG_LIMIT: u32 = 24;
 /// A measured frame this long is logged with its sections, so a rare stall names its cause
 /// instead of hiding in the maximum.
 const LONG_FRAME_MS: f64 = 2.0 * Budgets::FRAME_MS;
+
+/// The fixed steps of one frame. The keys and the heading at its start hold for all of them.
+struct Steps {
+    left: u32,
+    input: MoveInput,
+    heading: DVec3,
+}
+
+impl Steps {
+    /// Takes the steps that `dt_s` of real time covers from the clock.
+    fn begin(clock: &mut FixedStep, dt_s: f64, view: &ViewController) -> Self {
+        Self {
+            left: clock.advance(dt_s),
+            input: view.input,
+            heading: view.camera.forward(),
+        }
+    }
+
+    /// Runs the engine's part of the next step: the walker's, in walk mode with a world and
+    /// without a scripted flight. `false` when the frame has no step left; after `true` the
+    /// game's part of the step is due.
+    fn run_next(&mut self, view: &mut ViewController, scene: Option<&PlanetScene>) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        if let Some(scene) = scene
+            && view.flight.is_none()
+            && view.player.mode == PlayerMode::Walk
+        {
+            profiling::scope!("player");
+            view.player.step(
+                self.input,
+                self.heading,
+                STEP_S,
+                scene.planet().surface_gravity_m_s2,
+                &radial_up,
+                &|p: DVec3| scene.distance_m_at(p),
+            );
+        }
+        true
+    }
+}
 
 impl Running {
     /// Runs one frame. Returns an exit code when automation has finished.
@@ -55,10 +100,11 @@ impl Running {
                 scene.advance_sky(dt_s);
             }
             self.scripted_walk(args);
-            self.update_camera(dt_s);
-            for _ in 0..self.fixed_step.advance(dt_s) {
+            let mut steps = Steps::begin(&mut self.fixed_step, dt_s, &self.view);
+            while steps.run_next(&mut self.view, self.scene.as_ref()) {
                 self.hook(args, |ctx| game.fixed_update(ctx, STEP_S));
             }
+            self.update_camera(dt_s);
             let measuring = matches!(self.automation, Automation::Measuring { .. });
             if let Some(scene) = &mut self.scene {
                 if measuring && args.walk_test {
@@ -298,6 +344,7 @@ impl Running {
         ms
     }
 
+    /// Moves the camera: along the scripted flight, to the eye of the walker or by the keys.
     fn update_camera(&mut self, dt_s: f64) {
         let measuring = matches!(self.automation, Automation::Measuring { .. });
         let Some(scene) = &self.scene else {
@@ -313,18 +360,8 @@ impl Running {
             self.view.camera = FlyCamera::looking_at(position, target, self.view.camera.projection);
             self.view.camera.speed_scale = speed_scale;
         } else {
-            let field = |p: DVec3| scene.distance_m_at(p);
             match self.view.player.mode {
                 PlayerMode::Walk => {
-                    profiling::scope!("player");
-                    let g = scene.planet().surface_gravity_m_s2;
-                    self.view.player.advance(
-                        self.view.input,
-                        self.view.camera.forward(),
-                        dt_s,
-                        g,
-                        &field,
-                    );
                     self.view.camera.position.m = self.view.player.eye_m();
                     let altitude = scene.altitude_m(self.view.camera.position.m);
                     self.view.camera.stop();
@@ -338,6 +375,7 @@ impl Running {
                     self.view.camera.update(self.view.input, dt_s, altitude);
                     // Automated runs keep the M2 start pose for comparable numbers and captures.
                     if self.view.fly_clearance {
+                        let field = |p: DVec3| scene.distance_m_at(p);
                         let before = self.view.camera.position.m;
                         let cleared = player::keep_clear(before, player::FLY_CLEARANCE_M, &field);
                         if cleared != before {
@@ -466,5 +504,58 @@ impl Running {
                 Some(code)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vx_core::{Projection, WorldPos};
+
+    use super::*;
+    use crate::control::player::{MAX_STEPS_PER_FRAME, Player};
+    use crate::scene::tests::scene;
+
+    /// Automated runs hold the sky at warp 0 and the walk test still walks.
+    #[test]
+    fn the_walker_steps_while_the_sky_is_held() {
+        let mut scene = scene();
+        scene.sky_mut().set_warp(0.0);
+        let sky_s = scene.sky().time_s();
+        let ground = scene.planet().radius_m() + scene.sampler().height_m(DVec3::Y);
+        let eye = DVec3::Y * (ground + player::BODY_RADIUS_M + player::EYE_ABOVE_FEET_M);
+        let position = WorldPos::body_fixed(eye);
+        let projection = Projection {
+            fov_y_rad: 1.0,
+            aspect: 1.5,
+            near_m: 0.05,
+        };
+        let camera = FlyCamera::looking_at(position, eye + DVec3::X, projection);
+        let mut walker = Player::new(PlayerMode::Walk, position);
+        walker.stand_under_eye(eye, &radial_up);
+        let start = walker.feet.m;
+        let mut view = ViewController::new(camera, walker, true);
+        view.input.forward = true;
+
+        let mut clock = FixedStep::new(STEP_S, MAX_STEPS_PER_FRAME);
+        let mut count = 0;
+        for _ in 0..60 {
+            scene.advance_sky(1.0 / 60.0);
+            let mut steps = Steps::begin(&mut clock, 1.0 / 60.0, &view);
+            while steps.run_next(&mut view, Some(&scene)) {
+                count += 1;
+            }
+        }
+        assert!((119..=121).contains(&count), "{count} steps");
+        let walked = (view.player.feet.m - start).length();
+        assert!(walked > 1.0, "walked {walked} m");
+        assert_eq!(scene.sky().time_s(), sky_s);
+
+        // The clock goes on for the game while the walker does not: flying, or without a world.
+        let feet = view.player.feet.m;
+        let mut steps = Steps::begin(&mut clock, 1.0 / 30.0, &view);
+        assert!(steps.run_next(&mut view, None));
+        view.player.mode = PlayerMode::Fly;
+        assert!(steps.run_next(&mut view, Some(&scene)));
+        assert_eq!(view.player.feet.m, feet);
     }
 }

@@ -51,13 +51,16 @@ pub trait Game: Sized + 'static {
         Handled::No
     }
 
-    /// A fixed step of `dt_s`, in real time whatever the warp of the sky.
+    /// A fixed step of `dt_s`, in real time whatever the warp of the sky. In walk mode the
+    /// player has just taken the same step; the camera moves to its eye after the last step of
+    /// the frame.
     fn fixed_update(&mut self, _ctx: &mut Ctx, _dt_s: f64) {}
 
     /// Once per frame, after the view moved and the scene streamed around it.
     fn update(&mut self, _ctx: &mut Ctx, _dt_s: f64) {}
 
-    /// Draws the game's interface, under the debug overlay.
+    /// Draws the game's interface, under the debug overlay. egui may run it more than once in a
+    /// frame, so it should not change the game's state.
     fn ui(&mut self, _ctx: &Ctx, _egui: &egui::Context) {}
 
     /// Rows of the debug overlay, each a label and its text.

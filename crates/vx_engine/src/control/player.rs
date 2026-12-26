@@ -1,15 +1,16 @@
 //! The player on the surface (M2.5): a kinematic character on the signed distance field under
-//! gravity towards the planet centre in walk mode, or the M2 fly camera in fly mode. M5 may
-//! replace the walker with the physics library's character controller (D7); the field query and
-//! the inputs stay the same.
+//! gravity along the up its caller gives (radial on the planet) in walk mode, or the M2 fly camera
+//! in fly mode. M5 may replace the walker with the physics library's character controller (D7);
+//! the field query and the inputs stay the same.
 
 use glam::DVec3;
-use vx_core::{FixedStep, WorldPos};
+use vx_core::WorldPos;
 
 use crate::control::camera::MoveInput;
-use crate::control::geometry::tangent_axes;
+use crate::control::geometry::{radial_up, tangent_axes};
 
-/// Fixed simulation step of the character, so the motion is the same at any frame rate (rule 8).
+/// Fixed simulation step of the character and of the game, so the motion is the same at any frame
+/// rate (rule 8).
 pub const STEP_S: f64 = 1.0 / 120.0;
 /// Steps run in one frame at most; time beyond them is dropped (`FixedStep`).
 pub const MAX_STEPS_PER_FRAME: u32 = 8;
@@ -75,6 +76,8 @@ pub struct Player {
     pub mode: PlayerMode,
     /// Centre of the feet sphere, body fixed.
     pub feet: WorldPos,
+    /// See [`Player::up`].
+    up: DVec3,
     pub(crate) velocity_m_s: DVec3,
     /// Level velocity the legs drive, eased towards the keys' target. Kept apart from
     /// `velocity_m_s` so a contact that redirects the velocity does not drain the ease.
@@ -84,37 +87,37 @@ pub struct Player {
     jump_held: bool,
     /// Time left of a step up's hold (see `STEP_HOLD_S`).
     step_hold_s: f64,
-    step: FixedStep,
 }
 
 impl Player {
+    /// A character at rest whose up is the radial one until it is placed or steps.
     pub(crate) fn new(mode: PlayerMode, feet: WorldPos) -> Self {
         Self {
             mode,
             feet,
+            up: radial_up(feet.m),
             velocity_m_s: DVec3::ZERO,
             drive_m_s: DVec3::ZERO,
             grounded: false,
-            ground_normal: feet.m.normalize_or(DVec3::Y),
+            ground_normal: radial_up(feet.m),
             jump_held: false,
             step_hold_s: 0.0,
-            step: FixedStep::new(STEP_S, MAX_STEPS_PER_FRAME),
         }
     }
 
-    /// Radial up at the feet.
+    /// The up at the feet since the last step or placement.
     pub(crate) fn up(&self) -> DVec3 {
-        self.feet.m.normalize_or(DVec3::Y)
+        self.up
     }
 
     pub(crate) fn eye_m(&self) -> DVec3 {
         self.feet.m + self.up() * EYE_ABOVE_FEET_M
     }
 
-    /// Puts the feet under an eye position, at rest.
-    pub(crate) fn stand_under_eye(&mut self, eye_m: DVec3) {
-        let up = eye_m.normalize_or(DVec3::Y);
-        self.feet.m = eye_m - up * EYE_ABOVE_FEET_M;
+    /// Puts the feet under an eye position, at rest. `up_at` is the unit up at a point.
+    pub(crate) fn stand_under_eye(&mut self, eye_m: DVec3, up_at: &impl Fn(DVec3) -> DVec3) {
+        self.feet.m = eye_m - up_at(eye_m) * EYE_ABOVE_FEET_M;
+        self.up = up_at(self.feet.m);
         self.velocity_m_s = DVec3::ZERO;
         self.drive_m_s = DVec3::ZERO;
         self.grounded = false;
@@ -124,30 +127,19 @@ impl Player {
         self.velocity_m_s.length()
     }
 
-    /// Runs the fixed steps that `dt_s` of real time covers. `heading` is the camera's forward,
-    /// `g_m_s2` the surface gravity and `field` the signed distance in metres (negative inside).
-    pub(crate) fn advance(
+    /// Runs one fixed step of `dt_s`. `heading` is the camera's forward, `g_m_s2` the gravity
+    /// against the up, `up_at` the unit up at a point and `field` the signed distance in metres
+    /// (negative inside).
+    pub(crate) fn step(
         &mut self,
         input: MoveInput,
         heading: DVec3,
         dt_s: f64,
         g_m_s2: f64,
+        up_at: &impl Fn(DVec3) -> DVec3,
         field: &impl Fn(DVec3) -> f64,
     ) {
-        for _ in 0..self.step.advance(dt_s) {
-            self.integrate(input, heading, STEP_S, g_m_s2, field);
-        }
-    }
-
-    fn integrate(
-        &mut self,
-        input: MoveInput,
-        heading: DVec3,
-        dt_s: f64,
-        g_m_s2: f64,
-        field: &impl Fn(DVec3) -> f64,
-    ) {
-        let up = self.up();
+        let up = up_at(self.feet.m);
         let forward = heading - up * heading.dot(up);
         let forward = forward.normalize_or(tangent_axes(up).0);
         let right = forward.cross(up);
@@ -193,7 +185,7 @@ impl Player {
 
         let delta = self.velocity_m_s * dt_s;
         let start = self.feet.m;
-        let mut moved = sweep(start, delta, self.velocity_m_s, field);
+        let mut moved = sweep(start, delta, self.velocity_m_s, up_at, field);
         // A wall at the feet while walking: retry the move from a step height up. Only a ledge
         // passes: the lifted move touches no wall and the ground under the front of the lifted
         // body is within the slope limit, so a tall wall and a steep slope (whose ground ahead
@@ -202,10 +194,10 @@ impl Player {
             let lifted = start + up * STEP_HEIGHT_M;
             let clear = |p: DVec3| field(p) >= BODY_RADIUS_M;
             if clear(lifted) && clear(lifted + up * HEAD_ABOVE_FEET_M) {
-                let retry = sweep(lifted, delta, self.velocity_m_s, field);
+                let retry = sweep(lifted, delta, self.velocity_m_s, up_at, field);
                 let front = retry.pos + delta.normalize_or_zero() * BODY_RADIUS_M;
                 let range_m = STEP_HEIGHT_M + GROUND_SNAP_M;
-                if retry.wall.is_none() && ground_probe(front, range_m, field).is_some() {
+                if retry.wall.is_none() && ground_probe(front, range_m, up_at, field).is_some() {
                     moved = retry;
                     self.step_hold_s = STEP_HOLD_S;
                 }
@@ -226,14 +218,14 @@ impl Player {
         // Ground probe at the feet: resting on ground within the slope limit zeroes the speed
         // into it. A gap below closes so bumps do not launch the body, unless something holds
         // the body up: a slope contact carries it uphill, a step up keeps it over a ledge.
-        let up = pos.normalize_or(DVec3::Y);
+        let up = up_at(pos);
         let rising = self.velocity_m_s.dot(up) > 0.0 && !self.grounded;
         let range_m = if self.grounded {
             GROUND_SNAP_M
         } else {
             LANDING_RANGE_M
         };
-        match (rising, ground_probe(pos, range_m, field)) {
+        match (rising, ground_probe(pos, range_m, up_at, field)) {
             (false, Some((gap_m, n))) => {
                 let held = moved.touched || (self.step_hold_s > 0.0 && gap_m > LANDING_RANGE_M);
                 if gap_m > 0.0 && !held {
@@ -254,6 +246,7 @@ impl Player {
             _ => self.grounded = false,
         }
         self.feet.m = pos;
+        self.up = up_at(pos);
     }
 }
 
@@ -262,9 +255,14 @@ impl Player {
 /// when the ground is within `range_m` and the slope limit. The gap and the normal are read at
 /// the bottom of the sphere rather than at its centre, where a touching wall holds the distance
 /// at the body radius and the gradient blends the floor with the wall.
-fn ground_probe(pos: DVec3, range_m: f64, field: &impl Fn(DVec3) -> f64) -> Option<(f64, DVec3)> {
-    let up = pos.normalize_or(DVec3::Y);
-    let (gap_m, n) = distance_and_normal(pos - up * BODY_RADIUS_M, field);
+fn ground_probe(
+    pos: DVec3,
+    range_m: f64,
+    up_at: &impl Fn(DVec3) -> DVec3,
+    field: &impl Fn(DVec3) -> f64,
+) -> Option<(f64, DVec3)> {
+    let up = up_at(pos);
+    let (gap_m, n) = distance_and_normal(pos - up * BODY_RADIUS_M, up_at, field);
     (gap_m < range_m && n.dot(up) >= GROUND_SLOPE_LIMIT_COS).then_some((gap_m, n))
 }
 
@@ -281,7 +279,13 @@ struct Moved {
 /// Moves from `start` by `delta` in pieces no longer than `MAX_MOVE_M`, pushing the body out of
 /// the field after each and taking the speed into every contact, so the body slides along walls
 /// instead of pressing harder every step.
-fn sweep(start: DVec3, delta: DVec3, mut velocity: DVec3, field: &impl Fn(DVec3) -> f64) -> Moved {
+fn sweep(
+    start: DVec3,
+    delta: DVec3,
+    mut velocity: DVec3,
+    up_at: &impl Fn(DVec3) -> DVec3,
+    field: &impl Fn(DVec3) -> f64,
+) -> Moved {
     let pieces = (delta.length() / MAX_MOVE_M).ceil().max(1.0);
     let mut pos = start;
     let mut wall = None;
@@ -289,14 +293,14 @@ fn sweep(start: DVec3, delta: DVec3, mut velocity: DVec3, field: &impl Fn(DVec3)
     for _ in 0..pieces as u32 {
         pos += delta / pieces;
         let contact;
-        (pos, contact) = push_out(pos, field);
+        (pos, contact) = push_out(pos, up_at, field);
         if let Some(n) = contact {
             touched = true;
             let into = velocity.dot(n);
             if into < 0.0 {
                 velocity -= n * into;
             }
-            if n.dot(pos.normalize_or(DVec3::Y)) < GROUND_SLOPE_LIMIT_COS {
+            if n.dot(up_at(pos)) < GROUND_SLOPE_LIMIT_COS {
                 wall = Some(n);
             }
         }
@@ -311,13 +315,17 @@ fn sweep(start: DVec3, delta: DVec3, mut velocity: DVec3, field: &impl Fn(DVec3)
 
 /// Moves a point out of the field until both body spheres are clear of it, and returns the
 /// normal of the last contact.
-fn push_out(mut pos: DVec3, field: &impl Fn(DVec3) -> f64) -> (DVec3, Option<DVec3>) {
+fn push_out(
+    mut pos: DVec3,
+    up_at: &impl Fn(DVec3) -> DVec3,
+    field: &impl Fn(DVec3) -> f64,
+) -> (DVec3, Option<DVec3>) {
     let mut contact = None;
     for _ in 0..PUSH_OUT_PASSES {
-        let up = pos.normalize_or(DVec3::Y);
+        let up = up_at(pos);
         let mut moved = false;
         for offset in [0.0, HEAD_ABOVE_FEET_M] {
-            let (d, n) = distance_and_normal(pos + up * offset, field);
+            let (d, n) = distance_and_normal(pos + up * offset, up_at, field);
             if d < BODY_RADIUS_M {
                 pos += n * (BODY_RADIUS_M - d);
                 contact = Some(n);
@@ -332,8 +340,12 @@ fn push_out(mut pos: DVec3, field: &impl Fn(DVec3) -> f64) -> (DVec3, Option<DVe
 }
 
 /// Signed distance at `p` and the outward unit normal of the field there, by central
-/// differences; the radial up stands in where the gradient vanishes.
-pub fn distance_and_normal(p: DVec3, field: &impl Fn(DVec3) -> f64) -> (f64, DVec3) {
+/// differences; the up stands in where the gradient vanishes.
+fn distance_and_normal(
+    p: DVec3,
+    up_at: &impl Fn(DVec3) -> DVec3,
+    field: &impl Fn(DVec3) -> f64,
+) -> (f64, DVec3) {
     let h = GRADIENT_STEP_M;
     let d = field(p);
     let g = DVec3::new(
@@ -341,12 +353,12 @@ pub fn distance_and_normal(p: DVec3, field: &impl Fn(DVec3) -> f64) -> (f64, DVe
         field(p + DVec3::Y * h) - field(p - DVec3::Y * h),
         field(p + DVec3::Z * h) - field(p - DVec3::Z * h),
     );
-    (d, g.normalize_or(p.normalize_or(DVec3::Y)))
+    (d, g.normalize_or(up_at(p)))
 }
 
-/// Keeps a free flying position at least `clearance_m` outside the field.
+/// Keeps a free flying position at least `clearance_m` outside the planet's field.
 pub fn keep_clear(pos: DVec3, clearance_m: f64, field: &impl Fn(DVec3) -> f64) -> DVec3 {
-    let (d, n) = distance_and_normal(pos, field);
+    let (d, n) = distance_and_normal(pos, &radial_up, field);
     if d < clearance_m {
         pos + n * (clearance_m - d)
     } else {
@@ -391,11 +403,18 @@ mod tests {
         Player::new(PlayerMode::Walk, WorldPos::body_fixed(feet))
     }
 
+    /// A frame at 60 fps on the planet: two fixed steps.
+    fn frame(player: &mut Player, input: MoveInput, heading: DVec3, field: &impl Fn(DVec3) -> f64) {
+        for _ in 0..2 {
+            player.step(input, heading, STEP_S, G, &radial_up, field);
+        }
+    }
+
     fn run(player: &mut Player, input: MoveInput, seconds: f64, field: &impl Fn(DVec3) -> f64) {
         let heading = tangent_axes(player.up()).0;
         let frames = (seconds / (1.0 / 60.0)).round() as u32;
         for _ in 0..frames {
-            player.advance(input, heading, 1.0 / 60.0, G, field);
+            frame(player, input, heading, field);
         }
     }
 
@@ -437,7 +456,7 @@ mod tests {
         let heading = tangent_axes(p.up()).0;
         for i in 0..180 {
             let input = if i == 0 { input } else { MoveInput::default() };
-            p.advance(input, heading, 1.0 / 60.0, G, &sphere);
+            frame(&mut p, input, heading, &sphere);
             highest = highest.max(p.feet.m.length() - (R + BODY_RADIUS_M));
             left_ground |= !p.grounded;
         }
@@ -451,7 +470,7 @@ mod tests {
         let mut p = at_surface(0.0, 1000.0);
         let heading = tangent_axes(p.up()).0;
         for _ in 0..60 * 40 {
-            p.advance(MoveInput::default(), heading, 1.0 / 60.0, G, &sphere);
+            frame(&mut p, MoveInput::default(), heading, &sphere);
             assert!(sphere(p.feet.m) >= BODY_RADIUS_M - 1.0e-6);
             assert!(p.velocity_m_s.length() <= TERMINAL_SPEED_M_S + 1.0e-9);
         }
@@ -499,7 +518,7 @@ mod tests {
         let mut airborne = 0;
         let mut highest: f64 = 0.0;
         for _ in 0..60 * 6 {
-            p.advance(input, heading, 1.0 / 60.0, G, &stepped);
+            frame(&mut p, input, heading, &stepped);
             airborne += u32::from(!p.grounded);
             highest = highest.max(p.feet.m.length() - rest);
         }
@@ -523,7 +542,7 @@ mod tests {
             let heading = tangent_axes(p.up()).0;
             let mut highest: f64 = 0.0;
             for _ in 0..60 * 6 {
-                p.advance(input, heading, 1.0 / 60.0, G, &field);
+                frame(&mut p, input, heading, &field);
                 highest = highest.max(p.feet.m.length() - (R + BODY_RADIUS_M));
             }
             let along = along_m(p.feet.m) - 10.0;
@@ -540,6 +559,28 @@ mod tests {
                 assert!(along < 1.0, "{angle_deg} deg: {along} m along");
             }
         }
+    }
+
+    /// A flat deck, as inside a ship, whose up has nothing to do with the planet's centre.
+    #[test]
+    fn walks_a_flat_deck_far_from_any_centre() {
+        let (up, field) = (|_: DVec3| DVec3::Y, |p: DVec3| p.y);
+        let start = DVec3::new(5_000.0, BODY_RADIUS_M, 0.0);
+        let mut player = Player::new(PlayerMode::Walk, WorldPos::body_fixed(start));
+        let input = MoveInput {
+            forward: true,
+            ..Default::default()
+        };
+        for _ in 0..120 {
+            player.step(input, DVec3::X, STEP_S, 9.81, &up, &field);
+        }
+        let moved = player.feet.m - start;
+        assert!(
+            player.grounded && moved.y.abs() < 1.0e-6 && moved.x > 3.0,
+            "{moved}"
+        );
+        assert_eq!(player.up(), DVec3::Y);
+        assert_eq!(player.eye_m(), player.feet.m + DVec3::Y * EYE_ABOVE_FEET_M);
     }
 
     #[test]

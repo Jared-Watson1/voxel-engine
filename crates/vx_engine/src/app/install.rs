@@ -15,7 +15,7 @@ use super::startup::{
 };
 use crate::args::EngineArgs;
 use crate::control::camera::FlyCamera;
-use crate::control::geometry::tangent_axes;
+use crate::control::geometry::{radial_up, tangent_axes};
 use crate::game::Game;
 use crate::harness::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop};
 use crate::scene::resolution::DynamicResolution;
@@ -382,6 +382,6 @@ impl Running {
         );
         scene.set_origin(eye);
         self.camera_placed = true;
-        self.view.player.stand_under_eye(eye);
+        self.view.player.stand_under_eye(eye, &radial_up);
     }
 }

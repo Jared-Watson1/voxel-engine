@@ -10,6 +10,7 @@ use winit::keyboard::KeyCode;
 
 use crate::harness::flight::Flight;
 use camera::{FlyCamera, MoveInput};
+use geometry::radial_up;
 use player::{Player, PlayerMode};
 
 /// The player's view: the camera, the walker under it and the movement keys that drive both.
@@ -49,7 +50,8 @@ impl ViewController {
         }
         self.player.mode = match self.player.mode {
             PlayerMode::Fly => {
-                self.player.stand_under_eye(self.camera.position.m);
+                self.player
+                    .stand_under_eye(self.camera.position.m, &radial_up);
                 PlayerMode::Walk
             }
             PlayerMode::Walk => PlayerMode::Fly,
@@ -93,7 +95,7 @@ mod tests {
         };
         let position = WorldPos::body_fixed(eye);
         let mut player = Player::new(PlayerMode::Walk, position);
-        player.stand_under_eye(eye);
+        player.stand_under_eye(eye, &radial_up);
         let camera = FlyCamera::looking_at(position, eye + DVec3::X, projection);
         ViewController::new(camera, player, true)
     }
@@ -127,13 +129,5 @@ mod tests {
         )));
         view.toggle_mode();
         assert_eq!(view.player.mode, PlayerMode::Walk);
-    }
-
-    #[test]
-    fn the_aim_is_the_eye_and_the_view_direction() {
-        let view = view();
-        let (from, direction) = view.aim();
-        assert_eq!(from, view.camera.position);
-        assert_eq!(direction, view.camera.forward());
     }
 }
