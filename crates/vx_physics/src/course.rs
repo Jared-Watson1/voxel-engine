@@ -9,7 +9,8 @@ pub enum Course {
     /// A round orbit this high over the planet's radius.
     Orbit { height_m: f64 },
     /// A pose that stands still in the frame the ships move in. The ship lines up at `pose` moved
-    /// by `from_m`, then closes in and stops.
+    /// by `from_m`, then closes in and stops. Both must lie at least 1.5 km over the highest
+    /// ground ([`crate::Globe::clear_m`]).
     Meet { pose: Pose, from_m: DVec3 },
     /// Down to a place on the ground, with the ship's origin over it and the bow along `ahead`.
     Land { at_m: DVec3, ahead: DVec3 },
@@ -62,7 +63,8 @@ pub enum CourseEnd {
     TakenBack,
     /// The place does not take the ship, which hovers over it.
     CannotLand,
-    /// The ship came no nearer for minutes, and holds where it is.
+    /// The ship came no nearer for minutes. It stops, or above [`crate::Globe::free_m`] keeps its
+    /// speed over the ground.
     NoProgress,
 }
 
@@ -81,4 +83,7 @@ pub enum Refusal {
     TooSlow { needs_m_s: f64, top_m_s: f64 },
     #[error("{needs_kg:.0} kg of fuel needed, {has_kg:.0} kg in the tank")]
     Fuel { needs_kg: f64, has_kg: f64 },
+    /// It would take hours, or the pose to meet lies where ground may be.
+    #[error("the ship would not get there")]
+    NoWay,
 }

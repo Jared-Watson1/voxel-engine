@@ -1,6 +1,6 @@
 //! Courses flown from start to end round a planet that turns (D95).
 
-use super::fast::{Flown, Moment, clearance_m, courier, freighter, valley};
+use super::fast::{Flown, Moment, clearance_m, courier, freighter, in_orbit, valley};
 use super::*;
 use rapier3d_f64::na::RealField;
 
@@ -550,6 +550,14 @@ fn taking_over_in_every_phase() {
                 held.speed,
                 ship.state().mode
             );
+            // The level speed is kept, but for one that would carry the ship out of an orbit: that
+            // goes down to the speed of the orbit there (D94).
+            let last = ship.step(Controls::default());
+            println!(
+                "@ level {:.0} then {:.0} m/s, star {:.0} of {:.0}",
+                held.level, last.level, last.star, last.round
+            );
+            assert!(last.level > held.level - 10.0 || last.star > last.round - 5.0);
             assert!(step < 1.0 && climb < 0.5);
             if let Err(e) = ship.physics.set_course(ship.id, course, &Turning) {
                 panic!("{name}: {e}");
@@ -801,23 +809,134 @@ fn an_orbit_faster_than_the_ship_is_refused() {
     // The planet turns along: some 1,610 m/s against the stars are less over the ground.
     assert!((1000.0..1620.0).contains(&needs_m_s) && top_m_s == 1000.0);
     assert!(ship.state().course.is_none());
-    assert!(
-        ship.physics
-            .set_course(ship.id, to_berth(), &Turning)
-            .is_ok()
-    );
+    // It gets to the berth, only later.
+    let trip = fly(&mut ship, to_berth(), 900.0, |_, _| {});
+    arrived(&ship);
+    assert_near("time, share", trip.seconds / trip.first.left_s, 1.0, 0.15);
 }
 
 /// Fixed engines without jets cannot move the box aside while it lies in a pose: the course gives
-/// up and the ship holds.
+/// up. Low over the planet the ship then stops, far up it keeps its speed over the ground.
 #[test]
 fn a_course_without_progress_ends() {
-    let mut ship = Small { land_m: 0.0 }.over(DVec3::new(0.0, 1.0, 0.3), 19_000.0);
-    let pose = Pose::body_fixed(DVec3::Y * (Small::R + 20_000.0), DQuat::IDENTITY);
-    let from_m = DVec3::X * 60.0;
-    fly(&mut ship, Course::Meet { pose, from_m }, 900.0, |_, _| {});
+    for (name, r, high_m, around) in [
+        ("far up", Small::R, 20_000.0, None),
+        (
+            "low",
+            Turning::GLOBE.radius_m,
+            5000.0,
+            Some(Box::new(Turning)),
+        ),
+    ] {
+        let mut ship = Small { land_m: 0.0 }.over(DVec3::Y, 0.0);
+        let still = around.is_none();
+        if let Some(around) = around {
+            ship.around = around;
+        }
+        let up = DVec3::new(0.0, 1.0, if still { 0.3 } else { 0.01 }).normalize();
+        let start = Pose::body_fixed(
+            up * (r + high_m - 1000.0),
+            DQuat::from_rotation_arc(DVec3::Y, up),
+        );
+        ship.physics.place(ship.id, start, DVec3::ZERO);
+        let pose = Pose::body_fixed(DVec3::Y * (r + high_m), DQuat::IDENTITY);
+        let from_m = DVec3::X * 60.0;
+        let mut level = 0.0;
+        fly(&mut ship, Course::Meet { pose, from_m }, 900.0, |_, now| {
+            level = now.level
+        });
+        assert_eq!(ship.state().course_end, Some(CourseEnd::NoProgress));
+        let now = ship.until(30.0, Controls::default(), |_, _| false);
+        println!(
+            "@ {name}: from {level:.2} m/s, holds at {:.2} m/s",
+            now.level
+        );
+        let holds = if still { level } else { 0.0 };
+        assert!((now.level - holds).abs() < 0.5 && now.climb.abs() < 0.5);
+    }
+}
+
+/// Without thrust a ship in orbit gets nowhere. The course ends and the ship stays in its orbit.
+#[test]
+fn a_course_that_gives_up_in_orbit_stays_there() {
+    let mut desc = freighter();
+    desc.tank.reserve_thrust = 0.0;
+    let mut ship = in_orbit("freighter", desc, valley());
+    let higher = Course::Orbit { height_m: 60_000.0 };
+    ship.physics.set_course(ship.id, higher, &Turning).unwrap();
+    ship.physics.load(ship.id, 0.0, 0.0);
+    ship.until(900.0, Controls::default(), |s, _| {
+        s.state().course.is_none()
+    });
     assert_eq!(ship.state().course_end, Some(CourseEnd::NoProgress));
-    let now = ship.until(30.0, Controls::default(), |_, _| false);
-    println!("@ holds at {:.2} m/s", now.speed);
-    assert!(now.speed < 0.5);
+    ship.physics.load(ship.id, 10_000.0, 0.0);
+    let now = ship.until(60.0, Controls::default(), |_, _| false);
+    println!(
+        "@ gave up at {:.0} s, a minute later {:?} at {:.0} m, {:.0} of {:.0} m/s",
+        ship.t, now.mode, now.height, now.star, now.round
+    );
+    assert!((now.star - now.round).abs() < 20.0 && now.height > 30_000.0);
+}
+
+/// A pose near the ground may have a mountain in the way, and a ship that hardly climbs would take
+/// hours.
+#[test]
+fn a_course_that_would_not_get_there_is_refused() {
+    let mut ship = standing("freighter", freighter());
+    let up = DVec3::Y * Turning::GLOBE.radius_m;
+    let meets = |high_m: f64, from_m: DVec3| Course::Meet {
+        pose: Pose::body_fixed(up + DVec3::Y * high_m, DQuat::IDENTITY),
+        from_m,
+    };
+    for (course, goes) in [
+        (meets(1400.0, DVec3::ZERO), false),
+        (meets(1600.0, DVec3::Y * -200.0), false),
+        (meets(1600.0, DVec3::X * 60.0), true),
+    ] {
+        let asked = ship.physics.course_needs(ship.id, course, &Turning);
+        println!("@ {course:?}: {asked:?}");
+        assert_eq!(asked.is_ok(), goes);
+        if !goes {
+            let set = ship.physics.set_course(ship.id, course, &Turning);
+            assert_eq!((asked, set), (Err(Refusal::NoWay), Err(Refusal::NoWay)));
+        }
+    }
+    let mut desc = freighter();
+    if let Some(fast) = &mut desc.handling.fast {
+        fast.top_m_s = 30.0;
+    }
+    let slow = standing("slow", desc);
+    let asked = (slow.physics).course_needs(slow.id, to_berth(), &Turning);
+    println!("@ slow: {asked:?}");
+    assert_eq!(asked, Err(Refusal::NoWay));
+}
+
+/// A course set after half a lap starts from the acceleration there is then.
+#[test]
+fn a_course_from_an_orbit_starts_without_a_kick() {
+    let (up, ahead) = valley();
+    let down = Course::Land {
+        at_m: up.normalize() * Turning::GLOBE.radius_m,
+        ahead,
+    };
+    let higher = Course::Orbit { height_m: 60_000.0 };
+    for (name, course) in [("land", down), ("berth", to_berth()), ("orbit", higher)] {
+        let mut ship = in_orbit("freighter", freighter(), valley());
+        ship.until(663.0, Controls::default(), |_, _| false);
+        let mut last = ship.step(Controls::default()).accel;
+        ship.physics.set_course(ship.id, course, &Turning).unwrap();
+        let (mut jump, mut soon) = (0.0_f64, 0.0);
+        let t = ship.t;
+        let first = last;
+        ship.until(5.0, Controls::default(), |s, now| {
+            jump = jump.max((now.accel - last).length());
+            last = now.accel;
+            if s.t < t + 0.1 {
+                soon = (now.accel - first).length();
+            }
+            false
+        });
+        println!("@ {name}: accel changes by {jump:.2} in a step, by {soon:.2} in 0.1 s");
+        assert!(ship.state().course.is_some() && jump < 1.0 && soon < 4.0);
+    }
 }

@@ -22,6 +22,9 @@ vx_game discovery::tests::the_horizon_hides_a_form
 vx_game script::tests::the_courses_fly_to_orbit_and_home
 vx_game script::tests::the_keys_of_the_script_fly_to_orbit_and_home
 vx_game script::tests::whoever_stands_up_or_sits_down_in_any_phase_leaves_a_course_alone
+vx_physics tests::course::a_course_from_an_orbit_starts_without_a_kick
+vx_physics tests::course::a_course_that_gives_up_in_orbit_stays_there
+vx_physics tests::course::an_orbit_faster_than_the_ship_is_refused
 vx_physics tests::course::from_behind_the_planet
 vx_physics tests::course::out_of_a_canyon_and_beside_a_cliff
 vx_physics tests::course::taking_over_in_every_phase
@@ -31,6 +34,7 @@ vx_physics tests::course::with_a_full_hold_and_with_half_an_engine
 vx_physics tests::fast::a_range_ahead_is_flown_over
 vx_physics tests::fast::a_ship_sinks_gently_onto_a_range
 vx_physics tests::fast::an_orbit_left_alone_comes_back
+vx_physics tests::fast::keys_after_half_a_lap_go_on_from_there
 vx_render ao::tests::ao_pass_times_at_1080p
 vx_render atmosphere::ring_tests::the_orbit_ring_is_under_twice_the_median_step
 vx_render atmosphere::tests::gpu_pass_times_at_1080p

@@ -472,6 +472,16 @@ impl Guide {
         }
     }
 
+    /// Whether a pose to come to and the way into it lie where no ground can be.
+    pub fn is_open(&self, globe: &Globe) -> bool {
+        let Course::Meet { pose, from_m } = self.course else {
+            return true;
+        };
+        let open_m = open_radius_m(globe);
+        let at = pose.position_m;
+        at.length() >= open_m && (at + from_m).length() >= open_m
+    }
+
     /// The speed over the ground that the orbit of a course asks for.
     pub fn orbit_m_s(&self, globe: &Globe, centre: DVec3) -> f64 {
         let Course::Orbit { height_m } = self.course else {
@@ -653,7 +663,7 @@ impl Guide {
         let across = across.clamp_length_max(0.7 * accel);
         let rest = (accel * accel - across.length_squared()).max(0.0).sqrt();
         let push = place.accel(dir * ahead.signum());
-        let mut wished = across + dir * ahead.clamp(-rest.min(push), rest.max(push).min(push));
+        let mut wished = across + dir * ahead.clamp(-rest.min(push), rest.min(push));
         if lands {
             // Not under the gate before the ship is over the place.
             let gate_m = place.radius_m - open_radius_m(globe);

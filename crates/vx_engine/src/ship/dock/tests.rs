@@ -457,9 +457,13 @@ impl Flight {
     }
 
     pub(crate) fn of(model: impl FnOnce() -> ShipModel + Send + 'static) -> Self {
+        Self::over(model, 3_000.0)
+    }
+
+    pub(crate) fn over(model: impl FnOnce() -> ShipModel + Send + 'static, height_m: f64) -> Self {
         let mut rig = Rig::over(crate::scene::tests::scene(), model, 1.4);
         let mut pose = rig.state().pose;
-        pose.position_m += rig.up * 3_000.0;
+        pose.position_m += rig.up * height_m;
         let station = spawn_station(&mut rig.ships, pose, true);
         let docked = rig.ships.docking_pose(rig.id, 0, station, 0).unwrap();
         Self {

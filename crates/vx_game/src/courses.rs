@@ -357,6 +357,10 @@ mod tests {
             refusal(Destination::Orbit, Refusal::NoFastFlight),
             "no course to orbit: the ship has no fast flight"
         );
+        assert_eq!(
+            refusal(Destination::MainShip, Refusal::NoWay),
+            "no course to the main ship: the ship would not get there"
+        );
     }
 
     #[test]
