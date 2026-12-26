@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 
 use glam::{DQuat, DVec3, Vec3};
-use rapier3d_f64::geometry::{ColliderHandle, Ray, SharedShape, TriMesh, TriMeshFlags};
+use rapier3d_f64::geometry::{ColliderHandle, FeatureId, Ray, SharedShape, TriMesh, TriMeshFlags};
 use rapier3d_f64::math;
+use rapier3d_f64::na::ComplexField;
 use vx_core::Pose;
 
 use crate::GroundKey;
@@ -31,6 +32,19 @@ pub(crate) fn pose_to_lib(pose: &Pose) -> math::Pose {
 
 pub(crate) fn rotation_from_lib(q: math::Rotation) -> DQuat {
     DQuat::from_xyzw(q.x, q.y, q.z, q.w)
+}
+
+/// Sine and cosine with the same bits on every machine, unlike those of the standard library:
+/// the physics library's own, which `enhanced-determinism` keeps in software.
+pub(crate) fn sin_cos(angle_rad: f64) -> (f64, f64) {
+    ComplexField::sin_cos(angle_rad)
+}
+
+/// A turn about a unit axis, with [`sin_cos`].
+pub(crate) fn turn_about(axis: DVec3, angle_rad: f64) -> DQuat {
+    let (sin, cos) = sin_cos(0.5 * angle_rad);
+    let v = axis * sin;
+    DQuat::from_xyzw(v.x, v.y, v.z, cos)
 }
 
 /// The collision mesh of one patch of ground. Building it is work for a job; handing it to
@@ -70,7 +84,34 @@ impl Ground {
         })
     }
 
-    fn distance_to_bounds_m(&self, p: DVec3) -> f64 {
+    pub(crate) fn bounds(&self) -> Bounds {
+        Bounds {
+            low_m: self.low_m,
+            high_m: self.high_m,
+        }
+    }
+
+    /// The outward normal of a triangle that a ray hit, `None` if it was hit from behind.
+    fn front_normal(&self, feature: FeatureId, direction: DVec3) -> Option<DVec3> {
+        let mesh = self.shape.as_trimesh()?;
+        let FeatureId::Face(face) = feature else {
+            return None;
+        };
+        // The library counts a face hit from behind on from the number of triangles.
+        let normal = from_lib(mesh.triangle_normal(face % mesh.num_triangles() as u32)?);
+        (normal.dot(direction) < 0.0).then_some(normal)
+    }
+}
+
+/// The box around a patch in the outer frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Bounds {
+    low_m: DVec3,
+    high_m: DVec3,
+}
+
+impl Bounds {
+    pub fn distance_m(&self, p: DVec3) -> f64 {
         (p - p.clamp(self.low_m, self.high_m)).length()
     }
 }
@@ -79,62 +120,59 @@ impl Ground {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Hit {
     pub distance_m: f64,
-    /// Unit normal on the side the ray came from.
+    /// Unit normal out of the ground.
     pub normal: DVec3,
 }
 
-/// All patches with their colliders, in the order of their keys so that no result depends on
-/// the order they arrived in.
+/// A patch, with its collider while a moving ship is near.
+pub(crate) struct Patch {
+    pub ground: Ground,
+    pub collider: Option<ColliderHandle>,
+}
+
+/// All patches in the order of their keys. The library gets a patch only when a ship comes near:
+/// so its inner order, and with it every bit of a contact, follows from the ways of the ships and
+/// not from the order in which jobs brought the ground.
 #[derive(Default)]
-pub(crate) struct Patches(BTreeMap<GroundKey, (Ground, ColliderHandle)>);
+pub(crate) struct Patches(BTreeMap<GroundKey, Patch>);
 
 impl Patches {
-    /// Puts a patch in and returns the one it replaces.
-    pub fn insert(
-        &mut self,
-        key: GroundKey,
-        ground: Ground,
-        collider: ColliderHandle,
-    ) -> Option<(Ground, ColliderHandle)> {
-        self.0.insert(key, (ground, collider))
+    pub fn insert(&mut self, key: GroundKey, ground: Ground) {
+        let patch = Patch {
+            ground,
+            collider: None,
+        };
+        self.0.insert(key, patch);
     }
 
-    pub fn remove(&mut self, key: GroundKey) -> Option<(Ground, ColliderHandle)> {
+    pub fn remove(&mut self, key: GroundKey) -> Option<Patch> {
         self.0.remove(&key)
     }
 
-    /// The nearest hit of a ray with a unit direction.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Patch> {
+        self.0.values_mut()
+    }
+
+    /// The nearest hit of a ray with a unit direction. `None` also when that is the back of a
+    /// triangle: the ray then starts inside the ground.
     pub fn cast(&self, from_m: DVec3, direction: DVec3, length_m: f64) -> Option<Hit> {
-        let mut nearest: Option<Hit> = None;
+        let mut nearest: Option<(f64, Option<DVec3>)> = None;
         let middle = from_m + direction * (0.5 * length_m);
-        for (ground, _) in self.0.values() {
-            if ground.distance_to_bounds_m(middle) > 0.5 * length_m {
+        for Patch { ground, .. } in self.0.values() {
+            if ground.bounds().distance_m(middle) > 0.5 * length_m {
                 continue;
             }
-            let reach = nearest.map_or(length_m, |h| h.distance_m);
+            let reach = nearest.map_or(length_m, |h| h.0);
             let ray = Ray::new(to_lib(from_m - ground.origin_m), to_lib(direction));
             if let Some(hit) = ground
                 .shape
                 .cast_local_ray_and_get_normal(&ray, reach, false)
             {
-                let normal = from_lib(hit.normal);
-                nearest = Some(Hit {
-                    distance_m: hit.time_of_impact,
-                    normal: if normal.dot(direction) > 0.0 {
-                        -normal
-                    } else {
-                        normal
-                    },
-                });
+                let normal = ground.front_normal(hit.feature, direction);
+                nearest = Some((hit.time_of_impact, normal));
             }
         }
-        nearest
-    }
-}
-
-impl Ground {
-    /// Whether the patch comes within `radius_m` of `centre_m`.
-    pub(crate) fn is_near(&self, centre_m: DVec3, radius_m: f64) -> bool {
-        self.distance_to_bounds_m(centre_m) <= radius_m
+        let (distance_m, normal) = nearest?;
+        normal.map(|normal| Hit { distance_m, normal })
     }
 }

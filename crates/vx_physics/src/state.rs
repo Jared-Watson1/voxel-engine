@@ -119,6 +119,9 @@ pub struct ShipState {
     pub touchdown_m_s: f64,
     /// Touch downs so far; a bounce within a second does not count again.
     pub touchdowns: u32,
+    /// The ship slid on its legs where it tried to land, so the flight computer took it up again
+    /// and hovers. Holds until the pilot gives the up or down key anew, or flies on.
+    pub too_steep: bool,
 }
 
 /// The place of a ship's parts of the ground (D87): the collision mesh of one patch of terrain

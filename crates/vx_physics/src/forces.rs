@@ -1,9 +1,10 @@
 //! What acts on a ship besides its contacts: its weight, thrusters, air and water.
 
-use glam::{DMat3, DQuat, DVec3};
+use glam::{DMat3, DVec3};
 use vx_core::Pose;
 
-use crate::{AirShape, Controls, ShipBox, ShipDesc, Surroundings, Thruster, ThrusterState};
+use crate::ground::turn_about;
+use crate::{AirShape, ShipBox, ShipDesc, Surroundings, Thruster, ThrusterState};
 
 /// Air at sea level, to which `AirShape::spin_damping_n_m_s` refers.
 const SEA_LEVEL_DENSITY_KG_M3: f64 = 1.225;
@@ -20,8 +21,10 @@ const WATER_DRAG: f64 = 1.0;
 /// the square of the speed, leaves over.
 const WAVE_DAMPING_PER_S: f64 = 1.5;
 const SKIN_DAMPING_PER_S: f64 = 0.3;
-/// A thrust or swing this close to its target is there.
-const SETTLED: f64 = 1.0e-4;
+/// A thrust this close to its target is there. Close to nothing it goes out sooner; elsewhere
+/// such a step would set the flight computer hunting.
+const SETTLED: f64 = 1.0e-6;
+const OUT: f64 = 1.0e-4;
 
 /// Mass, centre of mass and inertia of a ship with what it carries.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -83,6 +86,11 @@ impl Weight {
         self.inverse_inertia_out * impulse_n_m_s
     }
 
+    /// Change of the turn rate by a torque, both about the ship's axes.
+    pub fn spin_in_ship(&self, torque_n_m: DVec3) -> DVec3 {
+        self.inverse_inertia * torque_n_m
+    }
+
     /// The mass that a push at `at_m` along the unit vector `dir` meets.
     pub fn mass_at(&self, at_m: DVec3, dir: DVec3) -> f64 {
         let lever = (at_m - self.centre_out_m).cross(dir);
@@ -129,28 +137,6 @@ pub(crate) struct ThrusterTarget {
     pub swing_rad: f64,
 }
 
-/// The place of the flight computer (D88): turns the controls into a target per thruster.
-/// `limits` is the share that each thruster still gives. Until the computer is there, `up` opens
-/// all main thrusters alike.
-pub(crate) fn steer(
-    desc: &ShipDesc,
-    controls: &Controls,
-    limits: &[f64],
-    targets: &mut [ThrusterTarget],
-) {
-    let up = if controls.up.is_finite() {
-        controls.up.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    for ((thruster, target), limit) in desc.thrusters.iter().zip(targets).zip(limits) {
-        *target = ThrusterTarget {
-            thrust: if thruster.main { up.min(*limit) } else { 0.0 },
-            swing_rad: 0.0,
-        };
-    }
-}
-
 /// Moves a thruster towards its target for one step.
 pub(crate) fn follow(
     thruster: &Thruster,
@@ -160,7 +146,8 @@ pub(crate) fn follow(
 ) {
     let thrust = target.thrust.clamp(0.0, 1.0);
     state.thrust += (thrust - state.thrust) * dt_s / (dt_s + thruster.response_s.max(0.0));
-    if (thrust - state.thrust).abs() < SETTLED {
+    let settled = if thrust == 0.0 { OUT } else { SETTLED };
+    if (thrust - state.thrust).abs() < settled {
         state.thrust = thrust;
     }
     if let Some(swing) = &thruster.swing {
@@ -178,13 +165,17 @@ pub(crate) fn is_idle(thruster: &Thruster, state: &ThrusterState, target: Thrust
     state.thrust == 0.0 && target.thrust == 0.0 && swung
 }
 
+/// Where a thruster pushes now, in ship axes.
+pub(crate) fn thrust_direction(thruster: &Thruster, state: &ThrusterState) -> DVec3 {
+    match &thruster.swing {
+        Some(swing) => turn_about(swing.axis, state.swing_rad) * thruster.direction,
+        None => thruster.direction,
+    }
+}
+
 /// The force of a thruster in ship axes.
 pub(crate) fn thrust_n(thruster: &Thruster, state: &ThrusterState) -> DVec3 {
-    let direction = match &thruster.swing {
-        Some(swing) => DQuat::from_axis_angle(swing.axis, state.swing_rad) * thruster.direction,
-        None => thruster.direction,
-    };
-    direction * (thruster.max_n * state.thrust)
+    thrust_direction(thruster, state) * (thruster.max_n * state.thrust)
 }
 
 /// Drag, lift and the damping of a turn.
@@ -203,7 +194,7 @@ pub(crate) fn air(shape: &AirShape, density_kg_m3: f64, now: &Moment, load: &mut
         // Lift stands across the flow in the ship's plane of symmetry. With s and c the sine and
         // cosine of the angle of attack it follows s * c: the slope of a small angle, nothing
         // for a flow from straight below.
-        let flow = v.y.hypot(v.z);
+        let flow = (v.y * v.y + v.z * v.z).sqrt();
         if flow > 0.0 {
             let lift = 0.5 * density_kg_m3 * shape.lift_area_m2 * v.y * v.z;
             let most = most * flow;

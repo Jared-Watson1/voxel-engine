@@ -1,8 +1,11 @@
 //! The physics against answers known from elsewhere, at the origin and on the surface of a
 //! 300 km planet, where down is not -Y.
 
+mod computer;
 mod flight;
 mod ground;
+mod pilot;
+mod rescue;
 mod rest;
 mod water;
 
@@ -27,6 +30,9 @@ pub struct Site {
     pub density: f64,
     /// Height of the water over the site's origin.
     pub water_m: Option<f64>,
+    /// Height of the ground by x and z that the ships are told, which may differ from the patches
+    /// laid.
+    pub told: fn(f64, f64) -> f64,
 }
 
 impl Site {
@@ -36,6 +42,7 @@ impl Site {
             gravity: G,
             density: 0.0,
             water_m: None,
+            told: |_, _| 0.0,
         }
     }
 
@@ -78,6 +85,45 @@ impl Site {
         }
     }
 
+    /// Ground as the ships are told it, 200 m wide from `from_m` ahead of the origin back to 200 m
+    /// behind it, in cells of 2 by 4 m.
+    pub fn lay_strip(&self, physics: &mut Physics, from_m: f64) {
+        for k in 0..((from_m + 200.0) / 128.0).ceil() as i32 {
+            let z0 = f64::from(k) * 128.0 - from_m;
+            let mut vertices = Vec::new();
+            let mut triangles = Vec::new();
+            for i in 0..65_u32 * 51 {
+                let (x, z) = (f64::from(i % 51) * 4.0 - 100.0, f64::from(i / 51) * 2.0);
+                let local = DVec3::new(x, (self.told)(x, z0 + z), z);
+                vertices.push(self.pose.dir_out(local).as_vec3());
+                if i % 51 < 50 && i / 51 < 64 {
+                    triangles.push([i, i + 51, i + 1]);
+                    triangles.push([i + 1, i + 51, i + 52]);
+                }
+            }
+            let origin = self.pose.point_out(DVec3::new(0.0, 0.0, z0));
+            let ground = Ground::build(origin, &vertices, &triangles);
+            physics.set_ground(GroundKey([k, 1, 0, 0]), ground);
+        }
+    }
+
+    /// Level ground of 4 by 4 km in cells of 100 m.
+    pub fn lay_wide(&self, physics: &mut Physics) {
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..41_u32 * 41 {
+            let (x, z) = (i % 41, i / 41);
+            let local = DVec3::new(f64::from(x) - 20.0, 0.0, f64::from(z) - 20.0) * 100.0;
+            vertices.push(self.pose.dir_out(local).as_vec3());
+            if x < 40 && z < 40 {
+                triangles.push([i, i + 41, i + 1]);
+                triangles.push([i + 1, i + 41, i + 42]);
+            }
+        }
+        let ground = Ground::build(self.pose.position_m, &vertices, &triangles);
+        physics.set_ground(GroundKey([99, 0, 0, 0]), ground);
+    }
+
     pub fn lay_patch(&self, physics: &mut Physics, i: i32, height: &impl Fn(f64, f64) -> f64) {
         let (x0, z0) = (f64::from(i % 4 - 2) * 32.0, f64::from(i / 4 - 2) * 32.0);
         let origin = self.pose.point_out(DVec3::new(x0, 0.0, z0));
@@ -118,7 +164,8 @@ impl Surroundings for Site {
     }
 
     fn above_ground_m(&self, p_m: DVec3) -> f64 {
-        self.pose.point_in(p_m).y
+        let p = self.pose.point_in(p_m);
+        p.y - (self.told)(p.x, p.z)
     }
 }
 

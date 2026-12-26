@@ -9,9 +9,11 @@ use rapier3d_f64::math;
 use rapier3d_f64::pipeline::PhysicsWorld;
 use vx_core::Pose;
 
+use crate::computer::{Answer, Computer, LEGS_IN_M_S};
 use crate::forces::{self, Load, Moment, ThrusterTarget, Weight};
-use crate::ground::{Ground, Patches, from_lib, pose_to_lib, rotation_from_lib, to_lib};
+use crate::ground::{Bounds, Ground, Patches, from_lib, pose_to_lib, rotation_from_lib, to_lib};
 use crate::legs::{self, Anchor};
+use crate::lookout::Senses;
 use crate::{
     Controls, FlightMode, GroundKey, LegState, ShipDesc, ShipId, ShipState, Surroundings,
     ThrusterState,
@@ -25,6 +27,8 @@ const REST_S: f64 = 1.0;
 const WATER_CHANGE_M: f64 = 1.0e-3;
 /// A ship that may reach a sleeping one within this time wakes it.
 const WAKE_AHEAD_S: f64 = 0.1;
+/// Ground this near a ship's reach is handed to the library, and taken back at twice that.
+const NEAR_M: f64 = 2.0;
 /// Friction between hull and ground.
 const HULL_FRICTION: f64 = 0.6;
 /// A touch sooner than this after the last one is a bounce.
@@ -46,6 +50,7 @@ struct Ship {
     /// Share of its thrust that each thruster still gives.
     limits: Vec<f64>,
     targets: Vec<ThrusterTarget>,
+    computer: Computer,
     anchors: Vec<Anchor>,
     still_s: f64,
     /// Seconds since the ship last touched ground or water, endless if it did not since it was
@@ -62,6 +67,9 @@ struct Before {
     gravity_m_s2: DVec3,
     /// Out of the ground or water that carries the ship.
     out_of: Option<DVec3>,
+    spin_rad_s: DVec3,
+    /// What the thrusters give in the step.
+    thrust: Load,
 }
 
 /// All ships and the ground under them.
@@ -69,6 +77,8 @@ pub struct Physics {
     lib: PhysicsWorld,
     ships: BTreeMap<ShipId, Ship>,
     ground: Patches,
+    /// Where patches lay that went away under a sleeping ship, until their key is set again.
+    dropped: BTreeMap<GroundKey, Bounds>,
     next_id: u32,
 }
 
@@ -88,12 +98,13 @@ impl Physics {
             lib,
             ships: BTreeMap::new(),
             ground: Patches::default(),
+            dropped: BTreeMap::new(),
             next_id: 0,
         }
     }
 
     /// Adds a ship at rest with a full tank, no cargo and its legs out.
-    pub fn add_ship(&mut self, desc: ShipDesc, pose: Pose) -> ShipId {
+    pub fn add_ship(&mut self, mut desc: ShipDesc, pose: Pose) -> ShipId {
         let id = ShipId(self.next_id);
         self.next_id += 1;
         // Never put to sleep by the library, whose limits are wider than the ones here.
@@ -114,6 +125,7 @@ impl Physics {
                 Some(body),
             );
         }
+        desc.handling = desc.handling.checked();
         let fuel_kg = desc.tank.capacity_kg;
         let weight = Weight::new(&desc, fuel_kg, 0.0, &pose);
         let boxes = desc.hull.iter().chain(&desc.floats);
@@ -145,6 +157,7 @@ impl Physics {
             waits_for_ground: false,
             touchdown_m_s: 0.0,
             touchdowns: 0,
+            too_steep: false,
         };
         let mut ship = Ship {
             controls: Controls::default(),
@@ -154,6 +167,7 @@ impl Physics {
             weight,
             limits: vec![1.0; desc.thrusters.len()],
             targets: vec![ThrusterTarget::default(); desc.thrusters.len()],
+            computer: Computer::default(),
             anchors: vec![None; desc.legs.len()],
             still_s: 0.0,
             clear_s: None,
@@ -169,6 +183,7 @@ impl Physics {
     pub fn remove_ship(&mut self, id: ShipId) {
         if let Some(ship) = self.ships.remove(&id) {
             self.lib.remove_body(ship.body);
+            self.wake_neighbours(ship.state.pose.position_m, ship.reach_m);
         }
     }
 
@@ -187,22 +202,40 @@ impl Physics {
 
     /// Puts a ship somewhere else, without a turn. Fuel, cargo, legs and thrusters stay.
     pub fn place(&mut self, id: ShipId, pose: Pose, velocity_m_s: DVec3) {
+        if !(pose.position_m.is_finite()
+            && pose.orientation.is_finite()
+            && velocity_m_s.is_finite())
+        {
+            return;
+        }
         let Some(ship) = self.ships.get_mut(&id) else {
             return;
         };
+        let (left_m, reach_m) = (ship.state.pose.position_m, ship.reach_m);
         ship.state.pose = pose;
         ship.state.velocity_m_s = velocity_m_s;
         ship.state.spin_rad_s = DVec3::ZERO;
         ship.weight.turn_to(&pose);
         ship.anchors.fill(None);
         ship.clear_s = None;
+        ship.computer.reset();
+        ship.state.hull_on_ground = false;
+        ship.state.afloat = 0.0;
+        for leg in &mut ship.state.legs {
+            leg.on_ground = false;
+            leg.pressed_m = 0.0;
+        }
         ship.wake();
         if let Some(body) = self.lib.bodies.get_mut(ship.body) {
             body.set_position(pose_to_lib(&pose), false);
         }
+        self.wake_neighbours(left_m, reach_m);
     }
 
     pub fn load(&mut self, id: ShipId, fuel_kg: f64, cargo_kg: f64) {
+        if !(fuel_kg.is_finite() && cargo_kg.is_finite()) {
+            return;
+        }
         if let Some(ship) = self.ships.get_mut(&id) {
             ship.state.fuel_kg = fuel_kg.clamp(0.0, ship.desc.tank.capacity_kg);
             ship.state.cargo_kg = cargo_kg.max(0.0);
@@ -224,6 +257,9 @@ impl Physics {
 
     /// An impulse at a point of the outer frame.
     pub fn push(&mut self, id: ShipId, impulse_n_s: DVec3, at_m: DVec3) {
+        if !(impulse_n_s.is_finite() && at_m.is_finite()) {
+            return;
+        }
         if let Some(ship) = self.ships.get_mut(&id) {
             let lever = at_m - ship.weight.centre_out_m();
             ship.state.velocity_m_s += impulse_n_s / ship.weight.mass_kg;
@@ -235,25 +271,23 @@ impl Physics {
     /// Sets the patch of ground under a key; `None` says that there is no surface in it. Ships
     /// that sleep there wake.
     pub fn set_ground(&mut self, key: GroundKey, patch: Option<Ground>) {
-        if let Some(old) = self.take_ground(key) {
+        let old = self.take_ground(key).map(|g| g.bounds());
+        if let Some(old) = old.or(self.dropped.remove(&key)) {
             self.wake_near(&old);
         }
         if let Some(ground) = patch {
-            self.wake_near(&ground);
-            let at = Pose::body_fixed(ground.origin_m, glam::DQuat::IDENTITY);
-            let collider = self.lib.insert_collider(
-                ColliderBuilder::new(ground.shape.clone())
-                    .position(pose_to_lib(&at))
-                    .friction(HULL_FRICTION),
-                None,
-            );
-            self.ground.insert(key, ground, collider);
+            self.wake_near(&ground.bounds());
+            self.ground.insert(key, ground);
         }
     }
 
     /// Forgets a patch that went out of reach. A ship that sleeps there sleeps on.
     pub fn drop_ground(&mut self, key: GroundKey) {
-        self.take_ground(key);
+        if let Some(bounds) = self.take_ground(key).map(|g| g.bounds())
+            && (self.ships.values()).any(|s| s.state.asleep && s.is_near(&bounds))
+        {
+            self.dropped.insert(key, bounds);
+        }
     }
 
     /// Holds a ship where it is while its ground is missing; it goes on as it was afterwards.
@@ -269,20 +303,19 @@ impl Physics {
             return;
         }
         self.wake_the_threatened();
-        let mut moving = Vec::with_capacity(self.ships.len());
-        for (id, ship) in &mut self.ships {
+        for ship in self.ships.values_mut() {
             if ship.state.asleep && ship.is_disturbed(around) {
                 ship.wake();
             }
-            let moves = !ship.state.asleep && !ship.state.waits_for_ground;
-            ship.set_moving(&mut self.lib, moves);
-            if moves {
-                let before = ship.act(*id, &mut self.lib, &self.ground, around, dt_s);
-                moving.push(before);
-            }
+            ship.set_moving(&mut self.lib);
         }
-        if moving.is_empty() {
+        if !self.ships.values().any(Ship::moves) {
             return;
+        }
+        self.lay_ground();
+        let mut moving = Vec::with_capacity(self.ships.len());
+        for (id, ship) in self.ships.iter_mut().filter(|(_, s)| s.moves()) {
+            moving.push(ship.act(*id, &mut self.lib, &self.ground, around, dt_s));
         }
         self.lib.integration_parameters.dt = dt_s;
         self.lib.step();
@@ -294,9 +327,41 @@ impl Physics {
     }
 
     fn take_ground(&mut self, key: GroundKey) -> Option<Ground> {
-        let (ground, collider) = self.ground.remove(key)?;
-        self.lib.remove_collider(collider);
-        Some(ground)
+        let patch = self.ground.remove(key)?;
+        if let Some(collider) = patch.collider {
+            self.lib.remove_collider(collider);
+        }
+        Some(patch.ground)
+    }
+
+    /// Hands the library the patches that a moving ship may touch soon and takes back the others.
+    fn lay_ground(&mut self) {
+        let moving: Vec<(DVec3, f64)> = (self.ships.values())
+            .filter(|s| s.moves())
+            .map(|s| {
+                let ahead_m = s.state.velocity_m_s.length() * WAKE_AHEAD_S;
+                (s.state.pose.position_m, s.reach_m + ahead_m + NEAR_M)
+            })
+            .collect();
+        for patch in self.ground.iter_mut() {
+            let bounds = patch.ground.bounds();
+            let is_within =
+                |more_m: f64| (moving.iter()).any(|(p, m)| bounds.distance_m(*p) < m + more_m);
+            match patch.collider {
+                None if is_within(0.0) => {
+                    let at = Pose::body_fixed(patch.ground.origin_m, glam::DQuat::IDENTITY);
+                    let collider = ColliderBuilder::new(patch.ground.shape.clone())
+                        .position(pose_to_lib(&at))
+                        .friction(HULL_FRICTION);
+                    patch.collider = Some(self.lib.insert_collider(collider, None));
+                }
+                Some(collider) if !is_within(NEAR_M) => {
+                    self.lib.remove_collider(collider);
+                    patch.collider = None;
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Wakes the sleeping ships that another one may run into: a fixed body would take the whole
@@ -305,7 +370,7 @@ impl Physics {
         let coming: Vec<(DVec3, f64)> = self
             .ships
             .values()
-            .filter(|s| !s.state.asleep && !s.state.waits_for_ground && !s.is_still())
+            .filter(|s| s.moves() && !s.is_still())
             .map(|s| {
                 let ahead_m = s.state.velocity_m_s.length() * WAKE_AHEAD_S;
                 (s.state.pose.position_m, s.reach_m + ahead_m)
@@ -322,9 +387,19 @@ impl Physics {
         }
     }
 
-    fn wake_near(&mut self, ground: &Ground) {
+    fn wake_near(&mut self, ground: &Bounds) {
         for ship in self.ships.values_mut() {
-            if ship.state.asleep && ground.is_near(ship.state.pose.position_m, ship.reach_m) {
+            if ship.state.asleep && ship.is_near(ground) {
+                ship.wake();
+            }
+        }
+    }
+
+    /// Wakes the ships that may have leaned on one that went away.
+    fn wake_neighbours(&mut self, left_m: DVec3, reach_m: f64) {
+        for ship in self.ships.values_mut() {
+            let apart_m = ship.state.pose.position_m.distance(left_m);
+            if ship.state.asleep && apart_m <= ship.reach_m + reach_m {
                 ship.wake();
             }
         }
@@ -335,6 +410,14 @@ impl Ship {
     fn wake(&mut self) {
         self.state.asleep = false;
         self.still_s = 0.0;
+    }
+
+    fn moves(&self) -> bool {
+        !self.state.asleep && !self.state.waits_for_ground
+    }
+
+    fn is_near(&self, ground: &Bounds) -> bool {
+        ground.distance_m(self.state.pose.position_m) <= self.reach_m
     }
 
     fn is_disturbed(&self, around: &dyn Surroundings) -> bool {
@@ -356,11 +439,11 @@ impl Ship {
     }
 
     /// A ship that sleeps or waits is a fixed body, which costs nothing and still stops others.
-    fn set_moving(&self, lib: &mut PhysicsWorld, moves: bool) {
+    fn set_moving(&self, lib: &mut PhysicsWorld) {
         let Some(body) = lib.bodies.get_mut(self.body) else {
             return;
         };
-        let kind = if moves {
+        let kind = if self.moves() {
             RigidBodyType::Dynamic
         } else {
             RigidBodyType::Fixed
@@ -417,7 +500,7 @@ impl Ship {
             self.seen = self.controls;
             self.still_s = 0.0;
         }
-        self.run_thrusters(lib, dt_s);
+        self.run_thrusters(lib, ground, around, dt_s);
         let pose = self.state.pose;
         self.weight.turn_to(&pose);
         let now = Moment {
@@ -429,10 +512,12 @@ impl Ship {
         };
         let centre = now.weight.centre_out_m();
         let gravity = around.gravity_m_s2(centre, now.velocity_m_s);
-        let mut load = Load {
-            force_n: gravity * self.weight.mass_kg,
-            torque_n_m: DVec3::ZERO,
+        let gravity = if gravity.is_finite() {
+            gravity
+        } else {
+            DVec3::ZERO
         };
+        let mut load = Load::default();
         for (thruster, state) in self.desc.thrusters.iter().zip(&self.state.thrusters) {
             if state.thrust > 0.0 {
                 load.push(
@@ -442,8 +527,11 @@ impl Ship {
                 );
             }
         }
+        let thrust = load;
+        load.force_n += gravity * self.weight.mass_kg;
+        let down = self.legs_go_down();
         for (leg, state) in self.desc.legs.iter().zip(&mut self.state.legs) {
-            legs::deploy(leg, state, self.controls.gear_down, dt_s);
+            legs::deploy(leg, state, down, dt_s);
         }
         let under = legs::push_ship(
             &self.desc.legs,
@@ -472,32 +560,46 @@ impl Ship {
             velocity_m_s: now.velocity_m_s,
             gravity_m_s2: gravity,
             out_of: under.or(on_water),
+            spin_rad_s: now.spin_rad_s,
+            thrust,
         }
     }
 
     /// Moves thrust and swing towards their targets, burns fuel and refills on the ground.
-    fn run_thrusters(&mut self, lib: &mut PhysicsWorld, dt_s: f64) {
-        let engines = self.controls.engines;
-        self.state.mode = if engines {
-            FlightMode::Manual
+    fn run_thrusters(
+        &mut self,
+        lib: &mut PhysicsWorld,
+        ground: &Patches,
+        around: &dyn Surroundings,
+        dt_s: f64,
+    ) {
+        self.state.mode = if self.controls.engines {
+            let senses = Senses {
+                desc: &self.desc,
+                state: &self.state,
+                weight: &self.weight,
+                limits: &self.limits,
+                ground,
+                around,
+                dt_s,
+            };
+            (self.computer).steer(&self.controls, &senses, &mut self.targets)
         } else {
+            self.computer.reset();
+            self.targets.fill(ThrusterTarget::default());
             FlightMode::Off
         };
-        if engines {
-            forces::steer(&self.desc, &self.controls, &self.limits, &mut self.targets);
-        } else {
-            self.targets.fill(ThrusterTarget::default());
-        }
+        self.state.too_steep = self.computer.too_steep();
         let has_fuel = self.state.fuel_kg > 0.0;
         let mut main_n = 0.0;
         for (i, thruster) in self.desc.thrusters.iter().enumerate() {
             let state = &mut self.state.thrusters[i];
             let mut target = self.targets[i];
             target.thrust = target.thrust.min(self.limits[i]);
-            if thruster.main && !has_fuel {
-                target.thrust = 0.0;
-            }
             forces::follow(thruster, state, target, dt_s);
+            if thruster.main && !has_fuel {
+                state.thrust = 0.0;
+            }
             if thruster.main {
                 main_n += thruster.max_n * state.thrust;
             }
@@ -511,6 +613,11 @@ impl Ship {
             self.state.fuel_kg = fuel;
             self.weigh(lib);
         }
+    }
+
+    /// The lever, but fast air keeps the legs in.
+    fn legs_go_down(&self) -> bool {
+        self.controls.gear_down && self.state.velocity_m_s.length() < LEGS_IN_M_S
     }
 
     fn refills(&self) -> bool {
@@ -562,6 +669,15 @@ impl Ship {
                 }
             }
         }
+        let mass = self.weight.mass_kg;
+        let answer = Answer {
+            thrust_m_s2: before.thrust.force_n / mass,
+            thrust_rad_s2: self.weight.spin_from(before.thrust.torque_n_m),
+            ship_m_s2: felt,
+            ship_rad_s2: (self.state.spin_rad_s - before.spin_rad_s) / dt_s,
+        };
+        let contact = self.stands() || self.state.afloat > 0.0;
+        self.computer.learn(&answer, contact, dt_s);
         let on_hull = self
             .state
             .hull_on_ground
@@ -596,7 +712,7 @@ impl Ship {
             && state
                 .legs
                 .iter()
-                .all(|l| l.out == f64::from(u8::from(self.controls.gear_down)));
+                .all(|l| l.out == f64::from(u8::from(self.legs_go_down())));
         self.still_s = if still { self.still_s + dt_s } else { 0.0 };
         if self.still_s >= REST_S {
             self.water_seen = self.water_heights(around).collect();
