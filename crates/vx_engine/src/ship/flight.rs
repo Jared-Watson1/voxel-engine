@@ -9,7 +9,7 @@ use vx_physics::{Physics, ShipId};
 
 use super::aboard::Deck;
 use super::around::{Around, Terrain};
-use super::fleet::{Ship, Ships};
+use super::fleet::{Ship, Ships, ms_since};
 use super::ground::Place;
 use crate::app::motion::Ground;
 use crate::control::player::{Footing, Player, PlayerMode};
@@ -73,6 +73,7 @@ impl Ships {
             }
         }
         let places: Vec<Option<Place>> = self.ships.iter().map(|s| s.place(eye_m)).collect();
+        let begin = Instant::now();
         let edited = self.ground.update(terrain, &places, &mut self.physics);
         for (i, ship) in self.ships.iter_mut().enumerate() {
             let Some(flown) = ship.flown else { continue };
@@ -107,7 +108,13 @@ impl Ships {
             }
         }
         let waters: Vec<_> = self.ships.iter().filter_map(|s| s.water).collect();
-        self.physics.step(dt_s, &Around::new(terrain, &waters));
+        self.spent.ground_ms += ms_since(begin);
+        let begin = Instant::now();
+        {
+            profiling::scope!("ships physics");
+            self.physics.step(dt_s, &Around::new(terrain, &waters));
+        }
+        self.spent.step_ms += ms_since(begin);
         for ship in &mut self.ships {
             if ship.parked.is_none() && !ship.only_stands() {
                 ship.take_state(&self.physics);
@@ -259,5 +266,7 @@ impl Ship {
     }
 }
 
+#[cfg(test)]
+mod speed;
 #[cfg(test)]
 mod tests;

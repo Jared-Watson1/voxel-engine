@@ -1,10 +1,12 @@
 //! The planet as the ships feel it (D89): gravity, air, water and the height of the ground.
 
+use std::f64::consts::TAU;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use glam::DVec3;
 use vx_core::{JobSystem, PlanetParams, WorldConfig};
-use vx_physics::Surroundings;
+use vx_physics::{Globe, Surroundings};
 use vx_worldgen::PlanetSampler;
 
 use crate::scene::edits::EditLog;
@@ -15,10 +17,31 @@ const SEA_LEVEL_DENSITY_KG_M3: f64 = 1.225;
 const BANK_M: f64 = 4.0;
 
 /// Looks at the field that bring a height onto its surface.
-const SURFACE_LOOKS: u32 = 3;
-/// Least change of the field per metre of height that still points to the surface.
-const MIN_RISE: f64 = 0.2;
+const SURFACE_LOOKS: u32 = 4;
+/// Least and greatest change of the field per metre of height that still points to the surface.
+const RISE: RangeInclusive<f64> = 0.2..=2.0;
 const MAX_CORRECTION_M: f64 = 2.0;
+/// This near the field a height is on the surface.
+const ON_SURFACE_M: f64 = 0.01;
+
+/// Ground is read in voxels of at most this share of its distance, up to [`COARSE_VOXEL_M`]. The
+/// surfaces of the levels agree within decimetres there, and the sampler's tiles of a coarse level
+/// are few and serve many looks, while every look at level 0 meets new ones.
+const VOXEL_PER_M: f64 = 1.0 / 64.0;
+const COARSE_VOXEL_M: f64 = 16.0;
+/// A ship lower than this reads the ground under it at level 0.
+const EXACT_BELOW_M: f64 = 500.0;
+/// Over this height the ground is read in voxels of [`FAR_VOXEL_M`] and rivers are left out, with
+/// a blend from the lower height on.
+const FAR_M: RangeInclusive<f64> = 2_500.0..=3_000.0;
+const FAR_VOXEL_M: f64 = 64.0;
+
+/// The turning of the planet acts in full from here up (D92), at the design default of 30 km of
+/// air. Thinner air lowers it in proportion, but never under the highest ground.
+const FREE_M: f64 = 25_000.0;
+const FREE_SHARE_OF_AIR: f64 = 25.0 / 30.0;
+/// Share of that height under which nothing of it is felt.
+const HELD_SHARE: f64 = 2.0 / 25.0;
 
 /// Points this near a ship's origin have the ship's water.
 const SHIP_REACH_M: f64 = 40.0;
@@ -33,35 +56,128 @@ pub(crate) struct Terrain<'a> {
 }
 
 impl Terrain<'_> {
-    /// Height of `p` over the ground straight below, without edits. The sampler's height alone
-    /// leaves out the fine detail of the field that the chunks hold, so the height is brought
-    /// onto the field's surface: a ship lands by this and stands on the chunks. Cheap where the
-    /// sampler's tiles are warm, about ten times as dear where a fast ship reaches new ones.
+    /// Height of `p` over the ground straight below, without edits, on the surface of the field
+    /// that the chunks hold: a ship lands by this and stands on the chunks.
     pub fn above_ground_m(&self, p: DVec3) -> f64 {
-        let up = p.normalize_or_zero();
-        let off = |r: f64| self.sampler.sample(up * r, 0).0;
-        let mut last = self.sampler.radius_m() + self.sampler.height_m(p);
-        let mut last_off = off(last);
-        let mut ground = last - last_off;
-        for _ in 0..SURFACE_LOOKS {
-            let now_off = off(ground);
-            let rise = (now_off - last_off) / (ground - last);
-            (last, last_off) = (ground, now_off);
-            // Along a cliff the field hardly changes with the height.
-            if now_off.abs() < 0.01 || !(MIN_RISE..=2.0).contains(&rise) {
-                break;
-            }
-            ground -= (now_off / rise).clamp(-MAX_CORRECTION_M, MAX_CORRECTION_M);
-        }
-        p.length() - ground
+        p.length() - ground_radius_m(self.sampler, p.normalize_or_zero(), 0)
+    }
+
+    /// [`roughly_above_ground_m`] of the scene's planet.
+    pub fn roughly_above_ground_m(&self, p: DVec3) -> f64 {
+        roughly_above_ground_m(self.sampler, p)
     }
 
     /// Distance of the water's surface over or under `p` from the planet's centre.
     pub fn water_radius_m(&self, p: DVec3) -> Option<f64> {
-        let river = self.sampler.river_at(p).filter(|r| r.depth_m > -BANK_M);
+        let river = (self.roughly_above_ground_m(p) < *FAR_M.end())
+            .then(|| self.sampler.river_at(p))
+            .flatten()
+            .filter(|r| r.depth_m > -BANK_M);
         let standing = self.sampler.water_level_m(p);
         let level = standing.into_iter().chain(river.map(|r| r.surface_m));
         level.reduce(f64::max).map(|h| h + self.sampler.radius_m())
+    }
+}
+
+impl Terrain<'_> {
+    /// The planet as a thing to orbit (D92).
+    pub fn globe(&self) -> Globe {
+        let planet = self.planet;
+        let radius_m = planet.radius_m();
+        let ground_m = self.sampler.shell_at_m(0).1 - radius_m;
+        let air_m = planet.atmosphere.top_m(radius_m);
+        Globe {
+            radius_m,
+            mu_m3_s2: planet.gm_m3_s2(),
+            // A planet with a positive period turns from +X towards -Z.
+            spin_rad_s: DVec3::Y * (TAU / planet.rotation_period_s),
+            clear_m: ground_m.max(self.edits.highest_m() - radius_m),
+            free_m: (FREE_SHARE_OF_AIR * air_m).min(FREE_M).max(ground_m),
+        }
+    }
+}
+
+/// Distance of the surface of a level along `up` from the planet's centre. Between two heights the
+/// field of the bare ground rises evenly, so two looks from the atlas's height find it; the detail
+/// noise takes one or two more. Where that fails, along a cliff or a landmark, the search starts at
+/// the sampler's own height, which is dear in a river valley.
+fn ground_radius_m(sampler: &PlanetSampler, up: DVec3, level: u8) -> f64 {
+    let near = sampler.radius_m() + sampler.atlas().elevation_m(up);
+    surface_from(sampler, up, level, near, f64::INFINITY).unwrap_or_else(|_| {
+        let near = sampler.radius_m() + sampler.height_m(up);
+        surface_from(sampler, up, level, near, MAX_CORRECTION_M).unwrap_or_else(|best| best)
+    })
+}
+
+/// Walks from the radius `near` to the surface, by at most `first_m` in the first correction. The
+/// error is the best radius found.
+fn surface_from(
+    sampler: &PlanetSampler,
+    up: DVec3,
+    level: u8,
+    near: f64,
+    first_m: f64,
+) -> Result<f64, f64> {
+    let off = |r: f64| sampler.sample(up * r, level).0;
+    let (mut last, mut last_off) = (near, off(near));
+    if last_off.abs() < ON_SURFACE_M {
+        return Ok(near);
+    }
+    let mut ground = last - last_off;
+    let mut most_m = first_m;
+    for _ in 0..SURFACE_LOOKS {
+        let now_off = off(ground);
+        if now_off.abs() < ON_SURFACE_M {
+            return Ok(ground);
+        }
+        let rise = (now_off - last_off) / (ground - last);
+        // Along a cliff the field hardly changes with the height.
+        if !RISE.contains(&rise) {
+            break;
+        }
+        (last, last_off) = (ground, now_off);
+        ground -= (now_off / rise).clamp(-most_m, most_m);
+        most_m = MAX_CORRECTION_M;
+    }
+    Err(ground)
+}
+
+/// Height over the smoothed ground of the atlas, off by up to some 200 m at a landmark. It costs
+/// next to nothing.
+fn roughly_above_ground_m(sampler: &PlanetSampler, p: DVec3) -> f64 {
+    p.length() - sampler.radius_m() - sampler.atlas().elevation_m(p)
+}
+
+/// The coarsest level whose voxels are no larger than `voxel_m`.
+fn level_of(sampler: &PlanetSampler, voxel_m: f64) -> u8 {
+    let mut level = 0;
+    let mut next_m = 2.0 * sampler.base_voxel_size_m();
+    while next_m <= voxel_m {
+        next_m *= 2.0;
+        level += 1;
+    }
+    level
+}
+
+/// Height of `p` over the ground as a ship `away_m` from it sees it: the nearer the ship is to `p`
+/// and to the ground, the finer.
+fn seen_above_ground_m(sampler: &PlanetSampler, p: DVec3, away_m: f64) -> f64 {
+    let rough_m = roughly_above_ground_m(sampler, p);
+    let up = p.normalize_or_zero();
+    let above =
+        |voxel_m: f64| p.length() - ground_radius_m(sampler, up, level_of(sampler, voxel_m));
+    let near = || {
+        let seen_m = away_m.max(rough_m - EXACT_BELOW_M);
+        above((seen_m * VOXEL_PER_M).min(COARSE_VOXEL_M))
+    };
+    let far = || above(FAR_VOXEL_M);
+    let share = (rough_m - FAR_M.start()) / (FAR_M.end() - FAR_M.start());
+    if share <= 0.0 {
+        near()
+    } else if share >= 1.0 {
+        far()
+    } else {
+        near() * (1.0 - share) + far() * share
     }
 }
 
@@ -72,6 +188,7 @@ pub(crate) struct Around<'a> {
     /// many points of a ship, and a ship is small against the bend of the surface.
     waters: &'a [(DVec3, Option<f64>)],
     scale_height_m: f64,
+    globe: Globe,
 }
 
 impl<'a> Around<'a> {
@@ -82,7 +199,15 @@ impl<'a> Around<'a> {
             terrain,
             waters,
             scale_height_m: depth_m * air.rayleigh_scale_height_fraction,
+            globe: terrain.globe(),
         }
+    }
+
+    /// The water of the ship nearest to `p` and its distance.
+    fn nearest_ship(&self, p: DVec3) -> Option<(f64, Option<f64>)> {
+        let ships = self.waters.iter().map(|w| (w.0.distance_squared(p), w.1));
+        let (far_sq, water) = ships.min_by(|a, b| a.0.total_cmp(&b.0))?;
+        Some((far_sq.sqrt(), water))
     }
 }
 
@@ -98,10 +223,21 @@ fn exp(x: f64) -> f64 {
 }
 
 impl Surroundings for Around<'_> {
-    fn gravity_m_s2(&self, p_m: DVec3, _: DVec3) -> DVec3 {
-        let planet = self.terrain.planet;
-        let share = planet.radius_m() / p_m.length().max(1.0);
-        p_m.normalize_or_zero() * -(planet.surface_gravity_m_s2 * share * share)
+    fn gravity_m_s2(&self, p_m: DVec3, v_m_s: DVec3) -> DVec3 {
+        let globe = &self.globe;
+        let r = p_m.length().max(1.0);
+        let pull = p_m * (-globe.mu_m3_s2 / (r * r * r));
+        let from_m = HELD_SHARE * globe.free_m;
+        let share = ((r - globe.radius_m - from_m) / (globe.free_m - from_m)).clamp(0.0, 1.0);
+        let share = share * share * (3.0 - 2.0 * share);
+        // Centrifugal and Coriolis acceleration.
+        let turning = globe.spin_rad_s.cross(p_m).cross(globe.spin_rad_s)
+            + 2.0 * v_m_s.cross(globe.spin_rad_s);
+        pull + share * turning
+    }
+
+    fn globe(&self) -> Option<Globe> {
+        Some(self.globe)
     }
 
     fn air_density_kg_m3(&self, p_m: DVec3) -> f64 {
@@ -110,10 +246,8 @@ impl Surroundings for Around<'_> {
     }
 
     fn above_water_m(&self, p_m: DVec3) -> Option<f64> {
-        let far = |w: &&(DVec3, Option<f64>)| w.0.distance_squared(p_m);
-        let near = self.waters.iter().min_by(|a, b| far(a).total_cmp(&far(b)));
-        let radius_m = match near {
-            Some(near) if far(&near) < SHIP_REACH_M * SHIP_REACH_M => near.1,
+        let radius_m = match self.nearest_ship(p_m) {
+            Some((away_m, water)) if away_m < SHIP_REACH_M => water,
             // A look ahead of the ship, where other water may lie.
             _ => self.terrain.water_radius_m(p_m),
         };
@@ -121,7 +255,8 @@ impl Surroundings for Around<'_> {
     }
 
     fn above_ground_m(&self, p_m: DVec3) -> f64 {
-        self.terrain.above_ground_m(p_m)
+        let away_m = self.nearest_ship(p_m).map_or(f64::INFINITY, |(m, _)| m);
+        seen_above_ground_m(self.terrain.sampler, p_m, away_m)
     }
 }
 

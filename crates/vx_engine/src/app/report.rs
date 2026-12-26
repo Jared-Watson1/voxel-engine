@@ -206,6 +206,7 @@ impl Running {
             count,
             faces,
             main_ms,
+            ..
         } = self.ships.stats();
         if count == 0 {
             return Vec::new();

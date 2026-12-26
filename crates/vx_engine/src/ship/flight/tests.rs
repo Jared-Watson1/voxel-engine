@@ -11,6 +11,7 @@ use crate::control::player::{BODY_RADIUS_M, MAX_STEPS_PER_FRAME, STEP_S};
 use crate::scene::PlanetScene;
 use crate::scene::tests::scene;
 use crate::ship::fleet::level_pose;
+use crate::ship::model::ShipModel;
 use crate::ship::testship::{flying_ship, test_ship};
 use crate::ship::trial::{Meshes, jobs, wait};
 
@@ -18,13 +19,13 @@ use crate::ship::trial::{Meshes, jobs, wait};
 const SOLES_M: f64 = 0.9;
 
 /// A ship and a player over a real terrain, moved as the app moves them.
-struct Rig {
-    scene: Option<PlanetScene>,
-    ships: Ships,
+pub(super) struct Rig {
+    pub scene: Option<PlanetScene>,
+    pub ships: Ships,
     view: ViewController,
     clock: FixedStep,
-    id: ShipId,
-    up: DVec3,
+    pub id: ShipId,
+    pub up: DVec3,
 }
 
 impl Mover for Rig {
@@ -43,7 +44,15 @@ impl Mover for Rig {
 impl Rig {
     /// The ship `height_m` over a gentle slope with the player beside it.
     fn new(height_m: f64) -> Self {
-        let scene = scene();
+        Self::over(scene(), flying_ship, SOLES_M + height_m)
+    }
+
+    /// A ship of `model` with its origin `height_m` over a gentle slope of `scene`.
+    pub fn over(
+        scene: PlanetScene,
+        model: impl FnOnce() -> ShipModel + Send + 'static,
+        height_m: f64,
+    ) -> Self {
         let sampler = scene.sampler();
         let r = sampler.radius_m();
         let up = (0..4000)
@@ -63,11 +72,8 @@ impl Rig {
         let ground = r + sampler.height_m(up);
         let jobs = jobs();
         let mut ships = Ships::new(true);
-        let pose = level_pose(
-            up * (ground + SOLES_M + height_m),
-            up.any_orthonormal_vector(),
-        );
-        let id = ships.spawn(&jobs, flying_ship, pose);
+        let pose = level_pose(up * (ground + height_m), up.any_orthonormal_vector());
+        let id = ships.spawn(&jobs, model, pose);
         wait(&mut ships, &jobs, &mut Meshes::default());
         let aside = radial_up(pose.point_out(DVec3::X * 15.0));
         let feet = aside * (r + sampler.height_m(aside) + BODY_RADIUS_M + 0.1);
@@ -93,18 +99,18 @@ impl Rig {
         }
     }
 
-    fn state(&self) -> &vx_physics::ShipState {
+    pub fn state(&self) -> &vx_physics::ShipState {
         self.ships.state(self.id).unwrap()
     }
 
-    fn steps(&mut self, count: u32) {
+    pub fn steps(&mut self, count: u32) {
         for _ in 0..count {
             run_steps(self, STEP_S);
         }
     }
 
     /// Steps until `done`, with time for the jobs, at most a minute of either.
-    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+    pub fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
         let begin = Instant::now();
         for _ in 0..200_000 {
             if done(self) {
@@ -119,7 +125,7 @@ impl Rig {
         panic!("never {what}: {:?}", self.state());
     }
 
-    fn launch(&mut self, pose: Pose, velocity_m_s: DVec3) {
+    pub fn launch(&mut self, pose: Pose, velocity_m_s: DVec3) {
         self.ships.place(self.id, pose);
         let ship = self.ships.get(self.id).unwrap();
         self.ships
@@ -128,7 +134,7 @@ impl Rig {
     }
 
     /// Until the ship has its ground, which it asks for in the first step.
-    fn lift_off(&mut self) {
+    pub fn lift_off(&mut self) {
         self.steps(1);
         self.until("in the air", |r| !r.state().waits_for_ground);
     }
@@ -139,7 +145,7 @@ impl Rig {
     }
 
     /// Of the ship's origin over the generated ground.
-    fn height_m(&self) -> f64 {
+    pub fn height_m(&self) -> f64 {
         let scene = self.scene.as_ref().unwrap();
         scene.terrain().above_ground_m(self.state().pose.position_m)
     }

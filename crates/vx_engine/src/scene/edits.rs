@@ -65,6 +65,7 @@ pub struct EditLog {
     brushes: Vec<Brush>,
     /// Indices into `brushes`, ascending, so a job applies its brushes in log order.
     by_key: HashMap<ChunkKey, Vec<u32>>,
+    highest_m: f64,
 }
 
 impl EditLog {
@@ -84,6 +85,9 @@ impl EditLog {
     pub fn push(&mut self, brush: Brush, config: &WorldConfig) -> Vec<ChunkKey> {
         let index = u32::try_from(self.brushes.len()).expect("fewer than 2^32 edits a session");
         self.brushes.push(brush);
+        if matches!(brush.op, BrushOp::Place(_)) {
+            self.highest_m = self.highest_m.max(farthest_m(&brush.shape));
+        }
         let mut keys = Vec::new();
         for level in 0..config.lod_levels as u8 {
             for key in brush.affected_chunks_at(config, level) {
@@ -101,12 +105,30 @@ impl EditLog {
         keys
     }
 
+    /// No ground was placed further than this from the planet's centre; 0 before the first.
+    pub fn highest_m(&self) -> f64 {
+        self.highest_m
+    }
+
+    /// Whether any brush reaches `key`'s chunk or its transition slabs.
+    pub fn reaches(&self, key: ChunkKey) -> bool {
+        self.by_key.contains_key(&key)
+    }
+
     /// The brushes that reach `key`'s chunk or its transition slabs, in log order.
     pub fn for_key(&self, key: ChunkKey) -> Arc<[Brush]> {
         self.by_key.get(&key).map_or_else(
             || Arc::from([]),
             |indices| indices.iter().map(|&i| self.brushes[i as usize]).collect(),
         )
+    }
+}
+
+/// Distance of a shape's farthest point from the origin.
+fn farthest_m(shape: &BrushShape) -> f64 {
+    match shape {
+        BrushShape::Sphere { centre, radius_m } => centre.m.length() + radius_m,
+        BrushShape::Box { min, max } => min.m.abs().max(max.m.abs()).length(),
     }
 }
 

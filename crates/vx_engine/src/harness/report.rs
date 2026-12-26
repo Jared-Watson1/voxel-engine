@@ -111,7 +111,9 @@ fn ships_line(i: &BenchInputs) -> BenchLine {
         .push(
             "light_ms_mean",
             fixed(gpu_mean(&i.peaks, ships.light_ms_sum), 3),
-        );
+        )
+        .push("ship_step_max_ms", fixed(ships.step_ms_max, 3))
+        .push("ship_ground_max_ms", fixed(ships.ground_ms_max, 3));
     line
 }
 
@@ -551,7 +553,7 @@ mod tests {
         inputs.ships = FleetStats {
             count: 2,
             faces: 300,
-            main_ms: 0.0,
+            ..FleetStats::default()
         };
         inputs.ships_drawn = 1;
         inputs.peaks.gpu_samples = 2;
@@ -559,6 +561,8 @@ mod tests {
             frames: 4,
             main_ms_sum: 2.0,
             main_ms_max: 0.9,
+            step_ms_max: 0.7,
+            ground_ms_max: 0.1,
             shadow_ms_sum: 0.5,
             light_ms_sum: 1.0,
         };
@@ -568,7 +572,8 @@ mod tests {
             line.to_string(),
             format!(
                 "BENCH-SHIPS count=2 drawn=1 faces=300 bytes={} main_ms_mean=0.500 \
-                 main_ms_max=0.900 shadow_ms_mean=0.250 light_ms_mean=0.500",
+                 main_ms_max=0.900 shadow_ms_mean=0.250 light_ms_mean=0.500 \
+                 ship_step_max_ms=0.700 ship_ground_max_ms=0.100",
                 inputs.memory.ship_bytes
             )
         );

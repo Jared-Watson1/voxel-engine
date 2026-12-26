@@ -109,6 +109,24 @@ pub(crate) struct FleetStats {
     pub faces: usize,
     /// Of the main thread in the last frame.
     pub main_ms: f64,
+    /// The share of the physics in it, with the heights of the ground it asks for.
+    pub step_ms: f64,
+    /// The share of keeping ground under the ships.
+    pub ground_ms: f64,
+}
+
+/// Main thread time of the ships.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Spent {
+    /// All of it.
+    pub main_ms: f64,
+    /// See [`FleetStats::step_ms`] and [`FleetStats::ground_ms`].
+    pub step_ms: f64,
+    pub ground_ms: f64,
+}
+
+pub(super) fn ms_since(begin: Instant) -> f64 {
+    begin.elapsed().as_secs_f64() * 1.0e3
 }
 
 /// The ships, reached through [`Ctx::ships`](crate::Ctx::ships).
@@ -122,9 +140,9 @@ pub struct Ships {
     pub(super) draws: Vec<ShipDraw>,
     /// Meshes of ships taken away.
     pub(super) to_free: Vec<ShipHandle>,
-    /// Main thread time since the last frame's picture.
-    pub(super) spent_ms: f64,
-    pub(super) main_ms: f64,
+    /// Main thread time since the last frame's picture, and that of the last frame.
+    pub(super) spent: Spent,
+    pub(super) last_frame: Spent,
 }
 
 /// A thing without legs and engines, which nothing moves.
@@ -203,8 +221,8 @@ impl Ships {
             draw,
             draws: Vec::new(),
             to_free: Vec::new(),
-            spent_ms: 0.0,
-            main_ms: 0.0,
+            spent: Spent::default(),
+            last_frame: Spent::default(),
         }
     }
 
@@ -398,13 +416,15 @@ impl Ships {
         FleetStats {
             count: self.ships.len(),
             faces: bodies.map(|b| b.facts.faces).sum(),
-            main_ms: self.main_ms,
+            main_ms: self.last_frame.main_ms,
+            step_ms: self.last_frame.step_ms,
+            ground_ms: self.last_frame.ground_ms,
         }
     }
 
     /// Counts the time since `begin` as the ships' of this frame.
     pub(crate) fn spend(&mut self, begin: Instant) {
-        self.spent_ms += begin.elapsed().as_secs_f64() * 1.0e3;
+        self.spent.main_ms += ms_since(begin);
     }
 
     pub(crate) fn deck(&self, id: ShipId) -> Option<&Deck> {

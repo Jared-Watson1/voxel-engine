@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use glam::{DVec3, Vec3};
-use vx_core::{CancelToken, Priority};
+use vx_core::{CancelToken, PlanetParams, Priority};
 use vx_physics::{Ground, GroundKey, Physics};
 use vx_voxel::{Brush, Chunk, ChunkKey, PackedMesh, mesh_chunk};
 use vx_worldgen::PlanetSampler;
@@ -28,6 +28,13 @@ const MOST_LOOKS: f64 = 96.0;
 /// At most this many chunks are looked at for the first time in one look ahead, the most urgent
 /// first; the next look goes on, so the ships' own spheres fill up whatever their number.
 const MOST_NEW: usize = 64;
+/// Largest gain of a canyon's depth on a light world, `GRAVITY_CAP` of the canyons in
+/// `vx_worldgen`.
+const CANYON_GRAVITY_CAP: f64 = 2.0;
+/// Over the sum in [`sky_m`], for the landmarks that the atlas does not hold in full.
+const SKY_MARGIN_M: f64 = 250.0;
+/// Chunks of this level are asked for edits up there.
+const EDITS_LEVEL: u8 = 5;
 /// Steps between two looks ahead.
 const LOOK_EVERY_STEPS: u64 = 8;
 /// Steps after which a patch that nobody wants any more is dropped.
@@ -90,13 +97,23 @@ impl Urgency {
 
 /// The level 0 chunks that a sphere reaches into.
 fn keys_in(centre_m: DVec3, radius_m: f64, voxel_m: f64) -> impl Iterator<Item = ChunkKey> {
-    let extent = ChunkKey::at_level(0, 0, 0, 0).extent_m(voxel_m);
+    level_keys_in(0, centre_m, radius_m, voxel_m)
+}
+
+/// The chunks of a level that a sphere reaches into.
+fn level_keys_in(
+    level: u8,
+    centre_m: DVec3,
+    radius_m: f64,
+    voxel_m: f64,
+) -> impl Iterator<Item = ChunkKey> {
+    let extent = ChunkKey::at_level(level, 0, 0, 0).extent_m(voxel_m);
     let low = ((centre_m - radius_m) / extent).floor().as_ivec3();
     let high = ((centre_m + radius_m) / extent).floor().as_ivec3();
     let all = (low.x..=high.x).flat_map(move |x| {
         (low.y..=high.y).flat_map(move |y| (low.z..=high.z).map(move |z| (x, y, z)))
     });
-    all.map(|(x, y, z)| ChunkKey::at_level(0, x, y, z))
+    all.map(move |(x, y, z)| ChunkKey::at_level(level, x, y, z))
         .filter(move |key| {
             let (low, high) = key.bounds_m(voxel_m);
             centre_m.distance(centre_m.clamp(low, high)) <= radius_m
@@ -141,6 +158,27 @@ struct Patch {
 }
 
 type Made = (ChunkKey, u64, Option<Ground>);
+
+/// The height over the atlas's elevation that is free of generated ground: the sum of the shape
+/// noise, both ways of the erosion filter, the deepest canyon at the planet's gravity and a margin.
+fn sky_m(planet: &PlanetParams) -> f64 {
+    let gravity = PlanetParams::REFERENCE_GRAVITY_M_S2 / planet.surface_gravity_m_s2;
+    let canyon_m = planet.atlas.canyon_depth_m * gravity.min(CANYON_GRAVITY_CAP);
+    let terrain = &planet.terrain;
+    terrain.relief_noise_m + 2.0 * terrain.erosion_amplitude_m + canyon_m + SKY_MARGIN_M
+}
+
+/// Whether a sphere may reach into ground, generated or placed. False only far above all of it,
+/// where a ship may be too fast for any patch to come in time.
+fn may_touch_ground(terrain: &Terrain, centre_m: DVec3, radius_m: f64) -> bool {
+    if terrain.roughly_above_ground_m(centre_m) - radius_m < sky_m(terrain.planet) {
+        return true;
+    }
+    let level = EDITS_LEVEL.min(terrain.config.lod_levels as u8 - 1);
+    terrain.edits.len() > 0
+        && level_keys_in(level, centre_m, radius_m, terrain.config.voxel_size_m)
+            .any(|key| terrain.edits.reaches(key))
+}
 
 /// The patches under all ships.
 pub(crate) struct GroundPatches {
@@ -213,10 +251,12 @@ impl GroundPatches {
         edited
     }
 
-    /// Whether every patch in the ship's sphere is there.
+    /// Whether every patch in the ship's sphere is there, or none can be: a ship high above all
+    /// ground waits for nothing, however fast it is.
     pub fn covers(&self, place: &Place, terrain: &Terrain) -> bool {
-        keys_in(place.centre_m, place.radius_m, terrain.config.voxel_size_m)
-            .all(|key| self.patches.get(&key).is_some_and(|p| p.ready))
+        !may_touch_ground(terrain, place.centre_m, place.radius_m)
+            || keys_in(place.centre_m, place.radius_m, terrain.config.voxel_size_m)
+                .all(|key| self.patches.get(&key).is_some_and(|p| p.ready))
     }
 
     /// Whether the ship's sphere is in a chunk that holds a surface.
@@ -238,6 +278,7 @@ impl GroundPatches {
     /// Wants the ground in the sphere of every ship, then as much of that around it and on its way
     /// as the cap allows, by time and then by distance, that of sleeping ships last.
     fn look_ahead(&mut self, terrain: &Terrain, places: &[Option<Place>]) {
+        profiling::scope!("ships ground look ahead");
         let voxel_m = terrain.config.voxel_size_m;
         let extent_m = terrain.config.chunk_extent_m();
         let mut urgent: BTreeMap<ChunkKey, Urgency> = BTreeMap::new();
@@ -248,15 +289,22 @@ impl GroundPatches {
             }
         };
         for place in places.iter().flatten().filter(|p| p.wanted) {
-            for key in keys_in(place.centre_m, place.radius_m, voxel_m) {
+            let own = may_touch_ground(terrain, place.centre_m, place.radius_m)
+                .then(|| keys_in(place.centre_m, place.radius_m, voxel_m));
+            for key in own.into_iter().flatten() {
                 want(key, Urgency::own(place));
             }
             let half_chunk_m = 0.5 * extent_m;
+            // Close enough that no chunk is stepped over: at a very high speed the looks reach
+            // less far ahead.
             let way_m = place.velocity_m_s.length() * AHEAD_S;
-            let looks = (way_m / half_chunk_m).ceil().min(MOST_LOOKS);
-            for look in 0..=looks as u32 {
+            let looks = (way_m / half_chunk_m).ceil();
+            for look in 0..=looks.min(MOST_LOOKS) as u32 {
                 let ahead_s = AHEAD_S * f64::from(look) / looks.max(1.0);
                 let at = place.centre_m + place.velocity_m_s * ahead_s;
+                if !may_touch_ground(terrain, at, place.radius_m + MARGIN_M) {
+                    continue;
+                }
                 let when = if place.asleep { AHEAD_S } else { ahead_s };
                 for key in keys_in(at, place.radius_m + MARGIN_M, voxel_m) {
                     let middle = key.origin_m(voxel_m) + 0.5 * extent_m;
