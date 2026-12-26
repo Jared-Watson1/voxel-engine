@@ -18,7 +18,8 @@ use winit::keyboard::KeyCode;
 
 use super::goals::{Found, Goal, Search};
 use super::helm::Helm;
-use super::{Script, Stage, Step, Trip, patience_s, trips};
+use super::measure::Results;
+use super::{Script, Stage, Step, Trip, in_orbit_at, no_way, patience_s, trips};
 use crate::aboard::{Player, see};
 use crate::pilot::{Pilot, Seen};
 
@@ -214,7 +215,7 @@ impl Rig {
     }
 
     /// Does a step as the script does; what is done on foot only takes its time.
-    fn take(&mut self, step: &Step) {
+    fn take(&mut self, step: &Step, in_orbit: bool) {
         let mut helm = Helm::default();
         let begin = self.t;
         let to = matches!(step, Step::Fly(..)).then_some(self.home);
@@ -223,6 +224,7 @@ impl Rig {
             let spent_s = self.t - begin;
             assert!(spent_s <= patience_s(step), "{step:?} takes too long");
             let seen = self.seen();
+            assert!(!in_orbit || seen.mode == FlightMode::Orbit, "{step:?}");
             let done = match step {
                 Step::Climb(_)
                 | Step::Rise
@@ -275,8 +277,9 @@ impl Rig {
 
 /// Flies all of `--orbit-test`.
 fn to_orbit_and_home(mut rig: Rig) {
-    for step in trips::orbit_by_hand() {
-        rig.take(&step);
+    let steps = trips::orbit_by_hand();
+    for (now, step) in steps.iter().enumerate() {
+        rig.take(step, in_orbit_at(&steps, now));
         let state = rig.state();
         match step {
             Step::Land => {
@@ -297,16 +300,57 @@ fn the_keys_of_the_script_fly_to_orbit_and_home() {
 }
 
 #[test]
-fn a_trip_that_ends_far_off_or_with_a_drift_fails() {
+fn a_trip_that_misses_a_goal_fails() {
+    type Spoil = fn(&mut Results);
     let mut script = Script::new(Trip::Orbit(Stage::Hand), None, None);
+    script.results.slope_deg = 9.0;
+    script.results.landed_off_m = 4000.0;
+    script.results.drift_max_m = 5.0e-4;
+    let good = script.results.clone();
     assert_eq!(script.missed(), None);
-    script.results.drift_max_m = 2.0e-3;
-    assert!(script.missed().unwrap().contains("drift of 2.000 mm"));
-    script.results.landed_off_m = 6000.0;
-    assert!(script.missed().unwrap().contains("6000 m off"));
-    // The first flight only reports.
-    script.trip = Trip::Valley;
-    assert_eq!(script.missed(), None);
+    let misses: [(Spoil, &str); 8] = [
+        (|r| r.drift_max_m = 2.0e-3, "a drift of 2.000 mm"),
+        (|r| r.landed_off_m = 6000.0, "landed 6000 m off"),
+        (|r| r.hard_landings = 1, "a hard landing"),
+        (|r| r.floor_misses = 3, "3 frames without a floor"),
+        (|r| r.afloat = true, "down on the water"),
+        (|r| r.slope_deg = 10.5, "a lean of 10.5 degrees"),
+        (|r| r.hull_on_ground = true, "the hull on the ground"),
+        (|r| r.orbit_misses = 2, "2 frames out of the orbit"),
+    ];
+    for (spoil, told) in misses {
+        script.trip = Trip::Orbit(Stage::Hand);
+        script.results = good.clone();
+        spoil(&mut script.results);
+        assert_eq!(script.missed().as_deref(), Some(told));
+        // The first flight only reports.
+        script.trip = Trip::Valley;
+        assert_eq!(script.missed(), None);
+    }
+}
+
+#[test]
+fn a_walker_without_a_way_says_where_it_stands() {
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let model = vx_engine::ship::load(&crate::ships::hauler_path(&assets)).unwrap();
+    let stand = model.seats[0].stand_m;
+    assert_eq!(
+        no_way(stand, true, &model.rooms),
+        "there is no way from [1.500, 1.750, 2.562] in ship space, on the ground, in cockpit"
+    );
+    let out = no_way(stand + DVec3::Y * 9.0, false, &model.rooms);
+    assert!(out.ends_with("off the ground, in no room"), "{out}");
+}
+
+#[test]
+fn the_orbit_has_to_last_from_its_step_to_the_look_at_it() {
+    let steps = trips::orbit_by_hand();
+    let place = |step: Step| steps.iter().position(|s| *s == step).unwrap();
+    let (orbit, look) = (place(Step::Orbit), place(Step::InOrbit));
+    assert!(orbit + 1 < look);
+    for now in 0..=steps.len() {
+        assert_eq!(in_orbit_at(&steps, now), (orbit + 1..=look).contains(&now));
+    }
 }
 
 /// The same over the shipped world, whose atlas comes from the cache or is built: worth a run before

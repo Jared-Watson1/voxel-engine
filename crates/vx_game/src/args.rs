@@ -79,7 +79,8 @@ OPTIONS:
     --flight-test           by script on foot into the hauler, over the valley, down on a slope and on
                             water, with a walk aboard and outside; report in the BENCH-FLIGHT line
     --flight-log <file>     write the path of either, ten lines a second, as a table
-    --flight-shots <dir>    save a picture at each stage of --flight-test or --orbit-test
+    --flight-shots <dir>    save a picture at each stage of --flight-test or --orbit-test; with
+                            --no-overlay --auto-exposure, or they are covered and dark indoors
     --orbit-test            by script from the valley to orbit, a walk aboard there, and back down to the
                             valley; report in the BENCH-TRIP line (about 12 minutes)
     --orbit-stage <part>    the part of --orbit-test: hand, by the pilot's keys alone (default)
@@ -122,16 +123,17 @@ OPTIONS:
 
 CONTROLS: a left click captures the mouse (Esc releases it; Esc quits when it is free), or
 hold the right mouse button to look. V switches walk and fly. Walk: WASD, Space jumps, Shift
-sprints, E uses what is looked at (the door, the seat, the lamps). In the
-pilot's seat: R starts and stops the engines, W and S ahead and back, A and D turn, Space and C
-up and down (to orbit: Space above 25 km, then W until the ship is in orbit; C comes down), Left and Right drift, Shift faster, G legs, B ball turret, L lamps, X flight
-computer off and on, E stands up. Fly: WASD, Space or E up, Q or C down (up is away from the
-planet, speed follows altitude), scroll to scale the speed. Left mouse button applies the brush, B switches dig and
-place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab cycles the
-active one, Backspace removes it. Landmarks within sight show as faint marks with their name;
-arriving at one finds it (a named waypoint); L lists the sighted and found ones. H toggles the
-HUD, F3 the debug overlay. , and . slow or
-speed up time (the slowest step pauses), - and = change the exposure, F12 screenshot.";
+sprints, E uses what is looked at (the door, the seat, the lamps). In the pilot's seat: R
+starts and stops the engines, W and S ahead and back, A and D turn, Space and C up and down
+(to orbit: hold Space up to 25 km, then W until in orbit; C comes down), Left and Right
+drift, Shift faster, G legs, B ball turret, L lamps, X flight computer off and on, E stands
+up. Fly: WASD, Space or E up, Q or C down (up is away from the planet, speed follows
+altitude), scroll to scale the speed. Left mouse button applies the brush, B switches dig
+and place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab
+cycles the active one, Backspace removes it. Landmarks within sight show as faint marks with
+their name; arriving at one finds it (a named waypoint); L lists the sighted and found ones.
+H toggles the HUD, F3 the debug overlay. , and . slow or speed up time (the slowest step
+pauses), - and = change the exposure, F12 screenshot.";
 
 impl GameArgs {
     /// Sets the option of a flag, with its value from `rest`; `Ok(false)` for one that is not the

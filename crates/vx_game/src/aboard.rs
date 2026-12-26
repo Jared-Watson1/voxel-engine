@@ -286,7 +286,7 @@ impl Hauler {
         let hard_m_s = model.physics.handling.hard_landing_m_s;
         self.controls = self.pilot.update(&ctx.view.input, &seen, hard_m_s, dt_s);
         self.seen = Some(seen);
-        if self.pilot.engines() {
+        if self.pilot.shuts_door(&seen) {
             ctx.ships.set_door(id, 0, false);
         }
         ctx.ships.set_drive(id, drive::TURRET, self.pilot.turret());
@@ -399,8 +399,11 @@ impl Hauler {
         };
         let text = match aim.what {
             SpotKind::Door(door) if is_open(ctx.ships, aim.ship, door) => "close the door",
-            SpotKind::Door(_) => match self.door_refused() {
+            SpotKind::Door(door) => match self.door_refused(aim.ship) {
                 Some(why) => return vec![Prompt::words(why)],
+                None if !ctx.ships.door_may_open(aim.ship, door) => {
+                    return vec![Prompt::words("the door stays shut: no ship is docked")];
+                }
                 None => "open the door",
             },
             SpotKind::Seat(_) => "sit down",
@@ -411,16 +414,21 @@ impl Hauler {
         vec![Prompt::key("E", text)]
     }
 
-    fn door_refused(&self) -> Option<&'static str> {
-        door_refused(self.pilot.engines(), &self.seen?)
+    /// The pilot's rules hold for the hauler's door alone.
+    fn door_refused(&self, ship: ShipId) -> Option<&'static str> {
+        let seen = self.seen.filter(|_| self.id == Some(ship))?;
+        door_refused(self.pilot.engines(), &seen)
     }
 
     /// E: uses what the player looks at, or gets up from the seat.
     pub fn use_aimed(&mut self, ctx: &mut Ctx) {
         // Shutting it is always right.
-        let open = self.id.is_some_and(|id| is_open(ctx.ships, id, 0));
-        let door_moves = open || self.door_refused().is_none();
-        let allow = |aim: &Aim| door_moves || !matches!(aim.what, SpotKind::Door(_));
+        let open = self.id.filter(|id| is_open(ctx.ships, *id, 0));
+        let allow = |aim: &Aim| {
+            !matches!(aim.what, SpotKind::Door(_))
+                || open == Some(aim.ship)
+                || self.door_refused(aim.ship).is_none()
+        };
         let aim = ctx.ships.use_aimed(ctx.view, allow);
         if let Some(Aim {
             ship,
@@ -537,6 +545,34 @@ fn engine_glows(model: &ShipModel, state: &ShipState) -> Vec<(usize, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_haulers_engines_keep_only_its_own_door_shut() {
+        let (own, other) = (ShipId(3), ShipId(4));
+        let mut hauler = Hauler::new(Options::default());
+        hauler.id = Some(own);
+        // High in the air.
+        hauler.seen = Some(Seen {
+            aboard: true,
+            seated: false,
+            mode: FlightMode::Hover,
+            door: 0.0,
+            height_m: 300.0,
+            speed_m_s: 0.0,
+            on_ground: false,
+            afloat: false,
+            legs_in: true,
+            thrust: 0.5,
+            tilt_rad: 0.0,
+            fuel_kg: 100.0,
+            reserve: false,
+            orbit_here: false,
+            touchdowns: 0,
+            touchdown_m_s: 0.0,
+        });
+        assert!(hauler.door_refused(own).is_some());
+        assert_eq!(hauler.door_refused(other), None);
+    }
 
     fn parse(words: &str) -> anyhow::Result<Options> {
         let mut options = Options::default();

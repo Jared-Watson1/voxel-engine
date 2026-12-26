@@ -131,16 +131,18 @@ fn on_its_side(seen: &Seen) -> bool {
     seen.on_ground && seen.tilt_rad > ON_ITS_SIDE_RAD && seen.speed_m_s < 0.2
 }
 
-/// Something carries the ship, so that its engines may stop.
-fn carried(seen: &Seen) -> bool {
-    down(seen) || seen.mode == FlightMode::Docked
+/// Held at a dock, with the engines idle (D99): the door is the dock's business then.
+fn docked(seen: &Seen) -> bool {
+    seen.mode == FlightMode::Docked
 }
 
 /// Why the door has to stay shut, if it has to.
 pub fn door_refused(engines: bool, seen: &Seen) -> Option<&'static str> {
-    if seen.afloat {
+    if docked(seen) {
+        None
+    } else if seen.afloat {
         Some("the door stays shut on the water")
-    } else if !carried(seen) {
+    } else if !down(seen) {
         Some(if seen.orbit_here {
             "the door stays shut in space"
         } else {
@@ -173,7 +175,9 @@ impl Pilot {
                 self.sinks = false;
                 self.gear_by_hand = false;
             }
-            KeyCode::KeyR if carried(seen) => self.engines = false,
+            // Without them the ship would fall as soon as its dock lets go.
+            KeyCode::KeyR if docked(seen) => self.say("the engines idle while docked"),
+            KeyCode::KeyR if down(seen) => self.engines = false,
             KeyCode::KeyR => self.say("land before the engines stop"),
             KeyCode::KeyG if self.gear_down && seen.on_ground => {
                 self.say("the ship stands on its legs");
@@ -255,7 +259,7 @@ impl Pilot {
         self.turret = (self.turret + if out { way } else { -way }).clamp(0.0, 1.0);
 
         let mut controls = Controls {
-            engines: self.engines && seen.door <= 0.0,
+            engines: self.engines && (seen.door <= 0.0 || docked(seen)),
             computer: self.computer,
             gear_down: self.gear_down,
             ..Controls::default()
@@ -282,6 +286,11 @@ impl Pilot {
         controls
     }
 
+    /// The door is to shut and stay so.
+    pub fn shuts_door(&self, seen: &Seen) -> bool {
+        self.engines && !docked(seen)
+    }
+
     /// What the seat tells the pilot, the next step first.
     pub fn prompts(&self, seen: &Seen, too_steep: bool) -> Vec<Prompt> {
         let mut lines = Vec::new();
@@ -290,7 +299,14 @@ impl Pilot {
         }
         let stop = Prompt::key("R", "stop the engines");
         let lift = Prompt::key("Space", "hold to lift off");
-        if on_its_side(seen) {
+        // A note may be about the tank itself.
+        let tells_dry = seen.fuel_kg <= 0.0 && self.note.is_none();
+        if docked(seen) {
+            if seen.door > 0.0 {
+                lines.push(Prompt::words("docked: the way over is open"));
+            }
+            lines.push(Prompt::key("E", "stand up"));
+        } else if on_its_side(seen) {
             lines.push(Prompt::key("R", "set the ship upright"));
         } else if !self.engines {
             lines.push(Prompt::key("R", "start the engines"));
@@ -298,9 +314,11 @@ impl Pilot {
         } else if seen.door > 0.0 {
             lines.push(Prompt::words("the door shuts"));
         } else if down(seen) && seen.fuel_kg <= 0.0 {
-            lines.push(Prompt::words(
-                "the tank is empty: it fills once the engines stop",
-            ));
+            if tells_dry {
+                lines.push(Prompt::words(
+                    "the tank is empty: it fills once the engines stop",
+                ));
+            }
             lines.push(stop);
             if seen.reserve {
                 lines.push(lift);
@@ -319,7 +337,7 @@ impl Pilot {
         } else if !self.computer {
             lines.push(Prompt::key("X", "flight computer on"));
         } else {
-            if seen.fuel_kg <= 0.0 {
+            if tells_dry {
                 lines.push(Prompt::words("the tank is empty: land to fill it"));
             }
             lines.extend(self.in_the_air(seen));
@@ -333,7 +351,6 @@ impl Pilot {
         let land = Prompt::key("C", "hold to land");
         let go_down = Prompt::key("C", "hold to go down");
         match seen.mode {
-            FlightMode::Docked => vec![Prompt::key("E", "stand up")],
             FlightMode::Orbit => vec![
                 Prompt::words("in orbit: the ship needs no hand now"),
                 Prompt::key("E", "stand up and walk about"),
@@ -344,10 +361,10 @@ impl Pilot {
                 vec![Prompt::key("W", "hold until in orbit"), go_down]
             }
             FlightMode::Fast => vec![climb, go_down],
+            _ if self.sinks => vec![land, climb],
             _ if !self.knows_ahead => {
                 vec![Prompt::key("W", "fly ahead"), Prompt::key("A D", "turn")]
             }
-            _ if self.sinks => vec![land],
             FlightMode::Hover => vec![land, climb],
             _ => vec![climb, land],
         }
@@ -644,8 +661,8 @@ mod tests {
         for (seen, keys) in [
             (high, vec![Some("C"), Some("S")]),
             (fast, vec![Some("C"), Some("S")]),
-            (cruise, vec![Some("C")]),
-            (at(100.0), vec![Some("C")]),
+            (cruise, vec![Some("C"), Some("Space")]),
+            (at(100.0), vec![Some("C"), Some("Space")]),
         ] {
             let told = key(&mut pilot, sinks, &seen);
             assert_eq!(told.iter().map(|t| t.0).collect::<Vec<_>>(), keys);
@@ -654,19 +671,52 @@ mod tests {
     }
 
     #[test]
-    fn a_docked_ship_may_stop_its_engines_and_open_its_door() {
+    fn a_pilot_who_never_flew_ahead_is_told_how_to_land() {
+        let mut pilot = flying();
+        step(&mut pilot, &at(100.0));
+        assert_eq!(first(&pilot, &at(100.0)).0, Some("W"));
+        let sinks = MoveInput {
+            down: true,
+            ..MoveInput::default()
+        };
+        pilot.update(&sinks, &at(100.0), 4.0, 0.1);
+        step(&mut pilot, &at(90.0));
+        let keys: Vec<_> = texts(&pilot, &at(90.0)).iter().map(|t| t.0).collect();
+        assert_eq!(keys, [Some("C"), Some("Space")]);
+    }
+
+    #[test]
+    fn a_docked_ship_leaves_its_door_open_and_its_engines_idle() {
         let docked = Seen {
             mode: FlightMode::Docked,
             on_ground: false,
             orbit_here: true,
+            door: 1.0,
             ..parked()
         };
+        let told = [
+            (None, "docked: the way over is open".into()),
+            (Some("E"), "stand up".into()),
+        ];
         let mut pilot = flying();
-        assert_eq!(texts(&pilot, &docked), [(Some("E"), "stand up".into())]);
-        assert!(door_refused(pilot.engines(), &docked).is_some());
-        pilot.press(KeyCode::KeyR, &docked);
-        assert!(!pilot.engines());
+        assert_eq!(texts(&pilot, &docked), told);
         assert_eq!(door_refused(pilot.engines(), &docked), None);
+        assert!(!pilot.shuts_door(&docked) && pilot.shuts_door(&at(100.0)));
+        // The key does not leave the ship without engines when it is let go.
+        pilot.press(KeyCode::KeyR, &docked);
+        assert!(step(&mut pilot, &docked).engines);
+        assert_eq!(texts(&pilot, &docked)[1..], told);
+        // One that was caught with its engines off may start them.
+        let mut still = Pilot::default();
+        assert_eq!(texts(&still, &docked), told);
+        still.press(KeyCode::KeyR, &docked);
+        assert!(still.engines() && door_refused(true, &docked).is_none());
+        // On its way in or out, or with the door shut by hand.
+        let shut = Seen {
+            door: 0.0,
+            ..docked
+        };
+        assert_eq!(texts(&still, &shut), told[1..]);
     }
 
     #[test]
@@ -691,12 +741,21 @@ mod tests {
         assert!(step(&mut pilot, &dry).engines);
         assert!(first(&pilot, &dry).1.contains("reserve"));
         let keys: Vec<_> = texts(&pilot, &dry).iter().map(|t| t.0).collect();
-        assert_eq!(keys, [None, None, Some("R"), Some("Space")]);
+        assert_eq!(keys, [None, Some("R"), Some("Space")]);
         let flies = Seen {
             fuel_kg: 0.0,
             ..at(300.0)
         };
-        assert!(texts(&pilot, &flies)[1].1.contains("land to fill"));
+        let is_told = |pilot: &Pilot| {
+            let mut told = texts(pilot, &flies).into_iter();
+            told.any(|t| t.1.contains("land to fill"))
+        };
+        assert!(!is_told(&pilot));
+        for _ in 0..60 {
+            step(&mut pilot, &flies);
+        }
+        assert!(is_told(&pilot));
+        assert!(first(&pilot, &dry).1.contains("fills once"));
     }
 
     #[test]

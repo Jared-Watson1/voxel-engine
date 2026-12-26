@@ -165,6 +165,12 @@ impl Ships {
         each.fold(f64::INFINITY, f64::min)
     }
 
+    /// Signed distance to everything solid of a ship at a point of its own space, wherever it flies:
+    /// between two steps the pose of the picture is not that of the last step.
+    pub fn distance_aboard_m(&self, id: ShipId, p_m: DVec3) -> Option<f64> {
+        Some(self.deck(id)?.distance_m(p_m))
+    }
+
     /// The ship that takes in a walker whose feet are at `feet_m`.
     pub(super) fn taking_in(&self, feet_m: DVec3) -> Option<(ShipId, Pose)> {
         self.ships.iter().find_map(|ship| {

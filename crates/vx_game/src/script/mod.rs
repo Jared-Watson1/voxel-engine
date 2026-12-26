@@ -12,7 +12,7 @@ mod trips;
 use std::path::PathBuf;
 
 use glam::DVec3;
-use vx_engine::ship::model::SpotKind;
+use vx_engine::ship::model::{Room, SpotKind};
 use vx_engine::ship::physics::{FlightMode, ShipId};
 use vx_engine::{BenchLine, Ctx, geometry};
 use winit::keyboard::KeyCode;
@@ -27,8 +27,12 @@ use measure::{Log, Results, Still};
 const HOME_WITHIN_M: f64 = 5000.0;
 /// The most that somebody who stands still may move in ship space.
 const DRIFT_M: f64 = 1.0e-3;
+/// The most that the ship may lean after a trip to orbit.
+const LEAN_DEG: f64 = 10.0;
 /// How near a point of a way counts as reached.
 const NEAR_M: f64 = 0.3;
+/// For how long a way is looked for before a step fails.
+const LOOKS_S: f64 = 5.0;
 /// How far ahead on its way the walker looks.
 const AHEAD_M: f64 = 0.7;
 
@@ -136,6 +140,13 @@ fn patience_s(step: &Step) -> f64 {
     }
 }
 
+/// Whether the ship has to stay in its orbit all through the step `now`: after `Orbit`, up to and
+/// with `InOrbit`.
+fn in_orbit_at(steps: &[Step], now: usize) -> bool {
+    let (before, rest) = steps.split_at(now.min(steps.len()));
+    before.contains(&Step::Orbit) && rest.contains(&Step::InOrbit)
+}
+
 impl Script {
     /// `shots` is the folder for the pictures of the stages, `log` the file for the path.
     pub fn new(trip: Trip, shots: Option<PathBuf>, log: Option<PathBuf>) -> Self {
@@ -225,15 +236,39 @@ impl Script {
 
     /// What a trip to orbit that went through to its end did not do well enough.
     fn missed(&self) -> Option<String> {
-        let (off_m, drift_m) = (self.results.landed_off_m, self.results.drift_max_m);
-        match self.trip {
-            Trip::Valley => None,
-            Trip::Orbit(_) if off_m > HOME_WITHIN_M => Some(format!("landed {off_m:.0} m off")),
-            Trip::Orbit(_) if drift_m > DRIFT_M => {
-                Some(format!("a drift of {:.3} mm", drift_m * 1.0e3))
-            }
-            Trip::Orbit(_) => None,
+        let r = &self.results;
+        if self.trip == Trip::Valley {
+            return None;
         }
+        let checks = [
+            (r.hard_landings > 0, "a hard landing".into()),
+            (r.hull_on_ground, "the hull on the ground".into()),
+            (r.afloat, "down on the water".into()),
+            (
+                r.slope_deg > LEAN_DEG,
+                format!("a lean of {:.1} degrees", r.slope_deg),
+            ),
+            (
+                r.landed_off_m > HOME_WITHIN_M,
+                format!("landed {:.0} m off", r.landed_off_m),
+            ),
+            (
+                r.orbit_misses > 0,
+                format!("{} frames out of the orbit", r.orbit_misses),
+            ),
+            (
+                r.floor_misses > 0,
+                format!("{} frames without a floor", r.floor_misses),
+            ),
+            (
+                r.drift_max_m > DRIFT_M,
+                format!("a drift of {:.3} mm", r.drift_max_m * 1.0e3),
+            ),
+        ];
+        let missed: Vec<String> = (checks.into_iter())
+            .filter_map(|(is_missed, what)| is_missed.then_some(what))
+            .collect();
+        (!missed.is_empty()).then(|| missed.join(", "))
     }
 
     fn end(&mut self, ctx: &mut Ctx) {
@@ -250,6 +285,9 @@ impl Script {
         self.home.get_or_insert(state.pose.position_m);
         let hard_m_s = model.physics.handling.hard_landing_m_s;
         self.results.look(ctx, state, seen, hard_m_s);
+        if in_orbit_at(&self.steps, self.now) && seen.mode != FlightMode::Orbit {
+            self.results.orbit_misses += 1;
+        }
         let indoors = matches!(step, Step::Room(_) | Step::Near(_) | Step::Still(_));
         if indoors && ctx.view.aboard().is_some() && !ctx.view.player.grounded {
             self.results.floor_misses += 1;
@@ -425,9 +463,18 @@ impl Script {
         let way = match &mut self.way {
             Some(way) => way,
             none => {
-                let air = |p: DVec3| ctx.ships.distance_m(pose.point_out(p));
-                let way = route::find(feet, to, near_m, feet.y, air).ok_or("there is no way")?;
-                none.insert(way)
+                let grounded = ctx.view.player.grounded;
+                // In ship space: the picture shows a fast ship metres from where it is.
+                let air = |p| ctx.ships.distance_aboard_m(ship, p).unwrap_or(0.0);
+                let find = || route::find(feet, to, near_m, feet.y, air);
+                match grounded.then(find).flatten() {
+                    Some(way) => none.insert(way),
+                    None if self.spent_s < LOOKS_S => return Ok(false),
+                    None => {
+                        let rooms = ctx.ships.model(ship).map_or(&[][..], |m| &m.rooms);
+                        return Err(no_way(feet, grounded, rooms));
+                    }
+                }
             }
         };
         let left = way
@@ -439,6 +486,14 @@ impl Script {
         let next = way[0];
         Ok(walk_to(ctx, ship, next, NEAR_M) && last)
     }
+}
+
+/// Why the walker does not get on: `feet_m` is where it stands in ship space.
+fn no_way(feet_m: DVec3, grounded: bool, rooms: &[Room]) -> String {
+    let inside = |r: &&Room| feet_m.cmpge(r.min_m).all() && feet_m.cmple(r.max_m).all();
+    let room = rooms.iter().find(inside).map_or("no room", |r| &r.name);
+    let stands = if grounded { "on" } else { "off" };
+    format!("there is no way from {feet_m:.3} in ship space, {stands} the ground, in {room}")
 }
 
 /// The centre of the feet over the floor.

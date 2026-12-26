@@ -40,6 +40,10 @@ pub struct Results {
     /// From the start of the trip to the last landing.
     pub landed_off_m: f64,
     pub frame_max_s: f64,
+    /// The hull has touched the ground.
+    pub hull_on_ground: bool,
+    /// Frames out of the orbit that the ship was to keep.
+    pub orbit_misses: u32,
     /// When the ship first left the ground, and when it was first in orbit.
     lifted_s: Option<f64>,
     orbit_s: Option<f64>,
@@ -70,6 +74,7 @@ impl Results {
         } else {
             full_kg
         };
+        self.hull_on_ground |= state.hull_on_ground;
         if state.touchdowns > self.touchdowns {
             self.touchdowns = state.touchdowns;
             self.touchdown_max_m_s = self.touchdown_max_m_s.max(state.touchdown_m_s);
@@ -132,7 +137,10 @@ impl Results {
             .push(
                 "failed",
                 format!("\"{}\"", self.failed.as_deref().unwrap_or("")),
-            );
+            )
+            .push("afloat", u8::from(self.afloat))
+            .push("hull_on_ground", u8::from(self.hull_on_ground))
+            .push("orbit_misses", self.orbit_misses);
         line
     }
 }

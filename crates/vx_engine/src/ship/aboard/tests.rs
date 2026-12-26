@@ -95,6 +95,8 @@ fn standing_aboard_a_ship_in_flight_nothing_moves() {
         t.open();
         go_in(&mut t);
         let feet = t.view.player.local_feet_m();
+        let clear_m = t.ships.distance_aboard_m(t.id, feet).unwrap();
+        assert!((clear_m - BODY_RADIUS_M).abs() < 0.01, "{clear_m}");
         let eye_in_ship = t.view.player.local_eye_m();
         let view_in_ship = t.view.camera.local_forward();
         let along = start.dir_out(DVec3::NEG_Z);
@@ -124,6 +126,11 @@ fn standing_aboard_a_ship_in_flight_nothing_moves() {
             let view = drawn.rotation.as_dquat() * view_in_ship;
             worst.1 = worst.1.max(view.cross(camera.forward()).length());
             assert_eq!(t.view.player.local_feet_m(), feet);
+            assert!(t.view.player.grounded);
+            // At speed the picture shows the ship metres from where the last step left it.
+            let feet_shown = t.ships.pose(t.id).unwrap().point_in(t.view.player.feet().m);
+            let off_m = t.ships.distance_aboard_m(t.id, feet_shown).unwrap() - clear_m;
+            assert!(off_m.abs() < 1.0e-6, "{off_m}");
         }
         assert_eq!(t.view.aboard(), Some(t.id));
     }
