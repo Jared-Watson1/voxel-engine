@@ -3,9 +3,17 @@
 //! [`ShipDesc`]. Knows nothing of rendering, input or a particular ship.
 
 mod desc;
+mod forces;
+mod ground;
+mod legs;
 mod state;
+#[cfg(test)]
+mod tests;
+mod world;
 
 pub use desc::{AirShape, Handling, Leg, ShipBox, ShipDesc, Swing, Tank, Thruster};
+pub use ground::Ground;
 pub use state::{
     Controls, FlightMode, GroundKey, LegState, ShipId, ShipState, Surroundings, ThrusterState,
 };
+pub use world::Physics;
