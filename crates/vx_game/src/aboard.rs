@@ -278,7 +278,10 @@ impl Hauler {
             on_ground: state.hull_on_ground || state.legs.iter().any(|leg| leg.on_ground),
             afloat: state.afloat > 0.0,
             legs_in: state.legs.iter().all(|leg| leg.out <= 0.0),
-            thrust: state.thrusters.iter().fold(0.0, |most, t| t.thrust.max(most)),
+            thrust: state
+                .thrusters
+                .iter()
+                .fold(0.0, |most, t| t.thrust.max(most)),
             tilt_rad: state.pose.dir_out(DVec3::Y).angle_between(up),
             fuel_kg: state.fuel_kg,
             touchdowns: state.touchdowns,
@@ -319,7 +322,11 @@ impl Hauler {
     /// The flight in a line, for the pilot: mode, speed and height.
     pub fn flight_line(&self) -> Option<(&'static str, f64, f64)> {
         let seen = self.seen.filter(|s| s.seated)?;
-        let mode = if self.controls.engines { seen.mode } else { FlightMode::Off };
+        let mode = if self.controls.engines {
+            seen.mode
+        } else {
+            FlightMode::Off
+        };
         Some((mode_name(mode), seen.speed_m_s, seen.height_m))
     }
 
@@ -429,9 +436,11 @@ fn soles_y(model: &ShipModel) -> f64 {
 /// Puts a ship that lies on its side back on its legs, over the same place and a little above the
 /// highest ground under a sole, from where it drops onto them.
 fn set_upright(ctx: &mut Ctx, id: ShipId) {
-    let (Some(state), Some(model), Some(scene)) =
-        (ctx.ships.state(id), ctx.ships.model(id), ctx.scene.as_deref())
-    else {
+    let (Some(state), Some(model), Some(scene)) = (
+        ctx.ships.state(id),
+        ctx.ships.model(id),
+        ctx.scene.as_deref(),
+    ) else {
         return;
     };
     let old = &state.pose;
@@ -439,7 +448,8 @@ fn set_upright(ctx: &mut Ctx, id: ShipId) {
     let nose = old.dir_out(DVec3::NEG_Z);
     let ahead = (nose - up * nose.dot(up)).normalize_or(up.any_orthonormal_vector());
     let mut pose = level_pose(old.position_m, ahead);
-    pose.position_m += old.point_out(state.centre_of_mass_m) - pose.point_out(state.centre_of_mass_m);
+    pose.position_m +=
+        old.point_out(state.centre_of_mass_m) - pose.point_out(state.centre_of_mass_m);
     let clear = model.physics.legs.iter().map(|leg| {
         let sole = leg.hip_m - DVec3::Y * leg.length_m;
         scene.altitude_m(pose.point_out(sole))

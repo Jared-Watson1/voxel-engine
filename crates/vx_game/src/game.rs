@@ -212,8 +212,7 @@ impl Game for VoxelGame {
         if let Some(place) = self.hauler.update(ctx, dt_s) {
             self.waypoints.add(HAULER, WorldPos::body_fixed(place));
         } else if let Some(place) = self.hauler.middle_m(ctx) {
-            self.waypoints
-                .follow(HAULER, WorldPos::body_fixed(place));
+            self.waypoints.follow(HAULER, WorldPos::body_fixed(place));
         }
         if ctx.shell.automated && !ctx.shell.settled {
             return;

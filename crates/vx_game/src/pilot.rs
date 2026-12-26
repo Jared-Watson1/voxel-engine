@@ -271,10 +271,16 @@ impl Pilot {
         } else if seen.door > 0.0 {
             lines.push(Prompt::words("the door shuts"));
         } else if down(seen) {
-            let next = if self.flown { [stop, lift] } else { [lift, stop] };
+            let next = if self.flown {
+                [stop, lift]
+            } else {
+                [lift, stop]
+            };
             lines.extend(next);
         } else if too_steep {
-            lines.push(Prompt::words("too steep to stand here: fly to flatter ground"));
+            lines.push(Prompt::words(
+                "too steep to stand here: fly to flatter ground",
+            ));
         } else if !self.computer {
             lines.push(Prompt::key("X", "flight computer on"));
         } else {

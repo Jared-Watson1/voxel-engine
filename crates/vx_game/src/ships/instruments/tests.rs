@@ -40,6 +40,7 @@ fn state() -> ShipState {
         waits_for_ground: false,
         touchdown_m_s: 0.0,
         touchdowns: 0,
+        too_steep: false,
     }
 }
 
