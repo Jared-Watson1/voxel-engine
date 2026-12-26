@@ -145,6 +145,8 @@ pub struct Shell {
     /// Request of a scripted run: print the report and exit. Held back while a capture is
     /// still being taken.
     pub finished: bool,
+    /// A scripted run did not do what it set out to: the program exits with an error code.
+    pub failed: bool,
     /// While set, an automated run waits as it does for the world, up to its time limit: the game
     /// has something of its own to load.
     pub not_yet: bool,

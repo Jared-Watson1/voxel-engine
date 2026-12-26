@@ -138,7 +138,8 @@ impl Game for VoxelGame {
     const TITLE: &'static str = "Voxel Engine";
     const USAGE: &'static str = USAGE;
     const CONTROLS: &'static str = "RMB look, WASD move, Space/E up, Q/C down, Shift boost, Ctrl slow, scroll speed, LMB brush, B dig/place, [ ] radius, \
-         , . time, - = exposure, F12 screenshot";
+         , . time, - = exposure, F12 screenshot; \
+         in the pilot's seat: R engines, WASD, Space/C up/down, arrows drift, G legs, B turret, L lamps, X computer, E stand up";
 
     fn parse_arg(
         args: &mut GameArgs,

@@ -86,6 +86,17 @@ impl<'a> Around<'a> {
     }
 }
 
+/// The exponential function for air densities. The one of the standard library may differ in its
+/// last bits between machines, and a flight must not (rule 8).
+fn exp(x: f64) -> f64 {
+    let small = x.clamp(-40.0, 40.0) / 1024.0;
+    let mut power = 1.0 + small * (1.0 + small / 2.0 * (1.0 + small / 3.0 * (1.0 + small / 4.0)));
+    for _ in 0..10 {
+        power *= power;
+    }
+    power
+}
+
 impl Surroundings for Around<'_> {
     fn gravity_m_s2(&self, p_m: DVec3, _: DVec3) -> DVec3 {
         let planet = self.terrain.planet;
@@ -95,7 +106,7 @@ impl Surroundings for Around<'_> {
 
     fn air_density_kg_m3(&self, p_m: DVec3) -> f64 {
         let height_m = p_m.length() - self.terrain.planet.radius_m();
-        SEA_LEVEL_DENSITY_KG_M3 * (-height_m / self.scale_height_m).exp()
+        SEA_LEVEL_DENSITY_KG_M3 * exp(-height_m / self.scale_height_m)
     }
 
     fn above_water_m(&self, p_m: DVec3) -> Option<f64> {

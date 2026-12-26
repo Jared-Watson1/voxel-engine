@@ -13,7 +13,7 @@ use crate::computer::{Answer, Computer, LEGS_IN_M_S};
 use crate::forces::{self, Load, Moment, ThrusterTarget, Weight};
 use crate::ground::{Bounds, Ground, Patches, from_lib, pose_to_lib, rotation_from_lib, to_lib};
 use crate::legs::{self, Anchor};
-use crate::lookout::Senses;
+use crate::lookout::{self, Senses};
 use crate::{
     Controls, FlightMode, GroundKey, LegState, ShipDesc, ShipId, ShipState, Surroundings,
     ThrusterState,
@@ -153,6 +153,7 @@ impl Physics {
             mode: FlightMode::Off,
             hull_on_ground: false,
             afloat: 0.0,
+            height_m: 0.0,
             asleep: false,
             waits_for_ground: false,
             touchdown_m_s: 0.0,
@@ -565,7 +566,7 @@ impl Ship {
         }
     }
 
-    /// Moves thrust and swing towards their targets, burns fuel and refills on the ground.
+    /// Moves thrust and swing towards their targets, burns fuel and refills at rest.
     fn run_thrusters(
         &mut self,
         lib: &mut PhysicsWorld,
@@ -573,22 +574,25 @@ impl Ship {
         around: &dyn Surroundings,
         dt_s: f64,
     ) {
-        self.state.mode = if self.controls.engines {
-            let senses = Senses {
-                desc: &self.desc,
-                state: &self.state,
-                weight: &self.weight,
-                limits: &self.limits,
-                ground,
-                around,
-                dt_s,
-            };
+        let senses = Senses {
+            desc: &self.desc,
+            state: &self.state,
+            weight: &self.weight,
+            limits: &self.limits,
+            ground,
+            around,
+            dt_s,
+        };
+        let (mode, flown_by_m) = if self.controls.engines {
             (self.computer).steer(&self.controls, &senses, &mut self.targets)
         } else {
             self.computer.reset();
             self.targets.fill(ThrusterTarget::default());
-            FlightMode::Off
+            (FlightMode::Off, None)
         };
+        let height_m = flown_by_m.unwrap_or_else(|| lookout::height_m(&senses));
+        self.state.mode = mode;
+        self.state.height_m = height_m;
         self.state.too_steep = self.computer.too_steep();
         let has_fuel = self.state.fuel_kg > 0.0;
         let mut main_n = 0.0;
@@ -622,7 +626,7 @@ impl Ship {
 
     fn refills(&self) -> bool {
         !self.controls.engines
-            && self.stands()
+            && (self.stands() || self.state.afloat > 0.0)
             && self.state.fuel_kg < REFILL_SHARE * self.desc.tank.capacity_kg
     }
 

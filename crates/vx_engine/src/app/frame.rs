@@ -531,7 +531,7 @@ impl Running {
                     ),
                     _ => {}
                 }
-                Some(code)
+                Some(if self.shell.failed { code.max(1) } else { code })
             }
         }
     }

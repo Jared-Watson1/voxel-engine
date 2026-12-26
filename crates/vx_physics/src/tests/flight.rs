@@ -211,7 +211,7 @@ fn main_thrusters_burn_the_fuel_and_stop_without_it() {
 }
 
 #[test]
-fn the_tank_refills_to_a_quarter_on_the_ground_only() {
+fn the_tank_refills_to_a_quarter_at_rest_only() {
     let site = Site::planet();
     let mut desc = boxy();
     desc.tank.burn_kg_n_s = 1.0e-4;

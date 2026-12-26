@@ -214,18 +214,19 @@ impl Computer {
         self.air_rad_s2 += (spin - self.air_rad_s2) * share;
     }
 
-    /// Writes the targets of all thrusters for a step with the engines on.
+    /// Writes the targets of all thrusters for a step with the engines on. Also gives the height
+    /// that the computer flew by, if it flew.
     pub fn steer(
         &mut self,
         controls: &Controls,
         senses: &Senses,
         targets: &mut [ThrusterTarget],
-    ) -> FlightMode {
-        let (mode, wish) = if controls.computer {
+    ) -> (FlightMode, Option<f64>) {
+        let (mode, height_m, wish) = if controls.computer {
             self.fly(controls, senses)
         } else {
             self.flight = None;
-            (FlightMode::Manual, Some(by_hand(controls, senses)))
+            (FlightMode::Manual, None, Some(by_hand(controls, senses)))
         };
         match wish {
             Some(wish) => self.allocator.assign(senses, &wish, targets),
@@ -234,17 +235,21 @@ impl Computer {
                 targets.fill(ThrusterTarget::default());
             }
         }
-        mode
+        (mode, height_m)
     }
 
-    fn fly(&mut self, controls: &Controls, senses: &Senses) -> (FlightMode, Option<Wish>) {
+    fn fly(
+        &mut self,
+        controls: &Controls,
+        senses: &Senses,
+    ) -> (FlightMode, Option<f64>, Option<Wish>) {
         let centre = senses.weight.centre_out_m();
         let gravity = (senses.around).gravity_m_s2(centre, senses.state.velocity_m_s);
         let g = gravity.length();
         if !(g > 0.0 && g.is_finite()) {
             // No up to fly by.
             self.flight = None;
-            return (FlightMode::Manual, Some(by_hand(controls, senses)));
+            return (FlightMode::Manual, None, Some(by_hand(controls, senses)));
         }
         let up = -gravity / g;
         let starts = self.flight.is_none();
@@ -262,10 +267,10 @@ impl Computer {
         }
         flight.choose_mode(controls, senses, &view);
         if flight.mode == FlightMode::Landed {
-            return (FlightMode::Landed, None);
+            return (FlightMode::Landed, Some(view.height_m), None);
         }
         let wish = flight.wish(controls, senses, &view, self.air_m_s2, self.air_rad_s2);
-        (flight.mode, Some(wish))
+        (flight.mode, Some(view.height_m), Some(wish))
     }
 }
 

@@ -2,6 +2,7 @@
 //! them is voxels of the asset.
 
 /// Width and height of the instrument texture.
+#[cfg(test)]
 pub const SHEET: [u32; 2] = [2048, 1024];
 
 /// Name and rectangle in texels (left, top, width, height) of each screen, in the order of the

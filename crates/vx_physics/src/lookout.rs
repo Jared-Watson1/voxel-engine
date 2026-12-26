@@ -120,6 +120,19 @@ fn reach<'a>(boxes: impl Iterator<Item = &'a ShipBox>, from_m: DVec3, way: DVec3
         .fold(0.0, f64::max)
 }
 
+/// Height of the lowest part of a ship over what is under it, as the flight computer sees it.
+/// Endless without gravity, where nothing is under it.
+pub(crate) fn height_m(senses: &Senses) -> f64 {
+    let centre = senses.weight.centre_out_m();
+    let gravity = (senses.around).gravity_m_s2(centre, senses.state.velocity_m_s);
+    let g = gravity.length();
+    if !(g > 0.0 && g.is_finite()) {
+        return f64::INFINITY;
+    }
+    let up = -gravity / g;
+    View::new(senses, up, g, heading(&senses.state.pose, up)).height_m
+}
+
 impl View {
     /// The view with a level heading `bow`.
     pub fn new(senses: &Senses, up: DVec3, gravity: f64, bow: DVec3) -> Self {

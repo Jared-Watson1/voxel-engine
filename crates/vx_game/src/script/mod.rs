@@ -238,6 +238,7 @@ impl Script {
                 let why = format!("{step:?}: {why}");
                 let of = self.steps.len();
                 tracing::error!("the script failed at step {} of {of}: {why}", self.now);
+                ctx.shell.failed = true;
                 self.results.failed = Some(why.replace('"', "'"));
                 if let Some(dir) = &self.shots {
                     ctx.shell.capture_to = Some(dir.join("failed.png"));

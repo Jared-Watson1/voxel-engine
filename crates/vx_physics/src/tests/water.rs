@@ -83,3 +83,36 @@ fn an_impact_on_water_ends_the_dive() {
     );
     assert_eq!(state.touchdowns, 1);
 }
+
+#[test]
+fn an_empty_tank_refills_afloat_so_that_nobody_is_trapped() {
+    let mut site = Site::planet();
+    site.water_m = Some(0.0);
+    let mut desc = boxy();
+    desc.tank.burn_kg_n_s = 1.0e-4;
+    let (mut physics, id) = with_ship(desc, site.above(0.0));
+    physics.load(id, 0.0, 0.0);
+    run(&mut physics, &site, 10.0);
+    assert!(physics.ship(id).unwrap().fuel_kg > 100.0);
+}
+
+#[test]
+fn the_height_is_told_over_land_and_water_with_the_engines_off_too() {
+    let mut site = Site::planet();
+    // A lake 20 m deep.
+    site.told = |_, _| -20.0;
+    let (mut physics, id) = with_ship(boxy(), site.above(50.0));
+    physics.step(DT_S, &site);
+    let dry = physics.ship(id).unwrap().height_m;
+    assert_near("over land, m", dry, 70.0 - SOLE_M, 0.01);
+    site.water_m = Some(0.0);
+    physics.step(DT_S, &site);
+    let over = physics.ship(id).unwrap().height_m;
+    assert!((45.0..=50.1).contains(&over), "over water: {over}");
+    run(&mut physics, &site, 30.0);
+    let state = physics.ship(id).unwrap();
+    assert!(
+        state.afloat > 0.0 && state.height_m < 0.1,
+        "afloat: {state:?}"
+    );
+}

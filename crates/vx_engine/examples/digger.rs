@@ -122,6 +122,9 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
     }
 
     fn scene_ready(&mut self, ctx: &mut Ctx) {
+        if ctx.args.no_ships {
+            return;
+        }
         if self.ship.is_none() {
             // Far away until the ground is there to put it on.
             let at = ctx.view.aim().0.m;
@@ -161,9 +164,13 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
                 pressed: true,
                 repeat: false,
             } if seated.is_some() => {
-                let controls = seated.and_then(|(id, _)| ctx.ships.controls_mut(id));
-                if let Some(controls) = controls {
-                    controls.engines = !controls.engines;
+                let ship = seated.map(|(id, _)| id);
+                let low = ship.and_then(|id| ctx.ships.state(id)).is_some_and(|s| {
+                    s.afloat > 0.0 || s.hull_on_ground || s.legs.iter().any(|l| l.on_ground)
+                });
+                if let Some(controls) = ship.and_then(|id| ctx.ships.controls_mut(id)) {
+                    // They stop only where nothing can fall.
+                    controls.engines = !(controls.engines && low);
                 }
             }
             _ => return Handled::No,
@@ -175,12 +182,9 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
         let Some(id) = self.ship.filter(|_| self.placed) else {
             return;
         };
-        let (Some(state), Some(scene)) = (ctx.ships.state(id).cloned(), ctx.scene.as_deref())
-        else {
+        let Some(state) = ctx.ships.state(id).cloned() else {
             return;
         };
-        let soles_m = ctx.ships.model(id).map_or(0.0, |m| -m.soles_y_m());
-        let height_m = scene.altitude_m(state.pose.position_m) - soles_m;
         let seated = ctx.view.seated_in(id);
         let keys = ctx.view.input.axes();
         let Some(controls) = ctx.ships.controls_mut(id) else {
@@ -189,7 +193,7 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
         match &mut self.script {
             Some(script) if ctx.shell.settled => {
                 let up = geometry::radial_up(state.pose.position_m);
-                ctx.shell.finished |= script.step(&state, (height_m, up), dt_s, controls);
+                ctx.shell.finished |= script.step(&state, (state.height_m, up), dt_s, controls);
             }
             Some(_) => {}
             // W and S ask for speed, A and D turn, Space and C climb and descend. Out of the seat

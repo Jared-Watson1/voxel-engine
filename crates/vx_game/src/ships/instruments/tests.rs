@@ -36,6 +36,7 @@ fn state() -> ShipState {
         mode: FlightMode::Hover,
         hull_on_ground: false,
         afloat: 0.0,
+        height_m: 0.0,
         asleep: false,
         waits_for_ground: false,
         touchdown_m_s: 0.0,

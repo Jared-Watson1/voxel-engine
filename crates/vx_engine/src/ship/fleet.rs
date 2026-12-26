@@ -173,6 +173,7 @@ pub(crate) fn resting_state(pose: Pose, physics: Option<&ShipDesc>) -> ShipState
         mode: FlightMode::Off,
         hull_on_ground: false,
         afloat: 0.0,
+        height_m: 0.0,
         asleep: true,
         waits_for_ground: false,
         touchdown_m_s: 0.0,

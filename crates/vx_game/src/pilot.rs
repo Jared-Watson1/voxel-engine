@@ -24,11 +24,13 @@ const NOTE_S: f64 = 5.0;
 /// What the rules look at.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Seen {
+    /// The player is in the ship, seated or not.
+    pub aboard: bool,
     pub seated: bool,
     pub mode: FlightMode,
     /// 0 shut, 1 open.
     pub door: f64,
-    /// Of the soles over the ground.
+    /// Of the soles over the ground or the water.
     pub height_m: f64,
     pub speed_m_s: f64,
     /// A leg or the hull touches the ground.
@@ -206,6 +208,12 @@ impl Pilot {
             self.say(&format!("hard landing: {:.1} m/s", seen.touchdown_m_s));
         }
         self.touchdowns = seen.touchdowns;
+        // A pilot who slipped out while the door was shutting could never get back in.
+        if !seen.aboard && down(seen) {
+            self.engines = false;
+        }
+        // Without a hand on the stick only the computer keeps the ship up.
+        self.computer |= !seen.seated;
         self.flown |= self.engines && !down(seen) && seen.height_m > 1.0;
 
         if seen.height_m > GEAR_IN_ABOVE_M && !self.high {
@@ -264,6 +272,11 @@ impl Pilot {
             lines.push(Prompt::key("E", "stand up"));
         } else if seen.door > 0.0 {
             lines.push(Prompt::words("the door shuts"));
+        } else if down(seen) && seen.fuel_kg <= 0.0 {
+            lines.push(Prompt::words(
+                "the tank is empty: it fills once the engines stop",
+            ));
+            lines.push(stop);
         } else if down(seen) {
             let next = if self.flown {
                 [stop, lift]
@@ -307,6 +320,7 @@ mod tests {
 
     fn parked() -> Seen {
         Seen {
+            aboard: true,
             seated: true,
             mode: FlightMode::Off,
             door: 0.0,
@@ -378,6 +392,47 @@ mod tests {
         };
         pilot.press(KeyCode::KeyR, &dry);
         assert!(!step(&mut pilot, &dry).engines);
+    }
+
+    #[test]
+    fn a_pilot_who_slips_out_can_get_back_in() {
+        let mut pilot = flying();
+        let out = Seen {
+            aboard: false,
+            seated: false,
+            door: 0.4,
+            ..parked()
+        };
+        step(&mut pilot, &out);
+        assert!(!pilot.engines());
+        assert_eq!(door_refused(pilot.engines(), &out), None);
+    }
+
+    #[test]
+    fn standing_up_leaves_the_computer_flying() {
+        let mut pilot = flying();
+        pilot.press(KeyCode::KeyX, &at(80.0));
+        assert!(!step(&mut pilot, &at(80.0)).computer);
+        let up = Seen {
+            seated: false,
+            ..at(80.0)
+        };
+        assert!(step(&mut pilot, &up).computer);
+        assert!(step(&mut pilot, &at(80.0)).computer);
+    }
+
+    #[test]
+    fn an_empty_tank_is_told_before_it_puzzles() {
+        let mut pilot = flying();
+        let dry = Seen {
+            fuel_kg: 0.0,
+            afloat: true,
+            on_ground: false,
+            ..parked()
+        };
+        step(&mut pilot, &dry);
+        assert!(first(&pilot, &dry).1.contains("tank is empty"));
+        assert_eq!(pilot.prompts(&dry, false)[1].key, Some("R"));
     }
 
     #[test]

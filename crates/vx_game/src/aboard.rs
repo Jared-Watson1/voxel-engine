@@ -138,6 +138,7 @@ impl Hauler {
         // The place is looked for while the ship is built, so that a player who starts beside it
         // is there before the world has appeared.
         let Some(flora) = scene.flora().map(Arc::clone) else {
+            ctx.shell.not_yet = false;
             return;
         };
         let sampler = Arc::clone(scene.sampler());
@@ -260,20 +261,19 @@ impl Hauler {
 
     /// The pilot's keys, and what the ship does by itself.
     fn fly(&mut self, ctx: &mut Ctx, id: ShipId, dt_s: f64) {
-        let (Some(state), Some(model), Some(scene)) = (
-            ctx.ships.state(id),
-            ctx.ships.model(id),
-            ctx.scene.as_deref(),
-        ) else {
+        // Before it has its place the ship is far up, where the rules would draw the legs in.
+        let (Some(state), Some(model), None) =
+            (ctx.ships.state(id), ctx.ships.model(id), &self.searching)
+        else {
             return;
         };
-        let under = state.centre_of_mass_m.with_y(model.soles_y_m());
         let up = geometry::radial_up(state.pose.position_m);
         let seen = Seen {
+            aboard: ctx.view.aboard() == Some(id),
             seated: ctx.view.seat().is_some_and(|(ship, _)| ship == id),
             mode: state.mode,
             door: ctx.ships.door(id, 0),
-            height_m: scene.altitude_m(state.pose.point_out(under)).max(0.0),
+            height_m: state.height_m,
             speed_m_s: state.velocity_m_s.length(),
             on_ground: state.hull_on_ground || state.legs.iter().any(|leg| leg.on_ground),
             afloat: state.afloat > 0.0,
@@ -528,6 +528,7 @@ mod tests {
             mode: vx_engine::ship::physics::FlightMode::Off,
             hull_on_ground: false,
             afloat: 0.0,
+            height_m: 0.0,
             asleep: true,
             waits_for_ground: false,
             touchdown_m_s: 0.0,

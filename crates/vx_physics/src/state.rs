@@ -111,6 +111,9 @@ pub struct ShipState {
     pub hull_on_ground: bool,
     /// Share of the float volume under water.
     pub afloat: f64,
+    /// Height of the soles, or of the hull where it is lower, over the ground with its edits or
+    /// the water, whichever is higher: what the flight computer flies by. 0 until the first step.
+    pub height_m: f64,
     /// At rest: a step changes nothing until the controls, the ground or a push wake it.
     pub asleep: bool,
     /// The ground under the ship is not there yet, so the ship is held where it is.

@@ -115,8 +115,11 @@ OPTIONS:
 
 CONTROLS: a left click captures the mouse (Esc releases it; Esc quits when it is free), or
 hold the right mouse button to look. V switches walk and fly. Walk: WASD, Space jumps, Shift
-sprints, E uses what is looked at (the door, the seat, the lamps). Fly: WASD, Space or E up, Shift or Q down (up is away from the planet, speed follows
-altitude), scroll to scale the speed. Left mouse button applies the brush, B switches dig and
+sprints, E uses what is looked at (the door, the seat, the lamps). In the
+pilot's seat: R starts and stops the engines, W and S ahead and back, A and D turn, Space and C
+up and down, Left and Right drift, Shift faster, G legs, B ball turret, L lamps, X flight
+computer off and on, E stands up. Fly: WASD, Space or E up, Q or C down (up is away from the
+planet, speed follows altitude), scroll to scale the speed. Left mouse button applies the brush, B switches dig and
 place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab cycles the
 active one, Backspace removes it. Landmarks within sight show as faint marks with their name;
 arriving at one finds it (a named waypoint); L lists the sighted and found ones. H toggles the
