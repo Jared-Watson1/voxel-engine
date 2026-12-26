@@ -35,12 +35,29 @@ pub enum PaintKind {
 }
 
 /// A block of voxels. Cell 0 is empty, any other value is `paints[value - 1]`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PartGrid {
     pub size: UVec3,
     pub paints: Vec<Paint>,
     /// `x + size.x * (y + size.y * z)`.
     pub cells: Vec<u8>,
+}
+
+impl PartGrid {
+    /// A grid of `size` whose cell at each position is `cell` of it, in the order of `cells`.
+    pub fn filled(size: UVec3, paints: Vec<Paint>, cell: impl Fn(UVec3) -> u8) -> Self {
+        let mut cells = Vec::with_capacity(size.element_product() as usize);
+        for z in 0..size.z {
+            for y in 0..size.y {
+                cells.extend((0..size.x).map(|x| cell(UVec3::new(x, y, z))));
+            }
+        }
+        Self {
+            size,
+            paints,
+            cells,
+        }
+    }
 }
 
 /// The hull and its rooms: the grid that light and collision work on.
@@ -78,7 +95,7 @@ pub struct Part {
 }
 
 /// Something that moves as one; piece 0 is the ship itself and never moves.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Piece {
     pub name: String,
     /// Applied in order, the first innermost.
@@ -224,4 +241,80 @@ pub struct ShipModel {
     pub screens: Vec<Screen>,
     pub slots: Vec<Slot>,
     pub physics: ShipDesc,
+}
+
+/// An empty hull of cells of 0.125 m.
+impl Default for Hull {
+    fn default() -> Self {
+        Self {
+            grid: PartGrid::default(),
+            voxel_m: 0.125,
+            at_m: DVec3::ZERO,
+            room: Vec::new(),
+            inside: Vec::new(),
+        }
+    }
+}
+
+/// A model without hull, rooms or anything else but piece 0, the ship itself.
+impl Default for ShipModel {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            hull: Hull::default(),
+            parts: Vec::new(),
+            pieces: vec![Piece {
+                name: "ship".into(),
+                ..Piece::default()
+            }],
+            rooms: Vec::new(),
+            lamps: Vec::new(),
+            low_lamps: Vec::new(),
+            doors: Vec::new(),
+            seats: Vec::new(),
+            spots: Vec::new(),
+            screens: Vec::new(),
+            slots: Vec::new(),
+            physics: ShipDesc::default(),
+        }
+    }
+}
+
+impl ShipModel {
+    /// Height of the soles in ship space, legs out and no load; 0 for a ship without legs.
+    pub fn soles_y_m(&self) -> f64 {
+        let lowest = self.physics.legs.iter().map(|l| l.hip_m.y - l.length_m);
+        lowest.reduce(f64::min).unwrap_or(0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grid_is_filled_with_x_fastest() {
+        let grid = PartGrid::filled(UVec3::new(2, 2, 2), Vec::new(), |c| {
+            (c.x + 2 * c.y + 4 * c.z) as u8
+        });
+        assert_eq!(grid.cells, [0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn the_soles_are_under_the_lowest_leg() {
+        let mut model = ShipModel::default();
+        assert_eq!(model.soles_y_m(), 0.0);
+        let leg = |hip_y: f64, length_m: f64| vx_physics::Leg {
+            hip_m: DVec3::new(0.0, hip_y, 0.0),
+            length_m,
+            travel_m: 0.2,
+            spring_n_m: 1.0e4,
+            damping_n_s_m: 1.0e3,
+            foot_radius_m: 0.3,
+            friction: 0.9,
+            deploy_s: 1.0,
+        };
+        model.physics.legs = vec![leg(0.5, 1.0), leg(1.0, 2.5), leg(0.0, 0.25)];
+        assert_eq!(model.soles_y_m(), -1.5);
+    }
 }

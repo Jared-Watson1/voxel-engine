@@ -222,6 +222,11 @@ impl ViewController {
         }
     }
 
+    /// Whether the player sits in a seat of `ship`.
+    pub fn seated_in(&self, ship: ShipId) -> bool {
+        self.seat().is_some_and(|(seated, _)| seated == ship)
+    }
+
     /// Sits down: the eye glides to the seat and turns the way it faces. Movement keys held until
     /// now are let go. Nothing happens without the ship or the seat, or on a scripted flight.
     pub fn sit(&mut self, ships: &Ships, ship: ShipId, seat: usize) {

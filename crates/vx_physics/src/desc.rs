@@ -5,7 +5,7 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
 /// A box along the ship's axes.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct ShipBox {
     pub centre_m: DVec3,
     pub half_m: DVec3,
@@ -31,6 +31,25 @@ pub struct ShipDesc {
     /// Centre of the cargo.
     pub hold_m: DVec3,
     pub handling: Handling,
+}
+
+/// A ton with its centre at the origin and nothing fitted: a ship names only what it has.
+impl Default for ShipDesc {
+    fn default() -> Self {
+        Self {
+            dry_mass_kg: 1000.0,
+            centre_of_mass_m: DVec3::ZERO,
+            inertia_half_m: DVec3::ONE,
+            hull: Vec::new(),
+            thrusters: Vec::new(),
+            legs: Vec::new(),
+            air: AirShape::default(),
+            floats: Vec::new(),
+            tank: Tank::default(),
+            hold_m: DVec3::ZERO,
+            handling: Handling::default(),
+        }
+    }
 }
 
 /// An engine or a small manoeuvring jet; it pushes the ship along `direction`.
@@ -76,7 +95,7 @@ pub struct Leg {
 }
 
 /// Drag and lift: `force = 1/2 rho v^2 * area`, by axis.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct AirShape {
     /// Drag coefficient times area seen along each axis.
     pub drag_area_m2: DVec3,
@@ -114,6 +133,34 @@ pub struct Handling {
     pub lean_rad: f64,
     /// Touchdown speed above which the ship reports a hard landing.
     pub hard_landing_m_s: f64,
+}
+
+/// A small calm ship: 40 m/s at most, 15 m/s near the ground, gentle turns.
+impl Default for Handling {
+    fn default() -> Self {
+        Self {
+            cruise_m_s: 40.0,
+            boost_m_s: 60.0,
+            hover_m_s: 15.0,
+            hover_below_m: 100.0,
+            climb_m_s: 8.0,
+            accel_m_s2: 4.0,
+            turn_rad_s: 0.6,
+            lean_rad: 0.45,
+            hard_landing_m_s: 4.0,
+        }
+    }
+}
+
+/// A tank of 100 kg that burns nothing.
+impl Default for Tank {
+    fn default() -> Self {
+        Self {
+            capacity_kg: 100.0,
+            centre_m: DVec3::ZERO,
+            burn_kg_n_s: 0.0,
+        }
+    }
 }
 
 impl Handling {
