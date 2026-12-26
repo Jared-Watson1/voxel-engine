@@ -300,6 +300,11 @@ impl Hauler {
         }
     }
 
+    /// The ship as the rules of the pilot last saw it.
+    pub fn seen(&self) -> Option<Seen> {
+        self.seen
+    }
+
     /// A key pressed in the pilot's seat; `false` for one that means nothing there.
     pub fn press(&mut self, ctx: &mut Ctx, code: KeyCode) -> bool {
         let (Some(id), Some(seen)) = (self.id, self.seen.filter(|s| s.seated)) else {

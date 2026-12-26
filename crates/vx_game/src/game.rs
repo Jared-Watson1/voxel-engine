@@ -281,7 +281,9 @@ impl VoxelGame {
             show_hud: !args.no_hud,
             landmark_list_at_start: args.landmark_list,
             hauler: Hauler::new(args.ship),
-            script: args.flight_test.then(|| Script::new(args.flight_shots)),
+            script: args
+                .flight_test
+                .then(|| Script::new(args.flight_shots, args.flight_log)),
         }
     }
 

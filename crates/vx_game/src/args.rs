@@ -16,6 +16,8 @@ pub struct GameArgs {
     pub flight_test: bool,
     /// Pictures of its stages go into this folder.
     pub flight_shots: Option<PathBuf>,
+    /// Its path goes into this file.
+    pub flight_log: Option<PathBuf>,
 }
 
 /// Every option of the engine and of the game, in one text.
@@ -70,8 +72,9 @@ OPTIONS:
                             (20 s unless --bench-seconds says otherwise), report in the BENCH line
     --river-walk            the walk test along the bank of the river nearest the start,
                             downstream (30 s unless --bench-seconds says otherwise)
-    --flight-test           walk aboard the hauler by script, through every room and into the seat,
-                            and report in the BENCH-FLIGHT line
+    --flight-test           by script on foot into the hauler, over the valley, down on a slope and on
+                            water, with a walk aboard and outside; report in the BENCH-FLIGHT line
+    --flight-log <file>     write its path, ten lines a second, as a table
     --flight-shots <dir>    save a picture at each stage of --flight-test
     --edit-test             apply scripted brushes during the measurement
     --landmark-list         open the list of sighted and found landmarks (L toggles it)
@@ -135,6 +138,10 @@ impl GameArgs {
             "--flight-shots" => {
                 let dir = rest.next().context("--flight-shots needs a folder")?;
                 self.flight_shots = Some(PathBuf::from(dir));
+            }
+            "--flight-log" => {
+                let file = rest.next().context("--flight-log needs a file")?;
+                self.flight_log = Some(PathBuf::from(file));
             }
             _ => return self.ship.take_flag(flag, rest),
         }
