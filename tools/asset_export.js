@@ -7,7 +7,7 @@
 'use strict';
 const fs = require('fs'), path = require('path'), vm = require('vm'), crypto = require('crypto');
 
-const MAGIC = 'VXMODEL\n', FORMAT = 2;
+const MAGIC = 'VXMODEL\n', FORMAT = 3;
 const HULL_VOXEL_M = 0.125;
 /// Voxel of a fine part over the hull's, when the drawing does not say: 1/32 m.
 const FINE = 0.25;
@@ -316,7 +316,7 @@ const matches = (pattern, p) => {
   return r.test(p.name) || (p.group !== '' && r.test(p.group));
 };
 
-const PROP_KEYS = ['g', 's', 'at', 'name', 'grp', 'stand'];
+const PROP_KEYS = ['g', 's', 'at', 'name', 'grp', 'stand', 'shell'];
 
 /// `base`, or with the first number that is free.
 function free(base, taken) {
@@ -326,18 +326,20 @@ function free(base, taken) {
   return name;
 }
 
-/// The parts of a bundle: [{name, group, turn, g, s, at, solid}], `at` before the turn.
+/// The parts of a bundle: [{name, group, turn, g, s, at, solid, shell}], `at` before the turn. A
+/// shell is the outside of a ship much larger than its rooms, in coarser voxels: only seen.
 function parts(b, kit) {
   const taken = new Set();
   for (const name in b.groups) if (!b.props.some(p => p && p.grp === name)) note(`groups["${name}"] turns nothing: no part has it as "grp".`);
   return b.props.map((p, i) => {
     if (!p || !isGrid(p.g)) fail(`props[${i}] of the drawing has no grid "g".`);
+    if (p.shell && p.grp) fail(`props[${i}] of the drawing is a shell with a "grp": a shell cannot move.`);
     const group = String(p.grp || ''), base = String(p.name || kit.get(p.g.pal) || group || 'part'), name = free(base, taken), s = p.s === undefined ? FINE : p.s;
     if (!triple(p.at)) fail(`Part "${name}" has the place "at": ${JSON.stringify(p.at)}. It has to be three numbers.`);
     if (!(s > 0 && Number.isFinite(s))) fail(`Part "${name}" has the voxel size "s": ${s}. It has to be over 0.`);
     if (s * HULL_VOXEL_M < VOXEL_M[0] || s * HULL_VOXEL_M > VOXEL_M[1]) fail(`Part "${name}" has voxels of ${s * HULL_VOXEL_M} m ("s": ${s}, times ${HULL_VOXEL_M} m). The engine takes ${VOXEL_M[0]} to ${VOXEL_M[1]} m.`);
     for (const k in p) if (!PROP_KEYS.includes(k)) note(`Part "${name}": "${k}" is not known and does nothing.${/^(r[xyz]?|rot.*|turn|angle|yaw)$/i.test(k) ? ' To turn a part, turn its grid with KIT.turn(grid, quarters), or by any angle give its "grp" a matrix in "groups".' : ''}`);
-    return { name, group, turn: Object.hasOwn(b.groups, group) ? b.groups[group] : undefined, g: p.g, s, at: Array.from(p.at), solid: !!p.stand || group !== '' || stands(p, s, b) };
+    return { name, group, turn: Object.hasOwn(b.groups, group) ? b.groups[group] : undefined, g: p.g, s, at: Array.from(p.at), shell: !!p.shell, solid: !p.shell && (!!p.stand || group !== '' || stands(p, s, b)) };
   });
 }
 
@@ -361,14 +363,15 @@ function stands(p, s, b) {
 
 /// Stops before anything is made of a drawing that the engine cannot hold.
 function checkSize(b, all) {
-  const boxes = all.map(p => ({ name: `Part "${p.name}"`, ...around(p, p.at, [p.g.W, p.g.H, p.g.D]) }));
+  // A shell has a lattice of its own.
+  const boxes = all.filter(p => !p.shell).map(p => ({ name: `Part "${p.name}"`, ...around(p, p.at, [p.g.W, p.g.H, p.g.D]) }));
   if (!b.lone) boxes.push({ name: 'The hull', low: [0, 0, 0], high: [b.g.W, b.g.H, b.g.D] });
   if (!boxes.length) return;
   const room = of => [0, 1, 2].reduce((n, k) => n * (Math.ceil(Math.max(...of.map(q => q.high[k])) - Math.min(...of.map(q => q.low[k]))) + 2 * BORDER), 1);
   if (room(boxes) > MAX_EXTENT) {
     // The part without which the rest takes least room is the one that lies apart.
     let worst = null, least = Infinity;
-    if (boxes.length > 1) for (const q of boxes.slice(0, all.length)) { const n = room(boxes.filter(o => o !== q)); if (n < least) { least = n; worst = q; } }
+    if (boxes.length > 1) for (const q of b.lone ? boxes : boxes.slice(0, -1)) { const n = room(boxes.filter(o => o !== q)); if (n < least) { least = n; worst = q; } }
     const at = worst && worst.low.map(v => +v.toFixed(1)).join(', ');
     fail(worst && least <= MAX_EXTENT ? `${worst.name} lies too far from the rest, at (${at}) in cells of ${HULL_VOXEL_M} m. Check its "at", or make it an asset of its own.`
       : `The drawing is too large: the box around it has ${Math.round(room(boxes) / 1e6)} million cells of ${HULL_VOXEL_M} m, and the engine takes ${MAX_EXTENT / 1e6} million. Split it into several assets.`);
@@ -538,7 +541,7 @@ function build(request) {
       if (t.part !== undefined) {
         if (from === main) fail(`recipe.json, "${key}": "part" is there to take it from another state, so it needs a "state".`);
         const got = find(t.part, from.parts, key);
-        got.forEach((p, n) => extra.push({ ...p, name: got.length > 1 ? `${t.name} ${n + 1}` : t.name, group, solid: true, at: p.at.map((v, k) => v + shift[k]) }));
+        got.forEach((p, n) => extra.push({ ...p, name: got.length > 1 ? `${t.name} ${n + 1}` : t.name, group, solid: !p.shell, at: p.at.map((v, k) => v + shift[k]) }));
         return;
       }
       if (!Array.isArray(t.cells) || t.cells.length !== 6 || !t.cells.every(Number.isInteger)) fail(`recipe.json, "${key}": "cells" has to be six whole numbers, as in the drawing's box(x0, y0, z0, x1, y1, z1).`);
@@ -607,7 +610,7 @@ function build(request) {
     for (const g of grids.values()) w.bytes(g.bytes);
     w.uint(packed.length);
     for (const p of packed) {
-      w.text(p.name); w.text(p.group); w.uint(p.index); w.uint(p.solid ? 1 : 0); w.real(p.s); w.reals(local(p.at));
+      w.text(p.name); w.text(p.group); w.uint(p.index); w.uint((p.solid ? 1 : 0) + (p.shell ? 2 : 0)); w.real(p.s); w.reals(local(p.at));
       // The shift between places that both count from the kept corner.
       w.uint(p.turn ? 1 : 0);
       if (p.turn) { w.reals(p.turn.q); w.reals(local(turned(p.turn, hull.low))); }

@@ -305,6 +305,7 @@ fn back_room_part(grid: crate::ship::model::PartGrid, at_m: DVec3) -> Part {
         piece: 0,
         room: Some(BACK),
         solid: true,
+        shell: false,
     }
 }
 

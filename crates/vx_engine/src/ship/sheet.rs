@@ -222,6 +222,7 @@ pub(crate) struct Sheet {
     pub low_lamps: Vec<LampSheet>,
     pub drawn_lamps: bool,
     pub doors: Vec<DoorSheet>,
+    pub docks: Vec<DockSheet>,
     pub seats: Vec<SeatSheet>,
     pub spots: Vec<SpotSheet>,
     pub screens: Vec<ScreenSheet>,
@@ -241,6 +242,7 @@ impl Default for Sheet {
             low_lamps: Vec::new(),
             drawn_lamps: true,
             doors: Vec::new(),
+            docks: Vec::new(),
             seats: Vec::new(),
             spots: Vec::new(),
             screens: Vec::new(),
@@ -354,6 +356,17 @@ pub(crate) struct RampSheet {
     pub foot: Place,
     pub width_m: f64,
     pub piece: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DockSheet {
+    pub name: String,
+    /// The door that opens onto it.
+    pub door: String,
+    pub centre: Place,
+    pub outward: Direction,
+    pub up: Direction,
 }
 
 #[derive(Debug, Clone, Deserialize)]

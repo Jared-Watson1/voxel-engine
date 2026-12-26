@@ -81,8 +81,14 @@ pub fn inspect(model: &ShipModel, threads: usize) -> Result<Report, ShipError> {
     }
     costs.sort_by(|a, b| b.faces.cmp(&a.faces).then_with(|| a.name.cmp(&b.name)));
     let around = Cells::around(model, 0, |_| true);
+    let mut low = around.at_m;
+    let mut high = low + DVec3::from_array(around.size.map(|s| s as f64)) * around.voxel_m;
+    for shell in model.parts.iter().filter(|p| p.shell) {
+        let span = model.span_of(shell);
+        (low, high) = (low.min(span.0), high.max(span.1));
+    }
     let mut report = Report {
-        size_m: DVec3::from_array(around.size.map(|s| s as f64)) * around.voxel_m,
+        size_m: high - low,
         costs,
         light_map: built.as_ref().map(|b| b.mesh.light.size),
         bytes: built.as_ref().map_or(0, |b| b.mesh.bytes()),

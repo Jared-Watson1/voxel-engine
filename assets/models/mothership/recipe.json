@@ -1,0 +1,5 @@
+{
+  "files": ["voxel.js", "cockpit.js", "kit.js", "parts.js", "cockpit5.js", "hauler5.js", "station.js", "modules.js", "decks.js", "docking.js", "way.js", "./plain.js"],
+  "make": "PLAIN.build()",
+  "origin": "PLAIN.origin"
+}
