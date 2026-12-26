@@ -1,0 +1,461 @@
+//! From a [`ShipModel`] to what is drawn and walked on: the mesh with its baked light and the
+//! collision field (D83, D84, D86). One job builds a ship; the work inside it is split over
+//! scoped threads, because a job that waited for other jobs would never end with one worker.
+
+use std::fmt;
+use std::sync::{Mutex, PoisonError};
+
+use glam::DVec3;
+use vx_core::ship_mesh::{MAX_LIGHT_MAP, ShipMesh};
+
+use super::field::HullField;
+use super::model::{PaintKind, Part, PartGrid, ShipModel};
+use super::{light, mesh};
+
+/// A ship ready to draw and to walk in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuiltShip {
+    pub mesh: ShipMesh,
+    pub field: HullField,
+}
+
+/// Why a model cannot be built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShipError {
+    /// The model contradicts itself: the part, or the list, and what is wrong with it.
+    Model {
+        place: String,
+        problem: &'static str,
+    },
+    /// The faces need more than [`MAX_LIGHT_MAP`].
+    LightMapFull { texels: u64 },
+}
+
+impl fmt::Display for ShipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Model { place, problem } => write!(f, "ship model, {place}: {problem}"),
+            Self::LightMapFull { texels } => write!(
+                f,
+                "the ship's faces need {texels} texels of light, more than fit in {} x {}",
+                MAX_LIGHT_MAP.0, MAX_LIGHT_MAP.1
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ShipError {}
+
+/// Meshes, lights and collides a ship on at most `threads` threads, the calling one included.
+/// Takes seconds: for a job, never for the main thread (D9). The result does not depend on
+/// `threads`.
+pub fn build(model: &ShipModel, threads: usize) -> Result<BuiltShip, ShipError> {
+    profiling::scope!("ship build");
+    check(model)?;
+    let faces = mesh::Faces::new(model)?;
+    let light = light::bake(model, &faces, threads);
+    Ok(BuiltShip {
+        mesh: faces.into_mesh(model, light),
+        field: HullField::new(model, threads),
+    })
+}
+
+/// Rooms a `ShipDraw` has bits for.
+const MAX_ROOMS: usize = 64;
+/// Cells of the lattice around hull and parts, 32 times those of the hauler.
+const MAX_CELLS: f64 = 64e6;
+
+fn check(model: &ShipModel) -> Result<(), ShipError> {
+    let fail = |place: &str, problem| {
+        Err(ShipError::Model {
+            place: place.to_owned(),
+            problem,
+        })
+    };
+    let grid = |place: &str, grid: &PartGrid, voxel_m: f64, at_m: DVec3| {
+        let cells = grid.size.as_u64vec3().element_product();
+        if cells == 0 || cells != grid.cells.len() as u64 {
+            return fail(place, "the number of cells does not match the size");
+        }
+        if grid.cells.iter().any(|&c| c as usize > grid.paints.len()) {
+            return fail(place, "a cell names a paint that is not there");
+        }
+        if !(voxel_m > 0.0 && voxel_m.is_finite() && at_m.is_finite()) {
+            return fail(place, "the voxel size or the place is not a usable number");
+        }
+        Ok(())
+    };
+    let hull = &model.hull;
+    grid("hull", &hull.grid, hull.voxel_m, hull.at_m)?;
+    if hull.room.len() != hull.grid.cells.len() || hull.inside.len() != hull.grid.cells.len() {
+        return fail("hull", "rooms or inside paints do not match the size");
+    }
+    if hull
+        .inside
+        .iter()
+        .any(|&c| c as usize > hull.grid.paints.len())
+    {
+        return fail("hull", "an inside paint is not there");
+    }
+    if model.rooms.len() > MAX_ROOMS {
+        return fail("rooms", "more than 64");
+    }
+    if hull.room.iter().any(|&r| r as usize > model.rooms.len()) {
+        return fail("hull", "a cell names a room that is not there");
+    }
+    if model.pieces.is_empty() || model.pieces.len() > u16::MAX as usize {
+        return fail("pieces", "piece 0, the ship itself, is needed");
+    }
+    for part in &model.parts {
+        grid(part.name, &part.grid, part.voxel_m, part.at_m)?;
+        if part.piece as usize >= model.pieces.len() {
+            return fail(part.name, "its piece is not there");
+        }
+        if part.room.is_some_and(|r| r as usize >= model.rooms.len()) {
+            return fail(part.name, "its room is not there");
+        }
+    }
+    for door in &model.doors {
+        if door
+            .ramp
+            .is_some_and(|r| r.piece as usize >= model.pieces.len())
+        {
+            return fail(door.name, "the piece of its ramp is not there");
+        }
+    }
+    if model
+        .screens
+        .iter()
+        .any(|s| s.room as usize >= model.rooms.len())
+    {
+        return fail("screens", "a room is not there");
+    }
+    let extent = Cells::span(model, |_| true);
+    if ((extent.1 - extent.0) / hull.voxel_m).element_product() > MAX_CELLS {
+        return fail("parts", "one lies too far from the hull");
+    }
+    Ok(())
+}
+
+/// Runs `work` on consecutive blocks of `out` on up to `threads` threads, with the index of the
+/// block's first element. Each element is written by one call that depends on its index alone, so
+/// the result is the same for every number of threads.
+pub(crate) fn in_blocks<T: Send>(
+    out: &mut [T],
+    block: usize,
+    threads: usize,
+    work: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let blocks = out.len().div_ceil(block);
+    let queue = Mutex::new(out.chunks_mut(block).enumerate());
+    let run = || {
+        loop {
+            let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+            let Some((i, slice)) = next else { return };
+            work(i * block, slice);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads.min(blocks) {
+            scope.spawn(run);
+        }
+        run();
+    });
+}
+
+/// A lattice that continues the hull's over the parts, with empty cells around.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Cells {
+    pub size: [usize; 3],
+    /// Corner of cell (0, 0, 0) in ship space.
+    pub at_m: DVec3,
+    pub voxel_m: f64,
+    /// Where the hull's cell (0, 0, 0) lies.
+    hull_at: [usize; 3],
+}
+
+impl Cells {
+    fn span(model: &ShipModel, with: impl Fn(&Part) -> bool) -> (DVec3, DVec3) {
+        let end =
+            |grid: &PartGrid, at_m: DVec3, voxel_m: f64| at_m + grid.size.as_dvec3() * voxel_m;
+        let hull = &model.hull;
+        let mut span = (hull.at_m, end(&hull.grid, hull.at_m, hull.voxel_m));
+        for p in model.parts.iter().filter(|p| with(p)) {
+            span.0 = span.0.min(p.at_m);
+            span.1 = span.1.max(end(&p.grid, p.at_m, p.voxel_m));
+        }
+        span
+    }
+
+    /// Holds the hull and the parts that pass `with`, and `border` cells more on every side.
+    pub fn around(model: &ShipModel, border: usize, with: impl Fn(&Part) -> bool) -> Self {
+        let hull = &model.hull;
+        let (min, max) = Self::span(model, with);
+        // A part that ends on a cell's face does not reach the next cell.
+        let slack = 1e-6;
+        let below = ((hull.at_m - min) / hull.voxel_m - slack)
+            .ceil()
+            .max(DVec3::ZERO);
+        let above = ((max - hull.at_m) / hull.voxel_m - slack).ceil();
+        let hull_at = below.to_array().map(|b| b as usize + border);
+        let above = above.to_array().map(|a| a as usize + border);
+        Self {
+            size: [0, 1, 2].map(|k| hull_at[k] + above[k]),
+            at_m: hull.at_m - DVec3::from_array(hull_at.map(|c| c as f64)) * hull.voxel_m,
+            voxel_m: hull.voxel_m,
+            hull_at,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.size.iter().product()
+    }
+
+    pub fn index(&self, c: [usize; 3]) -> usize {
+        c[0] + self.size[0] * (c[1] + self.size[1] * c[2])
+    }
+
+    /// Steps of [`Self::index`] along the three axes.
+    pub fn strides(&self) -> [usize; 3] {
+        [1, self.size[0], self.size[0] * self.size[1]]
+    }
+
+    /// The index of the hull's cell `c`.
+    pub fn of_hull(&self, c: [usize; 3]) -> usize {
+        self.index([0, 1, 2].map(|k| c[k] + self.hull_at[k]))
+    }
+
+    /// `p` in cells from the lattice's corner.
+    pub fn local(&self, p: DVec3) -> DVec3 {
+        (p - self.at_m) / self.voxel_m
+    }
+
+    /// Every cell of the hull: its index in the hull's grid and here.
+    pub fn hull_cells<'a>(&'a self, hull: &PartGrid) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let [w, h, d] = hull.size.to_array().map(|s| s as usize);
+        (0..w * h * d).map(move |i| (i, self.of_hull([i % w, i / w % h, i / (w * h)])))
+    }
+}
+
+/// What a part puts into one cell of the lattice, as shares of the cell's volume.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Filling {
+    /// By anything, glass included: what stops the walker.
+    pub any: f32,
+    /// By what stops light.
+    pub opaque: f32,
+    /// Linear colour times share of what stops light.
+    pub colour: glam::Vec3,
+    /// By glows and lamps.
+    pub glowing: f32,
+    /// Linear colour times strength times share of its glows, and of its lamps.
+    pub glow: glam::Vec3,
+    pub lamp: glam::Vec3,
+}
+
+/// Share of a cell above which a solid part counts as filling it.
+pub(crate) const FILLED: f32 = 0.18;
+/// How much of its colour a glowing voxel gives back of the light that falls on it.
+const GLOW_ALBEDO: f32 = 0.3;
+
+/// The cells a part reaches along one axis.
+struct Reach {
+    low: usize,
+    count: usize,
+    /// For each voxel the cells it lies in, counted from `low`, and the lengths in them.
+    overlaps: Vec<Vec<(usize, f32)>>,
+}
+
+/// Calls `each` with the index and the filling of every cell of `cells` that `part` reaches.
+pub(crate) fn fillings(part: &Part, cells: &Cells, mut each: impl FnMut(usize, &Filling)) {
+    let start = cells.local(part.at_m);
+    let edge = part.voxel_m / cells.voxel_m;
+    let size = part.grid.size.to_array().map(|s| s as usize);
+    let axes: [Reach; 3] = [0, 1, 2].map(|k| {
+        let low = start[k].floor().max(0.0) as usize;
+        let mut count = 1;
+        let overlaps = (0..size[k])
+            .map(|i| {
+                let from = start[k] + i as f64 * edge;
+                let to = from + edge;
+                (from.floor() as usize..=to.floor() as usize)
+                    .filter_map(|c| {
+                        let length = to.min(c as f64 + 1.0) - from.max(c as f64);
+                        (length > 1e-6 && c < cells.size[k]).then(|| {
+                            count = count.max(c - low + 1);
+                            (c - low, length as f32)
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        Reach {
+            low,
+            count,
+            overlaps,
+        }
+    });
+    let paints: Vec<Filling> = part
+        .grid
+        .paints
+        .iter()
+        .map(|paint| {
+            let colour = linear(paint.rgb);
+            let mut f = Filling {
+                any: 1.0,
+                opaque: 1.0,
+                ..Filling::default()
+            };
+            match paint.kind {
+                PaintKind::Solid { .. } => f.colour = colour,
+                PaintKind::Glass { .. } => f.opaque = 0.0,
+                PaintKind::Glow { strength } => {
+                    f.colour = glam::Vec3::splat(GLOW_ALBEDO);
+                    f.glowing = 1.0;
+                    f.glow = colour * strength;
+                }
+                PaintKind::Lamp { strength } => {
+                    f.colour = glam::Vec3::splat(GLOW_ALBEDO);
+                    f.glowing = 1.0;
+                    f.lamp = colour * strength;
+                }
+            }
+            f
+        })
+        .collect();
+    let [nx, ny, nz] = [0, 1, 2].map(|k| axes[k].count);
+    let mut sums = vec![Filling::default(); nx * ny * nz];
+    for (i, &paint) in part.grid.cells.iter().enumerate() {
+        if paint == 0 {
+            continue;
+        }
+        let f = &paints[paint as usize - 1];
+        for &(z, lz) in &axes[2].overlaps[i / (size[0] * size[1])] {
+            for &(y, ly) in &axes[1].overlaps[i / size[0] % size[1]] {
+                for &(x, lx) in &axes[0].overlaps[i % size[0]] {
+                    let share = lx * ly * lz;
+                    let s = &mut sums[x + nx * (y + ny * z)];
+                    s.any += share * f.any;
+                    s.opaque += share * f.opaque;
+                    s.glowing += share * f.glowing;
+                    s.colour += share * f.colour;
+                    s.glow += share * f.glow;
+                    s.lamp += share * f.lamp;
+                }
+            }
+        }
+    }
+    for (i, sum) in sums.iter().enumerate().filter(|(_, s)| s.any > 0.0) {
+        let c = [i % nx, i / nx % ny, i / (nx * ny)];
+        each(cells.index([0, 1, 2].map(|k| axes[k].low + c[k])), sum);
+    }
+}
+
+/// Linear colour of an sRGB one.
+pub(crate) fn linear(rgb: [u8; 3]) -> glam::Vec3 {
+    glam::Vec3::from_array(rgb.map(|code| {
+        let c = f32::from(code) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::ship::testship::{big_ship, test_ship};
+
+    #[test]
+    fn a_ship_is_the_same_whatever_the_number_of_threads() {
+        let model = test_ship();
+        let one = build(&model, 1).unwrap();
+        assert!(one == build(&model, 5).unwrap());
+        assert!(one == build(&model, 0).unwrap());
+    }
+
+    #[test]
+    fn a_model_that_contradicts_itself_is_an_error() {
+        let spoiled: [fn(&mut ShipModel); 9] = [
+            |m| m.hull.grid.cells.truncate(7),
+            |m| m.hull.room.truncate(7),
+            |m| m.hull.inside[0] = 200,
+            |m| m.hull.room[0] = 3,
+            |m| m.parts[0].grid.cells[0] = 9,
+            |m| m.parts[0].piece = 3,
+            |m| m.parts[1].room = Some(2),
+            |m| m.parts[1].at_m.x = 1e7,
+            |m| m.screens[0].room = 2,
+        ];
+        for (i, spoil) in spoiled.iter().enumerate() {
+            let mut model = test_ship();
+            spoil(&mut model);
+            let error = build(&model, 1).map(|_| ()).unwrap_err();
+            assert!(matches!(error, ShipError::Model { .. }), "{i}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_part_fills_the_cells_it_reaches_by_volume() {
+        // Half a cell to the side: each voxel of the end layers splits over two cells.
+        let mut model = test_ship();
+        model.parts.truncate(1);
+        let part = &mut model.parts[0];
+        part.grid = crate::ship::testship::filled(
+            glam::UVec3::new(4, 4, 4),
+            vec![crate::ship::testship::solid([255; 3])],
+            |_| 1,
+        );
+        part.at_m += DVec3::new(0.0625, 0.0, 0.015_625);
+        let cells = Cells::around(&model, 1, |_| true);
+        let mut shares = Vec::new();
+        fillings(&model.parts[0], &cells, |_, f| {
+            assert!((f.colour - f.opaque).abs().max_element() < 1e-6);
+            shares.push(f.any);
+        });
+        shares.sort_by(f32::total_cmp);
+        let expected = [0.0625, 0.0625, 0.4375, 0.4375];
+        assert_eq!(shares.len(), 4);
+        for (s, e) in shares.iter().zip(expected) {
+            assert!((s - e).abs() < 1e-5, "{shares:?}");
+        }
+    }
+
+    /// `tools/dev cargo test --profile fast --workspace big_ship -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a timing, on a quiet machine"]
+    fn times_of_a_big_ship() {
+        let model = big_ship();
+        check(&model).unwrap();
+        for threads in [1, 4] {
+            let start = Instant::now();
+            let mut last = start;
+            let mut lap = |what: &str| {
+                println!(
+                    "{threads} threads, {what}: {:.0} ms",
+                    last.elapsed().as_secs_f64() * 1e3
+                );
+                last = Instant::now();
+            };
+            let faces = mesh::Faces::new(&model).unwrap();
+            lap("faces");
+            let quads = faces.quads.len();
+            let light = light::bake(&model, &faces, threads);
+            lap("light");
+            let mesh = faces.into_mesh(&model, light);
+            lap("mesh");
+            HullField::new(&model, threads);
+            lap("field");
+            println!(
+                "{threads} threads, all: {:.0} ms; {quads} faces, light map {:?}, {:.1} MB",
+                start.elapsed().as_secs_f64() * 1e3,
+                mesh.light.size,
+                mesh.bytes() as f64 / 1e6,
+            );
+        }
+    }
+}
