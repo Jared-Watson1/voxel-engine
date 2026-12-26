@@ -12,6 +12,7 @@ use vx_core::LightingParams;
 use vx_core::shadow::{CascadeInputs, CascadeState, MAX_CASCADES, fit_cascades};
 use vx_render::{GpuTimings, Renderer, ShadowLight, ShadowMaps, ShadowView};
 
+use crate::bench_line::{BenchLine, fixed};
 use crate::camera::FlyCamera;
 use crate::sky::Sky;
 use crate::world::World;
@@ -149,6 +150,14 @@ impl Shadows {
     }
 }
 
+/// The BENCH-SHADOW keys of each cascade: mean, p95 and max.
+const CASCADE_KEYS: [[&str; 3]; MAX_CASCADES] = [
+    ["shadow0_ms_mean", "shadow0_ms_p95", "shadow0_ms_max"],
+    ["shadow1_ms_mean", "shadow1_ms_p95", "shadow1_ms_max"],
+    ["shadow2_ms_mean", "shadow2_ms_p95", "shadow2_ms_max"],
+    ["shadow3_ms_mean", "shadow3_ms_p95", "shadow3_ms_max"],
+];
+
 /// Fresh GPU timings of the measured frames, for the BENCH-SHADOW line.
 #[derive(Default)]
 pub struct ShadowBench {
@@ -183,22 +192,35 @@ impl ShadowBench {
     }
 
     /// The BENCH-SHADOW line: readbacks, then per series the mean, the p95 and the max in ms.
-    pub fn report(&self) -> String {
-        let mut line = format!("BENCH-SHADOW readbacks={}", self.shadow_ms.len());
-        let mut series = |name: &str, values: &[f64]| {
+    pub fn report(&self) -> BenchLine {
+        let mut line = BenchLine::new("BENCH-SHADOW");
+        line.push("readbacks", self.shadow_ms.len());
+        let mut series = |[mean_key, p95_key, max_key]: [&'static str; 3], values: &[f64]| {
             let (mean, p95, max) = stats(values);
-            line.push_str(&format!(
-                " {name}_ms_mean={mean:.3} {name}_ms_p95={p95:.3} {name}_ms_max={max:.3}"
-            ));
+            line.push(mean_key, fixed(mean, 3))
+                .push(p95_key, fixed(p95, 3))
+                .push(max_key, fixed(max, 3));
         };
-        series("shadow", &self.shadow_ms);
-        for (i, values) in self.per_cascade_ms.iter().enumerate() {
-            series(&format!("shadow{i}"), values);
+        series(
+            ["shadow_ms_mean", "shadow_ms_p95", "shadow_ms_max"],
+            &self.shadow_ms,
+        );
+        for (keys, values) in CASCADE_KEYS.into_iter().zip(&self.per_cascade_ms) {
+            series(keys, values);
         }
-        series("cull", &self.cull_ms);
-        series("terrain", &self.terrain_ms);
-        series("lighting", &self.lighting_ms);
-        series("gpu", &self.total_ms);
+        series(
+            ["cull_ms_mean", "cull_ms_p95", "cull_ms_max"],
+            &self.cull_ms,
+        );
+        series(
+            ["terrain_ms_mean", "terrain_ms_p95", "terrain_ms_max"],
+            &self.terrain_ms,
+        );
+        series(
+            ["lighting_ms_mean", "lighting_ms_p95", "lighting_ms_max"],
+            &self.lighting_ms,
+        );
+        series(["gpu_ms_mean", "gpu_ms_p95", "gpu_ms_max"], &self.total_ms);
         line
     }
 }

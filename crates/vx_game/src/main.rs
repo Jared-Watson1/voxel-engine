@@ -3,6 +3,7 @@
 
 mod app;
 mod args;
+mod bench_line;
 mod camera;
 mod capture;
 mod discovery;
@@ -15,6 +16,7 @@ mod nav;
 mod overlay;
 mod player;
 mod profiler;
+mod report;
 mod resolution;
 mod river_coverage;
 mod river_walk;

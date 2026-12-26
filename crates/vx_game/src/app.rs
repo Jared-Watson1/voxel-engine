@@ -38,6 +38,10 @@ use crate::local_air::LocalAir;
 use crate::nav::{self, Waypoints};
 use crate::overlay::{self, OverlayData};
 use crate::player::{self, Player, PlayerMode};
+use crate::report::{
+    BenchInputs, BenchPeaks, DiscoveryCounts, RiverCounts, RiverWalkCounts, WorldInputs,
+    bench_report,
+};
 use crate::resolution::{DynamicResolution, FrameGpuTime, ResolutionState};
 use crate::river_walk::RiverWalk;
 use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
@@ -211,75 +215,6 @@ pub struct FrameSections {
     pub egui_ms: f64,
     pub draw_list_ms: f64,
     pub render_ms: f64,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct BenchPeaks {
-    cpu_ms_max: f64,
-    triangles_max: u32,
-    visible_max: u32,
-    edits: u64,
-    /// Sums and maxima of the GPU pass times read back during the measurement.
-    gpu_samples: u32,
-    gpu_total_ms_sum: f64,
-    gpu_terrain_ms_sum: f64,
-    gpu_sky_ms_sum: f64,
-    gpu_river_depth_ms_sum: f64,
-    gpu_vegetation_cull_ms_sum: f64,
-    gpu_cull_ms_sum: f64,
-    gpu_shadow_ms_sum: f64,
-    gpu_ao_ms_sum: f64,
-    gpu_post_ms_sum: f64,
-    gpu_lighting_ms_sum: f64,
-    gpu_ambient_ms_sum: f64,
-    gpu_sky_and_post_ms_sum: f64,
-    gpu_total_ms_max: f64,
-    gpu_sky_ms_max: f64,
-    gpu_river_depth_ms_max: f64,
-    gpu_sky_and_post_ms_max: f64,
-    /// Frames over `LONG_FRAME_MS` during the measurement, and where the longest one went.
-    long_frames: u32,
-    long_frame_cpu_ms_sum: f64,
-    long_frame_acquire_ms_sum: f64,
-    /// GPU frames over the frame budget during the measurement, with the longest pass of each.
-    gpu_spikes: u32,
-    gpu_spike_logs: u32,
-    /// `--walk-test`: where the walk started, frames on and off the ground, and how far the
-    /// feet ever sank into the field.
-    walk_start_m: Option<DVec3>,
-    walk_frames: u32,
-    walk_grounded_frames: u32,
-    walk_penetration_m_max: f64,
-    /// The render scale summed over the measured frames, and how often dynamic resolution
-    /// changed it (M4.7).
-    render_scale_sum: f64,
-    render_scale_frames: u32,
-    render_scale_changes: u32,
-    /// River pixels per frame read back from the lighting pass (M4.8 W).
-    river_coverage: crate::river_coverage::RiverCoverageTrack,
-    /// Streaming measures (M4.8 S): frames over `Budgets::FRAME_MS`, the queued jobs and uploads
-    /// summed over the measured frames with their peaks, the coverage share summed and its peak,
-    /// and the samples taken.
-    stream: StreamPeaks,
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct StreamPeaks {
-    frames_over_target: u32,
-    samples: u32,
-    jobs_queued_sum: f64,
-    jobs_queued_max: usize,
-    uploads_queued_sum: f64,
-    uploads_queued_max: usize,
-    coarse_share_sum: f64,
-    coarse_share_max: f64,
-    coarse_leaves_max: usize,
-    speed_sum: f64,
-    /// Main thread milliseconds of the octree's update and of the whole world update, summed.
-    lod_ms_sum: f64,
-    world_ms_sum: f64,
-    fading_max: usize,
-    ghosts_max: usize,
 }
 
 /// At most this many GPU spikes are logged with their pass breakdown per run.
@@ -2163,53 +2098,65 @@ impl Running {
         p.ghosts_max = p.ghosts_max.max(s.ghosts);
     }
 
-    /// The BENCH-STREAM line (M4.8 S): how well streaming kept up with the camera.
-    fn report_stream(&self, args: &Args, frames: usize) {
-        let p = &self.peaks.stream;
-        let n = f64::from(p.samples.max(1));
-        let stats = self.world.as_ref().map(|w| w.stats().clone());
-        let generate = self.jobs.stats(STAGE_GENERATE);
-        let mesh = self.jobs.stats(STAGE_MESH);
-        println!(
-            "BENCH-STREAM flight_fast={} fast_speed_m_s={} fast_height_m={} fast_seconds={} \
-             frames={} frames_over_target={} frames_over_target_pct={:.2} speed_m_s_mean={:.1} \
-             coarse_share_mean={:.4} coarse_share_max={:.4} coarse_leaves_max={} \
-             coverage_range_m={} view_commits={} pops={} view_commit_range_m={} \
-             jobs_queued_mean={:.1} jobs_queued_max={} uploads_queued_mean={:.1} \
-             uploads_queued_max={} generate_queued_end={} mesh_queued_end={} \
-             generate_cancelled={} mesh_cancelled={} reranked={} lod_lead_s={} lod_fade_s={} \
-             lod_ms_mean={:.3} world_update_ms_mean={:.3} fading_max={} ghosts_max={}",
-            args.flight_fast,
-            args.fast_speed_m_s,
-            args.fast_height_m,
-            args.fast_seconds,
-            frames,
-            p.frames_over_target,
-            100.0 * f64::from(p.frames_over_target) / frames.max(1) as f64,
-            p.speed_sum / n,
-            p.coarse_share_sum / n,
-            p.coarse_share_max,
-            p.coarse_leaves_max,
-            crate::world::COVERAGE_RANGE_M,
-            stats.as_ref().map_or(0, |s| s.view_commits),
-            stats.as_ref().map_or(0, |s| s.pops),
-            crate::world::VIEW_COMMIT_RANGE_M,
-            p.jobs_queued_sum / n,
-            p.jobs_queued_max,
-            p.uploads_queued_sum / n,
-            p.uploads_queued_max,
-            generate.queued,
-            mesh.queued,
-            generate.cancelled,
-            mesh.cancelled,
-            stats.as_ref().map_or(0, |s| s.reranked_total),
-            self.world.as_ref().map_or(0.0, |w| w.config().lod_lead_s),
-            self.world.as_ref().map_or(0.0, |w| w.config().lod_fade_s),
-            p.lod_ms_sum / n,
-            p.world_ms_sum / n,
-            p.fading_max,
-            p.ghosts_max,
-        );
+    /// Everything the report of this run is built from, as it stands now.
+    fn bench_inputs(&self, args: &Args, summary: Summary) -> BenchInputs {
+        let (river_uploads, river_evictions) = self.rivers.churn();
+        BenchInputs {
+            args: args.clone(),
+            summary,
+            peaks: self.peaks,
+            world: self.world.as_ref().map(|w| WorldInputs {
+                config: *w.config(),
+                planet: *w.planet(),
+                stats: w.stats().clone(),
+            }),
+            pool: self.renderer.pool_stats(),
+            memory: self.renderer.gpu_memory(),
+            cull: self.renderer.cull_stats().unwrap_or_default(),
+            vegetation: self.renderer.vegetation_stats(),
+            generate: self.jobs.stats(STAGE_GENERATE),
+            mesh: self.jobs.stats(STAGE_MESH),
+            workers: self.jobs.worker_count(),
+            gpu: self.renderer.info().clone(),
+            surface_size: self.renderer.surface_size(),
+            scene_size: self.renderer.scene_size(),
+            render_scale: self.renderer.render_scale(),
+            dynamic_resolution: self.dynamic_resolution.is_some(),
+            feet_m: self.player.feet.m,
+            atlas_report: self.atlas_report.clone(),
+            rivers: RiverCounts {
+                tiles: self.rivers.tile_count(),
+                drawn: self.rivers.visible_count(),
+                resident: self.rivers.resident_count(),
+                upload_failures: self.rivers.upload_failures(),
+                uploads: river_uploads,
+                evictions: river_evictions,
+                builds: self.rivers.build_count(),
+            },
+            river_walk: self
+                .river_walk
+                .as_ref()
+                .map_or_else(RiverWalkCounts::default, |w| RiverWalkCounts {
+                    points_passed: w.points_passed,
+                    across_error_mean_m: w.across_error_mean_m(),
+                    samples: w.samples,
+                    outside_samples: w.outside_samples,
+                }),
+            shadow: self.shadow_bench.report(),
+            discovery: self.discovery.as_ref().map(|d| {
+                let (sighted, found) = d.counts();
+                DiscoveryCounts {
+                    landmarks: d.table().entries().len(),
+                    sighted,
+                    found,
+                    update_us_sum: d.update_us_sum,
+                    update_us_max: d.update_us_max,
+                    updates: d.updates,
+                    hud_us_mean: d.hud_us_mean(),
+                    hud_us_max: d.hud_us_max(),
+                }
+            }),
+        }
     }
 
     fn report_bench(&self, args: &Args) {
@@ -2217,240 +2164,9 @@ impl Running {
             tracing::error!("benchmark collected no frames");
             return;
         };
-        let (w, h) = self.renderer.surface_size();
-        let info = self.renderer.info();
-        let config = self.world.as_ref().map(|w| *w.config());
-        let stats = self.world.as_ref().map(|w| w.stats().clone());
-        let pool = self.renderer.pool_stats();
-        let memory = self.renderer.gpu_memory();
-        let cull = self.renderer.cull_stats().unwrap_or_default();
-        let generate = self.jobs.stats(STAGE_GENERATE);
-        let mesh = self.jobs.stats(STAGE_MESH);
-        let planet = self.world.as_ref().map(|w| *w.planet());
-        let drawn = stats.as_ref().map_or_else(String::new, |s| {
-            s.lod
-                .drawn_per_level
-                .iter()
-                .map(usize::to_string)
-                .collect::<Vec<_>>()
-                .join("/")
-        });
-        let gpu_mean = |sum: f64| sum / f64::from(self.peaks.gpu_samples.max(1));
-        let line = format!(
-            "BENCH voxel_size_m={} radius_km={} lod_levels={} lod_radius_chunks={} seed={} \
-             resolution={}x{} present_mode={} adapter=\"{}\" workers={} descent={} \
-             descent_top_km={} flight_km={} flight_speed_m_s={} edit_test={} edits={} frames={} \
-             seconds={:.1} frame_ms_mean={:.3} frame_ms_p50={:.3} frame_ms_p99={:.3} \
-             frame_ms_max={:.3} fps={:.1} cpu_ms_mean={:.3} cpu_ms_max={:.3} \
-             triangles_visible={} triangles_visible_max={} chunks_visible={} chunks_visible_max={} \
-             nodes={} meshes_resident={} drawn_per_level={} voxel_mb={:.1} voxel_mb_peak={:.1} \
-             gpu_vertex_mb={:.1} gpu_index_mb={:.1} gpu_pool_mb={:.1} upload_mb_frame_peak={:.2} \
-             queue_peak={} generate_ms_mean={:.3} generate_ms_max={:.3} mesh_ms_mean={:.3} \
-             mesh_ms_max={:.3} generated={} meshed={} uploaded={} upload_failures={} splits={} \
-             merges={} lod_ms_max={:.3} rebases={} rebase_ms_max={:.3} world_update_ms_max={:.3} \
-             gpu_ms_mean={:.3} gpu_ms_max={:.3} gpu_terrain_ms_mean={:.3} \
-             gpu_sky_lighting_ms_mean={:.3} gpu_sky_lighting_ms_max={:.3} gpu_spikes={} \
-             long_frames={} long_frame_cpu_ms_mean={:.1} long_frame_acquire_ms_mean={:.1} \
-             walk_m={:.1} walk_grounded_pct={:.1} walk_penetration_m_max={:.3} \
-             atlas_cells={} atlas_ms={:.0} atlas_cached={} gpu_river_depth_ms_mean={:.3} \
-             gpu_river_depth_ms_max={:.3} river_tiles={} river_tiles_drawn={} river_tiles_resident={} \
-             river_upload_failures={} river_uploads={} river_evictions={} river_builds={} \
-             gpu_water_mb={:.1} \
-             gpu_frame_targets_mb={:.1} gpu_frame_resources_mb={:.1} gpu_cull_ms_mean={:.3} \
-             gpu_shadow_ms_mean={:.3} gpu_ao_ms_mean={:.3} gpu_post_ms_mean={:.3} \
-             gpu_lighting_ms_mean={:.3} gpu_ambient_ms_mean={:.3} full_res_lighting={} \
-             gpu_sky_and_post_ms_mean={:.3} gpu_sky_and_post_ms_max={:.3} no_shadows={} no_ao={} \
-             no_bloom={} no_water={} auto_exposure={} river_walk={} river_walk_points={} \
-             river_walk_across_error_m={:.1} river_walk_outside_pct={:.1} quality={} \
-             render_scale={:.2} render_scale_mean={:.3} scene_resolution={}x{} \
-             dynamic_resolution={} render_scale_changes={} adapter_type={} river_missing_frames={} \
-             river_coverage_samples={} river_coverage_frames_with_river={} \
-             river_coverage_pct_mean={:.3}",
-            config.map_or(f64::NAN, |c| c.voxel_size_m),
-            planet.map_or(f64::NAN, |p| p.radius_km),
-            config.map_or(0, |c| c.lod_levels),
-            config.map_or(f64::NAN, |c| c.lod_radius_chunks),
-            config.map_or(0, |c| c.seed),
-            w,
-            h,
-            info.present_mode,
-            info.adapter,
-            self.jobs.worker_count(),
-            args.descent,
-            args.descent_top_km,
-            args.flight_km.unwrap_or(0.0),
-            args.flight_speed_m_s,
-            args.edit_test,
-            self.peaks.edits,
-            summary.frames,
-            summary.seconds,
-            summary.frame_ms_mean,
-            summary.frame_ms_p50,
-            summary.frame_ms_p99,
-            summary.frame_ms_max,
-            summary.fps,
-            summary.cpu_ms_mean,
-            self.peaks.cpu_ms_max,
-            cull.triangles,
-            self.peaks.triangles_max,
-            cull.visible_chunks,
-            self.peaks.visible_max,
-            stats.as_ref().map_or(0, |s| s.nodes),
-            stats.as_ref().map_or(0, |s| s.meshed),
-            drawn,
-            stats.as_ref().map_or(0.0, |s| s.voxel_bytes as f64 / 1.0e6),
-            stats
-                .as_ref()
-                .map_or(0.0, |s| s.voxel_bytes_peak as f64 / 1.0e6),
-            pool.vertex_bytes_used as f64 / 1.0e6,
-            pool.index_bytes_used as f64 / 1.0e6,
-            pool.gpu_bytes() as f64 / 1.0e6,
-            stats
-                .as_ref()
-                .map_or(0.0, |s| s.upload_bytes_peak as f64 / 1.0e6),
-            stats.as_ref().map_or(0, |s| s.queued_peak),
-            generate.mean_ms,
-            generate.max_ms,
-            mesh.mean_ms,
-            mesh.max_ms,
-            stats.as_ref().map_or(0, |s| s.generated_total),
-            stats.as_ref().map_or(0, |s| s.meshed_total),
-            stats.as_ref().map_or(0, |s| s.uploaded_total),
-            stats.as_ref().map_or(0, |s| s.upload_failures),
-            stats.as_ref().map_or(0, |s| s.lod.splits_total),
-            stats.as_ref().map_or(0, |s| s.lod.merges_total),
-            stats.as_ref().map_or(0.0, |s| s.lod_ms_max),
-            stats.as_ref().map_or(0, |s| s.rebases),
-            stats.as_ref().map_or(0.0, |s| s.rebase_ms_max),
-            stats.as_ref().map_or(0.0, |s| s.update_ms_max),
-            gpu_mean(self.peaks.gpu_total_ms_sum),
-            self.peaks.gpu_total_ms_max,
-            gpu_mean(self.peaks.gpu_terrain_ms_sum),
-            gpu_mean(self.peaks.gpu_sky_ms_sum),
-            self.peaks.gpu_sky_ms_max,
-            self.peaks.gpu_spikes,
-            self.peaks.long_frames,
-            self.peaks.long_frame_cpu_ms_sum / f64::from(self.peaks.long_frames.max(1)),
-            self.peaks.long_frame_acquire_ms_sum / f64::from(self.peaks.long_frames.max(1)),
-            self.peaks.walk_start_m.map_or(0.0, |start| {
-                let radius_m = planet.map_or(0.0, |p| p.radius_m());
-                nav::surface_distance_m(start, self.player.feet.m, radius_m)
-            }),
-            100.0 * f64::from(self.peaks.walk_grounded_frames)
-                / f64::from(self.peaks.walk_frames.max(1)),
-            self.peaks.walk_penetration_m_max,
-            planet.map_or(0, |p| p.atlas.cells_per_face),
-            self.atlas_report.as_ref().map_or(0.0, |r| r.total_ms),
-            self.atlas_report.as_ref().is_some_and(|r| r.cached),
-            gpu_mean(self.peaks.gpu_river_depth_ms_sum),
-            self.peaks.gpu_river_depth_ms_max,
-            self.rivers.tile_count(),
-            self.rivers.visible_count(),
-            self.rivers.resident_count(),
-            self.rivers.upload_failures(),
-            self.rivers.churn().0,
-            self.rivers.churn().1,
-            self.rivers.build_count(),
-            memory.water.total() as f64 / 1.0e6,
-            memory.frame_target_bytes as f64 / 1.0e6,
-            memory.frame_resources_bytes() as f64 / 1.0e6,
-            gpu_mean(self.peaks.gpu_cull_ms_sum),
-            gpu_mean(self.peaks.gpu_shadow_ms_sum),
-            gpu_mean(self.peaks.gpu_ao_ms_sum),
-            gpu_mean(self.peaks.gpu_post_ms_sum),
-            gpu_mean(self.peaks.gpu_lighting_ms_sum),
-            gpu_mean(self.peaks.gpu_ambient_ms_sum),
-            args.full_res_lighting,
-            gpu_mean(self.peaks.gpu_sky_and_post_ms_sum),
-            self.peaks.gpu_sky_and_post_ms_max,
-            args.no_shadows,
-            args.no_ao,
-            args.no_bloom,
-            args.no_water,
-            args.auto_exposure,
-            args.river_walk,
-            self.river_walk.as_ref().map_or(0, |w| w.points_passed),
-            self.river_walk
-                .as_ref()
-                .map_or(0.0, RiverWalk::across_error_mean_m),
-            self.river_walk.as_ref().map_or(0.0, |w| {
-                100.0 * f64::from(w.outside_samples)
-                    / f64::from((w.samples + w.outside_samples).max(1))
-            }),
-            config
-                .and_then(|c| c.quality)
-                .map_or("none", QualityPreset::name),
-            self.renderer.render_scale(),
-            self.peaks.render_scale_sum / f64::from(self.peaks.render_scale_frames.max(1)),
-            self.renderer.scene_size().0,
-            self.renderer.scene_size().1,
-            self.dynamic_resolution.is_some(),
-            self.peaks.render_scale_changes,
-            info.device_type,
-            self.peaks.river_coverage.missing,
-            self.peaks.river_coverage.samples,
-            self.peaks.river_coverage.samples_with_river,
-            self.peaks.river_coverage.mean_pct(),
-        );
-        println!("{line}");
-        self.report_stream(args, summary.frames);
-        if let Some(d) = &self.discovery {
-            let (sighted, found) = d.counts();
-            println!(
-                "BENCH-DISCOVERY landmarks={} sighted={sighted} found={found} \
-                 update_us_mean={:.2} update_us_max={:.2} hud_us_mean={:.2} hud_us_max={:.2}",
-                d.table().entries().len(),
-                d.update_us_sum / d.updates.max(1) as f64,
-                d.update_us_max,
-                d.hud_us_mean(),
-                d.hud_us_max(),
-            );
+        for line in bench_report(&self.bench_inputs(args, summary)) {
+            println!("{line}");
         }
-        // The planet's physical character (D69): the preset and what it sets.
-        if let Some(p) = planet {
-            println!(
-                "BENCH-PLANET planet={} radius_km={} gravity_m_s2={} relief_m={:.0} age_gyr={} \
-                 tectonic_activity={} ocean_fraction={} precipitation_m={} \
-                 atmosphere_top_km={:.1}",
-                args.planet.as_deref().unwrap_or("system"),
-                p.radius_km,
-                p.surface_gravity_m_s2,
-                p.effective_relief_m(),
-                p.age_gyr,
-                p.tectonic_activity,
-                p.atlas.ocean_fraction,
-                p.atlas.precipitation_m,
-                p.atmosphere.top_m(p.radius_m()) / 1000.0
-            );
-        }
-        println!("{}", self.shadow_bench.report());
-        let vegetation = self.renderer.vegetation_stats();
-        println!(
-            "BENCH-VEGETATION no_vegetation={} drawn_instances={} drawn_triangles={} \
-             resident_instances={} batches={} draws_per_view={} gpu_vegetation_mb={:.1} \
-             gpu_vegetation_cull_ms_mean={:.3} scatter_ms_last={:.3} scatter_ms_max={:.3} \
-             instance_upload_failures={} no_impostors={} drawn_impostors={} impostor_models={}",
-            args.no_vegetation,
-            vegetation.drawn_instances,
-            vegetation.drawn_triangles,
-            vegetation.instances,
-            vegetation.batches,
-            vegetation.draws,
-            memory.vegetation_bytes as f64 / 1.0e6,
-            gpu_mean(self.peaks.gpu_vegetation_cull_ms_sum),
-            stats.as_ref().map_or(0.0, |s| s.last_scatter_ms),
-            stats.as_ref().map_or(0.0, |s| s.scatter_ms_max),
-            stats.as_ref().map_or(0, |s| s.instance_upload_failures),
-            args.no_impostors,
-            vegetation.drawn_impostors,
-            vegetation.impostor_models,
-        );
-        println!(
-            "BENCH-SURFACE-MAP no_surface_map={} gpu_surface_map_mb={:.1} budget_mb={:.1}",
-            args.no_surface_map,
-            memory.surface_map_bytes as f64 / 1.0e6,
-            Budgets::GPU_SURFACE_MAP_BYTES as f64 / 1.0e6,
-        );
     }
 }
 
