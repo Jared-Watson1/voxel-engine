@@ -130,7 +130,9 @@ fn check(model: &ShipModel) -> Result<(), ShipError> {
         return fail("screens", "a room is not there");
     }
     let extent = Cells::span(model, |_| true);
-    if ((extent.1 - extent.0) / hull.voxel_m).element_product() > MAX_CELLS {
+    let border = 2.0 * HullField::border_cells(hull.voxel_m);
+    let cells = ((extent.1 - extent.0) / hull.voxel_m).ceil() + border;
+    if cells.element_product() > MAX_CELLS {
         return fail("parts", "one lies too far from the hull");
     }
     Ok(())

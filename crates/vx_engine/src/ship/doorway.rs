@@ -40,10 +40,10 @@ impl DoorCells {
         let size = grid.size.to_array();
         let span = |k: usize| {
             // The cells whose centres it holds, and at least one.
-            let from = (low[k] - 0.5 - 1e-6).ceil() as i64;
-            let to = (high[k] - 0.5 + 1e-6).floor() as i64;
-            let from = from.clamp(0, i64::from(size[k]) - 1);
-            (from, (to + 1).clamp(from + 1, i64::from(size[k])))
+            let end = f64::from(size[k]);
+            let from = (low[k] - 0.5 - 1e-6).ceil().clamp(0.0, end - 1.0);
+            let to = (high[k] - 0.5 + 1e-6).floor() + 1.0;
+            (from as i64, to.clamp(from + 1.0, end) as i64)
         };
         let spans = [span(0), span(1), span(2)];
         Self {

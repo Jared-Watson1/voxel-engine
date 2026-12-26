@@ -9,6 +9,7 @@ pub mod field;
 mod light;
 mod mesh;
 pub mod model;
+mod range;
 mod sheet;
 #[cfg(test)]
 pub(crate) mod testship;

@@ -133,7 +133,7 @@ fn without_a_sheet_everything_stands_and_is_lit() {
 /// The assets that ship: no sheet is needed to load, stand and be lit.
 #[test]
 fn the_drawings_in_the_repo_load_and_build() {
-    for name in ["shuttle", "fuel-pump"] {
+    for name in ["hauler", "shuttle", "fuel-pump"] {
         let dir = repo("assets/models").join(name);
         let model = load(&dir).unwrap();
         assert_eq!(model.name, name);
@@ -216,6 +216,125 @@ fn a_broken_sheet_names_its_file() {
     let error = load(&dir).map(|_| ()).unwrap_err().to_string();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(error.contains("sheet.ron: line 3"), "{error}");
+}
+
+#[test]
+fn numbers_out_of_range_are_told() {
+    let whole = std::fs::read_to_string(box_dir().join("sheet.ron")).unwrap();
+    for (from, to, words) in [
+        ("open_s: 1.5", "open_s: NaN", "door \"side\": open_s is NaN"),
+        (
+            "max_n: 20000",
+            "max_n: -1",
+            "thruster number 1: max_n is -1. It has to be 0 or more",
+        ),
+        ("max_deg: 90", "max_deg: -90", "max_deg over min_deg"),
+        (
+            "spring_n_m: 50000",
+            "spring_n_m: 0",
+            "leg number 1: spring_n_m is 0. It has to be over 0",
+        ),
+        ("travel_m: 0.3", "travel_m: 3", "travel_m over length_m"),
+        (
+            "strength: 1,",
+            "strength: inf,",
+            "lamps, number 2: strength",
+        ),
+        (
+            "uv: (0, 0, 0.5, 1)",
+            "uv: (0, 0, 512, 1)",
+            "screens, number 1: a number of uv is 512",
+        ),
+        (
+            "roughness: 0.9",
+            "glow: 5",
+            "#7a5c33 of crate: its strength is 5",
+        ),
+        ("dry_mass_kg: 1000", "dry_mass_kg: 0", "dry_mass_kg is 0"),
+        ("cruise_m_s: 50", "cruise_m_s: inf", "cruise_m_s"),
+        (
+            "at: (vox: (0, 5, 5))",
+            "at: (vox: (0, 1e9, 5))",
+            "too far away",
+        ),
+    ] {
+        assert!(whole.contains(from), "{from}");
+        let error = with_sheet(&whole.replacen(from, to, 1)).unwrap_err();
+        assert!(error.contains(words), "{to} gives: {error}");
+    }
+}
+
+/// Builds what is not large, as damaged numbers may well make a large ship.
+fn build_small(model: &ShipModel) -> bool {
+    if model
+        .parts
+        .iter()
+        .any(|p| (p.at_m - model.hull.at_m).abs().max_element() > 5.0)
+        || crate::ship::build::Cells::around(model, 0, |_| true).len() > 100_000
+    {
+        return false;
+    }
+    let _ = build(model, 1);
+    true
+}
+
+#[test]
+fn damaged_files_never_panic_on_the_way_to_a_ship() {
+    let bytes = std::fs::read(box_dir().join("art.vxm")).unwrap();
+    let whole = std::fs::read_to_string(box_dir().join("sheet.ron")).unwrap();
+    let mut built = 0;
+    for i in 0..bytes.len() {
+        for flip in [1, 0x40, 0xff] {
+            let mut bad = bytes.clone();
+            bad[i] ^= flip;
+            let Ok(art) = art::decode(&bad) else { continue };
+            if let Ok(model) = assemble("box".into(), art, sheet::parse(&whole).unwrap(), &whole) {
+                built += u32::from(build_small(&model));
+            }
+        }
+    }
+    assert!(built > 100, "{built}");
+
+    // Every number of the sheet in turn.
+    let lines: Vec<&str> = whole.lines().collect();
+    let mut loaded = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let digit = |c: char| c.is_ascii_digit();
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        for (at, _) in line.match_indices(digit) {
+            if line[..at]
+                .ends_with(|c: char| c.is_alphanumeric() || c == '.' || c == '_' || c == '#')
+            {
+                continue;
+            }
+            let end = line[at..]
+                .find(|c: char| !digit(c) && c != '.')
+                .map_or(line.len(), |e| at + e);
+            for value in ["0", "-7", "1e300", "NaN", "999999"] {
+                let changed = format!("{}{value}{}", &line[..at], &line[end..]);
+                let mut all = lines.clone();
+                all[i] = &changed;
+                if let Ok(model) = with_sheet(&all.join("\n")) {
+                    loaded += 1;
+                    build_small(&model);
+                }
+            }
+        }
+    }
+    assert!(loaded > 100, "{loaded}");
+}
+
+#[test]
+fn a_hull_of_tiny_cells_or_a_far_part_is_refused_before_it_takes_memory() {
+    let sound = load(&box_dir()).unwrap();
+    let mut tiny = sound.clone();
+    tiny.hull.voxel_m = 1.9e-6;
+    assert!(build(&tiny, 1).is_err());
+    let mut far = sound;
+    far.parts[0].at_m = DVec3::splat(100.0);
+    assert!(build(&far, 1).is_err());
 }
 
 #[test]

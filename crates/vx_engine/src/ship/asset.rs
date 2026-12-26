@@ -13,6 +13,7 @@ use super::model::{
     Door, Drive, Hull, Lamp, Motion, Paint, PaintKind, Part, PartGrid, Piece, Ramp, Room, Screen,
     Seat, ShipModel, Slot, Spot, SpotKind,
 };
+use super::range;
 use super::sheet::{self, DriveSheet, Frame, MotionSheet, PhysicsSheet, Sheet, Span, SpotTarget};
 
 /// Reads the asset in `dir`, takes tens of milliseconds: for a job, never for the main thread
@@ -174,14 +175,20 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
     }
 
     let mut parts: Vec<Part> = Vec::new();
-    for (part, &piece) in art.parts.iter().zip(&piece_of) {
+    let empty = PartGrid {
+        size: glam::UVec3::ZERO,
+        paints: Vec::new(),
+        cells: Vec::new(),
+    };
+    for (part, &piece) in art.parts.iter_mut().zip(&piece_of) {
+        let room = room_of(part, &art.hull, &room);
         parts.push(Part {
             name: part.name.clone(),
-            grid: part.grid.clone(),
+            grid: std::mem::replace(&mut part.grid, empty.clone()),
             voxel_m: part.voxel * art.voxel_m,
             at_m: at_m + part.at * art.voxel_m,
             piece,
-            room: room_of(part, &art.hull, &room),
+            room,
             // What moves is met as the blocks of its piece.
             solid: part.solid && piece == 0,
         });
@@ -288,13 +295,13 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
         inside: art.inside,
     };
     let physics = match &sheet.physics {
-        Some(p) => physics(p, frame, &mut names),
+        Some(p) => physics(p, frame),
         None => still(&hull, &parts),
     };
     if !names.problems.is_empty() {
         return Err(names.problems.join("\n"));
     }
-    Ok(ShipModel {
+    let model = ShipModel {
         name: sheet.name.unwrap_or(folder),
         hull,
         parts,
@@ -308,7 +315,9 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
         screens,
         slots,
         physics,
-    })
+    };
+    range::check(&model)?;
+    Ok(model)
 }
 
 /// In a sheet, the room of a part that is in none.
@@ -597,18 +606,12 @@ fn corners(
     }
 }
 
-fn physics(p: &PhysicsSheet, frame: Frame, names: &mut Names) -> ShipDesc {
+fn physics(p: &PhysicsSheet, frame: Frame) -> ShipDesc {
     let boxes = |v: &[Span]| v.iter().map(|b| b.metres(frame)).collect();
-    let inertia_half_m = p.inertia_half.metres(frame);
-    if !(p.dry_mass_kg > 0.0 && inertia_half_m.min_element() > 0.0) {
-        names
-            .problems
-            .push("physics: dry_mass_kg and inertia_half have to be over 0".into());
-    }
     ShipDesc {
         dry_mass_kg: p.dry_mass_kg,
         centre_of_mass_m: p.centre_of_mass.metres(frame),
-        inertia_half_m,
+        inertia_half_m: p.inertia_half.metres(frame),
         hull: boxes(&p.hull),
         thrusters: p
             .thrusters

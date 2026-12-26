@@ -108,7 +108,7 @@ impl<'de, const N: usize> Visitor<'de> for Measured<N> {
         if seq.next_element::<f64>()?.is_some() {
             return Err(de::Error::invalid_length(N + 1, &self));
         }
-        finite(&out)?;
+        usable(&out)?;
         Ok((Unit::M, out))
     }
 
@@ -135,11 +135,14 @@ impl<'de, const N: usize> de::DeserializeSeed<'de> for Bare<N> {
     }
 }
 
-fn finite<E: de::Error>(v: &[f64]) -> Result<(), E> {
-    if v.iter().all(|v| v.is_finite()) {
+/// Farthest place of a sheet, in its own unit.
+const FAR: f64 = 1e6;
+
+fn usable<E: de::Error>(v: &[f64]) -> Result<(), E> {
+    if v.iter().all(|v| v.abs() <= FAR) {
         Ok(())
     } else {
-        Err(E::custom("a number is not finite"))
+        Err(E::custom("a number is not finite or too far away"))
     }
 }
 
