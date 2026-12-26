@@ -14,6 +14,7 @@ mod phase;
 mod state;
 #[cfg(test)]
 mod tests;
+mod underside;
 mod world;
 
 pub use desc::{AirShape, Handling, Leg, ShipBox, ShipDesc, Swing, Tank, Thruster};

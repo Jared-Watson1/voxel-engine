@@ -35,6 +35,12 @@ const SKID_LAG_M_S: f64 = 0.3;
 const NEVER_STANDS_RISE: f64 = 1.0;
 const NEVER_STANDS_BELOW_M: f64 = 8.0;
 const COMES_DOWN_M_S: f64 = 2.0;
+/// Nor does a ship come down where its hull would touch this much before its feet: it stops this
+/// high over the edge.
+const HULL_FIRST_M: f64 = 0.3;
+const OVER_THE_EDGE_M: f64 = 3.0;
+/// Sinks faster than this look under the hull also without the key.
+const SINKS_M_S: f64 = 0.3;
 /// A hull that touches something and lies this still is on the ground, whatever its height says.
 const LIES_M_S: f64 = 0.5;
 const LIES_S: f64 = 1.0;
@@ -53,6 +59,20 @@ impl Flight {
             view.contact = true;
             view.firm = true;
         }
+    }
+
+    /// Measures what is under the edges of the hull while the ship sinks.
+    pub fn look_under(&mut self, asked: &Controls, senses: &Senses, view: &mut View) {
+        if view.contact || (axis(asked.up) >= 0.0 && view.climb > -SINKS_M_S) {
+            self.underside.rest();
+            return;
+        }
+        // The lookout asks the surroundings once a step for a ship under way, this for one that
+        // sinks on the spot.
+        let still =
+            view.pace.length() < 0.3 && axis(asked.ahead) == 0.0 && axis(asked.starboard) == 0.0;
+        let under = self.underside.height_m(senses, view, still);
+        view.clear_m = view.height_m.min(under).max(0.0);
     }
 
     /// Flies from the motion the ship has, up by `rise_m` if given.
@@ -104,8 +124,10 @@ impl Flight {
             && upright
             && !self.too_steep
             && speed < COMES_DOWN_M_S
-            && view.height_m < NEVER_STANDS_BELOW_M
-            && view.steepest > NEVER_STANDS_RISE;
+            && (view.height_m < NEVER_STANDS_BELOW_M && view.steepest > NEVER_STANDS_RISE
+                || view.on_legs
+                    && view.clear_m < OVER_THE_EDGE_M
+                    && view.clear_m < view.height_m - HULL_FIRST_M);
         if (self.slides_s > SLIDES_S || hopeless) && !dry {
             self.take_over(senses, view, Some(OFF_THE_SLOPE_M));
             self.power = self.power.max(0.5);

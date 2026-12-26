@@ -48,9 +48,9 @@ pub(crate) struct Senses<'a> {
 
 /// A point of the way ahead: the place at the ship's height and the ground's height under it.
 #[derive(Debug, Clone, Copy)]
-struct Look {
-    at_m: DVec3,
-    clear_m: f64,
+pub(crate) struct Look {
+    pub at_m: DVec3,
+    pub clear_m: f64,
 }
 
 /// The ship against the ground and the horizon, for one step.
@@ -68,6 +68,10 @@ pub(crate) struct View {
     pub told_m: f64,
     /// Height of the lowest part over ground or water.
     pub height_m: f64,
+    /// The least of that and of what is under the edges of the hull, for a ship that sinks.
+    pub clear_m: f64,
+    /// All legs are out: the ship is to stand on them.
+    pub on_legs: bool,
     /// Out of the ground under the legs.
     pub normal: DVec3,
     /// Steepest rise of the ground from one leg to another, metres per metre.
@@ -188,6 +192,8 @@ impl View {
             keel_m: centre - up * sole_m,
             told_m: told_ground_m.min(above_water_m - sole_m),
             height_m,
+            clear_m: height_m,
+            on_legs: !state.legs.is_empty() && state.legs.iter().all(|l| l.out > 0.9),
             normal: normal.try_normalize().unwrap_or(up),
             steepest,
             contact: standing > 0 || afloat || on_hull,
