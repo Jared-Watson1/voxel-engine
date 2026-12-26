@@ -5,6 +5,10 @@
 //! everything starts from the acceleration wished for: less what gravity and air give it is the
 //! thrust, and the ship turns to where its engines give that. [`Fast::steer_to`] is this part,
 //! which knows nothing of keys; [`Fast::fly`] reads the pilot.
+//!
+//! The speed holds when the keys are let go, but not above that of an orbit: high up a ship that is
+//! faster slows down to just under the speed of the orbit there, unless boost is held. So does one
+//! that the pilot takes from a course on its way, by some 2 km/s far up.
 
 use glam::{DMat3, DQuat, DVec2, DVec3};
 use rapier3d_f64::na::RealField;
@@ -12,7 +16,7 @@ use vx_core::Pose;
 
 use crate::agility::{Agility, Arc, turned};
 use crate::allocate::Wish;
-use crate::computer::{CALM_BELOW_M, Climbs, Flight, axis, turn_between, turn_to};
+use crate::computer::{CALM_BELOW_M, Climbs, Flight, axis, smooth, turn_between, turn_to};
 use crate::forces::{self, Load, Moment};
 use crate::ground::turn_about;
 use crate::guide::Order;
@@ -94,8 +98,13 @@ const PITCH_RAD: [f64; 2] = [0.35, 0.2];
 /// second, at the rate below and with that change of it.
 const HORIZON_BELOW_NOSE_RAD: f64 = 0.1745;
 const MOST_NOSE_DOWN_RAD: f64 = 0.4363;
-/// Speed over the ground from which the nose goes down, and that from which it goes all the way.
-const NOSE_DOWN_M_S: [f64; 2] = [50.0, 300.0];
+/// What is left to an orbit that a ship slow over the ground takes back as it lies.
+const LYING_M_S: f64 = 2.0;
+/// Speed over the ground from which a ship in orbit turns to its way and lowers its nose, that from
+/// which it does so all the way, and how fast it turns between them, per second and at most.
+const LOOKS_AHEAD_M_S: [f64; 2] = [50.0, 300.0];
+const TO_WAY_GAIN: f64 = 0.3;
+const TO_WAY_RAD_S: f64 = 0.1;
 const NOSE_RAD_S: f64 = 0.045;
 const NOSE_RAD_S2: f64 = 0.015;
 const NOSE_GAIN: f64 = 0.3;
@@ -128,6 +137,8 @@ const BELOW_ORBIT_M_S: f64 = 1.0;
 /// this share of that.
 const TRIMMED_M_S: [f64; 2] = [0.05, 0.1];
 const TRIMMED_WELL: f64 = 0.7;
+/// The same for a ship that lies still: no engine starts for the push that less would ask for.
+const TRIMMED_LYING: f64 = 0.9;
 /// Engines that have to turn the ship push it as well. Without jets it may be this much further
 /// off, which still leaves it within [`ORBIT_OFF_M`] of its height.
 const NO_JETS_TRIM: f64 = 8.0;
@@ -249,11 +260,6 @@ fn shortest_turn(from: DVec3, to: DVec3) -> DQuat {
 /// The turn of the horizon for a ship that flies past below it.
 fn horizon_turn(velocity_m_s: DVec3, centre_m: DVec3) -> DVec3 {
     centre_m.cross(velocity_m_s) / centre_m.length_squared()
-}
-
-fn smooth(x: f64) -> f64 {
-    let x = x.clamp(0.0, 1.0);
-    x * x * (3.0 - 2.0 * x)
 }
 
 impl<'a> Place<'a> {
@@ -439,22 +445,39 @@ impl Nose {
     }
 }
 
-/// How far a ship in orbit points its nose down, so that the pilot has the horizon in view. One
-/// that hardly moves over the ground may lie beside another, and stays level.
+/// Share with which a ship in orbit looks along its way, by its speed over the ground: one that
+/// hardly moves may lie beside another, and lies as the pilot left it.
+fn looks_ahead(level_m_s: f64) -> f64 {
+    let [from, to] = LOOKS_AHEAD_M_S;
+    smooth((level_m_s - from) / (to - from))
+}
+
+/// How far a ship in orbit points its nose down, so that the pilot has the horizon in view.
 fn view_pitch_rad(globe: &Globe, radius_m: f64, level_m_s: f64) -> f64 {
-    let [from, to] = NOSE_DOWN_M_S;
-    let share = smooth((level_m_s - from) / (to - from));
     let flat = globe.radius_m;
     let sight_m = (radius_m * radius_m - flat * flat).max(0.0).sqrt();
     let down = RealField::atan2(sight_m, flat) - HORIZON_BELOW_NOSE_RAD;
-    share * down.clamp(0.0, MOST_NOSE_DOWN_RAD)
+    looks_ahead(level_m_s) * down.clamp(0.0, MOST_NOSE_DOWN_RAD)
+}
+
+/// The heading of a hull in an orbit a step later: along the way, but the slower the ship is over
+/// the ground the slower it turns there.
+fn turned_to_way(rests: DVec3, along: DVec3, place: &Place, dt_s: f64) -> DVec3 {
+    let share = looks_ahead(place.level_m_s.length());
+    let (Some(rests), true) = (level(rests, place.up).try_normalize(), share < 1.0) else {
+        return along;
+    };
+    let port = place.up.cross(rests);
+    let off = RealField::atan2(along.dot(port), along.dot(rests));
+    let turn = share * (TO_WAY_GAIN * off).clamp(-TO_WAY_RAD_S, TO_WAY_RAD_S);
+    (rests + port * (turn * dt_s)).normalize()
 }
 
 /// Turns a ship in its orbit by its jets alone, level round the planet but for its nose.
-fn hold_nose(senses: &Senses, along: DVec3, up: DVec3, turns: DVec3, nose: &Nose) -> Wish {
+fn hold_nose(senses: &Senses, bow: DVec3, up: DVec3, turns: DVec3, nose: &Nose) -> Wish {
     let pose = &senses.state.pose;
-    let starboard = along.cross(up);
-    let wanted = turn_about(starboard, -nose.down_rad) * upright(along, up);
+    let starboard = bow.cross(up);
+    let wanted = turn_about(starboard, -nose.down_rad) * upright(bow, up);
     let turning = turns - starboard * nose.rate_rad_s;
     let agility = Agility::in_space(senses, pose.dir_out(DVec3::Y), 0.0);
     let spin = turn_to(senses, &agility, wanted, turning, DVec3::ZERO) - pose.dir_in(air(senses).1);
@@ -499,6 +522,8 @@ pub(crate) struct Fast {
     /// Distance from the planet's middle that is held.
     held_radius_m: Option<f64>,
     round: Round,
+    /// Level heading of the hull in an orbit.
+    rests: DVec3,
     /// Level heading the hull is brought to, and whether it gave up the one asked for.
     bow: DVec3,
     turned_away: bool,
@@ -533,6 +558,7 @@ impl Fast {
             held_m_s: along.dot(way),
             held_radius_m: (calm.and_then(|c| c.rise_m)).map(|rise| centre.length() + rise),
             round: Round::No,
+            rests: bow,
             bow,
             turned_away: false,
             low: false,
@@ -590,21 +616,28 @@ impl Fast {
         self.held_m_s = 0.0;
     }
 
+    /// Keeps the motion there is for a pilot who takes the ship now. One that hardly moves over the
+    /// ground has no way of its own and goes where it `faces`.
+    fn goes_on(&mut self, place: &Place, faces: DVec3) {
+        let pace = place.level_m_s.length();
+        self.way = if pace > MAX_BACK_M_S {
+            place.level_m_s / pace
+        } else {
+            faces
+        };
+        self.held_m_s = place.level_m_s.dot(self.way);
+        self.held_radius_m = None;
+        self.turn_rad_s = 0.0;
+    }
+
     /// Flies as a course wishes, and keeps what a pilot goes on from who takes the ship.
     pub fn obey(&mut self, place: &Place, order: &Order) -> Wish {
         let senses = place.senses;
         self.round = Round::No;
         self.low = place.height_m < NO_DIVE_BELOW_M;
-        self.held_radius_m = None;
-        self.turn_rad_s = 0.0;
-        let pace = place.level_m_s.length();
-        self.way = if pace > MAX_BACK_M_S {
-            place.level_m_s / pace
-        } else {
-            (level(order.face, place.up).try_normalize())
-                .unwrap_or_else(|| heading(&senses.state.pose, place.up))
-        };
-        self.held_m_s = place.level_m_s.dot(self.way);
+        let faces = (level(order.face, place.up).try_normalize())
+            .unwrap_or_else(|| heading(&senses.state.pose, place.up));
+        self.goes_on(place, faces);
         let step = (self.accel_limit(place) / BUILD_UP_S) * senses.dt_s;
         self.accel_m_s2 += (order.accel_m_s2 - self.accel_m_s2).clamp_length_max(step);
         match order.pose {
@@ -879,12 +912,14 @@ impl Fast {
             self.accel_m_s2 = senses
                 .around
                 .gravity_m_s2(senses.weight.centre_out_m(), senses.state.velocity_m_s);
-            self.held_radius_m = None;
-            if let Some(way) = place.level_m_s.try_normalize() {
-                self.way = way;
-                self.held_m_s = place.level_m_s.length();
+            let bow = heading(&senses.state.pose, up);
+            self.goes_on(place, bow);
+            if self.round == Round::No {
+                self.rests = bow;
             }
+            self.rests = turned_to_way(self.rests, along, place, senses.dt_s);
         }
+        let face = self.rests;
         self.round = match self.round {
             Round::No if near => Round::Trims {
                 radius_m: r,
@@ -901,7 +936,7 @@ impl Fast {
                     senses.dt_s,
                 );
                 self.round = Round::Falls { radius_m, nose };
-                let wish = hold_nose(senses, along, up, turns, &nose);
+                let wish = hold_nose(senses, face, up, turns, &nose);
                 return Some((FlightMode::Orbit, Some(wish)));
             }
             Round::Falls { radius_m, .. } => Round::Trims {
@@ -945,8 +980,22 @@ impl Fast {
             } else {
                 left.dot(along) < left.dot(up).abs()
             };
-            let done = back == 0.0 && within(left.dot(along), left.dot(up), TRIMMED_WELL);
+            let lies =
+                jets && looks_ahead(place.level_m_s.length()) == 0.0 && left.length() < LYING_M_S;
+            let well = if lies { TRIMMED_LYING } else { TRIMMED_WELL };
+            let done = back == 0.0 && within(left.dot(along), left.dot(up), well);
             if !done {
+                if lies {
+                    // What a key leaves beside another ship goes with the hull as it lies.
+                    self.round = Round::Trims {
+                        radius_m,
+                        aim: None,
+                        short: false,
+                    };
+                    let push = (left * SPEED_GAIN).clamp_length_max(ASIDE_M_S2);
+                    let wish = self.lie(senses, self.accel_m_s2 + push, upright(face, up));
+                    return Some((FlightMode::Fast, Some(wish)));
+                }
                 let left = if short { short_left } else { left };
                 let aim = aim
                     .filter(|a| {
@@ -961,7 +1010,7 @@ impl Fast {
                 };
                 let limit = place.accel(aim);
                 let push = aim * (BURN_GAIN * left.dot(aim)).clamp(0.0, limit);
-                let wish = self.push(senses, push - air(senses).0, along, turns, aim, true);
+                let wish = self.push(senses, push - air(senses).0, face, turns, aim, true);
                 return Some((FlightMode::Fast, Some(wish)));
             }
             // Without jets the ship stays as it is: its engines would push it out of its orbit
@@ -972,7 +1021,7 @@ impl Fast {
             };
         }
         if let Round::Levels { radius_m, aim } = self.round {
-            let wish = self.push(senses, DVec3::ZERO, along, turns, aim.unwrap_or(up), true);
+            let wish = self.push(senses, DVec3::ZERO, face, turns, aim.unwrap_or(up), true);
             let burns = (senses.state.thrusters.iter()).any(|t| t.thrust > 1.0e-3);
             let spin = (senses.state.spin_rad_s - turns).length();
             self.round = Round::Levels {

@@ -461,15 +461,20 @@ impl Guide {
         self.left_s += ((left_s - self.left_s) * TIME_GAIN - 1.0) * senses.dt_s;
         self.left_s = self.left_s.max(0.0);
         self.left_m = left_m;
+        if !self.gets_nearer(left, senses.dt_s) && self.ended.is_none() {
+            self.ended = Some(CourseEnd::NoProgress);
+        }
+    }
+
+    /// Whether what is left has fallen in the last minutes.
+    pub fn gets_nearer(&mut self, left: f64, dt_s: f64) -> bool {
         if left < NEARER * self.nearest_left {
             self.nearest_left = left;
             self.no_nearer_s = 0.0;
         } else {
-            self.no_nearer_s += senses.dt_s;
-            if self.no_nearer_s > self.gives_up_s && self.ended.is_none() {
-                self.ended = Some(CourseEnd::NoProgress);
-            }
+            self.no_nearer_s += dt_s;
         }
+        self.no_nearer_s <= self.gives_up_s
     }
 
     /// Whether a pose to come to and the way into it lie where no ground can be.

@@ -958,3 +958,138 @@ fn an_orbit_that_stands_still_stays_level() {
     assert_eq!(now.mode, FlightMode::Orbit);
     assert!(tilt < 0.5);
 }
+
+/// What is left of a drift beside another ship is no way to go: the bow stays where it was until
+/// the pilot turns it.
+#[test]
+fn a_key_beside_the_main_ship_keeps_the_bow() {
+    let globe = Turning::GLOBE;
+    let radius = (globe.mu_m3_s2 / globe.spin_rad_s.length_squared()).cbrt();
+    let turn = Controls {
+        turn: 1.0,
+        ..keys(0.0, 0.0)
+    };
+    for (drift, waits_s) in [
+        (DVec3::ZERO, 60.0),
+        (DVec3::Z, 0.0),
+        (DVec3::Z, 60.0),
+        (DVec3::Y, 60.0),
+        (DVec3::new(0.0, -0.05, 0.05), 5.0),
+    ] {
+        for (name, press) in [
+            ("ahead", keys(1.0, 0.0)),
+            ("up", keys(0.0, 1.0)),
+            ("turn", turn),
+        ] {
+            let pose = Turning::at(DVec3::X, radius - globe.radius_m, DVec3::NEG_Z);
+            let mut ship = Flown::new("freighter", freighter(), pose, drift);
+            ship.until(waits_s.max(DT_S), Controls::default(), |_, _| false);
+            let bow = |ship: &Flown| {
+                let pose = ship.state().pose;
+                let up = pose.position_m.normalize();
+                let ahead = pose.dir_out(DVec3::NEG_Z);
+                (ahead - up * ahead.dot(up)).normalize()
+            };
+            let before = bow(&ship);
+            let starboard = before.cross(ship.state().pose.position_m.normalize());
+            let (mut port, mut aside) = (0.0_f64, 0.0_f64);
+            ship.until(5.0, press, |ship, _| {
+                let off = bow(ship);
+                let angle = off.dot(starboard).atan2(off.dot(before)).to_degrees();
+                (port, aside) = (port.min(angle), aside.max(angle));
+                false
+            });
+            println!("@ {name} {drift} after {waits_s} s: bow {port:.2} to {aside:.2} degrees");
+            assert!(port > -0.5 && (press.turn > 0.0 || aside < 0.5));
+            assert!(press.turn == 0.0 || aside > 1.0);
+        }
+    }
+}
+
+/// Beside the main ship nobody turns the hull but the pilot; round the planet it looks along its
+/// way whatever way it lay.
+#[test]
+fn an_orbit_that_stands_still_keeps_the_heading() {
+    let globe = Turning::GLOBE;
+    let radius = (globe.mu_m3_s2 / globe.spin_rad_s.length_squared()).cbrt();
+    for drift in [
+        DVec3::ZERO,
+        DVec3::new(0.0, 0.05, 0.05),
+        DVec3::Y,
+        DVec3::Z,
+        DVec3::new(-0.7, 0.7, 0.0),
+    ] {
+        for (name, bow) in [
+            ("north", DVec3::Y),
+            ("east", DVec3::NEG_Z),
+            ("west", DVec3::Z),
+            ("north west", DVec3::new(0.0, 1.0, 1.0).normalize()),
+        ] {
+            let pose = Turning::at(DVec3::X, radius - globe.radius_m, bow);
+            let mut ship = Flown::new("freighter", freighter(), pose, drift);
+            let mut turned = 0.0_f64;
+            let now = ship.until(60.0, Controls::default(), |ship, _| {
+                let hull = ship.state().pose.orientation;
+                let off = hull.angle_between(pose.orientation).to_degrees();
+                turned = turned.max(off);
+                false
+            });
+            println!(
+                "@ {name}, drift {drift}: turned {turned:.2} degrees, {:?}",
+                now.mode
+            );
+            assert!(turned < 1.0);
+            assert_eq!(now.mode, FlightMode::Orbit);
+        }
+    }
+    // Lower down it turns to its way, and slowly.
+    let spin = globe.spin_rad_s.length();
+    let pace = |r: f64| (globe.mu_m3_s2 / r).sqrt() - spin * r;
+    let (mut low, mut high) = (globe.radius_m, radius);
+    for _ in 0..60 {
+        let middle = 0.5 * (low + high);
+        if pace(middle) > 175.0 {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let pose = Turning::at(DVec3::X, low - globe.radius_m, DVec3::Y);
+    let mut ship = Flown::new("freighter", freighter(), pose, DVec3::NEG_Z * 175.0);
+    let mut spin = 0.0_f64;
+    ship.until(120.0, Controls::default(), |ship, _| {
+        spin = spin.max(ship.state().spin_rad_s.length());
+        false
+    });
+    let state = ship.state();
+    let bow = state.pose.dir_out(DVec3::NEG_Z);
+    let up = state.pose.position_m.normalize();
+    let off = (bow - up * bow.dot(up)).angle_between(state.velocity_m_s);
+    println!(
+        "@ at 175 m/s: {:.2} degrees off the way, turned at most {spin:.3} rad/s",
+        off.to_degrees()
+    );
+    assert!(off.to_degrees() < 1.0 && spin < 0.1);
+    // At 40 km, laid across its way at first.
+    let (up, ahead) = valley();
+    let pose = Turning::at(up, 40_000.0, ahead);
+    let at = pose.position_m;
+    let velocity = pose.dir_out(DVec3::NEG_Z) * (globe.mu_m3_s2 / at.length()).sqrt()
+        - globe.spin_rad_s.cross(at);
+    let aside = Turning::at(up, 40_000.0, pose.dir_out(DVec3::X));
+    let mut ship = Flown::new("freighter", freighter(), aside, velocity);
+    let mut off = 0.0_f64;
+    ship.until(60.0, Controls::default(), |_, _| false);
+    ship.until(1326.0, Controls::default(), |ship, _| {
+        let state = ship.state();
+        let at = state.pose.point_out(state.centre_of_mass_m);
+        let up = at.normalize();
+        let star = state.velocity_m_s + globe.spin_rad_s.cross(at);
+        let level = |v: DVec3| (v - up * v.dot(up)).normalize();
+        let bow = level(state.pose.dir_out(DVec3::NEG_Z));
+        off = off.max(bow.angle_between(level(star)).to_degrees());
+        false
+    });
+    println!("@ a lap at 40 km: the bow at most {off:.2} degrees off the way");
+    assert!(off < 1.0);
+}

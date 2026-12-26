@@ -550,14 +550,18 @@ fn taking_over_in_every_phase() {
                 held.speed,
                 ship.state().mode
             );
-            // The level speed is kept, but for one that would carry the ship out of an orbit: that
-            // goes down to the speed of the orbit there (D94).
+            // The level speed is kept, but for one above that of an orbit: it goes down to the
+            // speed of the orbit there (D94).
             let last = ship.step(Controls::default());
             println!(
                 "@ level {:.0} then {:.0} m/s, star {:.0} of {:.0}",
                 held.level, last.level, last.star, last.round
             );
-            assert!(last.level > held.level - 10.0 || last.star > last.round - 5.0);
+            if held.star > held.round {
+                assert!((last.star - last.round).abs() < 5.0);
+            } else {
+                assert!(last.level > held.level - 10.0);
+            }
             assert!(step < 1.0 && climb < 0.5);
             if let Err(e) = ship.physics.set_course(ship.id, course, &Turning) {
                 panic!("{name}: {e}");
@@ -889,6 +893,13 @@ fn a_course_that_would_not_get_there_is_refused() {
         from_m,
     };
     for (course, goes) in [
+        (meets(f64::NAN, DVec3::ZERO), false),
+        (
+            Course::Orbit {
+                height_m: f64::INFINITY,
+            },
+            false,
+        ),
         (meets(1400.0, DVec3::ZERO), false),
         (meets(1600.0, DVec3::Y * -200.0), false),
         (meets(1600.0, DVec3::X * 60.0), true),

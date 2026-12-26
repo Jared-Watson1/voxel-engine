@@ -353,7 +353,8 @@ impl Physics {
         Ok(SPARE_FUEL * plan.fuel_kg)
     }
 
-    /// Gives the ship back to the pilot; it goes on as it flies.
+    /// Gives the ship back to the pilot. It goes on as it flies, but for a speed above that of an
+    /// orbit (see [`FlightMode::Fast`]).
     pub fn end_course(&mut self, id: ShipId) {
         if let Some(ship) = self.ships.get_mut(&id) {
             ship.end_course(CourseEnd::TakenBack);
@@ -510,7 +511,7 @@ impl Ship {
         }
         let globe = around.globe().ok_or(Refusal::NoPlanet)?;
         if !course.is_finite() {
-            return Err(Refusal::NoPlanet);
+            return Err(Refusal::NoWay);
         }
         let mut senses = Senses {
             desc: &self.desc,

@@ -49,7 +49,7 @@ pub(crate) struct Plan {
 
 impl Plan {
     /// Flies the course of a guide from where the ship is, `height_m` over the ground. None when
-    /// the ship does not get there in [`STEPS`].
+    /// the ship does not get there in [`STEPS`], or comes no nearer for as long as ends a course.
     pub fn new(mut guide: Guide, senses: &Senses, globe: &Globe, height_m: f64) -> Option<Self> {
         let limits = senses.desc.handling.fast?;
         let mut plan = Self::default();
@@ -101,6 +101,11 @@ impl Plan {
             let place = Place::new(&now, limits, up, height_m);
             guide.rise(&place, globe);
             left = guide.left(&now, globe);
+            // Ends early for a ship that gets nowhere, or has too long a way for the steps left.
+            let reach_m = limits.top_m_s * FAR_STEP_S * (STEPS - i) as f64;
+            if !guide.gets_nearer(left, step_s) || left > reach_m {
+                return None;
+            }
             if i % STEPS_A_ROW == 0 {
                 plan.rows.push(Row {
                     left,
@@ -205,9 +210,7 @@ fn straight(place: &Place, goes: f64, calm: bool, step_s: f64) -> DVec3 {
     let handling = &place.senses.desc.handling;
     let (goes, most) = if calm {
         let climbs = Climbs::at(handling, place.height_m, place.accel(place.up));
-        let h = place.height_m;
-        let near = (0.35 * h).min((3.0 * h).sqrt().max(climbs.least_sink(h)));
-        let sink = near.min(climbs.sink_at(handling, h)).max(0.6);
+        let sink = climbs.most_sink_m_s(handling, place.height_m);
         (goes.clamp(-sink, climbs.up_m_s), climbs.accel_m_s2)
     } else {
         (goes, place.accel(place.up * goes.signum()))
