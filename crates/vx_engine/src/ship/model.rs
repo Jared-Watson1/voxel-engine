@@ -1,10 +1,11 @@
 //! A ship as data (D76): voxel grids placed in ship space, the rooms and openings between them,
-//! what moves, what the player can use, and the description the physics reads. A game fills a
-//! [`ShipModel`] from code; the engine meshes, lights and collides it.
+//! what moves, what the player can use, and the description the physics reads. A [`ShipModel`] comes from
+//! the files of an asset (D83) or from code; the engine meshes, lights and collides it.
 //!
 //! Ship space is that of `vx_physics`: metres, +X starboard, +Y up, -Z ahead.
 
 use glam::{DVec3, UVec3};
+use serde::{Deserialize, Serialize};
 use vx_physics::ShipDesc;
 
 /// What a voxel is made of.
@@ -60,7 +61,7 @@ pub struct Hull {
 /// A finer part placed in the ship: furniture, pipes, legs, engines.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Part {
-    pub name: &'static str,
+    pub name: String,
     pub grid: PartGrid,
     pub voxel_m: f64,
     /// Corner of cell (0, 0, 0) in ship space, with its piece at rest.
@@ -76,7 +77,7 @@ pub struct Part {
 /// Something that moves as one; piece 0 is the ship itself and never moves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
-    pub name: &'static str,
+    pub name: String,
     /// Applied in order, the first innermost.
     pub motions: Vec<(Drive, Motion)>,
     /// What the walker bumps into, moving with the piece; its parts are then not `solid`.
@@ -84,7 +85,7 @@ pub struct Piece {
 }
 
 /// What moves a piece, a share from 0 to 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Drive {
     /// A door of [`ShipModel::doors`], 1 open.
     Door(usize),
@@ -99,7 +100,7 @@ pub enum Drive {
 }
 
 /// The movement of a piece as its drive goes from 0 to 1.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Motion {
     Slide {
         by_m: DVec3,
@@ -116,15 +117,15 @@ pub enum Motion {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Room {
-    pub name: &'static str,
+    pub name: String,
     pub min_m: DVec3,
     pub max_m: DVec3,
 }
 
 /// A point light that is only baked.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Lamp {
     pub at_m: DVec3,
     /// Linear colour.
@@ -135,9 +136,9 @@ pub struct Lamp {
 }
 
 /// A door, with the ramp that comes out under it, if any.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Door {
-    pub name: &'static str,
+    pub name: String,
     /// The doorway: closed to the walker and the light until the door is open. The light is baked
     /// with the door shut.
     pub way: vx_physics::ShipBox,
@@ -148,7 +149,7 @@ pub struct Door {
 }
 
 /// A walkway from a door's sill down to the ground. It turns about the sill to meet the ground.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Ramp {
     /// Middle of its upper edge, on the floor's level.
     pub top_m: DVec3,
@@ -159,9 +160,9 @@ pub struct Ramp {
     pub piece: u16,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Seat {
-    pub name: &'static str,
+    pub name: String,
     pub eye_m: DVec3,
     /// Unit direction the seat looks in.
     pub facing: DVec3,
@@ -170,7 +171,7 @@ pub struct Seat {
 }
 
 /// Something the player can look at and use with one key.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Spot {
     pub target: vx_physics::ShipBox,
     pub what: SpotKind,
@@ -178,7 +179,7 @@ pub struct Spot {
     pub reach_m: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpotKind {
     Door(usize),
     Seat(usize),
@@ -187,7 +188,7 @@ pub enum SpotKind {
 }
 
 /// A rectangle that shows a part of the instrument texture (D90).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Screen {
     /// Lower left, lower right, upper right and upper left corner as the viewer sees it.
     pub corners_m: [DVec3; 4],
@@ -197,16 +198,16 @@ pub struct Screen {
 }
 
 /// A mount that a module can be fitted to later; nothing reads it yet.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Slot {
-    pub name: &'static str,
+    pub name: String,
     pub at_m: DVec3,
 }
 
 /// A whole ship.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShipModel {
-    pub name: &'static str,
+    pub name: String,
     pub hull: Hull,
     pub parts: Vec<Part>,
     pub pieces: Vec<Piece>,

@@ -3003,6 +3003,7 @@ dependencies = [
  "profiling",
  "puffin",
  "puffin_http",
+ "serde",
  "tracing",
  "tracing-subscriber",
  "vx_core",
@@ -3034,6 +3035,7 @@ name = "vx_physics"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "serde",
  "vx_core",
 ]
 

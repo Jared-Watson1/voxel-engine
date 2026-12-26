@@ -2,16 +2,17 @@
 //! in metres: +X starboard, +Y up, -Z ahead, the same axes as a camera's view space.
 
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
 /// A box along the ship's axes.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ShipBox {
     pub centre_m: DVec3,
     pub half_m: DVec3,
 }
 
 /// Everything the physics knows of a ship.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShipDesc {
     /// Mass without fuel and cargo.
     pub dry_mass_kg: f64,
@@ -33,7 +34,7 @@ pub struct ShipDesc {
 }
 
 /// An engine or a small manoeuvring jet; it pushes the ship along `direction`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Thruster {
     pub position_m: DVec3,
     /// Unit direction of the force at a swing of zero.
@@ -49,7 +50,7 @@ pub struct Thruster {
 }
 
 /// The turn of an engine about `axis` through its position, right handed.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Swing {
     pub axis: DVec3,
     pub min_rad: f64,
@@ -58,7 +59,7 @@ pub struct Swing {
 }
 
 /// A spring strut with a flat foot (D82).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Leg {
     /// Top of the strut.
     pub hip_m: DVec3,
@@ -75,7 +76,7 @@ pub struct Leg {
 }
 
 /// Drag and lift: `force = 1/2 rho v^2 * area`, by axis.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct AirShape {
     /// Drag coefficient times area seen along each axis.
     pub drag_area_m2: DVec3,
@@ -87,7 +88,7 @@ pub struct AirShape {
     pub spin_damping_n_m_s: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Tank {
     pub capacity_kg: f64,
     pub centre_m: DVec3,
@@ -96,7 +97,7 @@ pub struct Tank {
 }
 
 /// What the flight computer may ask of the ship.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Handling {
     /// Greatest speed over the ground asked for in the air, ahead and with boost.
     pub cruise_m_s: f64,

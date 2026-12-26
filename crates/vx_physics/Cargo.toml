@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 glam.workspace = true
+serde.workspace = true
 vx_core.workspace = true
 
 [lints]
