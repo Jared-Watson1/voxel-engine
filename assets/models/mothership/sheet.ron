@@ -18,8 +18,8 @@
     ],
 
     pieces: [
-        // Slides to the bow, into the pocket beside the collar.
-        (name: "hatch", parts: ["hatch"], motions: [(Door("hatch 1"), Slide(by: (vox: (0, 0, -12))))]),
+        // Slides to the bow, into the pocket beside the collar, and half a voxel past its edge.
+        (name: "hatch", parts: ["hatch"], motions: [(Door("hatch 1"), Slide(by: (vox: (0, 0, -12.5))))]),
     ],
 
     // At the outer end of the collar, so that whoever stands in the collar is in this ship.
@@ -65,7 +65,7 @@
             (vox: (-116.5, -98, 942, 119.5, 114, 1014)), // the engines
             (vox: (-344.5, 14, 794, -120.5, 22, 886)), // the radiator to port
             (vox: (123.5, 14, 794, 347.5, 22, 886)), // the radiator to starboard
-            (vox: (35.5, -3, 62, 65.5, 19, 78)), // the collar of hatch 1, short of the docked ship's legs
+            (vox: (35.5, -3, 62, 45, 19, 78)), // the collar of hatch 1, 0.69 m short of the docked hauler's engine
         ],
         air: (
             drag_area_m2: (0, 0, 0),
