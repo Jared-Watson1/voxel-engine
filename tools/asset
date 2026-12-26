@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""From a designer's drawing to voxels in the engine (D83).
+
+tools/asset new <name> --files a.js,b.js --make "<expression>"
+                                    a new asset: writes its recipe and builds it
+tools/asset show <name> [--watch]   build it and open it in the engine; --watch builds again on every save
+tools/asset check <name>|--all      faces, memory, light, rooms and parts, with what to do about them
+tools/asset build <name>|--all      read the drawing again
+tools/asset list                    every asset, and whether its drawing has changed since
+
+More for `new`: --state <name>="<expression>" (another state of it, such as flying), --origin, and
+--voxel for a lone part whose voxels are not 1/32 m (1 for 0.125 m). The drawings are looked for in
+--mockups, $VX_MOCKUPS and the vault, and are only read. An asset is the folder assets/models/<name>:
+recipe.json (yours to edit), art.vxm (made by build) and sheet.ron (by hand, optional).
+Needs node and Python 3, no packages.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MODELS = ROOT / "assets/models"
+EXPORT = ROOT / "tools/asset_export.js"
+VIEWER = ROOT / "crates/vx_engine/examples/viewer.rs"
+VAULTS = [Path.home() / "Documents/projects/Voxel Engine/Assets/ship-mockups",
+          Path.home() / "Projects/project_notes/Voxel Engine/Assets/ship-mockups"]
+MAGIC = b"VXMODEL\n"
+POLL_S = 0.5
+
+
+class Failed(Exception):
+    pass
+
+
+def say(text):
+    print(f"[asset] {text}", flush=True)
+
+
+def mockups(given):
+    if given:
+        folder = Path(given).expanduser()
+        if not folder.is_dir():
+            raise Failed(f"there is no folder {folder}")
+        return folder.resolve()
+    for folder in VAULTS:
+        if folder.is_dir():
+            return folder
+    raise Failed("the folder with the drawings is not found: give it with --mockups or $VX_MOCKUPS. "
+                 f"Looked in {' and '.join(map(str, VAULTS))}")
+
+
+def names():
+    return sorted(p.parent.name for p in MODELS.glob("*/recipe.json"))
+
+
+def folder_of(name):
+    folder = MODELS / name
+    if not (folder / "recipe.json").is_file():
+        raise Failed(f"there is no asset '{name}'. There are: {', '.join(names()) or 'none'}. "
+                     f"A new one: tools/asset new {name} --files ... --make \"...\"")
+    return folder
+
+
+def chosen(o):
+    if o.all == bool(o.name):
+        raise Failed("name one asset, or give --all")
+    return names() if o.all else [folder_of(o.name).name]
+
+
+def recipe_text(folder):
+    return (folder / "recipe.json").read_text()
+
+
+def parse(text):
+    try:
+        recipe = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise Failed(f"recipe.json, line {e.lineno}, column {e.colno}: {e.msg}")
+    if not isinstance(recipe, dict):
+        raise Failed("recipe.json has to hold {...}")
+    return recipe
+
+
+def export(text, folder, out=None):
+    """Runs the drawing. Returns what it holds; the art goes to `out`, whole or not at all."""
+    if not shutil.which("node"):
+        raise Failed("node is not installed, and the drawings are JavaScript: https://nodejs.org")
+    request = {"mockups": str(folder), "recipe": parse(text), "recipe_text": text, "out": out and str(out)}
+    r = subprocess.run(["node", str(EXPORT)], input=json.dumps(request), text=True, capture_output=True)
+    if r.returncode:
+        raise Failed(r.stderr.strip())
+    if r.stderr.strip():
+        say(f"the drawing says: {r.stderr.strip()[:2000]}")
+    return json.loads(r.stdout)
+
+
+def source_hash(text, folder):
+    """The hash that asset_export.js writes into the art, None if a drawing is not there."""
+    h = hashlib.sha256()
+    sources = [("recipe.json", text.encode())]
+    try:
+        sources += [(f, (folder / f).read_bytes()) for f in parse(text).get("files", [])]
+    except OSError:
+        return None
+    for name, data in sources:
+        h.update(f"{name}\0{len(data)}\0".encode())
+        h.update(data)
+    return h.digest()
+
+
+def art_hash(folder):
+    try:
+        data = (folder / "art.vxm").read_bytes()[:len(MAGIC) + 33]
+    except OSError:
+        return None
+    # The format's number is one byte up to version 127.
+    return data[len(MAGIC) + 1:] if data.startswith(MAGIC) else None
+
+
+def report(name, got, took):
+    w, h, d = (n * 0.125 for n in got["size"])
+    say(f"{name}: {got['parts']} parts, {got['lamps']} lamps, {w:g} x {h:g} x {d:g} m of hull, "
+        f"art.vxm {got['bytes'] / 1000:.0f} kB, in {took:.1f} s")
+    for n in got["notes"]:
+        say(f"  note: {n}")
+
+
+def build(name, o):
+    folder = folder_of(name)
+    start = time.monotonic()
+    got = export(recipe_text(folder), mockups(o.mockups), folder / "art.vxm")
+    report(name, got, time.monotonic() - start)
+
+
+def each(of, work):
+    """Every asset gets its turn, whatever happens to the one before."""
+    bad = []
+    for name in of:
+        try:
+            work(name)
+        except Failed as e:
+            bad.append(name)
+            say(f"{name}: error: {e}")
+    if bad:
+        raise Failed(f"{len(bad)} of {len(of)} failed: {', '.join(bad)}")
+
+
+def cmd_new(o):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", o.name):
+        raise Failed("a name holds small letters, digits, - and _, such as fuel-pump")
+    folder = MODELS / o.name
+    if folder.exists():
+        raise Failed(f"{o.name} is there already. Edit {folder / 'recipe.json'}, then tools/asset build {o.name}")
+    recipe = {"files": [f.strip() for f in o.files.split(",") if f.strip()], "make": o.make}
+    for s in o.state:
+        key, equals, expression = s.partition("=")
+        if not equals or not expression.strip():
+            raise Failed(f"--state {s}: write it as flying=\"HAULER.build({{landed:false}})\"")
+        recipe.setdefault("states", {})[key.strip()] = expression.strip()
+    if o.origin:
+        recipe["origin"] = parse_origin(o.origin)
+    if o.voxel is not None:
+        recipe["voxel"] = o.voxel
+    drawings = mockups(o.mockups)
+    start = time.monotonic()
+    # Run it before anything is written, so that a mistake leaves no half made asset.
+    recipe["origin"] = export(json.dumps(recipe), drawings)["origin"]
+    text = json.dumps(recipe, indent=2, ensure_ascii=False) + "\n"
+    folder.mkdir(parents=True)
+    try:
+        (folder / "recipe.json").write_text(text)
+        report(o.name, export(text, drawings, folder / "art.vxm"), time.monotonic() - start)
+    except BaseException:
+        shutil.rmtree(folder)
+        raise
+    say(f"  its origin is {recipe['origin']}; written to {folder.relative_to(ROOT)}")
+    say(f"  next: tools/asset check {o.name}, tools/asset show {o.name} --watch")
+
+
+def parse_origin(text):
+    try:
+        return [float(v) for v in text.split(",")]
+    except ValueError:
+        return text
+
+
+def cmd_build(o):
+    each(chosen(o), lambda name: build(name, o))
+
+
+def cmd_check(o):
+    of = chosen(o)
+    if not of:
+        say("no assets yet")
+        return
+    try:
+        drawings = mockups(o.mockups)
+    except Failed:
+        drawings = None
+    for name in of:
+        folder = folder_of(name)
+        if art_hash(folder) is None:
+            raise Failed(f"{name} has no art.vxm yet: tools/asset build {name}")
+        if drawings and stale(folder, drawings):
+            say(f"{name}: the drawing or the recipe has changed since, this is the old one: tools/asset build {name}")
+    run = [sys.executable, str(ROOT / "tools/dev"), "cargo", "run", "-q", "--profile", "fast", "--bin",
+           "vx_tools", "--", "model", *(str(MODELS / n) for n in of)]
+    if subprocess.run(run, cwd=ROOT).returncode:
+        raise Failed("the check found something that has to be put right, see above")
+
+
+def stale(folder, drawings):
+    return source_hash(recipe_text(folder), drawings) != art_hash(folder)
+
+
+def cmd_list(o):
+    try:
+        drawings = mockups(o.mockups)
+    except Failed:
+        drawings = None
+    for name in names():
+        folder = MODELS / name
+        try:
+            text = recipe_text(folder)
+            make = parse(text).get("make", "")
+            state = ("not built" if art_hash(folder) is None else "drawings not found" if drawings is None
+                     else "drawing changed, build it" if stale(folder, drawings) else "up to date")
+        except Failed as e:
+            make, state = "", str(e)
+        sheet = "sheet" if (folder / "sheet.ron").exists() else "no sheet"
+        print(f"{name:16} {state:26} {sheet:9} {make}")
+    if not names():
+        say("no assets yet")
+
+
+def cmd_show(o):
+    folder = folder_of(o.name)
+    try:
+        build(o.name, o)
+    except Failed as e:
+        if not o.watch:
+            raise
+        say(f"error: {e}")
+    viewer = None
+    if VIEWER.exists():
+        viewer = subprocess.Popen([sys.executable, str(ROOT / "tools/dev"), "cargo", "run", "-q", "--profile",
+                                   "fast", "--example", "viewer", "--", str(folder)], cwd=ROOT)
+    else:
+        missing = "the viewer is not there yet: it is the next step of the plan (task 6), so nothing opens"
+        if not o.watch:
+            raise Failed(f"{missing}. The asset itself is built; look at its numbers with tools/asset check {o.name}")
+        say(f"{missing}. Saved drawings are still built, so mistakes show here")
+    if not o.watch:
+        if viewer.wait():
+            raise Failed("the viewer ended with an error")
+        return
+    try:
+        watch(o, folder, viewer)
+    finally:
+        if viewer and viewer.poll() is None:
+            viewer.terminate()
+
+
+def watch(o, folder, viewer):
+    drawings = mockups(o.mockups)
+    say(f"watching {drawings} and {folder.relative_to(ROOT)}, Ctrl+C ends it")
+
+    def now():
+        try:
+            return source_hash(recipe_text(folder), drawings)
+        except (Failed, OSError):
+            # A file in the middle of being saved.
+            return None
+
+    # What the art on disk was made of, so that a save during the first build counts too.
+    last = art_hash(folder)
+    while viewer is None or viewer.poll() is None:
+        time.sleep(POLL_S)
+        seen = now()
+        if seen == last:
+            continue
+        # Editors save in steps: wait until two looks agree.
+        time.sleep(POLL_S / 2)
+        if now() != seen:
+            continue
+        last = seen
+        try:
+            build(o.name, o)
+        except (Failed, OSError) as e:
+            say(f"error: {e}")
+            say("the last good one stays until the next save")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--mockups", default=os.environ.get("VX_MOCKUPS"), help=argparse.SUPPRESS)
+    # Also after the command, where it does not undo one given before it.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--mockups", default=argparse.SUPPRESS, help="the folder of the drawings")
+    sub = p.add_subparsers(required=True, metavar="command")
+    s = sub.add_parser("new", parents=[common])
+    s.add_argument("name")
+    s.add_argument("--files", required=True, help="the drawing's files, in the order a page loads them")
+    s.add_argument("--make", required=True, help="the expression that builds it")
+    s.add_argument("--state", action="append", default=[], help="name=expression, another state of it")
+    s.add_argument("--origin", help="an expression, or x,y,z in the grid's cells, or bottom")
+    s.add_argument("--voxel", type=float, help="a lone part's voxel over 0.125 m, 0.25 if not given")
+    s.set_defaults(run=cmd_new)
+    for name, run in (("build", cmd_build), ("check", cmd_check)):
+        s = sub.add_parser(name, parents=[common])
+        s.add_argument("name", nargs="?")
+        s.add_argument("--all", action="store_true")
+        s.set_defaults(run=run)
+    sub.add_parser("list", parents=[common]).set_defaults(run=cmd_list)
+    s = sub.add_parser("show", parents=[common])
+    s.add_argument("name")
+    s.add_argument("--watch", action="store_true")
+    s.set_defaults(run=cmd_show)
+    o = p.parse_args(sys.argv[1:] or ["--help"])
+    try:
+        o.run(o)
+    except Failed as e:
+        say(f"error: {e}")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

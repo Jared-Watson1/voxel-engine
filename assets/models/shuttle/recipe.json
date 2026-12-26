@@ -1,0 +1,13 @@
+{
+  "files": [
+    "voxel.js",
+    "cockpit.js",
+    "kit.js",
+    "parts.js",
+    "modules.js",
+    "hauler4.js",
+    "fleet.js"
+  ],
+  "make": "FLEET.build({ship:'shuttle',landed:true})",
+  "origin": "FLEET.at(0,0,0)"
+}

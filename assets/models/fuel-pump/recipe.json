@@ -1,0 +1,16 @@
+{
+  "files": [
+    "voxel.js",
+    "cockpit.js",
+    "kit.js",
+    "parts.js",
+    "modules.js",
+    "hauler4.js",
+    "fleet.js",
+    "station.js",
+    "decks.js",
+    "stop.js"
+  ],
+  "make": "STOP.pump()",
+  "origin": "asset.toRoom(0,0,0)"
+}
