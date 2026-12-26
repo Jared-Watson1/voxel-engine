@@ -38,16 +38,19 @@ use vx_engine::control::geometry::tangent_axes;
 use vx_engine::control::player::{self, Player, PlayerMode};
 use vx_engine::harness::capture::{self, CaptureOutcome};
 use vx_engine::harness::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop};
+use vx_engine::harness::peaks::BenchPeaks;
 use vx_engine::harness::report::{
-    BenchInputs, BenchPeaks, DiscoveryCounts, RiverCounts, RiverWalkCounts, WorldInputs,
-    bench_report,
+    BenchInputs, DiscoveryCounts, RiverCounts, RiverWalkCounts, WorldInputs, bench_report,
 };
 use vx_engine::harness::river_walk::RiverWalk;
 use vx_engine::harness::stats::{FrameSamples, FrameSections, Summary};
+use vx_engine::harness::{
+    Automation, AutomationAction, AutomationInputs, CAPTURE_TIMEOUT_S, scripted,
+};
 use vx_engine::scene::edits::{
     BRUSH_RADIUS_MAX_VOXELS, BRUSH_RADIUS_MIN_VOXELS, BRUSH_REACH_CHUNKS, apply_brush_along_view,
 };
-use vx_engine::scene::exposure::{self, Exposure};
+use vx_engine::scene::exposure::Exposure;
 use vx_engine::scene::resolution::{DynamicResolution, FrameGpuTime, ResolutionState};
 use vx_engine::scene::rivers::{RIVER_TILE_CELLS, RiverSet};
 use vx_engine::scene::shadows::{ShadowBench, Shadows};
@@ -55,21 +58,11 @@ use vx_engine::scene::sky::{Sky, clock_text, star_records};
 use vx_engine::scene::water_looks::WaterLooks;
 use vx_engine::scene::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES};
 use vx_engine::scene::{PlanetScene, RiverWater, SceneParts};
+use vx_engine::ui::markers::distance_text;
 use vx_engine::ui::overlay::{self, OverlayData};
 
 const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
 const NEAR_PLANE_M: f32 = 0.05;
-/// Seconds of rendering after the world settles before measurements or captures start.
-const WARMUP_S: f64 = 2.0;
-/// Longest wait for the initial streaming to settle, from the world's creation, before an
-/// automated run proceeds anyway.
-const SETTLE_TIMEOUT_S: f64 = 60.0;
-/// Longest wait for the startup thread (config, material textures, atlas, river tiles) to hand
-/// over the world; on a loaded machine the textures alone take tens of seconds.
-const STARTUP_TIMEOUT_S: f64 = 600.0;
-/// Longest wait for a screenshot's frame; an occluded window (a sleeping display) presents no
-/// frame, and the run must still print its BENCH line and exit.
-const CAPTURE_TIMEOUT_S: f64 = 15.0;
 /// Pixel scroll deltas (trackpads) per scroll line.
 const PIXELS_PER_SCROLL_LINE: f64 = 40.0;
 /// Edge length of the generated material textures in texels.
@@ -77,22 +70,12 @@ const MATERIAL_TEXTURE_SIZE: u32 = 512;
 // The terrain shader has a weight varying for material ids 0 to 12 only; a new material needs one
 // more there first.
 const _: () = assert!(Material::COUNT <= vx_render::TERRAIN_MATERIAL_IDS);
-/// Frames between scripted brushes in `--edit-test`.
-const EDIT_TEST_INTERVAL_FRAMES: u64 = 30;
 /// Start position: latitude in degrees, local solar time when none is given (a low morning sun)
 /// and the eye height above the terrain.
 const START_LATITUDE_DEG: f64 = 25.0;
 const START_TIME_OF_DAY: f64 = 0.3;
 /// Start pitch below the horizon when `--pitch` is not given.
 const START_PITCH_DEG: f64 = -1.7;
-/// `--river-walk`: frames between samples of the river function for the heading.
-const RIVER_WALK_STEER_FRAMES: u64 = 6;
-/// `--river-walk`: pitch of the view along the bank, degrees.
-const RIVER_WALK_PITCH_DEG: f64 = -12.0;
-/// `--walk-test`: sprint on alternate spans of this length, a jump pulse every few seconds.
-const WALK_TEST_SPRINT_SPAN_S: f64 = 5.0;
-const WALK_TEST_JUMP_EVERY_S: f64 = 3.0;
-const WALK_TEST_JUMP_HOLD_S: f64 = 0.1;
 /// Exposure change per key press in stops.
 const EXPOSURE_STEP_EV: f32 = 0.5;
 
@@ -188,17 +171,6 @@ struct Startup {
     load_ms: f64,
 }
 
-/// Automation state for `--bench-seconds`, `--flight-km` and `--screenshot`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Automation {
-    WaitingForWorld,
-    WarmingUp { since: Instant },
-    Measuring { since: Instant },
-    Capturing { since: Instant },
-    Writing { since: Instant },
-    Done,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct BrushSettings {
     op: BrushOp,
@@ -244,6 +216,8 @@ struct Running {
     atlas_stats: Option<String>,
     /// The planet with its sky, water and air, once the startup thread has handed it over.
     scene: Option<PlanetScene>,
+    /// The empty set [`Running::rivers`] falls back to.
+    no_rivers: RiverSet,
     exposure: Exposure,
     start_time_of_day: Option<f64>,
     start_altitude_km: Option<f64>,
@@ -559,6 +533,7 @@ impl Running {
             atlas_report: None,
             atlas_stats: None,
             scene: None,
+            no_rivers: RiverSet::default(),
             exposure: args.exposure(),
             start_time_of_day: args.time_of_day,
             start_altitude_km: args.altitude_km,
@@ -747,11 +722,22 @@ impl Running {
             }
             self.scripted_walk(args);
             self.update_camera(dt_s);
-            self.record_walk(args);
+            let measuring = matches!(self.automation, Automation::Measuring { .. });
             if let Some(scene) = &mut self.scene {
+                if measuring && args.walk_test {
+                    scripted::record_walk(&mut self.peaks, scene, &self.player, self.frame_index);
+                }
                 scene.update(&self.camera, dt_s, &mut self.renderer);
+                if measuring && args.edit_test {
+                    scripted::scripted_edit(
+                        &mut self.peaks,
+                        scene,
+                        &self.camera,
+                        args.start_brush_radius_voxels(),
+                        self.frame_index,
+                    );
+                }
             }
-            self.scripted_edit(args);
             self.update_discovery(args);
         }
         sections.update_ms = ms_since(update_start);
@@ -1154,7 +1140,7 @@ impl Running {
                     },
                     e.name,
                     e.kind.name(),
-                    hud::distance_text(distance(top))
+                    distance_text(distance(top))
                 ));
             }
         }
@@ -1202,8 +1188,7 @@ impl Running {
         })
     }
 
-    /// `--walk-test`: walk forward along the view, sprinting on alternate spans and jumping
-    /// every few seconds, so the walker meets real terrain and chunk borders during a measurement.
+    /// `--walk-test`: the scripted input of a measured frame, along the river with `--river-walk`.
     fn scripted_walk(&mut self, args: &EngineArgs) {
         let Automation::Measuring { since } = self.automation else {
             return;
@@ -1211,80 +1196,18 @@ impl Running {
         if !args.walk_test || self.player.mode != PlayerMode::Walk {
             return;
         }
-        let t = since.elapsed().as_secs_f64();
-        self.steer_river_walk();
-        self.input = MoveInput {
-            forward: true,
-            boost: (t / WALK_TEST_SPRINT_SPAN_S).floor().rem_euclid(2.0) == 1.0,
-            up: t.rem_euclid(WALK_TEST_JUMP_EVERY_S) < WALK_TEST_JUMP_HOLD_S,
-            ..Default::default()
-        };
-    }
-
-    /// `--river-walk`: turns the view along the river, downstream along the bank, a little down
-    /// so the water stays in the frame. The river function is sampled every few frames.
-    fn steer_river_walk(&mut self) {
-        let (Some(walk), Some(scene)) = (&mut self.river_walk, &self.scene) else {
-            return;
-        };
-        let feet = self.player.feet.m.normalize_or_zero();
-        if self.river_walk_heading.is_none()
-            || self.frame_index.is_multiple_of(RIVER_WALK_STEER_FRAMES)
-        {
-            self.river_walk_heading = walk.steer(scene.sampler(), feet);
-        }
-        if let Some(heading) = self.river_walk_heading {
-            let pitch = RIVER_WALK_PITCH_DEG.to_radians();
-            self.camera.face(heading * pitch.cos() + feet * pitch.sin());
-        }
-    }
-
-    fn record_walk(&mut self, args: &EngineArgs) {
-        if !args.walk_test || !matches!(self.automation, Automation::Measuring { .. }) {
-            return;
-        }
-        let Some(scene) = &self.scene else {
-            return;
-        };
-        let feet = self.player.feet.m;
-        if self.frame_index.is_multiple_of(300) {
-            tracing::info!(
-                "walk test: feet {:.1} {:.1} {:.1}, speed {:.2} m/s, grounded {}, clearance {:.2} m",
-                feet.x,
-                feet.y,
-                feet.z,
-                self.player.speed_m_s(),
-                self.player.grounded,
-                scene.distance_m_at(feet) - player::BODY_RADIUS_M
+        let t_s = since.elapsed().as_secs_f64();
+        if let (Some(walk), Some(scene)) = (&mut self.river_walk, &self.scene) {
+            scripted::steer_river_walk(
+                walk,
+                &mut self.river_walk_heading,
+                scene.sampler(),
+                self.player.feet.m,
+                self.frame_index,
+                &mut self.camera,
             );
         }
-        let p = &mut self.peaks;
-        p.walk_start_m.get_or_insert(feet);
-        p.walk_frames += 1;
-        p.walk_grounded_frames += u32::from(self.player.grounded);
-        let penetration_m = player::BODY_RADIUS_M - scene.distance_m_at(feet);
-        p.walk_penetration_m_max = p.walk_penetration_m_max.max(penetration_m);
-    }
-
-    fn scripted_edit(&mut self, args: &EngineArgs) {
-        if !args.edit_test
-            || !matches!(self.automation, Automation::Measuring { .. })
-            || !self.frame_index.is_multiple_of(EDIT_TEST_INTERVAL_FRAMES)
-        {
-            return;
-        }
-        // Three digs deepen a crater, then one place builds a rock pile two radii to the right.
-        let (op, side) = if (self.frame_index / EDIT_TEST_INTERVAL_FRAMES).is_multiple_of(4) {
-            (BrushOp::Place(Material::ROCK), 2.0)
-        } else {
-            (BrushOp::Dig, 0.0)
-        };
-        let radius_voxels = args.start_brush_radius_voxels();
-        if let Some(scene) = &mut self.scene
-            && apply_brush_along_view(scene, &self.camera, op, radius_voxels, side) > 0
-        {
-            self.peaks.edits += 1;
-        }
+        self.input = scripted::scripted_walk(t_s);
     }
 
     fn budget_uses(&self, cpu_ms: f64) -> Vec<BudgetUse> {
@@ -1734,6 +1657,13 @@ impl Running {
         }
     }
 
+    /// The scene's river tiles, or an empty set before there is a scene.
+    fn rivers(&self) -> &RiverSet {
+        self.scene
+            .as_ref()
+            .map_or(&self.no_rivers, PlanetScene::rivers)
+    }
+
     fn overlay_data(&self, args: &EngineArgs) -> OverlayData {
         let info = self.renderer.info();
         let (w, h) = self.renderer.surface_size();
@@ -1749,8 +1679,7 @@ impl Running {
         } else {
             self.samples.max_cpu_ms()
         };
-        let no_rivers = RiverSet::default();
-        let rivers = self.scene.as_ref().map_or(&no_rivers, PlanetScene::rivers);
+        let rivers = self.rivers();
         OverlayData {
             frame_ms: self.samples.mean_frame_ms(),
             cpu_ms: self.samples.mean_cpu_ms(),
@@ -1869,108 +1798,83 @@ impl Running {
                     self.last_capture = Some(format!("failed: {e}"));
                 }
             }
-            if matches!(self.automation, Automation::Writing { .. }) {
-                self.automation = Automation::Done;
-            }
+            self.automation = self.automation.capture_written();
         }
 
         if !args.automated() {
             return None;
         }
-        match self.automation {
-            // An automated run without a world would wait out the settle timeout and then
-            // measure or capture an empty planet: fail at once instead.
-            Automation::WaitingForWorld if self.scene.is_none() && self.world_error.is_some() => {
-                tracing::error!("automated run aborted: the world failed to start");
-                Some(1)
+        let before = self.automation;
+        let now = Instant::now();
+        let readout = self.renderer.exposure_readout();
+        let scene = self.scene.as_ref();
+        let inputs = AutomationInputs {
+            started: self.started,
+            world_since: self.world_since,
+            has_world: scene.is_some(),
+            world_failed: self.world_error.is_some(),
+            settled: before == Automation::WaitingForWorld
+                && scene.is_some_and(PlanetScene::is_settled),
+            rivers_pending: scene.is_some_and(PlanetScene::rivers_pending),
+            exposure_settled: self.exposure.settled(readout),
+            bench_seconds: args.bench_seconds,
+            has_flight: self.flight.is_some(),
+            flight_done: self.flight.as_ref().is_some_and(Flight::done),
+            has_screenshot: args.screenshot.is_some(),
+        };
+        let (after, action) = before.advance(now, &inputs);
+        self.automation = after;
+        match (before, after) {
+            (Automation::WaitingForWorld, Automation::WarmingUp { .. }) => {
+                if inputs.settle_timed_out(now) {
+                    tracing::warn!("initial streaming did not settle; measuring anyway");
+                }
+                tracing::info!(
+                    "world settled after {:.1} s; warming up",
+                    (now - self.started).as_secs_f64()
+                );
             }
-            Automation::WaitingForWorld => {
-                let settled = self.scene.as_ref().is_some_and(PlanetScene::is_settled);
-                let rivers_pending = self.scene.as_ref().is_some_and(PlanetScene::rivers_pending);
-                // The corridors follow the world on the startup thread (over a minute under load),
-                // so the settle timeout counts once they are in.
-                let timed_out = match self.world_since {
-                    Some(since) if !rivers_pending => {
-                        since.elapsed().as_secs_f64() > SETTLE_TIMEOUT_S
+            (
+                Automation::WarmingUp { since },
+                Automation::Measuring { .. } | Automation::Capturing { .. },
+            ) => tracing::info!(
+                "{} after {:.1} s of warm up",
+                self.exposure.label(readout),
+                (now - since).as_secs_f64()
+            ),
+            _ => {}
+        }
+        match action {
+            AutomationAction::None => None,
+            AutomationAction::StartMeasuring => {
+                self.bench_samples.clear();
+                self.peaks = BenchPeaks::default();
+                if let Some(scene) = &mut self.scene {
+                    scene.reset_peaks();
+                }
+                None
+            }
+            AutomationAction::Report => {
+                self.report_bench(args);
+                None
+            }
+            AutomationAction::Capture => {
+                self.request_capture(args.screenshot.clone());
+                None
+            }
+            AutomationAction::Exit(code) => {
+                match before {
+                    Automation::WaitingForWorld => {
+                        tracing::error!("automated run aborted: the world failed to start");
                     }
-                    _ => self.started.elapsed().as_secs_f64() > STARTUP_TIMEOUT_S,
-                };
-                if settled || timed_out {
-                    if timed_out {
-                        tracing::warn!("initial streaming did not settle; measuring anyway");
-                    }
-                    tracing::info!(
-                        "world settled after {:.1} s; warming up",
-                        self.started.elapsed().as_secs_f64()
-                    );
-                    self.automation = Automation::WarmingUp {
-                        since: Instant::now(),
-                    };
-                }
-                None
-            }
-            Automation::WarmingUp { since } => {
-                // An automatic exposure (`--auto-exposure`) also waits for its adaptation.
-                let waited_s = since.elapsed().as_secs_f64();
-                let readout = self.renderer.exposure_readout();
-                let exposed = self.exposure.settled(readout)
-                    || waited_s >= WARMUP_S + exposure::SETTLE_TIMEOUT_S;
-                if waited_s >= WARMUP_S && exposed {
-                    tracing::info!(
-                        "{} after {waited_s:.1} s of warm up",
-                        self.exposure.label(readout)
-                    );
-                    self.automation = if args.bench_seconds.is_some() || self.flight.is_some() {
-                        self.bench_samples.clear();
-                        self.peaks = BenchPeaks::default();
-                        if let Some(scene) = &mut self.scene {
-                            scene.reset_peaks();
-                        }
-                        Automation::Measuring {
-                            since: Instant::now(),
-                        }
-                    } else {
-                        Automation::Capturing {
-                            since: Instant::now(),
-                        }
-                    };
-                }
-                None
-            }
-            Automation::Measuring { since } => {
-                let elapsed = since.elapsed().as_secs_f64();
-                let time_up = args.bench_seconds.is_some_and(|s| elapsed >= s);
-                let flight_done = self.flight.as_ref().is_some_and(Flight::done);
-                if time_up || flight_done {
-                    self.report_bench(args);
-                    self.automation = Automation::Capturing {
-                        since: Instant::now(),
-                    };
-                }
-                None
-            }
-            Automation::Capturing { since } => {
-                if let Some(path) = &args.screenshot {
-                    self.request_capture(Some(path.clone()));
-                    self.automation = Automation::Writing { since };
-                    None
-                } else {
-                    self.automation = Automation::Done;
-                    Some(0)
-                }
-            }
-            Automation::Writing { since } => {
-                if since.elapsed().as_secs_f64() > CAPTURE_TIMEOUT_S {
-                    tracing::error!(
+                    Automation::Writing { .. } => tracing::error!(
                         "no frame presented in {CAPTURE_TIMEOUT_S} s (window occluded, display \
                          asleep?); exiting without the screenshot"
-                    );
-                    self.automation = Automation::Done;
-                    return Some(1);
+                    ),
+                    _ => {}
                 }
-                None
+                Some(code)
             }
-            Automation::Done => Some(0),
         }
     }
 
@@ -2002,8 +1906,7 @@ impl Running {
 
     /// Everything the report of this run is built from, as it stands now.
     fn bench_inputs(&self, args: &EngineArgs, summary: Summary) -> BenchInputs {
-        let no_rivers = RiverSet::default();
-        let rivers = self.scene.as_ref().map_or(&no_rivers, PlanetScene::rivers);
+        let rivers = self.rivers();
         let (river_uploads, river_evictions) = rivers.churn();
         BenchInputs {
             args: args.clone(),

@@ -115,9 +115,9 @@ impl Scene<'_> {
         None
     }
 
-    /// The scripted edit test of `vx_game::app` (`--edit-test`): `events` brushes along a view ray,
-    /// each three digs centred on the hit followed by a rock pile pulled back half a radius and
-    /// shifted two radii to the right.
+    /// The scripted edit test of `vx_engine::harness::scripted` (`--edit-test`): `events` brushes
+    /// along a view ray, each three digs centred on the hit followed by a rock pile pulled back
+    /// half a radius and shifted two radii to the right.
     pub fn script_edits(
         &mut self,
         camera: DVec3,

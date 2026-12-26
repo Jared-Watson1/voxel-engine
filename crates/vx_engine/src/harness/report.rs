@@ -10,80 +10,9 @@ use vx_worldgen::AtlasReport;
 use crate::args::EngineArgs;
 use crate::control::geometry as nav;
 use crate::harness::bench_line::{BenchLine, fixed};
-use crate::harness::river_coverage::RiverCoverageTrack;
+use crate::harness::peaks::BenchPeaks;
 use crate::harness::stats::Summary;
 use crate::scene::world::{COVERAGE_RANGE_M, VIEW_COMMIT_RANGE_M, WorldStats};
-
-/// What the measured frames of a run add up to.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct BenchPeaks {
-    pub cpu_ms_max: f64,
-    pub triangles_max: u32,
-    pub visible_max: u32,
-    pub edits: u64,
-    /// Sums and maxima of the GPU pass times read back during the measurement.
-    pub gpu_samples: u32,
-    pub gpu_total_ms_sum: f64,
-    pub gpu_terrain_ms_sum: f64,
-    pub gpu_sky_ms_sum: f64,
-    pub gpu_river_depth_ms_sum: f64,
-    pub gpu_vegetation_cull_ms_sum: f64,
-    pub gpu_cull_ms_sum: f64,
-    pub gpu_shadow_ms_sum: f64,
-    pub gpu_ao_ms_sum: f64,
-    pub gpu_post_ms_sum: f64,
-    pub gpu_lighting_ms_sum: f64,
-    pub gpu_ambient_ms_sum: f64,
-    pub gpu_sky_and_post_ms_sum: f64,
-    pub gpu_total_ms_max: f64,
-    pub gpu_sky_ms_max: f64,
-    pub gpu_river_depth_ms_max: f64,
-    pub gpu_sky_and_post_ms_max: f64,
-    /// Frames over `LONG_FRAME_MS` during the measurement, and where the longest one went.
-    pub long_frames: u32,
-    pub long_frame_cpu_ms_sum: f64,
-    pub long_frame_acquire_ms_sum: f64,
-    /// GPU frames over the frame budget during the measurement, with the longest pass of each.
-    pub gpu_spikes: u32,
-    pub gpu_spike_logs: u32,
-    /// `--walk-test`: where the walk started, frames on and off the ground, and how far the
-    /// feet ever sank into the field.
-    pub walk_start_m: Option<DVec3>,
-    pub walk_frames: u32,
-    pub walk_grounded_frames: u32,
-    pub walk_penetration_m_max: f64,
-    /// The render scale summed over the measured frames, and how often dynamic resolution
-    /// changed it (M4.7).
-    pub render_scale_sum: f64,
-    pub render_scale_frames: u32,
-    pub render_scale_changes: u32,
-    /// River pixels per frame read back from the lighting pass (M4.8 W).
-    pub river_coverage: RiverCoverageTrack,
-    /// Streaming measures (M4.8 S): frames over `Budgets::FRAME_MS`, the queued jobs and uploads
-    /// summed over the measured frames with their peaks, the coverage share summed and its peak,
-    /// and the samples taken.
-    pub stream: StreamPeaks,
-}
-
-/// The streaming measures of a run (M4.8 S).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct StreamPeaks {
-    pub frames_over_target: u32,
-    pub samples: u32,
-    pub jobs_queued_sum: f64,
-    pub jobs_queued_max: usize,
-    pub uploads_queued_sum: f64,
-    pub uploads_queued_max: usize,
-    pub coarse_share_sum: f64,
-    pub coarse_share_max: f64,
-    pub coarse_leaves_max: usize,
-    pub speed_sum: f64,
-    /// Main thread milliseconds of the octree's update and of the whole world update, summed.
-    pub lod_ms_sum: f64,
-    pub world_ms_sum: f64,
-    pub fading_max: usize,
-    pub ghosts_max: usize,
-}
 
 /// The world's part of the report, absent while no world has started.
 pub struct WorldInputs {
