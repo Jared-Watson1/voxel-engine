@@ -414,11 +414,12 @@ impl Scene {
         light
     }
 
-    /// The fixed directions about a face, turned by a hash of the place. Texels of one cell share
+    /// The fixed directions about a face, turned by a hash of the place and by `turn`, 1 for all
+    /// the way round. Texels of one cell share
     /// the turn, so that the noise does not differ between small faces side by side.
-    pub(super) fn rays(&self, cell: usize, face: u8) -> impl Iterator<Item = Vec3> + '_ {
+    pub(super) fn rays(&self, cell: usize, face: u8, turn: f32) -> impl Iterator<Item = Vec3> + '_ {
         let (d, u, w) = axes(face);
-        let (sin, cos) = (hash(cell as u32 * 6 + u32::from(face)) * TAU).sin_cos();
+        let (sin, cos) = ((hash(cell as u32 * 6 + u32::from(face)) + turn) * TAU).sin_cos();
         let out = if looks_ahead(face) { 1.0 } else { -1.0 };
         self.directions.iter().map(move |s| {
             let mut ray = Vec3::ZERO;

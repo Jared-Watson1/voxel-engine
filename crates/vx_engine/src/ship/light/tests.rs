@@ -221,6 +221,73 @@ fn a_shut_door_between_two_rooms_keeps_the_lamp_out_of_the_doorway_too() {
     assert!(lit_behind > 0.05, "{lit_behind}");
 }
 
+/// The leaf stands in the doorway: its one face belongs to the room, its other to the open.
+#[test]
+fn a_door_leaf_sees_the_sky_on_its_outer_face_alone() {
+    let model = without_window(test_ship());
+    let leaf = 1 + model
+        .parts
+        .iter()
+        .position(|p| p.name == "door leaf")
+        .unwrap();
+    let out = model.doors[0].out;
+    let ship = baked(model);
+    let texels = ship.texels();
+    let mut seen = [0; 2];
+    for s in texels.iter().filter(|s| s.quad.grid as usize == leaf) {
+        let looks = super::normal_of(s.quad.face).as_dvec3().dot(out);
+        if looks < 0.0 {
+            assert_eq!(s.open, 0.0, "{}", s.at_m);
+            seen[0] += 1;
+        } else if looks > 0.0 {
+            assert!(s.open > 0.3, "{}: {}", s.at_m, s.open);
+            seen[1] += 1;
+        }
+    }
+    assert!(seen[0] > 10 && seen[1] > 10, "{seen:?}");
+}
+
+/// A plate in two colours by turns, so that each of its voxels is a face, across the room from
+/// the window: which rays find the window differs from cell to cell.
+#[test]
+fn the_daylight_on_a_part_of_many_faces_has_no_patches() {
+    let mut model = test_ship();
+    let paints = [120, 160]
+        .map(|grey| crate::ship::testship::solid([grey; 3]))
+        .to_vec();
+    let plate = filled(glam::UVec3::new(1, 12, 12), paints, |c| {
+        1 + ((c.y + c.z) % 2) as u8
+    });
+    let window = block_m(&WINDOW).centre_m;
+    let side = -window.x.signum();
+    let at_m = DVec3::new(side * 0.5, window.y - 0.75, window.z - 0.75);
+    model.parts.push(Part {
+        voxel_m: 0.125,
+        room: Some(FRONT),
+        solid: false,
+        ..back_room_part(plate, at_m)
+    });
+    let grid = model.parts.len();
+    let ship = baked(model);
+    let texels = ship.texels();
+    let towards = u8::from(side > 0.0);
+    let plate: Vec<_> = texels
+        .iter()
+        .filter(|s| s.quad.grid as usize == grid && s.quad.face == towards)
+        .collect();
+    assert!(plate.len() >= 144);
+    let mean = plate.iter().map(|s| s.open).sum::<f32>() / plate.len() as f32;
+    assert!(mean > 0.02, "{mean}");
+    for (i, a) in plate.iter().enumerate() {
+        for b in &plate[i + 1..] {
+            if a.at_m.distance(b.at_m) < 0.13 {
+                let step = (a.open - b.open).abs();
+                assert!(step < 0.015, "{} to {}: {step}", a.at_m, b.at_m);
+            }
+        }
+    }
+}
+
 /// The test ship with nothing that shines but these parts of 1/32 m in the back room.
 fn with_parts_alone(parts: Vec<Part>) -> Baked {
     let mut model = without_window(test_ship());
