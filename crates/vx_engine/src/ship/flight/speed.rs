@@ -314,3 +314,72 @@ fn what_a_course_costs_a_frame() {
         }
     }
 }
+
+/// What a press on the key of a course costs: the plan alone, with the heights of the way made
+/// anew and with those there are. A ship plans once more when it leaves.
+#[test]
+#[ignore = "a measurement, on the shipped world and a quiet machine"]
+fn what_a_plan_costs() {
+    for top_m_s in [None, Some(100.0), Some(60.0)] {
+        let hauler = move || {
+            let mut model = load(&assets().join("models/hauler")).unwrap();
+            if let (Some(top_m_s), Some(fast)) = (top_m_s, &mut model.physics.handling.fast) {
+                fast.top_m_s = top_m_s;
+            }
+            model
+        };
+        let mut rig = Rig::over(shipped_scene(), hauler, 3.0);
+        rig.until("asleep", |r| r.state().asleep);
+        let home = rig.state().pose;
+        let globe = rig.scene.as_ref().unwrap().terrain().globe();
+        let spin = globe.spin_rad_s;
+        let still_m = (globe.mu_m3_s2 / spin.length_squared()).cbrt();
+        let out = (home.position_m * DVec3::new(1.0, 0.0, 1.0)).normalize();
+        let east = spin.cross(out).normalize();
+        let berth = level_pose(out * still_m, east);
+        let to_berth = Course::Meet {
+            pose: berth,
+            from_m: DVec3::Y * 100.0,
+        };
+        let low = level_pose(out * (globe.radius_m + 48_000.0), east);
+        let r = low.position_m.length();
+        let round = east * (globe.mu_m3_s2 / r).sqrt() - spin.cross(low.position_m);
+        let to_orbit = Course::Orbit { height_m: 48_000.0 };
+        let to_home = Course::Land {
+            at_m: home.position_m,
+            ahead: home.dir_out(DVec3::NEG_Z),
+        };
+        println!("top speed {top_m_s:?}");
+        for (name, from, velocity, course) in [
+            ("ground to orbit", home, DVec3::ZERO, to_orbit),
+            ("ground to berth", home, DVec3::ZERO, to_berth),
+            ("orbit to berth", low, round, to_berth),
+            ("berth to valley", berth, DVec3::ZERO, to_home),
+        ] {
+            rig.launch(from, velocity);
+            let mut press = |clears: bool| {
+                if clears {
+                    (rig.scene.as_ref().unwrap().sampler()).clear_height_cache();
+                }
+                let begin = Instant::now();
+                let answer = rig.ships.set_course(rig.id, course);
+                let ms = begin.elapsed().as_secs_f64() * 1000.0;
+                rig.ships.end_course(rig.id);
+                (ms, answer)
+            };
+            let (first_ms, answer) = press(true);
+            let half = |clears: bool, press: &mut dyn FnMut(bool) -> f64| {
+                let mut ms: Vec<f64> = (0..21).map(|_| press(clears)).collect();
+                ms.sort_by(f64::total_cmp);
+                (ms[10], ms[20])
+            };
+            let mut timed = |clears: bool| press(clears).0;
+            let (anew, most) = half(true, &mut timed);
+            let (warm, _) = half(false, &mut timed);
+            println!(
+                "  {name}: first {first_ms:.3}, anew {anew:.3} (max {most:.3}), warm {warm:.3} ms, \
+                 {answer:?}"
+            );
+        }
+    }
+}

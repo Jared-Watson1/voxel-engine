@@ -88,7 +88,9 @@ pub enum FlightMode {
     Hover,
     /// In the air: holds height, heading and speed.
     Cruise,
-    /// High up, where the speed may rise far beyond the boost (D93).
+    /// High up, where the speed may rise far beyond the boost (D93). Without [`Controls::boost`] a
+    /// ship faster than the round orbit at its height slows down to that, also when it is taken from
+    /// a course.
     Fast,
     /// Falling freely round the planet, engines idle (D94).
     Orbit,

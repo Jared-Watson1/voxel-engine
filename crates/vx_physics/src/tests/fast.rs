@@ -958,3 +958,50 @@ fn an_orbit_that_stands_still_stays_level() {
     assert_eq!(now.mode, FlightMode::Orbit);
     assert!(tilt < 0.5);
 }
+
+/// What is left of a drift beside another ship is no way to go: the bow stays where it was until
+/// the pilot turns it.
+#[test]
+fn a_key_beside_the_main_ship_keeps_the_bow() {
+    let globe = Turning::GLOBE;
+    let radius = (globe.mu_m3_s2 / globe.spin_rad_s.length_squared()).cbrt();
+    let turn = Controls {
+        turn: 1.0,
+        ..keys(0.0, 0.0)
+    };
+    for (drift, waits_s) in [
+        (DVec3::ZERO, 60.0),
+        (DVec3::Z, 0.0),
+        (DVec3::Z, 60.0),
+        (DVec3::Y, 60.0),
+        (DVec3::new(0.0, -0.05, 0.05), 5.0),
+    ] {
+        for (name, press) in [
+            ("ahead", keys(1.0, 0.0)),
+            ("up", keys(0.0, 1.0)),
+            ("turn", turn),
+        ] {
+            let pose = Turning::at(DVec3::X, radius - globe.radius_m, DVec3::NEG_Z);
+            let mut ship = Flown::new("freighter", freighter(), pose, drift);
+            ship.until(waits_s.max(DT_S), Controls::default(), |_, _| false);
+            let bow = |ship: &Flown| {
+                let pose = ship.state().pose;
+                let up = pose.position_m.normalize();
+                let ahead = pose.dir_out(DVec3::NEG_Z);
+                (ahead - up * ahead.dot(up)).normalize()
+            };
+            let before = bow(&ship);
+            let starboard = before.cross(ship.state().pose.position_m.normalize());
+            let (mut port, mut aside) = (0.0_f64, 0.0_f64);
+            ship.until(5.0, press, |ship, _| {
+                let off = bow(ship);
+                let angle = off.dot(starboard).atan2(off.dot(before)).to_degrees();
+                (port, aside) = (port.min(angle), aside.max(angle));
+                false
+            });
+            println!("@ {name} {drift} after {waits_s} s: bow {port:.2} to {aside:.2} degrees");
+            assert!(port > -0.5 && (press.turn > 0.0 || aside < 0.5));
+            assert!(press.turn == 0.0 || aside > 1.0);
+        }
+    }
+}

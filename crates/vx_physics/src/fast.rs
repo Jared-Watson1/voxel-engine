@@ -5,6 +5,10 @@
 //! everything starts from the acceleration wished for: less what gravity and air give it is the
 //! thrust, and the ship turns to where its engines give that. [`Fast::steer_to`] is this part,
 //! which knows nothing of keys; [`Fast::fly`] reads the pilot.
+//!
+//! The speed holds when the keys are let go, but not above that of an orbit: high up a ship that is
+//! faster slows down to just under the speed of the orbit there, unless boost is held. So does one
+//! that the pilot takes from a course on its way, by some 2 km/s far up.
 
 use glam::{DMat3, DQuat, DVec2, DVec3};
 use rapier3d_f64::na::RealField;
@@ -590,21 +594,28 @@ impl Fast {
         self.held_m_s = 0.0;
     }
 
+    /// Keeps the motion there is for a pilot who takes the ship now. One that hardly moves over the
+    /// ground has no way of its own and goes where it `faces`.
+    fn goes_on(&mut self, place: &Place, faces: DVec3) {
+        let pace = place.level_m_s.length();
+        self.way = if pace > MAX_BACK_M_S {
+            place.level_m_s / pace
+        } else {
+            faces
+        };
+        self.held_m_s = place.level_m_s.dot(self.way);
+        self.held_radius_m = None;
+        self.turn_rad_s = 0.0;
+    }
+
     /// Flies as a course wishes, and keeps what a pilot goes on from who takes the ship.
     pub fn obey(&mut self, place: &Place, order: &Order) -> Wish {
         let senses = place.senses;
         self.round = Round::No;
         self.low = place.height_m < NO_DIVE_BELOW_M;
-        self.held_radius_m = None;
-        self.turn_rad_s = 0.0;
-        let pace = place.level_m_s.length();
-        self.way = if pace > MAX_BACK_M_S {
-            place.level_m_s / pace
-        } else {
-            (level(order.face, place.up).try_normalize())
-                .unwrap_or_else(|| heading(&senses.state.pose, place.up))
-        };
-        self.held_m_s = place.level_m_s.dot(self.way);
+        let faces = (level(order.face, place.up).try_normalize())
+            .unwrap_or_else(|| heading(&senses.state.pose, place.up));
+        self.goes_on(place, faces);
         let step = (self.accel_limit(place) / BUILD_UP_S) * senses.dt_s;
         self.accel_m_s2 += (order.accel_m_s2 - self.accel_m_s2).clamp_length_max(step);
         match order.pose {
@@ -879,11 +890,7 @@ impl Fast {
             self.accel_m_s2 = senses
                 .around
                 .gravity_m_s2(senses.weight.centre_out_m(), senses.state.velocity_m_s);
-            self.held_radius_m = None;
-            if let Some(way) = place.level_m_s.try_normalize() {
-                self.way = way;
-                self.held_m_s = place.level_m_s.length();
-            }
+            self.goes_on(place, heading(&senses.state.pose, up));
         }
         self.round = match self.round {
             Round::No if near => Round::Trims {
