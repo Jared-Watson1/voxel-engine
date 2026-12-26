@@ -12,6 +12,8 @@ const SLOPE_DEG: std::ops::Range<f64> = 6.0..11.0;
 const ROUGH_M: f64 = 0.35;
 /// Half of the ground that a place has to have.
 const HALF_M: f64 = 9.0;
+/// The steepest ground that counts as level.
+const FLAT_DEG: f64 = 5.0;
 const DEEP_M: f64 = 2.5;
 /// Rings of places around the start, this far apart, out to the last.
 const RING_M: f64 = 40.0;
@@ -25,6 +27,10 @@ pub enum Goal {
     Corner(u8),
     Slope,
     Water,
+    /// The start itself, from far away.
+    Home,
+    /// Level dry ground, the start if it is.
+    Flat,
 }
 
 /// A search that goes on from frame to frame.
@@ -63,6 +69,10 @@ impl Search {
         if let Goal::Corner(n) = goal {
             return Found::At(corner(home, n));
         }
+        let first = (self.ring, self.step) == (0, 0);
+        if goal == Goal::Home || (goal == Goal::Flat && first && is_flat(land, home)) {
+            return Found::At(home);
+        }
         for _ in 0..LOOKS_A_FRAME {
             let around = 6 * (self.ring + 1);
             if self.step >= around {
@@ -78,6 +88,7 @@ impl Search {
             self.step += 1;
             let good = match goal {
                 Goal::Slope => is_slope(land, place),
+                Goal::Flat => is_flat(land, place),
                 _ => is_water(land, place),
             };
             if good {
@@ -97,13 +108,24 @@ fn dry(land: &PlanetSampler, p: DVec3) -> bool {
 }
 
 fn is_slope(land: &PlanetSampler, p: DVec3) -> bool {
+    let (slope_deg, bump_m) = lie(land, p);
+    SLOPE_DEG.contains(&slope_deg) && bump_m < ROUGH_M && dry(land, p)
+}
+
+fn is_flat(land: &PlanetSampler, p: DVec3) -> bool {
+    let (slope_deg, bump_m) = lie(land, p);
+    slope_deg < FLAT_DEG && bump_m < ROUGH_M && dry(land, p)
+}
+
+/// The slope of the ground under a ship in degrees, and how far its middle is off it.
+fn lie(land: &PlanetSampler, p: DVec3) -> (f64, f64) {
     let middle = land.height_m(p);
     let [e, w, n, s] = SIDES.map(|(x, y)| land.height_m(moved(p, x * HALF_M, y * HALF_M)));
     let rise = ((e - w) / (2.0 * HALF_M)).hypot((n - s) / (2.0 * HALF_M));
     let bump = (0.5 * (e + w) - middle)
         .abs()
         .max((0.5 * (n + s) - middle).abs());
-    SLOPE_DEG.contains(&rise.atan().to_degrees()) && bump < ROUGH_M && dry(land, p)
+    (rise.atan().to_degrees(), bump)
 }
 
 fn is_water(land: &PlanetSampler, p: DVec3) -> bool {

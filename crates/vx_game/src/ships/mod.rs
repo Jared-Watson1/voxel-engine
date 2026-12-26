@@ -3,6 +3,7 @@
 
 pub mod cockpit_shell;
 pub mod instruments;
+pub mod path;
 #[cfg(test)]
 mod tests;
 

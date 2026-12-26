@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use glam::DVec3;
 use vx_core::Pose;
-use vx_physics::{Physics, ShipId};
+use vx_physics::{Physics, ShipId, Surroundings as _};
 
 use super::aboard::Deck;
 use super::around::{Around, Terrain};
@@ -112,7 +112,9 @@ impl Ships {
         let begin = Instant::now();
         {
             profiling::scope!("ships physics");
-            self.physics.step(dt_s, &Around::new(terrain, &waters));
+            let around = Around::new(terrain, &waters);
+            self.globe = around.globe();
+            self.physics.step(dt_s, &around);
         }
         self.spent.step_ms += ms_since(begin);
         for ship in &mut self.ships {

@@ -155,7 +155,9 @@ impl Rig {
 fn a_ship_waits_for_its_ground_and_then_stands_on_it() {
     let mut rig = Rig::new(0.5);
     let start = rig.state().pose;
+    assert_eq!(rig.ships.globe(), None);
     rig.steps(1);
+    assert!(rig.ships.globe().is_some());
     assert!(rig.state().waits_for_ground && !rig.ships.settled());
     assert_eq!(rig.state().pose, start);
     rig.until("asleep", |r| r.state().asleep);

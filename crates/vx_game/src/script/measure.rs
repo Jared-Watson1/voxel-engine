@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 
 use glam::DVec3;
-use vx_engine::ship::physics::{ShipId, ShipState};
+use vx_engine::ship::physics::{FlightMode, ShipId, ShipState};
 use vx_engine::{BenchLine, Ctx, fixed, geometry};
 
 use crate::pilot::{Seen, mode_name};
@@ -37,6 +37,16 @@ pub struct Results {
     pub walked_out: bool,
     pub seconds: f64,
     pub failed: Option<String>,
+    /// From the start of the trip to the last landing.
+    pub landed_off_m: f64,
+    pub frame_max_s: f64,
+    /// When the ship first left the ground, and when it was first in orbit.
+    lifted_s: Option<f64>,
+    orbit_s: Option<f64>,
+    orbit_height_m: f64,
+    /// In the tank at the start, and the least since.
+    fuel_kg: Option<f64>,
+    least_fuel_kg: f64,
     touchdowns: u32,
 }
 
@@ -46,6 +56,20 @@ impl Results {
         self.boarded |= ctx.view.aboard().is_some();
         self.speed_max_m_s = self.speed_max_m_s.max(seen.speed_m_s);
         self.height_max_m = self.height_max_m.max(seen.height_m);
+        if !seen.on_ground && !seen.afloat {
+            self.lifted_s.get_or_insert(self.seconds);
+        }
+        if seen.mode == FlightMode::Orbit && self.orbit_s.is_none() {
+            self.orbit_s = Some(self.seconds);
+            self.orbit_height_m = seen.height_m;
+        }
+        let full_kg = *self.fuel_kg.get_or_insert(seen.fuel_kg);
+        let least_kg = self.least_fuel_kg.min(seen.fuel_kg);
+        self.least_fuel_kg = if self.lifted_s.is_some() {
+            least_kg
+        } else {
+            full_kg
+        };
         if state.touchdowns > self.touchdowns {
             self.touchdowns = state.touchdowns;
             self.touchdown_max_m_s = self.touchdown_max_m_s.max(state.touchdown_m_s);
@@ -74,6 +98,37 @@ impl Results {
             .push("door_refused", yes(self.door_refused))
             .push("walked_out", yes(self.walked_out))
             .push("seconds", fixed(self.seconds, 1))
+            .push(
+                "failed",
+                format!("\"{}\"", self.failed.as_deref().unwrap_or("")),
+            );
+        line
+    }
+
+    /// The line of a trip to orbit.
+    pub fn trip_line(&self, stage: &str) -> BenchLine {
+        let mm = |m: f64| fixed(m * 1.0e3, 3);
+        let to_orbit_s = self.orbit_s.zip(self.lifted_s).map_or(0.0, |(o, l)| o - l);
+        let mut line = BenchLine::new("BENCH-TRIP");
+        line.push("stage", stage)
+            .push("seconds", fixed(self.seconds, 1))
+            .push("to_orbit_s", fixed(to_orbit_s, 1))
+            .push("orbit_height_km", fixed(self.orbit_height_m * 1.0e-3, 1))
+            .push("height_max_km", fixed(self.height_max_m * 1.0e-3, 1))
+            .push("speed_max_m_s", fixed(self.speed_max_m_s, 1))
+            .push(
+                "fuel_kg",
+                fixed(self.fuel_kg.unwrap_or(0.0) - self.least_fuel_kg, 0),
+            )
+            .push("aboard_drift_max_mm", mm(self.drift_max_m))
+            .push("eye_jump_max_mm", mm(self.eye_jump_max_m))
+            .push("floor_misses", self.floor_misses)
+            .push("door_refused", u8::from(self.door_refused))
+            .push("landed_off_m", fixed(self.landed_off_m, 0))
+            .push("touchdown_max_m_s", fixed(self.touchdown_max_m_s, 2))
+            .push("hard_landings", self.hard_landings)
+            .push("slope_deg", fixed(self.slope_deg, 1))
+            .push("frame_max_ms", fixed(self.frame_max_s * 1.0e3, 1))
             .push(
                 "failed",
                 format!("\"{}\"", self.failed.as_deref().unwrap_or("")),

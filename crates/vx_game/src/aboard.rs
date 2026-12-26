@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use glam::DVec3;
 use vx_core::{CancelToken, Priority, WorldPos};
 use vx_engine::ship::model::{Drive, ShipModel, SpotKind};
-use vx_engine::ship::physics::{Controls, FlightMode, ShipId, ShipState};
+use vx_engine::ship::physics::{Controls, FlightMode, Globe, ShipId, ShipState};
 use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, on_its_legs};
 use vx_engine::ship::{Aim, Ships, level_pose, room};
 use vx_engine::{Ctx, PlayerMode, STAGE_GAME, geometry};
@@ -16,7 +16,7 @@ use winit::keyboard::KeyCode;
 
 use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused, mode_name};
 use crate::ships::instruments::{self, Aux, HeatEase, Held, Readings, mean_thrust};
-use crate::ships::{drive, hauler_path, spot};
+use crate::ships::{drive, hauler_path, path, spot};
 
 /// How far from the start the hauler may stand.
 const REACH_M: f64 = 200.0;
@@ -272,30 +272,16 @@ impl Hauler {
         else {
             return;
         };
-        let up = geometry::radial_up(state.pose.position_m);
         if state.waits_for_ground {
             // Just placed: its height is still that of before.
             return;
         }
-        let seen = Seen {
+        let player = Player {
             aboard: ctx.view.aboard() == Some(id),
             seated: ctx.view.seat().is_some_and(|(ship, _)| ship == id),
-            mode: state.mode,
-            door: ctx.ships.door(id, 0),
-            height_m: state.height_m,
-            speed_m_s: state.velocity_m_s.length(),
-            on_ground: state.hull_on_ground || state.legs.iter().any(|leg| leg.on_ground),
-            afloat: state.afloat > 0.0,
-            legs_in: state.legs.iter().all(|leg| leg.out <= 0.0),
-            thrust: state
-                .thrusters
-                .iter()
-                .fold(0.0, |most, t| t.thrust.max(most)),
-            tilt_rad: state.pose.dir_out(DVec3::Y).angle_between(up),
-            fuel_kg: state.fuel_kg,
-            touchdowns: state.touchdowns,
-            touchdown_m_s: state.touchdown_m_s,
         };
+        let door = ctx.ships.door(id, 0);
+        let seen = see(state, model, ctx.ships.globe(), player, door);
         self.too_steep = state.too_steep;
         let hard_m_s = model.physics.handling.hard_landing_m_s;
         self.controls = self.pilot.update(&ctx.view.input, &seen, hard_m_s, dt_s);
@@ -355,15 +341,16 @@ impl Hauler {
         let up = geometry::radial_up(state.pose.position_m);
         let north = geometry::tangent_axes(up).1;
         let height_m = self.seen.map_or(0.0, |s| s.height_m);
+        let round = (ctx.ships.globe())
+            .and_then(|globe| path::round(&globe, centre_m(state), state.velocity_m_s));
         let aux = Aux {
             fuel_capacity_kg: model.physics.tank.capacity_kg,
             turret_out: self.pilot.turret(),
             door_open: ctx.ships.door(id, 0) > 0.0,
             heat: self.heat.value,
             thrust,
-            // The path round the planet comes with the fast law (D94).
-            orbit: None,
-            lowest_point_m: None,
+            orbit: round.and_then(|r| r.orbit),
+            lowest_point_m: round.map(|r| r.lowest_m),
         };
         let readings = Readings::from(
             state,
@@ -443,6 +430,48 @@ impl Hauler {
         {
             self.switch_lamps(ctx, ship);
         }
+    }
+}
+
+/// Where the player is, as far as the ship cares.
+#[derive(Debug, Clone, Copy)]
+pub struct Player {
+    pub aboard: bool,
+    pub seated: bool,
+}
+
+/// The centre of mass, which the ship's velocity belongs to.
+fn centre_m(state: &ShipState) -> DVec3 {
+    state.pose.point_out(state.centre_of_mass_m)
+}
+
+/// What the pilot's rules see of a ship.
+pub fn see(
+    state: &ShipState,
+    model: &ShipModel,
+    globe: Option<Globe>,
+    player: Player,
+    door: f64,
+) -> Seen {
+    let up = geometry::radial_up(state.pose.position_m);
+    let thrusts = state.thrusters.iter().map(|t| t.thrust);
+    Seen {
+        aboard: player.aboard,
+        seated: player.seated,
+        mode: state.mode,
+        door,
+        height_m: state.height_m,
+        speed_m_s: state.velocity_m_s.length(),
+        on_ground: state.hull_on_ground || state.legs.iter().any(|leg| leg.on_ground),
+        afloat: state.afloat > 0.0,
+        legs_in: state.legs.iter().all(|leg| leg.out <= 0.0),
+        thrust: thrusts.fold(0.0, f64::max),
+        tilt_rad: state.pose.dir_out(DVec3::Y).angle_between(up),
+        fuel_kg: state.fuel_kg,
+        reserve: model.physics.tank.reserve_thrust > 0.0,
+        orbit_here: globe.is_some_and(|globe| path::is_free(&globe, centre_m(state))),
+        touchdowns: state.touchdowns,
+        touchdown_m_s: state.touchdown_m_s,
     }
 }
 
