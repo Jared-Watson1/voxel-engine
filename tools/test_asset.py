@@ -45,14 +45,14 @@ class AssetTest(unittest.TestCase):
     def new(self, name="box", make="BOX.build()", *more):
         return self.run_asset("new", name, "--files", "box.js", "--make", make, *more)
 
-    def draw(self, text, make="MINE()"):
+    def draw(self, text, make="MINE()", **more):
         """What the export of a drawing of these lines gives, or its error."""
         (self.drawings / "mine.js").write_text(text)
-        return self.export({"files": ["box.js", "mine.js"], "make": make})
+        return self.export({"files": ["box.js", "mine.js"], "make": make, **more})
 
     def export(self, recipe):
         try:
-            return asset.export(json.dumps(recipe), self.drawings)
+            return asset.export(json.dumps(recipe), self.drawings, self.root)
         except asset.Failed as e:
             return str(e)
 
@@ -108,7 +108,7 @@ class AssetTest(unittest.TestCase):
         self.assertTrue(art.exists())
 
     def test_errors_say_where_and_what_to_do(self):
-        for text, words in (
+        for text, words, *more in (
             ("const MINE = () => ELSEWHERE.x();", ["mine.js, line 1", "No file in"]),
             ("\nconst MINE = () => null.x;", ["mine.js, line 2"]),
             ("const MINE = () => 5;", ["It gave 5"]),
@@ -118,10 +118,19 @@ class AssetTest(unittest.TestCase):
              "g.a[i] = g.id('#' + (i * 7 + 4096).toString(16).padStart(6, '0')); return g; }", ["300 colours", "255"]),
             ("const MINE = () => ({ ...BOX.build(), props: [{ g: THINGS.crate(), name: 'lid', at: [0, NaN, 0] }] });",
              ['Part "lid"', "three numbers"]),
-            ("const MINE = () => ({ ...BOX.build(), inner: new Uint8Array(3) });", ['"inner"', "one entry per cell"]),
+            ("const MINE = () => ({ ...BOX.build(), inner: new Uint8Array(3) });", ['"inner"', "one per cell"]),
             ("const MINE = () => ({ ...BOX.build(), lamps: [{ p: [0, 0, 0] }] });", ["lamps[0]"]),
+            ("const MINE = () => ({ ...BOX.build(), out: { g: new Grid(1, 1, 1), lamps: [{ r: 1 }] } });", ["out.lamps[0]"]),
+            ("const MINE = () => [{ g: THINGS.crate(), name: 'near' }, { g: THINGS.crate(), name: 'far', at: [700, 700, 700] }, "
+             "{ g: THINGS.crate(), name: 'beside', at: [2, 0, 0] }];", ['Part "far" lies too far', "(700, 700, 700)", '"at"']),
+            ("const MINE = () => ({ ...BOX.build(), props: [{ g: THINGS.crate(), name: 'lost', at: [3000, 3000, 3000] }] });",
+             ['Part "lost" lies too far']),
+            ("const MINE = () => [0, 700, 1400].map(v => ({ g: THINGS.crate(), at: [v, v, v] }));", ["too large", "Split it"]),
+            ("const MINE = () => { const g = new Grid(1, 1, 1); g.a[0] = g.id('#112233', { g: 1, al: 'x' }); return g; };",
+             ["The part", "al: x", "0 (clear) to 255"]),
+            ("const MINE = () => ({ g: THINGS.crate(), s: 1e-5 });", ['Part "crate"', "0.002 to 4 m"]),
         ):
-            got = self.draw(text)
+            got = self.draw(text, **(more[0] if more else {}))
             for word in words:
                 self.assertIn(word, got, text)
         (self.drawings / "later.js").write_text("const ELSEWHERE = 1;")
@@ -136,6 +145,53 @@ class AssetTest(unittest.TestCase):
                         "const MINE = () => THINGS.crate();")
         self.assertEqual([p["name"] for p in got["parts"]], ["crate"])
 
+    def test_room_numbers_and_plain_arrays_mark_rooms(self):
+        self.draw("const MINE = f => { const b = BOX.build(); return { ...b, inner: f(b.inner) }; };")
+        arts = []
+        for i, f in enumerate(("v => v", "v => v.map((c, i) => c * (1 + i % 2))", "v => Array.from(v)")):
+            out = self.root / f"{i}.vxm"
+            recipe = json.dumps({"files": ["box.js", "mine.js"], "make": f"MINE({f})"})
+            asset.export(recipe, self.drawings, self.root, out)
+            # Past the hash of the recipe, which differs.
+            arts.append(out.read_bytes()[len(asset.MAGIC) + 33:])
+        self.assertEqual(arts[0], arts[1])
+        self.assertEqual(arts[0], arts[2])
+
+    def test_names_that_look_numbered_do_not_clash(self):
+        text = "const MINE = () => ['panel', 'panel', 'panel 2', 'panel'].map(name => ({ g: THINGS.crate(), name }));"
+        self.assertEqual([p["name"] for p in self.draw(text)["parts"]], ["panel", "panel 2", "panel 2 2", "panel 3"])
+        clash = self.export({"files": ["box.js"], "make": "BOX.build()",
+                             "take": [{"name": "crate", "cells": [-4, 0, 1, -4, 1, 1]}]})
+        self.assertIn('"take": there is a part "crate" already', clash)
+
+    def test_a_key_that_does_nothing_is_told(self):
+        notes = self.draw("const MINE = () => [{ g: THINGS.crate(), ry: 90, colour: 'red' }];")["notes"]
+        self.assertIn('Part "crate": "ry" is not known', notes[0])
+        self.assertIn("KIT.turn", notes[0])
+        self.assertIn('"colour" is not known', notes[1])
+        self.assertNotIn("KIT.turn", notes[1])
+
+    def test_page_code_that_fails_later_does_no_harm(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            got = self.draw("Promise.reject(new Error('no picture')); const MINE = () => THINGS.crate();")
+        self.assertEqual(len(got["parts"]), 1)
+        self.assertIn("no picture", out.getvalue())
+        self.assertNotIn("asset_export.js", out.getvalue())
+
+    def test_a_broken_recipe_never_ends_in_a_traceback(self):
+        self.new()
+        recipe = self.models / "box/recipe.json"
+        for data in (b'{"files": null, "make": "1"}', b'{"files": ["box.js", 5], "make": "1"}', b'{"files": ["b\xc3', b"[]"):
+            recipe.write_bytes(data)
+            code, said = self.run_asset("list")
+            self.assertEqual(code, 0)
+            self.assertIn("recipe.json", said)
+            self.assertEqual(self.run_asset("build", "box")[0], 1)
+            with mock.patch.object(time, "sleep", side_effect=[None, None, KeyboardInterrupt]), \
+                    mock.patch.object(asset, "VIEWER", self.root / "none"):
+                self.assertEqual(self.run_asset("show", "box", "--watch")[0], 130)
+
     def test_random_drawings_say_so_and_stay_the_same(self):
         text = "const MINE = () => { const g = THINGS.crate(); g.a[Math.floor(Math.random() * 64)] = 0; return g; };"
         self.assertIn("Math.random", self.draw(text)["notes"][0])
@@ -143,7 +199,7 @@ class AssetTest(unittest.TestCase):
         recipe = json.dumps({"files": ["box.js", "mine.js"], "make": "MINE()"})
         arts = []
         for i in range(2):
-            asset.export(recipe, self.drawings, self.root / f"{i}.vxm")
+            asset.export(recipe, self.drawings, self.root, self.root / f"{i}.vxm")
             arts.append((self.root / f"{i}.vxm").read_bytes())
         self.assertEqual(*arts)
 
@@ -162,6 +218,21 @@ class AssetTest(unittest.TestCase):
                            ({"take": [{"name": "x", "cells": [0, 0, 5, 1, 1, 6]}]}, "empty there"),
                            ({"take": [{"name": "x", "state": "up", "part": "door"}]}, 'no state "up"')):
             self.assertIn(word, self.export({**base, **more}))
+
+    def test_a_file_beside_the_recipe_counts_as_a_drawing(self):
+        self.new()
+        folder = self.models / "box"
+        (folder / "plain.js").write_text("const PLAIN = { lid() { const g = new Grid(1, 1, 1); g.a[0] = g.id('#010203'); return g; } };")
+        recipe = json.loads((folder / "recipe.json").read_text())
+        recipe |= {"files": ["box.js", "./plain.js"], "replace": {"crate": "PLAIN.lid()"}}
+        (folder / "recipe.json").write_text(json.dumps(recipe))
+        self.assertEqual(self.run_asset("build", "box")[0], 0)
+        self.assertIn("up to date", self.run_asset("list")[1])
+        (folder / "plain.js").write_text("const PLAIN = {\n lid: () => null.x };")
+        self.assertIn("drawing changed", self.run_asset("list")[1])
+        self.assertIn("plain.js, line 2", self.run_asset("build", "box")[1])
+        (folder / "plain.js").unlink()
+        self.assertIn("./plain.js is not beside the recipe", self.run_asset("build", "box")[1])
 
     def test_calm_joins_colours_that_are_close(self):
         text = ("const MINE = () => { const g = new Grid(2, 1, 1); g.a[0] = g.id('#808080'); "

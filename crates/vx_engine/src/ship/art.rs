@@ -1,6 +1,7 @@
 //! The voxels of an asset as `tools/asset` writes them from a drawing (D83): `art.vxm`. The writer
 //! is `tools/asset_export.js`, and both name the format's version.
 
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 use glam::{DVec3, UVec3};
@@ -10,8 +11,12 @@ use super::model::{Paint, PaintKind, PartGrid};
 
 const MAGIC: &[u8] = b"VXMODEL\n";
 const VERSION: u64 = 1;
-/// Cells of all grids together, so that a broken size cannot ask for all memory.
+/// Cells of all grids together, a shared one counted for each part that has it, so that a broken
+/// file cannot ask for all memory.
 const MAX_CELLS: u64 = 256_000_000;
+/// Edges of a hull cell and of a part's voxel that make sense, in metres.
+const CELL_M: RangeInclusive<f64> = 0.02..=1.0;
+const VOXEL_M: RangeInclusive<f64> = 0.002..=4.0;
 /// Roughness of a drawn colour; a drawing has none.
 const ROUGHNESS: f32 = 0.7;
 
@@ -88,6 +93,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Art, String> {
     // The hash of the drawing, for tools/asset alone.
     r.take(32)?;
     let voxel_m = r.positive()?;
+    if !CELL_M.contains(&voxel_m) {
+        return Err(BROKEN.into());
+    }
     let origin = r.point()?;
     let hull = r.grid()?;
     let size = hull.size;
@@ -102,12 +110,18 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Art, String> {
         let (name, group) = (r.text()?, r.text()?);
         let index = r.uint()? as usize;
         let solid = r.uint()? != 0;
+        let grid = grids.get(index).ok_or(BROKEN)?;
+        let voxel = r.positive()?;
+        if !VOXEL_M.contains(&(voxel * voxel_m)) {
+            return Err(BROKEN.into());
+        }
+        r.count(grid.cells.len() as u64)?;
         parts.push(ArtPart {
             name,
             group,
-            grid: grids.get(index).ok_or(BROKEN)?.clone(),
+            grid: grid.clone(),
             solid,
-            voxel: r.positive()?,
+            voxel,
             at: r.point()?,
         });
     }
@@ -233,6 +247,15 @@ impl<'a> Reader<'a> {
         })
     }
 
+    /// Counts the cells of one more grid, before there is memory for them.
+    fn count(&mut self, cells: u64) -> Result<(), String> {
+        self.cells = self.cells.saturating_add(cells);
+        if cells == 0 || self.cells > MAX_CELLS {
+            return Err(BROKEN.into());
+        }
+        Ok(())
+    }
+
     /// Codes of `n * 4 + kind`: 0 a run of the byte that follows, 1 as the row before, 2 as the
     /// layer before, 3 bytes as they are. No cell is over `max`.
     fn cells(&mut self, size: UVec3, max: usize) -> Result<Vec<u8>, String> {
@@ -241,10 +264,7 @@ impl<'a> Reader<'a> {
             .checked_mul(u64::from(size.y))
             .and_then(|c| c.checked_mul(u64::from(size.z)))
             .ok_or(BROKEN)?;
-        self.cells = self.cells.saturating_add(count);
-        if count == 0 || self.cells > MAX_CELLS {
-            return Err(BROKEN.into());
-        }
+        self.count(count)?;
         let count = count as usize;
         let layer = row as usize * size.y as usize;
         let mut cells = Vec::new();

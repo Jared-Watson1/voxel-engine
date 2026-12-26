@@ -138,6 +138,61 @@ fn a_foreign_or_newer_file_says_so() {
     assert!(missing.contains("/no/such/art.vxm"), "{missing}");
 }
 
+/// The box's art with its hull cell of another size.
+#[test]
+fn a_cell_size_that_makes_no_sense_is_refused() {
+    let mut bytes = std::fs::read(path()).unwrap();
+    let at = MAGIC.len() + 1 + 32;
+    for (size, good) in [
+        (0.125, true),
+        (1.9e-6, false),
+        (1e9, false),
+        (f64::NAN, false),
+    ] {
+        bytes[at..at + 8].copy_from_slice(&f64::to_le_bytes(size));
+        assert_eq!(decode(&bytes).is_ok(), good, "{size}");
+    }
+}
+
+/// A grid is stored once for all parts that have it, and still counts for each.
+#[test]
+fn many_parts_of_one_large_grid_are_refused_before_they_take_memory() {
+    let mut b = MAGIC.to_vec();
+    b.push(1);
+    b.extend([0; 32]);
+    for v in [0.125f64, 0.0, 0.0, 0.0] {
+        b.extend(v.to_le_bytes());
+    }
+    let run = |b: &mut Vec<u8>, n: u64, value: u8| {
+        let mut code = n * 4;
+        while code > 127 {
+            b.push(code as u8 | 128);
+            code >>= 7;
+        }
+        b.extend([code as u8, value]);
+    };
+    // One hull cell without paints, its two masks, and an empty grid of 128 cubed.
+    b.extend([1, 1, 1, 0]);
+    (0..3).for_each(|_| run(&mut b, 1, 0));
+    b.push(1);
+    b.extend([128, 1, 128, 1, 128, 1, 0]);
+    run(&mut b, 128 * 128 * 128, 0);
+    let parts = |count: u8| {
+        let mut b = b.clone();
+        b.push(count);
+        for _ in 0..count {
+            b.extend([0, 0, 0, 0]);
+            for v in [1.0f64, 0.0, 0.0, 0.0] {
+                b.extend(v.to_le_bytes());
+            }
+        }
+        b.extend([0, 0, 0]);
+        decode(&b)
+    };
+    assert_eq!(parts(3).unwrap().parts.len(), 3);
+    assert_eq!(parts(127).unwrap_err(), BROKEN);
+}
+
 #[test]
 fn a_damaged_file_never_panics() {
     let bytes = std::fs::read(path()).unwrap();
