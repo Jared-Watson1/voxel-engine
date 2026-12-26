@@ -80,7 +80,7 @@ const MEANS_SHARE: [f64; 2] = [0.85, 0.5];
 const BRAKE_DELAY_S: f64 = 2.0;
 /// Share of the acceleration that a climb over the ground ahead gets while the ship brakes.
 const CLIMB_FIRST: f64 = 0.7;
-/// A ship that sinks looks ahead again this long before it is as low as the highest ground.
+/// A ship that sinks looks ahead this long before it is within its room over the highest ground.
 const STAYS_S: f64 = 20.0;
 
 /// A thrust weaker than this does not turn the ship, which then lies level.
@@ -615,8 +615,9 @@ impl Fast {
         along_m_s: f64,
         sink_m_s: f64,
     ) -> Asks {
+        // No ground reaches a ship that stays this far above all of it.
         let over_all_m = place.radius_m - globe.radius_m - globe.clear_m;
-        if over_all_m > ROOM_M {
+        if over_all_m + STAYS_S * place.climb_m_s.min(0.0) > ROOM_M {
             return NOTHING_ASKED;
         }
         let sinks = axis(controls.up) < 0.0;
@@ -639,10 +640,7 @@ impl Fast {
             hold_off_m: HOLD_OFF_M,
             bend_per_m: bend_per_m(place.senses, view),
         };
-        // No ground reaches a ship that stays above all of it.
-        let looks = over_all_m + STAYS_S * place.climb_m_s.min(0.0) < 0.0
-            || (sinks && over_all_m < LANDING_ROOM_M);
-        (self.lookout).over(place.senses, view, &course, means, looks)
+        (self.lookout).over(place.senses, view, &course, means)
     }
 
     /// Shares the acceleration out between the speed along the ground and the climb.

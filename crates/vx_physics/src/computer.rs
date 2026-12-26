@@ -81,6 +81,8 @@ const SPEED_PER_M: f64 = 2.5;
 const LANDING_SPEED_PER_M: f64 = 1.0;
 /// Share of its level acceleration that a ship out of fast flight counts on to slow down in time.
 const SLOWS_SHARE: f64 = 0.7;
+/// A ship within this of the speed that the keys allow has come out of fast flight.
+const ARRIVED: f64 = 1.02;
 /// Engines that start this low over the ground let the ship stand.
 const STANDS_BELOW_M: f64 = 0.3;
 /// A level key asks the lookout for at least this share of the hover speed.
@@ -175,7 +177,7 @@ pub(crate) struct Flight {
     /// The axis up as the computer takes it.
     pub up: f64,
     pub lookout: Lookout,
-    /// Came out of fast flight and still goes faster than this law cruises.
+    /// Came out of fast flight and still goes faster than this law lets it.
     arrives: bool,
     pub underside: Underside,
 }
@@ -431,6 +433,8 @@ impl Flight {
         let ahead = self.lookout.ahead(senses, view, &course, &climbs);
 
         let hold = settling || lifting;
+        let within = most_ahead(controls, handling, view.height_m).max(handling.cruise_m_s);
+        self.arrives &= view.pace.length() > ARRIVED * within;
         self.steer_climb(senses, view, &ahead, agility.spare_m_s2, settling, lifting);
         let turn_accel = self.steer_turn(senses, view, &agility, ahead.turn_rad_s);
         let jerk = self.steer_pace(controls, senses, view, &ahead, &agility, hold);
@@ -544,7 +548,6 @@ impl Flight {
             self.rise_m = None;
         }
         // The speed goes before the height does.
-        self.arrives &= view.pace.length() > handling.cruise_m_s;
         if self.arrives {
             let slows_s = view.pace.length() / (SLOWS_SHARE * handling.accel_m_s2);
             goal = goal.max(-view.clear_m / slows_s);
@@ -611,14 +614,7 @@ impl Flight {
         let dt_s = senses.dt_s;
         let handling = &senses.desc.handling;
         let wish = DVec2::new(axis(controls.starboard), axis(controls.ahead));
-        // From hovering to cruising limits over a band of height around the change of mode.
-        let below = handling.hover_below_m;
-        let high = smooth((view.height_m - 0.75 * below) / (0.5 * below));
-        let most = if controls.boost {
-            2.0 * handling.hover_m_s * (1.0 - high) + handling.boost_m_s * high
-        } else {
-            handling.hover_m_s * (1.0 - high) + handling.cruise_m_s * high
-        };
+        let most = most_ahead(controls, handling, view.height_m);
         let back = 0.5 * handling.hover_m_s;
         let mut goal = DVec2::new(wish.x * 0.4 * handling.hover_m_s, 0.0);
         if self.mode == FlightMode::Cruise {
@@ -703,6 +699,18 @@ impl Flight {
         let spin = view.up * self.turn_rad_s + mast.cross(out(self.lean_rate)) / size;
         let ahead = view.up * turn_accel + mast.cross(out(lean_accel)) / size;
         turn_to(senses, agility, wanted, spin, ahead)
+    }
+}
+
+/// Greatest speed that the key ahead gives at a height: from the limit of a hover to that of a
+/// cruise over a band of height around the change of mode.
+fn most_ahead(controls: &Controls, handling: &Handling, height_m: f64) -> f64 {
+    let below = handling.hover_below_m;
+    let high = smooth((height_m - 0.75 * below) / (0.5 * below));
+    if controls.boost {
+        2.0 * handling.hover_m_s * (1.0 - high) + handling.boost_m_s * high
+    } else {
+        handling.hover_m_s * (1.0 - high) + handling.cruise_m_s * high
     }
 }
 

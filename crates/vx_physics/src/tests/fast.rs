@@ -728,6 +728,8 @@ struct Crossing {
     speed: f64,
     slowest: f64,
     changes: u32,
+    /// How often a climb turned into a sink or back.
+    reversals: u32,
     /// Metres past the foot, and whether the ship came over.
     past: f64,
     over: bool,
@@ -758,10 +760,11 @@ fn crosses(
         speed: 0.0,
         slowest: f64::INFINITY,
         changes: 0,
+        reversals: 0,
         past: 0.0,
         over: false,
     };
-    let mut mode = None;
+    let (mut mode, mut climbs) = (None, None);
     while ship.t < 200.0 && !found.over && found.clear > 0.0 {
         let now = ship.step(controls);
         let clear = clearance_m(&ship);
@@ -772,6 +775,11 @@ fn crosses(
         let fast = now.mode == FlightMode::Fast;
         found.changes += u32::from(mode.is_some_and(|m| m != fast));
         mode = Some(fast);
+        if now.climb.abs() > 5.0 {
+            let up = now.climb > 0.0;
+            found.reversals += u32::from(climbs.is_some_and(|c| c != up));
+            climbs = Some(up);
+        }
         let at = ship.state().pose.position_m.normalize();
         let along = RealField::atan2(at.dot(bow), at.dot(up.normalize()));
         found.past = along * Turning::GLOBE.radius_m - from_m;
@@ -802,6 +810,23 @@ fn cross_all(
     assert_eq!(bad, 0);
 }
 
+/// Boost held out of fast flight allows a speed at which the ship sinks like any other.
+#[test]
+fn a_fast_arrival_still_sinks_with_boost_held() {
+    let (up, ahead) = valley();
+    let pose = Turning::at(up, 1500.0, ahead);
+    let bow = pose.dir_out(DVec3::NEG_Z);
+    let mut ship = Flown::new("freighter", freighter(), pose, bow * 250.0);
+    let boost = Controls {
+        boost: true,
+        ..keys(1.0, -1.0)
+    };
+    let low = ship.until(120.0, boost, |_, now| now.height < 250.0);
+    let end = ship.until(30.0, boost, |_, now| now.height < 100.0);
+    println!("250 to 100 m in {:.1} s", end.t - low.t);
+    assert!(end.height < 100.0 && end.t - low.t < 15.0);
+}
+
 #[test]
 fn a_range_ahead_is_flown_over() {
     let ahead = keys(1.0, 0.0);
@@ -812,10 +837,14 @@ fn a_range_ahead_is_flown_over() {
             (1300.0, 8000.0),
             (1500.0, 8000.0),
             (2500.0, 9000.0),
+            (3050.0, 9000.0),
             (6000.0, 15_000.0),
         ],
         &[("ahead", ahead), ("turning", turns)],
-        |c| c.clear > 20.0 && c.changes <= 1,
+        |c| {
+            let steady = c.changes <= 1 && c.reversals <= 1;
+            c.over && c.clear > 20.0 && c.slowest > 20.0 && steady
+        },
     );
 }
 
@@ -824,11 +853,14 @@ fn a_range_ahead_is_flown_over() {
 fn a_ship_sinks_gently_onto_a_range() {
     cross_all(
         ships(),
-        &[(4000.0, 15_000.0)],
+        &[(4000.0, 15_000.0), (7000.0, 10_000.0), (10_000.0, 20_000.0)],
         &[
             ("ahead and down", keys(1.0, -1.0)),
             ("down", keys(0.0, -1.0)),
         ],
-        |c| c.clear > 5.0 || c.speed < 4.0,
+        |c| {
+            let lands = c.clear <= 5.0 && c.speed < 4.0;
+            c.reversals <= 2 && (lands || c.over && c.clear > 5.0)
+        },
     );
 }

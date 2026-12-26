@@ -624,22 +624,13 @@ impl Lookout {
     }
 
     /// The climb and the speed that clear what is on the one way of `course`, by the `means` of
-    /// the fast law. Measures one more point of it if it `looks`.
-    pub fn over(
-        &mut self,
-        senses: &Senses,
-        view: &View,
-        course: &Course,
-        means: Means,
-        looks: bool,
-    ) -> Asks {
+    /// the fast law. Measures one more point of it.
+    pub fn over(&mut self, senses: &Senses, view: &View, course: &Course, means: Means) -> Asks {
         let Some(flown) = Flown::new(senses, view, course, |_| means) else {
             return NOTHING_ASKED;
         };
         let turn = course.turn_rad_s;
-        if looks {
-            self.look(senses, &flown, course.delay_s, (turn, turn));
-        }
+        self.look(senses, &flown, course.delay_s, (turn, turn));
         flown.ask(&self.looks, Way::new(turn, flown.speed))
     }
 
