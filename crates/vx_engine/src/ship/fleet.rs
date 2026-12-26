@@ -58,6 +58,8 @@ pub(super) struct Ship {
     /// The controls it fell asleep with, once its ground was dropped. It stays as it is until
     /// something wakes it, so that the ground's return moves nothing.
     pub(super) parked: Option<Controls>,
+    /// Something happened to a parked ship that wakes it as soon as its ground is there.
+    pub(super) disturbed: bool,
     /// Radius of the water's surface where the ship last asked for it, and the place.
     pub(super) water: Option<(DVec3, Option<f64>)>,
     /// The world was replaced since the last step.
@@ -238,6 +240,7 @@ impl Ships {
             id,
             flown: None,
             parked: None,
+            disturbed: false,
             water: None,
             moved_worlds: false,
             before: pose,

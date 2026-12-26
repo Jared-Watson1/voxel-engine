@@ -86,15 +86,17 @@ impl Ships {
             if !covered && place.asleep {
                 ship.parked.get_or_insert(ship.controls);
             }
-            let disturbed = || {
-                ship.parked != Some(ship.controls)
+            // Remembered until the ground is there: a dig may come before it.
+            ship.disturbed |= ship.parked.is_some_and(|parked| {
+                parked != ship.controls
                     || edited.iter().any(|key| place.touches(*key, terrain))
                     || places.iter().enumerate().any(|(k, other)| {
                         k != i && other.is_some_and(|other| other.may_reach(&place))
                     })
-            };
-            if covered && ship.parked.is_some() && disturbed() {
+            });
+            if covered && ship.disturbed {
                 ship.parked = None;
+                ship.disturbed = false;
             }
             self.physics.hold(flown, !covered || ship.parked.is_some());
             if let Some(controls) = self.physics.controls_mut(flown) {

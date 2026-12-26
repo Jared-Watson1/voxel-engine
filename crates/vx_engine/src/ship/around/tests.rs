@@ -1,5 +1,8 @@
+use vx_worldgen::{AtlasProgress, PlanetAtlas};
+
 use super::*;
 use crate::scene::tests::scene;
+use crate::scene::world::STAGE_NAMES;
 
 #[test]
 fn gravity_and_air_thin_out_upwards() {
@@ -24,7 +27,7 @@ fn gravity_and_air_thin_out_upwards() {
 }
 
 #[test]
-fn the_sea_is_under_a_ship_and_a_river_only_near_its_banks() {
+fn the_sea_is_under_a_ship() {
     let scene = scene();
     let terrain = scene.terrain();
     let r = terrain.planet.radius_m();
@@ -43,19 +46,52 @@ fn the_sea_is_under_a_ship_and_a_river_only_near_its_banks() {
     let level = terrain.sampler.water_level_m(sea).expect("a level");
     assert!((at(level + 3.0) - 3.0).abs() < 1.0e-6);
     assert!((at(level - 2.0) + 2.0).abs() < 1.0e-6);
-    let mut rivers = 0;
-    for d in dirs() {
-        let Some(river) = terrain.sampler.river_at(d) else {
-            continue;
-        };
-        let level = terrain.water_radius_m(d * r).map(|w| w - r);
-        if river.depth_m > 0.0 {
-            rivers += 1;
-            assert!(level.expect("a river") >= river.surface_m - 1.0e-6);
-        } else if river.depth_m < -BANK_M {
-            let standing = terrain.sampler.water_level_m(d);
-            assert_eq!(level.is_some(), standing.is_some());
+}
+
+/// On a river the ship has its water, on land above its banks none.
+#[test]
+fn a_river_has_water_only_near_its_banks() {
+    let mut planet = PlanetParams {
+        radius_km: 100.0,
+        ..PlanetParams::default()
+    };
+    planet.atlas.cells_per_face = 128;
+    let atlas = PlanetAtlas::build(1, &planet, 4, &AtlasProgress::default());
+    let points: Vec<DVec3> = (atlas.rivers().iter())
+        .flat_map(|r| r.points.iter().map(|p| p.dir))
+        .collect();
+    let config = WorldConfig::default();
+    let sampler = PlanetSampler::new(1, &planet, config.voxel_size_m, Arc::new(atlas));
+    let jobs = JobSystem::new(1, &STAGE_NAMES);
+    let terrain = Terrain {
+        sampler: &Arc::new(sampler),
+        planet: &planet,
+        config: &config,
+        edits: &EditLog::default(),
+        jobs: &jobs,
+    };
+    let r = planet.radius_m();
+    let (mut wet, mut dry) = (0, 0);
+    for point in points.iter().step_by(1 + points.len() / 300) {
+        let aside = point.any_orthonormal_vector();
+        for off_m in [0.0, 20.0, 60.0, 150.0, 300.0] {
+            let p = (*point * r + aside * off_m).normalize() * r;
+            let Some(river) = terrain.sampler.river_at(p) else {
+                continue;
+            };
+            let standing = terrain.sampler.water_level_m(p);
+            let level = terrain.water_radius_m(p).map(|w| w - r);
+            if river.depth_m > 0.0 {
+                wet += 1;
+                let level = level.expect("a river has water");
+                let highest = standing.map_or(river.surface_m, |s| s.max(river.surface_m));
+                assert!((level - highest).abs() < 1.0e-6);
+                assert!(terrain.above_ground_m(p.normalize() * (r + level)) > -0.5);
+            } else if river.depth_m < -BANK_M && standing.is_none() {
+                dry += 1;
+                assert_eq!(level, None);
+            }
         }
     }
-    println!("{rivers} looks into rivers");
+    assert!(wet > 20 && dry > 20, "{wet} wet, {dry} dry");
 }
