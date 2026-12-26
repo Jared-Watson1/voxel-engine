@@ -19,6 +19,34 @@ pub struct Aim {
     pub distance_m: f64,
 }
 
+impl Ships {
+    /// Uses what the view points at: a door opens or shuts, a seat is sat in, and with nothing in
+    /// sight the player gets up from a seat. `allow` may refuse the spot first. Returns the spot
+    /// aimed at, also when refused or when it is the game's own (`SpotKind::Game`), which the
+    /// game then serves; `None` when there was none.
+    pub fn use_aimed(
+        &mut self,
+        view: &mut ViewController,
+        allow: impl FnOnce(&Aim) -> bool,
+    ) -> Option<Aim> {
+        let Some(aim) = self.aim(view) else {
+            view.stand_up(self);
+            return None;
+        };
+        if allow(&aim) {
+            match aim.what {
+                SpotKind::Door(door) => {
+                    let open = self.door(aim.ship, door) < 0.5;
+                    self.set_door(aim.ship, door, open);
+                }
+                SpotKind::Seat(seat) => view.sit(self, aim.ship, seat),
+                SpotKind::Game(_) => {}
+            }
+        }
+        Some(aim)
+    }
+}
+
 /// A wall this close before a spot is what the spot is fixed to.
 const AT_THE_SPOT_M: f64 = 0.1;
 /// Depth inside something solid that hides what is behind it; the field rounds edges by less.

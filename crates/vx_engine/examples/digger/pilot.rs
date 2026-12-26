@@ -1,8 +1,7 @@
-//! What the player's keys ask of the box while seated, and the script of `--fly-test`.
+//! The script of `--fly-test`.
 
 use glam::DVec3;
 use vx_engine::ship::physics::{Controls, ShipState};
-use winit::keyboard::KeyCode;
 
 /// The way along, which the script flies, and the height it climbs to.
 const ALONG_M: f64 = 200.0;
@@ -11,42 +10,6 @@ const CLIMB_M: f64 = 30.0;
 const BRAKE_FROM_M: f64 = 61.0;
 /// A flight that takes longer than this is given up.
 const LIMIT_S: f64 = 240.0;
-
-/// The movement keys that are down.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Held {
-    ahead: bool,
-    back: bool,
-    left: bool,
-    right: bool,
-    up: bool,
-    down: bool,
-}
-
-impl Held {
-    /// Takes a key; `false` if it is not one of the flight keys.
-    pub fn set(&mut self, code: KeyCode, down: bool) -> bool {
-        let key = match code {
-            KeyCode::KeyW => &mut self.ahead,
-            KeyCode::KeyS => &mut self.back,
-            KeyCode::KeyA => &mut self.left,
-            KeyCode::KeyD => &mut self.right,
-            KeyCode::Space => &mut self.up,
-            KeyCode::KeyC => &mut self.down,
-            _ => return false,
-        };
-        *key = down;
-        true
-    }
-
-    /// W and S ask for speed, A and D turn, Space and C climb and descend.
-    pub fn apply(&self, controls: &mut Controls) {
-        let axis = |plus: bool, minus: bool| f64::from(i8::from(plus) - i8::from(minus));
-        controls.ahead = axis(self.ahead, self.back);
-        controls.turn = axis(self.right, self.left);
-        controls.up = axis(self.up, self.down);
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -148,9 +111,13 @@ mod tests {
     use vx_engine::ship::physics::{Ground, GroundKey, Physics, ShipId, Surroundings};
 
     use super::*;
-    use crate::ship::{SOLE_M, model};
+    use crate::ship::model;
 
     const DT_S: f64 = 1.0 / 120.0;
+    /// The soles under the origin.
+    fn sole_m() -> f64 {
+        -model().soles_y_m()
+    }
 
     /// Flat ground at y = 0 under the normal gravity and sea level air.
     struct Flat;
@@ -184,7 +151,7 @@ mod tests {
             let ground = Ground::build(DVec3::new(x0, 0.0, z0), &vertices, &[[0, 2, 1], [1, 2, 3]]);
             physics.set_ground(GroundKey([i, 0, 0, 0]), ground);
         }
-        let pose = Pose::body_fixed(DVec3::new(0.0, SOLE_M + 0.5, 0.0), DQuat::IDENTITY);
+        let pose = Pose::body_fixed(DVec3::new(0.0, sole_m() + 0.5, 0.0), DQuat::IDENTITY);
         let id = physics.add_ship(model().physics, pose);
         for _ in 0..(10.0 / DT_S) as usize {
             physics.step(DT_S, &Flat);
@@ -204,7 +171,7 @@ mod tests {
         let mut script = Script::new();
         for _ in 0..(LIMIT_S / DT_S) as usize + 10 {
             let state = physics.ship(id).unwrap().clone();
-            let height = state.pose.position_m.y - SOLE_M;
+            let height = state.pose.position_m.y - sole_m();
             let done = script.step(
                 &state,
                 (height, DVec3::Y),
@@ -301,20 +268,6 @@ mod tests {
         println!("{:?} {:.3} m/s", state.mode, state.touchdown_m_s);
         assert!(state.legs.iter().all(|l| l.on_ground));
         // The struts give a little under the weight, which is 20 kN on four springs of 40 kN/m.
-        assert!((0.3..SOLE_M).contains(&state.pose.position_m.y));
-    }
-
-    #[test]
-    fn the_keys_make_the_axes() {
-        let mut held = Held::default();
-        assert!(held.set(KeyCode::KeyW, true) && held.set(KeyCode::KeyA, true));
-        assert!(held.set(KeyCode::KeyC, true) && !held.set(KeyCode::KeyQ, true));
-        let mut c = Controls::default();
-        held.apply(&mut c);
-        assert_eq!((c.ahead, c.turn, c.up), (1.0, -1.0, -1.0));
-        held.set(KeyCode::KeyW, false);
-        held.set(KeyCode::KeyS, true);
-        held.apply(&mut c);
-        assert_eq!(c.ahead, -1.0);
+        assert!((0.3..sole_m()).contains(&state.pose.position_m.y));
     }
 }

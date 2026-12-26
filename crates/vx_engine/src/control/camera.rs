@@ -49,6 +49,32 @@ pub struct MoveInput {
     pub arrow_right: bool,
 }
 
+/// What the movement keys come to as pairs: each is -1, 0 or 1, and both keys of a pair cancel.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct MoveAxes {
+    /// W against S.
+    pub ahead: f64,
+    /// D against A.
+    pub starboard: f64,
+    /// Up against down.
+    pub up: f64,
+    /// The right arrow against the left one.
+    pub drift: f64,
+}
+
+impl MoveInput {
+    /// The keys as axes.
+    pub fn axes(&self) -> MoveAxes {
+        let axis = |plus: bool, minus: bool| f64::from(i8::from(plus) - i8::from(minus));
+        MoveAxes {
+            ahead: axis(self.forward, self.back),
+            starboard: axis(self.right, self.left),
+            up: axis(self.up, self.down),
+            drift: axis(self.arrow_right, self.arrow_left),
+        }
+    }
+}
+
 /// Free fly camera with an f64 position in the planet's body fixed frame (D4) whose horizon stays
 /// level: up is the radial direction from the planet centre, so the camera can fly around the
 /// whole planet and out to orbit without a pole singularity or accumulated roll.
@@ -258,6 +284,23 @@ fn level_orientation(forward: DVec3, up: DVec3, previous: DVec3) -> DQuat {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keys_make_axes_and_opposite_keys_cancel() {
+        let input = super::MoveInput {
+            forward: true,
+            back: true,
+            right: true,
+            down: true,
+            arrow_left: true,
+            ..Default::default()
+        };
+        let axes = input.axes();
+        assert_eq!(
+            (axes.ahead, axes.starboard, axes.up, axes.drift),
+            (0.0, 1.0, -1.0, -1.0)
+        );
+    }
+
     use super::*;
     use glam::Vec3;
     use vx_core::camera_relative;

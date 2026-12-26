@@ -9,11 +9,12 @@ mod ship;
 
 use glam::DVec3;
 use vx_core::WorldPos;
-use vx_engine::ship::level_pose;
 use vx_engine::ship::model::SpotKind;
 use vx_engine::ship::physics::ShipId;
+use vx_engine::ship::{Aim, level_pose};
 use vx_engine::{
-    BenchLine, Ctx, EngineArgs, Game, Handled, InputEvent, PlanetScene, SceneDesc, fixed, geometry,
+    BenchLine, Ctx, EngineArgs, Game, Handled, InputEvent, PlanetScene, PlayerMode, SceneDesc,
+    fixed, geometry,
 };
 use vx_voxel::{Brush, BrushOp, BrushShape};
 use winit::event::MouseButton;
@@ -44,7 +45,6 @@ struct Digger {
     radius_m: f64,
     ship: Option<ShipId>,
     placed: bool,
-    held: pilot::Held,
     /// `--fly-test`: the box flies by this script and the player stays out of it.
     script: Option<pilot::Script>,
 }
@@ -117,7 +117,6 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
             radius_m: args.hole_m,
             ship: None,
             placed: false,
-            held: pilot::Held::default(),
             script: args.fly_test.then(pilot::Script::new),
         }
     }
@@ -156,7 +155,7 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
                 code: KeyCode::KeyE,
                 pressed: true,
                 repeat: false,
-            } => self.use_aimed(ctx),
+            } if ctx.view.player.mode == PlayerMode::Walk => self.use_aimed(ctx),
             InputEvent::Key {
                 code: KeyCode::KeyR,
                 pressed: true,
@@ -167,12 +166,6 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
                     controls.engines = !controls.engines;
                 }
             }
-            InputEvent::Key { code, pressed, .. } if seated.is_some() => {
-                if !self.held.set(code, pressed) {
-                    return Handled::No;
-                }
-            }
-            InputEvent::FocusLost => self.held = pilot::Held::default(),
             _ => return Handled::No,
         }
         Handled::Yes
@@ -182,14 +175,14 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
         let Some(id) = self.ship.filter(|_| self.placed) else {
             return;
         };
-        if ctx.view.seat().is_none_or(|(ship, _)| ship != id) {
-            self.held = pilot::Held::default();
-        }
         let (Some(state), Some(scene)) = (ctx.ships.state(id).cloned(), ctx.scene.as_deref())
         else {
             return;
         };
-        let height_m = scene.altitude_m(state.pose.position_m) - ship::SOLE_M;
+        let soles_m = ctx.ships.model(id).map_or(0.0, |m| -m.soles_y_m());
+        let height_m = scene.altitude_m(state.pose.position_m) - soles_m;
+        let seated = ctx.view.seated_in(id);
+        let keys = ctx.view.input.axes();
         let Some(controls) = ctx.ships.controls_mut(id) else {
             return;
         };
@@ -199,8 +192,14 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
                 ctx.shell.finished |= script.step(&state, (height_m, up), dt_s, controls);
             }
             Some(_) => {}
-            // Out of the seat no key is down and the ship holds what it was told.
-            None => self.held.apply(controls),
+            // W and S ask for speed, A and D turn, Space and C climb and descend. Out of the seat
+            // no key counts and the ship holds what it was told. The view lets go of the keys
+            // when sitting, standing up and losing the focus.
+            None if seated => {
+                (controls.ahead, controls.turn, controls.up) =
+                    (keys.ahead, keys.starboard, keys.up);
+            }
+            None => (controls.ahead, controls.turn, controls.up) = (0.0, 0.0, 0.0),
         }
     }
 
@@ -245,19 +244,15 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
 }
 
 impl Digger {
-    /// Uses the spot in view, or gets up from the seat.
+    /// Uses the spot in view, or gets up from the seat. The hatch stays shut while the engines
+    /// run.
     fn use_aimed(&mut self, ctx: &mut Ctx) {
-        match ctx.ships.aim(ctx.view) {
-            Some(aim) => match aim.what {
-                SpotKind::Door(door) => {
-                    let open = ctx.ships.door(aim.ship, door) < 0.5;
-                    ctx.ships.set_door(aim.ship, door, open);
-                }
-                SpotKind::Seat(seat) => ctx.view.sit(ctx.ships, aim.ship, seat),
-                SpotKind::Game(_) => {}
-            },
-            None => ctx.view.stand_up(ctx.ships),
-        }
+        let engines = self
+            .ship
+            .and_then(|id| ctx.ships.controls_mut(id))
+            .is_some_and(|c| c.engines);
+        let allow = |aim: &Aim| !(engines && matches!(aim.what, SpotKind::Door(_)));
+        ctx.ships.use_aimed(ctx.view, allow);
     }
 
     /// Stands the box on the ground ahead of the view, its hatch towards the player, half a metre
@@ -274,7 +269,8 @@ impl Digger {
             return false;
         };
         // The bow across the player's view puts the starboard hatch towards the player.
-        let origin = ground + up * (ship::SOLE_M + DROP_M);
+        let soles_m = ctx.ships.model(id).map_or(0.0, |m| -m.soles_y_m());
+        let origin = ground + up * (soles_m + DROP_M);
         ctx.ships.place(id, level_pose(origin, ahead.cross(up)));
         true
     }

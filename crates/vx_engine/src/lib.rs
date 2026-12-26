@@ -12,7 +12,7 @@ pub mod ship;
 mod ui;
 
 pub use args::EngineArgs;
-pub use control::camera::{FlyCamera, MoveInput};
+pub use control::camera::{FlyCamera, MoveAxes, MoveInput};
 pub use control::player::{Footing, Player, PlayerMode};
 pub use control::{ViewController, geometry};
 pub use game::{Ctx, Game, Handled, InputEvent, SceneDesc, Shell, parse_args};
