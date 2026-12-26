@@ -6,7 +6,7 @@ use super::*;
 use crate::{FlightMode, Handling};
 
 /// The least distance of a hull corner over the ground the site tells.
-fn clearance(pilot: &Pilot) -> f64 {
+pub fn clearance(pilot: &Pilot) -> f64 {
     let state = pilot.state();
     let mut least = f64::INFINITY;
     for b in &pilot.physics.desc(pilot.id).unwrap().hull {
@@ -20,7 +20,7 @@ fn clearance(pilot: &Pilot) -> f64 {
     least
 }
 
-type Slope = fn(f64, f64) -> f64;
+pub type Slope = fn(f64, f64) -> f64;
 
 #[test]
 fn a_wall_ahead_never_meets_the_hull() {

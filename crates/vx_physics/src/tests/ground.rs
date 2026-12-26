@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use super::*;
+use crate::ground::Patches;
 
 /// Uneven ground with bumps of about a metre.
 fn rough(x: f64, z: f64) -> f64 {
@@ -309,4 +310,34 @@ fn a_step_over_16_patches_is_quick() {
     let start = site.at(DVec3::new(0.0, 5.0, 60.0), DQuat::IDENTITY);
     physics.place(id, start, site.pose.dir_out(DVec3::Z * -20.0));
     time(&mut physics, "sliding at 20 m/s");
+}
+
+/// Every triangle of a patch has its own normal, and a ray tells that of the one it hits.
+#[test]
+fn a_ray_tells_the_normal_of_the_ground_it_hits() {
+    let site = Site::planet();
+    // Level up to z = 0, down with 45 degrees up to 10, then up with a rise of 2.
+    let heights = [(-20.0, 0.0), (0.0, 0.0), (10.0, -10.0), (20.0, 10.0)];
+    let vertices: Vec<Vec3> = heights
+        .iter()
+        .flat_map(|&(z, y)| [-5.0, 5.0].map(|x| DVec3::new(x, y, z)))
+        .map(|v| site.pose.dir_out(v).as_vec3())
+        .collect();
+    let strips = [0, 2, 4].map(|a| [[a, a + 2, a + 1], [a + 1, a + 2, a + 3]]);
+    let mut patches = Patches::default();
+    let ground = Ground::build(site.pose.position_m, &vertices, &strips.concat()).unwrap();
+    patches.insert(GroundKey([0; 4]), ground);
+    for (z, height, normal) in [
+        (-10.5, 0.0, DVec3::Y),
+        (4.5, -4.5, DVec3::new(0.0, 1.0, 1.0)),
+        (15.5, 1.0, DVec3::new(0.0, 1.0, -2.0)),
+    ] {
+        for x in [-3.3, 3.3] {
+            let from = site.pose.point_out(DVec3::new(x, 40.0, z));
+            let hit = patches.cast(from, -site.up(), 80.0).unwrap();
+            let off = (site.pose.dir_in(hit.normal) - normal.normalize()).length();
+            assert_near("height hit, m", 40.0 - hit.distance_m, height, 1.0e-4);
+            assert_near("normal off by", off, 0.0, 1.0e-4);
+        }
+    }
 }

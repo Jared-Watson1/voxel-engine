@@ -1,6 +1,7 @@
 //! The physics against answers known from elsewhere, at the origin and on the surface of a
 //! 300 km planet, where down is not -Y.
 
+mod ahead;
 mod computer;
 mod flight;
 mod ground;
@@ -104,6 +105,27 @@ impl Site {
             let origin = self.pose.point_out(DVec3::new(0.0, 0.0, z0));
             let ground = Ground::build(origin, &vertices, &triangles);
             physics.set_ground(GroundKey([k, 1, 0, 0]), ground);
+        }
+    }
+
+    /// Ground as the ships are told it, in cells of 2 m on patches of 128 m: those from the first to
+    /// the second of `x` and of `z`.
+    pub fn lay_area(&self, physics: &mut Physics, x: (i32, i32), z: (i32, i32)) {
+        for (i, k) in (x.0..x.1).flat_map(|i| (z.0..z.1).map(move |k| (i, k))) {
+            let corner = DVec3::new(f64::from(i), 0.0, f64::from(k)) * 128.0;
+            let mut vertices = Vec::new();
+            let mut triangles = Vec::new();
+            for a in 0..65_u32 * 65 {
+                let (x, z) = (f64::from(a % 65) * 2.0, f64::from(a / 65) * 2.0);
+                let y = (self.told)(corner.x + x, corner.z + z);
+                vertices.push(self.pose.dir_out(DVec3::new(x, y, z)).as_vec3());
+                if a % 65 < 64 && a / 65 < 64 {
+                    triangles.push([a, a + 65, a + 1]);
+                    triangles.push([a + 1, a + 65, a + 66]);
+                }
+            }
+            let ground = Ground::build(self.pose.point_out(corner), &vertices, &triangles);
+            physics.set_ground(GroundKey([i, k, 2, 0]), ground);
         }
     }
 

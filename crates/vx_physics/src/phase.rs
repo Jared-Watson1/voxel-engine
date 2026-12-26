@@ -25,6 +25,16 @@ const SLIDES_M_S: f64 = 0.3;
 const SLIDES_S: f64 = 2.0;
 const FAST_SLIDE_M_S: f64 = 1.0;
 const OFF_THE_SLOPE_M: f64 = 3.0;
+/// Only ground steeper than this, by the cosine of 8 degrees, is too steep, and only a slide that
+/// loses less speed than this is one that does not end: a ship set down fast skids to a stop.
+const FLAT_COS: f64 = 0.990;
+const SKID_BRAKE_M_S2: f64 = 0.5;
+const SKID_LAG_M_S: f64 = 0.3;
+/// On ground that rises more than this from one leg to another, by 45 degrees, nothing stands: a
+/// ship that comes down slowly over it goes up again from this height, before its hull meets it.
+const NEVER_STANDS_RISE: f64 = 1.0;
+const NEVER_STANDS_BELOW_M: f64 = 8.0;
+const COMES_DOWN_M_S: f64 = 2.0;
 /// A hull that touches something and lies this still is on the ground, whatever its height says.
 const LIES_M_S: f64 = 0.5;
 const LIES_S: f64 = 1.0;
@@ -64,6 +74,7 @@ impl Flight {
         self.ending = false;
         self.contact_s = 0.0;
         self.slides_s = 0.0;
+        self.skid_m_s = 0.0;
     }
 
     /// Watches for a slope on which the ship cannot stand and takes it up from there. The key
@@ -73,15 +84,29 @@ impl Flight {
         let dry = senses.state.fuel_kg <= 0.0;
         let upright = senses.state.pose.dir_out(DVec3::Y).dot(view.up) > 0.6;
         let stands = view.contact && senses.state.afloat <= 0.0 && upright;
-        let slides = view.pace.length() > SLIDES_M_S;
-        if up > 0.0 || self.rises() || !upright || (view.contact && !slides) || view.height_m > 2.0
+        let speed = view.pace.length();
+        let slides = speed > SLIDES_M_S;
+        self.skid_m_s = speed.max(self.skid_m_s - SKID_BRAKE_M_S2 * senses.dt_s);
+        let skids = view.normal.dot(view.up) > FLAT_COS || speed < self.skid_m_s - SKID_LAG_M_S;
+        if up > 0.0
+            || self.rises()
+            || !upright
+            || (view.contact && (!slides || skids))
+            || view.height_m > 2.0
         {
             self.slides_s = 0.0;
-        } else if self.slides_s > 0.0 || (stands && slides) {
+        } else if self.slides_s > 0.0 || (stands && slides && !skids) {
             // Goes on in the short hops of a light ship, and faster the faster the slide.
-            self.slides_s += senses.dt_s * (view.pace.length() / FAST_SLIDE_M_S).max(1.0);
+            self.slides_s += senses.dt_s * (speed / FAST_SLIDE_M_S).max(1.0);
         }
-        if self.slides_s > SLIDES_S && !dry {
+        let hopeless = up < 0.0
+            && !view.contact
+            && upright
+            && !self.too_steep
+            && speed < COMES_DOWN_M_S
+            && view.height_m < NEVER_STANDS_BELOW_M
+            && view.steepest > NEVER_STANDS_RISE;
+        if (self.slides_s > SLIDES_S || hopeless) && !dry {
             self.take_over(senses, view, Some(OFF_THE_SLOPE_M));
             self.power = self.power.max(0.5);
             self.too_steep = true;
