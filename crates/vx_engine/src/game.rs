@@ -80,6 +80,8 @@ pub struct Ctx<'a> {
     pub scene: Option<&'a mut PlanetScene>,
     pub view: &'a mut ViewController,
     pub renderer: &'a mut Renderer,
+    /// The workers for heavy work (D9), shared with the engine. A game spawns its jobs under
+    /// [`STAGE_GAME`](crate::STAGE_GAME), with a `Priority` and a `CancelToken` of `vx_core`.
     pub jobs: &'a JobSystem,
     /// The command line, with the game's [`SceneDesc`] filled in where no flag was given.
     pub args: &'a EngineArgs,

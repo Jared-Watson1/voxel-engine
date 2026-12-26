@@ -35,7 +35,12 @@ pub const STAGE_GENERATE: Stage = Stage(0);
 pub const STAGE_MESH: Stage = Stage(1);
 /// River corridor tiles built near the camera (D52), queued by `rivers::RiverSet`.
 pub const STAGE_RIVERS: Stage = Stage(2);
-pub const STAGE_NAMES: [&str; 3] = ["generate", "mesh", "rivers"];
+/// The stage of a game's jobs on [`Ctx::jobs`](crate::Ctx::jobs): a row of its own in the debug
+/// overlay, apart from the engine's stages, whose times BENCH and the budgets read. The jobs share
+/// the workers and the queue with the engine, so an automated run waits for them before it
+/// measures and its queue lengths count them.
+pub const STAGE_GAME: Stage = Stage(3);
+pub const STAGE_NAMES: [&str; 4] = ["generate", "mesh", "rivers", "game"];
 
 /// Seconds between repeated pool full log lines.
 const POOL_FULL_LOG_INTERVAL_S: f64 = 2.0;
@@ -2019,6 +2024,44 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             worst
+        }
+    }
+
+    /// A game's jobs leave the counters behind BENCH and the budgets alone (D65).
+    #[test]
+    fn a_job_of_the_game_is_counted_in_its_own_stage_only() {
+        let jobs = JobSystem::new(1, &STAGE_NAMES);
+        let (tx, rx) = channel();
+        jobs.spawn(
+            STAGE_GAME,
+            Priority::streaming(0),
+            CancelToken::new(),
+            move |_| tx.send(()).expect("a receiver"),
+        );
+        rx.recv().expect("the job runs");
+        // The worker counts a job after it returns.
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        while jobs.stats(STAGE_GAME).completed == 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let done: Vec<_> = jobs
+            .all_stats()
+            .iter()
+            .map(|s| (s.name, s.completed, s.queued, s.running))
+            .collect();
+        let expected = [
+            ("generate", 0, 0, 0),
+            ("mesh", 0, 0, 0),
+            ("rivers", 0, 0, 0),
+            ("game", 1, 0, 0),
+        ];
+        assert_eq!(done, expected);
+        for (stage, name) in [
+            (STAGE_GENERATE, "generate"),
+            (STAGE_MESH, "mesh"),
+            (STAGE_RIVERS, "rivers"),
+        ] {
+            assert_eq!(jobs.stats(stage).name, name);
         }
     }
 

@@ -21,6 +21,7 @@ pub use scene::edits::{
     BRUSH_RADIUS_MAX_VOXELS, BRUSH_RADIUS_MIN_VOXELS, BRUSH_REACH_CHUNKS, apply_brush_along_view,
 };
 pub use scene::sky::{Sky, clock_text};
+pub use scene::world::STAGE_GAME;
 pub use ui::markers::distance_text;
 
 use tracing_subscriber::EnvFilter;
