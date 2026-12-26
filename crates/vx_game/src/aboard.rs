@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use glam::DVec3;
 use vx_core::{CancelToken, Priority, WorldPos};
 use vx_engine::ship::model::{Drive, ShipModel, SpotKind};
-use vx_engine::ship::physics::{Controls, Globe, ShipId, ShipState};
+use vx_engine::ship::physics::{Controls, Course, Globe, ShipId, ShipState};
 use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, on_its_legs};
 use vx_engine::ship::{Aim, CourseOver, CourseState, Ships, Waits, level_pose, room};
 use vx_engine::{Ctx, PlayerMode, STAGE_GAME, geometry};
@@ -358,7 +358,8 @@ impl Hauler {
                 Ok(()) => {
                     tracing::info!("a course to {}", to.name());
                     self.heading_for = Some(to);
-                    self.pilot.begin_course();
+                    self.pilot
+                        .begin_course(matches!(course, Course::Land { .. }));
                     // One that is still held must be pressed again to end the course.
                     ctx.view.release_keys();
                 }
@@ -480,22 +481,28 @@ impl Hauler {
             let courses = courses::prompts(running, &self.places(ctx.ships), &seen);
             return self.pilot.prompts(&seen, self.too_steep, courses);
         };
+        let note = self.pilot.note().map(Prompt::words).into_iter();
+        note.chain(self.aimed_prompt(ctx, &aim)).collect()
+    }
+
+    /// What E does with the spot in view, or why it does nothing.
+    fn aimed_prompt(&self, ctx: &Ctx, aim: &Aim) -> Option<Prompt> {
         let text = match aim.what {
             SpotKind::Door(door) if is_open(ctx.ships, aim.ship, door) => "close the door",
             SpotKind::Door(door) => match self.door_refused(aim.ship) {
-                Some(why) => return vec![Prompt::words(why)],
+                Some(why) => return Some(Prompt::words(why)),
                 None if !ctx.ships.door_may_open(aim.ship, door) => {
                     let on_course = ctx.ships.course(aim.ship).is_some();
-                    return vec![Prompt::words(door_shut(on_course))];
+                    return Some(Prompt::words(door_shut(on_course)));
                 }
                 None => "open the door",
             },
             SpotKind::Seat(_) => "sit down",
             SpotKind::Game(spot::LAMPS) if self.lamps => "turn the lamps off",
             SpotKind::Game(spot::LAMPS) => "turn the lamps on",
-            SpotKind::Game(_) => return Vec::new(),
+            SpotKind::Game(_) => return None,
         };
-        vec![Prompt::key("E", text)]
+        Some(Prompt::key("E", text))
     }
 
     /// The pilot's rules hold for the hauler's door alone.

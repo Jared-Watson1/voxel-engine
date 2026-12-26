@@ -12,6 +12,7 @@ mod trips;
 use std::path::PathBuf;
 
 use glam::DVec3;
+use vx_core::Pose;
 use vx_engine::ship::CourseOver;
 use vx_engine::ship::model::{Room, SpotKind};
 use vx_engine::ship::physics::{FlightMode, ShipId};
@@ -67,6 +68,14 @@ impl Stage {
         match self {
             Self::Hand => 5000.0,
             Self::Courses => 10.0,
+        }
+    }
+
+    /// How far the bow may point from where it did at the start.
+    fn nose_within_deg(self) -> f64 {
+        match self {
+            Self::Hand => 180.0,
+            Self::Courses => 5.0,
         }
     }
 
@@ -135,7 +144,7 @@ pub struct Script {
     helm: Helm,
     way: Option<Vec<DVec3>>,
     /// Where the hauler stood first.
-    home: Option<DVec3>,
+    home: Option<Pose>,
     search: Search,
     goal: Option<DVec3>,
     still: Option<Still>,
@@ -290,6 +299,10 @@ impl Script {
                 format!("landed {:.0} m off", r.landed_off_m),
             ),
             (
+                r.nose_off_deg > stage.nose_within_deg(),
+                format!("the bow {:.1} degrees off", r.nose_off_deg),
+            ),
+            (
                 r.orbit_misses > 0,
                 format!("{} frames out of the orbit", r.orbit_misses),
             ),
@@ -321,7 +334,7 @@ impl Script {
         let (Some(state), Some(model)) = (ctx.ships.state(ship), ctx.ships.model(ship)) else {
             return;
         };
-        self.home.get_or_insert(state.pose.position_m);
+        self.home.get_or_insert(state.pose);
         let hard_m_s = model.physics.handling.hard_landing_m_s;
         self.results.look(ctx, state, seen, hard_m_s);
         // Whether the ship leans more once its engines run down.
@@ -491,7 +504,7 @@ impl Script {
     fn look_for(&mut self, ctx: &Ctx, goal: Goal) -> Done {
         let scene = ctx.scene.as_deref().ok_or("there is no world")?;
         let home = self.home.ok_or("the start is not known")?;
-        match self.search.look(goal, home, scene.sampler()) {
+        match self.search.look(goal, home.position_m, scene.sampler()) {
             Found::NotYet => {}
             Found::Nothing => return Err("no such place around".into()),
             Found::At(place) => self.goal = Some(place),
@@ -525,7 +538,8 @@ impl Script {
             self.results.slope_deg = seen.tilt_rad.to_degrees();
         }
         if let (Some(home), Some(state)) = (self.home, ctx.ships.state(ship)) {
-            self.results.landed_off_m = home.distance(state.pose.position_m);
+            self.results.landed_off_m = home.position_m.distance(state.pose.position_m);
+            self.results.nose_off_deg = nose_off_deg(&home, &state.pose);
         }
     }
 
@@ -559,6 +573,12 @@ impl Script {
         let next = way[0];
         Ok(walk_to(ctx, ship, next, NEAR_M) && last)
     }
+}
+
+/// The turn between two bows along the ground.
+fn nose_off_deg(home: &Pose, now: &Pose) -> f64 {
+    let heading = |pose: &Pose| geometry::heading_deg(now.position_m, pose.dir_out(DVec3::NEG_Z));
+    geometry::turn_deg(heading(home), heading(now)).abs()
 }
 
 /// Why the walker does not get on: `feet_m` is where it stands in ship space.

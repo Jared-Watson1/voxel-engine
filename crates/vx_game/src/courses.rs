@@ -11,7 +11,7 @@ use crate::pilot::{Prompt, Seen, on_its_side};
 use crate::ships::instruments::{CourseReading, Left, time, way};
 
 /// Height of the orbit over the planet's radius, well above the air.
-const ORBIT_M: f64 = 40_000.0;
+pub const ORBIT_M: f64 = 40_000.0;
 /// A ship on the ground this near its place is there.
 const THERE_M: f64 = 50.0;
 
@@ -153,7 +153,7 @@ pub fn prompts(
     seen: &Seen,
 ) -> Vec<Prompt> {
     if let Some((to, state)) = running {
-        let back = Prompt::key(to.key(), "or a flight key: take the ship back");
+        let back = Prompt::key(to.key(), "or W A S D, Space, C: take the ship back");
         return vec![Prompt::words(line(to, &state)), back];
     }
     let open = Destination::ALL.into_iter();
@@ -206,6 +206,9 @@ fn phase_names(state: &CourseState) -> [&'static str; 2] {
             Phase::TurnRound => ["TURN ROUND", "turning round"],
             Phase::Brake => ["BRAKE", "braking"],
             Phase::Approach => ["APPROACH", "closing in"],
+            Phase::Settle if matches!(progress.course, Course::Orbit { .. }) => {
+                ["SETTLE", "settling into orbit"]
+            }
             Phase::Settle => ["SETTLE", "coming to rest"],
         },
     }
@@ -362,6 +365,9 @@ mod tests {
             line(to, &flying(to, Phase::Climb)),
             "to orbit: climbing, 412 km, 12 min"
         );
+        assert!(line(to, &flying(to, Phase::Settle)).contains("settling into orbit"));
+        let valley = Destination::Valley;
+        assert!(line(valley, &flying(valley, Phase::Settle)).contains("coming to rest"));
         let waits = |why| line(Destination::Valley, &CourseState::Waiting { why });
         assert_eq!(waits(Waits::Door), "to the river valley: the door shuts");
         assert!(waits(Waits::SomeoneInTheWay).contains("somebody"));
