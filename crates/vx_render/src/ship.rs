@@ -388,11 +388,11 @@ impl ShipPass {
                 continue;
             }
             let to_camera = Mat4::from_rotation_translation(ship.rotation, ship.offset_m);
-            let through_air = through_air(air, frame.planet.centre_m, centre, distance);
-            // Nothing of the water about the ship stands between its own rooms and their panes.
-            let water = water_over(centre)
-                .filter(|_| aboard <= 0.0)
-                .unwrap_or(WaterOver::NONE);
+            // Nothing of the air and the water about the ship is between its rooms and their panes.
+            let outside = through_air(air, frame.planet.centre_m, centre, distance);
+            let through_air = outside + (1.0 - outside) * aboard;
+            let mut water = water_over(centre).unwrap_or(WaterOver::NONE);
+            water.absorption_per_m *= 1.0 - aboard;
             let mut casters = Vec::new();
             for (range, &middle) in mesh.ranges.iter().zip(&mesh.middles) {
                 let piece = ship

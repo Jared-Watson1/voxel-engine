@@ -106,6 +106,10 @@ const SCREEN_FULL_PRE: f32 = 48.5;
 const SCREEN_LEAST: f32 = 0.05;
 // A screen is black glass: it mirrors and scatters nothing.
 const SCREEN_ROUGHNESS: f32 = 0.1;
+// Added to the alpha of a screen's pixels, which are 0 to 1 elsewhere: far enough under 0 that
+// `bloom.wgsl` finds it after its bilinear taps and through a pane. The exposure leaves these
+// pixels out, or it would follow the light that follows it.
+const SCREEN_MARK: f32 = -1000.0;
 
 struct VertexOut {
     @builtin(position) @invariant clip: vec4<f32>,
@@ -219,8 +223,9 @@ fn fs_gbuffer(in: VertexOut) -> GBuffer {
     return out;
 }
 
-// The pass multiplies it by the alpha of the image: what the water and the air in front of the face
-// let through, from the lighting.
+// The pass multiplies the colour by the alpha of the image, what the water and the air in front of
+// the face let through (from the lighting), and adds the alpha to it, by which a screen marks its
+// pixels for the metering.
 @fragment
 fn fs_light(in: VertexOut) -> @location(0) vec4<f32> {
     let kind = kind_of(in.look);
@@ -246,7 +251,8 @@ fn fs_light(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
     let radiance = light * (in.light.z / PI);
-    return vec4<f32>(min(radiance * exposure.pre, vec3<f32>(HDR_MAX)), 0.0);
+    let mark = select(0.0, SCREEN_MARK, kind == KIND_SCREEN);
+    return vec4<f32>(min(radiance * exposure.pre, vec3<f32>(HDR_MAX)), mark);
 }
 
 // Share of the light of a camera relative `p` that the water before it lets through.

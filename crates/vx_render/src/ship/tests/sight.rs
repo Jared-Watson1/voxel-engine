@@ -260,5 +260,148 @@ fn a_ship_out_of_sight_costs_no_pass() {
         let ship = &t.scene.passes.ship;
         assert_eq!((ship.stats.drawn, ship.stats.shadows), expected, "{name}");
         assert_eq!(ship.active(), expected != (0, 0), "{name}");
+        // A range that casts has its entry even where the ship itself is out of view.
+        assert_eq!(ship.solid.is_empty(), expected.0 == 0, "{name}");
+        let casts = ship.casters.first().is_some_and(|c| !c.is_empty());
+        assert_eq!(casts, expected.1 == 1, "{name}");
     }
+}
+
+/// In a closed deck the camera sees the walls of its room as in clear air, and nothing of a ship
+/// it stands beside.
+#[test]
+fn a_closed_deck_stays_out_of_the_room_of_the_camera() {
+    let Some(mut t) = Test::new(&model::ship(false)) else {
+        return;
+    };
+    let deck = |eye: Eye| AirView {
+        overcast: 1.0,
+        cloud_cover: 1.0,
+        cloud_opacity: 1.0,
+        cloud_layer: true,
+        cloud_altitude_m: f64::from(eye.at.y + WALL),
+        ..AirView::default()
+    };
+    let frame = t.frame(IN_ROOM, morning());
+    let mut draw = t.draw(IN_ROOM);
+    draw.lamps = 1.0;
+    let clear = t.shoot("deck-none", &frame, std::slice::from_ref(&draw));
+    t.scene.passes.set_air(&deck(IN_ROOM));
+    let shot = t.shoot("deck-inside", &frame, std::slice::from_ref(&draw));
+    for (a, b) in clear.hdr.iter().zip(&shot.hdr) {
+        for c in 0..3 {
+            assert!(
+                (a[c] - b[c]).abs() <= 2.0e-3 * a[c].max(1.0e-6),
+                "{a:?} {b:?}"
+            );
+        }
+    }
+    let frame = t.frame(OUTSIDE, morning());
+    let draw = t.draw(OUTSIDE);
+    t.scene.passes.set_air(&deck(OUTSIDE));
+    let shot = t.shoot("deck-outside", &frame, std::slice::from_ref(&draw));
+    let hull = t.pixel(
+        frame.view_proj,
+        OUTSIDE,
+        Vec3::new(ROOM.1.x + WALL, 1.6, 0.9),
+    );
+    let (hull, sky) = (shot.at(hull.expect("in view")), shot.at((2, 2)));
+    assert!((hull / sky - 1.0).abs() < 0.02, "{hull} {sky}");
+}
+
+/// The exposure of a lit room does not depend on what its screen shows, and settles.
+#[test]
+fn the_exposure_does_not_see_the_screens() {
+    let Some(mut t) = Test::new(&model::ship(false)) else {
+        return;
+    };
+    // Close to the screen, with the wall about it.
+    let eye = Eye {
+        at: Vec3::new(-0.7, 1.4, 0.0),
+        towards: Vec3::X * -1.0,
+    };
+    let mut draw = t.draw(eye);
+    draw.lamps = 1.0;
+    let mut frame = t.frame(eye, night());
+    frame.exposure = crate::ExposureControl::Auto { bias_ev: 0.0 };
+    t.scene.passes.post.set_adaptation_step(Some(1.0));
+    let mut settled = |t: &mut Test, name: &str| {
+        for _ in 0..15 {
+            t.shoot(name, &frame, std::slice::from_ref(&draw));
+        }
+        let readout = t.scene.passes.post.readout().expect("read back");
+        assert!((readout.applied_ev - readout.target_ev).abs() < 0.01);
+        readout.applied_ev
+    };
+    let black = settled(&mut t, "metered-black");
+    show_white(&mut t, eye);
+    let white = settled(&mut t, "metered-white");
+    assert!((black - white).abs() < 0.001, "{black} {white}");
+    // It metered the lit wall, not the end of its range.
+    assert!((5.0..14.0).contains(&black), "{black}");
+}
+
+/// Where the camera steps out of a room under the sea, the water comes up without a jump.
+#[test]
+fn the_water_rises_smoothly_at_the_edge_of_a_room() {
+    let Some(mut t) = Test::new(&model::ship(true)) else {
+        return;
+    };
+    t.scene.set_level_map(8, |_, _, _| 10.0);
+    // In front of the window, whose opening ends at the outside of the hull, and with the pane
+    // before the camera all the way.
+    let mut last: Option<f32> = None;
+    for step in 0..=40 {
+        let x = ROOM.1.x + WALL + 0.01 * step as f32;
+        let eye = Eye {
+            at: Vec3::new(x, 1.5, 0.0),
+            towards: Vec3::X * -1.0,
+        };
+        let mut frame = t.frame(eye, morning());
+        frame.water = sea();
+        frame.exposure = crate::ExposureControl::Fixed { ev: 5.0 };
+        let mut draw = t.draw(eye);
+        draw.lamps = 1.0;
+        let shot = t.shoot("rising", &frame, &[draw]);
+        let pixel = t.pixel(frame.view_proj, eye, ACROSS).expect("in view");
+        let now = shot.at(pixel);
+        if let Some(last) = last {
+            assert!((now / last - 1.0).abs() < 0.05, "{x}: {last} to {now}");
+        }
+        last = Some(now);
+    }
+}
+
+/// A lake takes from the lamps what its own look says, not the sea's.
+#[test]
+fn a_lake_dims_the_lamps_by_its_own_look() {
+    let Some(mut t) = Test::new(&model::ship(true)) else {
+        return;
+    };
+    let mut frame = t.frame(AT_WINDOW, night());
+    frame.exposure = crate::ExposureControl::Fixed { ev: 8.0 };
+    let mut draw = t.draw(AT_WINDOW);
+    draw.lamps = 1.0;
+    let pixel = t
+        .pixel(frame.view_proj, AT_WINDOW, ACROSS)
+        .expect("in view");
+    let dry = t.shoot("lake-none", &frame, std::slice::from_ref(&draw));
+    let look = crate::WaterLook {
+        absorption_shallow_per_m: Vec3::splat(0.3),
+        ..Default::default()
+    };
+    t.scene
+        .passes
+        .water
+        .set_lake_look(&crate::BodyLook::of(&look));
+    t.scene.set_level_map(8, |_, _, _| 10.0);
+    frame.water = sea();
+    let wet = t.shoot("lake", &frame, std::slice::from_ref(&draw));
+    let ray = ACROSS - AT_WINDOW.at;
+    let way = ray.length() * (AT_WINDOW.at.x - ROOM.1.x) / -ray.x;
+    let through = (-0.3 * way).exp();
+    let pane = 1.0 - (1.0 - PANE) * (1.0 - 0.04);
+    let expected = through * (1.0 - pane * through) / (1.0 - pane);
+    let share = wet.at(pixel) / dry.at(pixel);
+    assert!((share / expected - 1.0).abs() < 0.1, "{share} {expected}");
 }

@@ -407,7 +407,13 @@ fn glint(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, n_l: f32) -> f32 {
 // lighting computed for the pixel as if in air: the bottom, or the surface from below, through
 // the water with the same absorption and no Fresnel. Inside Snell's window the surface shows what
 // is above it, dimmed; outside it mirrors the water.
-fn under_water(lit: vec3<f32>, ray: vec3<f32>, b: f32, t_ground: f32, camera_level: f32) -> vec3<f32> {
+// `through` is the share of `lit` in it.
+struct UnderWater {
+    radiance: vec3<f32>,
+    through: vec3<f32>,
+};
+
+fn under_water(lit: vec3<f32>, ray: vec3<f32>, b: f32, t_ground: f32, camera_level: f32) -> UnderWater {
     let up = normalize(frame.camera.xyz);
     let light = surface_light(bottom_radius() + camera_level, up);
     // The sea's look at level 0, the lakes' above it.
@@ -426,15 +432,20 @@ fn under_water(lit: vec3<f32>, ray: vec3<f32>, b: f32, t_ground: f32, camera_lev
     let body = lambert(scattering, up, up, light) * exp(-absorption_shallow * below);
     let t_exit = sphere_root(camera_level, b, false);
     var behind = lit;
+    var shown = 1.0;
     var path = t_ground;
     if t_exit >= 0.0 && t_exit < t_ground {
         path = t_exit;
         let window = smoothstep(SNELL_WINDOW_COS - 0.04, SNELL_WINDOW_COS + 0.04, dot(ray, up));
         behind = mix(body, lit * UNDERSIDE_TRANSMISSION, window);
+        shown = UNDERSIDE_TRANSMISSION * window;
     }
     let bottom = exp(-absorption_shallow * path);
     let own = vec3<f32>(1.0) - exp(-absorption_deep * path);
-    return behind * bottom + body * own;
+    var out: UnderWater;
+    out.radiance = behind * bottom + body * own;
+    out.through = bottom * shown;
+    return out;
 }
 
 struct WaterHit {

@@ -226,7 +226,7 @@ impl Pipelines {
                     HDR_FORMAT,
                     Some(wgpu::BlendState {
                         color: add(wgpu::BlendFactor::DstAlpha),
-                        alpha: add(wgpu::BlendFactor::Zero),
+                        alpha: add(wgpu::BlendFactor::One),
                     }),
                 )],
                 depth: Some((DEPTH_FORMAT, wgpu::CompareFunction::Equal, false)),
