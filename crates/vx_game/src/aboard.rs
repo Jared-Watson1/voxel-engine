@@ -268,6 +268,10 @@ impl Hauler {
             return;
         };
         let up = geometry::radial_up(state.pose.position_m);
+        if state.waits_for_ground {
+            // Just placed: its height is still that of before.
+            return;
+        }
         let seen = Seen {
             aboard: ctx.view.aboard() == Some(id),
             seated: ctx.view.seat().is_some_and(|(ship, _)| ship == id),

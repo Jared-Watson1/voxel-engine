@@ -123,6 +123,9 @@ A and D turn, Space climbs, C descends, and letting go holds speed and height.";
 
     fn scene_ready(&mut self, ctx: &mut Ctx) {
         if ctx.args.no_ships {
+            // Nothing to fly.
+            ctx.shell.failed |= self.script.is_some();
+            ctx.shell.finished |= self.script.is_some();
             return;
         }
         if self.ship.is_none() {
