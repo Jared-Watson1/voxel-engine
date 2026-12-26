@@ -1,0 +1,90 @@
+// The main ship (D98): the corridor and the cabin at hatch 1, with the collar in which a ship docks.
+// Places are in hull voxels from the drawing station.js: x from the centre plane to starboard, y from
+// the corridor's floor, z back from where the corridor begins. tools/test_asset/box/sheet.ron
+// explains the fields.
+(
+    name: "mothership",
+    rooms: [
+        (name: "corridor", space: (cells: (-10, 0, 2, 10, 19, 197))),
+        (name: "cabin", space: (cells: (13, 0, 118, 31, 18, 145))),
+        (name: "hatch", space: (cells: (11, 0, 64, 72, 15, 75))),
+    ],
+
+    parts: [
+        // The sign of cabin 3 is drawn in the place of cabin 1's: over its door.
+        (name: "sign 8", shift: (vox: (0, 3.7, -11.6))),
+        // Half a metre deep, on the wall of the corridor.
+        (name: "lockers 2", solid: true),
+    ],
+
+    pieces: [
+        // Slides to the bow, into the pocket beside the collar.
+        (name: "hatch", parts: ["hatch"], motions: [(Door("hatch 1"), Slide(by: (vox: (0, 0, -12))))]),
+    ],
+
+    // At the outer end of the collar, so that whoever stands in the collar is in this ship.
+    doors: [
+        (name: "hatch 1", way: (cells: (67, 0, 64, 72, 15, 75)), out: "starboard", open_s: 2),
+    ],
+
+    docks: [
+        (name: "hatch 1", door: "hatch 1", centre: (vox: (72.5, 0, 70)), outward: "starboard", up: "up"),
+    ],
+
+    spots: [
+        // The panel in the collar, the leaf from either side.
+        (target: (vox: (62, 8, 64, 65, 13, 65.5)), what: Door("hatch 1"), reach_m: 2),
+        (target: (vox: (66.5, 0, 64, 69, 16, 76)), what: Door("hatch 1"), reach_m: 3),
+    ],
+
+    slots: [
+        (name: "hatch 2", at: (vox: (-34.5, 0, 22))),
+        (name: "hatch 4", at: (vox: (-34.5, 0, 178))),
+    ],
+
+    // It has neither legs nor thrusters: the engine holds it where it is put. The masses only fill
+    // the description.
+    physics: (
+        dry_mass_kg: 12000000,
+        centre_of_mass: (vox: (0, 6, 334)),
+        inertia_half: (20, 13, 60),
+        // The outside coarsely, for contacts. The hangar is open.
+        hull: [
+            (vox: (-96.5, -66, -310, 99.5, 98, -26)), // the rooms under the bridge
+            (vox: (-60.5, 98, -246, 63.5, 162, -114)), // the bridge
+            (vox: (-44.5, 98, -114, 47.5, 154, -22)), // the house behind it
+            (vox: (-40.5, -34, -342, 43.5, 26, -310)), // the bow
+            (vox: (-32.5, -22, -26, 35.5, 38, 426)), // the neck with the corridor
+            (vox: (-32.5, -90, -6, 35.5, -22, 394)), // the containers under it
+            (vox: (-152.5, -106, 426, 163.5, -66, 750)), // the hangar: its floor
+            (vox: (-152.5, 50, 426, 163.5, 106, 750)), // its roof
+            (vox: (-152.5, -66, 466, -96.5, 50, 710)), // its port wall
+            (vox: (-152.5, -66, 426, 163.5, 50, 466)), // its wall to the bow
+            (vox: (-152.5, -66, 710, 163.5, 50, 750)), // its wall to the stern
+            (vox: (-120.5, -98, 750, 123.5, 114, 942)), // the engine block
+            (vox: (-116.5, -98, 942, 119.5, 114, 1014)), // the engines
+            (vox: (-344.5, 14, 794, -120.5, 22, 886)), // the radiator to port
+            (vox: (123.5, 14, 794, 347.5, 22, 886)), // the radiator to starboard
+            (vox: (35.5, -3, 62, 65.5, 19, 78)), // the collar of hatch 1, short of the docked ship's legs
+        ],
+        air: (
+            drag_area_m2: (0, 0, 0),
+            lift_area_m2: 0,
+            centre: (vox: (0, 6, 334)),
+            spin_damping_n_m_s: 0,
+        ),
+        tank: (capacity_kg: 0, centre: (vox: (0, 6, 334)), burn_kg_n_s: 0),
+        hold: (vox: (0, 6, 334)),
+        handling: (
+            cruise_m_s: 0,
+            boost_m_s: 0,
+            hover_m_s: 0,
+            hover_below_m: 0,
+            climb_m_s: 0,
+            accel_m_s2: 0,
+            turn_rad_s: 0,
+            lean_rad: 0,
+            hard_landing_m_s: 0,
+        ),
+    ),
+)

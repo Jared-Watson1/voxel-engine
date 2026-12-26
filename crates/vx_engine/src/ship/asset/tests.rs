@@ -52,6 +52,11 @@ fn a_sheet_gives_names_their_places() {
     assert_eq!((door.out, door.open_s), (DVec3::X, 1.5));
     let ramp = door.ramp.unwrap();
     assert_eq!(ramp.piece, 1);
+    let [dock] = model.docks[..] else {
+        panic!("{:?}", model.docks);
+    };
+    assert_eq!((dock.door, dock.outward, dock.up), (0, DVec3::X, DVec3::Y));
+    near(dock.centre_m, [0.5625, 0.0, 0.375]);
     near(ramp.top_m, [0.5625, 0.0, 0.375]);
 
     let crate_ = &model.parts[0];
@@ -126,6 +131,7 @@ fn without_a_sheet_everything_stands_and_is_lit() {
     near(model.rooms[0].min_m, [-0.4375, 0.0, 0.125]);
     near(model.rooms[0].max_m, [0.3125, 0.5, 1.125]);
     assert_eq!(model.parts[0].room, Some(0));
+    assert!(model.docks.is_empty());
     let placed: Vec<_> = model.parts.iter().map(|p| (p.solid, p.piece)).collect();
     assert_eq!(placed, [(true, 0), (true, 0), (true, 1)]);
     assert_eq!((model.lamps.len(), model.low_lamps.len()), (1, 1));
@@ -212,7 +218,7 @@ fn a_turned_part_keeps_its_corners_normals_and_screens() {
 /// The assets that ship: no sheet is needed to load, stand and be lit.
 #[test]
 fn the_drawings_in_the_repo_load_and_build() {
-    for name in ["hauler", "shuttle", "fuel-pump"] {
+    for name in ["hauler", "shuttle", "fuel-pump", "mothership"] {
         let dir = repo("assets/models").join(name);
         let model = load(&dir).unwrap();
         assert_eq!(model.name, name);
@@ -268,6 +274,14 @@ fn mistakes_in_a_sheet_are_errors() {
         ("(paints: [(colour: \"#808080\")])", "one of roughness"),
         ("(paints: [(colour: \"grey\", glow: 1)])", "not a colour"),
         ("(parts: [(name: \"crate\", room: \"attic\")])", "attic"),
+        (
+            "(docks: [(name: \"a\", door: \"lid\", centre: (0, 0, 0), outward: \"port\", up: \"up\")])",
+            "dock \"a\": there is no door \"lid\"",
+        ),
+        (
+            "(docks: [(name: \"a\", door: \"lid\", centre: (0, 0, 0), outward: \"up\", up: \"up\")])",
+            "right angle",
+        ),
         (
             "(pieces: [(name: \"a\", parts: [\"door\"]), (name: \"b\", parts: [\"leaf\"])])",
             "belongs to piece \"a\"",

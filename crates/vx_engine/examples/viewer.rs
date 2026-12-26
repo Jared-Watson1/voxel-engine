@@ -27,6 +27,7 @@ const DRIVE_S: f64 = 1.0;
 struct Args {
     asset: Option<PathBuf>,
     view: Option<String>,
+    look: Option<[DVec3; 2]>,
 }
 
 struct Viewer {
@@ -36,6 +37,8 @@ struct Viewer {
     /// `outside`, or a room by its name.
     view: String,
     ship: Option<ShipId>,
+    /// The eye and what it looks at in ship space, before `view`.
+    look: Option<[DVec3; 2]>,
     /// The search for a place for it.
     searching: Option<Receiver<Site>>,
     /// The ship stands on the ground and the player before it.
@@ -65,6 +68,8 @@ open ground, with the sun on the side that shows.
 OPTIONS:
     --view <outside|room>   where the picture is taken from (default outside); the room of an
                             asset without a sheet is called inside
+    --look <x,y,z,x,y,z>    the picture from the first place to the second, in metres of ship space
+                            (x starboard, y up, z astern), in place of --view
     --screenshot <path>     save a PNG once the asset is built, exit
     --time-of-day <f>       local solar time, fraction of a day (0.25 sunrise)
     --seed <n>              another planet (default 7)
@@ -91,6 +96,15 @@ quits.";
     ) -> anyhow::Result<bool> {
         match flag {
             "--view" => args.view = Some(rest.next().context("--view needs a value")?),
+            "--look" => {
+                let text = rest.next().context("--look needs a value")?;
+                let numbers: Result<Vec<f64>, _> = text.split(',').map(str::parse).collect();
+                let &[a, b, c, x, y, z] = numbers.context("--look needs numbers")?.as_slice()
+                else {
+                    anyhow::bail!("--look needs six numbers");
+                };
+                args.look = Some([DVec3::new(a, b, c), DVec3::new(x, y, z)]);
+            }
             _ if flag.starts_with('-') || args.asset.is_some() => return Ok(false),
             _ => {
                 let dir = PathBuf::from(flag);
@@ -123,6 +137,7 @@ quits.";
             assets,
             shown,
             view: args.view.unwrap_or_else(|| "outside".into()),
+            look: args.look,
             ship: None,
             searching: None,
             placed: false,
@@ -386,6 +401,12 @@ impl Viewer {
             return;
         };
         self.note = None;
+        if let Some([eye, at]) = self.look {
+            ctx.view.player.mode = PlayerMode::Fly;
+            ctx.view.camera.position = WorldPos::body_fixed(site.pose.point_out(eye));
+            ctx.view.face(site.pose.dir_out(at - eye));
+            return;
+        }
         if self.view != "outside" {
             // The field knows the ship where `place` has just put it.
             let air = |p: DVec3| ctx.ships.distance_m(site.pose.point_out(p));

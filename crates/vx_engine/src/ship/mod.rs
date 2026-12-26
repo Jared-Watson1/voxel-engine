@@ -18,6 +18,8 @@ mod ground;
 mod light;
 mod mesh;
 pub mod model;
+#[cfg(test)]
+mod mothership_tests;
 mod range;
 pub mod room;
 mod sheet;
