@@ -75,7 +75,7 @@ fn paints_keep_their_colour_and_kind() {
 #[test]
 fn parts_lamps_and_screens_keep_their_places() {
     let art = read(&path()).unwrap();
-    let [crate_, leaf] = art.parts.as_slice() else {
+    let [crate_, leaf, panel] = art.parts.as_slice() else {
         panic!("{} parts", art.parts.len());
     };
     assert_eq!((crate_.name.as_str(), crate_.group.as_str()), ("crate", ""));
@@ -94,6 +94,14 @@ fn parts_lamps_and_screens_keep_their_places() {
     assert_eq!((leaf.name.as_str(), leaf.group.as_str()), ("leaf", "door"));
     assert_eq!((leaf.voxel, leaf.at), (0.5, DVec3::new(7.0, 1.0, 2.0)));
     assert_eq!(leaf.grid.size, UVec3::new(2, 6, 4));
+    assert!(crate_.turn.is_none() && leaf.turn.is_none());
+    assert_eq!(panel.group, "lean");
+    assert_eq!((panel.voxel, panel.at), (0.5, DVec3::ZERO));
+    let (turn, shift) = panel.turn.unwrap();
+    assert!(shift.distance(DVec3::new(3.0, 2.0, 4.0)) < 1e-9, "{shift}");
+    let (lean, round) = (35f64.to_radians(), 30f64.to_radians());
+    let drawn = DQuat::from_rotation_y(round) * DQuat::from_rotation_x(-lean);
+    assert!(turn.dot(drawn).abs() > 1.0 - 1e-12, "{turn} for {drawn}");
 
     let lamp = art.lamps[0];
     assert_eq!(lamp.at, DVec3::new(3.5, 4.5, 5.0));
@@ -107,6 +115,17 @@ fn parts_lamps_and_screens_keep_their_places() {
         art.screens[0].corners,
         corners.map(|[x, y]| DVec3::new(x, y, 1.1))
     );
+}
+
+#[test]
+fn a_file_of_format_1_still_loads() {
+    let old = path().with_file_name("../box_format_1.vxm");
+    let old = read(&old).unwrap();
+    let mut now = read(&path()).unwrap();
+    // What the drawing has got since.
+    now.parts.pop();
+    now.screens.pop();
+    assert_eq!(old, now);
 }
 
 #[test]
@@ -128,10 +147,10 @@ fn a_foreign_or_newer_file_says_so() {
             .unwrap_err()
             .contains("not a file of tools/asset")
     );
-    bytes[MAGIC.len()] = 2;
+    bytes[MAGIC.len()] = 3;
     let error = decode(&bytes).unwrap_err();
     assert!(
-        error.contains("format 2") && error.contains("build it again"),
+        error.contains("format 3") && error.contains("build it again"),
         "{error}"
     );
     let missing = read(Path::new("/no/such/art.vxm")).unwrap_err().to_string();

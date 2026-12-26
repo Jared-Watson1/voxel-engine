@@ -2,13 +2,14 @@
 //! collision field (D83, D84, D86). One job builds a ship; the work inside it is split over
 //! scoped threads, because a job that waited for other jobs would never end with one worker.
 
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 use glam::DVec3;
 use vx_core::ship_mesh::{MAX_LIGHT_MAP, ShipMesh};
 
 use super::field::HullField;
-use super::model::{PaintKind, Part, PartGrid, ShipModel};
+use super::model::{PaintKind, Part, PartGrid, Rest, ShipModel};
 use super::{light, mesh};
 
 /// A ship ready to draw and to walk in.
@@ -99,12 +100,18 @@ fn check(model: &ShipModel) -> Result<(), ShipError> {
     if model.pieces.is_empty() || model.pieces.len() > u16::MAX as usize {
         return fail("pieces", "piece 0, the ship itself, is needed");
     }
+    for piece in &model.pieces {
+        let rest = &piece.rest;
+        if !(rest.turn.is_normalized() && rest.shift_m.is_finite()) {
+            return fail(&piece.name, "its turn or shift is not a usable number");
+        }
+    }
     for part in &model.parts {
         grid(&part.name, &part.grid, part.voxel_m, part.at_m)?;
         if part.piece as usize >= model.pieces.len() {
             return fail(&part.name, "its piece is not there");
         }
-        if part.solid && part.piece != 0 {
+        if part.solid && !model.stands_still(part.piece) {
             return fail(
                 &part.name,
                 "it moves, so it cannot be solid: give its piece `blocks`",
@@ -128,6 +135,10 @@ fn check(model: &ShipModel) -> Result<(), ShipError> {
         .any(|s| s.room as usize >= model.rooms.len())
     {
         return fail("screens", "a room is not there");
+    }
+    let stands = |piece: u16| usize::from(piece) < model.pieces.len() && model.stands_still(piece);
+    if !model.screens.iter().all(|s| stands(s.piece)) {
+        return fail("screens", "a piece is not there, or it moves");
     }
     let extent = Cells::span(model, |_| true);
     let border = 2.0 * HullField::border_cells(hull.voxel_m);
@@ -177,13 +188,12 @@ pub(crate) struct Cells {
 
 impl Cells {
     fn span(model: &ShipModel, with: impl Fn(&Part) -> bool) -> (DVec3, DVec3) {
-        let end =
-            |grid: &PartGrid, at_m: DVec3, voxel_m: f64| at_m + grid.size.as_dvec3() * voxel_m;
         let hull = &model.hull;
-        let mut span = (hull.at_m, end(&hull.grid, hull.at_m, hull.voxel_m));
+        let end = hull.at_m + hull.grid.size.as_dvec3() * hull.voxel_m;
+        let mut span = (hull.at_m, end);
         for p in model.parts.iter().filter(|p| with(p)) {
-            span.0 = span.0.min(p.at_m);
-            span.1 = span.1.max(end(&p.grid, p.at_m, p.voxel_m));
+            let (low, high) = model.span_of(p);
+            span = (span.0.min(low), span.1.max(high));
         }
         span
     }
@@ -289,8 +299,21 @@ struct Reach {
     overlaps: Vec<Vec<(usize, f32)>>,
 }
 
-/// Calls `each` with the index and the filling of every cell of `cells` that `part` reaches.
-pub(crate) fn fillings(part: &Part, cells: &Cells, mut each: impl FnMut(usize, &Filling)) {
+/// Calls `each` with the index and the filling of every cell of `cells` that a part of `model`
+/// reaches.
+pub(crate) fn fillings(
+    model: &ShipModel,
+    part: &Part,
+    cells: &Cells,
+    mut each: impl FnMut(usize, &Filling),
+) {
+    let rest = model.rest_of(part);
+    if rest.is_turned() {
+        for (cell, filling) in turned_fillings(part, rest, cells) {
+            each(cell, &filling);
+        }
+        return;
+    }
     let start = cells.local(part.at_m);
     let edge = part.voxel_m / cells.voxel_m;
     let size = part.grid.size.to_array().map(|s| s as usize);
@@ -318,58 +341,15 @@ pub(crate) fn fillings(part: &Part, cells: &Cells, mut each: impl FnMut(usize, &
             overlaps,
         }
     });
-    let paints: Vec<Filling> = part
-        .grid
-        .paints
-        .iter()
-        .map(|paint| {
-            let colour = linear(paint.rgb);
-            let mut f = Filling {
-                any: 1.0,
-                opaque: 1.0,
-                ..Filling::default()
-            };
-            match paint.kind {
-                PaintKind::Solid { .. } => f.colour = colour,
-                PaintKind::Glass { .. } => f.opaque = 0.0,
-                PaintKind::Glow { strength } => {
-                    f.colour = glam::Vec3::splat(GLOW_ALBEDO);
-                    f.glowing = 1.0;
-                    f.glow = colour * strength;
-                }
-                PaintKind::Lamp { strength } => {
-                    f.colour = glam::Vec3::splat(GLOW_ALBEDO);
-                    f.glowing = 1.0;
-                    f.lamp = colour * strength;
-                }
-            }
-            f
-        })
-        .collect();
+    let paints = paint_fillings(part);
     let [nx, ny, nz] = [0, 1, 2].map(|k| axes[k].count);
     let mut sums = vec![Filling::default(); nx * ny * nz];
-    let strides = [1, size[0], size[0] * size[1]];
     for (i, &paint) in part.grid.cells.iter().enumerate() {
         if paint == 0 {
             continue;
         }
         let f = &paints[paint as usize - 1];
-        let free = |face: usize| {
-            let k = face / 2;
-            let at = i / strides[k] % size[k];
-            let next = if face.is_multiple_of(2) {
-                (at + 1 < size[k]).then(|| i + strides[k])
-            } else {
-                (at > 0).then(|| i - strides[k])
-            };
-            let next = next.map_or(0, |n| part.grid.cells[n]);
-            next == 0 || paints[next as usize - 1].opaque == 0.0
-        };
-        let bare: [bool; 6] = if f.glowing > 0.0 {
-            std::array::from_fn(free)
-        } else {
-            [false; 6]
-        };
+        let bare = bare_faces(part, &paints, i);
         for &(z, lz) in &axes[2].overlaps[i / (size[0] * size[1])] {
             for &(y, ly) in &axes[1].overlaps[i / size[0] % size[1]] {
                 for &(x, lx) in &axes[0].overlaps[i % size[0]] {
@@ -395,6 +375,99 @@ pub(crate) fn fillings(part: &Part, cells: &Cells, mut each: impl FnMut(usize, &
         let c = [i % nx, i / nx % ny, i / (nx * ny)];
         each(cells.index([0, 1, 2].map(|k| axes[k].low + c[k])), sum);
     }
+}
+
+/// What a full cell of each paint holds.
+fn paint_fillings(part: &Part) -> Vec<Filling> {
+    let paints = part.grid.paints.iter();
+    paints
+        .map(|paint| {
+            let colour = linear(paint.rgb);
+            let mut f = Filling {
+                any: 1.0,
+                opaque: 1.0,
+                ..Filling::default()
+            };
+            match paint.kind {
+                PaintKind::Solid { .. } => f.colour = colour,
+                PaintKind::Glass { .. } => f.opaque = 0.0,
+                PaintKind::Glow { strength } => {
+                    f.colour = glam::Vec3::splat(GLOW_ALBEDO);
+                    f.glowing = 1.0;
+                    f.glow = colour * strength;
+                }
+                PaintKind::Lamp { strength } => {
+                    f.colour = glam::Vec3::splat(GLOW_ALBEDO);
+                    f.glowing = 1.0;
+                    f.lamp = colour * strength;
+                }
+            }
+            f
+        })
+        .collect()
+}
+
+/// The faces of a glowing voxel that are free or behind glass.
+fn bare_faces(part: &Part, paints: &[Filling], voxel: usize) -> [bool; 6] {
+    let cells = &part.grid.cells;
+    if paints[cells[voxel] as usize - 1].glowing == 0.0 {
+        return [false; 6];
+    }
+    let size = part.grid.size.to_array().map(|s| s as usize);
+    let strides = [1, size[0], size[0] * size[1]];
+    std::array::from_fn(|face| {
+        let k = face / 2;
+        let at = voxel / strides[k] % size[k];
+        let next = if face.is_multiple_of(2) {
+            (at + 1 < size[k]).then(|| voxel + strides[k])
+        } else {
+            (at > 0).then(|| voxel - strides[k])
+        };
+        let next = next.map_or(0, |n| cells[n]);
+        next == 0 || paints[next as usize - 1].opaque == 0.0
+    })
+}
+
+/// Points along the edge of a voxel as large as a cell at which a turned part is looked up.
+const TURNED_POINTS: f64 = 4.0;
+
+/// The fillings of a part that does not lie along the axes, from points spread in its voxels.
+fn turned_fillings(part: &Part, rest: Rest, cells: &Cells) -> BTreeMap<usize, Filling> {
+    let paints = paint_fillings(part);
+    let edge = part.voxel_m / cells.voxel_m;
+    let points = (edge * TURNED_POINTS).ceil().max(1.0) as usize;
+    let share = (edge / points as f64).powi(3) as f32;
+    // The face of a cell that each of the part's faces looks along most.
+    let faces = mesh::FACES.map(|f| mesh::nearest_face(rest.turn * DVec3::from_array(f.map(f64::from))));
+    let [w, h] = [part.grid.size.x as usize, part.grid.size.y as usize];
+    let mut sums = BTreeMap::<usize, Filling>::new();
+    for (i, &paint) in part.grid.cells.iter().enumerate().filter(|(_, c)| **c != 0) {
+        let f = &paints[paint as usize - 1];
+        let mut one = Filling {
+            any: share * f.any,
+            opaque: share * f.opaque,
+            colour: share * f.colour,
+            glowing: share * f.glowing,
+            glow: share * f.glow,
+            lamp: share * f.lamp,
+            ..Filling::default()
+        };
+        for (face, _) in bare_faces(part, &paints, i).iter().enumerate().filter(|b| *b.1) {
+            one.glow_faces[usize::from(faces[face])] += share / edge as f32;
+        }
+        let voxel = [i % w, i / w % h, i / (w * h)];
+        for n in 0..points.pow(3) {
+            let point = [n % points, n / points % points, n / (points * points)];
+            let at = [0, 1, 2].map(|k| voxel[k] as f64 + (point[k] as f64 + 0.5) / points as f64);
+            let p = rest.point_out(part.at_m + DVec3::from_array(at) * part.voxel_m);
+            let c = cells.local(p).floor().to_array();
+            if (0..3).all(|k| c[k] >= 0.0 && c[k] < cells.size[k] as f64) {
+                let cell = cells.index(c.map(|c| c as usize));
+                sums.entry(cell).or_default().add(&one);
+            }
+        }
+    }
+    sums
 }
 
 /// Linear colour of an sRGB one.
@@ -460,7 +533,7 @@ mod tests {
         part.at_m += DVec3::new(0.0625, 0.0, 0.015_625);
         let cells = Cells::around(&model, 1, |_| true);
         let mut shares = Vec::new();
-        fillings(&model.parts[0], &cells, |_, f| {
+        fillings(&model, &model.parts[0], &cells, |_, f| {
             assert!((f.colour - f.opaque).abs().max_element() < 1e-6);
             shares.push(f.any);
         });
@@ -470,6 +543,66 @@ mod tests {
         for (s, e) in shares.iter().zip(expected) {
             assert!((s - e).abs() < 1e-5, "{shares:?}");
         }
+    }
+
+    /// The table of the test ship, on a piece that leans it.
+    fn leaning() -> ShipModel {
+        let mut model = test_ship();
+        let turn = glam::DQuat::from_rotation_y(0.4) * glam::DQuat::from_rotation_x(-0.6);
+        let middle = DVec3::new(0.0, 1.2, 1.9);
+        let part = &mut model.parts[0];
+        let own = part.at_m + part.grid.size.as_dvec3() * part.voxel_m * 0.5;
+        part.piece = model.pieces.len() as u16;
+        model.pieces.push(crate::ship::model::Piece {
+            name: "table".into(),
+            rest: Rest {
+                turn,
+                shift_m: middle - turn * own,
+            },
+            ..Default::default()
+        });
+        model
+    }
+
+    #[test]
+    fn a_turned_part_fills_as_much_and_stops_the_walker_where_it_lies() {
+        let model = leaning();
+        let cells = Cells::around(&model, 1, |_| true);
+        let sum = |model: &ShipModel| {
+            let mut sum = 0.0;
+            fillings(model, &model.parts[0], &cells, |_, f| sum += f.any);
+            sum
+        };
+        let (upright, turned) = (sum(&test_ship()), sum(&model));
+        assert!((turned / upright - 1.0).abs() < 1e-3, "{turned} of {upright}");
+
+        let field = HullField::new(&model, 2);
+        // The middle of its plate, before and after the turn.
+        let part = &model.parts[0];
+        let plate = part.at_m + DVec3::new(16.0, 23.5, 12.0) * part.voxel_m;
+        let lies = model.pieces[3].rest.point_out(plate);
+        assert!(field.distance_m(lies) < 0.05, "{}", field.distance_m(lies));
+        assert!(field.distance_m(plate) > 0.05, "{}", field.distance_m(plate));
+    }
+
+    #[test]
+    fn a_turned_part_is_lit_without_its_own_shadow() {
+        let model = leaning();
+        let faces = mesh::Faces::new(&model).unwrap();
+        let light = light::bake(&model, &faces, 4);
+        // The top of the plate leans back under the lamp: no texel in its middle is dark.
+        let top = faces.quads.iter().find(|q| q.grid == 1 && q.face == 2);
+        let top = top.unwrap();
+        let mean = |word: u32| (word & 511) * (1 << (word >> 27));
+        let at = |a: u32, b: u32| {
+            mean(light.lamps[((top.at[1] + b) * light.size.0 + top.at[0] + a) as usize])
+        };
+        let all: Vec<u32> = (1..top.texels[1] - 1)
+            .flat_map(|b| (1..top.texels[0] - 1).map(move |a| (a, b)))
+            .map(|(a, b)| at(a, b))
+            .collect();
+        let (low, high) = (all.iter().min().unwrap(), all.iter().max().unwrap());
+        assert!(low * 2 > *high, "from {low} to {high}");
     }
 
     /// `tools/dev cargo test --profile fast --workspace big_ship -- --ignored --nocapture`

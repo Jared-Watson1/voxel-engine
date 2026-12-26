@@ -5,8 +5,8 @@ use glam::{DVec3, UVec3};
 use vx_physics::{AirShape, Handling, ShipBox, ShipDesc, Tank};
 
 use super::model::{
-    Door, Drive, Hull, Lamp, Motion, Paint, PaintKind, Part, PartGrid, Piece, Ramp, Room, Screen,
-    Seat, ShipModel, Spot, SpotKind,
+    Door, Drive, Hull, Lamp, Motion, Paint, PaintKind, Part, PartGrid, Piece, Ramp, Rest, Room,
+    Screen, Seat, ShipModel, Spot, SpotKind,
 };
 
 pub(crate) const VOXEL_M: f64 = 0.125;
@@ -194,11 +194,13 @@ pub(crate) fn test_ship() -> ShipModel {
         pieces: vec![
             Piece {
                 name: "ship".into(),
+                rest: Rest::default(),
                 motions: Vec::new(),
                 blocks: Vec::new(),
             },
             Piece {
                 name: "door leaf".into(),
+                rest: Rest::default(),
                 motions: vec![(
                     Drive::Door(0),
                     Motion::Slide {
@@ -209,6 +211,7 @@ pub(crate) fn test_ship() -> ShipModel {
             },
             Piece {
                 name: "ramp".into(),
+                rest: Rest::default(),
                 motions: vec![
                     (Drive::Door(0), Motion::Show { above: 0.0 }),
                     (
@@ -280,6 +283,7 @@ pub(crate) fn test_ship() -> ShipModel {
             ],
             uv: [0.0, 0.0, 0.5, 1.0],
             room: FRONT,
+            piece: 0,
         }],
         slots: Vec::new(),
         physics: physics(),

@@ -54,7 +54,7 @@ impl HullField {
             room[c] = if solid[c] { 0 } else { model.hull.room[h] };
         }
         for part in model.parts.iter().filter(|p| p.solid) {
-            fillings(part, cells, |c, f| solid[c] |= f.any > FILLED);
+            fillings(model, part, cells, |c, f| solid[c] |= f.any > FILLED);
         }
         (solid, room)
     }

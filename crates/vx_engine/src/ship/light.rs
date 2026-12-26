@@ -22,6 +22,9 @@ const BOUNCES: usize = 3;
 const SKY_TURNS: usize = 8;
 /// Distance of a sample from its face, in cells.
 const LIFT: f32 = 0.05;
+/// The same for a face that does not lie along the axes: clear of the steps in which the lattice
+/// holds its own part.
+const TURNED_LIFT: f32 = 1.0;
 /// Share of the light on a face that what blocks its view gets too: the parts have no light of
 /// their own in the solve.
 const NEAR_BOUNCED: f32 = 0.7;
@@ -111,6 +114,10 @@ pub(crate) fn bake(model: &ShipModel, faces: &Faces, threads: usize) -> ShipLigh
         let (quad, _) = place(i);
         (quad, cell, lit.open)
     });
+    let is_turned = |quad: &Quad| {
+        let part = &model.parts[quad.grid as usize - 1];
+        model.rest_of(part).is_turned()
+    };
     let openness = PartOpenness::new(on_faces.filter(|(quad, ..)| quad.grid != 0));
     let mut texels = vec![Texel::default(); owner.len()];
     in_blocks(&mut texels, 1024, threads, |first, block| {
@@ -122,7 +129,7 @@ pub(crate) fn bake(model: &ShipModel, faces: &Faces, threads: usize) -> ShipLigh
             } else {
                 let start = first_texel[owner[i] as usize];
                 let mut near = smooth_on_quad(&on_parts[start..], quad, texel);
-                near.open = openness.around(&scene, quad, on_parts[i].1);
+                near.open = openness.around(&scene, quad, on_parts[i].1, is_turned(quad));
                 near.texel(part_corner(model, quad, texel))
             };
         }
@@ -335,12 +342,16 @@ fn part_light(
         };
         at[axis] += (share * side).clamp(inset, side - inset);
     }
-    let surface = scene.cells.local(part.at_m + at * part.voxel_m).as_vec3();
-    let normal = normal_of(quad.face);
-    let mut p = surface + normal * LIFT;
+    let rest = model.rest_of(part);
+    let surface = rest.point_out(part.at_m + at * part.voxel_m);
+    let surface = scene.cells.local(surface).as_vec3();
+    let turn = rest.turn.as_quat();
+    let normal = turn * normal_of(quad.face);
+    let lift = if rest.is_turned() { TURNED_LIFT } else { LIFT };
+    let mut p = surface + normal * lift;
     if scene.kind[scene.cell_of(p)] == HULL {
         // A face just under the skin of a hull that the lattice makes too thick.
-        p = surface + normal * (0.5 + LIFT);
+        p = surface + normal * (0.5 + lift);
     }
     let mut lit = Lit {
         direct: [0, 1].map(|set| scene.direct(p, normal, set, None)),
@@ -348,7 +359,7 @@ fn part_light(
     };
     let (mut sum, mut near, mut open) = ([Vec3::ZERO; 2], Vec3::ZERO, 0.0);
     for ray in scene.rays(scene.cell_of(p), quad.face, 0.0) {
-        let sight = scene.trace(p, ray, f32::INFINITY, None);
+        let sight = scene.trace(p, turn * ray, f32::INFINITY, None);
         let mut rest = 1.0;
         for (set, sum) in sum.iter_mut().enumerate() {
             let glint;
@@ -375,10 +386,10 @@ fn part_light(
         (sum[set] * share + near * lit.direct[set] * NEAR_DIRECT) / (1.0 - near * NEAR_BOUNCED)
     });
     // A window far off in the hull is a small share of the view: more rays, for the sky alone.
-    for turn in 1..SKY_TURNS {
-        let turn = turn as f32 / SKY_TURNS as f32;
-        for ray in scene.rays(scene.cell_of(p), quad.face, turn) {
-            let sight = scene.trace(p, ray, f32::INFINITY, None);
+    for step in 1..SKY_TURNS {
+        let way_round = step as f32 / SKY_TURNS as f32;
+        for ray in scene.rays(scene.cell_of(p), quad.face, way_round) {
+            let sight = scene.trace(p, turn * ray, f32::INFINITY, None);
             open += f32::from(u8::from(sight.hit == Hit::SKY));
         }
     }
@@ -409,10 +420,14 @@ impl PartOpenness {
         (quad.grid, quad.face, quad.low[d], cell)
     }
 
-    fn around(&self, scene: &Scene, quad: &Quad, cell: usize) -> f32 {
-        let (_, u, w) = axes(quad.face);
-        let near = NEIGHBOURS.iter().filter_map(|s| {
+    /// A turned face runs through layers of cells, so those before and behind count too.
+    fn around(&self, scene: &Scene, quad: &Quad, cell: usize, is_turned: bool) -> f32 {
+        let (d, u, w) = axes(quad.face);
+        let layers = if is_turned { -1..=1 } else { 0..=0 };
+        let steps = layers.flat_map(|l| NEIGHBOURS.iter().map(move |s| (l, s)));
+        let near = steps.filter_map(|(l, s)| {
             let there = scene.step(scene.step(cell, u, s[0]), w, s[1]);
+            let there = scene.step(there, d, l);
             // A part may stand in a wall, with the open on its other side.
             let light_runs_on = scene.room.get(there) == Some(&scene.room[cell]);
             let (sum, count) = self

@@ -153,6 +153,7 @@ fn physics(model: &ShipModel, n: &mut Numbers) {
     );
     n.within("tank: capacity_kg", p.tank.capacity_kg, NOT_NEGATIVE);
     n.within("tank: burn_kg_n_s", p.tank.burn_kg_n_s, NOT_NEGATIVE);
+    n.within("tank: reserve_thrust", p.tank.reserve_thrust, 0.0..=1.0);
     let h = &p.handling;
     for (what, value) in [
         ("cruise_m_s", h.cruise_m_s),
@@ -166,5 +167,9 @@ fn physics(model: &ShipModel, n: &mut Numbers) {
         ("hard_landing_m_s", h.hard_landing_m_s),
     ] {
         n.within(&format!("handling: {what}"), value, NOT_NEGATIVE);
+    }
+    if let Some(fast) = &h.fast {
+        n.within("handling, fast: accel_m_s2", fast.accel_m_s2, SOME);
+        n.within("handling, fast: top_m_s", fast.top_m_s, SOME);
     }
 }

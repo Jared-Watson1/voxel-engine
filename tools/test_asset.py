@@ -206,18 +206,32 @@ class AssetTest(unittest.TestCase):
     def test_recipes_take_drop_and_replace_parts(self):
         base = {"files": ["box.js"], "make": "BOX.build()"}
         names = lambda **more: [(p["name"], p["group"]) for p in self.export({**base, **more})["parts"]]
-        self.assertEqual(names(), [("crate", ""), ("leaf", "door")])
-        self.assertEqual(names(drop=["door"]), [("crate", "")])
-        self.assertEqual(names(drop=["cr*"]), [("leaf", "door")])
+        lean = ("panel", "lean")
+        self.assertEqual(names(), [("crate", ""), ("leaf", "door"), lean])
+        self.assertEqual(names(drop=["door"]), [("crate", ""), lean])
+        self.assertEqual(names(drop=["cr*"]), [("leaf", "door"), lean])
         self.assertEqual(names(states={"open": "BOX.build({open:true})"},
                                take=[{"name": "aside", "state": "open", "part": "door"}])[-1], ("aside", "aside"))
         self.assertEqual(names(take=[{"name": "pane", "cells": [-1, 2, 0, 0, 2, 0]}])[-1], ("pane", "pane"))
         smaller = self.export({**base, "replace": {"crate": "{g: THINGS.crate(), s: 0.125}"}})["parts"][0]
         self.assertEqual(smaller["size"], [1 / 16] * 3)
-        for more, word in (({"drop": ["lid"]}, "There are: crate, leaf, door"),
+        for more, word in (({"drop": ["lid"]}, "There are: crate, leaf, door, panel, lean"),
                            ({"take": [{"name": "x", "cells": [0, 0, 5, 1, 1, 6]}]}, "empty there"),
                            ({"take": [{"name": "x", "state": "up", "part": "door"}]}, 'no state "up"')):
             self.assertIn(word, self.export({**base, **more}))
+
+    def test_a_group_lies_as_its_matrix_says(self):
+        text = ("const MINE = m => ({ ...BOX.build(), groups: { lean: m }, "
+                "props: [{ g: THINGS.crate(), at: [1, 0, 0], grp: 'lean' }] });")
+        # A quarter turn about y takes x to -z. The origin is the middle of the hull's floor, (4.5, 0, 5).
+        got = self.draw(text, "MINE([0,0,-1,0, 0,1,0,0, 1,0,0,0, 4.5,1,5,1])")
+        self.assertEqual((got["parts"][0]["at"], got["notes"]), ([0, 1, -1], []))
+        for matrix, word in (("[1, 0]", "16 numbers"),
+                             ("[2,0,0,0, 0,2,0,0, 0,0,2,0, 0,0,0,1]", "cannot be scaled"),
+                             ("[-1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]", "mirrored")):
+            self.assertIn(word, self.draw(text, f"MINE({matrix})"))
+        idle = self.draw("const MINE = () => ({ ...BOX.build(), props: [] });")
+        self.assertIn('groups["lean"] turns nothing', idle["notes"][0])
 
     def test_a_file_beside_the_recipe_counts_as_a_drawing(self):
         self.new()

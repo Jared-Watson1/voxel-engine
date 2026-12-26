@@ -138,7 +138,7 @@ impl Scene {
         // The parts in each cell together, in the order in which cells are first met.
         let mut filled: Vec<(usize, Filling)> = Vec::new();
         for part in model.parts.iter().filter(|p| p.solid) {
-            fillings(part, &cells, |c, f| {
+            fillings(model, part, &cells, |c, f| {
                 if kind[c] == HULL || f.opaque == 0.0 {
                     return;
                 }

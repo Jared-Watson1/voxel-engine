@@ -4,13 +4,14 @@
 use std::ops::RangeInclusive;
 use std::path::Path;
 
-use glam::{DVec3, UVec3};
+use glam::{DQuat, DVec3, UVec3};
 
 use super::build::ShipError;
 use super::model::{Paint, PaintKind, PartGrid};
 
 const MAGIC: &[u8] = b"VXMODEL\n";
-const VERSION: u64 = 1;
+/// The one that is written. Format 1, without turned parts, is read too.
+const VERSION: u64 = 2;
 /// Cells of all grids together, a shared one counted for each part that has it, so that a broken
 /// file cannot ask for all memory.
 const MAX_CELLS: u64 = 256_000_000;
@@ -45,7 +46,10 @@ pub(crate) struct ArtPart {
     pub grid: PartGrid,
     /// Edge of its voxels.
     pub voxel: f64,
+    /// Its first corner, before the turn.
     pub at: DVec3,
+    /// How its group lies: a turn about the hull's first corner, then a shift.
+    pub turn: Option<(DQuat, DVec3)>,
     pub solid: bool,
 }
 
@@ -84,9 +88,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Art, String> {
     };
     let mut r = Reader { rest, cells: 0 };
     let version = r.uint()?;
-    if version != VERSION {
+    if !(1..=VERSION).contains(&version) {
         return Err(format!(
-            "the file has format {version} and this engine reads format {VERSION}; build it again \
+            "the file has format {version} and this engine reads up to format {VERSION}; build it again \
              with the tools/asset of this version"
         ));
     }
@@ -123,6 +127,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Art, String> {
             solid,
             voxel,
             at: r.point()?,
+            turn: if version > 1 && r.uint()? != 0 {
+                Some((r.turn()?, r.point()?))
+            } else {
+                None
+            },
         });
     }
     let lamps = r.lamps()?;
@@ -202,6 +211,15 @@ impl<'a> Reader<'a> {
 
     fn point(&mut self) -> Result<DVec3, String> {
         Ok(DVec3::new(self.real()?, self.real()?, self.real()?))
+    }
+
+    fn turn(&mut self) -> Result<DQuat, String> {
+        let turn = DQuat::from_xyzw(self.real()?, self.real()?, self.real()?, self.real()?);
+        if turn.is_normalized() {
+            Ok(turn)
+        } else {
+            Err(BROKEN.into())
+        }
     }
 
     fn lamps(&mut self) -> Result<Vec<ArtLamp>, String> {

@@ -120,14 +120,93 @@ fn a_sheet_gives_names_their_places() {
 fn without_a_sheet_everything_stands_and_is_lit() {
     let model = load_drawing(&box_dir()).unwrap();
     assert_eq!(model.name, "box");
-    assert_eq!((model.rooms.len(), model.pieces.len()), (1, 1));
+    let pieces: Vec<&str> = model.pieces.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!((model.rooms.len(), pieces), (1, vec!["ship", "lean"]));
     assert_eq!(model.rooms[0].name, "inside");
     near(model.rooms[0].min_m, [-0.4375, 0.0, 0.125]);
     near(model.rooms[0].max_m, [0.3125, 0.5, 1.125]);
     assert_eq!(model.parts[0].room, Some(0));
-    assert!(model.parts.iter().all(|p| p.solid && p.piece == 0));
+    let placed: Vec<_> = model.parts.iter().map(|p| (p.solid, p.piece)).collect();
+    assert_eq!(placed, [(true, 0), (true, 0), (true, 1)]);
     assert_eq!((model.lamps.len(), model.low_lamps.len()), (1, 1));
     build(&model, 2).unwrap();
+}
+
+/// The panel of 4 x 2 x 1 voxels of 1/16 m that `box.js` leans by 35 and turns by 30 degrees.
+#[test]
+fn a_turned_part_keeps_its_corners_normals_and_screens() {
+    let sheet = "(screens: [(drawn: \"dial\", uv: (0, 0, 0.5, 1), room: \"inside\"), \
+                 (drawn: \"gauge\", uv: (0.5, 0, 1, 1), room: \"inside\")])";
+    let model = with_sheet(sheet).unwrap();
+    let (sin, cos) = 35f64.to_radians().sin_cos();
+    let (sin_r, cos_r) = 30f64.to_radians().sin_cos();
+    let axes = [
+        DVec3::new(cos_r, 0.0, -sin_r),
+        DVec3::new(-sin * sin_r, cos, -sin * cos_r),
+        DVec3::new(cos * sin_r, sin, cos * cos_r),
+    ];
+    // Cell (3, 2, 4) of the drawing, whose origin is (4.5, 1, 0).
+    let corner = DVec3::new(-1.5, 1.0, 4.0) * 0.125;
+    let drawn = |p: [f64; 3]| corner + axes[0] * p[0] + axes[1] * p[1] + axes[2] * p[2];
+
+    let part = &model.parts[2];
+    let own = part.piece;
+    assert_eq!((part.name.as_str(), own, part.solid), ("panel", 1, true));
+    assert_eq!(part.room, Some(0));
+    let rest = model.pieces[1].rest;
+    let mesh = build(&model, 2).unwrap().mesh;
+    let of = |screen: bool| {
+        let mut found = Vec::new();
+        for r in mesh.ranges.iter().filter(|r| r.piece == own) {
+            let span = r.first_index as usize..(r.first_index + r.index_count) as usize;
+            for v in mesh.indices[span]
+                .iter()
+                .map(|&i| mesh.vertices[i as usize])
+            {
+                if (v.kind == vx_core::ship_mesh::FaceKind::Screen as u8) == screen {
+                    let p = DVec3::from(v.position_m.map(f64::from));
+                    found.push((rest.point_out(p), v.face));
+                }
+            }
+        }
+        found
+    };
+    let mut met = [false; 8];
+    let body = of(false);
+    assert_eq!(body.len(), 6 * 6);
+    for (p, face) in &body {
+        let corners = (0..8).map(|i| {
+            let on = |k: u32, size: f64| f64::from(i >> k & 1) * size;
+            drawn([on(0, 0.25), on(1, 0.125), on(2, 0.0625)])
+        });
+        let (i, off_m) = corners
+            .map(|c| c.distance(*p))
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        assert!(off_m < 1e-3, "{p} is {off_m} m off");
+        met[i] = true;
+        // The face's normal, turned as the renderer turns it, is that axis of the matrix.
+        let axis = usize::from(*face) / 2;
+        let sign = 1.0 - 2.0 * f64::from(face % 2);
+        let normal = rest.turn * (DVec3::AXES[axis] * sign);
+        assert!(normal.distance(axes[axis] * sign) < 1e-6);
+        assert_eq!(i >> axis & 1 == 1, face % 2 == 0, "on the side it looks to");
+    }
+    assert_eq!(met, [true; 8]);
+
+    let pieces: Vec<u16> = model.screens.iter().map(|s| s.piece).collect();
+    assert_eq!(pieces, [0, own]);
+    let screen = of(true);
+    assert_eq!(screen.len(), 6);
+    for (p, face) in &screen {
+        assert_eq!(*face, 4, "it looks out of the front");
+        let within = *p - drawn([0.0, 0.0, 0.0625]);
+        let [x, y, z] = axes.map(|a| a.dot(within));
+        assert!((0.0..0.25).contains(&x) && (0.0..0.125).contains(&y));
+        // Drawn a hundredth of a cell before it.
+        assert!((z - 0.00125).abs() < 1e-5, "{z}");
+    }
 }
 
 /// The assets that ship: no sheet is needed to load, stand and be lit.
@@ -153,7 +232,7 @@ fn a_wrong_name_tells_its_line_and_what_there_is() {
     .unwrap_err();
     // Both mistakes at once.
     assert!(error.contains("line 3: piece \"lid\""), "{error}");
-    assert!(error.contains("There are: crate, door"), "{error}");
+    assert!(error.contains("There are: crate, door, lean"), "{error}");
     assert!(
         error.contains("line 5: spots: there is no seat \"captain\""),
         "{error}"
@@ -199,7 +278,7 @@ fn mistakes_in_a_sheet_are_errors() {
         ),
         (
             "(screens: [(drawn: \"dail\", uv: (0, 0, 1, 1), room: \"inside\")])",
-            "There are: dial",
+            "There are: dial, gauge",
         ),
     ] {
         let error = with_sheet(text).unwrap_err();

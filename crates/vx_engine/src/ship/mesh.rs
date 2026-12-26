@@ -26,6 +26,13 @@ pub(crate) fn axes(face: u8) -> (usize, usize, usize) {
     (d, (d + 1) % 3, (d + 2) % 3)
 }
 
+/// The face that looks most along `way`.
+pub(crate) fn nearest_face(way: DVec3) -> u8 {
+    let along = |f: u8| way.dot(DVec3::from_array(FACES[usize::from(f)].map(f64::from)));
+    let best = (0..6).max_by(|&a, &b| along(a).total_cmp(&along(b)));
+    best.unwrap_or(0)
+}
+
 /// Whether a face looks along its axis, not against it.
 pub(crate) fn looks_ahead(face: u8) -> bool {
     face.is_multiple_of(2)
@@ -353,27 +360,23 @@ fn push_corners(mesh: &mut ShipMesh, corners: [ShipVertex; 4], forward: bool) {
     mesh.indices.extend(order.map(|i| base + i));
 }
 
-/// The instrument screens (D90), one range per room.
+/// The instrument screens (D90), one range per room and piece.
 fn push_screens(mesh: &mut ShipMesh, model: &ShipModel) {
     let mut screens: Vec<&Screen> = model.screens.iter().collect();
-    screens.sort_by_key(|s| s.room);
-    for group in screens.chunk_by(|a, b| a.room == b.room) {
+    screens.sort_by_key(|s| (s.room, s.piece));
+    for group in screens.chunk_by(|a, b| (a.room, a.piece) == (b.room, b.piece)) {
         let first_index = mesh.indices.len() as u32;
+        let rest = model.pieces[usize::from(group[0].piece)].rest;
         for screen in group {
-            let [low_left, low_right, _, up_left] = screen.corners_m;
-            let out = (low_right - low_left).cross(up_left - low_left);
-            let face = (0..6)
-                .max_by(|&a, &b| {
-                    let along = |f: usize| out.dot(DVec3::from_array(FACES[f].map(f64::from)));
-                    along(a).total_cmp(&along(b))
-                })
-                .unwrap_or(0) as u8;
+            let corners_m = screen.corners_m.map(|c| rest.point_back(c));
+            let [low_left, low_right, _, up_left] = corners_m;
+            let face = nearest_face((low_right - low_left).cross(up_left - low_left));
             let [left, top, right, bottom] = screen
                 .uv
                 .map(|v| (v * 65535.0).round().clamp(0.0, 65535.0) as u16);
             let uv = [[left, bottom], [right, bottom], [right, top], [left, top]];
             let corners = [0, 1, 2, 3].map(|i| ShipVertex {
-                position_m: screen.corners_m[i].as_vec3().to_array(),
+                position_m: corners_m[i].as_vec3().to_array(),
                 rgb: [255; 3],
                 face,
                 kind: FaceKind::Screen as u8,
@@ -385,7 +388,7 @@ fn push_screens(mesh: &mut ShipMesh, model: &ShipModel) {
             push_corners(mesh, corners, true);
         }
         mesh.ranges.push(ShipRange {
-            piece: 0,
+            piece: group[0].piece,
             room: Some(group[0].room),
             glass: false,
             grid_corner_m: model.hull.at_m.as_vec3().to_array(),
@@ -442,6 +445,7 @@ fn sphere(mesh: &ShipMesh, model: &ShipModel) -> ([f32; 3], f32) {
                 Motion::Show { .. } => {}
             }
         }
+        centre = model.pieces[piece].rest.point_out(centre);
         // The engine turns a ramp about its sill until it meets the ground.
         for ramp in model.doors.iter().filter_map(|d| d.ramp) {
             if ramp.piece as usize == piece {

@@ -158,9 +158,9 @@ fn openings(model: &ShipModel, out: &mut Vec<String>) {
         cells.at_m + DVec3::from_array(cells.size.map(|s| s as f64)) * cells.voxel_m,
     );
     for part in &model.parts {
-        let end = part.at_m + part.grid.size.as_dvec3() * part.voxel_m;
-        if part.at_m.cmpge(low).all() && end.cmple(high).all() {
-            fillings(part, &cells, |c, f| closed[c] |= f.any > FILLED);
+        let span = model.span_of(part);
+        if span.0.cmpge(low).all() && span.1.cmple(high).all() {
+            fillings(model, part, &cells, |c, f| closed[c] |= f.any > FILLED);
         }
     }
     let in_hull: BTreeMap<usize, usize> = if model.doors.is_empty() {
@@ -289,7 +289,7 @@ fn in_walls(model: &ShipModel, out: &mut Vec<String>) {
     for part in model
         .parts
         .iter()
-        .filter(|p| p.room.is_some() && p.piece == 0)
+        .filter(|p| p.room.is_some() && model.stands_still(p.piece))
     {
         let (mut all, mut within) = (0u32, 0u32);
         let of = part.grid.size;
@@ -297,6 +297,7 @@ fn in_walls(model: &ShipModel, out: &mut Vec<String>) {
             let i = i as u32;
             let voxel = glam::UVec3::new(i % of.x, i / of.x % of.y, i / (of.x * of.y));
             let p = part.at_m + (voxel.as_dvec3() + 0.5) * part.voxel_m;
+            let p = model.rest_of(part).point_out(p);
             let c = ((p - hull.at_m) / hull.voxel_m).floor().as_ivec3();
             all += 1;
             if c.cmpge(glam::IVec3::ZERO).all() && c.cmplt(size).all() {
@@ -306,13 +307,13 @@ fn in_walls(model: &ShipModel, out: &mut Vec<String>) {
         }
         let share = f64::from(within) / f64::from(all.max(1));
         if share > IN_WALL {
-            let middle = part.at_m + of.as_dvec3() * 0.5 * part.voxel_m;
+            let (low, high) = model.span_of(part);
             out.push(format!(
                 "{:.0} % of the part \"{}\" is inside a wall, around {} in the drawing's voxels: \
                  move it out",
                 share * 100.0,
                 part.name,
-                vox(model, middle),
+                vox(model, 0.5 * (low + high)),
             ));
         }
     }

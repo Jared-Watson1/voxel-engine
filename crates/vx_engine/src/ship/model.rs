@@ -4,7 +4,7 @@
 //!
 //! Ship space is that of `vx_physics`: metres, +X starboard, +Y up, -Z ahead.
 
-use glam::{DVec3, UVec3};
+use glam::{DQuat, DVec3, UVec3};
 use serde::{Deserialize, Serialize};
 use vx_physics::ShipDesc;
 
@@ -84,20 +84,55 @@ pub struct Part {
     pub name: String,
     pub grid: PartGrid,
     pub voxel_m: f64,
-    /// Corner of cell (0, 0, 0) in ship space, with its piece at rest.
+    /// Corner of cell (0, 0, 0) with its piece at rest, before the piece's [`Rest`].
     pub at_m: DVec3,
     /// Index into [`ShipModel::pieces`].
     pub piece: u16,
     /// Room it stands in, `None` on the outside.
     pub room: Option<u8>,
-    /// Blocks the walker and the light. Small things on a wall do not.
+    /// Blocks the walker and the light. Small things on a wall do not, and what moves cannot.
     pub solid: bool,
+}
+
+/// How a piece lies in the ship when it was not drawn along the axes, such as a tilted panel (D100).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Rest {
+    /// A unit quaternion, about the ship's origin.
+    pub turn: DQuat,
+    pub shift_m: DVec3,
+}
+
+impl Rest {
+    pub fn is_turned(&self) -> bool {
+        *self != Self::default()
+    }
+
+    pub fn point_out(&self, p: DVec3) -> DVec3 {
+        self.turn * p + self.shift_m
+    }
+
+    pub fn point_back(&self, p: DVec3) -> DVec3 {
+        self.turn.inverse() * (p - self.shift_m)
+    }
+
+    /// The box along the ship's axes around the box from `low` to `high` as it lies.
+    pub(crate) fn around(&self, low: DVec3, high: DVec3) -> (DVec3, DVec3) {
+        let corners = (0..8u8).map(|i| {
+            let high_of = [0, 1, 2].map(|k| i >> k & 1 == 1);
+            self.point_out(DVec3::select(high_of.into(), high, low))
+        });
+        corners.fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), p| {
+            (a.min(p), b.max(p))
+        })
+    }
 }
 
 /// Something that moves as one; piece 0 is the ship itself and never moves.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Piece {
     pub name: String,
+    /// Applied after the motions, so these run along the piece's own axes, as its blocks lie.
+    pub rest: Rest,
     /// Applied in order, the first innermost.
     pub motions: Vec<(Drive, Motion)>,
     /// What the walker bumps into, moving with the piece; its parts are then not `solid`.
@@ -215,6 +250,8 @@ pub struct Screen {
     /// The part of the texture: left, top, right, bottom, 0 to 1.
     pub uv: [f32; 4],
     pub room: u8,
+    /// Whose faces it lies on, a piece that stands still; its corners are in ship space all the same.
+    pub piece: u16,
 }
 
 /// A mount that a module can be fitted to later; nothing reads it yet.
@@ -281,6 +318,24 @@ impl Default for ShipModel {
 }
 
 impl ShipModel {
+    pub(crate) fn rest_of(&self, part: &Part) -> Rest {
+        self.pieces[usize::from(part.piece)].rest
+    }
+
+    /// Lowest and highest corner of the box around a part at rest.
+    pub(crate) fn span_of(&self, part: &Part) -> (DVec3, DVec3) {
+        let end = part.at_m + part.grid.size.as_dvec3() * part.voxel_m;
+        self.rest_of(part).around(part.at_m, end)
+    }
+
+    /// Whether nothing ever moves a piece, so that its parts can be solid.
+    pub(crate) fn stands_still(&self, piece: u16) -> bool {
+        let is_ramp = |d: &Door| d.ramp.is_some_and(|r| r.piece == piece);
+        piece == 0
+            || self.pieces[usize::from(piece)].motions.is_empty()
+                && !self.doors.iter().any(is_ramp)
+    }
+
     /// Height of the soles in ship space, legs out and no load; 0 for a ship without legs.
     pub fn soles_y_m(&self) -> f64 {
         let lowest = self.physics.legs.iter().map(|l| l.hip_m.y - l.length_m);

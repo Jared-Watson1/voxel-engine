@@ -7,7 +7,7 @@
 'use strict';
 const fs = require('fs'), path = require('path'), vm = require('vm'), crypto = require('crypto');
 
-const MAGIC = 'VXMODEL\n', FORMAT = 1;
+const MAGIC = 'VXMODEL\n', FORMAT = 2;
 const HULL_VOXEL_M = 0.125;
 /// Voxel of a fine part over the hull's, when the drawing does not say: 1/32 m.
 const FINE = 0.25;
@@ -168,9 +168,10 @@ const mask = (v, n, name) => {
   return Uint8Array.from(v);
 };
 
-/// {g: hull grid or null, inner, in2, ghost, props, lamps, low, quads}, in the drawing's cells.
+/// {g: hull grid or null, inner, in2, ghost, props, lamps, low, quads, groups}, in the drawing's cells.
+/// `groups` has a matrix for each group of props that is drawn turned.
 function bundle(r, kit) {
-  const none = { g: null, props: [], lamps: [], low: [], quads: [] };
+  const none = { g: null, props: [], lamps: [], low: [], quads: [], groups: {} };
   if (r && typeof r.then === 'function' && !isGrid(r)) fail('The expression gives a promise. The builder has to return the voxels at once, without await.');
   if (isGrid(r)) return { ...none, props: [{ g: r, s: FINE, at: [0, 0, 0] }], lone: true };
   if (Array.isArray(r) && r.length && r.every(p => p && isGrid(p.g))) return { ...none, props: r.map(p => ({ s: FINE, at: [0, 0, 0], ...p })), lone: true };
@@ -184,6 +185,7 @@ function bundle(r, kit) {
   const b = {
     g: r.g, inner: mask(r.inner, n, 'inner').map(v => v ? 1 : 0), in2: mask(r.in2, n, 'in2'), ghost: r.ghost ? mask(r.ghost, n, 'ghost') : null,
     props: all(r.props, 'props'), lamps: all(r.lamps, 'lamps'), low: all(r.low, 'low'), quads: all(r.quads, 'quads'),
+    groups: Object.fromEntries(Object.entries(r.groups || {}).map(([name, m]) => [name, turnOf(m, name)])),
   };
   if (r.out && isGrid(r.out.g)) {
     // The outside of a station: a second drawing in cells twice as large.
@@ -194,6 +196,35 @@ function bundle(r, kit) {
   }
   if (r.ships && r.ships.length) note(`${r.ships.length} ship(s) that stand in the drawing are left out: each is an asset of its own.`);
   return b;
+}
+
+// ---------- parts that do not lie along the axes
+
+/// How far a matrix of single precision may be off a pure turn.
+const TURN_SLACK = 1e-4;
+
+/// {x, y, z, d, q} of a 4 x 4 matrix, column by column as WebGL takes it: where the three axes
+/// point, the shift, and the turn as a quaternion.
+function turnOf(m, name) {
+  if (!m || m.length !== 16 || !Array.from(m).every(Number.isFinite)) fail(`groups["${name}"] of the drawing has to be 16 numbers, a matrix column by column.`);
+  const [x, y, z, d] = [0, 4, 8, 12].map(i => Array.from(m.slice(i, i + 3)));
+  const dot = (a, b) => a.reduce((n, v, k) => n + v * b[k], 0), cross = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+  const off = [dot(x, x) - 1, dot(y, y) - 1, dot(x, y), ...cross.map((v, k) => v - z[k]), m[3], m[7], m[11], m[15] - 1];
+  if (off.some(v => Math.abs(v) > TURN_SLACK)) fail(`groups["${name}"] of the drawing does more than turn and shift: a part cannot be scaled, sheared or mirrored.`);
+  // From the largest of the four parts, so that no small number is divided by.
+  const parts = [1 + x[0] - y[1] - z[2], 1 - x[0] + y[1] - z[2], 1 - x[0] - y[1] + z[2], 1 + x[0] + y[1] + z[2]];
+  const i = parts.indexOf(Math.max(...parts)), [a, b, c] = [y[2] - z[1], z[0] - x[2], x[1] - y[0]], [e, f, g] = [x[1] + y[0], z[0] + x[2], y[2] + z[1]];
+  const q = [[parts[0], e, f, a], [e, parts[1], g, b], [f, g, parts[2], c], [a, b, c, parts[3]]][i], length = Math.hypot(...q);
+  return { x, y, z, d, q: q.map(v => v / length) };
+}
+
+/// Where a turned group has a point of its own, `p` itself without a turn.
+const turned = (t, p) => t ? t.d.map((v, k) => v + t.x[k] * p[0] + t.y[k] * p[1] + t.z[k] * p[2]) : p;
+
+/// The box around a part of `size` cells with its first corner at `at`, as it stands.
+function around(p, at, size) {
+  const corners = [0, 1, 2, 3, 4, 5, 6, 7].map(i => turned(p.turn, at.map((v, k) => v + (i >> k & 1) * size[k] * p.s)));
+  return { low: [0, 1, 2].map(k => Math.min(...corners.map(c => c[k]))), high: [0, 1, 2].map(k => Math.max(...corners.map(c => c[k]))) };
 }
 
 // ---------- grids as the engine holds them
@@ -295,17 +326,18 @@ function free(base, taken) {
   return name;
 }
 
-/// The parts of a bundle: [{name, group, g, s, at, solid}].
+/// The parts of a bundle: [{name, group, turn, g, s, at, solid}], `at` before the turn.
 function parts(b, kit) {
   const taken = new Set();
+  for (const name in b.groups) if (!b.props.some(p => p && p.grp === name)) note(`groups["${name}"] turns nothing: no part has it as "grp".`);
   return b.props.map((p, i) => {
     if (!p || !isGrid(p.g)) fail(`props[${i}] of the drawing has no grid "g".`);
     const group = String(p.grp || ''), base = String(p.name || kit.get(p.g.pal) || group || 'part'), name = free(base, taken), s = p.s === undefined ? FINE : p.s;
     if (!triple(p.at)) fail(`Part "${name}" has the place "at": ${JSON.stringify(p.at)}. It has to be three numbers.`);
     if (!(s > 0 && Number.isFinite(s))) fail(`Part "${name}" has the voxel size "s": ${s}. It has to be over 0.`);
     if (s * HULL_VOXEL_M < VOXEL_M[0] || s * HULL_VOXEL_M > VOXEL_M[1]) fail(`Part "${name}" has voxels of ${s * HULL_VOXEL_M} m ("s": ${s}, times ${HULL_VOXEL_M} m). The engine takes ${VOXEL_M[0]} to ${VOXEL_M[1]} m.`);
-    for (const k in p) if (!PROP_KEYS.includes(k)) note(`Part "${name}": "${k}" is not known and does nothing.${/^(r[xyz]?|rot.*|turn|angle|yaw)$/i.test(k) ? ' To turn a part, turn its grid: KIT.turn(grid, quarters).' : ''}`);
-    return { name, group, g: p.g, s, at: Array.from(p.at), solid: !!p.stand || group !== '' || stands(p, s, b) };
+    for (const k in p) if (!PROP_KEYS.includes(k)) note(`Part "${name}": "${k}" is not known and does nothing.${/^(r[xyz]?|rot.*|turn|angle|yaw)$/i.test(k) ? ' To turn a part, turn its grid with KIT.turn(grid, quarters), or by any angle give its "grp" a matrix in "groups".' : ''}`);
+    return { name, group, turn: Object.hasOwn(b.groups, group) ? b.groups[group] : undefined, g: p.g, s, at: Array.from(p.at), solid: !!p.stand || group !== '' || stands(p, s, b) };
   });
 }
 
@@ -329,7 +361,7 @@ function stands(p, s, b) {
 
 /// Stops before anything is made of a drawing that the engine cannot hold.
 function checkSize(b, all) {
-  const boxes = all.map(p => ({ name: `Part "${p.name}"`, low: p.at, high: p.at.map((v, k) => v + [p.g.W, p.g.H, p.g.D][k] * p.s) }));
+  const boxes = all.map(p => ({ name: `Part "${p.name}"`, ...around(p, p.at, [p.g.W, p.g.H, p.g.D]) }));
   if (!b.lone) boxes.push({ name: 'The hull', low: [0, 0, 0], high: [b.g.W, b.g.H, b.g.D] });
   if (!boxes.length) return;
   const room = of => [0, 1, 2].reduce((n, k) => n * (Math.ceil(Math.max(...of.map(q => q.high[k])) - Math.min(...of.map(q => q.low[k]))) + 2 * BORDER), 1);
@@ -552,7 +584,8 @@ function build(request) {
     if (!hull) {
       if (!packed.length) fail('The drawing is empty.');
       if (!b.lone) note('The hull is empty: only the parts are there.');
-      const low = [0, 1, 2].map(k => Math.floor(Math.min(...packed.map(p => p.at[k])))), high = [0, 1, 2].map(k => Math.ceil(Math.max(...packed.map(p => p.at[k] + p.grid.size[k] * p.s))));
+      const boxes = packed.map(p => around(p, p.at, p.grid.size));
+      const low = [0, 1, 2].map(k => Math.floor(Math.min(...boxes.map(q => q.low[k])))), high = [0, 1, 2].map(k => Math.ceil(Math.max(...boxes.map(q => q.high[k]))));
       const size = high.map((h, k) => h - low[k]), empty = new Uint8Array(size[0] * size[1] * size[2]);
       hull = { size, low, paints: [], cells: empty, inside: empty, masks: [empty] };
     }
@@ -573,7 +606,12 @@ function build(request) {
     w.uint(grids.size);
     for (const g of grids.values()) w.bytes(g.bytes);
     w.uint(packed.length);
-    for (const p of packed) { w.text(p.name); w.text(p.group); w.uint(p.index); w.uint(p.solid ? 1 : 0); w.real(p.s); w.reals(local(p.at)); }
+    for (const p of packed) {
+      w.text(p.name); w.text(p.group); w.uint(p.index); w.uint(p.solid ? 1 : 0); w.real(p.s); w.reals(local(p.at));
+      // The shift between places that both count from the kept corner.
+      w.uint(p.turn ? 1 : 0);
+      if (p.turn) { w.reals(p.turn.q); w.reals(local(turned(p.turn, hull.low))); }
+    }
     for (const [set, name] of [[b.lamps, 'lamps'], [b.low, 'low']]) {
       w.uint(set.length);
       for (const l of lampsOf(set, name)) { w.reals(local(l.p)); w.reals(l.c); w.real(l.k); w.real(l.r); }
@@ -591,7 +629,7 @@ function build(request) {
     if (out) { const temporary = `${out}.new`; fs.writeFileSync(temporary, bytes); fs.renameSync(temporary, out); }
     return {
       origin: recipe.origin, size: hull.size, bytes: bytes.length, notes,
-      parts: packed.map(p => ({ name: p.name, group: p.group, solid: p.solid, size: p.grid.size.map(n => n * p.s * HULL_VOXEL_M), at: p.at.map((v, k) => v - origin[k]) })), lamps: b.lamps.length, low: b.low.length, screens: screens.map(s => s.name),
+      parts: packed.map(p => ({ name: p.name, group: p.group, solid: p.solid, size: p.grid.size.map(n => n * p.s * HULL_VOXEL_M), at: turned(p.turn, p.at).map((v, k) => v - origin[k]) })), lamps: b.lamps.length, low: b.low.length, screens: screens.map(s => s.name),
     };
   } catch (e) { throw new Problem(explain(e, sources, mockups)); }
 }

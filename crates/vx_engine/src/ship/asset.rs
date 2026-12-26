@@ -10,8 +10,8 @@ use super::art::{self, Art, ArtLamp, ArtPart};
 use super::build::ShipError;
 use super::doorway::{most, split};
 use super::model::{
-    Door, Drive, Hull, Lamp, Motion, Paint, PaintKind, Part, PartGrid, Piece, Ramp, Room, Screen,
-    Seat, ShipModel, Slot, Spot, SpotKind,
+    Door, Drive, Hull, Lamp, Motion, Paint, PaintKind, Part, PartGrid, Piece, Ramp, Rest, Room,
+    Screen, Seat, ShipModel, Slot, Spot, SpotKind,
 };
 use super::range;
 use super::sheet::{self, DriveSheet, Frame, MotionSheet, PhysicsSheet, Sheet, Span, SpotTarget};
@@ -174,6 +174,8 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
         split(&art.hull, &mut room, door, at_m, art.voxel_m);
     }
 
+    // The sheet's pieces move; the others only lie as they were drawn.
+    let is_fixed = |piece: u16| piece == 0 || usize::from(piece) > sheet.pieces.len();
     let mut parts: Vec<Part> = Vec::new();
     let empty = PartGrid {
         size: glam::UVec3::ZERO,
@@ -190,7 +192,7 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
             piece,
             room,
             // What moves is met as the blocks of its piece.
-            solid: part.solid && piece == 0,
+            solid: part.solid && is_fixed(piece),
         });
     }
     for s in &sheet.parts {
@@ -209,7 +211,7 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
                     (room != OUTSIDE).then(|| names.find("room", &room_names, room, &user) as u8);
             }
             if let Some(solid) = s.solid {
-                if solid && piece_of[i] != 0 {
+                if solid && !is_fixed(piece_of[i]) {
                     names.wrong(
                         &s.name,
                         format!("{user}: it moves, so it cannot be solid; give its piece blocks"),
@@ -273,10 +275,14 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
     let screens = sheet
         .screens
         .iter()
-        .map(|s| Screen {
-            corners_m: corners(s, &art, frame, at_m, &mut names),
-            uv: s.uv,
-            room: names.find("room", &room_names, &s.room, "screens") as u8,
+        .map(|s| {
+            let corners_m = corners(s, &art, frame, at_m, &mut names);
+            Screen {
+                corners_m,
+                uv: s.uv,
+                room: names.find("room", &room_names, &s.room, "screens") as u8,
+                piece: under(&corners_m, &pieces, &parts, sheet.pieces.len()),
+            }
         })
         .collect();
     let slots = sheet
@@ -296,7 +302,7 @@ fn assemble(folder: String, mut art: Art, sheet: Sheet, text: &str) -> Result<Sh
     };
     let physics = match &sheet.physics {
         Some(p) => physics(p, frame),
-        None => still(&hull, &parts),
+        None => still(&hull, &pieces, &parts),
     };
     if !names.problems.is_empty() {
         return Err(names.problems.join("\n"));
@@ -372,14 +378,15 @@ fn repaint(art: &mut Art, sheet: &Sheet, names: &mut Names) {
     }
 }
 
-/// The pieces, the ship itself first, and the piece of each part.
+/// The pieces, the ship itself first, those of the sheet, then one for each other group that was
+/// drawn turned; and the piece of each part.
 fn pieces(art: &Art, sheet: &Sheet, frame: Frame, names: &mut Names) -> (Vec<Piece>, Vec<u16>) {
     let mut piece_of = vec![0; art.parts.len()];
     let mut pieces = vec![Piece {
         name: "ship".into(),
-        motions: Vec::new(),
-        blocks: Vec::new(),
+        ..Piece::default()
     }];
+    let turn_of = |p: usize| rest(&art.parts[p], art);
     let door_names: Vec<&str> = sheet.doors.iter().map(|d| d.name.as_str()).collect();
     let thrusters = sheet.physics.as_ref().map_or(&[][..], |p| &p.thrusters);
     let thruster_names: Vec<&str> = thrusters.iter().map(|t| t.name.as_str()).collect();
@@ -387,6 +394,7 @@ fn pieces(art: &Art, sheet: &Sheet, frame: Frame, names: &mut Names) -> (Vec<Pie
     let leg_names: Vec<&str> = legs.iter().map(|l| l.name.as_str()).collect();
     for (i, s) in sheet.pieces.iter().enumerate() {
         let user = format!("piece \"{}\"", s.name);
+        let mut lies: Option<Rest> = None;
         for pattern in &s.parts {
             let of = chosen(&art.parts, pattern);
             if of.is_empty() {
@@ -408,6 +416,13 @@ fn pieces(art: &Art, sheet: &Sheet, frame: Frame, names: &mut Names) -> (Vec<Pie
                     );
                 }
                 piece_of[p] = own;
+                if *lies.get_or_insert(turn_of(p)) != turn_of(p) {
+                    let part = &art.parts[p].name;
+                    names.wrong(
+                        pattern,
+                        format!("{user}: the part \"{part}\" lies turned another way than the rest"),
+                    );
+                }
             }
         }
         let motions = s
@@ -453,6 +468,7 @@ fn pieces(art: &Art, sheet: &Sheet, frame: Frame, names: &mut Names) -> (Vec<Pie
             .collect();
         pieces.push(Piece {
             name: s.name.clone(),
+            rest: lies.unwrap_or_default(),
             motions,
             blocks: s.blocks.iter().map(|b| b.metres(frame)).collect(),
         });
@@ -461,7 +477,64 @@ fn pieces(art: &Art, sheet: &Sheet, frame: Frame, names: &mut Names) -> (Vec<Pie
     names.all_different("pieces", &all);
     names.all_different("thrusters", &thruster_names);
     names.all_different("legs", &leg_names);
+    for p in 0..art.parts.len() {
+        let lies = turn_of(p);
+        if piece_of[p] != 0 || !lies.is_turned() {
+            continue;
+        }
+        let drawn = &pieces[sheet.pieces.len() + 1..];
+        let there = drawn.iter().position(|piece| piece.rest == lies);
+        let index = there.map_or(pieces.len(), |i| sheet.pieces.len() + 1 + i);
+        if index == pieces.len() {
+            pieces.push(Piece {
+                name: art.parts[p].group.clone(),
+                rest: lies,
+                ..Piece::default()
+            });
+        }
+        piece_of[p] = index as u16;
+    }
     (pieces, piece_of)
+}
+
+/// How a part lies in ship space, from the turn it has in the drawing's cells.
+fn rest(part: &ArtPart, art: &Art) -> Rest {
+    part.turn.map_or(Rest::default(), |(turn, shift)| Rest {
+        turn,
+        shift_m: (turn * art.origin - art.origin + shift) * art.voxel_m,
+    })
+}
+
+/// How far a screen may be from the panel it belongs to.
+const ON_PANEL_M: f64 = 0.1;
+/// Cosine of the angle within which a screen lies along a piece's axes.
+const FLAT: f64 = 0.9999;
+
+/// The turned piece on whose face a screen lies, or the ship. The pieces of the sheet move and
+/// carry none.
+fn under(corners_m: &[DVec3; 4], pieces: &[Piece], parts: &[Part], sheet_pieces: usize) -> u16 {
+    let [low_left, low_right, up_right, up_left] = *corners_m;
+    let out = (low_right - low_left)
+        .cross(up_left - low_left)
+        .normalize_or_zero();
+    let middle = 0.5 * (low_left + up_right);
+    let mut best = (0, ON_PANEL_M);
+    for part in parts
+        .iter()
+        .filter(|p| usize::from(p.piece) > sheet_pieces)
+    {
+        let rest = pieces[usize::from(part.piece)].rest;
+        if (rest.turn.inverse() * out).abs().max_element() < FLAT {
+            continue;
+        }
+        let half_m = part.grid.size.as_dvec3() * part.voxel_m * 0.5;
+        let centre_m = part.at_m + half_m;
+        let distance = ShipBox { centre_m, half_m }.distance_m(rest.point_back(middle));
+        if distance < best.1 {
+            best = (part.piece, distance);
+        }
+    }
+    best.0
 }
 
 /// Centres of a grid's cells in ship space, in the order of its cells.
@@ -564,7 +637,8 @@ fn room_of(part: &ArtPart, hull: &PartGrid, room: &[u8]) -> Option<u8> {
         centres(part.grid.size, part.at, part.voxel)
             .zip(&part.grid.cells)
             .filter(|&(_, &c)| c != 0)
-            .map(|(p, _)| p.floor().as_ivec3())
+            .map(|(p, _)| part.turn.map_or(p, |(turn, shift)| turn * p + shift))
+            .map(|p| p.floor().as_ivec3())
     };
     let empty = |c| match cell(c) {
         Some(i) if hull.cells[i] != 0 => None,
@@ -666,7 +740,7 @@ fn physics(p: &PhysicsSheet, frame: Frame) -> ShipDesc {
 const STILL_KG_M3: f64 = 100.0;
 
 /// The physics of a thing that only stands there: one box around it, no engine and no leg.
-fn still(hull: &Hull, parts: &[Part]) -> ShipDesc {
+fn still(hull: &Hull, pieces: &[Piece], parts: &[Part]) -> ShipDesc {
     let end = |g: &PartGrid, voxel_m: f64| g.size.as_dvec3() * voxel_m;
     let (mut low, mut high) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
     let empty = hull.grid.cells.iter().all(|&c| c == 0);
@@ -674,8 +748,10 @@ fn still(hull: &Hull, parts: &[Part]) -> ShipDesc {
         (low, high) = (hull.at_m, hull.at_m + end(&hull.grid, hull.voxel_m));
     }
     for p in parts {
-        low = low.min(p.at_m);
-        high = high.max(p.at_m + end(&p.grid, p.voxel_m));
+        let rest = pieces[usize::from(p.piece)].rest;
+        let span = rest.around(p.at_m, p.at_m + end(&p.grid, p.voxel_m));
+        low = low.min(span.0);
+        high = high.max(span.1);
     }
     let around = ShipBox {
         centre_m: (low + high) * 0.5,

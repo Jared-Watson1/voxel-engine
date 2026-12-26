@@ -1,5 +1,5 @@
 // The drawing that the tests of the asset pipeline read (D83): a box with one room, a doorway in its
-// starboard wall, a window, a crate, a door leaf, a lamp and a dial. It stands on its own, with the
+// starboard wall, a window, a crate, a door leaf, a lamp, a dial and a turned panel with a gauge. It stands on its own, with the
 // few things a drawing gets from voxel.js. The tests in crates/vx_engine/src/ship/art/tests.rs
 // repeat its cells by hand.
 'use strict';
@@ -13,8 +13,14 @@ class Grid {
 }
 const THINGS = {
   crate() { const g = new Grid(4, 4, 4); g.box(0, 0, 0, 3, 3, 3, g.id('#7a5c33')); g.box(0, 3, 0, 3, 3, 3, g.id('#d08a2e')); return g; },
+  panel() { const g = new Grid(4, 2, 1); g.box(0, 0, 0, 3, 1, 0, g.id('#404850')); return g; },
   leaf() { const g = new Grid(2, 6, 4); g.box(0, 0, 0, 1, 5, 3, g.id('#8b8b86')); g.box(0, 3, 1, 0, 3, 1, g.id('#30ff80', { e: 1.5 })); return g; },
 };
+// Leans the top back by 35 degrees, then turns by 30 to starboard, with a corner at (3, 2, 4).
+const LEAN = (() => {
+  const [a, b] = [35, 30].map(v => v * Math.PI / 180), [ca, sa, cb, sb] = [Math.cos(a), Math.sin(a), Math.cos(b), Math.sin(b)];
+  return [cb, 0, -sb, 0, -sa * sb, ca, -sa * cb, 0, ca * sb, sa, ca * cb, 0, 3, 2, 4, 1];
+})();
 const BOX = {
   at: (x, y, z) => [x + 4.5, y + 1, z],
   build(o = {}) {
@@ -32,9 +38,13 @@ const BOX = {
     const props = [
       { g: THINGS.crate(), s: .25, at: [2, 1, 6] },
       { g: THINGS.leaf(), s: .5, at: [o.open ? 9 : 7, 1, 2], grp: 'door' },
+      { g: THINGS.panel(), s: .5, at: [0, 0, 0], grp: 'lean' },
     ];
     const lamps = [{ p: [3.5, 4.5, 5], c: [1, .9, .7], k: 2, r: 8 }], low = [{ p: [3.5, 1.5, 8], c: [1, 0, 0], k: .5, r: 4 }];
     const quads = [{ f: 'dial', p: [[2, 3, 1.1], [4, 3, 1.1], [4, 2, 1.1], [2, 2, 1.1]] }];
-    return { g, inner, in2, ghost, props, lamps, low, quads };
+    // On the front of the panel, a quarter of a cell from its edges.
+    const on = (x, y, z) => [0, 1, 2].map(k => LEAN[12 + k] + x * LEAN[k] + y * LEAN[4 + k] + z * LEAN[8 + k]);
+    quads.push({ f: 'gauge', p: [on(.25, .75, .51), on(1.75, .75, .51), on(1.75, .25, .51), on(.25, .25, .51)] });
+    return { g, inner, in2, ghost, props, lamps, low, quads, groups: { lean: LEAN } };
   },
 };

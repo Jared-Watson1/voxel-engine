@@ -260,6 +260,10 @@ pub(crate) fn place_pieces(
                     Motion::Show { above } => placed.visible &= share > above,
                 }
             }
+            if piece.rest.is_turned() {
+                placed.rotation = piece.rest.turn * placed.rotation;
+                placed.offset_m = piece.rest.point_out(placed.offset_m);
+            }
             placed
         })
         .collect();
@@ -283,6 +287,27 @@ mod tests {
     use vx_core::Pose;
 
     const DT_S: f64 = 1.0 / 120.0;
+
+    #[test]
+    fn a_motion_runs_along_the_axes_of_a_turned_piece() {
+        let mut model = test_ship();
+        let turn = DQuat::from_rotation_x(std::f64::consts::FRAC_PI_2);
+        model.pieces.push(crate::ship::model::Piece {
+            name: "lever".into(),
+            rest: crate::ship::model::Rest {
+                turn,
+                shift_m: DVec3::X,
+            },
+            motions: vec![(Drive::Game(0), Motion::Slide { by_m: DVec3::Y })],
+            ..Default::default()
+        });
+        let state = resting_state(Pose::body_fixed(DVec3::ZERO, DQuat::IDENTITY), None);
+        let shut = DoorState::default();
+        let placed = place_pieces(&model, &[shut], &state, &[(Drive::Game(0), 1.0)])[3];
+        // Its own up looks astern, and it stands one metre to starboard.
+        assert!(placed.offset_m.distance(DVec3::new(1.0, 0.0, 1.0)) < 1e-12);
+        assert_eq!(placed.rotation, turn);
+    }
 
     /// The ship's sill is 0.25 m over its origin and the ramp 2 m long.
     fn open_over(ground_y: f64) -> (ShipModel, DoorState) {
