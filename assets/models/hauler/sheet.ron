@@ -1,0 +1,306 @@
+// The hauler "07", hull B. Places are in hull voxels from the drawing hauler4.js: x from the centre
+// plane to starboard, y with the cabin floor at 14 and the soles at -4, z back from the nose.
+// tools/test_asset/box/sheet.ron explains the fields.
+(
+    name: "hauler",
+    rooms: [
+        (name: "cockpit", space: (cells: (-18, 9, 0, 18, 32, 28))),
+        (name: "crew", space: (cells: (-18, 9, 29, 20, 32, 54))),
+        (name: "passage", space: (cells: (-18, 9, 55, 18, 32, 77))),
+        (name: "hold", space: (cells: (-18, 9, 78, 18, 32, 107))),
+        (name: "engine", space: (cells: (-18, 9, 108, 18, 32, 120))),
+    ],
+
+    // The drawing has the ship landed, with the door open, the engines level and the ball drawn in.
+    // The strokes are those of `pose` in hauler4.js.
+    pieces: [
+        // Slides aft into the wall.
+        (name: "door", parts: ["door"], motions: [(Door("side"), Slide(by: (vox: (0, 0, 12))))]),
+        (name: "ramp", parts: ["ramp"], motions: [(Door("side"), Show(above: 0.3))]),
+        (
+            name: "sleeve front port",
+            parts: ["pad0s"],
+            motions: [(LegStowed("front port"), Slide(by: (vox: (0, 4, 0))))],
+            blocks: [(vox: (-22.5, 3, 25.0, -19.5, 12, 28.0))],
+        ),
+        (
+            name: "foot front port",
+            parts: ["pad0f"],
+            motions: [
+                (LegStowed("front port"), Slide(by: (vox: (0, 7.4, 0)))),
+                (LegPressed("front port"), Slide(by: (0, 0.35, 0))),
+            ],
+            blocks: [(vox: (-22, -2.4, 25.5, -20, 8.6, 27.5))],
+        ),
+        (
+            name: "sleeve rear port",
+            parts: ["pad1s"],
+            motions: [(LegStowed("rear port"), Slide(by: (vox: (0, 4, 0))))],
+            blocks: [(vox: (-22.5, 3, 97.0, -19.5, 12, 100.0))],
+        ),
+        (
+            name: "foot rear port",
+            parts: ["pad1f"],
+            motions: [
+                (LegStowed("rear port"), Slide(by: (vox: (0, 7.4, 0)))),
+                (LegPressed("rear port"), Slide(by: (0, 0.35, 0))),
+            ],
+            blocks: [(vox: (-22, -2.4, 97.5, -20, 8.6, 99.5))],
+        ),
+        (
+            name: "sleeve front starboard",
+            parts: ["pad2s"],
+            motions: [(LegStowed("front starboard"), Slide(by: (vox: (0, 4, 0))))],
+            blocks: [(vox: (19.5, 3, 25.0, 22.5, 12, 28.0))],
+        ),
+        (
+            name: "foot front starboard",
+            parts: ["pad2f"],
+            motions: [
+                (LegStowed("front starboard"), Slide(by: (vox: (0, 7.4, 0)))),
+                (LegPressed("front starboard"), Slide(by: (0, 0.35, 0))),
+            ],
+            blocks: [(vox: (20, -2.4, 25.5, 22, 8.6, 27.5))],
+        ),
+        (
+            name: "sleeve rear starboard",
+            parts: ["pad3s"],
+            motions: [(LegStowed("rear starboard"), Slide(by: (vox: (0, 4, 0))))],
+            blocks: [(vox: (19.5, 3, 97.0, 22.5, 12, 100.0))],
+        ),
+        (
+            name: "foot rear starboard",
+            parts: ["pad3f"],
+            motions: [
+                (LegStowed("rear starboard"), Slide(by: (vox: (0, 7.4, 0)))),
+                (LegPressed("rear starboard"), Slide(by: (0, 0.35, 0))),
+            ],
+            blocks: [(vox: (20, -2.4, 97.5, 22, 8.6, 99.5))],
+        ),
+        (
+            name: "engine front port",
+            parts: ["eng4"],
+            motions: [(Swing("front port"), Turn(pivot: (vox: (-34, 36, 16.5)), axis: "starboard", from_deg: 0, to_deg: 120))],
+        ),
+        (
+            name: "engine rear port",
+            parts: ["eng5"],
+            motions: [(Swing("rear port"), Turn(pivot: (vox: (-34, 36, 104.5)), axis: "starboard", from_deg: 0, to_deg: 120))],
+        ),
+        (
+            name: "engine front starboard",
+            parts: ["eng6"],
+            motions: [(Swing("front starboard"), Turn(pivot: (vox: (34, 36, 16.5)), axis: "starboard", from_deg: 0, to_deg: 120))],
+        ),
+        (
+            name: "engine rear starboard",
+            parts: ["eng7"],
+            motions: [(Swing("rear starboard"), Turn(pivot: (vox: (34, 36, 104.5)), axis: "starboard", from_deg: 0, to_deg: 120))],
+        ),
+        // Game(0) lets the ball out, from the middle at 14.5 to 6.
+        (
+            name: "turret",
+            parts: ["ball", "gun*"],
+            motions: [(Game(0), Slide(by: (vox: (0, -8.5, 0))))],
+            blocks: [(vox: (-8.5, 6, 58, 8.5, 23, 75))],
+        ),
+        (name: "shutter", parts: ["shutter"], motions: [(Game(0), Show(above: 0.05))]),
+    ],
+
+    doors: [
+        (
+            name: "side",
+            way: (cells: (18, 14, 36, 20, 29, 47)),
+            out: "starboard",
+            open_s: 2,
+            ramp: (top: (vox: (19.5, 14, 42)), foot: (vox: (48.5, -4, 42)), width_m: 1.25, piece: "ramp"),
+        ),
+    ],
+
+    // The eye of the cockpit's mockup.
+    seats: [
+        (name: "pilot", eye: (vox: (0.1, 24.2, 21.8)), facing: "ahead", stand: (vox: (8, 14, 24.5))),
+    ],
+
+    // Their order is that of `spot` in vx_game's ships module.
+    spots: [
+        // The panel inside, the leaf from the ground, the end of the ramp, the frame outside.
+        (target: (vox: (15.5, 21, 47.5, 18, 28, 50.5)), what: Door("side"), reach_m: 2),
+        (target: (vox: (20.5, 14, 36, 22, 30, 48)), what: Door("side"), reach_m: 6),
+        (target: (vox: (42, -4, 37, 49, 2, 47)), what: Door("side"), reach_m: 3),
+        (target: (vox: (20, 19, 48, 22, 28, 52)), what: Door("side"), reach_m: 2.5),
+        (target: (vox: (-3.5, 14, 20.5, 3.5, 25, 28)), what: Seat("pilot"), reach_m: 2),
+        // The switch by the door.
+        (target: (vox: (15.5, 21, 50.5, 18, 28, 53)), what: Game(0), reach_m: 2),
+    ],
+
+    // `cockpit_shell::SCREENS` in vx_game has the same places in texels, in this order.
+    screens: [
+        (drawn: "ship", uv: (0, 0, 0.208984375, 0.3515625), room: "cockpit"), // ship
+        (drawn: "map", uv: (0.212890625, 0, 0.447265625, 0.37890625), room: "cockpit"), // map
+        (drawn: "fuel", uv: (0.451171875, 0, 0.603515625, 0.359375), room: "cockpit"), // fuel
+        (drawn: "ball", uv: (0.607421875, 0, 0.783203125, 0.3515625), room: "cockpit"), // ball
+        (drawn: "speed", uv: (0.787109375, 0, 0.92578125, 0.27734375), room: "cockpit"), // speed
+        (drawn: "height", uv: (0, 0.38671875, 0.138671875, 0.6640625), room: "cockpit"), // height
+        (drawn: "climb", uv: (0.142578125, 0.38671875, 0.28125, 0.6640625), room: "cockpit"), // climb
+        (drawn: "heat", uv: (0.28515625, 0.38671875, 0.423828125, 0.6640625), room: "cockpit"), // heat
+        (drawn: "ann", uv: (0, 0.671875, 0.76171875, 0.73046875), room: "cockpit"), // ann
+        (drawn: "screen", uv: (0, 0.73828125, 0.09375, 0.783203125), room: "cockpit"), // auto
+        (drawn: "screen 2", uv: (0.09765625, 0.73828125, 0.19140625, 0.783203125), room: "cockpit"), // gear
+        (drawn: "screen 3", uv: (0.1953125, 0.73828125, 0.2890625, 0.783203125), room: "cockpit"), // ball switch
+        (drawn: "screen 4", uv: (0.29296875, 0.73828125, 0.38671875, 0.783203125), room: "cockpit"), // page
+        (drawn: "screen 5", uv: (0.390625, 0.73828125, 0.484375, 0.783203125), room: "cockpit"), // pump
+        (drawn: "screen 6", uv: (0.48828125, 0.73828125, 0.58203125, 0.783203125), room: "cockpit"), // cool
+        (drawn: "screen 7", uv: (0.5859375, 0.73828125, 0.6796875, 0.783203125), room: "cockpit"), // lamps
+        (drawn: "screen 8", uv: (0.578125, 0.38671875, 0.74609375, 0.4296875), room: "cockpit"), // jettison
+        (drawn: "screen 9", uv: (0.427734375, 0.38671875, 0.57421875, 0.60546875), room: "cockpit"), // note
+    ],
+
+    slots: [
+        (name: "engine front port", at: (vox: (-34, 36, 16.5))),
+        (name: "engine rear port", at: (vox: (-34, 36, 104.5))),
+        (name: "engine front starboard", at: (vox: (34, 36, 16.5))),
+        (name: "engine rear starboard", at: (vox: (34, 36, 104.5))),
+        (name: "side port", at: (vox: (-21, 20, 72))),
+        (name: "side starboard", at: (vox: (21, 20, 72))),
+        (name: "roof", at: (vox: (0, 39, 74))),
+        (name: "belly", at: (vox: (0, 9, 66.5))),
+        (name: "room", at: (vox: (0, 14, 93))),
+    ],
+
+    // 28.4 t dry, 10 t of fuel, 12 t in the hold.
+    physics: (
+        dry_mass_kg: 28400,
+        centre_of_mass: (0, 2.9, 7.6),
+        // 8 t of the dry mass hang in the four engines, 4.25 m out and 5.5 m along.
+        inertia_half: (4.5, 1.9, 8.3),
+        hull: [
+            (vox: (-22.5, 9, -7, 22.5, 39, 130)),
+            (vox: (-8.5, 6, 47, 8.5, 9, 75)), // the ball and its gun, drawn in
+            (vox: (-27, 3.4, 20.5, -15, 18, 32.5)), // the housing of the leg front port, down to its stowed foot
+            (vox: (-27, 3.4, 92.5, -15, 18, 104.5)), // the housing of the leg rear port, down to its stowed foot
+            (vox: (15, 3.4, 20.5, 27, 18, 32.5)), // the housing of the leg front starboard, down to its stowed foot
+            (vox: (15, 3.4, 92.5, 27, 18, 104.5)), // the housing of the leg rear starboard, down to its stowed foot
+            (vox: (-42.5, 24, -6.0, -22.5, 59, 33.5)), // the engine front port with its arm, whichever way it points
+            (vox: (-42.5, 24, 82.0, -22.5, 59, 121.5)), // the engine rear port, whichever way it points
+            (vox: (22.5, 24, -6.0, 42.5, 59, 33.5)), // the engine front starboard, whichever way it points
+            (vox: (22.5, 24, 82.0, 42.5, 59, 121.5)), // the engine rear starboard, whichever way it points
+        ],
+        thrusters: [
+            (
+                name: "front port",
+                at: (vox: (-34, 36, 16.5)),
+                direction: "up",
+                max_n: 185000,
+                response_s: 0.3,
+                swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
+                main: true,
+            ),
+            (
+                name: "rear port",
+                at: (vox: (-34, 36, 104.5)),
+                direction: "up",
+                max_n: 185000,
+                response_s: 0.3,
+                swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
+                main: true,
+            ),
+            (
+                name: "front starboard",
+                at: (vox: (34, 36, 16.5)),
+                direction: "up",
+                max_n: 185000,
+                response_s: 0.3,
+                swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
+                main: true,
+            ),
+            (
+                name: "rear starboard",
+                at: (vox: (34, 36, 104.5)),
+                direction: "up",
+                max_n: 185000,
+                response_s: 0.3,
+                swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
+                main: true,
+            ),
+            // Four jets push sideways and turn the nose. The other four work in pairs, one up and
+            // one down, so that a pitch or a roll lifts nothing.
+            (name: "nose to starboard", at: (-2.6, 2.9, 0.1), direction: "starboard", max_n: 12000, response_s: 0.05, main: false),
+            (name: "nose to port", at: (2.6, 2.9, 0.1), direction: "port", max_n: 12000, response_s: 0.05, main: false),
+            (name: "tail to starboard", at: (-2.6, 2.9, 15.1), direction: "starboard", max_n: 12000, response_s: 0.05, main: false),
+            (name: "tail to port", at: (2.6, 2.9, 15.1), direction: "port", max_n: 12000, response_s: 0.05, main: false),
+            (name: "nose port up", at: (-2.4, 2.9, 0.1), direction: "up", max_n: 12000, response_s: 0.05, main: false),
+            (name: "nose starboard down", at: (2.4, 2.9, 0.1), direction: "down", max_n: 12000, response_s: 0.05, main: false),
+            (name: "tail port down", at: (-2.4, 2.9, 15.1), direction: "down", max_n: 12000, response_s: 0.05, main: false),
+            (name: "tail starboard up", at: (2.4, 2.9, 15.1), direction: "up", max_n: 12000, response_s: 0.05, main: false),
+        ],
+        legs: [
+            (
+                name: "front port",
+                hip: (vox: (-21, 12, 26.5)),
+                length_m: 2,
+                travel_m: 0.35,
+                spring_n_m: 628000,
+                damping_n_s_m: 93200,
+                foot_radius_m: 0.75,
+                friction: 0.9,
+                deploy_s: 3,
+            ),
+            (
+                name: "rear port",
+                hip: (vox: (-21, 12, 98.5)),
+                length_m: 2,
+                travel_m: 0.35,
+                spring_n_m: 628000,
+                damping_n_s_m: 93200,
+                foot_radius_m: 0.75,
+                friction: 0.9,
+                deploy_s: 3,
+            ),
+            (
+                name: "front starboard",
+                hip: (vox: (21, 12, 26.5)),
+                length_m: 2,
+                travel_m: 0.35,
+                spring_n_m: 628000,
+                damping_n_s_m: 93200,
+                foot_radius_m: 0.75,
+                friction: 0.9,
+                deploy_s: 3,
+            ),
+            (
+                name: "rear starboard",
+                hip: (vox: (21, 12, 98.5)),
+                length_m: 2,
+                travel_m: 0.35,
+                spring_n_m: 628000,
+                damping_n_s_m: 93200,
+                foot_radius_m: 0.75,
+                friction: 0.9,
+                deploy_s: 3,
+            ),
+        ],
+        air: (
+            drag_area_m2: (60, 80, 10),
+            lift_area_m2: 30,
+            centre: (0, 2.9, 8.6),
+            spin_damping_n_m_s: 100000,
+        ),
+        floats: [(m: (-2.6, 0.85, 0, 2.6, 4.1, 15.6))],
+        // A full tank hovers the ship without cargo for 40 minutes: ln(38.4 / 28.4) / (9.81 * 2400).
+        tank: (capacity_kg: 10000, centre: (0, 1.7, 7.6), burn_kg_n_s: 0.00001281),
+        // The middle of the crates.
+        hold: (vox: (-1, 22, 92.5)),
+        handling: (
+            cruise_m_s: 90,
+            boost_m_s: 180,
+            hover_m_s: 25,
+            hover_below_m: 200,
+            climb_m_s: 20,
+            accel_m_s2: 5,
+            turn_rad_s: 0.5,
+            lean_rad: 0.5,
+            hard_landing_m_s: 4,
+        ),
+    ),
+)

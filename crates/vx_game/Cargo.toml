@@ -16,6 +16,7 @@ glam.workspace = true
 tracing.workspace = true
 vx_core.workspace = true
 vx_engine.workspace = true
+vx_physics.workspace = true
 vx_voxel.workspace = true
 vx_worldgen.workspace = true
 winit.workspace = true

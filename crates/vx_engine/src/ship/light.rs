@@ -5,6 +5,8 @@
 //! hull lies on a corner of voxel faces and takes the mean of those around it, so the light runs
 //! on over the edges of merged faces.
 
+use std::collections::HashMap;
+
 use glam::{DVec3, Vec3};
 use vx_core::ship_mesh::{ShipLightMap, rgb9e5};
 
@@ -16,6 +18,8 @@ use scene::{HULL, Hit, HullFace, RAYS, Scene, Sight, normal_of};
 mod scene;
 
 const BOUNCES: usize = 3;
+/// Times the rays are turned about a part's face to look for the sky.
+const SKY_TURNS: usize = 8;
 /// Distance of a sample from its face, in cells.
 const LIFT: f32 = 0.05;
 /// Share of the light on a face that what blocks its view gets too: the parts have no light of
@@ -94,7 +98,7 @@ pub(crate) fn bake(model: &ShipModel, faces: &Faces, threads: usize) -> ShipLigh
         let k = (i - first_texel[q]) as u32;
         (quad, [k % quad.texels[0], k / quad.texels[0]])
     };
-    let mut on_parts = vec![Lit::default(); owner.len()];
+    let mut on_parts = vec![(Lit::default(), 0); owner.len()];
     in_blocks(&mut on_parts, 256, threads, |first, block| {
         for (k, lit) in block.iter_mut().enumerate() {
             let (quad, texel) = place(first + k);
@@ -103,6 +107,11 @@ pub(crate) fn bake(model: &ShipModel, faces: &Faces, threads: usize) -> ShipLigh
             }
         }
     });
+    let on_faces = on_parts.iter().enumerate().map(|(i, &(lit, cell))| {
+        let (quad, _) = place(i);
+        (quad, cell, lit.open)
+    });
+    let openness = PartOpenness::new(on_faces.filter(|(quad, ..)| quad.grid != 0));
     let mut texels = vec![Texel::default(); owner.len()];
     in_blocks(&mut texels, 1024, threads, |first, block| {
         for (k, out) in block.iter_mut().enumerate() {
@@ -112,7 +121,8 @@ pub(crate) fn bake(model: &ShipModel, faces: &Faces, threads: usize) -> ShipLigh
                 scene.hull_texel(&hull.lit, quad, texel)
             } else {
                 let start = first_texel[owner[i] as usize];
-                let near = smooth_on_quad(&on_parts[start..], quad, texel);
+                let mut near = smooth_on_quad(&on_parts[start..], quad, texel);
+                near.open = openness.around(&scene, quad, on_parts[i].1);
                 near.texel(part_corner(model, quad, texel))
             };
         }
@@ -210,7 +220,7 @@ impl HullLight {
                 let i = first / RAYS + k;
                 let (p, _, front) = sample(i);
                 let room = Some(scene.room[front]);
-                for (hit, ray) in hits.iter_mut().zip(scene.rays(front, faces[i].face)) {
+                for (hit, ray) in hits.iter_mut().zip(scene.rays(front, faces[i].face, 0.0)) {
                     *hit = scene.trace(p, ray, f32::INFINITY, room);
                 }
             }
@@ -302,14 +312,14 @@ const NEIGHBOURS: [[i32; 2]; 9] = [
     [1, 1],
 ];
 
-/// The light at a texel of a part's face, gathered from the solved hull.
+/// The light at a texel of a part's face, gathered from the solved hull, and the cell before it.
 fn part_light(
     model: &ShipModel,
     scene: &Scene,
     hull: &HullLight,
     quad: &Quad,
     texel: [u32; 2],
-) -> Lit {
+) -> (Lit, usize) {
     let part = &model.parts[quad.grid as usize - 1];
     let (d, u, w) = axes(quad.face);
     let mut at = DVec3::from_array(quad.low.map(f64::from));
@@ -337,7 +347,7 @@ fn part_light(
         ..Lit::default()
     };
     let (mut sum, mut near, mut open) = ([Vec3::ZERO; 2], Vec3::ZERO, 0.0);
-    for ray in scene.rays(scene.cell_of(p), quad.face) {
+    for ray in scene.rays(scene.cell_of(p), quad.face, 0.0) {
         let sight = scene.trace(p, ray, f32::INFINITY, None);
         let mut rest = 1.0;
         for (set, sum) in sum.iter_mut().enumerate() {
@@ -364,21 +374,69 @@ fn part_light(
     lit.bounced = [0, 1].map(|set| {
         (sum[set] * share + near * lit.direct[set] * NEAR_DIRECT) / (1.0 - near * NEAR_BOUNCED)
     });
-    lit.open = open * share;
-    lit
+    // A window far off in the hull is a small share of the view: more rays, for the sky alone.
+    for turn in 1..SKY_TURNS {
+        let turn = turn as f32 / SKY_TURNS as f32;
+        for ray in scene.rays(scene.cell_of(p), quad.face, turn) {
+            let sight = scene.trace(p, ray, f32::INFINITY, None);
+            open += f32::from(u8::from(sight.hit == Hit::SKY));
+        }
+    }
+    lit.open = open * share / SKY_TURNS as f32;
+    (lit, scene.cell_of(p))
 }
 
-/// The bounced light and the openness at a texel, averaged with its neighbours on the face
+/// The openness of the parts' faces by the hull's cells. Few rays find a small window, so it is
+/// averaged over the cells around as on the hull, past the faces' edges: a part in many colours
+/// has many small faces.
+struct PartOpenness(HashMap<(u32, u8, u32, usize), (f32, f32)>);
+
+impl PartOpenness {
+    /// From the texels, each with its face and the cell before it.
+    fn new<'a>(texels: impl Iterator<Item = (&'a Quad, usize, f32)>) -> Self {
+        let mut cells = HashMap::new();
+        for (quad, cell, open) in texels {
+            let (sum, count) = cells.entry(Self::key(quad, cell)).or_insert((0.0, 0.0));
+            *sum += open;
+            *count += 1.0;
+        }
+        Self(cells)
+    }
+
+    /// Part, side and plane of a face, and the cell.
+    fn key(quad: &Quad, cell: usize) -> (u32, u8, u32, usize) {
+        let (d, ..) = axes(quad.face);
+        (quad.grid, quad.face, quad.low[d], cell)
+    }
+
+    fn around(&self, scene: &Scene, quad: &Quad, cell: usize) -> f32 {
+        let (_, u, w) = axes(quad.face);
+        let near = NEIGHBOURS.iter().filter_map(|s| {
+            let there = scene.step(scene.step(cell, u, s[0]), w, s[1]);
+            // A part may stand in a wall, with the open on its other side.
+            let light_runs_on = scene.room.get(there) == Some(&scene.room[cell]);
+            let (sum, count) = self
+                .0
+                .get(&Self::key(quad, there))
+                .filter(|_| light_runs_on)?;
+            Some(sum / count)
+        });
+        let (sum, count) = near.fold((0.0, 0.0), |(s, n), open| (s + open, n + 1.0));
+        sum / count
+    }
+}
+
+/// The bounced light at a texel, averaged with its neighbours on the face
 /// `lit` starts with.
-fn smooth_on_quad(lit: &[Lit], quad: &Quad, texel: [u32; 2]) -> Lit {
+fn smooth_on_quad(lit: &[(Lit, usize)], quad: &Quad, texel: [u32; 2]) -> Lit {
     let [w, h] = quad.texels;
     let near = NEIGHBOURS.iter().filter_map(|s| {
         let a = texel[0].checked_add_signed(s[0]).filter(|&a| a < w)?;
         let b = texel[1].checked_add_signed(s[1]).filter(|&b| b < h)?;
-        Some(lit[(a + b * w) as usize])
+        Some(lit[(a + b * w) as usize].0)
     });
     Lit {
-        direct: lit[(texel[0] + texel[1] * w) as usize].direct,
+        direct: lit[(texel[0] + texel[1] * w) as usize].0.direct,
         ..Lit::mean(near)
     }
 }
