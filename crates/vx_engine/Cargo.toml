@@ -11,6 +11,7 @@ profile = ["dep:puffin", "dep:puffin_http", "profiling/profile-with-puffin"]
 
 [dependencies]
 anyhow.workspace = true
+egui.workspace = true
 glam.workspace = true
 png.workspace = true
 profiling.workspace = true

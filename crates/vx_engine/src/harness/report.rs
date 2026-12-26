@@ -7,12 +7,12 @@ use vx_core::{Budgets, PlanetParams, QualityPreset, StageStats, WorldConfig};
 use vx_render::{CullStats, GpuInfo, GpuMemory, PoolStats, VegetationStats};
 use vx_worldgen::AtlasReport;
 
-use vx_engine::args::EngineArgs;
-use vx_engine::control::geometry as nav;
-use vx_engine::harness::bench_line::{BenchLine, fixed};
-use vx_engine::harness::river_coverage::RiverCoverageTrack;
-use vx_engine::harness::stats::Summary;
-use vx_engine::scene::world::{COVERAGE_RANGE_M, VIEW_COMMIT_RANGE_M, WorldStats};
+use crate::args::EngineArgs;
+use crate::control::geometry as nav;
+use crate::harness::bench_line::{BenchLine, fixed};
+use crate::harness::river_coverage::RiverCoverageTrack;
+use crate::harness::stats::Summary;
+use crate::scene::world::{COVERAGE_RANGE_M, VIEW_COMMIT_RANGE_M, WorldStats};
 
 /// What the measured frames of a run add up to.
 #[derive(Debug, Default, Clone, Copy)]
@@ -574,7 +574,7 @@ impl BenchInputs {
             atlas_report: None,
             rivers: RiverCounts::default(),
             river_walk: RiverWalkCounts::default(),
-            shadow: vx_engine::scene::shadows::ShadowBench::default().report(),
+            shadow: crate::scene::shadows::ShadowBench::default().report(),
             discovery: Some(DiscoveryCounts::default()),
         }
     }

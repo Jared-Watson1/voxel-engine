@@ -51,6 +51,16 @@ fn mean(v: &VecDeque<f64>) -> f64 {
     }
 }
 
+/// Main thread time of each part of the last frame, in milliseconds.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FrameSections {
+    pub polls_ms: f64,
+    pub update_ms: f64,
+    pub egui_ms: f64,
+    pub draw_list_ms: f64,
+    pub render_ms: f64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Summary {
     pub frames: usize,

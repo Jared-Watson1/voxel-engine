@@ -30,11 +30,6 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::args::GameArgs;
 use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
 use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
-use crate::overlay::{self, OverlayData};
-use crate::report::{
-    BenchInputs, BenchPeaks, DiscoveryCounts, RiverCounts, RiverWalkCounts, WorldInputs,
-    bench_report,
-};
 use crate::waypoints::Waypoints;
 use vx_engine::args::EngineArgs;
 use vx_engine::control::camera::{FlyCamera, MoveInput};
@@ -43,8 +38,12 @@ use vx_engine::control::geometry::tangent_axes;
 use vx_engine::control::player::{self, Player, PlayerMode};
 use vx_engine::harness::capture::{self, CaptureOutcome};
 use vx_engine::harness::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop};
+use vx_engine::harness::report::{
+    BenchInputs, BenchPeaks, DiscoveryCounts, RiverCounts, RiverWalkCounts, WorldInputs,
+    bench_report,
+};
 use vx_engine::harness::river_walk::RiverWalk;
-use vx_engine::harness::stats::{FrameSamples, Summary};
+use vx_engine::harness::stats::{FrameSamples, FrameSections, Summary};
 use vx_engine::scene::edits::{
     BRUSH_RADIUS_MAX_VOXELS, BRUSH_RADIUS_MIN_VOXELS, BRUSH_REACH_CHUNKS, apply_brush_along_view,
 };
@@ -56,6 +55,7 @@ use vx_engine::scene::sky::{Sky, clock_text, star_records};
 use vx_engine::scene::water_looks::WaterLooks;
 use vx_engine::scene::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES};
 use vx_engine::scene::{PlanetScene, RiverWater, SceneParts};
+use vx_engine::ui::overlay::{self, OverlayData};
 
 const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
 const NEAR_PLANE_M: f32 = 0.05;
@@ -203,16 +203,6 @@ enum Automation {
 struct BrushSettings {
     op: BrushOp,
     radius_voxels: f64,
-}
-
-/// Main thread time of each part of the last frame, in milliseconds.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct FrameSections {
-    pub polls_ms: f64,
-    pub update_ms: f64,
-    pub egui_ms: f64,
-    pub draw_list_ms: f64,
-    pub render_ms: f64,
 }
 
 /// At most this many GPU spikes are logged with their pass breakdown per run.

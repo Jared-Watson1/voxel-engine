@@ -5,8 +5,6 @@ mod app;
 mod args;
 mod discovery;
 mod hud;
-mod overlay;
-mod report;
 mod waypoints;
 
 use tracing_subscriber::EnvFilter;
