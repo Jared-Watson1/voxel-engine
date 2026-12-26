@@ -509,13 +509,13 @@ fn the_walk_aboard_counts_as_the_ships_time() {
     t.ships.draws(eye);
     t.steps(200, walk());
     t.ships.draws(eye);
-    let near = t.ships.stats().main_ms;
+    let near = t.ships.stats().spent.main_ms;
     // The same steps far away from the ship.
     let far = t.pose().point_out(DVec3::X * 200.0).normalize() * (R + BODY_RADIUS_M);
     t.view.place(vx_core::WorldPos::body_fixed(far), DVec3::X);
     t.steps(200, walk());
     t.ships.draws(eye);
-    let away = t.ships.stats().main_ms;
+    let away = t.ships.stats().spent.main_ms;
     println!("200 steps: {near:.3} ms beside the ship, {away:.3} ms away");
     assert!(near > away, "{near} {away}");
 }

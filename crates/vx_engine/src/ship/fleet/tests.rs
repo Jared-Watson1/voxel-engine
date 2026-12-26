@@ -30,20 +30,46 @@ fn a_ship_is_there_when_built_and_keeps_what_was_set_before() {
     assert_eq!(ships.stats().count, 0);
 }
 
+/// A mesh of several frames' worth: the ship is there with its last byte, and one taken away on the
+/// way leaves nothing on the GPU.
+#[test]
+fn a_mesh_is_copied_over_frames() {
+    let jobs = jobs();
+    let mut ships = Ships::new(true);
+    let mut meshes = Meshes {
+        parts: 3,
+        ..Default::default()
+    };
+    let id = ships.spawn(&jobs, test_ship, standing(0.9, 0.0));
+    while meshes.uploaded == 0 {
+        ships.poll(&jobs, 0.01, &mut meshes);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    for part in 0..3 {
+        assert!(!ships.ready(id) && !ships.settled(), "part {part}");
+        ships.poll(&jobs, 0.01, &mut meshes);
+    }
+    assert!(ships.ready(id));
+
+    let id = ships.spawn(&jobs, test_ship, standing(0.9, 0.0));
+    while meshes.uploaded == 1 {
+        ships.poll(&jobs, 0.01, &mut meshes);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    ships.remove(id);
+    ships.poll(&jobs, 0.01, &mut meshes);
+    assert_eq!(meshes.freed, [ShipHandle(2)]);
+}
+
 #[test]
 fn a_failed_build_says_why() {
     let jobs = jobs();
     let mut ships = Ships::new(true);
-    let mut meshes = Meshes {
-        refuse: true,
-        ..Default::default()
-    };
-    let id = ships.spawn(&jobs, test_ship, standing(0.9, 0.0));
+    let mut meshes = Meshes::default();
     let lost = ships.spawn(&jobs, || panic!("a broken model"), standing(0.9, 0.0));
     wait(&mut ships, &jobs, &mut meshes);
-    assert_eq!(ships.error(id), Some("no room"));
     assert!(ships.error(lost).is_some());
-    assert!(!ships.ready(id) && !ships.ready(lost));
+    assert!(!ships.ready(lost) && meshes.uploaded == 0);
 }
 
 #[test]
@@ -76,7 +102,7 @@ fn a_changed_asset_replaces_the_ship_in_place_and_a_broken_one_does_not() {
         panic!("the change was not taken up");
     };
     change(&format!("{sheet}\n// two\n"), &mut meshes, &|_, m| {
-        m.uploaded == 2
+        m.uploaded == 2 && !m.freed.is_empty()
     });
     assert_eq!(meshes.freed, [ShipHandle(1)]);
     change("no sheet at all", &mut meshes, &|s, _| {

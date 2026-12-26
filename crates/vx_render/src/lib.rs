@@ -90,7 +90,8 @@ pub use shadow::{
     ShadowLight, ShadowMaps, ShadowView,
 };
 pub use ship::{
-    MAX_SHIP_SHADOWS, MAX_SHIPS, PANEL_SIZE, PieceDraw, ShipDraw, ShipHandle, ShipStats,
+    CheckedShip, MAX_SHIP_SHADOWS, MAX_SHIPS, PANEL_SIZE, PieceDraw, ShipDraw, ShipHandle,
+    ShipStats,
 };
 pub use stars::{NightView, PreparedStarCatalogue, StarRecord};
 pub use surface_map::{
@@ -1592,12 +1593,18 @@ impl Renderer {
         self.passes.river.free_mesh(handle);
     }
 
-    /// Uploads a ship's mesh with its light map (D76, D77) and returns its handle. The copy runs on
-    /// the calling thread, up to 20 MB for the largest light map. Fails without side effects.
-    pub fn upload_ship(&mut self, mesh: &vx_core::ShipMesh) -> Result<ShipHandle, RenderError> {
-        let handle = self.passes.ship.upload(&self.device, &self.queue, mesh)?;
+    /// Makes room for a ship's mesh with its light map (D76, D77) and returns its handle, for
+    /// [`Renderer::fill_ship`] to copy it.
+    pub fn begin_ship(&mut self, ship: &CheckedShip) -> ShipHandle {
+        let handle = self.passes.ship.begin_upload(&self.device, ship);
         self.warn_if_over_budget("a ship upload");
-        Ok(handle)
+        handle
+    }
+
+    /// Copies up to `most_bytes` more of the mesh that `handle` was begun with, on the calling
+    /// thread. True once it is whole; a [`ShipDraw`] of it draws nothing before.
+    pub fn fill_ship(&mut self, handle: ShipHandle, ship: &CheckedShip, most_bytes: usize) -> bool {
+        self.passes.ship.fill(&self.queue, handle, ship, most_bytes)
     }
 
     /// Releases a ship's mesh; a later [`ShipDraw`] of the handle draws nothing.

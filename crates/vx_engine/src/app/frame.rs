@@ -14,6 +14,7 @@ use crate::control::player::{self, PlayerMode, STEP_S};
 use crate::game::Game;
 use crate::harness::flight::Flight;
 use crate::harness::peaks::BenchPeaks;
+use crate::harness::peaks::waited_ms;
 use crate::harness::stats::FrameSections;
 use crate::harness::{
     Automation, AutomationAction, AutomationInputs, CAPTURE_TIMEOUT_S, capture, scripted,
@@ -34,6 +35,9 @@ const LONG_FRAME_MS: f64 = 2.0 * Budgets::FRAME_MS;
 
 /// A ship with screens this near has its instruments drawn.
 const PANEL_RANGE_M: f64 = 6.0;
+/// The instruments are drawn at most this often, a little under three frames at 60 Hz: in flight the
+/// horizon and the compass change in every one.
+const PANEL_EVERY_S: f64 = 0.045;
 
 /// A frame's steps with the game that takes part in them.
 struct Playing<'a, G> {
@@ -68,6 +72,10 @@ impl Running {
         let dt_s = (frame_start - self.last_frame).as_secs_f64();
         self.last_frame = frame_start;
         self.frame_index += 1;
+        // Read from the system, so only for a report about ships.
+        let watches_ships =
+            matches!(self.automation, Automation::Measuring { .. }) && self.ships.stats().count > 0;
+        let waited_before = watches_ships.then(waited_ms).flatten();
 
         let ms_since = |t: Instant| t.elapsed().as_secs_f64() * 1.0e3;
         // The input hooks since the last frame ran outside of it and are in no other section.
@@ -168,6 +176,7 @@ impl Running {
             .and_then(|sky| shadow_light(sky, camera_m))
             .map(|(_, light)| light);
         let ships = self.ships.draws(camera_m);
+        let waited_ms = waited_before.and_then(|before| Some(waited_ms()? - before));
         sections.draw_list_ms = ms_since(draw_list_start);
         let render_start = Instant::now();
         let rendered = {
@@ -243,13 +252,7 @@ impl Running {
                 self.bench_samples.push(dt_s * 1.0e3, cpu_ms);
                 self.peaks.cpu_ms_max = self.peaks.cpu_ms_max.max(cpu_ms);
                 self.record_stream(dt_s * 1.0e3);
-                let ships = &mut self.peaks.ships;
-                let spent = self.ships.stats();
-                ships.frames += 1;
-                ships.main_ms_sum += spent.main_ms;
-                ships.main_ms_max = ships.main_ms_max.max(spent.main_ms);
-                ships.step_ms_max = ships.step_ms_max.max(spent.step_ms);
-                ships.ground_ms_max = ships.ground_ms_max.max(spent.ground_ms);
+                self.peaks.ships.add(&self.ships.stats().spent, waited_ms);
                 if dt_s * 1.0e3 > LONG_FRAME_MS {
                     self.peaks.long_frames += 1;
                     self.peaks.long_frame_cpu_ms_sum += cpu_ms;
@@ -361,7 +364,10 @@ impl Running {
         args: &EngineArgs,
     ) -> Option<Vec<egui::ClippedPrimitive>> {
         let eye_m = self.view.camera.position.m;
-        if !self.ships.screens_near(eye_m, PANEL_RANGE_M) {
+        let now_s = self.started.elapsed().as_secs_f64();
+        if now_s - self.panel_drawn_s < PANEL_EVERY_S
+            || !self.ships.screens_near(eye_m, PANEL_RANGE_M)
+        {
             return None;
         }
         profiling::scope!("panel");
@@ -371,7 +377,7 @@ impl Running {
                 egui::Pos2::ZERO,
                 egui::vec2(w as f32, h as f32),
             )),
-            time: Some(self.started.elapsed().as_secs_f64()),
+            time: Some(now_s),
             ..Default::default()
         };
         let mut drawn = false;
@@ -380,6 +386,9 @@ impl Running {
             drawn = self.hook(args, |game_ctx| game.panel(game_ctx, ctx));
         });
         self.panel_textures.append(output.textures_delta);
+        if drawn {
+            self.panel_drawn_s = now_s;
+        }
         drawn.then(|| panel_ctx.tessellate(output.shapes, output.pixels_per_point))
     }
 

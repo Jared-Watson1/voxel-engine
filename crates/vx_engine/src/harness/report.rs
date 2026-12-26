@@ -113,7 +113,20 @@ fn ships_line(i: &BenchInputs) -> BenchLine {
             fixed(gpu_mean(&i.peaks, ships.light_ms_sum), 3),
         )
         .push("ship_step_max_ms", fixed(ships.step_ms_max, 3))
-        .push("ship_ground_max_ms", fixed(ships.ground_ms_max, 3));
+        .push("ship_ground_max_ms", fixed(ships.ground_ms_max, 3))
+        .push("ship_plan_max_ms", fixed(ships.plan_ms_max, 3))
+        .push("ship_upload_max_ms", fixed(i.ships.upload_ms_max, 3))
+        .push("ship_frames_over", ships.over_budget)
+        .push("worst_steps", ships.worst.steps)
+        .push("worst_step_ms", fixed(ships.worst.step_ms, 3))
+        .push("worst_ground_ms", fixed(ships.worst.ground_ms, 3))
+        .push("worst_plan_ms", fixed(ships.worst.plan_ms, 3))
+        .push("worst_upload_ms", fixed(ships.worst.upload_ms, 3))
+        .push("worst_rest_ms", fixed(ships.worst.rest_ms(), 3))
+        .push(
+            "worst_waited_ms",
+            fixed(ships.worst_waited_ms.unwrap_or(f64::NAN), 3),
+        );
     line
 }
 
@@ -516,6 +529,7 @@ impl BenchInputs {
 mod tests {
     use super::*;
     use crate::harness::peaks::ShipPeaks;
+    use crate::ship::Spent;
 
     #[test]
     fn report_keeps_its_keys_in_order() {
@@ -553,6 +567,7 @@ mod tests {
         inputs.ships = FleetStats {
             count: 2,
             faces: 300,
+            upload_ms_max: 0.6,
             ..FleetStats::default()
         };
         inputs.ships_drawn = 1;
@@ -563,6 +578,17 @@ mod tests {
             main_ms_max: 0.9,
             step_ms_max: 0.7,
             ground_ms_max: 0.1,
+            plan_ms_max: 0.3,
+            over_budget: 1,
+            worst: Spent {
+                main_ms: 0.9,
+                step_ms: 0.4,
+                ground_ms: 0.1,
+                plan_ms: 0.2,
+                upload_ms: 0.0,
+                steps: 8,
+            },
+            worst_waited_ms: Some(0.05),
             shadow_ms_sum: 0.5,
             light_ms_sum: 1.0,
         };
@@ -573,7 +599,10 @@ mod tests {
             format!(
                 "BENCH-SHIPS count=2 drawn=1 faces=300 bytes={} main_ms_mean=0.500 \
                  main_ms_max=0.900 shadow_ms_mean=0.250 light_ms_mean=0.500 \
-                 ship_step_max_ms=0.700 ship_ground_max_ms=0.100",
+                 ship_step_max_ms=0.700 ship_ground_max_ms=0.100 \
+                 ship_plan_max_ms=0.300 ship_upload_max_ms=0.600 ship_frames_over=1 \
+                 worst_steps=8 worst_step_ms=0.400 worst_ground_ms=0.100 worst_plan_ms=0.200 \
+                 worst_upload_ms=0.000 worst_rest_ms=0.200 worst_waited_ms=0.050",
                 inputs.memory.ship_bytes
             )
         );

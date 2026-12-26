@@ -4,8 +4,8 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3, Vec4};
 
-use super::{MAX_SHIP_SHADOWS, MAX_SHIPS};
-use crate::{SHADOW_FORMAT, ShadowLight};
+use super::{MAX_SHIP_SHADOWS, MAX_SHIPS, ShipDraw};
+use crate::SHADOW_FORMAT;
 
 /// Edge of a ship's shadow map in texels (D85).
 pub(super) const SHADOW_MAP_SIZE: u32 = 2048;
@@ -85,11 +85,61 @@ impl ShadowMaps {
     }
 }
 
+/// Turn of the light about a ship, or of a piece, under which its map stays: it moves the shadow of
+/// one end of the ship on the other by a quarter of a texel.
+const LEAST_TURN_RAD: f32 = 0.25 / SHADOW_MAP_SIZE as f32;
+
+/// What a shadow map was drawn from. Where the ship is does not matter to it.
+pub(super) struct Cast {
+    mesh: u32,
+    /// Unit direction towards the light in ship space.
+    light: Vec3,
+    /// Of each piece: turn, shift and whether it shows.
+    pieces: Vec<(Quat, Vec3, bool)>,
+}
+
+impl Cast {
+    /// Of a ship with mesh `mesh` under a light from the unit direction `towards`.
+    pub(super) fn new(mesh: u32, ship: &ShipDraw, towards: Vec3) -> Self {
+        let pieces = ship.pieces.iter();
+        Self {
+            mesh,
+            light: ship.rotation.inverse() * towards,
+            pieces: pieces
+                .map(|p| (p.rotation, p.offset_m, p.visible))
+                .collect(),
+        }
+    }
+
+    /// Whether the map drawn from this shows what one drawn from `now` would, for a ship of
+    /// `radius_m`.
+    pub(super) fn serves(&self, now: &Self, radius_m: f32) -> bool {
+        let least_m = 2.0 * radius_m * LEAST_TURN_RAD;
+        let is_same = |a: &(Quat, Vec3, bool), b: &(Quat, Vec3, bool)| {
+            let turn_rad = 2.0 * Vec4::from(a.0).distance(Vec4::from(b.0));
+            a.2 == b.2 && turn_rad < LEAST_TURN_RAD && a.1.distance(b.1) < least_m
+        };
+        self.mesh == now.mesh
+            && self.light.distance(now.light) < LEAST_TURN_RAD
+            && self.pieces.len() == now.pieces.len()
+            && self
+                .pieces
+                .iter()
+                .zip(&now.pieces)
+                .all(|(a, b)| is_same(a, b))
+    }
+
+    /// The direction towards the light it was drawn with, about the ship as it lies now.
+    pub(super) fn light(&self, ship: &ShipDraw) -> Vec3 {
+        ship.rotation * self.light
+    }
+}
+
 /// The light clip space of a ship's shadow map and its texel's width: orthographic about the
 /// sphere, depth 0 on the light's side to 1 far. The map is laid out along the ship's own axes, so
 /// the edges of a shadow stand still while the camera moves.
 pub(super) fn ship_shadow(
-    light: &ShadowLight,
+    towards_light: Vec3,
     rotation: Quat,
     centre: Vec3,
     radius_m: f32,
@@ -97,7 +147,7 @@ pub(super) fn ship_shadow(
     let texels = SHADOW_MAP_SIZE as f32;
     // Two texels of border for the filter.
     let radius = radius_m.max(0.1) * texels / (texels - 4.0);
-    let w = light.direction.normalize();
+    let w = towards_light.normalize();
     let ahead = rotation * Vec3::Z;
     let along = if ahead.dot(w).abs() < 0.9 {
         ahead

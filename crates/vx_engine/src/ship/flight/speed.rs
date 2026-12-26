@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use glam::DVec3;
 use vx_core::{CancelToken, PlanetParams, Priority, WorldConfig};
+use vx_physics::Course;
 use vx_universe::SystemConfig;
 use vx_worldgen::{AtlasProgress, PlanetAtlas};
 
@@ -15,6 +16,7 @@ use super::tests::Rig;
 use crate::app::motion::run_steps;
 use crate::control::geometry::radial_up;
 use crate::control::player::STEP_S;
+use crate::harness::peaks::waited_ms;
 use crate::scene::PlanetScene;
 use crate::scene::tests::scene_of;
 use crate::scene::world::STAGE_SHIP_GROUND;
@@ -216,11 +218,11 @@ fn what_a_fast_ship_costs_a_frame() {
             } else {
                 &mut put_off
             };
-            to.push(rig.ships.stats());
+            to.push(rig.ships.stats().spent);
             let due = Duration::from_secs_f64(f64::from(frame) / 60.0);
             std::thread::sleep(due.saturating_sub(begin.elapsed()));
         }
-        let show = |what: &str, of: &dyn Fn(&crate::ship::FleetStats) -> f64| {
+        let show = |what: &str, of: &dyn Fn(&crate::ship::Spent) -> f64| {
             let mut ms: Vec<f64> = frames.iter().map(of).collect();
             ms.sort_by(f64::total_cmp);
             let at = |share: f64| ms[(share * (ms.len() - 1) as f64) as usize];
@@ -239,5 +241,76 @@ fn what_a_fast_ship_costs_a_frame() {
         show("all", &|f| f.main_ms);
         show("physics", &|f| f.step_ms);
         show("ground", &|f| f.ground_ms);
+    }
+}
+
+/// The hauler by courses from a river valley into an orbit and home, in frames of 1/60 s as fast as
+/// they come: what the plans cost, and the frames that cost most.
+#[test]
+#[ignore = "a measurement, on the shipped world and a quiet machine"]
+fn what_a_course_costs_a_frame() {
+    let hauler = || load(&assets().join("models/hauler")).unwrap();
+    let mut rig = Rig::over(shipped_scene(), hauler, 3.0);
+    println!(
+        "taken in, without the copies: {:.3} ms in the longest frame",
+        rig.ships.stats().upload_ms_max
+    );
+    rig.until("asleep", |r| r.state().asleep);
+    let home = rig.state().pose;
+    let bow = home.dir_out(DVec3::NEG_Z);
+    let to_orbit = Course::Orbit { height_m: 48_000.0 };
+    let to_home = Course::Land {
+        at_m: home.position_m,
+        ahead: bow,
+    };
+    for (name, course, steps) in [
+        ("to orbit", to_orbit, 2),
+        ("home", to_home, 2),
+        ("to orbit, 8 steps", to_orbit, 8),
+        ("home, 8 steps", to_home, 8),
+    ] {
+        (rig.scene.as_ref().unwrap().sampler()).clear_height_cache();
+        rig.ships.draws(DVec3::ZERO);
+        rig.ships.set_course(rig.id, course).unwrap();
+        rig.ships.draws(DVec3::ZERO);
+        println!("{name}: set in {:.3} ms", rig.ships.stats().spent.plan_ms);
+        let (mut frames, mut put_off) = (Vec::new(), Vec::new());
+        while rig.ships.course(rig.id).is_some() {
+            let (before, waited) = (times_put_off(), waited_ms().unwrap_or(0.0));
+            run_steps(&mut rig, f64::from(steps) * STEP_S);
+            rig.ships.draws(DVec3::ZERO);
+            if times_put_off() == before {
+                frames.push((rig.height_m(), rig.ships.stats().spent));
+            } else {
+                let ms = rig.ships.stats().spent.main_ms;
+                put_off.push((ms, ms - (waited_ms().unwrap_or(0.0) - waited)));
+            }
+            if rig.state().waits_for_ground {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let over = frames.iter().filter(|(_, f)| f.main_ms > 1.0).count();
+        println!(
+            "  {:?}, {} frames, {over} over 1 ms, {} put off",
+            rig.ships.course_over(rig.id),
+            frames.len(),
+            put_off.len()
+        );
+        put_off.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (ms, own_ms) in put_off.iter().take(4) {
+            println!("  put off: {ms:.3} ms, without the wait {own_ms:.3}");
+        }
+        frames.sort_by(|a, b| b.1.main_ms.total_cmp(&a.1.main_ms));
+        println!("  median {:.3} ms", frames[frames.len() / 2].1.main_ms);
+        for (height_m, f) in &frames[..6] {
+            println!(
+                "  {height_m:.0} m up: {:.3} ms, steps {:.3}, ground {:.3}, plan {:.3}, rest {:.3}",
+                f.main_ms,
+                f.step_ms,
+                f.ground_ms,
+                f.plan_ms,
+                f.rest_ms()
+            );
+        }
     }
 }

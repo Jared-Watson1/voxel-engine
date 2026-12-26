@@ -7,7 +7,7 @@ mod model;
 mod sight;
 
 use glam::{DVec3, Mat4, Quat, Vec3};
-use vx_core::{ShipMesh, ShipVertex};
+use vx_core::{ShipLightMap, ShipMesh, ShipVertex};
 
 use super::mesh::check;
 use super::shadow::ship_shadow;
@@ -85,11 +85,10 @@ impl Test {
             eprintln!("no GPU adapter available, skipping a ship test");
             return None;
         };
-        let ship = scene
-            .passes
-            .ship
-            .upload(&scene.device, &scene.queue, mesh)
-            .expect("upload");
+        let checked = CheckedShip::new(mesh.clone()).expect("a mesh to draw");
+        let pass = &mut scene.passes.ship;
+        let ship = pass.begin_upload(&scene.device, &checked);
+        assert!(pass.fill(&scene.queue, ship, &checked, usize::MAX));
         Some(Self { scene, ship })
     }
 
@@ -243,16 +242,13 @@ fn a_mesh_that_contradicts_itself_is_refused() {
 fn the_shadow_map_spans_the_sphere() {
     let (centre, radius) = (Vec3::new(3.0, -20.0, 7.0), 30.0);
     for direction in [Vec3::Y, Vec3::X, Vec3::Z, Vec3::new(0.3, 0.1, -0.9)] {
-        let light = ShadowLight {
-            direction: direction.normalize(),
-            illuminance: Vec3::ONE,
-        };
-        let (m, texel_m) = ship_shadow(&light, turned(), centre, radius);
-        let near = m.transform_point3(centre + light.direction * radius);
-        let far = m.transform_point3(centre - light.direction * radius);
+        let direction = direction.normalize();
+        let (m, texel_m) = ship_shadow(direction, turned(), centre, radius);
+        let near = m.transform_point3(centre + direction * radius);
+        let far = m.transform_point3(centre - direction * radius);
         assert!(near.z >= 0.0 && near.z < 0.01, "{near}");
         assert!(far.z <= 1.0 && far.z > 0.99, "{far}");
-        let side = light.direction.any_orthonormal_vector() * radius;
+        let side = direction.any_orthonormal_vector() * radius;
         let at = m.transform_point3(centre + side).truncate().length();
         assert!((0.99..1.0).contains(&at), "{at}");
         assert!((texel_m * 1024.0 / radius - 1.0).abs() < 0.01);
@@ -329,6 +325,107 @@ fn equal_frames_give_equal_images() {
     let a = t.shoot("equal-a", &frame, std::slice::from_ref(&draw));
     let b = t.shoot("equal-b", &frame, std::slice::from_ref(&draw));
     assert!(a.hdr == b.hdr);
+}
+
+/// A mesh is not drawn until its last part is there, and then it is the mesh copied at once.
+#[test]
+fn a_mesh_copied_in_parts_is_drawn_once_it_is_whole() {
+    let mesh = model::ship(true);
+    let Some(mut t) = Test::new(&mesh) else {
+        return;
+    };
+    t.ground(OUTSIDE);
+    let frame = t.frame(OUTSIDE, morning());
+    let at_once = t.draw(OUTSIDE);
+    let whole = t.shoot("at-once", &frame, std::slice::from_ref(&at_once));
+    let mesh = CheckedShip::new(mesh).unwrap();
+    let s = &mut t.scene;
+    let parts = s.passes.ship.begin_upload(&s.device, &mesh);
+    let draw = ShipDraw {
+        mesh: parts,
+        ..at_once
+    };
+    let mut calls = 0;
+    loop {
+        t.shoot("in-parts", &frame, std::slice::from_ref(&draw));
+        assert_eq!(t.scene.passes.ship.stats().drawn, 0);
+        calls += 1;
+        let s = &mut t.scene;
+        // An odd number of bytes, which the copies round down to whole words and rows.
+        if s.passes.ship.fill(&s.queue, parts, &mesh, 501) {
+            break;
+        }
+    }
+    let in_parts = t.shoot("in-parts", &frame, std::slice::from_ref(&draw));
+    assert!(calls > 3 && whole.hdr == in_parts.hdr, "{calls}");
+}
+
+/// Prints what the frames of an upload cost this thread, for a mesh of the hauler's size and the
+/// largest there can be. Not asserted, as the machine may be shared.
+#[test]
+fn what_an_upload_costs() {
+    let small = model::ship(true);
+    let Some(mut scene) = Scene::new(480, 270) else {
+        return;
+    };
+    for (name, faces, size) in [
+        ("hauler", 30_000, (1024, 256)),
+        ("largest", 40_000, (2048, 1024)),
+    ] {
+        let mut mesh = small.clone();
+        let corners = small.vertices.len();
+        for copy in 1..faces * 4 / corners {
+            mesh.vertices.extend(&small.vertices);
+            let first = (copy * corners) as u32;
+            (mesh.indices).extend(small.indices.iter().map(|i| first + i));
+        }
+        // As few ranges as a ship has, the last one with all that was added.
+        let last = mesh.ranges.last_mut().unwrap();
+        last.index_count = mesh.indices.len() as u32 - last.first_index;
+        let texels = (size.0 * size.1) as usize;
+        mesh.light = ShipLightMap {
+            size,
+            lamps: vec![7; texels],
+            low: vec![7; texels],
+            openness: vec![7; texels],
+        };
+        let ms_of = |begin: std::time::Instant| begin.elapsed().as_secs_f64() * 1.0e3;
+        let begin = std::time::Instant::now();
+        let mesh = CheckedShip::new(mesh).unwrap();
+        eprintln!("{name}: checked in {:.2} ms, in the job", ms_of(begin));
+        for most_bytes in [usize::MAX, vx_core::Budgets::SHIP_UPLOAD_BYTES_PER_FRAME] {
+            let begin = std::time::Instant::now();
+            let pass = &mut scene.passes.ship;
+            let ship = pass.begin_upload(&scene.device, &mesh);
+            let begin_ms = ms_of(begin);
+            let mut fills = Vec::new();
+            loop {
+                let begin = std::time::Instant::now();
+                let whole = pass.fill(&scene.queue, ship, &mesh, most_bytes);
+                fills.push(ms_of(begin));
+                scene.queue.submit([]);
+                scene
+                    .device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+                if whole {
+                    break;
+                }
+            }
+            pass.free(ship);
+            fills.sort_by(f64::total_cmp);
+            eprintln!(
+                "{name}, {:.1} MB: place {begin_ms:.2} ms, {} parts, median {:.2}, max {:.2} ms",
+                mesh.mesh().bytes() as f64 / 1.0e6,
+                fills.len(),
+                fills[fills.len() / 2],
+                fills[fills.len() - 1]
+            );
+        }
+        let begin = std::time::Instant::now();
+        drop(mesh);
+        eprintln!("{name}: dropped in {:.2} ms", ms_of(begin));
+    }
 }
 
 /// Rooms, pieces and whole ships leave the frame by themselves, and a piece draws where its
@@ -551,7 +648,67 @@ fn the_nearest_ships_hold_the_shadow_maps() {
     assert!(ship.active());
     assert!(ship.bytes() <= vx_core::Budgets::GPU_SHIP_BYTES);
     // A range that casts has its entry even where the ship is out of view.
-    assert!(ship.casters.iter().all(|c| c.len() == 2));
+    assert!(ship.casters.iter().all(|c| c.draws.len() == 2));
+}
+
+/// A shadow map is drawn anew only when the ship lies otherwise in the light or a piece moved, and
+/// the picture with an old map is the one with a new map.
+#[test]
+fn a_shadow_map_stays_while_nothing_moves_in_the_light() {
+    let mesh = model::ship(true);
+    let (Some(mut t), Some(mut anew)) = (Test::new(&mesh), Test::new(&mesh)) else {
+        return;
+    };
+    let mut cube = [true, false].map(|visible| {
+        let mut draw = t.draw(OUTSIDE);
+        draw.pieces[1].visible = visible;
+        draw
+    });
+    let sun = morning();
+    let side = sun.any_orthonormal_vector();
+    let drawn = |t: &mut Test, eye: Eye, sun: Vec3, draw: &ShipDraw| {
+        let frame = FrameInput {
+            ships: std::slice::from_ref(draw),
+            ..t.frame(eye, sun)
+        };
+        t.scene.render(&frame, 1);
+        let stats = t.scene.passes.ship.stats();
+        assert_eq!(stats.shadows, 1);
+        stats.shadows_drawn
+    };
+    assert_eq!(drawn(&mut t, OUTSIDE, sun, &cube[0]), 1);
+    assert_eq!(drawn(&mut t, OUTSIDE, sun, &cube[0]), 0);
+    assert_eq!(drawn(&mut t, OUTSIDE, sun, &cube[1]), 1);
+    // Small turns add up to one that counts.
+    let turned_by = |rad: f32| (sun + side * rad).normalize();
+    let turns: u32 = (0..=6)
+        .map(|i| drawn(&mut t, OUTSIDE, turned_by(0.5e-4 * i as f32), &cube[1]))
+        .sum();
+    assert_eq!(turns, 2);
+    assert_eq!(drawn(&mut t, OUTSIDE, sun, &cube[1]), 1);
+    // A piece that trembles changes nothing, one that moves does.
+    for (shift_m, count) in [(1.0e-4, 0), (0.1, 1), (0.0, 1)] {
+        let mut draw = cube[1].clone();
+        draw.pieces[0].offset_m.y = shift_m;
+        assert_eq!(drawn(&mut t, OUTSIDE, sun, &draw), count, "{shift_m} m");
+    }
+
+    // From another place, at first with the map of this one.
+    let eye = Eye {
+        at: OUTSIDE.at + Vec3::new(1.0, 0.5, -2.0),
+        ..OUTSIDE
+    };
+    cube[1].offset_m = -(turned() * eye.at);
+    for t in [&mut t, &mut anew] {
+        t.ground(eye);
+    }
+    let frame = t.frame(eye, sun);
+    let old = t.shoot("old-map", &frame, &cube[1..]);
+    assert_eq!(t.scene.passes.ship.stats().shadows_drawn, 0);
+    let new = anew.shoot("new-map", &frame, &cube[1..]);
+    let off = |(a, b): (&[f32; 4], &[f32; 4])| (0..3).any(|c| (a[c] - b[c]).abs() > 0.02 * b[c]);
+    let differ = old.hdr.iter().zip(&new.hdr).filter(|p| off(*p)).count();
+    assert!(differ < old.hdr.len() / 10_000, "{differ} pixels differ");
 }
 
 /// The haze takes from a ship's lamps what `exp(-density * distance)` says, and the fog of a
@@ -584,8 +741,9 @@ fn the_air_takes_its_share_of_the_lamps() {
     assert!(over > 0.999, "{over}");
 }
 
-/// Prints what a ship costs at 1920x1080 beside the ground without one: each pass that ships
-/// touch, the median of 40 frames. Not asserted, as the machine may be shared; the budget is
+/// Prints what a ship costs at 1920x1080 beside the ground without one, and from in its room with
+/// the lamps on: each pass that ships touch, the median of 40 frames. The sun moves, so every frame
+/// draws the shadow map. Not asserted, as the machine may be shared; the budget is
 /// `Budgets::SHIP_GPU_MS`.
 #[test]
 fn ship_pass_times_at_1080p() {
@@ -603,16 +761,21 @@ fn ship_pass_times_at_1080p() {
     t.ground(near);
     let mut draw = t.draw(near);
     draw.lamps = 1.0;
-    for (name, ships) in [
-        ("no ship", &[][..]),
-        ("a ship", std::slice::from_ref(&draw)),
+    let mut inside = t.draw(IN_ROOM);
+    inside.lamps = 1.0;
+    for (name, eye, ships) in [
+        ("no ship", near, &[][..]),
+        ("a ship", near, std::slice::from_ref(&draw)),
+        ("in the room", IN_ROOM, std::slice::from_ref(&inside)),
     ] {
-        let frame = FrameInput {
-            ships,
-            ..t.frame(near, morning())
-        };
-        t.scene.render(&frame, 6);
-        let runs: Vec<_> = (0..40).filter_map(|_| t.scene.render(&frame, 1)).collect();
+        let mut runs = Vec::new();
+        for i in 0..46 {
+            let frame = FrameInput {
+                ships,
+                ..t.frame(eye, morning() + Vec3::X * 1.0e-3 * i as f32)
+            };
+            runs.extend(t.scene.render(&frame, 1).filter(|_| i >= 6));
+        }
         for pass in [
             "terrain",
             "ship shadow 0",

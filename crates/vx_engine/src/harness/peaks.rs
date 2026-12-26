@@ -1,8 +1,10 @@
 //! The sums and maxima gathered over the measured frames of a run, which the report reads.
 
 use glam::DVec3;
+use vx_core::Budgets;
 
 use super::river_coverage::RiverCoverageTrack;
+use crate::ship::Spent;
 
 /// What the measured frames of a run add up to.
 #[derive(Debug, Default, Clone, Copy)]
@@ -66,9 +68,39 @@ pub struct ShipPeaks {
     /// The greatest shares of a frame of the physics and of the ground under the ships.
     pub step_ms_max: f64,
     pub ground_ms_max: f64,
+    pub plan_ms_max: f64,
+    /// Frames over `Budgets::SHIP_MAIN_MS`, and where the time of the longest one went.
+    pub over_budget: u32,
+    pub worst: Spent,
+    /// How long the main thread waited in that frame for a processor that others had, up to the
+    /// drawing. It tells a slow ship from a busy machine. `None` where the system does not say.
+    pub worst_waited_ms: Option<f64>,
     /// GPU passes, over [`BenchPeaks::gpu_samples`].
     pub shadow_ms_sum: f64,
     pub light_ms_sum: f64,
+}
+
+/// How long this thread has waited so far for a processor that others had. Linux only.
+pub(crate) fn waited_ms() -> Option<f64> {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+    let ns: f64 = stat.split_whitespace().nth(1)?.parse().ok()?;
+    Some(ns / 1.0e6)
+}
+
+impl ShipPeaks {
+    pub(crate) fn add(&mut self, spent: &Spent, waited_ms: Option<f64>) {
+        self.frames += 1;
+        self.main_ms_sum += spent.main_ms;
+        self.main_ms_max = self.main_ms_max.max(spent.main_ms);
+        self.step_ms_max = self.step_ms_max.max(spent.step_ms);
+        self.ground_ms_max = self.ground_ms_max.max(spent.ground_ms);
+        self.plan_ms_max = self.plan_ms_max.max(spent.plan_ms);
+        self.over_budget += u32::from(spent.main_ms > Budgets::SHIP_MAIN_MS);
+        if spent.main_ms > self.worst.main_ms {
+            self.worst = *spent;
+            self.worst_waited_ms = waited_ms;
+        }
+    }
 }
 
 /// The streaming measures of a run (M4.8 S).

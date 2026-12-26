@@ -20,10 +20,10 @@ mod tests;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3, Vec4};
-use vx_core::ShipMesh;
 
 use crate::timing::GpuTimer;
-use crate::{AirView, EguiFrame, FrameInput, FrameTargets, RenderError};
+use crate::{AirView, EguiFrame, FrameInput, FrameTargets};
+pub use mesh::CheckedShip;
 use mesh::ShipGpu;
 pub(crate) use mesh::box_rows;
 pub use panel::PANEL_SIZE;
@@ -31,7 +31,7 @@ use panel::Panel;
 use pipelines::{Layouts, Pipelines, buffer_entry, texture_entry};
 use reach::Sight;
 pub(crate) use shadow::ShipShadowUniform;
-use shadow::{SHADOW_MAP_SIZE, ShadowMaps};
+use shadow::{Cast, SHADOW_MAP_SIZE, ShadowMaps};
 
 /// Built in copy of `assets/shaders/ship.wgsl`.
 pub(crate) const SHIP_WGSL: &str = include_str!("../../../assets/shaders/ship.wgsl");
@@ -148,8 +148,10 @@ pub struct ShipStats {
     pub culled: u32,
     /// Ranges drawn, glass included.
     pub ranges: u32,
-    /// Shadow maps drawn.
+    /// Shadow maps in use.
     pub shadows: u32,
+    /// Of those the ones drawn anew.
+    pub shadows_drawn: u32,
 }
 
 /// A range to draw: the mesh in [`ShipPass::meshes`], its entry and its indices.
@@ -159,6 +161,13 @@ struct Draw {
     part: u32,
     first: u32,
     count: u32,
+}
+
+/// What a ship throws a shadow with.
+struct Casters {
+    draws: Vec<Draw>,
+    /// The map holds something else so far.
+    is_new: bool,
 }
 
 /// The meshes, the frame's draws and the passes of the ships.
@@ -187,7 +196,9 @@ pub(crate) struct ShipPass {
     screens: Vec<Draw>,
     /// The panes, the farthest first, each with whether it is the side towards a room.
     glass: Vec<(bool, Draw)>,
-    casters: Vec<Vec<Draw>>,
+    casters: Vec<Casters>,
+    /// What each shadow map holds.
+    cast: [Option<Cast>; MAX_SHIP_SHADOWS],
     /// Whether the frame draws any ship that is not plain, or shadows one.
     active: bool,
     stats: ShipStats,
@@ -250,6 +261,7 @@ impl ShipPass {
             screens: Vec::new(),
             glass: Vec::new(),
             casters: Vec::new(),
+            cast: [None, None],
             active: false,
             stats: ShipStats::default(),
             layouts,
@@ -257,32 +269,35 @@ impl ShipPass {
         }
     }
 
-    /// Copies `mesh` to the GPU. The first one also makes the shadow maps and the instrument
-    /// texture, so that no frame has to.
-    pub(crate) fn upload(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        mesh: &ShipMesh,
-    ) -> Result<ShipHandle, RenderError> {
-        profiling::scope!("ship upload");
+    /// Makes room for a mesh on the GPU; [`ShipPass::fill`] copies it. The first one also makes the
+    /// shadow maps and the instrument texture, so that no frame has to.
+    pub(crate) fn begin_upload(&mut self, device: &wgpu::Device, ship: &CheckedShip) -> ShipHandle {
+        profiling::scope!("ship upload begin");
         let id = self.next_id;
-        let uploaded = ShipGpu::new(
-            device,
-            queue,
-            mesh,
-            id,
-            (&self.layouts, &self.light_sampler),
-        )
-        .map_err(RenderError::ShipMesh)?;
+        let uploaded = ShipGpu::new(device, ship, id, (&self.layouts, &self.light_sampler));
         self.next_id += 1;
         self.meshes.push(uploaded);
         if self.maps.layers[0].texture().width() < SHADOW_MAP_SIZE {
             self.maps = ShadowMaps::new(device, SHADOW_MAP_SIZE);
+            self.cast = [None, None];
             self.generation += 1;
         }
         self.panel.prepare(device);
-        Ok(ShipHandle(id))
+        ShipHandle(id)
+    }
+
+    /// Copies up to `most_bytes` more of the mesh that `handle` was begun with. True once it is
+    /// whole; until then it is not drawn.
+    pub(crate) fn fill(
+        &mut self,
+        queue: &wgpu::Queue,
+        handle: ShipHandle,
+        ship: &CheckedShip,
+        most_bytes: usize,
+    ) -> bool {
+        profiling::scope!("ship upload");
+        let gpu = self.meshes.iter_mut().find(|m| m.id == handle.0);
+        gpu.is_none_or(|gpu| gpu.fill(queue, ship.mesh(), most_bytes))
     }
 
     /// Releases a mesh; its handle is never given out again, so a late draw of it shows nothing.
@@ -339,6 +354,7 @@ impl ShipPass {
     /// (engineering rule 9).
     pub(crate) fn reload(&mut self, device: &wgpu::Device, source: &str) -> Result<(), String> {
         self.pipelines = Pipelines::new(device, &self.layouts, source)?;
+        self.cast = [None, None];
         Ok(())
     }
 
@@ -363,7 +379,8 @@ impl ShipPass {
             .ships
             .iter()
             .filter_map(|ship| {
-                let mesh = self.meshes.iter().position(|m| m.id == ship.mesh.0)?;
+                let is_it = |m: &ShipGpu| m.id == ship.mesh.0 && m.is_whole();
+                let mesh = self.meshes.iter().position(is_it)?;
                 let centre = ship.offset_m + ship.rotation * self.meshes[mesh].centre_m;
                 let distance = (centre.length() - self.meshes[mesh].radius_m).max(0.0);
                 Some((ship, mesh, centre, distance))
@@ -409,7 +426,7 @@ impl ShipPass {
             let through_air = outside + (1.0 - outside) * aboard;
             let mut water = water_over(centre).unwrap_or(WaterOver::NONE);
             water.absorption_per_m *= 1.0 - aboard;
-            let mut casters = Vec::new();
+            let mut draws = Vec::new();
             for (i, (range, &middle)) in mesh.ranges.iter().zip(&mesh.middles).enumerate() {
                 let piece = ship
                     .pieces
@@ -452,7 +469,7 @@ impl ShipPass {
                     absorption: water.absorption_per_m.extend(0.0).to_array(),
                 });
                 if casts {
-                    casters.push(draw);
+                    draws.push(draw);
                 }
                 if in_view && range.glass {
                     let distance = place.transform_point3(middle).length_squared();
@@ -468,13 +485,25 @@ impl ShipPass {
                 }
             }
             if let Some(light) = light {
+                let held = &mut self.cast[self.casters.len()];
+                let now = Cast::new(mesh.id, ship, light.direction);
+                let is_new = !held
+                    .as_ref()
+                    .is_some_and(|held| held.serves(&now, mesh.radius_m));
+                if is_new {
+                    *held = Some(now);
+                }
+                // The map is read with the light it was drawn with.
+                let towards = held
+                    .as_ref()
+                    .map_or(light.direction, |held| held.light(ship));
                 shadows.push(shadow::ship_shadow(
-                    &light,
+                    towards,
                     ship.rotation,
                     centre,
                     mesh.radius_m,
                 ));
-                self.casters.push(casters);
+                self.casters.push(Casters { draws, is_new });
             }
         }
         glass.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -482,6 +511,7 @@ impl ShipPass {
             .extend(glass.into_iter().map(|(_, inside, draw)| (inside, draw)));
         self.stats.ranges = (self.solid.len() + self.glass.len()) as u32;
         self.stats.shadows = shadows.len() as u32;
+        self.stats.shadows_drawn = self.casters.iter().filter(|c| c.is_new).count() as u32;
         self.active = self.stats.drawn > self.stats.plain || !shadows.is_empty();
         if parts.is_empty() {
             return;
@@ -517,9 +547,10 @@ impl ShipPass {
         queue.write_buffer(&self.shadow_uniform, 0, bytemuck::bytes_of(&uniform));
     }
 
-    /// The shadow maps of the nearest ships (D85), timed as `"ship shadow 0"` and `1`.
+    /// The shadow maps of the nearest ships (D85), timed as `"ship shadow 0"` and `1`. A map whose
+    /// ship lies in the light as it did, with every piece in its place, stays as it is.
     pub(crate) fn encode_shadows(&self, encoder: &mut wgpu::CommandEncoder, timer: &mut GpuTimer) {
-        for (i, casters) in self.casters.iter().enumerate() {
+        for (i, casters) in self.casters.iter().enumerate().filter(|(_, c)| c.is_new) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("ship shadow"),
                 color_attachments: &[],
@@ -540,7 +571,7 @@ impl ShipPass {
                 &self.shadow_group,
                 &[(i as u64 * SHADOW_VIEW_STRIDE) as u32],
             );
-            self.draw(&mut pass, &self.pipelines.shadow, casters);
+            self.draw(&mut pass, &self.pipelines.shadow, &casters.draws);
         }
     }
 

@@ -5,12 +5,14 @@
 //! legs are the course's: whatever a game writes to them is overwritten in every step. Afterwards
 //! they stay as the course left them, for a game to read from [`Ships::controls`].
 
+use std::time::Instant;
+
 use vx_core::Pose;
 use vx_physics::{Controls, Course, CourseEnd, Phase, Progress, Refusal, ShipId};
 
 use super::around::Around;
 use super::dock::{CAPTURE_M, Docking};
-use super::fleet::{Ship, Ships};
+use super::fleet::{Ship, Ships, ms_since};
 
 /// How long somebody may stand in the way of a door, all in all, before the course is given up.
 const WAITS_S: f64 = 10.0;
@@ -154,7 +156,12 @@ impl Ships {
             self.stop_course(id, CourseOver::Arrived);
             return Ok(());
         }
-        self.check_course(id, course)?;
+        // Set from the game's part of a frame, outside every step.
+        let begin = Instant::now();
+        let checked = self.check_course(id, course);
+        self.spent.plan_ms += ms_since(begin);
+        self.spend(begin);
+        checked?;
         let Some(ship) = self.get_mut(id) else {
             return Err(Refusal::NoShip);
         };
@@ -335,7 +342,10 @@ impl Ships {
             return;
         };
         let around = Around::new(sky, &waters);
-        match self.physics.set_course(flown, trip.course, &around) {
+        let begin = Instant::now();
+        let set = self.physics.set_course(flown, trip.course, &around);
+        self.spent.plan_ms += ms_since(begin);
+        match set {
             Ok(_) => {
                 trip.stage = Stage::Flying;
                 (trip.engines, trip.computer) = (true, true);
