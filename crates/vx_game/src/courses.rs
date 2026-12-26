@@ -145,6 +145,7 @@ pub fn ending(to: Destination, over: CourseOver) -> String {
         (CourseOver::CannotLand, _) => {
             format!("no landing at {}: the ship hovers over it", to.name())
         }
+        (CourseOver::NoProgress, _) => "gave up: no progress, the ship holds".into(),
         (CourseOver::SomeoneInTheWay, _) => "the ship stays: somebody is in the door".into(),
         (CourseOver::Refused(why), _) => refusal(to, why),
     }

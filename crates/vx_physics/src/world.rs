@@ -524,6 +524,11 @@ impl Ship {
         senses.balanced_n = Balance::new(&senses).thrust_n;
         let height_m = lookout::height_m(&senses);
         let guide = Guide::new(course, &self.controls, &senses, &globe, height_m);
+        let needs_m_s = guide.orbit_m_s(&globe, self.weight.centre_out_m());
+        let top_m_s = self.desc.handling.fast.map_or(0.0, |f| f.top_m_s);
+        if needs_m_s > top_m_s {
+            return Err(Refusal::TooSlow { needs_m_s, top_m_s });
+        }
         let plan = Plan::new(guide.clone(), &senses, &globe, height_m);
         let (needs_kg, has_kg) = (SPARE_FUEL * plan.fuel_kg, self.state.fuel_kg);
         if needs_kg > has_kg {
@@ -536,7 +541,11 @@ impl Ship {
         if self.guide.take().is_some() {
             self.state.course = None;
             self.state.course_end = Some(end);
-            self.computer.take_back();
+            if end == CourseEnd::NoProgress {
+                self.computer.stop();
+            } else {
+                self.computer.take_back();
+            }
         }
     }
 

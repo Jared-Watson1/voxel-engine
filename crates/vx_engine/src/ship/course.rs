@@ -47,6 +47,8 @@ pub enum CourseOver {
     TakenBack,
     /// The place does not take the ship, which hovers over it.
     CannotLand,
+    /// The ship came no nearer for a long time and holds where it is.
+    NoProgress,
     /// Somebody stood in the way for too long, and the ship stayed.
     SomeoneInTheWay,
     /// The course was found impossible only when the ship was ready to leave.
@@ -59,6 +61,7 @@ impl From<CourseEnd> for CourseOver {
             CourseEnd::Arrived => Self::Arrived,
             CourseEnd::TakenBack => Self::TakenBack,
             CourseEnd::CannotLand => Self::CannotLand,
+            CourseEnd::NoProgress => Self::NoProgress,
         }
     }
 }

@@ -224,6 +224,16 @@ impl Computer {
         }
     }
 
+    /// Stops the ship where a course gave up.
+    pub fn stop(&mut self) {
+        if let Some(flight) = &mut self.flight {
+            flight.cruise_m_s = 0.0;
+        }
+        if let Some(fast) = &mut self.fast {
+            fast.stop();
+        }
+    }
+
     /// Learns from a step what the air did. In contact the ground would count as air.
     pub fn learn(&mut self, answer: &Answer, contact: bool, is_fast: bool, dt_s: f64) {
         let most = if is_fast {

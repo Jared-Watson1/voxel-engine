@@ -24,6 +24,12 @@ vx_game script::tests::the_courses_fly_to_orbit_and_home
 vx_game script::tests::the_keys_of_the_script_fly_to_orbit_and_home
 vx_game script::tests::the_whole_trip_keeps_its_goals
 vx_game script::tests::whoever_stands_up_or_sits_down_in_any_phase_leaves_a_course_alone
+vx_physics tests::course::from_behind_the_planet
+vx_physics tests::course::out_of_a_canyon_and_beside_a_cliff
+vx_physics tests::course::taking_over_in_every_phase
+vx_physics tests::course::the_least_orbit_is_reached_over_high_land_and_left_again
+vx_physics tests::course::to_a_point_far_up_and_back
+vx_physics tests::course::with_a_full_hold_and_with_half_an_engine
 vx_physics tests::fast::a_range_ahead_is_flown_over
 vx_physics tests::fast::a_ship_sinks_gently_onto_a_range
 vx_physics tests::fast::an_orbit_left_alone_comes_back
