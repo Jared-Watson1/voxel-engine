@@ -1093,3 +1093,44 @@ fn an_orbit_that_stands_still_keeps_the_heading() {
     println!("@ a lap at 40 km: the bow at most {off:.2} degrees off the way");
     assert!(off < 1.0);
 }
+
+/// What a key leaves of speed beside the main ship is taken back whichever way it goes, also
+/// across the way of the orbit, and the hull stays as it lies.
+#[test]
+fn a_ship_let_go_beside_the_main_ship_stands() {
+    let globe = Turning::GLOBE;
+    let radius = (globe.mu_m3_s2 / globe.spin_rad_s.length_squared()).cbrt();
+    for (name, drift) in [
+        ("north", DVec3::Y),
+        ("south", DVec3::NEG_Y),
+        ("east", DVec3::NEG_Z),
+        ("up", DVec3::X),
+        ("east and up", 1.6 * (DVec3::NEG_Z + DVec3::X)),
+        ("west and down", 1.6 * (DVec3::Z + DVec3::NEG_X)),
+        ("north, faster", 12.0 * DVec3::Y),
+    ] {
+        for bow in [DVec3::NEG_Z, DVec3::Y] {
+            let pose = Turning::at(DVec3::X, radius - globe.radius_m, bow);
+            let mut ship = Flown::new("freighter", freighter(), pose, drift);
+            let mut turned = 0.0_f64;
+            let now = ship.until(60.0, Controls::default(), |ship, _| {
+                let hull = ship.state().pose.orientation;
+                turned = turned.max(hull.angle_between(pose.orientation).to_degrees());
+                false
+            });
+            let state = ship.state();
+            let main = (freighter().thrusters.iter().zip(&state.thrusters))
+                .filter(|(t, _)| t.main)
+                .fold(0.0_f64, |most, (_, now)| most.max(now.thrust));
+            println!(
+                "@ {name}, bow {bow}: {:.3} m/s, {:.1} m off, turned {turned:.2} degrees, thrust \
+                 {main:.4}, {:?}",
+                now.speed,
+                state.pose.position_m.distance(pose.position_m),
+                now.mode
+            );
+            assert!(now.speed < 0.05 && turned < 1.0 && main < 1.0e-3);
+            assert_eq!(now.mode, FlightMode::Orbit);
+        }
+    }
+}

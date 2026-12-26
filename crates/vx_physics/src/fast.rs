@@ -98,8 +98,9 @@ const PITCH_RAD: [f64; 2] = [0.35, 0.2];
 /// second, at the rate below and with that change of it.
 const HORIZON_BELOW_NOSE_RAD: f64 = 0.1745;
 const MOST_NOSE_DOWN_RAD: f64 = 0.4363;
-/// What is left to an orbit that a ship slow over the ground takes back as it lies.
-const LYING_M_S: f64 = 2.0;
+/// What is left to an orbit, along the way and up, that a ship slow over the ground takes back as
+/// it lies: more than [`NEAR_ORBIT_M_S`] both ways at once.
+const LYING_M_S: f64 = 3.0;
 /// Speed over the ground from which a ship in orbit turns to its way and lowers its nose, that from
 /// which it does so all the way, and how fast it turns between them, per second and at most.
 const LOOKS_AHEAD_M_S: [f64; 2] = [50.0, 300.0];
@@ -137,8 +138,9 @@ const BELOW_ORBIT_M_S: f64 = 1.0;
 /// this share of that.
 const TRIMMED_M_S: [f64; 2] = [0.05, 0.1];
 const TRIMMED_WELL: f64 = 0.7;
-/// The same for a ship that lies still: no engine starts for the push that less would ask for.
-const TRIMMED_LYING: f64 = 0.9;
+/// The same for the whole speed of a ship that lies still. No engine starts for the push that less
+/// would ask for.
+const STILL_M_S: f64 = 0.045;
 /// Engines that have to turn the ship push it as well. Without jets it may be this much further
 /// off, which still leaves it within [`ORBIT_OFF_M`] of its height.
 const NO_JETS_TRIM: f64 = 8.0;
@@ -980,10 +982,16 @@ impl Fast {
             } else {
                 left.dot(along) < left.dot(up).abs()
             };
-            let lies =
-                jets && looks_ahead(place.level_m_s.length()) == 0.0 && left.length() < LYING_M_S;
-            let well = if lies { TRIMMED_LYING } else { TRIMMED_WELL };
-            let done = back == 0.0 && within(left.dot(along), left.dot(up), well);
+            // Beside another ship nothing is to slide on, also across the way.
+            let is_still = jets && looks_ahead(place.level_m_s.length()) == 0.0;
+            let lies = is_still && left.length() < LYING_M_S;
+            let still_left = left + along * place.level_m_s.dot(along) - place.level_m_s;
+            let done = back == 0.0
+                && if lies {
+                    still_left.length() < STILL_M_S
+                } else {
+                    within(left.dot(along), left.dot(up), TRIMMED_WELL)
+                };
             if !done {
                 if lies {
                     // What a key leaves beside another ship goes with the hull as it lies.
@@ -992,7 +1000,7 @@ impl Fast {
                         aim: None,
                         short: false,
                     };
-                    let push = (left * SPEED_GAIN).clamp_length_max(ASIDE_M_S2);
+                    let push = (still_left * SPEED_GAIN).clamp_length_max(ASIDE_M_S2);
                     let wish = self.lie(senses, self.accel_m_s2 + push, upright(face, up));
                     return Some((FlightMode::Fast, Some(wish)));
                 }
