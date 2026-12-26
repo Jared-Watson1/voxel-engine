@@ -341,9 +341,9 @@ fn rooms_pieces_and_ships_hide_on_their_own() {
     let frame = t.frame(OUTSIDE, morning());
     let mut draw = t.draw(OUTSIDE);
     let hidden = t.shoot("cube-hidden", &frame, std::slice::from_ref(&draw));
-    // Hull, room and pane.
+    // Hull, room and the two sides of the pane.
     let stats = t.scene.passes.ship.stats();
-    assert_eq!((stats.drawn, stats.culled, stats.ranges), (1, 0, 3));
+    assert_eq!((stats.drawn, stats.culled, stats.ranges), (1, 0, 4));
     draw.rooms = 0;
     t.shoot("room-hidden", &frame, std::slice::from_ref(&draw));
     assert_eq!(t.scene.passes.ship.stats().ranges, 2);
@@ -385,10 +385,7 @@ fn rooms_pieces_and_ships_hide_on_their_own() {
 #[test]
 fn a_pane_covers_what_lies_behind_by_its_opacity() {
     let mut open = model::ship(true);
-    let Some(pane) = open.ranges.pop() else {
-        panic!("no pane");
-    };
-    assert!(pane.glass);
+    open.ranges.retain(|r| !r.glass);
     let eye = Eye {
         at: Vec3::new(5.0, 1.5, 0.0),
         towards: Vec3::new(-1.0, 0.0, 0.0),
@@ -525,8 +522,9 @@ fn the_screen_shows_the_instruments() {
         let (x, y) = t.pixel(base.view_proj, eye, at).expect("in view");
         shot.hdr[(y * shot.width + x) as usize]
     };
-    // sRGB 188 is half the light of 255: the radiance is that over pi.
-    let half = 0.5 * LUX_300 / std::f32::consts::PI;
+    // sRGB 188 is half the light of 255: the radiance is that over pi, and three times as much
+    // at this low exposure.
+    let half = 3.0 * 0.5 * LUX_300 / std::f32::consts::PI;
     let near = |a: f32, b: f32| (a - b).abs() < 0.03 * half;
     let (red, green) = (colour(0.25, 0.25), colour(0.75, 0.75));
     assert!(near(red[0], half) && near(red[1], 0.0), "{red:?} {half}");

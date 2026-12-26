@@ -1,13 +1,14 @@
 // The ships (D76, D77, D84, D85): one voxel mesh per ship, pulled from its vertex buffer and drawn
-// by range, each range placed by its own `Part`. Five uses of the one vertex function, so every
+// by range, each range placed by its own `Part`. Six uses of the one vertex function, so every
 // pass meets the same depth:
 //   `fs_gbuffer`  the solid faces in the terrain's G-buffer pass (D39). The normal's w holds
 //                 the cavity `1 - openness`, plus 2 for a face inside a room, which
 //                 `lighting.wgsl` decodes.
 //   `fs_light`    after the lighting, added where the depth is equal: the baked light of the
 //                 lamps, and what glows of itself, with the instruments on the screens.
+//   `fs_glass`    after that, the outsides of the panes, blended over the image; their insides
+//                 darken it in two draws, `fs_pane` and `fs_darken`.
 //   `fs_mark`     the screens again, into the alpha alone, for the metering.
-//   `fs_glass`    after that, blended over the image.
 //   `vs_shadow`   depth only, into the ship's own shadow map.
 // `vs_cover` and `fs_halve` build the mips of the instrument texture.
 //
@@ -49,7 +50,7 @@ struct Part {
     // The corner of the range's voxel grid and its cell's edge.
     grid: vec4<f32>,
     // x: factor on what glows. y: share of the lamps that is on. z: illuminance of a light map
-    // value of 1. w: share of the light the air in front of the ship lets through.
+    // value of 1. w: share of a pane that shows through the air in front of the ship.
     light: vec4<f32>,
     // The water about the ship: a camera relative p lies `level.xyz . p + level.w` over it.
     level: vec4<f32>,
@@ -100,15 +101,16 @@ const VOXEL_SHADE: f32 = 0.08;
 // As in `lighting.wgsl`.
 const F0_DIELECTRIC: f32 = 0.04;
 const HDR_MAX: f32 = 60000.0;
-// The instruments are dimmed as the exposure rises, as those of a cockpit are by night: from this
-// `Exposure.pre` on, +5.6 EV or a cabin by day, they keep their brightness in the picture, down to
-// this share of their full light.
+// The instruments follow the exposure, as a display with a light sensor does, and so keep their
+// brightness in the picture: at this `Exposure.pre`, +5.6 EV or a cabin by day, they show their
+// light as modelled, before a bright view up to the most times that and by night down to the least.
 const SCREEN_FULL_PRE: f32 = 48.5;
+const SCREEN_MOST: f32 = 3.0;
 const SCREEN_LEAST: f32 = 0.02;
 // A screen is black glass: it mirrors and scatters nothing.
 const SCREEN_ROUGHNESS: f32 = 0.1;
 // The alpha of a screen's pixels, 0 to 1 elsewhere: far enough under 0 that
-// `bloom.wgsl` finds it after its bilinear taps and through a pane. The exposure leaves these
+// `bloom.wgsl` finds it after its bilinear taps. The exposure leaves these
 // pixels out, or it would follow the light that follows it.
 const SCREEN_MARK: f32 = -1000.0;
 
@@ -239,7 +241,7 @@ fn fs_light(in: VertexOut) -> @location(0) vec4<f32> {
     // Radiance times pi, in units of `lamp_scale`.
     var light = vec3<f32>(0.0);
     if kind == KIND_SCREEN {
-        light = shown * (glow * clamp(SCREEN_FULL_PRE / exposure.pre, SCREEN_LEAST, 1.0));
+        light = shown * (glow * clamp(SCREEN_FULL_PRE / exposure.pre, SCREEN_LEAST, SCREEN_MOST));
     } else if kind == KIND_LAMP {
         light = own * lamps;
     } else {
@@ -255,7 +257,8 @@ fn fs_light(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(min(radiance * exposure.pre, vec3<f32>(HDR_MAX)), 0.0);
 }
 
-// Marks the pixels of screens for the metering once all light is in; the pass keeps the colour.
+// Marks the pixels of screens for the metering, after the panes, which use the alpha too; the pass
+// keeps the colour.
 @fragment
 fn fs_mark(in: VertexOut) -> @location(0) vec4<f32> {
     if kind_of(in.look) != KIND_SCREEN {
@@ -276,18 +279,37 @@ fn through_water(p: vec3<f32>, level: vec4<f32>, absorption: vec3<f32>) -> vec3<
     return exp(-absorption * (length(p) * share));
 }
 
-// A pane as seen from its own side: its tint under the sky's light covers what lies behind by the
-// opacity, and the outside reflects a little of the sky. A side inside a room is dark but for what
-// shows through.
+fn opacity_of(look: u32) -> f32 {
+    return f32((look >> 16u) & 0xffu) / 255.0;
+}
+
+// What the air and the water in front hide of a pane, they also hide of its shade.
+fn shown_of(in: VertexOut) -> vec3<f32> {
+    return through_water(in.position_m, in.level, in.absorption) * in.light.w;
+}
+
+// The panes of a room are dark but for what shows through. A sight that passes the end of one step
+// of a slanted window and then the next step still looks through one window, so a range darkens a
+// pixel once: this leaves in the alpha what shows through, and the colour as it is.
+@fragment
+fn fs_pane(in: VertexOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0 - opacity_of(in.look) * dot(shown_of(in), vec3<f32>(1.0 / 3.0)));
+}
+
+// Then the same faces: the pass multiplies the colour by the alpha and sets the alpha to 1, so any
+// further face of the range changes nothing.
+@fragment
+fn fs_darken(in: VertexOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+// The outside of a pane: its tint under the sky's light covers what lies behind by the opacity,
+// and it reflects a little of the sky.
 @fragment
 fn fs_glass(in: VertexOut) -> @location(0) vec4<f32> {
-    let opacity = f32((in.look >> 16u) & 0xffu) / 255.0;
-    // What the air and the water in front hide of the pane, they also hide of its shade.
-    let through = through_water(in.position_m, in.level, in.absorption) * in.light.w;
+    let opacity = opacity_of(in.look);
+    let through = shown_of(in);
     let shown = dot(through, vec3<f32>(1.0 / 3.0));
-    if inside(in.look) {
-        return vec4<f32>(vec3<f32>(0.0), opacity * shown);
-    }
     let sky = vec3<f32>(sky_sh.coefficients[0].w, sky_sh.coefficients[1].w, sky_sh.coefficients[2].w) / PI;
     let n = normalize(in.normal);
     let v = normalize(-in.position_m);

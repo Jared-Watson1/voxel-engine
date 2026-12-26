@@ -135,8 +135,9 @@ fn a_room_in_shallow_water_is_dry_from_outside() {
     assert!(wet.hdr != dry.hdr, "the ship stands in no water");
 }
 
-/// The screens keep their brightness in the picture from the exposure of a cabin by day on, never
-/// glow brighter than their light and never less than a fiftieth of it.
+/// The screens keep their brightness in the picture, from a bright view by day to a dark cabin:
+/// at +5.6 EV they show their light, by day at most three times and by night at least a fiftieth
+/// of it.
 #[test]
 fn the_instruments_are_dimmed_as_the_eye_adapts() {
     let Some(mut t) = Test::new(&model::ship(false)) else {
@@ -152,14 +153,52 @@ fn the_instruments_are_dimmed_as_the_eye_adapts() {
     let (corner, width, height) = SCREEN;
     let middle = corner + Vec3::new(0.0, 0.5 * height, -0.5 * width);
     let pixel = t.pixel(frame.view_proj, eye, middle).expect("in view");
-    for ev in [0.0_f32, 4.0, 5.6, 7.0, 9.0, 11.0, 13.0] {
+    for ev in [0.0_f32, 3.0, 4.5, 5.6, 7.0, 9.0, 11.0, 13.0] {
         frame.exposure = crate::ExposureControl::Fixed { ev };
         let shot = t.shoot(&format!("dimmed-{ev}"), &frame, std::slice::from_ref(&draw));
-        let share = (5.6 - ev).exp2().clamp(0.02, 1.0);
+        let share = (5.6 - ev).exp2().clamp(0.02, 3.0);
         let expected = 3.0 * LUX_300 / std::f32::consts::PI * share * ev.exp2();
         let ratio = shot.at(pixel) / expected;
         assert!((ratio - 1.0).abs() < 0.02, "{ev}: {ratio}");
     }
+}
+
+/// A stepped pane darkens the view out by its opacity once, also where the sight passes the end of
+/// one step and then the next one.
+#[test]
+fn a_stepped_pane_darkens_the_view_once() {
+    // Over the step, looking down past it.
+    let eye = Eye {
+        at: Vec3::new(0.6, 1.95, 0.0),
+        towards: Vec3::new(1.0, -0.25, 0.0),
+    };
+    let mut shots = Vec::new();
+    for (i, mesh) in model::stepped().iter().enumerate() {
+        let Some(mut t) = Test::new(mesh) else {
+            return;
+        };
+        t.ground(eye);
+        let mut frame = t.frame(eye, morning());
+        frame.exposure = crate::ExposureControl::Fixed { ev: 0.0 };
+        let shot = t.shoot(&format!("stepped-{i}"), &frame, &[t.draw(eye)]);
+        shots.push((shot, frame.view_proj, t));
+    }
+    let ((open, view_proj, t), (pane, ..)) = (&shots[0], &shots[1]);
+    let mut twice = 0;
+    for down in 0..=90 {
+        for along in [-0.4, 0.0, 0.4] {
+            let far = model::WINDOW.1[0] - 0.05 - 0.01 * down as f32;
+            let at = Vec3::new(ROOM.1.x + WALL, far, along);
+            let pixel = t.pixel(*view_proj, eye, at).expect("in view");
+            let share = pane.at(pixel) / open.at(pixel);
+            assert!((share - (1.0 - PANE)).abs() < 0.01, "{at}: {share}");
+            // The heights at which the sight passes the two faces of the pane.
+            let height = |x: f32| eye.at.y + (far - eye.at.y) * (x - eye.at.x) / (at.x - eye.at.x);
+            let (near, behind) = (ROOM.1.x + 0.03, ROOM.1.x + 0.03 + 0.5 * WALL);
+            twice += u32::from(height(near) > model::STEP_Y && height(behind) < model::STEP_Y);
+        }
+    }
+    assert!(twice >= 6, "{twice}");
 }
 
 /// The sun through the window on a screen that shows nothing leaves it black.
@@ -341,34 +380,40 @@ fn the_exposure_does_not_see_the_screens() {
     assert!((5.0..14.0).contains(&black), "{black}");
 }
 
-/// Where the camera steps out of a room under the sea, the water comes up without a jump.
+/// Where the camera steps out of a room under the sea, the water comes up without a jump, and so
+/// does the outside of a pane, which its room does not see.
 #[test]
 fn the_water_rises_smoothly_at_the_edge_of_a_room() {
-    let Some(mut t) = Test::new(&model::ship(true)) else {
-        return;
-    };
-    t.scene.set_level_map(8, |_, _, _| 10.0);
-    // In front of the window, whose opening ends at the outside of the hull, and with the pane
-    // before the camera all the way.
-    let mut last: Option<f32> = None;
-    for step in 0..=40 {
-        let x = ROOM.1.x + WALL + 0.01 * step as f32;
-        let eye = Eye {
-            at: Vec3::new(x, 1.5, 0.0),
-            towards: Vec3::X * -1.0,
+    let [open, _] = model::stepped();
+    for (name, mesh) in [("open", open), ("pane", model::ship(true))] {
+        let Some(mut t) = Test::new(&mesh) else {
+            return;
         };
-        let mut frame = t.frame(eye, morning());
-        frame.water = sea();
-        frame.exposure = crate::ExposureControl::Fixed { ev: 5.0 };
-        let mut draw = t.draw(eye);
-        draw.lamps = 1.0;
-        let shot = t.shoot("rising", &frame, &[draw]);
-        let pixel = t.pixel(frame.view_proj, eye, ACROSS).expect("in view");
-        let now = shot.at(pixel);
-        if let Some(last) = last {
-            assert!((now / last - 1.0).abs() < 0.05, "{x}: {last} to {now}");
+        t.scene.set_level_map(8, |_, _, _| 10.0);
+        // In front of the window, whose opening ends at the outside of the hull.
+        let mut seen = Vec::new();
+        for step in 0..=40 {
+            let x = ROOM.1.x + WALL + 0.01 * step as f32;
+            let eye = Eye {
+                at: Vec3::new(x, 1.5, 0.0),
+                towards: Vec3::X * -1.0,
+            };
+            let mut frame = t.frame(eye, morning());
+            frame.water = sea();
+            frame.exposure = crate::ExposureControl::Fixed { ev: 5.0 };
+            let mut draw = t.draw(eye);
+            draw.lamps = 1.0;
+            let shot = t.shoot(&format!("rising-{name}"), &frame, &[draw]);
+            let pixel = t.pixel(frame.view_proj, eye, ACROSS).expect("in view");
+            seen.push(shot.at(pixel));
         }
-        last = Some(now);
+        // An even rise over the way out, 0.25 m, takes a step of 4 percent of it all.
+        let rise = seen[40] - seen[0];
+        for (step, pair) in seen.windows(2).enumerate() {
+            let change = pair[1] - pair[0];
+            let even = change.abs() < (0.05 * pair[0]).max(0.06 * rise.abs());
+            assert!(even, "{name} {step}: {} to {}", pair[0], pair[1]);
+        }
     }
 }
 
