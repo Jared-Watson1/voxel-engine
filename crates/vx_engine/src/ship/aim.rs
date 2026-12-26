@@ -59,7 +59,15 @@ impl Ships {
         let (eye, direction) = view.aim();
         let seat = view.seat();
         let mut nearest: Option<Aim> = None;
-        for (id, model, deck, pose) in self.decks_near(eye.m) {
+        let near: Vec<_> = self.decks_near(eye.m).collect();
+        // A wall of any ship hides a spot, such as the hatch of one that another is docked to.
+        let in_sight = |distance_m: f64| {
+            near.iter().all(|(_, _, deck, pose)| {
+                let (from, along) = (pose.point_in(eye.m), pose.dir_in(direction));
+                in_sight(deck, from, along, distance_m)
+            })
+        };
+        for &(id, model, _, pose) in &near {
             let (from, along) = (pose.point_in(eye.m), pose.dir_in(direction));
             for (spot, s) in model.spots.iter().enumerate() {
                 if matches!((s.what, seat), (SpotKind::Seat(i), Some(own)) if own == (id, i)) {
@@ -70,7 +78,7 @@ impl Ships {
                 };
                 if distance_m <= s.reach_m
                     && nearest.is_none_or(|n| distance_m < n.distance_m)
-                    && in_sight(deck, from, along, distance_m)
+                    && in_sight(distance_m)
                 {
                     nearest = Some(Aim {
                         ship: id,

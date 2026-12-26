@@ -23,6 +23,8 @@ use crate::control::player::{
 pub(crate) const UP_TURN_RAD_S: f64 = std::f64::consts::FRAC_PI_2;
 /// How far beyond the ship's space somebody aboard stays aboard.
 const LEAVE_M: f64 = 0.3;
+/// Somebody pressed against a shut door is not in its way, whatever the rounding.
+pub(super) const AT_THE_DOOR_M: f64 = 0.02;
 /// Within this distance of a ramp the walker stands on slopes up to 65 degrees.
 const RAMP_NEAR_M: f64 = 0.5;
 /// Cosine of 65 degrees.
@@ -103,7 +105,7 @@ impl Deck {
     }
 
     /// Whether feet at `p` that are aboard stay so, a little beyond where they came in.
-    fn keeps(&self, p: DVec3) -> bool {
+    pub fn keeps(&self, p: DVec3) -> bool {
         self.takes_in(p)
             || self.ramps.iter().any(|r| r.room_distance_m(p) <= LEAVE_M)
             || self.ways.iter().any(|w| w.distance_m(p) <= LEAVE_M)
@@ -147,7 +149,8 @@ impl Deck {
     /// Whether a body with its feet at `feet_m` is in the doorway of `door` or on its ramp.
     pub fn in_the_way(door: &Door, state: &DoorState, feet_m: DVec3, up: DVec3) -> bool {
         let body = [0.0, 0.5, 1.0].map(|t| feet_m + up * (t * HEAD_ABOVE_FEET_M));
-        body.iter().any(|p| door.way.distance_m(*p) < BODY_RADIUS_M)
+        body.iter()
+            .any(|p| door.way.distance_m(*p) < BODY_RADIUS_M - AT_THE_DOOR_M)
             || Slab::new(door, state).is_some_and(|r| r.room_distance_m(feet_m) <= 0.0)
     }
 
@@ -363,6 +366,12 @@ impl ViewController {
         self.player.glide(dt_s);
         let heading = self.camera.local_forward();
         let walker = &mut self.player;
+        if let Footing::Aboard { ship, .. } = walker.footing()
+            && let Some(feet) = ships.inwards(ship, walker.local_feet_m())
+        {
+            walker.settle(walker.footing(), feet);
+        }
+        let start = walker.clone();
         walk(walker, input, heading, (dt_s, g_m_s2), ships, ground);
         match walker.footing() {
             Footing::Ground => {
@@ -371,6 +380,30 @@ impl ViewController {
                     let before = ships.pose_before(ship).unwrap_or(pose);
                     walker.board(ship, before, pose, ship_m_s);
                     self.camera.change_base(before.orientation);
+                }
+            }
+            Footing::Aboard { ship, .. } if ships.is_docked(ship) => {
+                let feet = walker.local_feet_m();
+                let joints = ships.joints(ship);
+                if let Some(joint) = joints.iter().find(|j| j.is_crossed(feet)) {
+                    walker.cross(joint.to, joint.pose, &joint.into);
+                    self.camera.change_base(joint.before.orientation);
+                    self.kept = Some((joint.to, walker.local_feet_m()));
+                } else if ships.deck(ship).is_some_and(|deck| deck.keeps(feet))
+                    || joints.iter().any(|j| j.keeps(feet))
+                {
+                    self.kept = Some((ship, feet));
+                } else {
+                    // Neither ship has them, and outside there is nothing to stand on: back to the
+                    // last place that one had, mostly that of the step before.
+                    *walker = start;
+                    walker.halt();
+                    if let Some((of, last)) = self.kept
+                        && of == ship
+                        && last != walker.local_feet_m()
+                    {
+                        walker.settle(walker.footing(), last);
+                    }
                 }
             }
             Footing::Aboard { ship, pose } | Footing::Seated { ship, pose, .. } => {
@@ -424,8 +457,13 @@ pub(super) fn walk(
         ..Gait::ABOARD
     };
     let up_at = |_| up;
-    if deck.indoors(feet) {
-        let field = |p| deck.distance_m(p);
+    let joints = ships.joints(ship);
+    if deck.indoors(feet) || !joints.is_empty() {
+        // Docked ships are one floor to the walker.
+        let field = |p| {
+            let others = joints.iter().map(|j| j.distance_m(p));
+            others.fold(deck.distance_m(p), f64::min)
+        };
         walker.step(input, heading, dt_s, g_m_s2, gait, &up_at, &field);
     } else {
         let field = |p| deck.distance_m(p).min(ground(pose.point_out(p)));

@@ -292,6 +292,20 @@ impl Player {
         self.footing = Footing::Ground;
     }
 
+    /// Goes over from one ship to another that lies at rest against it, without moving. `into` is the
+    /// old ship's space as it lies in the new one's.
+    pub(crate) fn cross(&mut self, ship: ShipId, pose: Pose, into: &Pose) {
+        self.at_m = into.point_out(self.at_m);
+        self.turn_vectors(into.orientation);
+        self.last = (self.last).map(|(eye, up)| (into.point_out(eye), into.dir_out(up)));
+        self.footing = Footing::Aboard { ship, pose };
+    }
+
+    /// Stands still where it is.
+    pub(crate) fn halt(&mut self) {
+        self.rest(true);
+    }
+
     fn turn_vectors(&mut self, turn: DQuat) {
         for v in [
             &mut self.up,
