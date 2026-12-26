@@ -27,6 +27,13 @@ impl Waypoints {
         self.active = Some(self.list.len() - 1);
     }
 
+    /// Moves the first waypoint of this name, if the player has kept it.
+    pub fn follow(&mut self, name: &str, position: WorldPos) {
+        if let Some(w) = self.list.iter_mut().find(|w| w.name == name) {
+            w.position = position;
+        }
+    }
+
     /// Adds a numbered waypoint.
     pub fn drop_at(&mut self, position: WorldPos) {
         self.dropped += 1;

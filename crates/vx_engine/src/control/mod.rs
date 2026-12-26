@@ -79,6 +79,8 @@ impl ViewController {
             KeyCode::Space | KeyCode::KeyE => input.up = pressed,
             KeyCode::KeyQ | KeyCode::KeyC => input.down = pressed,
             KeyCode::ShiftLeft | KeyCode::ShiftRight => input.boost = pressed,
+            KeyCode::ArrowLeft => input.arrow_left = pressed,
+            KeyCode::ArrowRight => input.arrow_right = pressed,
             KeyCode::ControlLeft | KeyCode::ControlRight => input.slow = pressed,
             _ => {}
         }

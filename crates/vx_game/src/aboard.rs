@@ -7,12 +7,14 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use anyhow::Context as _;
 use glam::DVec3;
 use vx_core::{CancelToken, Priority, WorldPos};
-use vx_engine::ship::model::{Drive, SpotKind};
-use vx_engine::ship::physics::{Controls, ShipId, ShipState};
+use vx_engine::ship::model::{Drive, ShipModel, SpotKind};
+use vx_engine::ship::physics::{Controls, FlightMode, ShipId, ShipState};
 use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, on_its_legs};
 use vx_engine::ship::{Ships, level_pose, room};
 use vx_engine::{Ctx, PlayerMode, STAGE_GAME, geometry};
+use winit::keyboard::KeyCode;
 
+use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused, mode_name};
 use crate::ships::instruments::{self, Aux, HeadingHold, HeatEase, Readings, mean_thrust};
 use crate::ships::{drive, hauler_path, spot};
 
@@ -22,6 +24,8 @@ const REACH_M: f64 = 200.0;
 const SPACING_M: f64 = 8.0;
 /// The feet's centre over the ground.
 const FEET_M: f64 = 0.4;
+/// Drop onto its legs of a ship that is set upright.
+const DROP_M: f64 = 0.5;
 /// The pilot seat.
 const SEAT: usize = 0;
 
@@ -68,9 +72,12 @@ pub struct Hauler {
     /// The view that the options ask for is still to be set, once the ship is there.
     to_look: bool,
     lamps: bool,
-    pub controls: Controls,
-    /// The ball turret, 0 drawn in.
-    turret: f64,
+    pilot: Pilot,
+    /// What the ship got last.
+    controls: Controls,
+    seen: Option<Seen>,
+    /// The flight computer found the ground too steep.
+    too_steep: bool,
     heat: HeatEase,
     heading: HeadingHold,
     readings: Option<Readings>,
@@ -87,13 +94,22 @@ impl Hauler {
             searching: None,
             site: None,
             to_look: true,
+            pilot: Pilot::default(),
             controls: Controls::default(),
-            turret: 0.0,
+            seen: None,
+            too_steep: false,
             heat: HeatEase::default(),
             heading: HeadingHold::default(),
             readings: None,
             shown: None,
         }
+    }
+
+    /// The middle of the ship as it is drawn, once it has its place.
+    pub fn middle_m(&self, ctx: &Ctx) -> Option<DVec3> {
+        let id = self.id.filter(|_| self.site.is_some())?;
+        let centre = ctx.ships.state(id)?.centre_of_mass_m;
+        Some(ctx.ships.pose(id)?.point_out(centre))
     }
 
     pub fn ship(&self) -> Option<ShipId> {
@@ -115,7 +131,7 @@ impl Hauler {
         let dir = hauler_path(&ctx.args.assets_dir);
         let id = ctx.ships.spawn_asset(ctx.jobs, &dir, away);
         ctx.ships.set_lamps(id, self.lamps);
-        ctx.ships.set_drive(id, drive::TURRET, self.turret);
+        ctx.ships.set_drive(id, drive::TURRET, 0.0);
         self.id = Some(id);
         ctx.shell.not_yet = true;
 
@@ -178,6 +194,7 @@ impl Hauler {
             self.to_look = false;
             self.look(ctx, id, &site);
         }
+        self.fly(ctx, id, dt_s);
         self.show_state(ctx, id, dt_s);
         placed
     }
@@ -241,6 +258,71 @@ impl Hauler {
         }
     }
 
+    /// The pilot's keys, and what the ship does by itself.
+    fn fly(&mut self, ctx: &mut Ctx, id: ShipId, dt_s: f64) {
+        let (Some(state), Some(model), Some(scene)) = (
+            ctx.ships.state(id),
+            ctx.ships.model(id),
+            ctx.scene.as_deref(),
+        ) else {
+            return;
+        };
+        let under = state.centre_of_mass_m.with_y(soles_y(model));
+        let up = geometry::radial_up(state.pose.position_m);
+        let seen = Seen {
+            seated: ctx.view.seat().is_some_and(|(ship, _)| ship == id),
+            mode: state.mode,
+            door: ctx.ships.door(id, 0),
+            height_m: scene.altitude_m(state.pose.point_out(under)).max(0.0),
+            speed_m_s: state.velocity_m_s.length(),
+            on_ground: state.hull_on_ground || state.legs.iter().any(|leg| leg.on_ground),
+            afloat: state.afloat > 0.0,
+            legs_in: state.legs.iter().all(|leg| leg.out <= 0.0),
+            thrust: state.thrusters.iter().fold(0.0, |most, t| t.thrust.max(most)),
+            tilt_rad: state.pose.dir_out(DVec3::Y).angle_between(up),
+            fuel_kg: state.fuel_kg,
+            touchdowns: state.touchdowns,
+            touchdown_m_s: state.touchdown_m_s,
+        };
+        self.too_steep = state.too_steep;
+        let hard_m_s = model.physics.handling.hard_landing_m_s;
+        self.controls = self.pilot.update(&ctx.view.input, &seen, hard_m_s, dt_s);
+        self.seen = Some(seen);
+        if self.pilot.engines() {
+            ctx.ships.set_door(id, 0, false);
+        }
+        ctx.ships.set_drive(id, drive::TURRET, self.pilot.turret());
+        if let Some(controls) = ctx.ships.controls_mut(id) {
+            *controls = self.controls;
+        }
+    }
+
+    /// A key pressed in the pilot's seat; `false` for one that means nothing there.
+    pub fn press(&mut self, ctx: &mut Ctx, code: KeyCode) -> bool {
+        let (Some(id), Some(seen)) = (self.id, self.seen.filter(|s| s.seated)) else {
+            return false;
+        };
+        match self.pilot.press(code, &seen) {
+            None => return false,
+            Some(None) => {}
+            Some(Some(Wish::Lamps)) => self.switch_lamps(ctx, id),
+            Some(Some(Wish::Right)) => set_upright(ctx, id),
+        }
+        true
+    }
+
+    fn switch_lamps(&mut self, ctx: &mut Ctx, id: ShipId) {
+        self.lamps = !self.lamps;
+        ctx.ships.set_lamps(id, self.lamps);
+    }
+
+    /// The flight in a line, for the pilot: mode, speed and height.
+    pub fn flight_line(&self) -> Option<(&'static str, f64, f64)> {
+        let seen = self.seen.filter(|s| s.seated)?;
+        let mode = if self.controls.engines { seen.mode } else { FlightMode::Off };
+        Some((mode_name(mode), seen.speed_m_s, seen.height_m))
+    }
+
     /// The engines' glow and the readings of the instruments.
     fn show_state(&mut self, ctx: &mut Ctx, id: ShipId, dt_s: f64) {
         let (Some(state), Some(model)) = (ctx.ships.state(id), ctx.ships.model(id)) else {
@@ -250,12 +332,10 @@ impl Hauler {
         let glows = engine_glows(model, state);
         let up = geometry::radial_up(state.pose.position_m);
         let north = geometry::tangent_axes(up).1;
-        let height_m = ctx.scene.as_deref().map_or(0.0, |scene| {
-            scene.altitude_m(state.pose.point_out(state.centre_of_mass_m))
-        });
+        let height_m = self.seen.map_or(0.0, |s| s.height_m);
         let aux = Aux {
             fuel_capacity_kg: model.physics.tank.capacity_kg,
-            turret_out: self.turret,
+            turret_out: self.pilot.turret(),
             door_open: ctx.ships.door(id, 0) > 0.0,
             heat: self.heat.value,
         };
@@ -289,22 +369,31 @@ impl Hauler {
         true
     }
 
-    /// What E does now, as the prompt says it; `None` when it does nothing.
-    pub fn prompt(&self, ctx: &Ctx) -> Option<&'static str> {
+    /// What the keys do now, the next step first; empty when there is nothing to tell.
+    pub fn prompts(&self, ctx: &Ctx) -> Vec<Prompt> {
         if ctx.view.player.mode != PlayerMode::Walk {
-            return None;
+            return Vec::new();
         }
-        match ctx.ships.aim(ctx.view) {
-            Some(aim) => Some(match aim.what {
-                SpotKind::Door(door) if is_open(ctx.ships, aim.ship, door) => "close the door",
-                SpotKind::Door(_) => "open the door",
-                SpotKind::Seat(_) => "sit down",
-                SpotKind::Game(spot::LAMPS) if self.lamps => "turn the lamps off",
-                SpotKind::Game(spot::LAMPS) => "turn the lamps on",
-                SpotKind::Game(_) => return None,
-            }),
-            None => ctx.view.seat().map(|_| "stand up"),
-        }
+        let Some(aim) = ctx.ships.aim(ctx.view) else {
+            let seen = self.seen.filter(|s| s.seated);
+            return seen.map_or_else(Vec::new, |s| self.pilot.prompts(&s, self.too_steep));
+        };
+        let text = match aim.what {
+            SpotKind::Door(door) if is_open(ctx.ships, aim.ship, door) => "close the door",
+            SpotKind::Door(_) => match self.door_refused() {
+                Some(why) => return vec![Prompt::words(why)],
+                None => "open the door",
+            },
+            SpotKind::Seat(_) => "sit down",
+            SpotKind::Game(spot::LAMPS) if self.lamps => "turn the lamps off",
+            SpotKind::Game(spot::LAMPS) => "turn the lamps on",
+            SpotKind::Game(_) => return Vec::new(),
+        };
+        vec![Prompt::key("E", text)]
+    }
+
+    fn door_refused(&self) -> Option<&'static str> {
+        door_refused(self.pilot.engines(), &self.seen?)
     }
 
     /// E: uses what the player looks at, or gets up from the seat.
@@ -316,16 +405,48 @@ impl Hauler {
         match aim.what {
             SpotKind::Door(door) => {
                 let open = !is_open(ctx.ships, aim.ship, door);
-                ctx.ships.set_door(aim.ship, door, open);
+                if !(open && self.door_refused().is_some()) {
+                    ctx.ships.set_door(aim.ship, door, open);
+                }
             }
             SpotKind::Seat(seat) => ctx.view.sit(ctx.ships, aim.ship, seat),
-            SpotKind::Game(spot::LAMPS) => {
-                self.lamps = !self.lamps;
-                ctx.ships.set_lamps(aim.ship, self.lamps);
-            }
+            SpotKind::Game(spot::LAMPS) => self.switch_lamps(ctx, aim.ship),
             SpotKind::Game(_) => {}
         }
     }
+}
+
+/// Height of the soles in ship space, with the legs out and no load.
+fn soles_y(model: &ShipModel) -> f64 {
+    let legs = &model.physics.legs;
+    let lowest = legs
+        .iter()
+        .map(|leg| leg.hip_m.y - leg.length_m)
+        .reduce(f64::min);
+    lowest.unwrap_or(0.0)
+}
+
+/// Puts a ship that lies on its side back on its legs, over the same place and a little above the
+/// highest ground under a sole, from where it drops onto them.
+fn set_upright(ctx: &mut Ctx, id: ShipId) {
+    let (Some(state), Some(model), Some(scene)) =
+        (ctx.ships.state(id), ctx.ships.model(id), ctx.scene.as_deref())
+    else {
+        return;
+    };
+    let old = &state.pose;
+    let up = geometry::radial_up(old.position_m);
+    let nose = old.dir_out(DVec3::NEG_Z);
+    let ahead = (nose - up * nose.dot(up)).normalize_or(up.any_orthonormal_vector());
+    let mut pose = level_pose(old.position_m, ahead);
+    pose.position_m += old.point_out(state.centre_of_mass_m) - pose.point_out(state.centre_of_mass_m);
+    let clear = model.physics.legs.iter().map(|leg| {
+        let sole = leg.hip_m - DVec3::Y * leg.length_m;
+        scene.altitude_m(pose.point_out(sole))
+    });
+    let lowest = clear.reduce(f64::min).unwrap_or(0.0);
+    pose.position_m += up * (DROP_M - lowest);
+    ctx.ships.place(id, pose);
 }
 
 fn is_open(ships: &Ships, ship: ShipId, door: usize) -> bool {
@@ -333,7 +454,7 @@ fn is_open(ships: &Ships, ship: ShipId, door: usize) -> bool {
 }
 
 /// The pieces that swing with a thruster and what they glow with, by its thrust.
-fn engine_glows(model: &vx_engine::ship::model::ShipModel, state: &ShipState) -> Vec<(usize, f32)> {
+fn engine_glows(model: &ShipModel, state: &ShipState) -> Vec<(usize, f32)> {
     let engine = |motions: &[(Drive, _)]| {
         motions.iter().find_map(|(drive, _)| match drive {
             Drive::Swing(i) => state.thrusters.get(*i),
@@ -408,6 +529,7 @@ mod tests {
             waits_for_ground: false,
             touchdown_m_s: 0.0,
             touchdowns: 0,
+            too_steep: false,
         }
     }
 }

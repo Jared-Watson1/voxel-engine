@@ -6,6 +6,7 @@
 
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 
+use crate::pilot::Prompt;
 use vx_engine::distance_text;
 use vx_engine::geometry::{self, Marker};
 
@@ -20,6 +21,9 @@ const CROSSHAIR_PT: f32 = 6.0;
 const MARKER_SIZE_PT: f32 = 7.0;
 /// Radius of a sighted landmark's ring.
 const LANDMARK_RING_PT: f32 = 5.0;
+
+/// The keys of the pilot's seat.
+const PILOT_HELP: &str = "W S ahead and back   A D turn   Space C up and down   arrows drift   Shift fast   R engines   G legs   B ball turret   L lamps   X flight computer   E stand up";
 
 pub struct HudWaypoint {
     pub name: String,
@@ -65,8 +69,12 @@ pub struct HudData {
     pub notice: Option<HudNotice>,
     /// The list of sighted and found landmarks, a heading line first, while it is open.
     pub landmark_list: Option<Vec<String>>,
-    /// What E does now.
-    pub prompt: Option<&'static str>,
+    /// What the keys do now, the next step first.
+    pub prompts: Vec<Prompt>,
+    /// In a ship: the brush and the help of the keys for walking stay away.
+    pub aboard: bool,
+    /// In the pilot's seat: the ship's mode, speed and height over the ground.
+    pub flight: Option<(&'static str, f64, f64)>,
     pub cursor_captured: bool,
     /// Pixels per egui point, to place markers computed in physical pixels.
     pub pixels_per_point: f32,
@@ -334,10 +342,13 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         painter.galley(rect.min + Vec2::splat(6.0), galley, text);
     }
 
-    if let Some(prompt) = d.prompt {
-        let p = c + Vec2::Y * 46.0;
-        let galley =
-            painter.layout_no_wrap(format!("E   {prompt}"), FontId::proportional(18.0), text);
+    for (i, prompt) in d.prompts.iter().enumerate() {
+        let p = c + Vec2::Y * (46.0 + 32.0 * i as f32);
+        let line = match prompt.key {
+            Some(key) => format!("{key}   {}", prompt.text),
+            None => prompt.text.clone(),
+        };
+        let galley = painter.layout_no_wrap(line, FontId::proportional(18.0), text);
         let rect = galley.rect.translate(p - galley.rect.center());
         painter.rect_filled(rect.expand2(Vec2::new(12.0, 6.0)), 4.0, back);
         painter.galley(rect.min, galley, text);
@@ -351,15 +362,22 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     } else {
         d.mode.to_string()
     };
-    let lines_left = [
-        mode,
-        speed_line(d.speed_m_s, d.speed_scale),
-        format!(
-            "alt {}  elev {}",
-            distance_text(d.altitude_m),
-            distance_text(d.elevation_m)
-        ),
-    ];
+    let lines_left = match d.flight {
+        Some((mode, speed_m_s, height_m)) => vec![format!(
+            "{mode}  {}  {} up",
+            speed_text(speed_m_s),
+            distance_text(height_m)
+        )],
+        None => vec![
+            mode,
+            speed_line(d.speed_m_s, d.speed_scale),
+            format!(
+                "alt {}  elev {}",
+                distance_text(d.altitude_m),
+                distance_text(d.elevation_m)
+            ),
+        ],
+    };
     for (i, line) in lines_left.iter().rev().enumerate() {
         painter.text(
             left - Vec2::Y * (i as f32 * line_h),
@@ -375,10 +393,10 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     } else {
         format!("{}x", d.warp)
     };
-    let lines_right = [
-        format!("{} local, {warp}", d.time_text),
-        format!("brush {}", d.brush),
-    ];
+    let mut lines_right = vec![format!("{} local, {warp}", d.time_text)];
+    if !d.aboard {
+        lines_right.push(format!("brush {}", d.brush));
+    }
     for (i, line) in lines_right.iter().rev().enumerate() {
         painter.text(
             right - Vec2::Y * (i as f32 * line_h),
@@ -404,7 +422,11 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
             accent,
         );
     }
-    let help = if d.cursor_captured {
+    let help = if d.flight.is_some() {
+        PILOT_HELP
+    } else if d.aboard {
+        ""
+    } else if d.cursor_captured {
         "Esc releases the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
     } else {
         "Click to capture the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"

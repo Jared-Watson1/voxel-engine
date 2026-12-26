@@ -43,6 +43,10 @@ pub struct MoveInput {
     pub down: bool,
     pub boost: bool,
     pub slow: bool,
+    /// The left and right arrow keys, which move neither the camera nor the walker: a game's own,
+    /// for example to drift a ship sideways.
+    pub arrow_left: bool,
+    pub arrow_right: bool,
 }
 
 /// Free fly camera with an f64 position in the planet's body fixed frame (D4) whose horizon stays

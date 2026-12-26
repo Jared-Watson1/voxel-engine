@@ -25,6 +25,9 @@ use crate::waypoints::Waypoints;
 /// Exposure change per key press in stops.
 const EXPOSURE_STEP_EV: f32 = 0.5;
 
+/// The name of the hauler's waypoint.
+const HAULER: &str = "Hauler";
+
 /// What a bound key does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Action {
@@ -184,6 +187,11 @@ impl Game for VoxelGame {
             InputEvent::Key {
                 code,
                 pressed: true,
+                repeat: false,
+            } if self.hauler.press(ctx, code) => {}
+            InputEvent::Key {
+                code,
+                pressed: true,
                 repeat,
             } => match action(code, repeat) {
                 Some(action) => self.act(ctx, action),
@@ -202,7 +210,10 @@ impl Game for VoxelGame {
     /// starts once the world has settled, so a notice is still showing at its screenshot.
     fn update(&mut self, ctx: &mut Ctx, dt_s: f64) {
         if let Some(place) = self.hauler.update(ctx, dt_s) {
-            self.waypoints.add("Hauler", WorldPos::body_fixed(place));
+            self.waypoints.add(HAULER, WorldPos::body_fixed(place));
+        } else if let Some(place) = self.hauler.middle_m(ctx) {
+            self.waypoints
+                .follow(HAULER, WorldPos::body_fixed(place));
         }
         if ctx.shell.automated && !ctx.shell.settled {
             return;
@@ -344,6 +355,8 @@ impl VoxelGame {
             .waypoints
             .iter()
             .enumerate()
+            // Its mark would hang in the middle of the room.
+            .filter(|(_, p)| ctx.view.aboard().is_none() || p.name != HAULER)
             .map(|(i, p)| HudWaypoint {
                 name: p.name.clone(),
                 marker: geometry::project(view_proj, camera_m, p.position.m, w, h),
@@ -384,7 +397,9 @@ impl VoxelGame {
             landmarks,
             notice,
             landmark_list,
-            prompt: self.hauler.prompt(ctx),
+            prompts: self.hauler.prompts(ctx),
+            aboard: ctx.view.aboard().is_some(),
+            flight: self.hauler.flight_line(),
             cursor_captured: ctx.shell.cursor_captured,
             pixels_per_point,
             status: ctx.shell.status.clone(),

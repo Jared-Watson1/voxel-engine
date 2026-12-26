@@ -6,6 +6,7 @@ mod args;
 mod discovery;
 mod game;
 mod hud;
+mod pilot;
 mod script;
 #[cfg_attr(
     not(test),
