@@ -439,3 +439,65 @@ pub(super) fn parse_system(
     system.validate().map_err(|e| e.to_string())?;
     Ok(system)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::SceneDesc;
+
+    fn args(flags: &str) -> EngineArgs {
+        EngineArgs::parse_with(
+            flags.split_whitespace().map(String::from),
+            "",
+            &mut |_, _| Ok(false),
+        )
+        .expect("known flags")
+        .expect("no help flag")
+    }
+
+    const WORLD: &str = include_str!("../../../../assets/config/world.ron");
+    const SYSTEM: &str = include_str!("../../../../assets/config/system.ron");
+
+    #[test]
+    fn a_broken_config_is_an_error_not_a_world() {
+        let args = args("");
+        assert!(parse_config(WORLD, &args, QualityPreset::High).is_ok());
+        assert!(parse_system(SYSTEM, &args, None).is_ok());
+        for broken in [
+            "(seed: ",
+            "(sed: 7)",
+            "(seed: \"seven\")",
+            "(voxel_size_m: -1.0)",
+        ] {
+            let parsed = parse_config(broken, &args, QualityPreset::High);
+            assert!(parsed.is_err_and(|e| !e.is_empty()), "{broken}");
+        }
+        assert!(parse_system("(planet: ", &args, None).is_err());
+    }
+
+    /// The planet of the game stands between the files and the flags. The parsers run again on
+    /// every edit of a file, so a file saved while playing cannot take its place.
+    #[test]
+    fn the_scene_of_the_game_beats_the_files_and_loses_to_the_flags() {
+        let desc = SceneDesc {
+            seed: Some(7),
+            radius_km: Some(20.0),
+            lod_levels: Some(8),
+        };
+        let resolved = |args: &EngineArgs| {
+            let config = parse_config(WORLD, args, QualityPreset::High).expect("a valid world");
+            let system = parse_system(SYSTEM, args, None).expect("a valid system");
+            (
+                config.seed,
+                system.planet.params.radius_km,
+                config.lod_levels,
+            )
+        };
+        let files = resolved(&args(""));
+        assert_ne!(files, (7, 20.0, 8));
+        assert_eq!(resolved(&args("").with_scene(SceneDesc::default())), files);
+        assert_eq!(resolved(&args("").with_scene(desc)), (7, 20.0, 8));
+        let flags = args("--seed 9 --radius-km 50 --lod-levels 10");
+        assert_eq!(resolved(&flags.with_scene(desc)), (9, 50.0, 10));
+    }
+}
