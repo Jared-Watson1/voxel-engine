@@ -7,7 +7,7 @@ use crate::{Controls, FastFlight, FlightMode};
 use rapier3d_f64::na::RealField;
 
 /// The hauler of the game with the thrust and burn of D96 and the reserve of D97.
-fn freighter() -> ShipDesc {
+pub(super) fn freighter() -> ShipDesc {
     let mut desc = hauler();
     desc.centre_of_mass_m = DVec3::new(0.0, 2.9, 7.6);
     desc.inertia_half_m = DVec3::new(4.5, 1.9, 8.3);
@@ -58,7 +58,7 @@ fn freighter() -> ShipDesc {
 }
 
 /// The box of 2 t with engines that only push up, strong enough for an orbit.
-fn courier() -> ShipDesc {
+pub(super) fn courier() -> ShipDesc {
     let mut desc = little_box();
     for engine in &mut desc.thrusters {
         engine.max_n = 20_000.0;
@@ -74,42 +74,42 @@ fn courier() -> ShipDesc {
     desc
 }
 
-fn ships() -> [(&'static str, ShipDesc); 2] {
+pub(super) fn ships() -> [(&'static str, ShipDesc); 2] {
     [("freighter", freighter()), ("courier", courier())]
 }
 
 /// Over latitude 34, where the bow goes to the north east.
-fn valley() -> (DVec3, DVec3) {
+pub(super) fn valley() -> (DVec3, DVec3) {
     (DVec3::new(0.829, 0.559, 0.0), DVec3::new(-0.3, 0.6, -0.8))
 }
 
-struct Flown {
-    physics: Physics,
-    id: ShipId,
-    t: f64,
-    name: &'static str,
-    around: Box<dyn Surroundings>,
+pub(super) struct Flown {
+    pub physics: Physics,
+    pub id: ShipId,
+    pub t: f64,
+    pub name: &'static str,
+    pub around: Box<dyn Surroundings>,
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Moment {
-    t: f64,
-    height: f64,
-    climb: f64,
+pub(super) struct Moment {
+    pub t: f64,
+    pub height: f64,
+    pub climb: f64,
     /// Along the ground, and the whole speed over it.
-    level: f64,
-    speed: f64,
+    pub level: f64,
+    pub speed: f64,
     /// Against the stars, along the horizon, and what an orbit here has.
-    star: f64,
-    round: f64,
-    accel: DVec3,
+    pub star: f64,
+    pub round: f64,
+    pub accel: DVec3,
     /// Of the ship's up from the planet's.
-    tilt_deg: f64,
-    mode: FlightMode,
+    pub tilt_deg: f64,
+    pub mode: FlightMode,
 }
 
 impl Flown {
-    fn new(name: &'static str, desc: ShipDesc, pose: Pose, velocity: DVec3) -> Self {
+    pub fn new(name: &'static str, desc: ShipDesc, pose: Pose, velocity: DVec3) -> Self {
         let mut physics = Physics::new();
         let id = physics.add_ship(desc, pose);
         physics.place(id, pose, velocity);
@@ -123,15 +123,15 @@ impl Flown {
         }
     }
 
-    fn state(&self) -> &ShipState {
+    pub fn state(&self) -> &ShipState {
         self.physics.ship(self.id).unwrap()
     }
 
-    fn inside(&self) -> Inside {
+    pub fn inside(&self) -> Inside {
         self.physics.inside(self.id, &*self.around).unwrap()
     }
 
-    fn step(&mut self, controls: Controls) -> Moment {
+    pub fn step(&mut self, controls: Controls) -> Moment {
         let gear_down = self.physics.controls_mut(self.id).unwrap().gear_down;
         *self.physics.controls_mut(self.id).unwrap() = Controls {
             engines: true,
@@ -170,7 +170,7 @@ impl Flown {
     }
 
     /// Flies until `done`, at most `most_s`, and says every few seconds where the ship is.
-    fn until(
+    pub fn until(
         &mut self,
         most_s: f64,
         controls: Controls,
@@ -192,7 +192,7 @@ impl Flown {
         last.unwrap()
     }
 
-    fn print(&self, now: &Moment) {
+    pub fn print(&self, now: &Moment) {
         // Nothing to say of a ship without fast flight.
         let Some(inside) = self.physics.inside(self.id, &*self.around) else {
             return;
@@ -219,7 +219,7 @@ impl Flown {
     }
 }
 
-fn keys(ahead: f64, up: f64) -> Controls {
+pub(super) fn keys(ahead: f64, up: f64) -> Controls {
     Controls {
         ahead,
         up,
@@ -653,7 +653,7 @@ fn only_boost_goes_past_the_orbit() {
 
 /// The planet with a range across the way: up by `rise` metres per metre from `from_m` on, flat on
 /// top for 4 km, and down again.
-struct Range {
+pub(super) struct Range {
     start: DVec3,
     ahead: DVec3,
     from_m: f64,
@@ -698,7 +698,7 @@ impl Surroundings for Range {
 }
 
 /// Height of the lowest corner of the hull over the ground under it.
-fn clearance_m(ship: &Flown) -> f64 {
+pub(super) fn clearance_m(ship: &Flown) -> f64 {
     let state = ship.state();
     let desc = ship.physics.desc(ship.id).unwrap();
     let corners = desc.hull.iter().flat_map(|b| {

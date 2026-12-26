@@ -14,6 +14,7 @@ use crate::allocate::{Allocator, LEAST_TO_SWING, Wish};
 use crate::fast::{self, Fast};
 use crate::forces::ThrusterTarget;
 use crate::ground::{sin_cos, turn_about};
+use crate::guide::Guide;
 use crate::lookout::{Ahead, Course, Lookout, Senses, View, heading, level};
 use crate::underside::Underside;
 use crate::{Controls, FlightMode, Handling, ShipDesc};
@@ -216,6 +217,13 @@ impl Computer {
         self.flight.as_ref().is_some_and(|f| f.too_steep)
     }
 
+    /// Goes on at the speed there is for a pilot who takes the ship from a course.
+    pub fn take_back(&mut self) {
+        if let Some(flight) = &mut self.flight {
+            flight.cruise_m_s = flight.pace.speed.y;
+        }
+    }
+
     /// Learns from a step what the air did. In contact the ground would count as air.
     pub fn learn(&mut self, answer: &Answer, contact: bool, is_fast: bool, dt_s: f64) {
         let most = if is_fast {
@@ -243,9 +251,10 @@ impl Computer {
         controls: &Controls,
         senses: &Senses,
         targets: &mut [ThrusterTarget],
+        guide: Option<&mut Guide>,
     ) -> (FlightMode, Option<f64>) {
         let (mode, height_m, wish) = if controls.computer {
-            self.fly(controls, senses)
+            self.fly(controls, senses, guide)
         } else {
             (self.flight, self.fast) = (None, None);
             (FlightMode::Manual, None, Some(by_hand(controls, senses)))
@@ -264,6 +273,7 @@ impl Computer {
         &mut self,
         controls: &Controls,
         senses: &Senses,
+        mut guide: Option<&mut Guide>,
     ) -> (FlightMode, Option<f64>, Option<Wish>) {
         let Some((up, g)) = senses.up() else {
             // No up to fly by.
@@ -276,10 +286,16 @@ impl Computer {
         }
         let bow = (self.flight.as_ref()).map_or_else(|| heading(pose, up), |f| f.bow);
         let mut view = View::new(senses, up, g, bow);
-        if fast::flies(senses, view.height_m, self.flight.is_some()) {
+        let globe = senses.around.globe();
+        if guide.as_ref().is_some_and(|g| g.is_high())
+            || fast::flies(senses, view.height_m, self.flight.is_some())
+        {
             let calm = self.flight.take();
             let fast = (self.fast).get_or_insert_with(|| Fast::start(senses, up, calm.as_ref()));
-            let (mode, wish) = fast.fly(controls, senses, &view);
+            let (mode, wish) = match (guide, &globe) {
+                (Some(guide), Some(globe)) => guide.fly(fast, senses, &view, globe),
+                _ => fast.fly(controls, senses, &view),
+            };
             return (mode, Some(view.height_m), wish);
         }
         let mut starts = self.flight.is_none();
@@ -290,6 +306,8 @@ impl Computer {
             flight.follow(&fast, senses, &view);
             starts = false;
         }
+        let keys = (guide.as_mut()).map(|g| g.keys(flight, senses, &view));
+        let controls = keys.as_ref().unwrap_or(controls);
         flight.feel_hull(senses, &mut view);
         flight.look_under(controls, senses, &mut view);
         if starts && !view.contact && view.height_m > STANDS_BELOW_M {
@@ -298,6 +316,9 @@ impl Computer {
             flight.power = 1.0;
         }
         flight.choose_mode(controls, senses, &view);
+        if let Some(guide) = guide {
+            guide.sees(flight);
+        }
         if flight.mode == FlightMode::Landed {
             return (FlightMode::Landed, Some(view.height_m), None);
         }
@@ -785,7 +806,7 @@ impl Climbs {
     }
 
     /// Above [`RISES_FROM_M`] the limits that rise look after the way the ship needs to brake.
-    fn least_sink(&self, height_m: f64) -> f64 {
+    pub fn least_sink(&self, height_m: f64) -> f64 {
         if self.top_accel_m_s2 > CLIMB_ACCEL_M_S2 && height_m > RISES_FROM_M {
             f64::INFINITY
         } else {
