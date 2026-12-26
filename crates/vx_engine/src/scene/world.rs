@@ -2060,6 +2060,8 @@ mod tests {
             ("mesh", 0, 0, 0),
             ("rivers", 0, 0, 0),
             ("game", 1, 0, 0),
+            ("ships", 0, 0, 0),
+            ("ship ground", 0, 0, 0),
         ];
         assert_eq!(done, expected);
         for (stage, name) in [
