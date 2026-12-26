@@ -16,6 +16,8 @@ use super::model::ShipModel;
 const LAMP_SCALE: f32 = 0.012;
 /// Within this distance the rooms are drawn, seen through the door and the windows.
 const ROOMS_SEEN_M: f64 = 60.0;
+/// Within this distance plants stand clear of it: no single one shows further away.
+const PLANTS_SEEN_M: f64 = 20_000.0;
 /// How far under a hull no plant grows, for the legs and the ground between them.
 const CLEAR_BELOW_M: f64 = 3.0;
 
@@ -75,6 +77,7 @@ impl Ship {
         let near = eye.distance(body.centre_m) < body.radius_m + ROOMS_SEEN_M;
         let clear = |b: ShipBox| (b.centre_m.as_vec3(), b.half_m.as_vec3());
         let none = (Vec3::ZERO, Vec3::ZERO);
+        let is_far = eye.distance(body.centre_m) > body.radius_m + PLANTS_SEEN_M;
         Some(ShipDraw {
             mesh: body.mesh,
             offset_m: (self.drawn.position_m - camera_m).as_vec3(),
@@ -83,12 +86,15 @@ impl Ship {
             rooms: if near { u64::MAX } else { 0 },
             lamps: f32::from(u8::from(self.lamps)),
             lamp_scale: LAMP_SCALE,
-            clear_of_plants: [
-                clear(with_ground(hull_bounds(&body.model))),
-                body.deck
-                    .ramp_bounds()
-                    .map_or(none, |b| clear(with_ground(b))),
-            ],
+            clear_of_plants: if is_far {
+                [none; 2]
+            } else {
+                let ramp = body.deck.ramp_bounds();
+                [
+                    clear(with_ground(hull_bounds(&body.model))),
+                    ramp.map_or(none, |b| clear(with_ground(b))),
+                ]
+            },
         })
     }
 }

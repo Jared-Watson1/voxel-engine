@@ -397,6 +397,19 @@ impl Ships {
         self.take_docked_along(id);
     }
 
+    /// Puts `kg` into the tank, up to what it holds. Between two steps, so that a flight stays the
+    /// same on every machine: from the game's part of a fixed step.
+    pub fn add_fuel(&mut self, id: ShipId, kg: f64) {
+        let Some(ship) = self.ships.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        if let Some(flown) = ship.flown {
+            let state = &ship.state;
+            (self.physics).load(flown, state.fuel_kg + kg.max(0.0), state.cargo_kg);
+            ship.take_state(&self.physics);
+        }
+    }
+
     /// Opens or shuts a door over its time. It opens again while somebody stands in it or on its
     /// ramp. The door of a dock stays shut while [`Ships::door_may_open`] says no.
     pub fn set_door(&mut self, id: ShipId, door: usize, open: bool) {

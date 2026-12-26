@@ -6,7 +6,10 @@ use crate::PlanetView;
 
 /// Width over distance under which a ship is not drawn: half a pixel at 1080 rows and 60 degrees.
 const LEAST_WIDTH_RAD: f32 = 0.5e-3;
-/// The same for its shadow: two pixels.
+/// Width over distance under which a ship is plain: sixteen pixels. Of a plain ship only the solid
+/// outside is drawn, without its own light, its panes and its rooms.
+const LEAST_DETAIL_RAD: f32 = 16.0e-3;
+/// The same as the first for its shadow: two pixels.
 const LEAST_SHADOW_RAD: f32 = 2.0e-3;
 /// Diameters behind a ship to which its shadow reaches, `SHIP_SHADOW_REACH` of
 /// `shadow_sample.wgsl`.
@@ -25,8 +28,14 @@ impl Sight {
         self.meets(centre, centre, radius_m, LEAST_WIDTH_RAD)
     }
 
+    /// Whether the sphere, `distance` from the camera to its surface, is too small for detail.
+    pub(super) fn is_plain(distance: f32, radius_m: f32) -> bool {
+        2.0 * radius_m < LEAST_DETAIL_RAD * distance
+    }
+
     /// Whether the shadow the sphere throws away from the unit direction `light` can show, on the
-    /// ship itself or on what lies behind it.
+    /// ship itself or on what lies behind it. The shadow of a plain ship shows on the ground alone:
+    /// high in space it has none.
     pub(super) fn sees_shadow(&self, centre: Vec3, radius_m: f32, light: Vec3) -> bool {
         // The ground ends it, for certain where all of the bar is in the sphere under all ground.
         let from = centre - self.planet.centre_m;
@@ -35,8 +44,15 @@ impl Sight {
         let over = from.length_squared() - end * end;
         let under = fall * fall - over;
         let mut length = 2.0 * SHADOW_REACH * radius_m;
+        let mut on_ground = over <= 0.0;
         if fall > 0.0 && over > 0.0 && under > 0.0 {
-            length = length.min(fall - under.sqrt());
+            let way = fall - under.sqrt();
+            on_ground = way < length;
+            length = length.min(way);
+        }
+        let distance = (centre.length() - radius_m).max(0.0);
+        if !on_ground && Self::is_plain(distance, radius_m) {
+            return false;
         }
         self.meets(centre, centre - light * length, radius_m, LEAST_SHADOW_RAD)
     }
