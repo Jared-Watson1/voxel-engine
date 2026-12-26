@@ -356,8 +356,13 @@ impl VoxelGame {
             .waypoints
             .iter()
             .enumerate()
-            // Its mark would hang in the middle of the room.
-            .filter(|(_, p)| ctx.view.aboard().is_none() || p.name != HAULER)
+            // Marks would hang in the walls of a room; from the seat they show the way, but for
+            // the hauler's own.
+            .filter(|(_, p)| match (ctx.view.aboard(), ctx.view.seat()) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(_), Some(_)) => p.name != HAULER,
+            })
             .map(|(i, p)| HudWaypoint {
                 name: p.name.clone(),
                 marker: geometry::project(view_proj, camera_m, p.position.m, w, h),
@@ -400,6 +405,7 @@ impl VoxelGame {
             landmark_list,
             prompts: self.hauler.prompts(ctx),
             aboard: ctx.view.aboard().is_some(),
+            on_ground: self.hauler.seen().is_some_and(|s| s.on_ground || s.afloat),
             flight: self.hauler.flight_line(),
             cursor_captured: ctx.shell.cursor_captured,
             pixels_per_point,

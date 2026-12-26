@@ -18,6 +18,8 @@ use crate::pilot::Seen;
 use goals::{Found, Goal, Search};
 use measure::{Log, RESTS_M_S, Results, Still};
 
+/// How hard the script brakes before a stop, well under what the hauler can.
+const BRAKE_M_S2: f64 = 2.0;
 /// How near a point of a way counts as reached.
 const NEAR_M: f64 = 0.3;
 /// How far ahead on its way the walker looks.
@@ -416,17 +418,26 @@ impl Script {
         let away_m = (away - up * away.dot(up)).length();
         let nose = geometry::heading_deg(from, state.pose.dir_out(DVec3::NEG_Z));
         let turn = geometry::turn_deg(nose, geometry::bearing_deg(from, to));
-        // The computer brakes by itself once the key is let go, at about half its acceleration.
-        let braking_m = seen.speed_m_s * seen.speed_m_s / 5.0 + seen.speed_m_s;
-        let over = away_m < if stop { 6.0 } else { 100.0 };
-        let steer = !over && away_m > 12.0;
+        let over = away_m < if stop { 8.0 } else { 100.0 };
+        let steer = !over && away_m > 15.0;
         ctx.view.hold_key(KeyCode::KeyA, steer && turn < -4.0);
         ctx.view.hold_key(KeyCode::KeyD, steer && turn > 4.0);
-        let ahead = !over && turn.abs() < 25.0 && !(stop && braking_m > away_m);
-        ctx.view.hold_key(KeyCode::KeyW, ahead);
-        // Slower the way round is shorter.
-        let brake = !over && turn.abs() > 40.0 && seen.speed_m_s > 25.0;
-        ctx.view.hold_key(KeyCode::KeyS, brake);
+        // The computer holds the speed when both keys are let go, so S brakes: before a stop as
+        // hard as the way left asks for, and in a turn because slower it is tighter.
+        let nose = state.pose.dir_out(DVec3::NEG_Z);
+        let speed = state.velocity_m_s.dot(nose);
+        let mut wanted = if stop && over {
+            0.0
+        } else if turn.abs() > 40.0 {
+            20.0
+        } else {
+            f64::INFINITY
+        };
+        if stop {
+            wanted = wanted.min((2.0 * BRAKE_M_S2 * away_m).sqrt());
+        }
+        ctx.view.hold_key(KeyCode::KeyW, speed < wanted - 1.0);
+        ctx.view.hold_key(KeyCode::KeyS, speed > wanted + 0.5);
         let there = if stop {
             self.lasts(over && seen.speed_m_s < 0.5, 1.0, dt_s)
         } else {

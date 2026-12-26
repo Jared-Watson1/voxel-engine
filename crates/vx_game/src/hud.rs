@@ -73,6 +73,8 @@ pub struct HudData {
     pub prompts: Vec<Prompt>,
     /// In a ship: the brush and the help of the keys for walking stay away.
     pub aboard: bool,
+    /// The ship stands or swims: time to read the pilot's keys.
+    pub on_ground: bool,
     /// In the pilot's seat: the ship's mode, speed and height over the ground.
     pub flight: Option<(&'static str, f64, f64)>,
     pub cursor_captured: bool,
@@ -431,7 +433,7 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         0.0
     };
     let help = if d.flight.is_some() {
-        PILOT_HELP
+        if d.on_ground { PILOT_HELP } else { "" }
     } else if d.aboard {
         ""
     } else if d.cursor_captured {
