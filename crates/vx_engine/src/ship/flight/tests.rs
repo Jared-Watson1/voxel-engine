@@ -11,7 +11,7 @@ use crate::control::player::{BODY_RADIUS_M, MAX_STEPS_PER_FRAME, STEP_S};
 use crate::scene::PlanetScene;
 use crate::scene::tests::scene;
 use crate::ship::fleet::level_pose;
-use crate::ship::testship::flying_ship;
+use crate::ship::testship::{flying_ship, test_ship};
 use crate::ship::trial::{Meshes, jobs, wait};
 
 /// The soles under the origin of the flying ship.
@@ -165,6 +165,39 @@ fn a_ship_waits_for_its_ground_and_then_stands_on_it() {
     assert_eq!(rig.state().pose, here);
 }
 
+/// An automated run measures once the ships are settled: not between a ship's delivery, or its
+/// move, and the step that looks for its ground.
+#[test]
+fn a_ship_is_not_settled_before_it_has_looked_for_its_ground() {
+    let mut rig = Rig::new(0.2);
+    assert!(!rig.ships.settled());
+    rig.until("asleep", |r| r.state().asleep && r.ships.settled());
+    let pose = rig.state().pose;
+    rig.ships.place(rig.id, pose);
+    assert!(!rig.ships.settled());
+    rig.until("settled", |r| r.ships.settled());
+}
+
+#[test]
+fn a_thing_that_only_stands_is_settled_wherever_it_is_put() {
+    let mut rig = Rig::new(0.2);
+    let jobs = jobs();
+    let mut pose = rig.state().pose;
+    pose.position_m += rig.up * 1_000.0;
+    let thing = rig.ships.spawn(&jobs, test_ship, pose);
+    wait(&mut rig.ships, &jobs, &mut Meshes::default());
+    rig.until("settled", |r| r.ships.settled());
+    for _ in 0..2 {
+        rig.steps(3);
+        pose.position_m += rig.up * 5.0;
+        rig.ships.place(thing, pose);
+        assert!(!rig.ships.state(thing).unwrap().waits_for_ground);
+        rig.steps(3);
+        assert!(rig.ships.settled());
+        assert_eq!(rig.ships.state(thing).unwrap().pose, pose);
+    }
+}
+
 #[test]
 fn a_dig_under_a_sleeping_ship_lowers_it() {
     let mut rig = Rig::new(0.2);
@@ -218,6 +251,47 @@ fn a_parked_ship_stands_where_it_stood() {
     (controls.engines, controls.computer, controls.up) = (true, false, 1.0);
     rig.steps(240);
     assert!(rig.height_m() > 2.0, "{}", rig.height_m());
+}
+
+/// What happens to a parked ship reaches it however far the player is.
+#[test]
+fn a_parked_ship_far_from_the_player_still_wakes() {
+    for what in ["controls", "dig", "another ship"] {
+        let mut rig = Rig::new(0.2);
+        rig.until("asleep", |r| r.state().asleep);
+        let pose = rig.state().pose;
+        rig.view.player.mode = PlayerMode::Fly;
+        rig.view.camera.position.m += rig.up * 5_000.0;
+        rig.steps(800);
+        assert!(rig.ships.get(rig.id).unwrap().parked.is_some());
+        match what {
+            "controls" => {
+                let controls = rig.ships.controls_mut(rig.id).unwrap();
+                (controls.engines, controls.computer, controls.up) = (true, false, 1.0);
+            }
+            "dig" => {
+                rig.scene.as_mut().unwrap().apply_brush(&Brush {
+                    shape: BrushShape::Sphere {
+                        centre: WorldPos::body_fixed(
+                            pose.point_out(DVec3::new(0.0, -SOLES_M, 0.5)),
+                        ),
+                        radius_m: 8.0,
+                    },
+                    op: BrushOp::Dig,
+                });
+            }
+            _ => {
+                let jobs = jobs();
+                let mut over = pose;
+                over.position_m += rig.up * 12.0;
+                rig.ships.spawn(&jobs, flying_ship, over);
+                wait(&mut rig.ships, &jobs, &mut Meshes::default());
+            }
+        }
+        rig.until(what, |r| {
+            r.state().pose.position_m.distance(pose.position_m) > 0.01
+        });
+    }
 }
 
 /// In the air with the pilot in the seat, the world is built again.
@@ -313,6 +387,66 @@ fn nobody_drifts_in_a_fast_ship_and_a_frame_is_cheap() {
     assert!(way > 400.0, "{way}");
     assert_eq!(rig.view.player.local_feet_m(), feet);
     assert!(eye_off < 1.0e-6);
+}
+
+/// Over land at 180 m/s, low enough that the ship's sphere is in the chunks of the surface all the
+/// way, with the jobs in real time: the ground is always there before the ship.
+#[test]
+fn a_low_pass_never_waits_for_its_ground() {
+    let mut rig = Rig::new(20.0);
+    rig.lift_off();
+    let sampler = std::sync::Arc::clone(rig.scene.as_ref().unwrap().sampler());
+    let r = sampler.radius_m();
+    // The way that rises and falls the least.
+    let ahead = |p: DVec3, way: DVec3, m: f64| radial_up(radial_up(p) * r + way * m);
+    let (x, z) = rig.up.any_orthonormal_pair();
+    let bumps = |way: DVec3| {
+        let heights = (0..100).map(|i| sampler.height_m(ahead(rig.up, way, 10.0 * f64::from(i))));
+        let (low, high) = heights.fold((f64::MAX, f64::MIN), |(l, h), m| (l.min(m), h.max(m)));
+        high - low
+    };
+    let way = (0..32)
+        .map(|i| f64::from(i) * std::f64::consts::TAU / 32.0)
+        .map(|a| x * a.cos() + z * a.sin())
+        .min_by(|a, b| bumps(*a).total_cmp(&bumps(*b)))
+        .unwrap();
+    let flown = rig.ships.get(rig.id).unwrap().flown.unwrap();
+    let mut speed_m_s = 0.0_f64;
+    let (mut way_m, mut held, mut over_surface, mut steps) = (0.0, 0, 0, 0);
+    let begin = Instant::now();
+    while way_m < 900.0 {
+        // A pilot who speeds up with 60 m/s2 and follows the land 15 m up.
+        speed_m_s = (speed_m_s + 60.0 * 8.0 * STEP_S).min(180.0);
+        let pose = rig.state().pose;
+        let p = pose.position_m;
+        let up = radial_up(p);
+        let along = (way - up * way.dot(up)).normalize();
+        let highest = (0..12)
+            .map(|i| sampler.height_m(ahead(p, along, 10.0 * f64::from(i))))
+            .fold(f64::MIN, f64::max);
+        let climb = 2.0 * (r + highest + 15.0 - p.length());
+        let velocity = along * speed_m_s + up * climb.clamp(-60.0, 60.0);
+        rig.ships.physics.place(flown, pose, velocity);
+        for _ in 0..8 {
+            rig.steps(1);
+            steps += 1;
+            held += u32::from(rig.state().waits_for_ground);
+            let place = rig.ships.get(rig.id).unwrap().place(p).unwrap();
+            let terrain = rig.scene.as_ref().unwrap().terrain();
+            over_surface += u32::from(rig.ships.ground.reaches_surface(&place, &terrain));
+        }
+        way_m += rig.state().pose.position_m.distance(p);
+        // The clock on the wall is the jobs' only chance.
+        let due = std::time::Duration::from_secs_f64(f64::from(steps) * STEP_S);
+        std::thread::sleep(due.saturating_sub(begin.elapsed()));
+        assert!(steps < 2_000, "{way_m} m");
+    }
+    println!("{way_m:.0} m in {steps} steps, {held} held, {over_surface} in chunks of the surface");
+    assert_eq!(held, 0);
+    assert!(
+        speed_m_s == 180.0 && over_surface > steps * 3 / 4,
+        "{over_surface} of {steps}"
+    );
 }
 
 /// New art changes nothing of a flight; a new sheet keeps the pose, the way, the load and the

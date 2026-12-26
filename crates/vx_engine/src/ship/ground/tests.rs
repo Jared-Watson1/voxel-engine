@@ -147,6 +147,80 @@ fn the_ground_of_a_ship_is_the_ground_that_is_drawn() {
     assert!(patches > 0 && off < 0.02 && middle < 0.15, "{off} {middle}");
 }
 
+/// However small the voxels and however many the ships, every ship gets the ground in its own
+/// sphere, and the ground ahead stays capped.
+#[test]
+fn every_ship_gets_the_ground_in_its_own_sphere() {
+    let mut planet = PlanetParams {
+        radius_km: 10.0,
+        ..PlanetParams::default()
+    };
+    planet.atlas.cells_per_face = 64;
+    let atlas = Arc::new(PlanetAtlas::placeholder(1, &planet));
+    let jobs = JobSystem::new(4, &STAGE_NAMES);
+    let up = DVec3::new(0.6, 0.48, 0.64);
+    let (x, z) = up.any_orthonormal_pair();
+    for (voxel_size_m, radius_m, ships) in [(0.25, 11.0, 1), (0.25, 14.0, 4), (1.0, 14.0, 6)] {
+        let config = WorldConfig {
+            voxel_size_m,
+            ..WorldConfig::default()
+        };
+        let sampler = PlanetSampler::new(1, &planet, voxel_size_m, Arc::clone(&atlas));
+        let terrain = Terrain {
+            sampler: &Arc::new(sampler),
+            planet: &planet,
+            config: &config,
+            edits: &crate::scene::edits::EditLog::default(),
+            jobs: &jobs,
+        };
+        let places: Vec<Option<Place>> = (0..ships)
+            .map(|i| {
+                let aside = x * 60.0 * f64::from(i % 3) + z * 60.0 * f64::from(i / 3);
+                let dir = (up * planet.radius_m() + aside).normalize();
+                Some(Place {
+                    centre_m: dir * (planet.radius_m() + terrain.sampler.height_m(dir) + 3.0),
+                    radius_m,
+                    velocity_m_s: if i == 0 { x * 180.0 } else { DVec3::ZERO },
+                    asleep: i == 3,
+                    wanted: true,
+                })
+            })
+            .collect();
+        let mut physics = Physics::new();
+        let mut ground = GroundPatches::default();
+        let begin = Instant::now();
+        let covered = |ground: &GroundPatches| {
+            (places.iter().flatten())
+                .filter(|p| ground.covers(p, &terrain))
+                .count()
+        };
+        while covered(&ground) < places.len() {
+            for _ in 0..LOOK_EVERY_STEPS {
+                ground.update(&terrain, &places, &mut physics);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            assert!(
+                begin.elapsed().as_secs() < 30,
+                "{} of {ships} ships have ground at {voxel_size_m} m",
+                covered(&ground)
+            );
+        }
+        for _ in 0..40 * LOOK_EVERY_STEPS {
+            ground.update(&terrain, &places, &mut physics);
+        }
+        let ahead = (ground.patches.iter())
+            .filter(|(key, patch)| {
+                patch.has_surface && !places.iter().flatten().any(|p| p.touches(**key, &terrain))
+            })
+            .count();
+        println!(
+            "{voxel_size_m} m, {ships} ships: {} patches, {ahead} ahead",
+            ground.patches.len()
+        );
+        assert!(ahead <= MOST_AHEAD, "{ahead}");
+    }
+}
+
 /// How far the height that the flight computer reads is from the ground the legs stand on.
 #[test]
 fn the_height_over_the_ground_agrees_with_the_ground() {
@@ -214,4 +288,20 @@ fn the_height_over_the_ground_agrees_with_the_ground() {
     let sample_us = time(&|p| terrain.sampler.sample(p.normalize() * r, 0).0);
     let look_us = time(&|p| terrain.above_ground_m(p));
     println!("on a way: height {height_us:.1} us, field {sample_us:.1} us, look {look_us:.1} us");
+    // Looks a chunk's tiles apart, each at tiles that nothing has touched yet.
+    let across = up.cross(along);
+    let mut cold_us: Vec<f64> = (0..1_000)
+        .map(|i| {
+            let p = up * (r + 300.0) + across * (97.0 * f64::from(i) + 500.0);
+            let begin = Instant::now();
+            assert!(terrain.above_ground_m(p).is_finite());
+            begin.elapsed().as_secs_f64() * 1.0e6
+        })
+        .collect();
+    cold_us.sort_by(f64::total_cmp);
+    let mean_us = cold_us.iter().sum::<f64>() / 1_000.0;
+    println!(
+        "97 m apart: mean {mean_us:.0} us, p99 {:.0}, worst {:.0}",
+        cold_us[990], cold_us[999]
+    );
 }

@@ -56,7 +56,7 @@ pub(crate) fn jobs() -> JobSystem {
 pub(crate) fn wait(ships: &mut Ships, jobs: &JobSystem, meshes: &mut Meshes) {
     for _ in 0..12_000 {
         ships.poll(jobs, 0.01, meshes);
-        if ships.settled() {
+        if ships.ships.iter().all(|s| s.building.is_none()) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
