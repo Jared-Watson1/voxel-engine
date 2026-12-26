@@ -1,19 +1,16 @@
-//! Where an asset stands and where it is seen from: flat, dry, open ground near the start, the
-//! sun on the side that shows, and the whole of it in the picture.
+//! Where a ship stands and where it is seen from: flat, dry, open ground near the start, and the
+//! whole of it in sight. Costs up to seconds: for a job (D9).
 
-use glam::{DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 use vx_core::Pose;
-use vx_engine::geometry::{radial_up, tangent_axes};
-use vx_engine::ship::level_pose;
-use vx_engine::ship::model::ShipModel;
 use vx_worldgen::{Flora, PlanetSampler};
+
+use super::fleet::level_pose;
+use super::model::ShipModel;
+use crate::control::geometry::{radial_up, tangent_axes};
 
 /// Ground this flat is good enough.
 const FLAT_DEG: f64 = 3.0;
-/// The search ends here.
-const REACH_M: f64 = 2_500.0;
-/// The mean distance of the places tried.
-const SPACING_M: f64 = 20.0;
 /// Of this many good places the one with the least fall under the asset is taken.
 const GOOD_ENOUGH: usize = 6;
 /// Tree cover, 0 to 1, that still counts as open.
@@ -22,6 +19,8 @@ const OPEN: f64 = 0.02;
 const HIDDEN_DEG: f64 = 4.0;
 /// The view comes from this far beside the sun, so that faces differ.
 const BESIDE_SUN_RAD: f64 = 0.6;
+/// Cosine of how far beside the view at the start a ship may stand.
+const IN_VIEW_COS: f64 = 0.6;
 /// Eye height over the ground.
 pub const EYE_M: f64 = 1.7;
 /// Share of the picture the asset may fill.
@@ -147,13 +146,71 @@ impl Site {
     }
 }
 
-/// The search for one asset.
+/// Who looks at the ship.
+#[derive(Debug, Clone, Copy)]
+pub enum Viewer {
+    /// Somebody who is put where the sun is behind them; the direction to it at the start.
+    InSun(DVec3),
+    /// Somebody at the start, who looks along `ahead` and is at least `off_m` away.
+    AtStart { ahead: DVec3, off_m: f64 },
+}
+
+/// The search for a place for one ship.
 pub struct Search<'a, L> {
     pub land: &'a L,
     pub bounds: Bounds,
-    /// To the sun at the start.
-    pub sun: DVec3,
+    pub viewer: Viewer,
     pub lens: Lens,
+    /// How far from the start it looks.
+    pub reach_m: f64,
+    /// The mean distance of the places tried.
+    pub spacing_m: f64,
+}
+
+/// The ship of `pose` leaned with the ground under the soles of its legs, so that it neither
+/// hangs over a slope nor stands in it. A ship with fewer than three legs stays as it is.
+pub fn on_its_legs(land: &impl Land, model: &ShipModel, pose: Pose) -> Pose {
+    let legs = &model.physics.legs;
+    let soles: Vec<DVec3> = legs
+        .iter()
+        .map(|l| l.hip_m - DVec3::Y * l.length_m)
+        .collect();
+    if soles.len() < 3 {
+        return pose;
+    }
+    let mut pose = pose;
+    // Leaning moves the soles over other ground; three rounds come to rest within a millimetre.
+    for _ in 0..3 {
+        let gap = |sole: &DVec3| {
+            let p = pose.point_out(*sole);
+            p.length() - land.radius_m() - land.height_m(radial_up(p))
+        };
+        let gaps: Vec<f64> = soles.iter().map(gap).collect();
+        // The plane through the ground under the soles, by least squares: y = a x + b z + c.
+        let (mut m, mut v) = (DMat3::ZERO, DVec3::ZERO);
+        for (sole, gap) in soles.iter().zip(&gaps) {
+            let row = DVec3::new(sole.x, sole.z, 1.0);
+            m += DMat3::from_cols(row * row.x, row * row.y, row * row.z);
+            v += row * (sole.y - gap);
+        }
+        if m.determinant().abs() < 1.0e-9 {
+            return pose;
+        }
+        let plane = m.inverse() * v;
+        let normal = DVec3::new(-plane.x, 1.0, -plane.y).normalize();
+        let lean = DQuat::from_rotation_arc(DVec3::Y, normal);
+        // About the middle of the soles, which keeps its place.
+        let middle = soles.iter().sum::<DVec3>() / soles.len() as f64;
+        let fixed = pose.point_out(middle);
+        pose.orientation = (pose.orientation * lean).normalize();
+        pose.position_m += fixed - pose.point_out(middle);
+        let least = soles.iter().map(|sole| {
+            let p = pose.point_out(*sole);
+            p.length() - land.radius_m() - land.height_m(radial_up(p))
+        });
+        pose.position_m -= radial_up(pose.position_m) * least.fold(f64::INFINITY, f64::min);
+    }
+    pose
 }
 
 impl<L: Land> Search<'_, L> {
@@ -162,13 +219,13 @@ impl<L: Land> Search<'_, L> {
     pub fn run(&self, start: DVec3) -> Site {
         let start = radial_up(start);
         let (east, north) = tangent_axes(start);
-        let count = (REACH_M / SPACING_M).powi(2) as u32;
+        let count = (self.reach_m / self.spacing_m).powi(2) as u32;
         let mut good: Vec<Site> = Vec::new();
         let mut fallback: Option<Site> = None;
         for i in 0..count {
             // A sunflower's seeds: even, from the middle outwards.
             let turn = f64::from(i) * 2.399_963;
-            let r = SPACING_M * f64::from(i).sqrt();
+            let r = self.spacing_m * f64::from(i).sqrt();
             let there = start * self.land.radius_m() + (east * turn.cos() + north * turn.sin()) * r;
             let least = fallback.map_or(f64::INFINITY, |s| s.fault_deg());
             let Some(site) = self.at(start, radial_up(there), least) else {
@@ -194,6 +251,12 @@ impl<L: Land> Search<'_, L> {
     /// The asset at `dir`; `None` in water, or where it is too steep to matter: over
     /// [`FLAT_DEG`] and over `least_deg`, the best fallback until now, is not looked at closely.
     fn at(&self, start: DVec3, dir: DVec3, least_deg: f64) -> Option<Site> {
+        if let Viewer::AtStart { ahead, off_m } = self.viewer {
+            let way = (dir - start) * self.land.radius_m();
+            if way.length() < off_m || way.dot(ahead) < way.length() * IN_VIEW_COS {
+                return None;
+            }
+        }
         if self.land.wet(dir) || self.grade_deg(dir) > 1.5 * least_deg.max(FLAT_DEG) {
             return None;
         }
@@ -202,9 +265,13 @@ impl<L: Land> Search<'_, L> {
             return None;
         }
         // The other side of the sun does as well, when something is in the way.
-        [0.0, -2.0 * BESIDE_SUN_RAD, 0.5, -2.0 * BESIDE_SUN_RAD - 0.5]
-            .into_iter()
-            .map(|turn| self.stand(start, dir, turn).0)
+        let turns: &[f64] = match self.viewer {
+            Viewer::InSun(_) => &[0.0, -2.0 * BESIDE_SUN_RAD, 0.5, -2.0 * BESIDE_SUN_RAD - 0.5],
+            Viewer::AtStart { .. } => &[0.0],
+        };
+        turns
+            .iter()
+            .map(|turn| self.stand(start, dir, *turn).0)
             .find(|site| self.clear(site))
             .map(|site| Site { open: true, ..site })
             .or(Some(site))
@@ -232,12 +299,20 @@ impl<L: Land> Search<'_, L> {
     /// The asset on the ground at `dir`, seen from beside the sun, `turn_rad` further round; and
     /// whether a part of it stands in water.
     fn stand(&self, start: DVec3, dir: DVec3, turn_rad: f64) -> (Site, bool) {
-        // The sun's bearing at the start holds here too: the clock is set to the same hour.
-        let (east, north) = tangent_axes(start);
-        let (x, y) = (self.sun.dot(east), self.sun.dot(north));
         let (east, north) = tangent_axes(dir);
-        let to_sun = (east * x + north * y).normalize_or(east);
-        let from = DQuat::from_axis_angle(dir, BESIDE_SUN_RAD + turn_rad) * to_sun;
+        let from = match self.viewer {
+            Viewer::InSun(sun) => {
+                // The sun's bearing at the start holds here too: the clock is set to the same hour.
+                let (east_there, north_there) = tangent_axes(start);
+                let (x, y) = (sun.dot(east_there), sun.dot(north_there));
+                let to_sun = (east * x + north * y).normalize_or(east);
+                DQuat::from_axis_angle(dir, BESIDE_SUN_RAD + turn_rad) * to_sun
+            }
+            Viewer::AtStart { .. } => {
+                let back = start - dir;
+                (back - dir * back.dot(dir)).normalize_or(east)
+            }
+        };
         // Seen from ahead and starboard, a little more from the side.
         let bow = DQuat::from_axis_angle(dir, 0.9) * from;
 
@@ -285,12 +360,17 @@ impl<L: Land> Search<'_, L> {
             let ground = self.ground(middle_m + from * away);
             ground + radial_up(ground) * EYE_M
         };
-        while away < 400.0 && !self.lens.holds(eye(away), middle_m, &corners) {
+        let at_start = matches!(self.viewer, Viewer::AtStart { .. });
+        while !at_start && away < 400.0 && !self.lens.holds(eye(away), middle_m, &corners) {
             away += 1.0;
         }
         let site = Site {
             pose,
-            stand_m: self.ground(middle_m + from * away),
+            stand_m: if at_start {
+                self.ground(start)
+            } else {
+                self.ground(middle_m + from * away)
+            },
             middle_m,
             slope_deg: rise.atan().to_degrees(),
             fall_m: highest - lowest,
@@ -315,9 +395,13 @@ impl<L: Land> Search<'_, L> {
             return false;
         }
         let (east, north) = tangent_axes(radial_up(foot));
+        let round_m = match self.viewer {
+            Viewer::InSun(_) => (foot - site.stand_m).length(),
+            Viewer::AtStart { .. } => 0.5 * (self.bounds.high - self.bounds.low).length() + 5.0,
+        };
         let round = (0..8).map(|i| {
             let a = f64::from(i) * std::f64::consts::FRAC_PI_4;
-            foot + (east * a.cos() + north * a.sin()) * (foot - site.stand_m).length()
+            foot + (east * a.cos() + north * a.sin()) * round_m
         });
         between
             .step_by(2)
@@ -345,6 +429,7 @@ mod tests {
     struct Coast {
         flat_from_m: f64,
         rise: f64,
+        lake_m: f64,
     }
 
     fn start() -> DVec3 {
@@ -366,7 +451,7 @@ mod tests {
         }
         fn wet(&self, dir: DVec3) -> bool {
             let (east, north) = east_north(dir);
-            east.hypot(north) < 60.0
+            east.hypot(north) < self.lake_m
         }
         fn cover(&self, dir: DVec3) -> f64 {
             f64::from(u8::from(east_north(dir).0 > 30.0))
@@ -378,8 +463,10 @@ mod tests {
         Search {
             land,
             bounds: OUTPOST,
-            sun: (east + north * 0.2 + start() * 0.4).normalize(),
+            viewer: Viewer::InSun((east + north * 0.2 + start() * 0.4).normalize()),
             lens: LENS,
+            reach_m: 2_500.0,
+            spacing_m: 20.0,
         }
         .run(start() * R)
     }
@@ -394,6 +481,7 @@ mod tests {
         let land = Coast {
             flat_from_m: 200.0,
             rise: 0.2,
+            lake_m: 60.0,
         };
         let site = search(&land);
         assert!(site.open && site.slope_deg < FLAT_DEG, "{site:?}");
@@ -418,10 +506,65 @@ mod tests {
         let site = search(&Coast {
             flat_from_m: f64::INFINITY,
             rise: 0.1,
+            lake_m: 60.0,
         });
         assert!((3.0..6.0).contains(&site.slope_deg), "{site:?}");
         assert!(site.open);
         assert!(site.pose.position_m.is_finite());
+    }
+
+    #[test]
+    fn a_ship_for_somebody_at_the_start_stands_before_them() {
+        let land = Coast {
+            flat_from_m: 200.0,
+            rise: 0.02,
+            lake_m: 0.0,
+        };
+        let (_, north) = tangent_axes(start());
+        let site = Search {
+            land: &land,
+            bounds: OUTPOST,
+            viewer: Viewer::AtStart {
+                ahead: north,
+                off_m: 90.0,
+            },
+            lens: LENS,
+            reach_m: 300.0,
+            spacing_m: 10.0,
+        }
+        .run(start() * R);
+        assert!(site.open, "{site:?}");
+        assert!((radial_up(site.stand_m) - start()).length() < 1.0e-9);
+        let way = site.middle_m - site.stand_m;
+        assert!((90.0 - 20.0..300.0).contains(&way.length()), "{way}");
+        assert!(way.normalize().dot(north) > 0.5);
+        // Its bow and its starboard side are towards the start.
+        let seen = site.pose.dir_in(-way);
+        assert!(seen.x > 0.0 && seen.z < 0.0, "{seen}");
+    }
+
+    #[test]
+    fn a_ship_on_legs_leans_with_the_ground() {
+        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let model = crate::ship::load(&assets.join("models/hauler")).unwrap();
+        let land = Coast {
+            flat_from_m: f64::INFINITY,
+            rise: 0.1,
+            lake_m: 60.0,
+        };
+        let (east, north) = tangent_axes(start());
+        for ahead in [north, east, (north - east * 2.0).normalize()] {
+            let level = level_pose(start() * (R + 10.0), ahead);
+            let pose = on_its_legs(&land, &model, level);
+            let lean = pose.dir_out(DVec3::Y).dot(start()).acos().to_degrees();
+            assert!((5.0..6.5).contains(&lean), "{lean}");
+            assert!(pose.dir_out(DVec3::NEG_Z).dot(ahead) > 0.98);
+            for leg in &model.physics.legs {
+                let p = pose.point_out(leg.hip_m - DVec3::Y * leg.length_m);
+                let over = p.length() - R - land.height_m(radial_up(p));
+                assert!((-1.0e-6..0.02).contains(&over), "{over}");
+            }
+        }
     }
 
     /// The shipped generator at the places the pictures were taken from. Prints for the eye.
@@ -448,15 +591,17 @@ mod tests {
         ] {
             let (lat, lon) = (lat.to_radians(), lon.to_radians());
             let dir = DVec3::new(lat.cos() * lon.cos(), lat.sin(), -lat.cos() * lon.sin());
-            let hauler = vx_engine::ship::load(&assets.join("models/hauler")).unwrap();
+            let hauler = crate::ship::load(&assets.join("models/hauler")).unwrap();
             for bounds in [Bounds::of(&hauler), OUTPOST] {
                 let begin = std::time::Instant::now();
                 let (east, _) = tangent_axes(dir);
                 let search = Search {
                     land: &land,
                     bounds,
-                    sun: (east + dir * 0.5).normalize(),
+                    viewer: Viewer::InSun((east + dir * 0.5).normalize()),
                     lens: LENS,
+                    reach_m: 2_500.0,
+                    spacing_m: 20.0,
                 };
                 let site = search.run(dir * sampler.radius_m());
                 let far = site.middle_m.distance(dir * sampler.radius_m());

@@ -65,6 +65,8 @@ pub struct HudData {
     pub notice: Option<HudNotice>,
     /// The list of sighted and found landmarks, a heading line first, while it is open.
     pub landmark_list: Option<Vec<String>>,
+    /// What E does now.
+    pub prompt: Option<&'static str>,
     pub cursor_captured: bool,
     /// Pixels per egui point, to place markers computed in physical pixels.
     pub pixels_per_point: f32,
@@ -330,6 +332,15 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         let rect = galley.rect.translate(p - galley.rect.center()).expand(6.0);
         painter.rect_filled(rect, 4.0, back);
         painter.galley(rect.min + Vec2::splat(6.0), galley, text);
+    }
+
+    if let Some(prompt) = d.prompt {
+        let p = c + Vec2::Y * 46.0;
+        let galley =
+            painter.layout_no_wrap(format!("E   {prompt}"), FontId::proportional(18.0), text);
+        let rect = galley.rect.translate(p - galley.rect.center());
+        painter.rect_filled(rect.expand2(Vec2::new(12.0, 6.0)), 4.0, back);
+        painter.galley(rect.min, galley, text);
     }
 
     // Bottom left: mode, speed, altitude. Bottom right: time and warp, brush.

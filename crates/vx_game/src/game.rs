@@ -15,6 +15,7 @@ use vx_voxel::{BrushOp, DISTANCE_UNITS_PER_VOXEL, Material};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
+use crate::aboard::Hauler;
 use crate::args::{GameArgs, USAGE};
 use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
 use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
@@ -123,6 +124,7 @@ pub struct VoxelGame {
     show_hud: bool,
     /// `--landmark-list`: open the list of landmarks of each new world.
     landmark_list_at_start: bool,
+    hauler: Hauler,
 }
 
 impl Game for VoxelGame {
@@ -135,9 +137,9 @@ impl Game for VoxelGame {
     fn parse_arg(
         args: &mut GameArgs,
         flag: &str,
-        _rest: &mut dyn Iterator<Item = String>,
+        rest: &mut dyn Iterator<Item = String>,
     ) -> anyhow::Result<bool> {
-        Ok(args.take_flag(flag))
+        args.take_flag(flag, rest)
     }
 
     fn init(ctx: &mut Ctx, args: GameArgs) -> Self {
@@ -157,10 +159,21 @@ impl Game for VoxelGame {
         let mut state = DiscoveryState::new(Arc::clone(scene.discovery()));
         state.show_list = self.landmark_list_at_start;
         self.discovery = Some(state);
+        self.hauler.scene_ready(ctx);
     }
 
     fn input(&mut self, ctx: &mut Ctx, event: &InputEvent) -> Handled {
         match *event {
+            // On foot E belongs to the ship; in the air it is the engine's key for up.
+            InputEvent::Key {
+                code: KeyCode::KeyE,
+                pressed: true,
+                repeat,
+            } if ctx.view.player.mode == PlayerMode::Walk => {
+                if !repeat {
+                    self.hauler.use_aimed(ctx);
+                }
+            }
             InputEvent::Key {
                 code,
                 pressed: true,
@@ -180,7 +193,12 @@ impl Game for VoxelGame {
 
     /// Sighted and found landmarks (D70): found ones become named waypoints. An automated run
     /// starts once the world has settled, so a notice is still showing at its screenshot.
-    fn update(&mut self, ctx: &mut Ctx, _dt_s: f64) {
+    fn update(&mut self, ctx: &mut Ctx, dt_s: f64) {
+        if self.hauler.update(ctx, dt_s)
+            && let Some(place) = self.hauler.place_m(ctx.ships)
+        {
+            self.waypoints.add("Hauler", WorldPos::body_fixed(place));
+        }
         if ctx.shell.automated && !ctx.shell.settled {
             return;
         }
@@ -205,6 +223,10 @@ impl Game for VoxelGame {
                 }
             }
         }
+    }
+
+    fn panel(&mut self, _ctx: &Ctx, egui: &egui::Context) -> bool {
+        self.hauler.panel(egui)
     }
 
     fn ui(&mut self, ctx: &Ctx, egui: &egui::Context) {
@@ -236,6 +258,7 @@ impl VoxelGame {
             discovery: None,
             show_hud: !args.no_hud,
             landmark_list_at_start: args.landmark_list,
+            hauler: Hauler::new(args.ship),
         }
     }
 
@@ -269,6 +292,8 @@ impl VoxelGame {
     fn click(&self, ctx: &mut Ctx) {
         if !(ctx.shell.cursor_captured || ctx.shell.looking) {
             ctx.shell.cursor_captured = true;
+        } else if ctx.view.aboard().is_some() {
+            // The brush works on the ground, which is not in the ship.
         } else if let Some(scene) = ctx.scene.as_deref_mut() {
             let BrushSettings { op, radius_voxels } = self.brush;
             apply_brush_along_view(scene, &ctx.view.camera, op, radius_voxels, 0.0);
@@ -346,6 +371,7 @@ impl VoxelGame {
             landmarks,
             notice,
             landmark_list,
+            prompt: self.hauler.prompt(ctx),
             cursor_captured: ctx.shell.cursor_captured,
             pixels_per_point,
             status: ctx.shell.status.clone(),

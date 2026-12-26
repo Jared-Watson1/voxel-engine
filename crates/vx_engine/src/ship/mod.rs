@@ -15,7 +15,9 @@ mod light;
 mod mesh;
 pub mod model;
 mod range;
+pub mod room;
 mod sheet;
+pub mod site;
 #[cfg(test)]
 pub(crate) mod testship;
 #[cfg(test)]

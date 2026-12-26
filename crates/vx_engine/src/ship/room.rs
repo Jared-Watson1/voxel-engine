@@ -1,9 +1,9 @@
 //! The view into a room: from where the longest way through its air begins.
 
 use glam::DVec3;
-use vx_engine::ship::model::ShipModel;
 
-use crate::site::EYE_M;
+use super::model::ShipModel;
+use super::site::EYE_M;
 
 /// Between the places tried.
 const STEP_M: f64 = 0.5;
@@ -93,8 +93,8 @@ mod tests {
     fn the_eye_stands_in_the_room() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         for asset in ["assets/models/hauler", "assets/models/shuttle"] {
-            let model = vx_engine::ship::load(&root.join(asset)).unwrap();
-            let built = vx_engine::ship::build::build(&model, 4).unwrap();
+            let model = crate::ship::load(&root.join(asset)).unwrap();
+            let built = crate::ship::build::build(&model, 4).unwrap();
             for (i, room) in model.rooms.iter().enumerate() {
                 let (eye, way) = view(&model, i, |p| built.field.distance_m(p)).unwrap();
                 assert_eq!(room_at(&model, eye), Some(i), "{asset} {}", room.name);

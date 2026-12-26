@@ -1,11 +1,6 @@
 //! Looks at ships while they are made: an asset stands on the ground before the player, who walks
 //! round and into it, and is built again whenever its files change.
 
-#[path = "viewer/room.rs"]
-mod room;
-#[path = "viewer/site.rs"]
-mod site;
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -15,14 +10,13 @@ use glam::DVec3;
 use vx_core::{CancelToken, Priority, WorldPos};
 use vx_engine::ship::model::{Drive, SpotKind};
 use vx_engine::ship::physics::ShipId;
-use vx_engine::ship::{Ships, level_pose};
+use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, Viewer as SeenFrom, on_its_legs};
+use vx_engine::ship::{Ships, level_pose, room};
 use vx_engine::{
     Ctx, EngineArgs, Game, Handled, InputEvent, PlayerMode, STAGE_GAME, SceneDesc, geometry,
 };
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
-
-use site::{Bounds, EYE_M, Lens, Search, Site};
 
 /// The feet's centre over the ground.
 const FEET_M: f64 = 0.4;
@@ -331,7 +325,7 @@ impl Viewer {
             };
             let sampler = Arc::clone(scene.sampler());
             let sun = scene.sky().sun_direction();
-            let bounds = Bounds::of(model);
+            let model = model.clone();
             let projection = ctx.view.camera.projection();
             let half_height = f64::from(projection.fov_y_rad * 0.5).tan();
             let lens = Lens {
@@ -341,14 +335,19 @@ impl Viewer {
             let start = self.start;
             let (tx, rx) = channel();
             let job = move |_: &CancelToken| {
+                let land = (&*sampler, &*flora);
                 let search = Search {
-                    land: &(&*sampler, &*flora),
-                    bounds,
-                    sun,
+                    land: &land,
+                    bounds: Bounds::of(&model),
+                    viewer: SeenFrom::InSun(sun),
                     lens,
+                    reach_m: 2_500.0,
+                    spacing_m: 20.0,
                 };
+                let mut site = search.run(start);
+                site.pose = on_its_legs(&land, &model, site.pose);
                 // Nobody waits any more after a change of the asset.
-                let _ = tx.send(search.run(start));
+                let _ = tx.send(site);
             };
             ctx.jobs
                 .spawn(STAGE_GAME, Priority::streaming(0), CancelToken::new(), job);

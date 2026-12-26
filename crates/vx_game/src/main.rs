@@ -1,6 +1,7 @@
 //! Voxel Engine: the binary. The game on `vx_engine`: its bindings, brush, waypoints, landmarks and
 //! HUD.
 
+mod aboard;
 mod args;
 mod discovery;
 mod game;

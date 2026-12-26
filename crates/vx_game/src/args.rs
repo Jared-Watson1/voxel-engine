@@ -1,3 +1,5 @@
+use crate::aboard;
+
 /// The command line options that belong to this game rather than to the engine.
 #[derive(Debug, Clone, Default)]
 pub struct GameArgs {
@@ -5,6 +7,7 @@ pub struct GameArgs {
     pub no_hud: bool,
     /// Open the list of sighted and found landmarks at the start (D70; L toggles it).
     pub landmark_list: bool,
+    pub ship: aboard::Options,
 }
 
 /// Every option of the engine and of the game, in one text.
@@ -78,8 +81,11 @@ OPTIONS:
                             water's share of the lighting pass)
     --no-vegetation         draw without the plants and rocks (the A/B that measures their
                             share of the G-buffer and shadow passes)
-    --no-ships              draw without the ships (the A/B that measures their share); they can
-                            be walked in all the same
+    --no-ships              play without the ships (the A/B that measures their share)
+    --aboard <room>         start in a room of the hauler: cockpit, crew, passage, hold or engine;
+                            outside looks at it from the start
+    --sit                   start in the pilot seat
+    --ship-lamps <on|off>   the lamps in the hauler's rooms at the start (default on)
     --no-surface-map        draw the far terrain without the planet surface map (neither loaded
                             nor baked; the A/B of its cost and look)
     --no-impostors          draw the trees as models to the vegetation range, without impostors
@@ -95,7 +101,7 @@ OPTIONS:
 
 CONTROLS: a left click captures the mouse (Esc releases it; Esc quits when it is free), or
 hold the right mouse button to look. V switches walk and fly. Walk: WASD, Space jumps, Shift
-sprints. Fly: WASD, Space or E up, Shift or Q down (up is away from the planet, speed follows
+sprints, E uses what is looked at (the door, the seat, the lamps). Fly: WASD, Space or E up, Shift or Q down (up is away from the planet, speed follows
 altitude), scroll to scale the speed. Left mouse button applies the brush, B switches dig and
 place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab cycles the
 active one, Backspace removes it. Landmarks within sight show as faint marks with their name;
@@ -104,14 +110,19 @@ HUD, F3 the debug overlay. , and . slow or
 speed up time (the slowest step pauses), - and = change the exposure, F12 screenshot.";
 
 impl GameArgs {
-    /// Sets the option of a flag; `false` for one that is not the game's.
-    pub fn take_flag(&mut self, flag: &str) -> bool {
+    /// Sets the option of a flag, with its value from `rest`; `Ok(false)` for one that is not the
+    /// game's.
+    pub fn take_flag(
+        &mut self,
+        flag: &str,
+        rest: &mut dyn Iterator<Item = String>,
+    ) -> anyhow::Result<bool> {
         match flag {
             "--no-hud" => self.no_hud = true,
             "--landmark-list" => self.landmark_list = true,
-            _ => return false,
+            _ => return self.ship.take_flag(flag, rest),
         }
-        true
+        Ok(true)
     }
 }
 
