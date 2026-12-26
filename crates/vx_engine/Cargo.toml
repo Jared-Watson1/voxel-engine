@@ -36,5 +36,10 @@ winit.workspace = true
 name = "viewer"
 test = true
 
+# Its flight script has tests.
+[[example]]
+name = "digger"
+test = true
+
 [lints]
 workspace = true
