@@ -2,6 +2,7 @@
 //! leave to the game.
 
 pub mod cockpit_shell;
+pub mod instruments;
 #[cfg(test)]
 mod tests;
 

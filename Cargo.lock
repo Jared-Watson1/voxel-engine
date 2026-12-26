@@ -3307,6 +3307,7 @@ dependencies = [
  "tracing",
  "vx_core",
  "vx_engine",
+ "vx_physics",
  "vx_voxel",
  "vx_worldgen",
  "winit",
