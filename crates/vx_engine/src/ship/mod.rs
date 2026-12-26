@@ -35,7 +35,7 @@ pub use aim::Aim;
 pub use asset::{load, load_drawing};
 pub use course::{CourseOver, CourseState, Waits};
 pub use dock::{Docking, InTheWay};
-pub(crate) use fleet::FleetStats;
+pub(crate) use fleet::{FleetStats, Spent};
 pub use fleet::{ShipFacts, Ships, level_pose};
 
 /// The plain types of the ship physics, so that a game needs no second dependency (D81).

@@ -301,7 +301,7 @@ fn a_ship_out_of_sight_costs_no_pass() {
         assert_eq!(ship.active(), expected != (0, 0), "{name}");
         // A range that casts has its entry even where the ship itself is out of view.
         assert_eq!(ship.solid.is_empty(), expected.0 == 0, "{name}");
-        let casts = ship.casters.first().is_some_and(|c| !c.is_empty());
+        let casts = ship.casters.first().is_some_and(|c| !c.draws.is_empty());
         assert_eq!(casts, expected.1 == 1, "{name}");
     }
 }

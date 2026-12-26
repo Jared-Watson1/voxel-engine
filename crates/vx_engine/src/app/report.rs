@@ -117,7 +117,7 @@ impl Running {
             ));
             uses.push(BudgetUse::ms(
                 "ships, main thread",
-                ships.main_ms,
+                ships.spent.main_ms,
                 Budgets::SHIP_MAIN_MS,
             ));
         }
@@ -205,7 +205,7 @@ impl Running {
         let FleetStats {
             count,
             faces,
-            main_ms,
+            spent,
             ..
         } = self.ships.stats();
         if count == 0 {
@@ -215,7 +215,10 @@ impl Running {
         let megabytes = self.renderer.gpu_memory().ship_bytes as f64 / 1.0e6;
         let mut rows = vec![(
             "ships",
-            format!("{count}, {drawn} drawn, {faces} faces, {megabytes:.1} MB, {main_ms:.2} ms"),
+            format!(
+                "{count}, {drawn} drawn, {faces} faces, {megabytes:.1} MB, {:.2} ms",
+                spent.main_ms
+            ),
         )];
         if let Some(id) = self.view.aboard() {
             let seat = match self.view.seat() {

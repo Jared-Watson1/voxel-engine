@@ -382,7 +382,7 @@ fn nobody_drifts_in_a_fast_ship_and_a_frame_is_cheap() {
         let in_ship = rig.ships.pose(rig.id).unwrap().point_in(eye);
         eye_off = eye_off.max(in_ship.distance(rig.view.player.local_eye_m()));
         rig.ships.draws(eye);
-        let ms = rig.ships.stats().main_ms;
+        let ms = rig.ships.stats().spent.main_ms;
         spent_ms += ms;
         most_ms = most_ms.max(ms);
         std::thread::sleep(std::time::Duration::from_millis(4));

@@ -1,9 +1,9 @@
 //! A test ship on a sphere planet with a walker, stepped the way the app steps a frame.
 
 use glam::{DQuat, DVec3};
-use vx_core::{FixedStep, JobSystem, Pose, Projection, ShipMesh, WorldPos};
+use vx_core::{FixedStep, JobSystem, Pose, Projection, WorldPos};
 use vx_physics::ShipId;
-use vx_render::ShipHandle;
+use vx_render::{CheckedShip, ShipHandle};
 
 use super::aboard::walk;
 use super::around::Terrain;
@@ -31,16 +31,21 @@ pub(crate) fn sphere(p: DVec3) -> f64 {
 pub(crate) struct Meshes {
     pub uploaded: u32,
     pub freed: Vec<ShipHandle>,
-    pub refuse: bool,
+    /// Calls that a mesh takes to be whole, and those so far.
+    pub parts: u32,
+    pub filled: u32,
 }
 
 impl ShipMeshes for Meshes {
-    fn upload(&mut self, _: &ShipMesh) -> Result<ShipHandle, String> {
-        if self.refuse {
-            return Err("no room".into());
-        }
+    fn begin(&mut self, _: &CheckedShip) -> ShipHandle {
         self.uploaded += 1;
-        Ok(ShipHandle(self.uploaded))
+        self.filled = 0;
+        ShipHandle(self.uploaded)
+    }
+
+    fn fill(&mut self, _: ShipHandle, _: &CheckedShip, _: usize) -> bool {
+        self.filled += 1;
+        self.filled >= self.parts
     }
 
     fn free(&mut self, handle: ShipHandle) {
@@ -56,7 +61,7 @@ pub(crate) fn jobs() -> JobSystem {
 pub(crate) fn wait(ships: &mut Ships, jobs: &JobSystem, meshes: &mut Meshes) {
     for _ in 0..12_000 {
         ships.poll(jobs, 0.01, meshes);
-        if ships.ships.iter().all(|s| s.building.is_none()) {
+        if ships.ships.iter().all(|s| !s.is_coming()) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));

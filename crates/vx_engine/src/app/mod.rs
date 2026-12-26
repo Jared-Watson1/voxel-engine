@@ -85,6 +85,8 @@ struct Running {
     /// The egui context of the instruments (D90) and its texture changes not yet drawn.
     panel_ctx: egui::Context,
     panel_textures: egui::TexturesDelta,
+    /// When the instruments were drawn last, in seconds since `started`.
+    panel_drawn_s: f64,
     view: ViewController,
     /// The ships, which outlive a rebuilt world.
     ships: Ships,
@@ -425,6 +427,7 @@ impl Running {
             egui_state,
             panel_ctx: egui::Context::default(),
             panel_textures: egui::TexturesDelta::default(),
+            panel_drawn_s: f64::NEG_INFINITY,
             view: ViewController::new(camera, player, !args.automated()),
             ships: Ships::new(!args.no_ships),
             camera_placed: false,

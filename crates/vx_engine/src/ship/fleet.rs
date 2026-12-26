@@ -7,16 +7,16 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use glam::{DQuat, DVec3};
-use vx_core::{FileWatcher, JobSystem, Pose, ShipMesh};
+use vx_core::{FileWatcher, JobSystem, Pose};
 use vx_physics::{
     Controls, FlightMode, Globe, LegState, Physics, ShipDesc, ShipId, ShipState, ThrusterState,
 };
-use vx_render::{Renderer, ShipDraw, ShipHandle};
+use vx_render::{CheckedShip, Renderer, ShipDraw, ShipHandle};
 
 use super::aboard::{Deck, arrange};
 use super::around::Sky;
 use super::course::{CourseOver, Trip};
-use super::delivery::{Delivery, build_asset, start_build};
+use super::delivery::{Delivery, Ready, build_asset, start_build};
 use super::dock::Link;
 use super::door::{DoorState, Placed};
 use super::field::HullField;
@@ -88,6 +88,8 @@ pub(super) struct Ship {
     pub(super) moved: bool,
     pub(super) asset: Option<Asset>,
     pub(super) building: Option<Receiver<Delivery>>,
+    /// Built, and on its way to the GPU over some frames.
+    pub(super) arriving: Option<(Box<Ready>, ShipHandle)>,
     pub(super) error: Option<String>,
     /// Where a test wants it in the next step.
     #[cfg(test)]
@@ -96,13 +98,20 @@ pub(super) struct Ship {
 
 /// Where the meshes go: the renderer, or a counter in a test.
 pub(crate) trait ShipMeshes {
-    fn upload(&mut self, mesh: &ShipMesh) -> Result<ShipHandle, String>;
+    /// Makes room for a mesh.
+    fn begin(&mut self, ship: &CheckedShip) -> ShipHandle;
+    /// Copies up to `most_bytes` more of it; true once it is whole.
+    fn fill(&mut self, handle: ShipHandle, ship: &CheckedShip, most_bytes: usize) -> bool;
     fn free(&mut self, handle: ShipHandle);
 }
 
 impl ShipMeshes for Renderer {
-    fn upload(&mut self, mesh: &ShipMesh) -> Result<ShipHandle, String> {
-        self.upload_ship(mesh).map_err(|e| e.to_string())
+    fn begin(&mut self, ship: &CheckedShip) -> ShipHandle {
+        self.begin_ship(ship)
+    }
+
+    fn fill(&mut self, handle: ShipHandle, ship: &CheckedShip, most_bytes: usize) -> bool {
+        self.fill_ship(handle, ship, most_bytes)
     }
 
     fn free(&mut self, handle: ShipHandle) {
@@ -115,22 +124,34 @@ impl ShipMeshes for Renderer {
 pub(crate) struct FleetStats {
     pub count: usize,
     pub faces: usize,
-    /// Of the main thread in the last frame.
+    /// Of the last frame.
+    pub spent: Spent,
+    /// The most that one frame spent on uploads since the start, before the measurement too.
+    pub upload_ms_max: f64,
+}
+
+/// Main thread time of the ships in one frame.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct Spent {
+    /// All of it.
     pub main_ms: f64,
-    /// The share of the physics in it, with the heights of the ground it asks for.
+    /// The share of the physics, with the heights of the ground it asks for.
     pub step_ms: f64,
     /// The share of keeping ground under the ships.
     pub ground_ms: f64,
+    /// The share of planning courses, when one is set and when the ship leaves on it.
+    pub plan_ms: f64,
+    /// The share of copying meshes to the GPU.
+    pub upload_ms: f64,
+    /// Fixed steps in the frame.
+    pub steps: u32,
 }
 
-/// Main thread time of the ships.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Spent {
-    /// All of it.
-    pub main_ms: f64,
-    /// See [`FleetStats::step_ms`] and [`FleetStats::ground_ms`].
-    pub step_ms: f64,
-    pub ground_ms: f64,
+impl Spent {
+    /// What none of the shares holds: doors, docks, decks, the walker aboard and the draws.
+    pub fn rest_ms(&self) -> f64 {
+        self.main_ms - self.step_ms - self.ground_ms - self.plan_ms - self.upload_ms
+    }
 }
 
 pub(super) fn ms_since(begin: Instant) -> f64 {
@@ -157,6 +178,7 @@ pub struct Ships {
     /// Main thread time since the last frame's picture, and that of the last frame.
     pub(super) spent: Spent,
     pub(super) last_frame: Spent,
+    pub(super) upload_ms_max: f64,
 }
 
 /// A thing without legs and engines, which nothing moves.
@@ -240,6 +262,7 @@ impl Ships {
             to_free: Vec::new(),
             spent: Spent::default(),
             last_frame: Spent::default(),
+            upload_ms_max: 0.0,
         }
     }
 
@@ -302,6 +325,7 @@ impl Ships {
             moved: false,
             asset,
             building: None,
+            arriving: None,
             error: None,
             #[cfg(test)]
             next: None,
@@ -314,6 +338,7 @@ impl Ships {
         if let Some(i) = self.ships.iter().position(|s| s.id == id) {
             let ship = self.ships.remove(i);
             self.to_free.extend(ship.body.map(|b| b.mesh));
+            self.to_free.extend(ship.arriving.map(|(_, mesh)| mesh));
             if let Some(flown) = ship.flown {
                 self.physics.remove_ship(flown);
             }
@@ -455,7 +480,7 @@ impl Ships {
 
     /// Everything spawned so far is built and uploaded, or has failed, and has its ground.
     pub(crate) fn settled(&self) -> bool {
-        let ready = |s: &Ship| s.building.is_none() && !s.state.waits_for_ground;
+        let ready = |s: &Ship| !s.is_coming() && !s.state.waits_for_ground;
         self.ships.iter().all(ready)
     }
 
@@ -464,9 +489,8 @@ impl Ships {
         FleetStats {
             count: self.ships.len(),
             faces: bodies.map(|b| b.facts.faces).sum(),
-            main_ms: self.last_frame.main_ms,
-            step_ms: self.last_frame.step_ms,
-            ground_ms: self.last_frame.ground_ms,
+            spent: self.last_frame,
+            upload_ms_max: self.upload_ms_max,
         }
     }
 
@@ -516,6 +540,11 @@ fn grown<T: Clone>(values: &mut Vec<T>, i: usize, fill: T) -> &mut T {
 }
 
 impl Ship {
+    /// A build of it is not done or not on the GPU yet.
+    pub(super) fn is_coming(&self) -> bool {
+        self.building.is_some() || self.arriving.is_some()
+    }
+
     /// A thing without legs and engines only stands where it was put, whatever is under it.
     pub(super) fn only_stands(&self) -> bool {
         (self.body.as_ref()).is_none_or(|b| stands_only(&b.model.physics))

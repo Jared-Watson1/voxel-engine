@@ -59,6 +59,7 @@ impl Ships {
             ship.step_doors(dt_s, player, field, &self.links);
             ship.arrange();
         }
+        self.spent.steps += 1;
         self.spend(begin);
     }
 

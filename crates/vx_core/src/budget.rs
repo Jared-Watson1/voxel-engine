@@ -142,6 +142,10 @@ impl Budgets {
     /// Main thread time per frame of the ship physics and the ships' bookkeeping, inside
     /// [`Budgets::MAIN_THREAD_MS`] (ships design, proposed).
     pub const SHIP_MAIN_MS: f64 = 1.0;
+    /// Bytes of a finished ship mesh copied to the GPU per frame, beside
+    /// [`Budgets::UPLOAD_BYTES_PER_FRAME`]: about a quarter of a millisecond of
+    /// [`Budgets::SHIP_MAIN_MS`]. The ship is drawn once it is whole.
+    pub const SHIP_UPLOAD_BYTES_PER_FRAME: usize = 1_000_000;
     /// Terrain triangles on screen after culling.
     pub const TERRAIN_TRIANGLES_ON_SCREEN: u64 = 3_000_000;
 }
