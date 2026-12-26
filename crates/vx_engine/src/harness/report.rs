@@ -13,6 +13,7 @@ use crate::harness::bench_line::{BenchLine, fixed};
 use crate::harness::peaks::BenchPeaks;
 use crate::harness::stats::Summary;
 use crate::scene::world::{COVERAGE_RANGE_M, VIEW_COMMIT_RANGE_M, WorldStats};
+use crate::ship::FleetStats;
 
 /// The world's part of the report, absent while no world has started.
 pub struct WorldInputs {
@@ -69,6 +70,8 @@ pub struct BenchInputs {
     pub river_walk: RiverWalkCounts,
     /// The BENCH-SHADOW line, from `ShadowBench::report`.
     pub shadow: BenchLine,
+    pub ships: FleetStats,
+    pub ships_drawn: u32,
     /// The game's own lines (`Game::bench_lines`).
     pub game_lines: Vec<BenchLine>,
 }
@@ -84,7 +87,32 @@ pub fn bench_report(i: &BenchInputs) -> Vec<BenchLine> {
             .map(|w| planet_line(i.args.planet.as_deref(), &w.planet)),
     );
     lines.extend([i.shadow.clone(), vegetation_line(i), surface_map_line(i)]);
+    lines.extend((i.ships.count > 0).then(|| ships_line(i)));
     lines
+}
+
+/// The ships at the end of the run and their mean cost over it.
+fn ships_line(i: &BenchInputs) -> BenchLine {
+    let ships = &i.peaks.ships;
+    let mut line = BenchLine::new("BENCH-SHIPS");
+    line.push("count", i.ships.count)
+        .push("drawn", i.ships_drawn)
+        .push("faces", i.ships.faces)
+        .push("bytes", i.memory.ship_bytes)
+        .push(
+            "main_ms_mean",
+            fixed(ships.main_ms_sum / f64::from(ships.frames.max(1)), 3),
+        )
+        .push("main_ms_max", fixed(ships.main_ms_max, 3))
+        .push(
+            "shadow_ms_mean",
+            fixed(gpu_mean(&i.peaks, ships.shadow_ms_sum), 3),
+        )
+        .push(
+            "light_ms_mean",
+            fixed(gpu_mean(&i.peaks, ships.light_ms_sum), 3),
+        );
+    line
 }
 
 fn frame_line(i: &BenchInputs) -> BenchLine {
@@ -475,6 +503,8 @@ impl BenchInputs {
             rivers: RiverCounts::default(),
             river_walk: RiverWalkCounts::default(),
             shadow: crate::scene::shadows::ShadowBench::default().report(),
+            ships: FleetStats::default(),
+            ships_drawn: 0,
             game_lines: Vec::new(),
         }
     }
@@ -483,6 +513,7 @@ impl BenchInputs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harness::peaks::ShipPeaks;
 
     #[test]
     fn report_keeps_its_keys_in_order() {
@@ -511,6 +542,35 @@ mod tests {
                 "BENCH-VEGETATION",
                 "BENCH-SURFACE-MAP"
             ]
+        );
+    }
+
+    #[test]
+    fn a_game_with_ships_ends_with_their_line() {
+        let mut inputs = BenchInputs::sample();
+        inputs.ships = FleetStats {
+            count: 2,
+            faces: 300,
+            main_ms: 0.0,
+        };
+        inputs.ships_drawn = 1;
+        inputs.peaks.gpu_samples = 2;
+        inputs.peaks.ships = ShipPeaks {
+            frames: 4,
+            main_ms_sum: 2.0,
+            main_ms_max: 0.9,
+            shadow_ms_sum: 0.5,
+            light_ms_sum: 1.0,
+        };
+        let lines = bench_report(&inputs);
+        let line = lines.last().unwrap();
+        assert_eq!(
+            line.to_string(),
+            format!(
+                "BENCH-SHIPS count=2 drawn=1 faces=300 bytes={} main_ms_mean=0.500 \
+                 main_ms_max=0.900 shadow_ms_mean=0.250 light_ms_mean=0.500",
+                inputs.memory.ship_bytes
+            )
         );
     }
 

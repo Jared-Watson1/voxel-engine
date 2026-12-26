@@ -2,6 +2,7 @@
 
 mod frame;
 mod install;
+pub(crate) mod motion;
 mod report;
 mod startup;
 
@@ -41,6 +42,7 @@ use crate::scene::resolution::DynamicResolution;
 use crate::scene::rivers::RiverSet;
 use crate::scene::shadows::{ShadowBench, Shadows};
 use crate::scene::world::STAGE_NAMES;
+use crate::ship::Ships;
 use startup::{Startup, spawn_startup};
 
 const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
@@ -80,7 +82,12 @@ struct Running {
     renderer: Renderer,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
+    /// The egui context of the instruments (D90) and its texture changes not yet drawn.
+    panel_ctx: egui::Context,
+    panel_textures: egui::TexturesDelta,
     view: ViewController,
+    /// The ships, which outlive a rebuilt world.
+    ships: Ships,
     camera_placed: bool,
     shell: Shell,
     /// What the window's cursor is, which follows `Shell::cursor_captured`.
@@ -191,11 +198,19 @@ impl<G: Game> ApplicationHandler for App<G> {
     }
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
-        if let (Some((running, _)), DeviceEvent::MouseMotion { delta }) = (&mut self.running, event)
+        if let (
+            Some((running, game)),
+            DeviceEvent::MouseMotion {
+                delta: (dx_px, dy_px),
+            },
+        ) = (&mut self.running, event)
             && (running.shell.looking || running.shell.cursor_captured)
             && !self.args.automated()
         {
-            running.view.camera.look(delta.0, delta.1);
+            let look = InputEvent::Look { dx_px, dy_px };
+            if running.hook(&self.args, |ctx| game.input(ctx, &look)) == Handled::No {
+                running.view.camera.look(dx_px, dy_px);
+            }
         }
     }
 
@@ -223,6 +238,7 @@ impl Running {
         let result = hook(&mut Ctx {
             scene: self.scene.as_mut(),
             view: &mut self.view,
+            ships: &mut self.ships,
             renderer: &mut self.renderer,
             jobs: &self.jobs,
             args,
@@ -305,7 +321,8 @@ impl Running {
             pressed,
             repeat: key.repeat,
         };
-        if self.hook(args, |ctx| game.input(ctx, &event)) == Handled::No {
+        // A repeat holds nothing new. After sitting down it would hold again what was let go.
+        if self.hook(args, |ctx| game.input(ctx, &event)) == Handled::No && !key.repeat {
             self.view.set_key(code, pressed);
         }
     }
@@ -406,7 +423,10 @@ impl Running {
             renderer,
             egui_ctx,
             egui_state,
+            panel_ctx: egui::Context::default(),
+            panel_textures: egui::TexturesDelta::default(),
             view: ViewController::new(camera, player, !args.automated()),
+            ships: Ships::new(!args.no_ships),
             camera_placed: false,
             shell: Shell {
                 show_overlay: args.automated() && !args.no_overlay,

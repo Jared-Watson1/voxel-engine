@@ -23,6 +23,8 @@ pub struct ViewController {
     pub(crate) flight: Option<Flight>,
     /// Whether the fly camera keeps clear of the terrain.
     pub(crate) fly_clearance: bool,
+    /// While the eye glides to a seat: the directions the view turns from and to, in ship space.
+    pub(crate) turning: Option<(DVec3, DVec3)>,
 }
 
 impl ViewController {
@@ -33,6 +35,7 @@ impl ViewController {
             input: MoveInput::default(),
             flight: None,
             fly_clearance,
+            turning: None,
         }
     }
 
@@ -41,25 +44,32 @@ impl ViewController {
         (self.camera.position, self.camera.forward())
     }
 
-    /// Switches between the fly camera and the walker, not during a scripted flight. Leaving
-    /// flight drops the character from the eye position; leaving the ground keeps the eye where
-    /// it is.
+    /// Switches between the fly camera and the walker, not during a scripted flight, aboard a ship
+    /// or in a seat. Leaving flight drops the character from the eye position; leaving the ground
+    /// keeps the eye where it is.
     pub fn toggle_mode(&mut self) {
-        if self.flight.is_some() {
+        if self.flight.is_some() || self.aboard().is_some() {
             return;
         }
         self.player.mode = match self.player.mode {
             PlayerMode::Fly => {
                 self.player
                     .stand_under_eye(self.camera.position.m, &radial_up);
+                // Held to climb or sink, these would start the walk with a jump.
+                self.input.up = false;
+                self.input.down = false;
                 PlayerMode::Walk
             }
             PlayerMode::Walk => PlayerMode::Fly,
         };
     }
 
-    /// Holds or releases a movement key; other keys do nothing.
+    /// Holds or releases a movement key; other keys do nothing. E climbs in fly mode only: on foot
+    /// it is the game's, to use things with, but its release always counts.
     pub fn set_key(&mut self, code: KeyCode, pressed: bool) {
+        if code == KeyCode::KeyE && pressed && self.player.mode == PlayerMode::Walk {
+            return;
+        }
         let input = &mut self.input;
         match code {
             KeyCode::KeyW => input.forward = pressed,
@@ -127,6 +137,25 @@ mod tests {
     }
 
     #[test]
+    fn e_climbs_in_flight_and_never_jumps() {
+        let mut view = view();
+        view.set_key(KeyCode::KeyE, true);
+        assert_eq!(view.input, MoveInput::default());
+        view.toggle_mode();
+        view.set_key(KeyCode::KeyE, true);
+        assert!(view.input.up);
+        // Held while the walk begins: neither a jump at once nor an axis that stays.
+        view.toggle_mode();
+        assert_eq!(view.input, MoveInput::default());
+        view.set_key(KeyCode::KeyE, false);
+        view.toggle_mode();
+        view.set_key(KeyCode::KeyE, true);
+        view.player.mode = PlayerMode::Walk;
+        view.set_key(KeyCode::KeyE, false);
+        assert_eq!(view.input, MoveInput::default());
+    }
+
+    #[test]
     fn a_script_holds_keys_until_it_lets_go() {
         let mut view = view();
         view.hold_key(KeyCode::KeyW, true);
@@ -190,7 +219,7 @@ mod tests {
         view.camera.position.m *= 1.5;
         view.toggle_mode();
         assert_eq!(view.player.mode, PlayerMode::Walk);
-        let below = view.camera.position.m.length() - view.player.feet.m.length();
+        let below = view.camera.position.m.length() - view.player.feet().m.length();
         assert!((below - player::EYE_ABOVE_FEET_M).abs() < 1.0e-6, "{below}");
         let (up, ahead) = (view.camera.up(), view.camera.forward());
         view.flight = Some(Flight::Fast(FastFlight::new(

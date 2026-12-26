@@ -34,6 +34,8 @@ pub struct OverlayData {
     pub gpu_memory: Option<GpuMemory>,
     pub cull: Option<CullStats>,
     pub budgets: Vec<BudgetUse>,
+    /// The ships and where aboard the player is, empty without ships.
+    pub ship_rows: Vec<(&'static str, String)>,
     /// The game's rows and its line of key help (`Game::overlay_rows`, `Game::CONTROLS`).
     pub game_rows: Vec<(&'static str, String)>,
     pub controls: &'static str,
@@ -120,7 +122,7 @@ pub fn draw(ctx: &egui::Context, d: &OverlayData) {
                 if let Some(air) = &d.air {
                     row(ui, "air", air.clone());
                 }
-                for (label, text) in &d.game_rows {
+                for (label, text) in d.ship_rows.iter().chain(&d.game_rows) {
                     row(ui, label, text.clone());
                 }
                 if let Some(p) = d.flight_progress {

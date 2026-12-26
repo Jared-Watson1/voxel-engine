@@ -59,7 +59,7 @@ pub fn steer_river_walk(
 
 /// `--walk-test`: adds one frame of the walk to the peaks.
 pub fn record_walk(peaks: &mut BenchPeaks, scene: &PlanetScene, player: &Player, frame_index: u64) {
-    let feet = player.feet.m;
+    let feet = player.feet().m;
     if frame_index.is_multiple_of(300) {
         tracing::info!(
             "walk test: feet {:.1} {:.1} {:.1}, speed {:.2} m/s, grounded {}, clearance {:.2} m",

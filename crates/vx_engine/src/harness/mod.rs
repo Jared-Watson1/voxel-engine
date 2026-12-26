@@ -73,7 +73,8 @@ pub struct AutomationInputs {
     pub has_screenshot: bool,
     /// The game runs its own script ([`Game::scripted`](crate::Game::scripted)).
     pub scripted: bool,
-    /// The script asked to end the run and no capture is outstanding.
+    /// The script asked to end the run and no capture is outstanding. Read in a scripted run
+    /// only.
     pub finished: bool,
 }
 
@@ -124,7 +125,8 @@ impl Automation {
             }
             Self::Measuring { since } => {
                 let elapsed_s = (now - since).as_secs_f64();
-                if s.bench_seconds.is_some_and(|b| elapsed_s >= b) || s.flight_done || s.finished {
+                let finished = s.scripted && s.finished;
+                if s.bench_seconds.is_some_and(|b| elapsed_s >= b) || s.flight_done || finished {
                     (Self::Capturing { since: now }, AutomationAction::Report)
                 } else {
                     stay
@@ -316,6 +318,15 @@ mod tests {
                 Automation::Capturing { since: now },
                 AutomationAction::Report
             )
+        );
+        // Only a game with a script of its own can end a measurement.
+        let unscripted = AutomationInputs {
+            scripted: false,
+            ..finished
+        };
+        assert_eq!(
+            measuring.advance(now, &unscripted),
+            (measuring, AutomationAction::None)
         );
         let (capturing, _) = measuring.advance(now, &finished);
         assert_eq!(

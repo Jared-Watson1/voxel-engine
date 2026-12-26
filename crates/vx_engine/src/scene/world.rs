@@ -41,7 +41,6 @@ pub const STAGE_RIVERS: Stage = Stage(2);
 /// measures and its queue lengths count them.
 pub const STAGE_GAME: Stage = Stage(3);
 /// Building ships from their models (D76).
-#[expect(dead_code, reason = "the ship builder of M5 uses it")]
 pub const STAGE_SHIPS: Stage = Stage(4);
 /// Collision meshes of the ground near ships (D87).
 #[expect(dead_code, reason = "the ground under ships of M5 uses it")]
@@ -497,8 +496,12 @@ impl World {
         self.flora = Some(flora);
     }
 
-    pub fn sampler(&self) -> &PlanetSampler {
+    pub fn sampler(&self) -> &Arc<PlanetSampler> {
         &self.sampler
+    }
+
+    pub fn flora(&self) -> Option<&Arc<Flora>> {
+        self.flora.as_ref()
     }
 
     pub fn stats(&self) -> &WorldStats {
