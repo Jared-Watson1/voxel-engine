@@ -19,7 +19,7 @@ const GENTLE_M_S: f64 = 1.5;
 
 /// Flies on and says how the ship met the ground, if it was harder than a landing. What a hull
 /// does that was set down gently is not looked at any more, but each touch of the feet is.
-fn meets(pilot: &mut Pilot, seconds: f64, set: impl Fn(&mut Controls)) -> Option<String> {
+pub fn meets(pilot: &mut Pilot, seconds: f64, set: impl Fn(&mut Controls)) -> Option<String> {
     let mut lies = false;
     for i in 0..(seconds * 10.0) as i32 {
         let track = pilot.fly(0.1, &set);

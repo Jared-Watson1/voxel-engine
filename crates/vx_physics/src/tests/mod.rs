@@ -8,6 +8,7 @@ mod ground;
 mod pilot;
 mod rescue;
 mod rest;
+mod under;
 mod water;
 
 use glam::{DQuat, DVec3, Vec3};
@@ -111,12 +112,17 @@ impl Site {
     /// Ground as the ships are told it, in cells of 2 m on patches of 128 m: those from the first to
     /// the second of `x` and of `z`.
     pub fn lay_area(&self, physics: &mut Physics, x: (i32, i32), z: (i32, i32)) {
+        self.lay_cells(physics, 2.0, x, z);
+    }
+
+    /// The same in cells of `cell_m` on patches of 64 cells.
+    pub fn lay_cells(&self, physics: &mut Physics, cell_m: f64, x: (i32, i32), z: (i32, i32)) {
         for (i, k) in (x.0..x.1).flat_map(|i| (z.0..z.1).map(move |k| (i, k))) {
-            let corner = DVec3::new(f64::from(i), 0.0, f64::from(k)) * 128.0;
+            let corner = DVec3::new(f64::from(i), 0.0, f64::from(k)) * (64.0 * cell_m);
             let mut vertices = Vec::new();
             let mut triangles = Vec::new();
             for a in 0..65_u32 * 65 {
-                let (x, z) = (f64::from(a % 65) * 2.0, f64::from(a / 65) * 2.0);
+                let (x, z) = (f64::from(a % 65) * cell_m, f64::from(a / 65) * cell_m);
                 let y = (self.told)(corner.x + x, corner.z + z);
                 vertices.push(self.pose.dir_out(DVec3::new(x, y, z)).as_vec3());
                 if a % 65 < 64 && a / 65 < 64 {

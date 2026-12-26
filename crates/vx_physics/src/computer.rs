@@ -14,7 +14,8 @@ use crate::allocate::{Allocator, Wish};
 use crate::forces::ThrusterTarget;
 use crate::ground::{sin_cos, turn_about};
 use crate::lookout::{Ahead, Course, Lookout, Senses, View, heading, level};
-use crate::{Controls, FlightMode, Handling};
+use crate::underside::Underside;
+use crate::{Controls, FlightMode, Handling, ShipDesc};
 
 /// Speed over the ground above which the legs stay in.
 pub(crate) const LEGS_IN_M_S: f64 = 60.0;
@@ -166,6 +167,7 @@ pub(crate) struct Flight {
     /// The axis up as the computer takes it.
     pub up: f64,
     pub lookout: Lookout,
+    pub underside: Underside,
 }
 
 fn smooth(x: f64) -> f64 {
@@ -248,10 +250,11 @@ impl Computer {
         let starts = self.flight.is_none();
         let flight = self
             .flight
-            .get_or_insert_with(|| Flight::start(&senses.state.pose, up));
+            .get_or_insert_with(|| Flight::start(senses.desc, &senses.state.pose, up));
         flight.keep_bow(&senses.state.pose, up);
         let mut view = View::new(senses, up, g, flight.bow);
         flight.feel_hull(senses, &mut view);
+        flight.look_under(controls, senses, &mut view);
         if starts && !view.contact && view.height_m > STANDS_BELOW_M {
             // Engines on in the air, or the computer after a pilot by hand: it flies at once.
             flight.take_over(senses, &view, None);
@@ -290,7 +293,7 @@ fn by_hand(controls: &Controls, senses: &Senses) -> Wish {
 }
 
 impl Flight {
-    fn start(pose: &Pose, up: DVec3) -> Self {
+    fn start(desc: &ShipDesc, pose: &Pose, up: DVec3) -> Self {
         let bow = heading(pose, up);
         let mut flight = Self {
             mode: FlightMode::Landed,
@@ -316,6 +319,7 @@ impl Flight {
             let_go: false,
             up: 0.0,
             lookout: Lookout::default(),
+            underside: Underside::new(desc),
         };
         flight.take_lean(pose, up);
         flight
@@ -442,7 +446,7 @@ impl Flight {
         }
         let up = self.up;
         // The height at which the sink of now has ended.
-        let height = (view.height_m + self.climb.speed.x.min(0.0) * 0.6).max(0.0);
+        let height = (view.clear_m + self.climb.speed.x.min(0.0) * 0.6).max(0.0);
         let sink = (SINK_PER_M * height)
             .min((2.0 * SINK_BRAKE_M_S2 * height).sqrt())
             .clamp(LEAST_SINK_M_S, handling.climb_m_s.max(LEAST_SINK_M_S));
@@ -471,7 +475,7 @@ impl Flight {
             return;
         }
         let falls = -view.climb;
-        let room = view.height_m - 0.4 * falls - HARD_BRAKE_ROOM_M;
+        let room = view.clear_m - 0.4 * falls - HARD_BRAKE_ROOM_M;
         let brake = falls * falls / (2.0 * room.max(1.0));
         let (accel, jerk) = if falls > sink && brake > HARD_BRAKE_M_S2 {
             let brake = (1.3 * brake).min(spare_m_s2.max(CLIMB_ACCEL_M_S2));
@@ -557,7 +561,7 @@ impl Flight {
         } else {
             SPEED_PER_M
         };
-        let near = SPEED_AT_GROUND_M_S + per_m * view.height_m;
+        let near = SPEED_AT_GROUND_M_S + per_m * view.clear_m;
         let safe = ahead.speed_m_s.min(near).max(0.0);
         let limited = goal.length() > safe;
         goal = goal.clamp_length_max(safe);
