@@ -702,7 +702,7 @@ pub struct GpuMemory {
     /// with `half_res_ambient` off.
     pub ambient_bytes: usize,
     /// The shadow array (D37), part of [`Budgets::GPU_FRAME_RESOURCES_BYTES`] (D46): 33.6 MB at
-    /// the defaults, 0 until the game sizes it and with `--no-shadows`.
+    /// the defaults, 0 until the engine sizes it and with `--no-shadows`.
     pub shadow_bytes: usize,
     /// The star buckets the sky reads (D43): 0.7 MB for the default 6,000 stars, the 16 byte
     /// stub until a catalogue is uploaded.
@@ -2063,7 +2063,7 @@ pub(crate) struct FrameTargets {
 
 /// Compiles `source` into a shader module inside a validation error scope and drops it: the
 /// check a hot reload runs before reporting success when the pass has no pipeline to rebuild
-/// (the shadow pass before the game sizes its array).
+/// (the shadow pass before the engine sizes its array).
 pub(crate) fn check_shader(device: &wgpu::Device, label: &str, source: &str) -> Result<(), String> {
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2374,7 +2374,7 @@ mod tests {
         }
     }
 
-    /// Every file the game watches exists, reloads from its own source and refuses a broken one
+    /// Every file the engine watches exists, reloads from its own source and refuses a broken one
     /// while the frame keeps rendering.
     #[test]
     fn every_shader_file_reloads_and_survives_a_broken_source() {

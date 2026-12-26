@@ -2,7 +2,7 @@
 //! [`COVERAGE_STRIDE`] squared whose water hit is a river corridor (`river_coverage` in
 //! `water.wgsl`), and the count is read back a few frames later through a ring of mapped
 //! buffers. A frame that finds every buffer in flight is not sampled, so the samples carry the
-//! renderer's frame number: the game compares the counts of consecutive frames to find frames
+//! renderer's frame number: the engine compares the counts of consecutive frames to find frames
 //! on which river water left the view (`river_missing_frames` in the BENCH line).
 
 use std::collections::VecDeque;

@@ -2,7 +2,7 @@
 //! `vx_worldgen::surface_map` that the far terrain samples per pixel, blending in by the pixel's
 //! footprint (`terrain.wgsl`, the `A (M4.8)` blocks). The renderer never depends on the generator:
 //! it receives sRGB texels and builds the mips and the block compression here, on the caller's
-//! thread (the game's startup thread, D9).
+//! thread (the engine's startup thread, D9).
 //!
 //! BC1 (8 bytes per 4 x 4 block) holds a 2048 texel map with its mips in 16.8 MB, under
 //! [`vx_core::Budgets::GPU_SURFACE_MAP_BYTES`]; an adapter without BC compression gets RGBA8 one

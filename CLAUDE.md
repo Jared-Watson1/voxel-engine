@@ -81,12 +81,12 @@ M3 additions: `vx_core` (`AtlasParams`, the reworked `TerrainParams`, `Budgets::
 ### Where new work goes (D65)
 
 - `vx_physics`: forces and control laws, that is rigid bodies, thrusters, landing gear, lift and drag, and the flight computer, all from a plain description of a ship. It knows nothing of rendering, input or a particular ship. A game reaches it through `Game::fixed_update`.
-- `vx_engine`: what any game could use.
-- `vx_game`: the content and the rules of this game.
+- `vx_engine`: what any game could use, for example ship frames, boarding and docking as mechanisms, ship parts to meshes, room light, doors and stations, the third person camera.
+- `vx_game`: the content and the rules of this game, for example its ships as data, their instruments, the prompts, the key bindings, the opening.
 
 A new game is a type that implements `vx_engine::Game` and a `main` that calls `vx_engine::run::<G>()`; `crates/vx_engine/examples/digger.rs` is the model.
 The engine calls the hooks (`init`, `scene_ready`, `input`, `fixed_update`, `update`, `ui`) on the main thread with a `Ctx`: the scene, the view, the renderer, the jobs, the flags and the shell.
-Heavy work goes to jobs (`Ctx::jobs`) or, inside the engine, to the startup thread, never into a hook (D9).
+Heavy work goes to jobs (`Ctx::jobs`, a game's under `vx_engine::STAGE_GAME`) or, inside the engine, to the startup thread, never into a hook (D9).
 
 ## Engineering rules
 

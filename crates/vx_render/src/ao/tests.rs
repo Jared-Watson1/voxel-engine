@@ -42,7 +42,7 @@ fn the_lookup_skips_only_beyond_the_largest_fade() {
     assert!(AO_SAMPLE_WGSL.contains(&limit), "{limit}");
 }
 
-/// A view matrix looking along `forward` with `up` as the vertical, as the game builds it.
+/// A view matrix looking along `forward` with `up` as the vertical, as the engine builds it.
 fn look(forward: Vec3, up: Vec3) -> Mat4 {
     let f = forward.normalize();
     let right = f.cross(up).normalize();
@@ -51,7 +51,7 @@ fn look(forward: Vec3, up: Vec3) -> Mat4 {
 
 /// The camera relative position of a point reconstructed from its pixel and its f32 reverse-Z
 /// depth, as `ao.wgsl` does it, against the point itself: within 1 mm at 10 m and 1 m at 10 km,
-/// at the game's near plane (0.05 m) and the tests' (0.1 m), across the screen.
+/// at the engine's near plane (0.05 m) and the tests' (0.1 m), across the screen.
 #[test]
 fn view_positions_reconstruct_from_reverse_z_depth() {
     let size = (1920, 1080);

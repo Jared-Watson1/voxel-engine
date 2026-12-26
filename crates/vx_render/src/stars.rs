@@ -365,7 +365,7 @@ impl StarBuffer {
     }
 
     /// Buckets `stars` on the calling thread and uploads them, replacing the previous catalogue
-    /// (the tests' path; the game prepares the catalogue on its startup thread).
+    /// (the tests' path; the engine prepares the catalogue on its startup thread).
     #[cfg(test)]
     pub(crate) fn set_catalogue(
         &mut self,

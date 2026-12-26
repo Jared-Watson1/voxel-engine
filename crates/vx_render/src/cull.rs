@@ -23,7 +23,7 @@ use glam::{Mat4, Vec4};
 
 use crate::CullStats;
 
-/// Built in copy of `assets/shaders/terrain_cull.wgsl`; the game replaces it on hot reload.
+/// Built in copy of `assets/shaders/terrain_cull.wgsl`; the engine replaces it on hot reload.
 pub(crate) const CULL_WGSL: &str = include_str!("../../../assets/shaders/terrain_cull.wgsl");
 
 /// Threads per workgroup of the `cull` entry point; matches `CULL_WORKGROUP_SIZE` in the shader.

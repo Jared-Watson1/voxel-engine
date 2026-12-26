@@ -41,26 +41,39 @@ pub trait Game: Sized + 'static {
     /// The window is open; the planet is still loading, so `ctx.scene` is `None`.
     fn init(ctx: &mut Ctx, args: Self::Args) -> Self;
 
-    /// A new or rebuilt world is in place and the view stands in it. An edit that changes only
-    /// how the world is drawn does not come here.
+    /// A new or rebuilt world is in place. The view stands in the first one; after a rebuild the
+    /// camera and the feet keep their coordinates, which may lie under the new ground or far
+    /// above it. An edit that changes only how the world is drawn does not come here. `--warp`,
+    /// the warp 0 of automated runs and a scripted flight are applied after this hook and win over
+    /// what it set.
     fn scene_ready(&mut self, _ctx: &mut Ctx) {}
 
-    /// Input the debug overlay did not take. [`Handled::No`] leaves a key or a scroll to the
-    /// engine: the movement keys move the view and a scroll scales the fly speed.
+    /// Input that egui took neither for the debug overlay nor for the game's own widgets, which
+    /// share one context; Tab and the loss of the focus always come here. [`Handled::No`] leaves a
+    /// key or a scroll to the engine: the movement keys move the view and a scroll scales the fly
+    /// speed. The right button turns the view whatever the answer, unless the hook clears
+    /// [`Shell::looking`].
+    ///
+    /// A game that takes over the movement keys calls `ctx.view.release_keys()` at that moment:
+    /// the view never sees the release of a key answered with [`Handled::Yes`], so a key held
+    /// until then would keep the walker walking.
     fn input(&mut self, _ctx: &mut Ctx, _event: &InputEvent) -> Handled {
         Handled::No
     }
 
     /// A fixed step of `dt_s`, in real time whatever the warp of the sky. In walk mode the
     /// player has just taken the same step; the camera moves to its eye after the last step of
-    /// the frame.
+    /// the frame. The hook also runs before there is a world, in fly mode and during a scripted
+    /// flight, when the player takes no step. A frame runs at most 8 steps and drops the time
+    /// beyond them. [`Shell::now_s`] is wall time and must not enter a simulation (rule 8).
     fn fixed_update(&mut self, _ctx: &mut Ctx, _dt_s: f64) {}
 
     /// Once per frame, after the view moved and the scene streamed around it.
     fn update(&mut self, _ctx: &mut Ctx, _dt_s: f64) {}
 
     /// Draws the game's interface, under the debug overlay. egui may run it more than once in a
-    /// frame, so it should not change the game's state.
+    /// frame, and [`Shell`] is only read here: store a click and act on it in [`Game::update`],
+    /// and count nothing per call.
     fn ui(&mut self, _ctx: &Ctx, _egui: &egui::Context) {}
 
     /// Rows of the debug overlay, each a label and its text.
@@ -111,7 +124,7 @@ pub struct Shell {
     /// The world of an automated run has settled or the wait for it is over; always `false` in
     /// an interactive run, which does not wait.
     pub settled: bool,
-    /// The progress of the startup while there is no world.
+    /// The progress of the startup while there is no world, or "startup failed: " and the error.
     pub status: Option<String>,
 }
 

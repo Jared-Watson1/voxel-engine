@@ -4,7 +4,7 @@
 //! up, and prints the bands the night look is judged by: the terrain turned from the moon (lit
 //! only by the sky fill, the bounce and the night floor) against the terrain facing it, and the
 //! sea under the moon (its glint path) against the sea beside it. The night views take the moon
-//! as the dominant light (`MoonLight::light_blend` 1, as the game sets it once the sun is 18
+//! as the dominant light (`MoonLight::light_blend` 1, as the engine sets it once the sun is 18
 //! degrees down), so the sky, the froxels, the marches and the sky irradiance add the moon's to
 //! the sun's (D43, additive); the `sunluts` views repeat three of them with the sun's LUTs alone
 //! (a blend of 0) for comparison.

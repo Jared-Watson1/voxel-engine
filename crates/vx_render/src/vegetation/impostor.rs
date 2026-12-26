@@ -20,7 +20,7 @@ use crate::{
     DEPTH_COMPARE, DEPTH_FORMAT, GBUFFER_ALBEDO_FORMAT, GBUFFER_NORMAL_FORMAT, SHADOW_FORMAT,
 };
 
-/// Built in copy of `assets/shaders/impostor.wgsl`; the game replaces it on hot reload.
+/// Built in copy of `assets/shaders/impostor.wgsl`; the engine replaces it on hot reload.
 pub(crate) const IMPOSTOR_WGSL: &str = include_str!("../../../../assets/shaders/impostor.wgsl");
 /// Built in copy of `assets/shaders/impostor_bake.wgsl`; the bake runs once per model set, so it
 /// has no hot reload.

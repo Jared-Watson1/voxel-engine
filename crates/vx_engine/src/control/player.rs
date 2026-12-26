@@ -69,7 +69,7 @@ impl PlayerMode {
     }
 }
 
-/// The character in walk mode. In walk mode `MoveInput::up` is the jump and `MoveInput::down`
+/// The character in walk mode. In walk mode `MoveInput::up` is the jump and `MoveInput::boost`
 /// the sprint.
 #[derive(Debug, Clone)]
 pub struct Player {

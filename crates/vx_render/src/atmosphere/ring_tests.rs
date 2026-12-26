@@ -51,7 +51,7 @@ impl Image {
 }
 
 /// The view of a ring scene: a planet of `radius_m` from `altitude_m` above its north pole,
-/// looking straight down with the game's 60 degree vertical field of view, the sun 78 degrees
+/// looking straight down with the engine's 60 degree vertical field of view, the sun 78 degrees
 /// above the point below the camera so the whole visible disc is lit.
 pub(crate) fn straight_down(radius_m: f32, altitude_m: f32, w: u32, h: u32) -> FrameInput<'static> {
     frame_input(

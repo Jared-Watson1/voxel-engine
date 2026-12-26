@@ -49,7 +49,7 @@ use crate::{
     PoolError, SHADOW_FORMAT,
 };
 
-/// Built in copy of `assets/shaders/vegetation.wgsl`; the game replaces it on hot reload.
+/// Built in copy of `assets/shaders/vegetation.wgsl`; the engine replaces it on hot reload.
 pub(crate) const VEGETATION_WGSL: &str = include_str!("../../../assets/shaders/vegetation.wgsl");
 /// Built in copy of `assets/shaders/vegetation_cull.wgsl`.
 pub(crate) const VEGETATION_CULL_WGSL: &str =
@@ -104,7 +104,7 @@ pub struct VegetationLod {
     pub indices: Vec<u32>,
 }
 
-/// A model as the renderer draws it (built by `vx_worldgen::flora` and converted by the game).
+/// A model as the renderer draws it (built by `vx_worldgen::flora` and converted by the engine).
 #[derive(Debug, Clone, PartialEq)]
 pub struct VegetationModel {
     /// Full detail first, each next at twice the voxel; at least one.

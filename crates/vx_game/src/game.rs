@@ -9,7 +9,7 @@ use vx_core::WorldPos;
 use vx_engine::{
     BRUSH_RADIUS_MAX_VOXELS, BRUSH_RADIUS_MIN_VOXELS, BRUSH_REACH_CHUNKS, BenchLine, Ctx, Game,
     Handled, InputEvent, PlanetScene, PlayerMode, Shell, Sky, apply_brush_along_view, clock_text,
-    distance_text, geometry as nav,
+    distance_text, geometry,
 };
 use vx_voxel::{BrushOp, DISTANCE_UNITS_PER_VOXEL, Material};
 use winit::event::MouseButton;
@@ -308,10 +308,10 @@ impl VoxelGame {
             .enumerate()
             .map(|(i, p)| HudWaypoint {
                 name: p.name.clone(),
-                marker: nav::project(view_proj, camera_m, p.position.m, w, h),
-                bearing_deg: nav::bearing_deg(from, p.position.m),
+                marker: geometry::project(view_proj, camera_m, p.position.m, w, h),
+                bearing_deg: geometry::bearing_deg(from, p.position.m),
                 distance_m: match player.mode {
-                    PlayerMode::Walk => nav::surface_distance_m(from, p.position.m, radius_m),
+                    PlayerMode::Walk => geometry::surface_distance_m(from, p.position.m, radius_m),
                     PlayerMode::Fly => (p.position.m - from).length(),
                 },
                 active: self.waypoints.active() == Some(i),
@@ -322,7 +322,7 @@ impl VoxelGame {
         HudData {
             mode: player.mode.name(),
             grounded: player.grounded,
-            heading_deg: nav::heading_deg(camera_m, camera.forward()),
+            heading_deg: geometry::heading_deg(camera_m, camera.forward()),
             speed_m_s: camera.speed_m_s,
             speed_scale: camera.speed_scale,
             altitude_m: scene.map_or(0.0, |w| {
@@ -373,7 +373,7 @@ impl VoxelGame {
         let camera_m = ctx.view.camera.position.m;
         let view_proj = ctx.view.camera.view_proj();
         let distance = |p: DVec3| match ctx.view.player.mode {
-            PlayerMode::Walk => nav::surface_distance_m(from, p, radius_m),
+            PlayerMode::Walk => geometry::surface_distance_m(from, p, radius_m),
             PlayerMode::Fly => (p - from).length(),
         };
         let mut markers = Vec::new();
@@ -383,8 +383,8 @@ impl VoxelGame {
             if seen == Seen::Sighted {
                 markers.push(HudLandmark {
                     name: e.name.clone(),
-                    marker: nav::project(view_proj, camera_m, top, w, h),
-                    bearing_deg: nav::bearing_deg(from, top),
+                    marker: geometry::project(view_proj, camera_m, top, w, h),
+                    bearing_deg: geometry::bearing_deg(from, top),
                     distance_m: distance(top),
                 });
             }
