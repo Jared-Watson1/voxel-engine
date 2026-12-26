@@ -13,14 +13,14 @@ use super::Running;
 use super::startup::{
     Startup, direction_at, parse_config, parse_system, rock_palette, spawn_startup,
 };
-use vx_engine::args::EngineArgs;
-use vx_engine::control::camera::FlyCamera;
-use vx_engine::control::geometry::tangent_axes;
-use vx_engine::game::Game;
-use vx_engine::harness::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop};
-use vx_engine::scene::resolution::DynamicResolution;
-use vx_engine::scene::sky::Sky;
-use vx_engine::scene::{PlanetScene, SceneParts};
+use crate::args::EngineArgs;
+use crate::control::camera::FlyCamera;
+use crate::control::geometry::tangent_axes;
+use crate::game::Game;
+use crate::harness::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop};
+use crate::scene::resolution::DynamicResolution;
+use crate::scene::sky::Sky;
+use crate::scene::{PlanetScene, SceneParts};
 
 /// Local solar time at the start when none is given (a low morning sun).
 const START_TIME_OF_DAY: f64 = 0.3;
@@ -258,7 +258,7 @@ impl Running {
             scene.set_system(system);
         }
         self.renderer
-            .set_vegetation_params(&vx_engine::scene::vegetation::params(
+            .set_vegetation_params(&crate::scene::vegetation::params(
                 &config,
                 &if args.no_impostors {
                     vx_core::LightingParams {

@@ -15,12 +15,12 @@ use vx_worldgen::{
     RockColumn, material_roughness, material_textures,
 };
 
-use vx_engine::args::EngineArgs;
-use vx_engine::harness::river_walk::RiverWalk;
-use vx_engine::scene::RiverWater;
-use vx_engine::scene::rivers::RIVER_TILE_CELLS;
-use vx_engine::scene::sky::star_records;
-use vx_engine::scene::water_looks::WaterLooks;
+use crate::args::EngineArgs;
+use crate::harness::river_walk::RiverWalk;
+use crate::scene::RiverWater;
+use crate::scene::rivers::RIVER_TILE_CELLS;
+use crate::scene::sky::star_records;
+use crate::scene::water_looks::WaterLooks;
 
 /// Edge length of the generated material textures in texels.
 const MATERIAL_TEXTURE_SIZE: u32 = 512;
@@ -220,7 +220,7 @@ pub(super) fn spawn_startup(
                     Arc::clone(&atlas),
                 ));
                 stages.mark("sampler");
-                let water_map = vx_engine::scene::water_looks::water_level_map(&atlas);
+                let water_map = crate::scene::water_looks::water_level_map(&atlas);
                 stages.mark("water map");
                 let mut spawn_dir = spawn_direction(&args, system.start, &sampler);
                 let mut river_walk = None;
@@ -243,7 +243,7 @@ pub(super) fn spawn_startup(
                     vx_worldgen::Flora::new(config.seed, &params.flora)
                         .with_draw_radius(config.lod_radius_chunks, config.voxel_size_m),
                 );
-                let vegetation_models = vx_engine::scene::vegetation::prepare_models(&flora)?;
+                let vegetation_models = crate::scene::vegetation::prepare_models(&flora)?;
                 stages.mark("flora");
                 let discovery = Arc::new(vx_worldgen::Discovery::new(&atlas, &params, config.seed));
                 stages.mark("discovery");
@@ -301,7 +301,7 @@ pub(super) fn spawn_startup(
                     let _ = tiles_tx.send((Arc::new(corridors), Arc::new(looks)));
                     if let Some((layer_means, cache_dir, map_tx)) = map_job {
                         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-                        let map = vx_engine::scene::surface_map::load_or_bake(
+                        let map = crate::scene::surface_map::load_or_bake(
                             &sampler,
                             layer_means,
                             cache_dir.as_deref(),

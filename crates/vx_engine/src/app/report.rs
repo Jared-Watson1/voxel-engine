@@ -5,19 +5,19 @@ use vx_core::{BudgetUse, Budgets, QualityPreset};
 use vx_worldgen::AtlasStage;
 
 use super::Running;
-use vx_engine::args::EngineArgs;
-use vx_engine::harness::bench_line::BenchLine;
-use vx_engine::harness::flight::Flight;
-use vx_engine::harness::report::{
+use crate::args::EngineArgs;
+use crate::harness::bench_line::BenchLine;
+use crate::harness::flight::Flight;
+use crate::harness::report::{
     BenchInputs, RiverCounts, RiverWalkCounts, WorldInputs, bench_report,
 };
-use vx_engine::harness::stats::Summary;
-use vx_engine::scene::PlanetScene;
-use vx_engine::scene::resolution::ResolutionState;
-use vx_engine::scene::rivers::RiverSet;
-use vx_engine::scene::sky::clock_text;
-use vx_engine::scene::world::{STAGE_GENERATE, STAGE_MESH};
-use vx_engine::ui::overlay::OverlayData;
+use crate::harness::stats::Summary;
+use crate::scene::PlanetScene;
+use crate::scene::resolution::ResolutionState;
+use crate::scene::rivers::RiverSet;
+use crate::scene::sky::clock_text;
+use crate::scene::world::{STAGE_GENERATE, STAGE_MESH};
+use crate::ui::overlay::OverlayData;
 
 impl Running {
     /// Names where a long frame went: the sections of this frame's CPU work, the wait for the
@@ -297,7 +297,7 @@ impl Running {
             shader_error: self.shader_error.clone(),
             world_error: self.world_error.clone(),
             last_capture: self.last_capture.clone(),
-            profiler: vx_engine::harness::profiler::status(),
+            profiler: crate::harness::profiler::status(),
         }
     }
 

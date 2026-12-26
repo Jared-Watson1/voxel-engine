@@ -7,20 +7,20 @@ use vx_core::Budgets;
 use vx_render::{EguiFrame, FrameInput, FrameStatus, PlanetView};
 
 use super::Running;
-use vx_engine::args::EngineArgs;
-use vx_engine::control::camera::{FlyCamera, MoveInput};
-use vx_engine::control::player::{self, PlayerMode, STEP_S};
-use vx_engine::game::Game;
-use vx_engine::harness::flight::Flight;
-use vx_engine::harness::peaks::BenchPeaks;
-use vx_engine::harness::stats::FrameSections;
-use vx_engine::harness::{
+use crate::args::EngineArgs;
+use crate::control::camera::{FlyCamera, MoveInput};
+use crate::control::player::{self, PlayerMode, STEP_S};
+use crate::game::Game;
+use crate::harness::flight::Flight;
+use crate::harness::peaks::BenchPeaks;
+use crate::harness::stats::FrameSections;
+use crate::harness::{
     Automation, AutomationAction, AutomationInputs, CAPTURE_TIMEOUT_S, capture, scripted,
 };
-use vx_engine::scene::PlanetScene;
-use vx_engine::scene::resolution::FrameGpuTime;
-use vx_engine::scene::sky::Sky;
-use vx_engine::ui::overlay;
+use crate::scene::PlanetScene;
+use crate::scene::resolution::FrameGpuTime;
+use crate::scene::sky::Sky;
+use crate::ui::overlay;
 
 /// At most this many GPU spikes are logged with their pass breakdown per run.
 const GPU_SPIKE_LOG_LIMIT: u32 = 24;
