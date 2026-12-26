@@ -8,7 +8,7 @@ use rapier3d_f64::na::RealField;
 
 use crate::agility::Agility;
 use crate::computer::{Flight, axis};
-use crate::fast::{Fast, LAG_S, Place};
+use crate::fast::{Fast, LAG_S, Place, air};
 use crate::lookout::{Senses, View, level};
 use crate::plan::Plan;
 use crate::{Controls, Course, CourseEnd, FlightMode, Globe, Phase, Progress};
@@ -51,7 +51,7 @@ const PART_SHARE: f64 = 0.5;
 /// The last of any way is flown at this speed per metre left.
 const NEAR_PER_S: f64 = 0.5;
 /// Acceleration of the climb to the height of a way round the planet, and the steepest climb.
-const TO_WAY_M_S2: f64 = 15.0;
+const TO_WAY_M_S2: f64 = 7.0;
 const STEEPEST: f64 = 0.7;
 /// Turn rate of a ship that turns round, and the share of the time for half a turn in which it
 /// does not brake.
@@ -61,6 +61,8 @@ const LOST_IN_TURN: f64 = 0.7;
 const TURNED_RAD: f64 = 0.35;
 /// A ship slower than this brakes without a word about it.
 const SLOW_M_S: f64 = 30.0;
+/// Least level part of a direction that a ship turns its bow to.
+const LEAST_WAY: f64 = 0.2;
 
 /// Where the last stretch to a pose begins.
 const APPROACH_M: f64 = 12.0;
@@ -177,6 +179,12 @@ fn braking(left_m: f64, speed: f64, per_s: f64) -> f64 {
     } else {
         per_s * speed
     }
+}
+
+/// Grows like `x` at first and comes to `most` without a corner, which a fast ship could not fly.
+fn rounded(x: f64, most: f64) -> f64 {
+    let share = (0.5 * x / most).min(1.0);
+    most * share * (2.0 - share)
 }
 
 /// The angle between two unit vectors.
@@ -304,7 +312,9 @@ impl Guide {
             }
             Course::Land { at_m, ahead } => {
                 let up = stands_at(senses, at_m, ahead).normalize_or(DVec3::Y);
-                level(centre, up).length() < AT_PLACE_M
+                // The far side of the planet lies on the same line.
+                centre.dot(up) > 0.0
+                    && level(centre, up).length() < AT_PLACE_M
                     && level(speed, up).length() < 3.0
                     && centre.length() < open_radius_m(globe) + COLUMN_M
             }
@@ -328,13 +338,25 @@ impl Guide {
             Course::Land { at_m, ahead } => {
                 let up = stands_at(senses, at_m, ahead).normalize_or(DVec3::Y);
                 let away = angle(from.normalize_or(up), up) * globe.radius_m;
-                up * (open_radius_m(globe) + STEEPER * away.min(STEEPER_FROM_M))
+                up * (open_radius_m(globe) + rounded(STEEPER * away, STEEPER * STEEPER_FROM_M))
             }
         }
     }
 
     /// The way to the goal from a place, for a ship at `speed`.
     fn route(&self, senses: &Senses, globe: &Globe, from: DVec3, speed: f64) -> Route {
+        self.route_round(senses, globe, from, speed, None)
+    }
+
+    /// The same round the planet at a height that is held, if one is given.
+    fn route_round(
+        &self,
+        senses: &Senses,
+        globe: &Globe,
+        from: DVec3,
+        speed: f64,
+        held_m: Option<f64>,
+    ) -> Route {
         let to = self.aim(senses, globe, from);
         let (r, to_r) = (from.length(), to.length());
         let up = from / r;
@@ -342,8 +364,8 @@ impl Guide {
         let length = line.length();
         let dir = line.normalize_or(up);
         let away = angle(up, to / to_r);
-        let round =
-            (open_radius_m(globe) + (HIGHER_PER_M * away * globe.radius_m).min(HIGHER_M)).min(to_r);
+        let higher_m = rounded(HIGHER_PER_M * away * globe.radius_m, HIGHER_M);
+        let round = held_m.unwrap_or((open_radius_m(globe) + higher_m).min(to_r));
         // Where the straight line comes nearest to the planet.
         let nearest = -from.dot(dir);
         let is_open = nearest <= 0.0
@@ -474,17 +496,25 @@ impl Guide {
         let speed = velocity.length();
         let route = self.route(senses, globe, centre, speed);
         let dir = route.dir;
-        if let Some(way) = level(dir, up).try_normalize() {
-            self.way = way;
+        // Straight up or down there is no way over the ground to face.
+        let way = level(dir, up);
+        if way.length() > LEAST_WAY {
+            self.way = way.normalize();
         }
         let accel = place.accel(-dir).min(place.accel(dir));
         let brakes = BRAKE_SHARE * accel;
         let pace = velocity.dot(dir);
         let gravity = senses.around.gravity_m_s2(centre, velocity);
+        if self.phase == Phase::Brake && pace < -SLOW_M_S {
+            // Gone past, or pushed away: once more.
+            self.phase = Phase::Go;
+        }
 
         // How the direction changes a little further on.
         let step_m = (0.25 * speed).max(50.0).min(0.5 * route.left_m.max(1.0));
-        let next = self.route(senses, globe, centre + dir * step_m, speed).dir;
+        let held_m = route.bend.map(|(_, round)| round);
+        let next = centre + dir * step_m;
+        let next = self.route_round(senses, globe, next, speed, held_m).dir;
         let bend = (next - dir) / step_m;
         let bends = |per_m: f64, falls: f64| {
             ((BEND_SHARE * accel + falls.max(0.0)) / per_m.max(1.0e-9)).sqrt()
@@ -499,7 +529,8 @@ impl Guide {
         // sink in time for the lower limits.
         let lands = matches!(self.course, Course::Land { .. });
         let sinks = -dir.dot(up);
-        let ground_m = level(self.aim(senses, globe, centre) - centre, up).length();
+        let goal = self.aim(senses, globe, centre).normalize_or(up);
+        let ground_m = angle(up, goal) * place.radius_m;
         let (level_share, level_m) = (level(dir, up).length().max(1.0e-6), ground_m);
         let level_accel = PART_SHARE * accel;
         let falling = |turn_s: f64, lag_s: f64| {
@@ -542,7 +573,7 @@ impl Guide {
             if left_m < 0.6 * brakes / (NEAR_PER_S * NEAR_PER_S) && pace < near {
                 ahead = ahead.min(SPEED_GAIN * (near - pace) - NEAR_PER_S * pace);
             } else if is_braking {
-                ahead = ahead.min(-braking(left_m, pace, NEAR_PER_S));
+                ahead = ahead.min(-braking(left_m, pace.max(0.0), NEAR_PER_S));
             }
             if left_m < APPROACH_M && speed < APPROACH_M_S {
                 self.phase = Phase::Approach;
@@ -799,12 +830,14 @@ fn come_down(place: &Place, at_m: DVec3, ahead: DVec3) -> Order {
     }
 }
 
-/// Takes from a wish to sink what would stand the ship on its nose low over the ground.
+/// Takes from a wish to sink what would stand the ship on its nose low over the ground: some of the
+/// weight is always left to the engines, whatever the air holds.
 fn stays_upright(place: &Place, wished: DVec3) -> DVec3 {
     if place.height_m > UPRIGHT_BELOW_M {
         return wished;
     }
     let sink = wished.dot(place.up);
-    let least = -FALLING_SHARE * place.weight().max(0.0);
+    let held = air(place.senses).0.dot(place.up).max(0.0);
+    let least = held - FALLING_SHARE * place.weight().max(0.0);
     wished + place.up * (sink.max(least) - sink)
 }

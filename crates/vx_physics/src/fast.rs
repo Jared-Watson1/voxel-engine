@@ -90,8 +90,9 @@ const LEAST_AIM_M_S2: f64 = 0.3;
 /// For more it turns about the radial, and turns back when it would need the lesser ones.
 const LEAN_RAD: [f64; 2] = [0.75, 0.6];
 const PITCH_RAD: [f64; 2] = [0.35, 0.2];
-/// Share of the thrust along the ground from which that has a direction to turn to.
-const LEVEL_SHARE: f64 = 0.17;
+/// Share of the thrust along the ground from which that has a direction to turn to, for a push up
+/// and for one down: a ship on its head would roll round and round after a small one.
+const LEVEL_SHARE: [f64; 2] = [0.17, 0.5];
 /// Shares of the thrust that the air on its side would take: a ship whose engines swing pitches
 /// less from the first on, and from the second on stays level but for this, with its bow on the
 /// way.
@@ -1035,7 +1036,7 @@ impl Fast {
             // as far as they do head on.
             held_level = true;
             face
-        } else if along.length() > LEVEL_SHARE {
+        } else if along.length() > LEVEL_SHARE[usize::from(aim.dot(up) < 0.0)] {
             along.normalize()
         } else {
             level(self.bow, up).try_normalize().unwrap_or(face)
