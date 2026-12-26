@@ -45,7 +45,7 @@ impl Ships {
             self.draws.extend(draws);
         }
         self.spend(begin);
-        self.main_ms = std::mem::take(&mut self.spent_ms);
+        self.last_frame = std::mem::take(&mut self.spent);
         &self.draws
     }
 

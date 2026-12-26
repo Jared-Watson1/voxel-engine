@@ -63,6 +63,9 @@ pub struct ShipPeaks {
     /// Main thread time of the ships per frame, against `Budgets::SHIP_MAIN_MS`.
     pub main_ms_sum: f64,
     pub main_ms_max: f64,
+    /// The greatest shares of a frame of the physics and of the ground under the ships.
+    pub step_ms_max: f64,
+    pub ground_ms_max: f64,
     /// GPU passes, over [`BenchPeaks::gpu_samples`].
     pub shadow_ms_sum: f64,
     pub light_ms_sum: f64,

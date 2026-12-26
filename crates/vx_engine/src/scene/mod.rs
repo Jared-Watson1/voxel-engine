@@ -312,7 +312,18 @@ pub(crate) mod tests {
         };
         params.atlas.cells_per_face = 64;
         let config = WorldConfig::default();
-        let atlas = Arc::new(PlanetAtlas::placeholder(config.seed, &params));
+        let atlas = PlanetAtlas::placeholder(config.seed, &params);
+        scene_of(config, params, atlas, 1)
+    }
+
+    /// The scene of a planet with nothing resident.
+    pub(crate) fn scene_of(
+        config: WorldConfig,
+        params: PlanetParams,
+        atlas: PlanetAtlas,
+        workers: usize,
+    ) -> PlanetScene {
+        let atlas = Arc::new(atlas);
         let discovery = Arc::new(Discovery::new(&atlas, &params, config.seed));
         let sampler = PlanetSampler::new(config.seed, &params, config.voxel_size_m, atlas);
         let parts = SceneParts {
@@ -321,7 +332,7 @@ pub(crate) mod tests {
             flora: Arc::new(Flora::new(config.seed, &params.flora)),
             discovery,
             sky: Sky::new(SystemConfig::default()),
-            jobs: JobSystem::new(1, &world::STAGE_NAMES),
+            jobs: JobSystem::new(workers, &world::STAGE_NAMES),
             rivers: channel().1,
             surface_map: None,
             weather: None,

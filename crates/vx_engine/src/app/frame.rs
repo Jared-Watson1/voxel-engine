@@ -244,10 +244,12 @@ impl Running {
                 self.peaks.cpu_ms_max = self.peaks.cpu_ms_max.max(cpu_ms);
                 self.record_stream(dt_s * 1.0e3);
                 let ships = &mut self.peaks.ships;
-                let main_ms = self.ships.stats().main_ms;
+                let spent = self.ships.stats();
                 ships.frames += 1;
-                ships.main_ms_sum += main_ms;
-                ships.main_ms_max = ships.main_ms_max.max(main_ms);
+                ships.main_ms_sum += spent.main_ms;
+                ships.main_ms_max = ships.main_ms_max.max(spent.main_ms);
+                ships.step_ms_max = ships.step_ms_max.max(spent.step_ms);
+                ships.ground_ms_max = ships.ground_ms_max.max(spent.ground_ms);
                 if dt_s * 1.0e3 > LONG_FRAME_MS {
                     self.peaks.long_frames += 1;
                     self.peaks.long_frame_cpu_ms_sum += cpu_ms;

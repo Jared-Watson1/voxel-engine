@@ -20,6 +20,7 @@ mod mesh;
 pub mod model;
 mod range;
 pub mod room;
+mod scout;
 mod sheet;
 pub mod site;
 #[cfg(test)]

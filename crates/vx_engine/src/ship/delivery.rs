@@ -89,7 +89,7 @@ impl Ships {
             }
             ship.follow_files(jobs, dt_s);
         }
-        self.spent_ms += begin.elapsed().as_secs_f64() * 1.0e3;
+        self.spend(begin);
     }
 }
 
@@ -115,6 +115,7 @@ impl Ship {
             Ok(ready) => *ready,
             Err(e) => return self.fail(e),
         };
+        profiling::scope!("ship upload");
         let mesh = &ready.ship.mesh;
         let handle = match meshes.upload(mesh) {
             Ok(handle) => handle,
