@@ -1,12 +1,9 @@
 //! The exposure control (D41): the histogram auto exposure with the `-` and `=` keys as a bias in
-//! stops, or a fixed exposure from `--exposure`. Automated runs (benchmarks, flights, the
-//! descent, the walk test, screenshots) are fixed at [`DEFAULT_EXPOSURE_EV`] unless
-//! `--auto-exposure` is given, so their BENCH lines and screenshots stay reproducible.
+//! stops, or a fixed exposure. The caller chooses which: a fixed one keeps the BENCH lines and
+//! screenshots of automated runs reproducible.
 
 use vx_core::LightingParams;
 use vx_render::{ExposureControl, ExposureReadout};
-
-use crate::args::{Args, DEFAULT_EXPOSURE_EV};
 
 /// Furthest the keys move the bias or the fixed exposure, in stops either way of 0; the renderer
 /// accepts up to 24.
@@ -27,23 +24,16 @@ pub struct Exposure {
 }
 
 impl Exposure {
-    /// Automatic in interactive runs and with `--auto-exposure` (then `--exposure` is the
-    /// starting bias), otherwise fixed at `--exposure` or [`DEFAULT_EXPOSURE_EV`].
-    pub fn from_args(args: &Args) -> Self {
-        let auto = args.auto_exposure || (args.exposure_ev.is_none() && !args.automated());
-        let control = if auto {
-            ExposureControl::Auto {
-                bias_ev: args.exposure_ev.unwrap_or(0.0),
-            }
+    /// The automatic exposure with `ev` as its starting bias, or an exposure fixed at `ev`;
+    /// without `ev` either is at 0 stops. `bloom` false draws no bloom.
+    pub fn new(ev: Option<f32>, automatic: bool, bloom: bool) -> Self {
+        let ev = ev.unwrap_or(0.0);
+        let control = if automatic {
+            ExposureControl::Auto { bias_ev: ev }
         } else {
-            ExposureControl::Fixed {
-                ev: args.exposure_ev.unwrap_or(DEFAULT_EXPOSURE_EV),
-            }
+            ExposureControl::Fixed { ev }
         };
-        Self {
-            control,
-            bloom: !args.no_bloom,
-        }
+        Self { control, bloom }
     }
 
     pub fn control(&self) -> ExposureControl {
@@ -60,7 +50,7 @@ impl Exposure {
     }
 
     /// The lighting parameters for the renderer's post chain: the configured ones, with no bloom
-    /// under `--no-bloom`.
+    /// when it is off.
     pub fn post_params(&self, lighting: &LightingParams) -> LightingParams {
         LightingParams {
             bloom_intensity: if self.bloom {
@@ -102,12 +92,6 @@ impl Exposure {
 mod tests {
     use super::*;
 
-    fn parse(s: &str) -> Args {
-        Args::parse(s.split_whitespace().map(String::from))
-            .unwrap()
-            .unwrap()
-    }
-
     fn readout(adapted_ev: f32, target_ev: f32) -> Option<ExposureReadout> {
         Some(ExposureReadout {
             applied_ev: adapted_ev,
@@ -118,46 +102,13 @@ mod tests {
     }
 
     #[test]
-    fn interactive_runs_adapt_and_automated_runs_stay_fixed() {
-        assert_eq!(
-            Exposure::from_args(&parse("")).control(),
-            ExposureControl::Auto { bias_ev: 0.0 }
-        );
-        assert_eq!(
-            Exposure::from_args(&parse("--exposure 1.5")).control(),
-            ExposureControl::Fixed { ev: 1.5 }
-        );
-        for automated in [
-            "--bench-seconds 5",
-            "--flight-km 2",
-            "--descent",
-            "--walk-test",
-            "--screenshot a.png",
-        ] {
-            assert_eq!(
-                Exposure::from_args(&parse(automated)).control(),
-                ExposureControl::Fixed {
-                    ev: DEFAULT_EXPOSURE_EV
-                },
-                "{automated}"
-            );
-            let auto = format!("{automated} --auto-exposure --exposure -0.5");
-            assert_eq!(
-                Exposure::from_args(&parse(&auto)).control(),
-                ExposureControl::Auto { bias_ev: -0.5 },
-                "{auto}"
-            );
-        }
-    }
-
-    #[test]
     fn the_keys_move_the_bias_or_the_fixed_exposure() {
-        let mut auto = Exposure::from_args(&parse(""));
+        let mut auto = Exposure::new(None, true, true);
         auto.step(0.5);
         auto.step(0.5);
         auto.step(-0.5);
         assert_eq!(auto.control(), ExposureControl::Auto { bias_ev: 0.5 });
-        let mut fixed = Exposure::from_args(&parse("--exposure 2"));
+        let mut fixed = Exposure::new(Some(2.0), false, true);
         fixed.step(-0.5);
         assert_eq!(fixed.control(), ExposureControl::Fixed { ev: 1.5 });
         for _ in 0..100 {
@@ -168,9 +119,9 @@ mod tests {
 
     #[test]
     fn captures_wait_for_an_automatic_exposure_to_settle() {
-        let fixed = Exposure::from_args(&parse("--screenshot a.png"));
+        let fixed = Exposure::new(Some(0.5), false, true);
         assert!(fixed.settled(None));
-        let auto = Exposure::from_args(&parse("--screenshot a.png --auto-exposure"));
+        let auto = Exposure::new(None, true, true);
         assert!(!auto.settled(None));
         assert!(!auto.settled(readout(2.0, 4.0)));
         assert!(auto.settled(readout(3.96, 4.0)));
@@ -181,9 +132,9 @@ mod tests {
     #[test]
     fn no_bloom_keeps_the_exposure_fields() {
         let lighting = LightingParams::default();
-        let with = Exposure::from_args(&parse("")).post_params(&lighting);
+        let with = Exposure::new(None, true, true).post_params(&lighting);
         assert_eq!(with, lighting);
-        let without = Exposure::from_args(&parse("--no-bloom")).post_params(&lighting);
+        let without = Exposure::new(None, true, false).post_params(&lighting);
         assert_eq!(without.bloom_intensity, 0.0);
         assert_eq!(without.exposure_range_ev, lighting.exposure_range_ev);
         assert_eq!(without.adaptation_s, lighting.adaptation_s);

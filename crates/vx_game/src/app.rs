@@ -571,7 +571,7 @@ impl Running {
             rivers: RiverSet::default(),
             world: None,
             sky: None,
-            exposure: Exposure::from_args(args),
+            exposure: args.exposure(),
             air: LocalAir::new(args.weather),
             start_time_of_day: args.time_of_day,
             start_altitude_km: args.altitude_km,

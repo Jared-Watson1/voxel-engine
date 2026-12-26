@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use anyhow::{Context, bail};
 use vx_core::{AdapterKind, QualityPreset, Weather};
 
+use crate::exposure::Exposure;
+
 /// Command line options. Every scale value still comes from the config files; the overrides
 /// below replace single fields for one run and are validated against the same ranges.
 #[derive(Debug, Clone)]
@@ -124,7 +126,7 @@ pub struct Args {
 
 /// Fixed exposure of automated runs in stops: half a stop over the physical sun keeps the bright
 /// skies and greens of the art direction.
-pub const DEFAULT_EXPOSURE_EV: f32 = 0.5;
+const DEFAULT_EXPOSURE_EV: f32 = 0.5;
 
 /// Length of a `--walk-test` measurement when `--bench-seconds` is not given.
 const WALK_TEST_SECONDS: f64 = 20.0;
@@ -250,6 +252,17 @@ impl Args {
                 "the automatic choice for the adapter",
             )
         }
+    }
+
+    /// Automatic in interactive runs and with `--auto-exposure` (then `--exposure` is the
+    /// starting bias), otherwise fixed at `--exposure` or [`DEFAULT_EXPOSURE_EV`]; no bloom under
+    /// `--no-bloom`.
+    pub fn exposure(&self) -> Exposure {
+        let automatic = self.auto_exposure || (self.exposure_ev.is_none() && !self.automated());
+        let ev = self
+            .exposure_ev
+            .or((!automatic).then_some(DEFAULT_EXPOSURE_EV));
+        Exposure::new(ev, automatic, !self.no_bloom)
     }
 
     pub fn parse(mut it: impl Iterator<Item = String>) -> anyhow::Result<Option<Self>> {
@@ -419,6 +432,8 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vx_core::LightingParams;
+    use vx_render::ExposureControl;
 
     fn parse(s: &str) -> anyhow::Result<Option<Args>> {
         Args::parse(s.split_whitespace().map(String::from))
@@ -582,5 +597,47 @@ mod tests {
         let river = parse("--river-walk").unwrap().unwrap();
         assert!(river.automated() && river.walk_test && river.river_walk);
         assert_eq!(river.bench_seconds, Some(RIVER_WALK_SECONDS));
+    }
+
+    #[test]
+    fn interactive_runs_adapt_and_automated_runs_stay_fixed() {
+        let control = |s: &str| parse(s).unwrap().unwrap().exposure().control();
+        assert_eq!(control(""), ExposureControl::Auto { bias_ev: 0.0 });
+        assert_eq!(
+            control("--exposure 1.5"),
+            ExposureControl::Fixed { ev: 1.5 }
+        );
+        for automated in [
+            "--bench-seconds 5",
+            "--flight-km 2",
+            "--descent",
+            "--walk-test",
+            "--screenshot a.png",
+        ] {
+            assert_eq!(
+                control(automated),
+                ExposureControl::Fixed {
+                    ev: DEFAULT_EXPOSURE_EV
+                },
+                "{automated}"
+            );
+            let auto = format!("{automated} --auto-exposure --exposure -0.5");
+            assert_eq!(
+                control(&auto),
+                ExposureControl::Auto { bias_ev: -0.5 },
+                "{auto}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_bloom_reaches_the_exposure() {
+        let lighting = LightingParams::default();
+        let bloom = |s: &str| {
+            let exposure = parse(s).unwrap().unwrap().exposure();
+            exposure.post_params(&lighting).bloom_intensity
+        };
+        assert_eq!(bloom(""), lighting.bloom_intensity);
+        assert_eq!(bloom("--no-bloom"), 0.0);
     }
 }
