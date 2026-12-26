@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
-use glam::DVec3;
+use glam::{DQuat, DVec3};
 use vx_engine::ship::build::{BuiltShip, build};
 use vx_engine::ship::check::inspect;
-use vx_engine::ship::model::{Drive, Motion, ShipModel, SpotKind};
+use vx_engine::ship::model::{Drive, Motion, PartGrid, Piece, ShipModel, SpotKind};
 use vx_engine::ship::physics::ShipBox;
 
 use super::cockpit_shell::{SCREENS, SHEET};
@@ -163,9 +163,25 @@ fn the_laden_ship_floats_with_its_sill_20_cm_over_the_water() {
     assert!(sill - water_m > 0.2, "sill {sill}, water {water_m}");
 }
 
-/// Whether the middle of a hull voxel is taken: by the hull and what stands in it, by a piece at
-/// rest, by the ground, by the ramp, or by the leaf of a shut door.
-fn taken(ship: &ShipModel, built: &BuiltShip, shut: bool, cell: [i32; 3]) -> bool {
+#[derive(Clone, Copy)]
+struct Pose {
+    shut: bool,
+    /// 0 drawn in, 1 let out.
+    turret: f64,
+}
+
+/// How far the turret's drive has moved a piece.
+fn turret_way(piece: &Piece, share: f64) -> DVec3 {
+    let ways = piece.motions.iter().map(|m| match *m {
+        (Drive::Game(drive::TURRET), Motion::Slide { by_m }) => by_m * share,
+        _ => DVec3::ZERO,
+    });
+    ways.sum()
+}
+
+/// Whether the middle of a hull voxel is taken: by the hull and what stands in it, by a piece, by
+/// the ground, by the ramp, or by the leaf of a shut door.
+fn taken(ship: &ShipModel, built: &BuiltShip, pose: Pose, cell: [i32; 3]) -> bool {
     let p = DVec3::from_array(cell.map(|c| (f64::from(c) + 0.5) * VOX_M));
     let door = &ship.doors[0];
     let ramp = door.ramp.unwrap();
@@ -178,14 +194,16 @@ fn taken(ship: &ShipModel, built: &BuiltShip, shut: bool, cell: [i32; 3]) -> boo
     p.y < ramp.foot_m.y
         || on_ramp
         || built.field.distance_m(p) < 0.0
-        || ship.pieces.iter().flat_map(|p| &p.blocks).any(holds)
-        || (shut && holds(&door.way))
+        || ship.pieces.iter().any(|piece| {
+            let moved = p - turret_way(piece, pose.turret);
+            piece.blocks.iter().any(|b| b.holds(moved))
+        })
+        || (pose.shut && holds(&door.way))
 }
 
-/// Where a body of 0.875 by 1.75 m gets to from the foot of the ramp with steps of 0.25 m, as the
+/// Where a body `wide` voxels wide and 1.75 m tall gets to from the foot of the ramp with steps of 0.25 m, as the
 /// low corner of the body in hull voxels (fit.js of the mockups).
-fn walk(ship: &ShipModel, built: &BuiltShip, shut: bool) -> HashSet<[i32; 3]> {
-    const WIDE: i32 = 7;
+fn walk(ship: &ShipModel, built: &BuiltShip, pose: Pose, wide: i32) -> HashSet<[i32; 3]> {
     const TALL: i32 = 14;
     let (low, high) = ([-24, -5, -6], [58, 40, 126]);
     let size = [0, 1, 2].map(|k| high[k] - low[k]);
@@ -197,11 +215,11 @@ fn walk(ship: &ShipModel, built: &BuiltShip, shut: bool) -> HashSet<[i32; 3]> {
     let mut full = Vec::new();
     for z in low[2]..high[2] {
         for y in low[1]..high[1] {
-            full.extend((low[0]..high[0]).map(|x| taken(ship, built, shut, [x, y, z])));
+            full.extend((low[0]..high[0]).map(|x| taken(ship, built, pose, [x, y, z])));
         }
     }
     let full = |x, y, z| index([x, y, z]).is_none_or(|i| full[i]);
-    let square = |x, z| (0..WIDE * WIDE).map(move |i| (x + i % WIDE, z + i / WIDE));
+    let square = |x, z| (0..wide * wide).map(move |i| (x + i % wide, z + i / wide));
     let stands = |[x, y, z]: [i32; 3]| {
         square(x, z).all(|(x, z)| (y..y + TALL).all(|y| !full(x, y, z)))
             && square(x, z).any(|(x, z)| full(x, y - 1, z))
@@ -226,28 +244,175 @@ fn walk(ship: &ShipModel, built: &BuiltShip, shut: bool) -> HashSet<[i32; 3]> {
 fn a_body_walks_from_the_ramp_to_every_room_and_to_the_seat() {
     let ship = hauler();
     let built = build(&ship, 4).unwrap();
-    let middle = |c: &[i32; 3]| {
-        DVec3::new(
-            f64::from(c[0]) + 3.5,
-            f64::from(c[1]) + 0.5,
-            f64::from(c[2]) + 3.5,
-        ) * VOX_M
-    };
-    let inside = |c: &[i32; 3]| built.field.room_at(middle(c));
+    // 0.875 m for the body, and a way of 1 m past the ball or over it.
+    for (turret, wide) in [(0.0, 7), (1.0, 7), (1.0, 8)] {
+        let middle = |c: &[i32; 3]| {
+            let half = 0.5 * f64::from(wide);
+            let [x, y, z] = c.map(f64::from);
+            DVec3::new(x + half, y + 0.5, z + half) * VOX_M
+        };
+        let inside = |c: &[i32; 3]| built.field.room_at(middle(c));
+        let pose = |shut| Pose { shut, turret };
 
-    let been = walk(&ship, &built, false);
-    for (i, room) in ship.rooms.iter().enumerate() {
-        let places = been.iter().filter(|c| inside(c) == Some(i as u8)).count();
-        assert!(places > 10, "{}: {places}", room.name);
+        let been = walk(&ship, &built, pose(false), wide);
+        for (i, room) in ship.rooms.iter().enumerate() {
+            let places = been.iter().filter(|c| inside(c) == Some(i as u8)).count();
+            let of = format!("{}, {wide} wide, turret {turret}", room.name);
+            assert!(places > 10, "{of}: {places}");
+        }
+        let stand = ship.seats[0].stand_m;
+        let nearest = been.iter().map(|c| (middle(c) - stand).length());
+        assert!(nearest.fold(f64::MAX, f64::min) < 0.15);
+
+        let been = walk(&ship, &built, pose(true), wide);
+        assert!(been.len() > 100, "around the ship");
+        let through = been.iter().any(|c| inside(c).is_some());
+        assert!(!through, "through the shut door");
     }
-    let stand = ship.seats[0].stand_m;
-    let nearest = been.iter().map(|c| (middle(c) - stand).length());
-    assert!(nearest.fold(f64::MAX, f64::min) < 0.15);
+}
 
-    let been = walk(&ship, &built, true);
-    assert!(been.len() > 100, "around the ship");
-    assert!(
-        been.iter().all(|c| inside(c).is_none()),
-        "through the shut door"
-    );
+/// Corners of all filled voxels of a piece's parts, as drawn.
+fn corners(ship: &ShipModel, piece: usize) -> Vec<DVec3> {
+    let parts = ship.parts.iter().filter(|p| usize::from(p.piece) == piece);
+    parts
+        .flat_map(|p| grid_corners(&p.grid, p.at_m, p.voxel_m))
+        .collect()
+}
+
+fn grid_corners(grid: &PartGrid, at_m: DVec3, voxel_m: f64) -> Vec<DVec3> {
+    let [w, h] = [grid.size.x as usize, grid.size.y as usize];
+    let filled = grid.cells.iter().enumerate().filter(|c| *c.1 != 0);
+    let low =
+        filled.map(|(i, _)| DVec3::new((i % w) as f64, (i / w % h) as f64, (i / (w * h)) as f64));
+    low.flat_map(|c| {
+        let of = |k: u32, bit: u32| f64::from(k >> bit & 1);
+        (0..8).map(move |k| at_m + (c + DVec3::new(of(k, 0), of(k, 1), of(k, 2))) * voxel_m)
+    })
+    .collect()
+}
+
+#[test]
+fn the_boxes_of_the_physics_hold_the_engines_whichever_way_they_point() {
+    let ship = hauler();
+    let hull = &ship.physics.hull;
+    for (i, engine) in ship
+        .physics
+        .thrusters
+        .iter()
+        .enumerate()
+        .filter(|t| t.1.main)
+    {
+        let turns = |p: &Piece| p.motions.iter().any(|m| m.0 == Drive::Swing(i));
+        let piece = ship.pieces.iter().position(turns).unwrap();
+        let drawn = corners(&ship, piece);
+        assert!(drawn.len() > 1000);
+        // The drawing has the engines level, which is -90 degrees.
+        for swing_deg in [-90.0f64, -60.0, -30.0, 0.0, 15.0, 30.0] {
+            let turn = DQuat::from_rotation_x((swing_deg + 90.0).to_radians());
+            for p in &drawn {
+                let p = engine.position_m + turn * (*p - engine.position_m);
+                let held = hull.iter().any(|b| b.distance_m(p) < 1e-6);
+                assert!(held, "engine {i} at {swing_deg}: {}", p / VOX_M);
+            }
+        }
+    }
+}
+
+/// With its legs in and the ball drawn in, what the ship lies on is in the boxes.
+#[test]
+fn the_boxes_of_the_physics_hold_the_body_and_the_stowed_legs() {
+    let ship = hauler();
+    let mut body = grid_corners(&ship.hull.grid, ship.hull.at_m, ship.hull.voxel_m);
+    body.extend(corners(&ship, 0));
+    for (i, piece) in ship.pieces.iter().enumerate() {
+        let stowed = piece.motions.iter().find_map(|m| match *m {
+            (Drive::LegStowed(_), Motion::Slide { by_m }) => Some(by_m),
+            _ => None,
+        });
+        if let Some(by_m) = stowed {
+            body.extend(corners(&ship, i).iter().map(|p| *p + by_m));
+        } else if piece.name == "turret" {
+            body.extend(corners(&ship, i));
+        }
+    }
+    // The mast and the lamps on the roof stick out.
+    for p in body.iter().filter(|p| p.y < 39.0 * VOX_M) {
+        let held = ship.physics.hull.iter().any(|b| b.distance_m(*p) < 1e-6);
+        assert!(held, "{}", *p / VOX_M);
+    }
+}
+
+#[test]
+fn an_engine_turns_as_far_as_its_thruster_and_starts_at_its_least() {
+    let ship = hauler();
+    let mut turned = 0;
+    for (d, motion) in ship.pieces.iter().flat_map(|p| &p.motions) {
+        let (
+            Drive::Swing(i),
+            Motion::Turn {
+                axis,
+                from_rad,
+                to_rad,
+                ..
+            },
+        ) = (*d, *motion)
+        else {
+            continue;
+        };
+        let engine = &ship.physics.thrusters[i];
+        let swing = engine.swing.unwrap();
+        assert_eq!(axis, swing.axis);
+        // Drawn level: the least swing pushes ahead.
+        assert_eq!(from_rad, 0.0);
+        let least = DQuat::from_axis_angle(swing.axis, swing.min_rad) * engine.direction;
+        assert!(least.distance(DVec3::NEG_Z) < 1e-9, "{least}");
+        assert!((to_rad - (swing.max_rad - swing.min_rad)).abs() < 1e-9);
+        turned += 1;
+    }
+    assert_eq!(turned, 4);
+}
+
+/// Two jets at a time, by the numbers that their names in the sheet have. +X is starboard, +Y up
+/// and -Z ahead, so a turn about +X lifts the nose and one about +Y takes it to port.
+#[test]
+fn the_jets_turn_the_ship_as_their_names_say() {
+    let p = hauler().physics;
+    let pair = |a: usize, b: usize| {
+        let load = [a, b].map(|i| {
+            let t = &p.thrusters[i];
+            let force = t.direction * t.max_n;
+            (force, (t.position_m - p.centre_of_mass_m).cross(force))
+        });
+        (load[0].0 + load[1].0, load[0].1 + load[1].1)
+    };
+    for (what, a, b, axis) in [
+        ("nose to starboard, tail to port", 4, 7, DVec3::NEG_Y),
+        ("nose to port, tail to starboard", 5, 6, DVec3::Y),
+        ("nose port up, tail port down", 8, 10, DVec3::X),
+        (
+            "nose starboard down, tail starboard up",
+            9,
+            11,
+            DVec3::NEG_X,
+        ),
+        ("nose port up, nose starboard down", 8, 9, DVec3::NEG_Z),
+        ("tail port down, tail starboard up", 10, 11, DVec3::Z),
+    ] {
+        let (force, torque) = pair(a, b);
+        assert_eq!(force, DVec3::ZERO, "{what}");
+        let along = torque.dot(axis);
+        assert!(along > 50_000.0, "{what}: {torque}");
+        assert!(
+            (torque - axis * along).length() < 1e-6 * along,
+            "{what}: {torque}"
+        );
+    }
+    for (what, a, b, way) in [
+        ("to starboard", 4, 6, DVec3::X),
+        ("to port", 5, 7, DVec3::NEG_X),
+    ] {
+        let (force, torque) = pair(a, b);
+        assert_eq!(force, way * 24_000.0, "{what}");
+        assert!(torque.length() < 1e-6 * 24_000.0, "{what}: {torque}");
+    }
 }
