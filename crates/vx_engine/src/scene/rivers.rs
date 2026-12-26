@@ -19,8 +19,8 @@ use vx_render::{
 };
 use vx_worldgen::{RiverCorridors, RiverTile};
 
-use crate::water_looks::WaterLooks;
-use crate::world::STAGE_RIVERS;
+use crate::scene::water_looks::WaterLooks;
+use crate::scene::world::STAGE_RIVERS;
 
 /// Atlas cells per river tile edge: about 15 km at the defaults, 9,600 tiles of up to a 14 km
 /// radius over the planet (measured by workstream B), so the distance cull draws only the water
@@ -1286,7 +1286,7 @@ mod tests {
         let resident = inline.resident_count();
         inline.release(&mut pool);
 
-        let jobs = JobSystem::new(2, &crate::world::STAGE_NAMES);
+        let jobs = JobSystem::new(2, &crate::scene::world::STAGE_NAMES);
         let mut set = RiverSet::from_corridors(corridors, looks, jobs.clone());
         let mut pool = ModelPool::real();
         let pause = std::time::Duration::from_millis(1);

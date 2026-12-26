@@ -400,7 +400,8 @@ impl Fit {
         }
     }
 
-    /// Fits the cascades of the next frame and returns the view, as `vx_game::shadows` does.
+    /// Fits the cascades of the next frame and returns the view, as `vx_engine::scene::shadows`
+    /// does.
     pub(crate) fn next(&mut self, pose: &Pose, light: DVec3) -> Option<ShadowView> {
         let inputs = CascadeInputs {
             camera_m: pose.camera_m(),

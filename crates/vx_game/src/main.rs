@@ -4,18 +4,10 @@
 mod app;
 mod args;
 mod discovery;
-mod exposure;
 mod hud;
-mod local_air;
 mod overlay;
 mod report;
-mod rivers;
-mod shadows;
-mod sky;
-mod vegetation;
-mod water_looks;
 mod waypoints;
-mod world;
 
 use tracing_subscriber::EnvFilter;
 use winit::event_loop::{ControlFlow, EventLoop};

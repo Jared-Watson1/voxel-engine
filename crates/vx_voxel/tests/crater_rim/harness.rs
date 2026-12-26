@@ -1,6 +1,6 @@
 //! Scene builder and mesh analysis for the crater rim tests: a field per level, an edit log
-//! replayed on every chunk and slab the way `vx_game::world` does, and a triangle soup of the
-//! drawn meshes checked against the exact continuous field.
+//! replayed on every chunk and slab the way `vx_engine::scene::world` does, and a triangle soup
+//! of the drawn meshes checked against the exact continuous field.
 
 use std::collections::{BTreeMap, HashMap};
 

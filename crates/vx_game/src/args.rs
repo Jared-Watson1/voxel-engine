@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use anyhow::{Context, bail};
 use vx_core::{AdapterKind, QualityPreset, Weather};
 
-use crate::exposure::Exposure;
+use vx_engine::scene::exposure::Exposure;
 
 /// Command line options. Every scale value still comes from the config files; the overrides
 /// below replace single fields for one run and are validated against the same ranges.
@@ -49,7 +49,7 @@ pub struct Args {
     /// Simulation seconds per real second at startup.
     pub warp: Option<f64>,
     /// `--exposure`: a fixed exposure in stops, or with `--auto-exposure` the starting bias of
-    /// the automatic one (D41, `crate::exposure`).
+    /// the automatic one (D41, `vx_engine::scene::exposure`).
     pub exposure_ev: Option<f32>,
     /// Run the automatic exposure in an automated run too.
     pub auto_exposure: bool,

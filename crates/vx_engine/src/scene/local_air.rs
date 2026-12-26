@@ -6,8 +6,8 @@ use vx_core::{Air, AirSite, Weather};
 use vx_render::{AirPlace, AirView};
 use vx_worldgen::{LakeType, PlanetAtlas};
 
-use crate::sky::Sky;
-use crate::world::World;
+use crate::scene::sky::Sky;
+use crate::scene::world::World;
 
 /// Seconds between two samples of the atlas. One takes a few microseconds, and the air follows
 /// with a time constant of tens of seconds.

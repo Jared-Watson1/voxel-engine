@@ -3,7 +3,7 @@ use vx_core::{BudgetUse, Budgets};
 use vx_render::{CullStats, GpuMemory, GpuTimings, PoolStats};
 
 use crate::app::FrameSections;
-use crate::world::WorldStats;
+use vx_engine::scene::world::WorldStats;
 
 /// Values shown in the debug overlay, gathered once per frame.
 pub struct OverlayData {
@@ -22,9 +22,9 @@ pub struct OverlayData {
     pub seed: Option<u64>,
     /// Local solar time, warp and simulation time.
     pub time: String,
-    /// The exposure mode and stops (`crate::exposure::Exposure::label`).
+    /// The exposure mode and stops (`vx_engine::scene::exposure::Exposure::label`).
     pub exposure: String,
-    /// The local air (`crate::local_air::LocalAir::label`), once the world is loaded.
+    /// The local air (`vx_engine::scene::local_air::LocalAir::label`), once the world is loaded.
     pub air: Option<String>,
     pub gpu_timings: Option<GpuTimings>,
     pub workers: usize,

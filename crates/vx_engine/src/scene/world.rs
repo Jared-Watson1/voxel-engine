@@ -29,7 +29,7 @@ use vx_voxel::{
 };
 use vx_worldgen::{ChunkClass, Flora, PlanetSampler, mesh_surface_chunk};
 
-use vx_engine::scene::edits::{EditBatches, EditLog};
+use crate::scene::edits::{EditBatches, EditLog};
 
 pub const STAGE_GENERATE: Stage = Stage(0);
 pub const STAGE_MESH: Stage = Stage(1);

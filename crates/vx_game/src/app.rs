@@ -29,20 +29,13 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::args::Args;
 use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
-use crate::exposure::{self, Exposure};
 use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
-use crate::local_air::LocalAir;
 use crate::overlay::{self, OverlayData};
 use crate::report::{
     BenchInputs, BenchPeaks, DiscoveryCounts, RiverCounts, RiverWalkCounts, WorldInputs,
     bench_report,
 };
-use crate::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
-use crate::shadows::{ShadowBench, Shadows};
-use crate::sky::{Sky, clock_text, star_records};
-use crate::water_looks::WaterLooks;
 use crate::waypoints::Waypoints;
-use crate::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, StreamView, World};
 use vx_engine::control::camera::{FlyCamera, MoveInput};
 use vx_engine::control::geometry as nav;
 use vx_engine::control::geometry::tangent_axes;
@@ -51,7 +44,14 @@ use vx_engine::harness::capture::{self, CaptureOutcome};
 use vx_engine::harness::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop};
 use vx_engine::harness::river_walk::RiverWalk;
 use vx_engine::harness::stats::{FrameSamples, Summary};
+use vx_engine::scene::exposure::{self, Exposure};
+use vx_engine::scene::local_air::LocalAir;
 use vx_engine::scene::resolution::{DynamicResolution, FrameGpuTime, ResolutionState};
+use vx_engine::scene::rivers::{RIVER_TILE_CELLS, RiverCull, RiverSet};
+use vx_engine::scene::shadows::{ShadowBench, Shadows};
+use vx_engine::scene::sky::{Sky, clock_text, star_records};
+use vx_engine::scene::water_looks::WaterLooks;
+use vx_engine::scene::world::{STAGE_GENERATE, STAGE_MESH, STAGE_NAMES, StreamView, World};
 
 const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
 const NEAR_PLANE_M: f32 = 0.05;
@@ -1708,7 +1708,7 @@ impl Running {
             self.sky = Some(sky);
         }
         self.renderer
-            .set_vegetation_params(&crate::vegetation::params(
+            .set_vegetation_params(&vx_engine::scene::vegetation::params(
                 &config,
                 &if args.no_impostors {
                     vx_core::LightingParams {
@@ -2290,7 +2290,7 @@ fn spawn_startup(
                     Arc::clone(&atlas),
                 ));
                 stages.mark("sampler");
-                let water_map = crate::water_looks::water_level_map(&atlas);
+                let water_map = vx_engine::scene::water_looks::water_level_map(&atlas);
                 stages.mark("water map");
                 let mut spawn_dir = spawn_direction(&args, system.start, &sampler);
                 let mut river_walk = None;
@@ -2313,7 +2313,7 @@ fn spawn_startup(
                     vx_worldgen::Flora::new(config.seed, &params.flora)
                         .with_draw_radius(config.lod_radius_chunks, config.voxel_size_m),
                 );
-                let vegetation_models = crate::vegetation::prepare_models(&flora)?;
+                let vegetation_models = vx_engine::scene::vegetation::prepare_models(&flora)?;
                 stages.mark("flora");
                 let discovery = Arc::new(vx_worldgen::Discovery::new(&atlas, &params, config.seed));
                 stages.mark("discovery");
