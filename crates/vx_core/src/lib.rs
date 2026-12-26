@@ -14,11 +14,15 @@ pub mod flora;
 pub mod frame;
 pub mod job;
 pub mod mesh;
+/// Rigid placements of a frame in another (D75).
+pub mod pose;
 /// The reverse-Z perspective projection with an infinite far plane (D4).
 pub mod projection;
 /// Quality presets, the render scale and dynamic resolution (M4.7).
 pub mod quality;
 pub mod shadow;
+/// A ship's mesh as the renderer takes it (D76, D77).
+pub mod ship_mesh;
 /// Fixed step time accumulation (engineering rule 8).
 pub mod time;
 /// File watching for shader and config hot reload.
@@ -34,7 +38,9 @@ pub use flora::{InstanceFields, ModelVertex, PackedInstance};
 pub use frame::{Frame, WorldPos, camera_relative};
 pub use job::{CancelToken, JobSystem, Priority, PriorityCell, Stage, StageStats};
 pub use mesh::{PackedVertex, VertexAttributes};
+pub use pose::Pose;
 pub use projection::Projection;
 pub use quality::{AdapterKind, DisplayParams, QualityPreset, QualitySettings};
+pub use ship_mesh::{FaceKind, ShipLightMap, ShipMesh, ShipRange, ShipVertex};
 pub use time::FixedStep;
 pub use watch::{FileEvent, FileWatcher};

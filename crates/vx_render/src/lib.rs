@@ -56,6 +56,7 @@ mod post;
 mod river;
 mod river_coverage;
 mod shadow;
+mod ship;
 mod stars;
 mod surface_map;
 mod terrain;
@@ -88,6 +89,7 @@ pub use shadow::{
     CascadeRender, ElevationMap, RenderPart, SHADOW_FORMAT, ShadowCascade, ShadowLayer,
     ShadowLight, ShadowMaps, ShadowView,
 };
+pub use ship::{MAX_SHIP_SHADOWS, MAX_SHIPS, PieceDraw, ShipDraw, ShipHandle};
 pub use stars::{NightView, PreparedStarCatalogue, StarRecord};
 pub use surface_map::{
     SURFACE_MAP_FROM_FOOTPRINT_M, SURFACE_MAP_FULL_FOOTPRINT_M, SurfaceMap, SurfaceMapFormat,
@@ -872,6 +874,11 @@ pub struct FrameInput<'a> {
     pub night: NightView,
     /// How the exposure is chosen (D41).
     pub exposure: ExposureControl,
+    /// The ships in view, at most [`MAX_SHIPS`] (D76).
+    pub ships: &'a [ShipDraw],
+    /// The instruments, drawn into the texture the ships' screens show (D90); without it the
+    /// texture keeps what it holds.
+    pub panel: Option<EguiFrame<'a>>,
     /// The UI drawn after the scene, if any.
     pub egui: Option<EguiFrame<'a>>,
 }

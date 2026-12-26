@@ -1,0 +1,144 @@
+//! The plain description of a ship that the physics reads (D76, D78). Ship space is right handed
+//! in metres: +X starboard, +Y up, -Z ahead, the same axes as a camera's view space.
+
+use glam::DVec3;
+
+/// A box along the ship's axes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShipBox {
+    pub centre_m: DVec3,
+    pub half_m: DVec3,
+}
+
+/// Everything the physics knows of a ship.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShipDesc {
+    /// Mass without fuel and cargo.
+    pub dry_mass_kg: f64,
+    /// Centre of the dry mass.
+    pub centre_of_mass_m: DVec3,
+    /// The uniform box around the centre of mass whose inertia the dry ship has.
+    pub inertia_half_m: DVec3,
+    /// What the ground meets when the legs do not hold the ship.
+    pub hull: Vec<ShipBox>,
+    pub thrusters: Vec<Thruster>,
+    pub legs: Vec<Leg>,
+    pub air: AirShape,
+    /// Closed volumes that push water away.
+    pub floats: Vec<ShipBox>,
+    pub tank: Tank,
+    /// Centre of the cargo.
+    pub hold_m: DVec3,
+    pub handling: Handling,
+}
+
+/// An engine or a small manoeuvring jet; it pushes the ship along `direction`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thruster {
+    pub position_m: DVec3,
+    /// Unit direction of the force at a swing of zero.
+    pub direction: DVec3,
+    pub max_n: f64,
+    /// Seconds to follow a change of thrust to 63 %.
+    pub response_s: f64,
+    /// For an engine that turns.
+    pub swing: Option<Swing>,
+    /// Runs only with the engines on and burns fuel at the tank's rate. A jet with `false` is
+    /// there for turning and drifting and burns nothing.
+    pub main: bool,
+}
+
+/// The turn of an engine about `axis` through its position, right handed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Swing {
+    pub axis: DVec3,
+    pub min_rad: f64,
+    pub max_rad: f64,
+    pub rate_rad_s: f64,
+}
+
+/// A spring strut with a flat foot (D82).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Leg {
+    /// Top of the strut.
+    pub hip_m: DVec3,
+    /// Hip to the sole along -Y with the leg out and no load.
+    pub length_m: f64,
+    /// How far the strut gives before it is solid.
+    pub travel_m: f64,
+    pub spring_n_m: f64,
+    pub damping_n_s_m: f64,
+    pub foot_radius_m: f64,
+    pub friction: f64,
+    /// Seconds to put the leg out or in.
+    pub deploy_s: f64,
+}
+
+/// Drag and lift: `force = 1/2 rho v^2 * area`, by axis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AirShape {
+    /// Drag coefficient times area seen along each axis.
+    pub drag_area_m2: DVec3,
+    /// Lift coefficient times area for a small angle of attack, per radian.
+    pub lift_area_m2: f64,
+    /// Where the air pushes, behind the centre of mass for a ship that steadies itself.
+    pub centre_m: DVec3,
+    /// Damping of a turn by the air, N m s per rad at sea level density.
+    pub spin_damping_n_m_s: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tank {
+    pub capacity_kg: f64,
+    pub centre_m: DVec3,
+    /// Fuel burned per newton second of a main thruster.
+    pub burn_kg_n_s: f64,
+}
+
+/// What the flight computer may ask of the ship.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Handling {
+    /// Greatest speed over the ground asked for in the air, ahead and with boost.
+    pub cruise_m_s: f64,
+    pub boost_m_s: f64,
+    /// Greatest speed asked for below `Handling::hover_below_m`.
+    pub hover_m_s: f64,
+    /// Height over the ground under which the computer hovers.
+    pub hover_below_m: f64,
+    pub climb_m_s: f64,
+    /// Greatest acceleration asked for along the ground.
+    pub accel_m_s2: f64,
+    pub turn_rad_s: f64,
+    /// Greatest lean of the ship. A ship whose thrusters push only upwards moves by leaning.
+    pub lean_rad: f64,
+    /// Touchdown speed above which the ship reports a hard landing.
+    pub hard_landing_m_s: f64,
+}
+
+impl ShipBox {
+    /// Signed distance from `p` to the box, negative inside.
+    pub fn distance_m(&self, p: DVec3) -> f64 {
+        let q = (p - self.centre_m).abs() - self.half_m;
+        q.max(DVec3::ZERO).length() + q.max_element().min(0.0)
+    }
+
+    pub fn holds(&self, p: DVec3) -> bool {
+        self.distance_m(p) <= 0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_distance_to_a_box_is_signed() {
+        let b = ShipBox {
+            centre_m: DVec3::X,
+            half_m: DVec3::new(1.0, 2.0, 3.0),
+        };
+        assert_eq!(b.distance_m(DVec3::X), -1.0);
+        assert_eq!(b.distance_m(DVec3::new(5.0, 6.0, 0.0)), 5.0);
+        assert!(b.holds(DVec3::new(2.0, 2.0, 3.0)));
+    }
+}

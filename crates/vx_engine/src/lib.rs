@@ -8,6 +8,7 @@ mod control;
 mod game;
 mod harness;
 mod scene;
+pub mod ship;
 mod ui;
 
 pub use args::EngineArgs;

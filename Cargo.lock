@@ -3006,6 +3006,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vx_core",
+ "vx_physics",
  "vx_render",
  "vx_universe",
  "vx_voxel",
@@ -3031,6 +3032,10 @@ dependencies = [
 [[package]]
 name = "vx_physics"
 version = "0.1.0"
+dependencies = [
+ "glam",
+ "vx_core",
+]
 
 [[package]]
 name = "vx_render"

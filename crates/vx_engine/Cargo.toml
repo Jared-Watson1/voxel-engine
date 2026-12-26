@@ -21,6 +21,7 @@ puffin_http = { workspace = true, optional = true }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 vx_core.workspace = true
+vx_physics.workspace = true
 vx_render.workspace = true
 vx_universe.workspace = true
 vx_voxel.workspace = true

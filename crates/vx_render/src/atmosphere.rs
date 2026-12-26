@@ -1653,6 +1653,8 @@ pub(crate) mod tests {
             shadow: None,
             night: crate::NightView::default(),
             exposure: crate::ExposureControl::Fixed { ev: 0.0 },
+            ships: &[],
+            panel: None,
             egui: None,
         }
     }

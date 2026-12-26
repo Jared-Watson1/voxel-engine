@@ -211,6 +211,8 @@ impl Running {
                 shadow,
                 night,
                 exposure: self.exposure.control(),
+                ships: &[],
+                panel: None,
                 egui: Some(EguiFrame {
                     primitives: &primitives,
                     textures_delta: full_output.textures_delta,

@@ -132,6 +132,16 @@ impl Budgets {
     /// Frames between re-rankings of the queued jobs' heap (M4.8 S); the priority cells change at
     /// once, the heap is rebuilt by a worker this often.
     pub const STREAMING_RERANK_FRAMES: u64 = 4;
+    /// GPU time of the ships at 1080p with their shadows (D77, proposed): the ship shadow and ship
+    /// light passes have timers; the share in the G-buffer pass and the shadow lookup is the
+    /// difference of an A/B with `--no-ships`.
+    pub const SHIP_GPU_MS: f64 = 1.0;
+    /// GPU bytes of the ships (D77, proposed): meshes, light maps, instrument texture and shadow
+    /// maps.
+    pub const GPU_SHIP_BYTES: usize = 64_000_000;
+    /// Main thread time per frame of the ship physics and the ships' bookkeeping, inside
+    /// [`Budgets::MAIN_THREAD_MS`] (ships design, proposed).
+    pub const SHIP_MAIN_MS: f64 = 1.0;
     /// Terrain triangles on screen after culling.
     pub const TERRAIN_TRIANGLES_ON_SCREEN: u64 = 3_000_000;
 }
