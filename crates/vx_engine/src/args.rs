@@ -121,6 +121,9 @@ pub struct EngineArgs {
     /// `--frame-time-target`.
     pub dynamic_resolution: bool,
     pub frame_time_target_ms: Option<f64>,
+    /// The game runs a script of its own ([`Game::scripted`](crate::Game::scripted)); set by the
+    /// app, never by a flag.
+    pub(crate) scripted: bool,
 }
 
 /// Fixed exposure of automated runs in stops: half a stop over the physical sun keeps the bright
@@ -133,7 +136,7 @@ const WALK_TEST_SECONDS: f64 = 20.0;
 const RIVER_WALK_SECONDS: f64 = 30.0;
 
 impl EngineArgs {
-    /// A benchmark, flight or capture run, which exits by itself and ignores input.
+    /// A benchmark, flight, capture or scripted run, which exits by itself and ignores input.
     pub(crate) fn automated(&self) -> bool {
         self.bench_seconds.is_some()
             || self.screenshot.is_some()
@@ -141,6 +144,7 @@ impl EngineArgs {
             || self.descent
             || self.flight_fast
             || self.walk_test
+            || self.scripted
     }
 
     /// The preset used when neither `--quality` nor `world.ron` names one (M4.7), with the
@@ -253,6 +257,7 @@ impl EngineArgs {
             render_scale: None,
             dynamic_resolution: false,
             frame_time_target_ms: None,
+            scripted: false,
         };
         while let Some(flag) = it.next() {
             let mut value = || it.next().with_context(|| format!("{flag} needs a value"));
@@ -462,6 +467,16 @@ mod tests {
         assert!(!none.no_vegetation && !none.no_impostors);
         assert!(parse("--no-impostors").unwrap().unwrap().no_impostors);
         assert!(!all.automated());
+    }
+
+    #[test]
+    fn a_scripted_game_is_an_automated_run_at_the_high_preset() {
+        let mut args = parse("").unwrap().unwrap();
+        assert!(!args.automated());
+        args.scripted = true;
+        assert!(args.automated());
+        let (preset, _) = args.fallback_quality(AdapterKind::Integrated);
+        assert_eq!(preset, QualityPreset::High);
     }
 
     #[test]

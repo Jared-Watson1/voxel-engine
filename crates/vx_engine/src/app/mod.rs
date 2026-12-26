@@ -31,7 +31,7 @@ use crate::control::camera::FlyCamera;
 use crate::control::player::{MAX_STEPS_PER_FRAME, Player, PlayerMode, STEP_S};
 use crate::game::{Ctx, Game, Handled, InputEvent, Shell};
 use crate::harness::Automation;
-use crate::harness::capture::{self, CaptureOutcome};
+use crate::harness::capture::{CaptureOutcome, CaptureQueue};
 use crate::harness::peaks::BenchPeaks;
 use crate::harness::river_walk::RiverWalk;
 use crate::harness::stats::{FrameSamples, FrameSections};
@@ -60,7 +60,10 @@ impl<G: Game> App<G> {
     pub fn new(args: EngineArgs, game_args: G::Args) -> Self {
         let desc = G::scene(&args, &game_args);
         Self {
-            args: args.with_scene(desc),
+            args: EngineArgs {
+                scripted: G::scripted(&game_args),
+                ..args.with_scene(desc)
+            },
             game_args,
             running: None,
             exit_code: 0,
@@ -127,7 +130,9 @@ struct Running {
     automation: Automation,
     capture_tx: Sender<CaptureOutcome>,
     capture_rx: Receiver<CaptureOutcome>,
-    capture_path: Option<PathBuf>,
+    captures: CaptureQueue,
+    /// The game asked to end its scripted run.
+    script_finished: bool,
     last_capture: Option<String>,
     last_status: FrameStatus,
     /// The GPU timings counted last frame, so a readback served for several frames counts once.
@@ -234,6 +239,10 @@ impl Running {
         if asked.capture {
             self.request_capture(None);
         }
+        if asked.capture_to.is_some() {
+            self.request_capture(asked.capture_to);
+        }
+        self.script_finished |= asked.finished;
         if asked.exposure_step_ev != 0.0 {
             self.exposure.step(asked.exposure_step_ev);
         }
@@ -437,7 +446,8 @@ impl Running {
             automation: Automation::WaitingForWorld,
             capture_tx,
             capture_rx,
-            capture_path: None,
+            captures: CaptureQueue::default(),
+            script_finished: false,
             last_capture: None,
             last_status: FrameStatus::Presented,
             last_gpu_timings: None,
@@ -480,10 +490,13 @@ impl Running {
     }
 
     fn request_capture(&mut self, path: Option<PathBuf>) {
-        let path = path.unwrap_or_else(capture::default_path);
-        match self.renderer.request_capture() {
-            Ok(()) => self.capture_path = Some(path),
-            Err(e) => tracing::error!("screenshot unavailable: {e}"),
-        }
+        self.captures.push(path);
+        self.start_next_capture();
+    }
+
+    /// Hands the oldest waiting screenshot to the renderer when it is free.
+    fn start_next_capture(&mut self) {
+        let renderer = &mut self.renderer;
+        self.captures.start_next(|| renderer.request_capture());
     }
 }
