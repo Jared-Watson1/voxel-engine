@@ -2315,6 +2315,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
         pub lighting: LightingPass,
         post: PostPass,
         shadow: ShadowPass,
+        ship: crate::ship::ShipPass,
         ao: AoPass,
         water: WaterPass,
         pub stars: StarBuffer,
@@ -2337,6 +2338,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
             let lighting = LightingPass::new(&device, &queue, &atmosphere);
             let water = WaterPass::new(&device, &queue, &atmosphere, &lighting);
             let shadow = ShadowPass::new(&device);
+            let ship = crate::ship::ShipPass::new(&device);
             let ao = AoPass::new(&device, &queue);
             let stars = StarBuffer::new(&device);
             let timer = GpuTimer::new(&device, &queue);
@@ -2428,6 +2430,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
                 lighting,
                 post,
                 shadow,
+                ship,
                 ao,
                 water,
                 stars,
@@ -2513,6 +2516,7 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> GBuffer {
                 &self.targets,
                 &self.atmosphere,
                 &LightResources {
+                    ship: &self.ship,
                     shadow: &self.shadow,
                     ao: &self.ao,
                     water: &self.water,

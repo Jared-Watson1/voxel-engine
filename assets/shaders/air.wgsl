@@ -98,12 +98,16 @@ fn fog_irradiance() -> vec3<f32> {
 }
 
 // Visibility of the shadow light at camera relative `p` on a surface of unit normal `n`, `distance`
-// metres from the camera, behind the terrain and the fog but not the clouds, whose shadow the
-// terrain takes from the half resolution lighting.
+// metres from the camera, behind the terrain, the ships and the fog but not the clouds, whose
+// shadow the terrain takes from the half resolution lighting.
 fn sun_visibility_under_clouds(p: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
     var visibility = cascade_sun_visibility(p, n, distance);
     if visibility <= 0.0 {
         return 0.0;
+    }
+    // Beside the cascades, not in them: the ships' maps count without any cascade too (D85).
+    if SHIPS {
+        visibility *= ship_sun_visibility(p, n);
     }
     if WEATHER && atmosphere_frame.fog.x > 0.0 {
         let at = frame.camera.xyz + p;
