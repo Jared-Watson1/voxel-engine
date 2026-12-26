@@ -335,12 +335,12 @@ impl Pilot {
         self.engines && !docked(seen)
     }
 
-    /// What the seat tells the pilot, the next step first. `course` is the line about the courses:
-    /// how to end the one there is, or which there are.
-    pub fn prompts(&self, seen: &Seen, too_steep: bool, course: Option<Prompt>) -> Vec<Prompt> {
+    /// What the seat tells the pilot, the next step first. `courses` tells of the
+    /// course there is and how to end it, or which there are.
+    pub fn prompts(&self, seen: &Seen, too_steep: bool, courses: Vec<Prompt>) -> Vec<Prompt> {
         let mut lines = Vec::from_iter(self.note().map(Prompt::words));
         if seen.on_course {
-            lines.extend(course);
+            lines.extend(courses);
             lines.push(Prompt::key("E", "stand up and walk about"));
             return lines;
         }
@@ -348,7 +348,7 @@ impl Pilot {
         if !on_its_side(seen) {
             let last = lines.iter().position(|line| line.key == Some("E"));
             let at = last.unwrap_or(lines.len());
-            lines.splice(at..at, course);
+            lines.splice(at..at, courses);
         }
         lines
     }
@@ -497,7 +497,7 @@ pub mod tests {
     }
 
     fn first(pilot: &Pilot, seen: &Seen) -> (Option<&'static str>, String) {
-        let prompt = pilot.prompts(seen, false, None).remove(0);
+        let prompt = pilot.prompts(seen, false, Vec::new()).remove(0);
         (prompt.key, prompt.text)
     }
 
@@ -571,7 +571,7 @@ pub mod tests {
         };
         step(&mut pilot, &dry);
         assert!(first(&pilot, &dry).1.contains("tank is empty"));
-        assert_eq!(pilot.prompts(&dry, false, None)[1].key, Some("R"));
+        assert_eq!(pilot.prompts(&dry, false, Vec::new())[1].key, Some("R"));
     }
 
     #[test]
@@ -680,7 +680,7 @@ pub mod tests {
         with(&mut pilot, &ahead, &at(20.0));
         assert_eq!(first(&pilot, &at(20.0)).0, Some("C"));
         assert!(
-            pilot.prompts(&at(20.0), true, None)[0]
+            pilot.prompts(&at(20.0), true, Vec::new())[0]
                 .text
                 .contains("steep")
         );
@@ -690,7 +690,7 @@ pub mod tests {
     }
 
     fn texts(pilot: &Pilot, seen: &Seen) -> Vec<(Option<&'static str>, String)> {
-        let prompts = pilot.prompts(seen, false, None).into_iter();
+        let prompts = pilot.prompts(seen, false, Vec::new()).into_iter();
         prompts.map(|p| (p.key, p.text)).collect()
     }
 
@@ -962,7 +962,7 @@ pub mod tests {
 
     #[test]
     fn the_line_of_the_courses_comes_before_standing_up() {
-        let line = || Some(Prompt::words("courses"));
+        let line = || vec![Prompt::words("courses")];
         let told = |pilot: &Pilot, seen: &Seen| -> Vec<_> {
             let prompts = pilot.prompts(seen, false, line()).into_iter();
             prompts.map(|p| p.key).collect()

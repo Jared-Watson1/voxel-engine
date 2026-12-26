@@ -146,17 +146,25 @@ pub fn ending(to: Destination, over: CourseOver) -> String {
     }
 }
 
-/// The line of the seat: how to end the course there is, or the places that there are.
-pub fn prompt(running: Option<Destination>, places: &Places, seen: &Seen) -> Option<Prompt> {
-    if let Some(to) = running {
-        return Some(Prompt::key(to.key(), "or a flight key: take the ship back"));
+/// The lines of the seat: the course there is and how to end it, or the places that there are.
+pub fn prompts(
+    running: Option<(Destination, CourseState)>,
+    places: &Places,
+    seen: &Seen,
+) -> Vec<Prompt> {
+    if let Some((to, state)) = running {
+        let back = Prompt::key(to.key(), "or a flight key: take the ship back");
+        return vec![Prompt::words(line(to, &state)), back];
     }
     let open = Destination::ALL.into_iter();
     let open = open.filter(|to| to.course(places).is_some() && !to.is_there(places, seen));
     let keys: Vec<String> = open
         .map(|to| format!("{} to {}", to.key(), to.name()))
         .collect();
-    (!keys.is_empty()).then(|| Prompt::words(format!("by itself:  {}", keys.join(",  "))))
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    vec![Prompt::words(format!("by itself:  {}", keys.join(",  ")))]
 }
 
 /// For the green screen.
@@ -236,6 +244,11 @@ mod tests {
         })
     }
 
+    /// The line of the places that there are.
+    fn told(places: &Places, seen: &Seen) -> String {
+        prompts(None, places, seen).remove(0).text
+    }
+
     #[test]
     fn each_key_has_its_place() {
         let keys = [KeyCode::Digit1, KeyCode::Digit2, KeyCode::Digit3];
@@ -257,14 +270,13 @@ mod tests {
     #[test]
     fn the_main_ship_is_offered_once_it_is_there() {
         let high = at(500.0);
-        let told = |places: &Places| prompt(None, places, &high).unwrap().text;
         let mut places = places();
         assert_eq!(
             press(Destination::MainShip, None, &places, &high),
             Press::Refused("the main ship is not here yet".into())
         );
         assert_eq!(
-            told(&places),
+            told(&places, &high),
             "by itself:  1 to orbit,  3 to the river valley"
         );
         places.main_ship = Some(berth());
@@ -272,12 +284,12 @@ mod tests {
             press(Destination::MainShip, None, &places, &high),
             Press::Go(berth())
         );
-        assert!(told(&places).contains("2 to the main ship"));
+        assert!(told(&places, &high).contains("2 to the main ship"));
         let docked = Seen {
             mode: FlightMode::Docked,
             ..high
         };
-        assert!(!prompt(None, &places, &docked).unwrap().text.contains('2'));
+        assert!(!told(&places, &docked).contains('2'));
     }
 
     #[test]
@@ -285,8 +297,9 @@ mod tests {
         let (high, places) = (at(500.0), places());
         for to in [Destination::Orbit, Destination::Valley] {
             assert_eq!(press(to, Some(to), &places, &high), Press::End);
-            let line = prompt(Some(to), &places, &high).unwrap();
-            assert_eq!(line.key, Some(to.key()));
+            let lines = prompts(Some((to, flying(to, Phase::Go))), &places, &high);
+            assert!(lines[0].text.contains("on the way") && lines[0].key.is_none());
+            assert_eq!(lines[1].key, Some(to.key()));
         }
         let other = press(
             Destination::Valley,
@@ -305,17 +318,12 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert!(refused(Destination::Valley, &stands, &places).contains("already"));
-        assert!(!prompt(None, &places, &stands).unwrap().text.contains('3'));
+        assert!(!told(&places, &stands).contains('3'));
         let elsewhere = Places {
             ship_m: places.ship_m + DVec3::X * 200.0,
             ..places
         };
-        assert!(
-            prompt(None, &elsewhere, &stands)
-                .unwrap()
-                .text
-                .contains('3')
-        );
+        assert!(told(&elsewhere, &stands).contains('3'));
         let roof = Seen {
             tilt_rad: 3.0,
             ..stands
@@ -325,7 +333,7 @@ mod tests {
             mode: FlightMode::Orbit,
             ..at(3.0e4)
         };
-        assert!(!prompt(None, &places, &orbit).unwrap().text.contains('1'));
+        assert!(!told(&places, &orbit).contains('1'));
         let go = press(Destination::Orbit, None, &places, &orbit);
         assert!(matches!(go, Press::Go(_)));
     }

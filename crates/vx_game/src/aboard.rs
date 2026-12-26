@@ -8,14 +8,14 @@ use anyhow::Context as _;
 use glam::DVec3;
 use vx_core::{CancelToken, Priority, WorldPos};
 use vx_engine::ship::model::{Drive, ShipModel, SpotKind};
-use vx_engine::ship::physics::{Controls, FlightMode, Globe, ShipId, ShipState};
+use vx_engine::ship::physics::{Controls, Globe, ShipId, ShipState};
 use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, on_its_legs};
 use vx_engine::ship::{Aim, CourseOver, CourseState, Ships, Waits, level_pose, room};
 use vx_engine::{Ctx, PlayerMode, STAGE_GAME, geometry};
 use winit::keyboard::KeyCode;
 
 use crate::courses::{self, Destination, Places, Press};
-use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused, mode_name};
+use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused};
 use crate::ships::instruments::{self, Aux, HeatEase, Held, Readings, mean_thrust};
 use crate::ships::{drive, hauler_path, path, spot};
 
@@ -367,8 +367,12 @@ impl Hauler {
         }
     }
 
-    /// Where the ship goes by itself and how far it is, for everybody aboard.
+    /// Where the ship goes by itself and how far it is, for a player away from the seat: there the
+    /// prompts begin with it.
     pub fn course_line(&self, ctx: &Ctx) -> Option<String> {
+        if self.seen.is_some_and(|s| s.seated) {
+            return None;
+        }
         let state = ctx.ships.course(self.id?)?;
         Some(courses::line(self.heading_for?, &state))
     }
@@ -399,17 +403,6 @@ impl Hauler {
     fn switch_lamps(&mut self, ctx: &mut Ctx, id: ShipId) {
         self.lamps = !self.lamps;
         ctx.ships.set_lamps(id, self.lamps);
-    }
-
-    /// The flight in a line, for the pilot: mode, speed and height.
-    pub fn flight_line(&self) -> Option<(&'static str, f64, f64)> {
-        let seen = self.seen.filter(|s| s.seated)?;
-        let mode = if self.controls.engines {
-            seen.mode
-        } else {
-            FlightMode::Off
-        };
-        Some((mode_name(mode), seen.speed_m_s, seen.height_m))
     }
 
     /// The engines' glow and the readings of the instruments.
@@ -482,8 +475,10 @@ impl Hauler {
                 // How a course ended matters on foot too.
                 return Vec::from_iter(self.pilot.note().map(Prompt::words));
             };
-            let course = courses::prompt(self.heading_for, &self.places(ctx.ships), &seen);
-            return self.pilot.prompts(&seen, self.too_steep, course);
+            let running = self.id.and_then(|id| ctx.ships.course(id));
+            let running = self.heading_for.zip(running);
+            let courses = courses::prompts(running, &self.places(ctx.ships), &seen);
+            return self.pilot.prompts(&seen, self.too_steep, courses);
         };
         let text = match aim.what {
             SpotKind::Door(door) if is_open(ctx.ships, aim.ship, door) => "close the door",
@@ -650,6 +645,7 @@ fn engine_glows(model: &ShipModel, state: &ShipState) -> Vec<(usize, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vx_engine::ship::physics::FlightMode;
 
     #[test]
     fn the_haulers_engines_keep_only_its_own_door_shut() {

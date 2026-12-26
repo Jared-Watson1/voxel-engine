@@ -416,7 +416,7 @@ impl VoxelGame {
             prompts: self.hauler.prompts(ctx),
             aboard: ctx.view.aboard().is_some(),
             on_ground: self.hauler.seen().is_some_and(|s| s.on_ground || s.afloat),
-            flight: self.hauler.flight_line(),
+            seated: ctx.view.seat().is_some(),
             course: self.hauler.course_line(ctx),
             cursor_captured: ctx.shell.cursor_captured,
             pixels_per_point,
