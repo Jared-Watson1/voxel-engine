@@ -20,6 +20,16 @@ pub fn is_free(globe: &Globe, centre_m: DVec3) -> bool {
     centre_m.length() >= globe.radius_m + globe.free_m
 }
 
+/// How far a velocity in the frame that turns with the planet is off that of a round orbit at its
+/// height.
+pub fn off_round_m_s(globe: &Globe, centre_m: DVec3, velocity_m_s: DVec3) -> f64 {
+    let up = centre_m.normalize_or(DVec3::Y);
+    let v = velocity_m_s + globe.spin_rad_s.cross(centre_m);
+    let round_m_s = (globe.mu_m3_s2 / centre_m.length()).sqrt();
+    let level = v - up * v.dot(up);
+    v.distance(level.normalize_or_zero() * round_m_s)
+}
+
 /// The path from a place and a velocity in the frame that turns with the planet. `None` lower than
 /// a body falls freely.
 pub fn round(globe: &Globe, centre_m: DVec3, velocity_m_s: DVec3) -> Option<Round> {
@@ -85,6 +95,10 @@ mod tests {
             assert!((round.lowest_m - 4.0e4).abs() < 1.0);
             assert!((orbit.height_m - 4.0e4).abs() < 1.0);
             assert!((orbit.period_s - TAU * 3.4e5 / v).abs() < 0.01);
+            let at = DVec3::X * (R + 4.0e4);
+            let off = |v: DVec3| off_round_m_s(&GLOBE, at, v - GLOBE.spin_rad_s.cross(at));
+            assert!(off(way * v) < 1.0e-6);
+            assert!((off(way * (v - 3.0) + DVec3::X * 4.0) - 5.0).abs() < 1.0e-6);
         }
     }
 

@@ -3,7 +3,7 @@ use glam::{DQuat, DVec3};
 use std::collections::HashMap;
 use std::sync::Arc;
 use vx_core::Pose;
-use vx_engine::ship::physics::{LegState, ThrusterState};
+use vx_engine::ship::physics::{Course, LegState, Phase, ThrusterState};
 
 use super::*;
 use crate::ships::cockpit_shell::SHEET;
@@ -56,6 +56,7 @@ fn aux() -> Aux {
         thrust: 0.5,
         orbit: None,
         lowest_point_m: None,
+        course: None,
     }
 }
 
@@ -273,51 +274,42 @@ fn thrust_is_that_of_the_main_engines() {
     assert_eq!(mean_thrust(&model.physics.thrusters, &s), 1.0);
 }
 
-fn on_course(course: Course, phase: Phase, left_m: f64, left_s: f64) -> Readings {
-    let mut s = state();
-    s.course = Some(Progress {
-        course,
-        phase,
-        left_s,
-        left_m,
-    });
-    read(&s, &Controls::default(), 3.0, &aux())
-}
-
 #[test]
 fn the_green_screen_tells_the_course() {
-    let orbit = Course::Orbit { height_m: 60_000.0 };
-    let r = on_course(orbit, Phase::Climb, 412_300.0, 731.0);
+    let on_course = |left| Aux {
+        course: Some(CourseReading {
+            name: "MAIN SHIP",
+            phase: "TURN ROUND",
+            left,
+        }),
+        ..aux()
+    };
+    let read_left = |left_m, left_s| {
+        let left = Left::from(&Progress {
+            course: Course::Orbit { height_m: 40_000.0 },
+            phase: Phase::Go,
+            left_s,
+            left_m,
+        });
+        read(&state(), &Controls::default(), 3.0, &on_course(Some(left)))
+    };
+    let r = read_left(412_300.0, 731.0);
     let text = screens::course_text(&r);
     assert_eq!(
         (text.by, text.name.as_str(), text.phase),
-        ("AUTO", "ORBIT", "CLIMB")
-    );
-    assert_eq!(
-        text.rows,
-        [("WAY", "412 KM".into()), ("TIME", "12 MIN".into())]
+        ("AUTO", "MAIN SHIP", "TURN ROUND")
     );
     assert_eq!(r.lights()[1].0, "AUTOPILOT");
-
-    let pose = Pose::body_fixed(DVec3::ZERO, DQuat::IDENTITY);
-    let meet = Course::Meet {
-        pose,
-        from_m: DVec3::X,
-    };
-    let text = screens::course_text(&on_course(meet, Phase::Approach, 8_430.0, 7260.0));
-    assert_eq!((text.name.as_str(), text.phase), ("DOCK", "APPROACH"));
-    assert_eq!(
-        text.rows,
-        [("WAY", "8.4 KM".into()), ("TIME", "2 H 01".into())]
-    );
-
-    let land = Course::Land {
-        at_m: DVec3::ZERO,
-        ahead: DVec3::X,
-    };
-    let text = screens::course_text(&on_course(land, Phase::Settle, 38.0, 22.0));
-    assert_eq!((text.name.as_str(), text.phase), ("LAND", "SETTLE"));
-    assert_eq!(text.rows, [("WAY", "40 M".into()), ("TIME", "20 S".into())]);
+    for (left_m, left_s, way, time) in [
+        (412_300.0, 731.0, "412 KM", "12 MIN"),
+        (8_430.0, 7260.0, "8.4 KM", "2 H 01"),
+        (38.0, 22.0, "40 M", "20 S"),
+    ] {
+        let text = screens::course_text(&read_left(left_m, left_s));
+        assert_eq!(text.rows, [("WAY", way.into()), ("TIME", time.into())]);
+    }
+    let waits = read(&state(), &Controls::default(), 3.0, &on_course(None));
+    assert!(screens::course_text(&waits).rows.is_empty());
 }
 
 #[test]
@@ -477,8 +469,10 @@ fn some_states() -> Vec<Readings> {
     trip.course = Some(CourseReading {
         name: "DOCK",
         phase: "TURN ROUND",
-        left_s: 720.0,
-        left_m: 218_000.0,
+        left: Some(Left {
+            way_m: 218_000.0,
+            time_s: 720.0,
+        }),
     });
     vec![parked, flying, wild, orbit, trip]
 }

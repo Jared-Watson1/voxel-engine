@@ -3,6 +3,7 @@
 
 mod aboard;
 mod args;
+mod courses;
 mod discovery;
 mod game;
 mod hud;

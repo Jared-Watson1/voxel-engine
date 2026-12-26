@@ -10,10 +10,11 @@ use vx_core::{CancelToken, Priority, WorldPos};
 use vx_engine::ship::model::{Drive, ShipModel, SpotKind};
 use vx_engine::ship::physics::{Controls, FlightMode, Globe, ShipId, ShipState};
 use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, on_its_legs};
-use vx_engine::ship::{Aim, Ships, level_pose, room};
+use vx_engine::ship::{Aim, CourseOver, CourseState, Ships, Waits, level_pose, room};
 use vx_engine::{Ctx, PlayerMode, STAGE_GAME, geometry};
 use winit::keyboard::KeyCode;
 
+use crate::courses::{self, Destination, Places, Press};
 use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused, mode_name};
 use crate::ships::instruments::{self, Aux, HeatEase, Held, Readings, mean_thrust};
 use crate::ships::{drive, hauler_path, path, spot};
@@ -75,6 +76,10 @@ pub struct Hauler {
     to_look: bool,
     lamps: bool,
     pilot: Pilot,
+    /// Where the ship flies by itself, until the end of that course is told.
+    heading_for: Option<Destination>,
+    /// The last course that ended, and how.
+    ended: Option<(Destination, CourseOver)>,
     /// What the ship got last.
     controls: Controls,
     seen: Option<Seen>,
@@ -98,6 +103,8 @@ impl Hauler {
             site: None,
             to_look: true,
             pilot: Pilot::default(),
+            heading_for: None,
+            ended: None,
             controls: Controls::default(),
             seen: None,
             too_steep: false,
@@ -281,10 +288,13 @@ impl Hauler {
             seated: ctx.view.seat().is_some_and(|(ship, _)| ship == id),
         };
         let door = ctx.ships.door(id, 0);
-        let seen = see(state, model, ctx.ships.globe(), player, door);
         self.too_steep = state.too_steep;
         let hard_m_s = model.physics.handling.hard_landing_m_s;
-        self.controls = self.pilot.update(&ctx.view.input, &seen, hard_m_s, dt_s);
+        let mut seen = see(state, model, ctx.ships.globe(), player, door);
+        self.follow_course(ctx, id, player);
+        seen.on_course = ctx.ships.course(id).is_some();
+        let now = ctx.ships.controls(id).copied().unwrap_or_default();
+        self.controls = (self.pilot).update(&ctx.view.input, &seen, &now, hard_m_s, dt_s);
         self.seen = Some(seen);
         if self.pilot.shuts_door(&seen) {
             ctx.ships.set_door(id, 0, false);
@@ -293,6 +303,74 @@ impl Hauler {
         if let Some(controls) = ctx.ships.controls_mut(id) {
             *controls = self.controls;
         }
+    }
+
+    /// Tells the end of a course, and ends one whose ship is about to leave without the player.
+    fn follow_course(&mut self, ctx: &mut Ctx, id: ShipId, player: Player) {
+        let Some(to) = self.heading_for else { return };
+        let state = ctx.ships.course(id);
+        let is_left = state.is_some_and(|state| leaves_alone(&state, player));
+        if is_left {
+            ctx.ships.end_course(id);
+        } else if state.is_some() {
+            return;
+        }
+        let over = ctx.ships.course_over(id).unwrap_or(CourseOver::TakenBack);
+        tracing::info!("the course to {} is over: {over:?}", to.name());
+        self.pilot.say(&if is_left {
+            "the ship stays: nobody is aboard".into()
+        } else {
+            courses::ending(to, over)
+        });
+        self.heading_for = None;
+        self.ended = Some((to, over));
+    }
+
+    /// Where the ship flies by itself.
+    pub fn heading_for(&self) -> Option<Destination> {
+        self.heading_for
+    }
+
+    pub fn ended(&self) -> Option<(Destination, CourseOver)> {
+        self.ended
+    }
+
+    /// The message there is now.
+    pub fn note(&self) -> Option<&str> {
+        self.pilot.note()
+    }
+
+    fn places(&self, ships: &Ships) -> Places {
+        let ship_m = self.id.and_then(|id| ships.state(id));
+        Places {
+            ship_m: ship_m.map_or(DVec3::ZERO, |s| s.pose.position_m),
+            valley: self.site.map(|site| site.pose),
+            // The world has no main ship yet.
+            main_ship: None,
+        }
+    }
+
+    fn choose_course(&mut self, ctx: &mut Ctx, id: ShipId, to: Destination, seen: &Seen) {
+        match courses::press(to, self.heading_for, &self.places(ctx.ships), seen) {
+            Press::End => ctx.ships.end_course(id),
+            Press::Refused(why) => self.pilot.say(&why),
+            Press::Go(course) => match ctx.ships.set_course(id, course) {
+                Ok(()) => {
+                    tracing::info!("a course to {}", to.name());
+                    self.heading_for = Some(to);
+                    self.pilot.begin_course();
+                    // One that is still held must be pressed again to end the course.
+                    ctx.view.release_keys();
+                }
+                Err(why) => self.pilot.say(&courses::refusal(to, why)),
+            },
+        }
+    }
+
+    /// Where the ship goes by itself and how far it is, for everybody aboard.
+    pub fn course_line(&self, ctx: &Ctx) -> Option<String> {
+        let state = ctx.ships.course(self.id?)?;
+        Some(courses::line(self.heading_for?, &state))
     }
 
     /// The ship as the rules of the pilot last saw it.
@@ -305,6 +383,10 @@ impl Hauler {
         let (Some(id), Some(seen)) = (self.id, self.seen.filter(|s| s.seated)) else {
             return false;
         };
+        if let Some(to) = Destination::of(code) {
+            self.choose_course(ctx, id, to, &seen);
+            return true;
+        }
         match self.pilot.press(code, &seen) {
             None => return false,
             Some(None) => {}
@@ -351,6 +433,8 @@ impl Hauler {
             thrust,
             orbit: round.and_then(|r| r.orbit),
             lowest_point_m: round.map(|r| r.lowest_m),
+            course: (self.heading_for.zip(ctx.ships.course(id)))
+                .map(|(to, state)| courses::reading(to, &state)),
         };
         let readings = Readings::from(
             state,
@@ -394,15 +478,20 @@ impl Hauler {
             return Vec::new();
         }
         let Some(aim) = ctx.ships.aim(ctx.view) else {
-            let seen = self.seen.filter(|s| s.seated);
-            return seen.map_or_else(Vec::new, |s| self.pilot.prompts(&s, self.too_steep));
+            let Some(seen) = self.seen.filter(|s| s.seated) else {
+                // How a course ended matters on foot too.
+                return Vec::from_iter(self.pilot.note().map(Prompt::words));
+            };
+            let course = courses::prompt(self.heading_for, &self.places(ctx.ships), &seen);
+            return self.pilot.prompts(&seen, self.too_steep, course);
         };
         let text = match aim.what {
             SpotKind::Door(door) if is_open(ctx.ships, aim.ship, door) => "close the door",
             SpotKind::Door(door) => match self.door_refused(aim.ship) {
                 Some(why) => return vec![Prompt::words(why)],
                 None if !ctx.ships.door_may_open(aim.ship, door) => {
-                    return vec![Prompt::words("the door stays shut: no ship is docked")];
+                    let on_course = ctx.ships.course(aim.ship).is_some();
+                    return vec![Prompt::words(door_shut(on_course))];
                 }
                 None => "open the door",
             },
@@ -439,6 +528,21 @@ impl Hauler {
             self.switch_lamps(ctx, ship);
         }
     }
+}
+
+/// Why the engine keeps a door shut that the pilot's rules would open. It holds while a ship is
+/// drawn in or pushed off too.
+fn door_shut(on_course: bool) -> &'static str {
+    if on_course {
+        "the door stays shut on a course"
+    } else {
+        "this door opens only on the ground or to a docked ship"
+    }
+}
+
+/// The doors shut for a course and the player is outside: the ship would be gone for good.
+fn leaves_alone(state: &CourseState, player: Player) -> bool {
+    !player.aboard && matches!(state, CourseState::Waiting { why: Waits::Door })
 }
 
 /// Where the player is, as far as the ship cares.
@@ -478,6 +582,7 @@ pub fn see(
         fuel_kg: state.fuel_kg,
         reserve: model.physics.tank.reserve_thrust > 0.0,
         orbit_here: globe.is_some_and(|globe| path::is_free(&globe, centre_m(state))),
+        on_course: state.course.is_some(),
         touchdowns: state.touchdowns,
         touchdown_m_s: state.touchdown_m_s,
     }
@@ -567,11 +672,26 @@ mod tests {
             fuel_kg: 100.0,
             reserve: false,
             orbit_here: false,
+            on_course: false,
             touchdowns: 0,
             touchdown_m_s: 0.0,
         });
         assert!(hauler.door_refused(own).is_some());
         assert_eq!(hauler.door_refused(other), None);
+    }
+
+    #[test]
+    fn a_ship_does_not_leave_without_the_player() {
+        let player = |aboard| Player {
+            aboard,
+            seated: false,
+        };
+        let waits = |why| CourseState::Waiting { why };
+        assert!(leaves_alone(&waits(Waits::Door), player(false)));
+        assert!(!leaves_alone(&waits(Waits::Door), player(true)));
+        // Whoever is in the way may still step in.
+        assert!(!leaves_alone(&waits(Waits::SomeoneInTheWay), player(false)));
+        assert!(!leaves_alone(&CourseState::Undocking, player(false)));
     }
 
     fn parse(words: &str) -> anyhow::Result<Options> {

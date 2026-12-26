@@ -23,7 +23,7 @@ const MARKER_SIZE_PT: f32 = 7.0;
 const LANDMARK_RING_PT: f32 = 5.0;
 
 /// The keys of the pilot's seat.
-const PILOT_HELP: &str = "W S ahead and back   A D turn   Space C up and down   arrows drift   Shift fast   R engines   G legs   B ball turret   L lamps   X flight computer   E stand up";
+const PILOT_HELP: &str = "W S ahead and back   A D turn   Space C up and down   arrows drift   Shift fast   R engines   G legs   B ball turret   L lamps   X flight computer   1 2 3 courses   E stand up";
 
 pub struct HudWaypoint {
     pub name: String,
@@ -77,6 +77,8 @@ pub struct HudData {
     pub on_ground: bool,
     /// In the pilot's seat: the ship's mode, speed and height over the ground.
     pub flight: Option<(&'static str, f64, f64)>,
+    /// Where the ship flies by itself, and how far it still is.
+    pub course: Option<String>,
     pub cursor_captured: bool,
     /// Pixels per egui point, to place markers computed in physical pixels.
     pub pixels_per_point: f32,
@@ -286,12 +288,23 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         text,
     );
 
+    if let Some(course) = &d.course {
+        painter.text(
+            Pos2::new(strip.center().x, strip.bottom() + 40.0),
+            Align2::CENTER_TOP,
+            course,
+            font.clone(),
+            text,
+        );
+    }
+
     if let Some(n) = &d.notice {
         let alpha = (n.fade * 4.0).min(1.0);
         let colour = if n.found { accent } else { faint };
         let colour = colour.gamma_multiply(alpha);
         let size = if n.found { 22.0 } else { 16.0 };
-        let p = Pos2::new(c.x, strip.bottom() + 52.0);
+        let under_course = if d.course.is_some() { 16.0 } else { 0.0 };
+        let p = Pos2::new(c.x, strip.bottom() + 52.0 + under_course);
         let galley = painter.layout_no_wrap(n.text.clone(), FontId::proportional(size), colour);
         let rect = galley
             .rect
