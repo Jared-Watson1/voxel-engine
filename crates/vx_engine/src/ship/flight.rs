@@ -11,7 +11,6 @@ use super::aboard::Deck;
 use super::around::{Around, Terrain};
 use super::fleet::{Ship, Ships, ms_since};
 use super::ground::Place;
-use super::scout::Scout;
 use crate::app::motion::Ground;
 use crate::control::player::{Footing, Player, PlayerMode};
 
@@ -108,8 +107,6 @@ impl Ships {
                 ship.water = Some((centre, terrain.water_radius_m(centre)));
             }
         }
-        let flying = self.ships.iter().filter(|s| !s.only_stands());
-        self.scout.look(terrain, flying.map(|s| &s.state));
         let waters: Vec<_> = self.ships.iter().filter_map(|s| s.water).collect();
         self.spent.ground_ms += ms_since(begin);
         let begin = Instant::now();
@@ -129,8 +126,6 @@ impl Ships {
     /// new ground is there.
     pub(crate) fn change_worlds(&mut self) {
         self.ground.clear(&mut self.physics);
-        // A job of the old world may never run.
-        self.scout = Scout::default();
         for ship in &mut self.ships {
             ship.water = None;
             ship.unpark();

@@ -19,7 +19,6 @@ use super::door::{DoorState, Placed};
 use super::field::HullField;
 use super::ground::GroundPatches;
 use super::model::{Drive, ShipModel};
-use super::scout::Scout;
 
 /// What a build came to, for a tool to show.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -136,7 +135,6 @@ pub struct Ships {
     pub(super) next_id: u32,
     pub(super) physics: Physics,
     pub(super) ground: GroundPatches,
-    pub(super) scout: Scout,
     /// `--no-ships` leaves them out of the picture; they are there all the same.
     pub(super) draw: bool,
     pub(super) draws: Vec<ShipDraw>,
@@ -220,7 +218,6 @@ impl Ships {
             next_id: 0,
             physics: Physics::new(),
             ground: GroundPatches::default(),
-            scout: Scout::default(),
             draw,
             draws: Vec::new(),
             to_free: Vec::new(),

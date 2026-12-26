@@ -161,7 +161,7 @@ fn level_of(sampler: &PlanetSampler, voxel_m: f64) -> u8 {
 
 /// Height of `p` over the ground as a ship `away_m` from it sees it: the nearer the ship is to `p`
 /// and to the ground, the finer.
-pub(super) fn seen_above_ground_m(sampler: &PlanetSampler, p: DVec3, away_m: f64) -> f64 {
+fn seen_above_ground_m(sampler: &PlanetSampler, p: DVec3, away_m: f64) -> f64 {
     let rough_m = roughly_above_ground_m(sampler, p);
     let up = p.normalize_or_zero();
     let above =

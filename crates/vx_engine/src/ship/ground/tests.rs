@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use vx_core::{JobSystem, PackedVertex, PlanetParams, WorldConfig, WorldPos};
+use vx_core::{JobSystem, PackedVertex, WorldConfig, WorldPos};
 use vx_render::{
     ChunkFade, ChunkPlacement, InstanceHandle, InstancePlacement, MeshHandle, MeshUpload, PoolError,
 };
@@ -305,4 +305,34 @@ fn the_height_over_the_ground_agrees_with_the_ground() {
         "97 m apart: mean {mean_us:.0} us, p99 {:.0}, worst {:.0}",
         cold_us[990], cold_us[999]
     );
+}
+
+/// The presets, and the default planet at 10 km and 600 km of radius.
+fn planets() -> Vec<(&'static str, PlanetParams)> {
+    let preset = |name| (name, PlanetParams::load_preset(name).unwrap());
+    let default = PlanetParams::default();
+    vec![
+        preset("default"),
+        preset("light-dry-old"),
+        preset("heavy-wet-young"),
+        ("10 km", default.with_radius_km(10.0)),
+        ("600 km", default.with_radius_km(600.0)),
+    ]
+}
+
+/// The noise, the filter and the deepest canyon may stand on top of each other.
+#[test]
+fn no_patch_is_waited_for_only_above_all_that_the_generator_adds() {
+    for (name, planet) in planets() {
+        let gravity = (9.81 / planet.surface_gravity_m_s2).min(2.0);
+        let (terrain, atlas) = (&planet.terrain, &planet.atlas);
+        let filter_m = 2.0 * terrain.erosion_amplitude_m;
+        let sum_m = terrain.relief_noise_m + filter_m + atlas.canyon_depth_m * gravity;
+        println!(
+            "{name}: {sum_m:.0} m in sum, free from {:.0} m",
+            sky_m(&planet)
+        );
+        assert!(sky_m(&planet) > sum_m, "{name}");
+    }
+    assert!(sky_m(&PlanetParams::load_preset("default").unwrap()) > 2_160.0);
 }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use glam::{DVec3, Vec3};
-use vx_core::{CancelToken, Priority};
+use vx_core::{CancelToken, PlanetParams, Priority};
 use vx_physics::{Ground, GroundKey, Physics};
 use vx_voxel::{Brush, Chunk, ChunkKey, PackedMesh, mesh_chunk};
 use vx_worldgen::PlanetSampler;
@@ -28,14 +28,15 @@ const MOST_LOOKS: f64 = 96.0;
 /// At most this many chunks are looked at for the first time in one look ahead, the most urgent
 /// first; the next look goes on, so the ships' own spheres fill up whatever their number.
 const MOST_NEW: usize = 64;
-/// No ground reaches this high over the smoothed ground of the atlas: some 200 m were measured on
-/// the shipped planet, whose shape noise is 500 m.
-const SKY_M: f64 = 1_000.0;
-const SKY_PER_NOISE: f64 = 2.0;
+/// Largest gain of a canyon's depth on a light world, `GRAVITY_CAP` of the canyons in
+/// `vx_worldgen`.
+const CANYON_GRAVITY_CAP: f64 = 2.0;
+/// Over the sum in [`sky_m`], for the landmarks that the atlas does not hold in full.
+const SKY_MARGIN_M: f64 = 250.0;
 /// Chunks of this level are asked for edits up there.
 const EDITS_LEVEL: u8 = 5;
 /// Steps between two looks ahead.
-pub(super) const LOOK_EVERY_STEPS: u64 = 8;
+const LOOK_EVERY_STEPS: u64 = 8;
 /// Steps after which a patch that nobody wants any more is dropped.
 const KEEP_STEPS: u64 = (5.0 / STEP_S) as u64;
 
@@ -158,11 +159,19 @@ struct Patch {
 
 type Made = (ChunkKey, u64, Option<Ground>);
 
+/// The height over the atlas's elevation that is free of generated ground: the sum of the shape
+/// noise, both ways of the erosion filter, the deepest canyon at the planet's gravity and a margin.
+fn sky_m(planet: &PlanetParams) -> f64 {
+    let gravity = PlanetParams::REFERENCE_GRAVITY_M_S2 / planet.surface_gravity_m_s2;
+    let canyon_m = planet.atlas.canyon_depth_m * gravity.min(CANYON_GRAVITY_CAP);
+    let terrain = &planet.terrain;
+    terrain.relief_noise_m + 2.0 * terrain.erosion_amplitude_m + canyon_m + SKY_MARGIN_M
+}
+
 /// Whether a sphere may reach into ground, generated or placed. False only far above all of it,
 /// where a ship may be too fast for any patch to come in time.
 fn may_touch_ground(terrain: &Terrain, centre_m: DVec3, radius_m: f64) -> bool {
-    let sky_m = SKY_M + SKY_PER_NOISE * terrain.planet.terrain.relief_noise_m;
-    if terrain.roughly_above_ground_m(centre_m) - radius_m < sky_m {
+    if terrain.roughly_above_ground_m(centre_m) - radius_m < sky_m(terrain.planet) {
         return true;
     }
     let level = EDITS_LEVEL.min(terrain.config.lod_levels as u8 - 1);
