@@ -320,7 +320,7 @@ fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
         memory.vegetation_bytes,
         fixed_bytes(INITIAL_BATCHES) + prepared.uploaded_bytes() + prepared.atlas_bytes()
     );
-    assert!(memory.vegetation_bytes <= vegetation_bytes_at_most(&prepared));
+    assert!(memory.vegetation_bytes <= vegetation_bytes_at_most(prepared));
     assert!(
         memory.vegetation_bytes <= Budgets::GPU_VEGETATION_BYTES,
         "{} bytes over the vegetation budget",
