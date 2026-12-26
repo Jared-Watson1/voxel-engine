@@ -130,9 +130,9 @@ starts and stops the engines, W and S ahead and back, A and D turn, Space and C 
 (to orbit: hold Space up to 25 km, then W until in orbit; C comes down), Left and Right
 drift, Shift faster, G legs, B ball turret, L lamps, X flight computer off and on, 1, 2 and 3
 fly the ship by itself to orbit, to the main ship and to the river valley (the same key
-again, or a flight key, takes it back), E stands up. Fly: WASD, Space or E up, Q or C down (up is away from the planet, speed follows
-altitude), scroll to scale the speed. Left mouse button applies the brush, B switches dig
-and place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab
+again, or a flight key, takes it back), E stands up. Fly: WASD, Space or E up, Q or C down
+(up is away from the planet, speed follows altitude), scroll to scale the speed. Left mouse
+button applies the brush, B switches dig and place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab
 cycles the active one, Backspace removes it. Landmarks within sight show as faint marks with
 their name; arriving at one finds it (a named waypoint); L lists the sighted and found ones.
 H toggles the HUD, F3 the debug overlay. , and . slow or speed up time (the slowest step

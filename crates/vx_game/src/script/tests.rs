@@ -20,7 +20,7 @@ use winit::keyboard::KeyCode;
 use super::goals::{Found, Goal, Search};
 use super::helm::Helm;
 use super::measure::{CourseRun, Results};
-use super::{Script, Stage, Step, Trip, in_orbit_at, no_way, patience_s, trips};
+use super::{Script, Stage, Step, Trip, in_orbit_at, no_way, nose_off_deg, patience_s, trips};
 use crate::aboard::{Player, see};
 use crate::courses::{self, Destination, Places, Press};
 use crate::pilot::{Pilot, Seen};
@@ -194,7 +194,8 @@ impl Rig {
                 let set = self.physics.set_course(self.id, course, &self.planet);
                 set.unwrap_or_else(|why| panic!("{why}"));
                 self.heading_for = Some(to);
-                self.pilot.begin_course();
+                self.pilot
+                    .begin_course(matches!(course, Course::Land { .. }));
                 self.keys = MoveInput::default();
                 // The engine starts them before it asks the physics.
                 let controls = self.physics.controls_mut(self.id).unwrap();
@@ -475,17 +476,13 @@ fn by_courses(mut rig: Rig) {
     let off_m = state.pose.position_m.distance(rig.home.position_m);
     println!("{}", rig.results.trip_line("courses"));
     assert!(off_m < Stage::Courses.home_within_m(), "{off_m} m off");
-    let nose = state.pose.dir_out(DVec3::NEG_Z);
-    assert!(nose.dot(rig.home.dir_out(DVec3::NEG_Z)) > 0.99);
+    let nose_deg = nose_off_deg(&rig.home, &state.pose);
+    assert!(nose_deg < Stage::Courses.nose_within_deg(), "{nose_deg}");
     assert_eq!(state.touchdowns, 1);
     assert_eq!(state.mode, FlightMode::Off);
     let wanted = Stage::Courses.courses();
     assert_eq!(rig.results.missed_courses(wanted), Vec::<String>::new());
     assert!(!rig.results.hull_on_ground);
-    let [up, down] = &rig.results.courses[..] else {
-        panic!("two courses");
-    };
-    assert!(up.arrival_m_s < 1.0 && down.arrival_m_s < 1.0);
 }
 
 #[test]
@@ -493,30 +490,51 @@ fn the_courses_fly_to_orbit_and_home() {
     by_courses(Rig::new(None));
 }
 
-/// Up from the seat and down again in every phase, and a key at the end of it.
+/// Up from the seat and down again as each phase begins, to orbit and back.
 #[test]
-fn whoever_sits_down_leaves_a_course_alone_and_a_key_takes_the_ship() {
+fn whoever_stands_up_or_sits_down_in_any_phase_leaves_a_course_alone() {
+    let mut rig = Rig::new(None);
+    rig.seated = true;
+    rig.frame();
+    for to in [Destination::Orbit, Destination::Valley] {
+        rig.choose(to);
+        let begin = rig.t;
+        let mut phases = Vec::new();
+        while rig.heading_for.is_some() {
+            rig.frame();
+            let Some(phase) = rig.state().course.map(|p| p.phase) else {
+                continue;
+            };
+            if phases.last() != Some(&phase) {
+                phases.push(phase);
+                for seated in [false, true] {
+                    rig.seated = seated;
+                    for _ in 0..30 {
+                        rig.frame();
+                        let is_going = rig.heading_for == Some(to);
+                        // The last phase may be over within the second.
+                        assert!(is_going || phase == Phase::Settle, "{phase:?}");
+                    }
+                }
+            }
+            assert!(rig.t - begin < 600.0, "{phases:?}");
+        }
+        println!("{to:?}: {phases:?}");
+        assert_eq!(rig.ended, Some((to, CourseOver::Arrived)));
+        assert!(phases.len() >= 3, "{phases:?}");
+    }
+}
+
+#[test]
+fn a_key_takes_the_ship_from_a_course() {
     let mut rig = Rig::new(None);
     rig.seated = true;
     rig.frame();
     rig.choose(Destination::Orbit);
-    let mut phases = Vec::new();
-    while rig.heading_for.is_some() && rig.state().height_m < 6000.0 {
+    while rig.state().height_m < 1500.0 {
         rig.frame();
-        let phase = rig.state().course.map(|p| p.phase);
-        if phases.last() != Some(&phase) {
-            phases.push(phase);
-            for seated in [false, true] {
-                rig.seated = seated;
-                for _ in 0..30 {
-                    rig.frame();
-                    assert_eq!(rig.heading_for, Some(Destination::Orbit), "{phase:?}");
-                }
-            }
-        }
-        assert!(rig.t < 120.0, "{phases:?}");
+        assert!(rig.heading_for.is_some() && rig.t < 120.0);
     }
-    assert!(phases.contains(&Some(Phase::Climb)), "{phases:?}");
     // Neither R nor the legs' key ends it or stops the engines.
     let seen = rig.seen();
     for key in [KeyCode::KeyR, KeyCode::KeyG, KeyCode::KeyX] {
@@ -577,12 +595,24 @@ fn a_course_that_does_not_arrive_fails_the_run() {
         .map(|to| CourseRun {
             to,
             drift_m: Some(0.0),
+            arrival_m_s: 0.9,
+            orbit_m: Some(43_000.0),
             ..first.clone()
         })
         .into();
     assert_eq!(script.missed(), None);
     script.results.landed_off_m = 11.0;
     assert_eq!(script.missed().as_deref(), Some("landed 11 m off"));
+    script.results.landed_off_m = 9.0;
+    script.results.nose_off_deg = 6.0;
+    let told = script.missed();
+    assert_eq!(told.as_deref(), Some("the bow 6.0 degrees off"));
+    script.results.nose_off_deg = 4.0;
+    script.results.courses[0].orbit_m = Some(45_000.0);
+    script.results.courses[1].arrival_m_s = 1.2;
+    let told = script.missed();
+    let wanted = "an orbit 45.0 km up, 1.20 m/s at the river valley";
+    assert_eq!(told.as_deref(), Some(wanted));
     let line = script.bench_line().to_string();
     assert!(line.contains("orbit_course_s=1.0") && line.contains("valley_course_drift_mm=0.000"));
 }

@@ -9,11 +9,15 @@ use vx_engine::ship::CourseOver;
 use vx_engine::ship::physics::{FlightMode, Globe, ShipId, ShipState};
 use vx_engine::{BenchLine, Ctx, fixed, geometry};
 
-use crate::courses::Destination;
+use crate::courses::{Destination, ORBIT_M};
 use crate::pilot::{Seen, mode_name};
 use crate::ships::path;
 
 const LOG_EVERY_S: f64 = 0.1;
+/// The most speed against the goal at the end of a course, and how far off its height an orbit may
+/// be, as a share.
+const ARRIVES_M_S: f64 = 1.0;
+const HEIGHT_SHARE: f64 = 0.1;
 /// Below this speed a ship rests.
 pub const RESTS_M_S: f64 = 0.02;
 
@@ -30,6 +34,8 @@ pub struct CourseRun {
     pub drift_m: Option<f64>,
     /// Speed against the goal at the end: that into the ground, or what the orbit lacks.
     pub arrival_m_s: f64,
+    /// Of the orbit at the end over the planet's radius.
+    pub orbit_m: Option<f64>,
 }
 
 /// What came of it.
@@ -57,6 +63,8 @@ pub struct Results {
     pub failed: Option<String>,
     /// From the start of the trip to the last landing.
     pub landed_off_m: f64,
+    /// Between the bow at the start and at the last landing.
+    pub nose_off_deg: f64,
     pub frame_max_s: f64,
     /// The hull has touched the ground.
     pub hull_on_ground: bool,
@@ -125,6 +133,7 @@ impl Results {
                 fuel_kg: 0.0,
                 drift_m: None,
                 arrival_m_s: 0.0,
+                orbit_m: None,
             });
         }
         let Some(run) = self.courses.last_mut().filter(|run| run.over.is_none()) else {
@@ -140,8 +149,9 @@ impl Results {
         let over = over.unwrap_or(CourseOver::TakenBack);
         run.over = Some(over);
         run.arrival_m_s = match run.to {
-            Destination::Orbit => globe.map_or(0.0, |globe| {
+            Destination::Orbit => globe.map_or(f64::INFINITY, |globe| {
                 let centre_m = state.pose.point_out(state.centre_of_mass_m);
+                run.orbit_m = Some(centre_m.length() - globe.radius_m);
                 path::off_round_m_s(&globe, centre_m, state.velocity_m_s)
             }),
             Destination::Valley => state.touchdown_m_s,
@@ -172,6 +182,14 @@ impl Results {
             let name = run.to.name();
             if run.over != Some(CourseOver::Arrived) {
                 missed.push(format!("no arrival at {name}"));
+            }
+            if run.arrival_m_s > ARRIVES_M_S {
+                missed.push(format!("{:.2} m/s at {name}", run.arrival_m_s));
+            }
+            if let Some(m) = run.orbit_m
+                && (m - ORBIT_M).abs() > HEIGHT_SHARE * ORBIT_M
+            {
+                missed.push(format!("an orbit {:.1} km up", m * 1.0e-3));
             }
             if run.drift_m.is_none() {
                 missed.push(format!("no drift measured on the way to {name}"));
