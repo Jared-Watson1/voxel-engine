@@ -74,6 +74,19 @@ impl ViewController {
         }
     }
 
+    /// Holds or releases a movement key for a script: an automated run takes no input, so the key
+    /// stays as set until the script changes it or [`ViewController::release_keys`] runs.
+    pub fn hold_key(&mut self, code: KeyCode, pressed: bool) {
+        self.set_key(code, pressed);
+    }
+
+    /// Turns the view, on foot and flying, to look along `direction` in the body fixed frame,
+    /// level with the local horizon; a direction closer to vertical than the pitch limit allows
+    /// is clamped to it, and a vertical one keeps the heading.
+    pub fn face(&mut self, direction: DVec3) {
+        self.camera.face(direction);
+    }
+
     pub fn release_keys(&mut self) {
         self.input = MoveInput::default();
     }
@@ -111,6 +124,62 @@ mod tests {
         assert!(view.input.forward && !view.input.up);
         view.release_keys();
         assert_eq!(view.input, MoveInput::default());
+    }
+
+    #[test]
+    fn a_script_holds_keys_until_it_lets_go() {
+        let mut view = view();
+        view.hold_key(KeyCode::KeyW, true);
+        view.hold_key(KeyCode::ShiftLeft, true);
+        assert!(view.input.forward && view.input.boost);
+        view.hold_key(KeyCode::KeyW, false);
+        assert!(!view.input.forward && view.input.boost);
+    }
+
+    #[test]
+    fn face_points_the_view_along_a_direction_at_the_poles_and_elsewhere() {
+        let projection = Projection {
+            fov_y_rad: 1.0,
+            aspect: 1.5,
+            near_m: 0.05,
+        };
+        let radius_m = 10_000.0;
+        let places = [
+            DVec3::Y,
+            -DVec3::Y,
+            DVec3::new(0.3, 0.8, -0.5).normalize(),
+            DVec3::X,
+            DVec3::new(1.0, 1.0e-9, 0.0).normalize(),
+        ];
+        for up in places {
+            for mode in [PlayerMode::Fly, PlayerMode::Walk] {
+                let position = WorldPos::body_fixed(up * radius_m);
+                let camera = FlyCamera::looking_at(
+                    position,
+                    up * radius_m + up.any_orthonormal_vector(),
+                    projection,
+                );
+                let mut player = Player::new(mode, position);
+                player.stand_under_eye(position.m, &radial_up);
+                let mut view = ViewController::new(camera, player, true);
+                // Directions on the horizon and tilted up and down by less than the pitch limit.
+                let east = up.any_orthonormal_vector();
+                let north = up.cross(east);
+                for turn in 0..12 {
+                    let a = f64::from(turn) * std::f64::consts::TAU / 12.0;
+                    let level = east * a.cos() + north * a.sin();
+                    for tilt in [0.0_f64, 0.4, -0.4] {
+                        let want = level * tilt.cos() + up * tilt.sin();
+                        view.face(want);
+                        let got = view.camera.forward();
+                        assert!(
+                            (got - want).length() < 1.0e-6,
+                            "{up:?} {mode:?} {a} {tilt}: {got:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

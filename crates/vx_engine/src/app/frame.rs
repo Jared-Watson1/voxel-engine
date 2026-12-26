@@ -328,12 +328,10 @@ impl Running {
         let _ = self.budget_monitor.check(&uses);
 
         if let Some(image) = self.renderer.poll_capture() {
-            let path = self
-                .capture_path
-                .take()
-                .unwrap_or_else(capture::default_path);
+            let path = self.captures.arrived();
             capture::spawn_write(image, path, self.capture_tx.clone());
         }
+        self.start_next_capture();
         let exit = self.poll_captures_and_automation(game, args);
         profiling::finish_frame!();
         exit.or(self.quit.then_some(0))
@@ -429,6 +427,7 @@ impl Running {
                     self.last_capture = Some(format!("failed: {e}"));
                 }
             }
+            self.captures.written();
             self.automation = self.automation.capture_written();
         }
 
@@ -444,14 +443,16 @@ impl Running {
             world_since: self.world_since,
             has_world: scene.is_some(),
             world_failed: self.world_error.is_some(),
-            settled: before == Automation::WaitingForWorld
-                && scene.is_some_and(PlanetScene::is_settled),
+            settled: before == Automation::WaitingForWorld && scene.is_some_and(ready_to_measure),
             rivers_pending: scene.is_some_and(PlanetScene::rivers_pending),
             exposure_settled: self.exposure.settled(readout),
             bench_seconds: args.bench_seconds,
             has_flight: self.view.flight.is_some(),
             flight_done: self.view.flight.as_ref().is_some_and(Flight::done),
             has_screenshot: args.screenshot.is_some(),
+            scripted: args.scripted,
+            // A picture of the last stage is on its way before the run ends.
+            finished: self.script_finished && self.captures.is_idle(),
         };
         let (after, action) = before.advance(now, &inputs);
         self.automation = after;
@@ -508,6 +509,13 @@ impl Running {
             }
         }
     }
+}
+
+/// Everything a measurement or a script waits for before it starts: the planet around the view
+/// has streamed in. Whatever else must be there (the ships spawned at the start, with their
+/// ground) is added here.
+fn ready_to_measure(scene: &PlanetScene) -> bool {
+    scene.is_settled()
 }
 
 #[cfg(test)]

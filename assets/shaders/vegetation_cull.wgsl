@@ -18,8 +18,8 @@
 // A model changes its level the same way in the main view: in the last `LOD_BAND` before the
 // change the instance is in the lists of both levels, which `vegetation.wgsl` dithers.
 //
-// `Frame` repeats the definition in `terrain.wgsl`; `Params`, `View`, `Batch`, `Model`, `Draw`
-// and `Args` match `CullParams`, `ViewEntry`, `BatchEntry`, `ModelEntry`, `DrawEntry` and
+// `Frame` repeats the definition in `terrain.wgsl`; `Params`, `ClearBox`, `View`, `Batch`, `Model`, `Draw`
+// and `Args` match `CullParams`, its `clear`, `ViewEntry`, `BatchEntry`, `ModelEntry`, `DrawEntry` and
 // `wgpu::util::DrawIndexedIndirectArgs` in `crates/vx_render/src/vegetation.rs`; `Instance`
 // matches `vx_core::flora::PackedInstance` (engineering rule 9).
 
@@ -54,6 +54,20 @@ struct Params {
     batch_count: u32,
     // Index of the first write cursor in `counters`.
     counter_stride: u32,
+    // Boxes of `clear` in use.
+    clear_count: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    clear: array<ClearBox, MAX_CLEAR_BOXES>,
+};
+
+// A box about a ship in which no plant stands (D91): the rows that take a position relative to the
+// camera into the box, -1 to 1 along each axis.
+struct ClearBox {
+    row0: vec4<f32>,
+    row1: vec4<f32>,
+    row2: vec4<f32>,
 };
 
 struct View {
@@ -130,6 +144,8 @@ struct Visible {
 
 // vegetation.rs MAX_VIEWS: the main view and one per shadow cascade.
 const MAX_VIEWS: u32 = 5u;
+// vegetation.rs MAX_CLEAR_BOXES: two per ship.
+const MAX_CLEAR_BOXES: u32 = 16u;
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> params: Params;
@@ -241,6 +257,18 @@ fn fade_scale(flags: u32, layer: u32) -> f32 {
 }
 // END S
 
+// Whether a ship keeps the foot of a plant at camera relative `position` clear.
+fn under_a_ship(position: vec3<f32>) -> bool {
+    let p = vec4<f32>(position, 1.0);
+    for (var i = 0u; i < params.clear_count; i++) {
+        let q = vec3<f32>(dot(params.clear[i].row0, p), dot(params.clear[i].row1, p), dot(params.clear[i].row2, p));
+        if max(abs(q.x), max(abs(q.y), abs(q.z))) <= 1.0 {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct Decision {
     keep: bool,
     draw: u32,
@@ -269,7 +297,7 @@ fn decide(view: u32, batch: Batch, index: u32) -> Decision {
     }
     let range = params.range_m[min(model.layer, 3u)];
     let d = length(position);
-    if d >= range {
+    if d >= range || under_a_ship(position) {
         return out;
     }
     var scale = f32((inst.w2 >> 16u) & 0xffu) / INSTANCE_UNIT_SCALE;

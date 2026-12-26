@@ -41,6 +41,7 @@ pollster = "1.0.1"
 profiling = "1.0.18"
 puffin = "0.20.0"
 puffin_http = "0.17.0"
+rapier3d-f64 = { version = "=0.36.1", default-features = false, features = ["dim3", "f64", "std", "enhanced-determinism"] }
 ron = "0.12.2"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
