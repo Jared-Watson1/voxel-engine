@@ -5,7 +5,7 @@ use std::f32::consts::TAU;
 
 use glam::Vec3;
 
-use super::super::build::{Cells, FILLED, fillings, linear};
+use super::super::build::{Cells, FILLED, Filling, fillings, linear};
 use super::super::mesh::{FACES, axes, hull_face, is_glass, looks_ahead};
 use super::super::model::{Lamp, Paint, PaintKind, ShipModel};
 
@@ -25,6 +25,8 @@ pub(super) const HULL: u8 = 1;
 const PART: u8 = 2;
 /// A shut door, likewise.
 const DOOR: u8 = 3;
+/// A glow too small to block a ray, which takes its light along and goes on.
+const GLINT: u8 = 4;
 
 /// A solid part's share in what a ray meets, or a door's.
 #[derive(Debug, Clone, Copy)]
@@ -32,12 +34,15 @@ pub(super) struct Stuff {
     pub(super) colour: Vec3,
     glow: Vec3,
     lamp: Vec3,
+    /// Share of the cell's face that glows.
+    cover: f32,
 }
 
 const DOOR_STUFF: Stuff = Stuff {
     colour: Vec3::splat(0.4),
     glow: Vec3::ZERO,
     lamp: Vec3::ZERO,
+    cover: 0.0,
 };
 
 /// A voxel face of the hull.
@@ -56,7 +61,7 @@ pub(super) struct Scene {
     pub(super) kind: Vec<u8>,
     /// Coded as in the hull.
     pub(super) room: Vec<u8>,
-    /// Index into `stuff` of the cells of kind [`PART`].
+    /// Index into `stuff` of the cells of kind [`PART`] and [`GLINT`].
     stuff_of: Vec<u32>,
     stuff: Vec<Stuff>,
     pub(super) faces: Vec<HullFace>,
@@ -90,6 +95,21 @@ impl Hit {
     }
 }
 
+/// What a ray meets: its end and the first small glow on its way, 0 or 1 plus an index into the
+/// scene's stuff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Sight {
+    pub(super) hit: Hit,
+    glint: u32,
+}
+
+impl Sight {
+    pub(super) const DARK: Self = Self {
+        hit: Hit::DARK,
+        glint: 0,
+    };
+}
+
 /// Radiosity a paint gives off with the lamps on and with them off.
 fn own_light(paint: &Paint) -> [Vec3; 2] {
     let light = |strength: f32| linear(paint.rgb) * strength * GLOW_LIGHT;
@@ -115,20 +135,35 @@ impl Scene {
             room[c] = hull.room[h];
         }
         let mut stuff_of = vec![0; cells.len()];
-        let mut stuff = Vec::new();
+        // The parts in each cell together, in the order in which cells are first met.
+        let mut filled: Vec<(usize, Filling)> = Vec::new();
         for part in model.parts.iter().filter(|p| p.solid) {
             fillings(part, &cells, |c, f| {
-                if f.opaque > FILLED && kind[c] != HULL {
-                    // The share of the cell's face that a lump of the glowing volume covers.
-                    let seen = f.glowing.max(1e-6).powf(-1.0 / 3.0) * GLOW_LIGHT;
-                    kind[c] = PART;
-                    stuff_of[c] = stuff.len() as u32;
-                    stuff.push(Stuff {
-                        colour: f.colour / f.opaque,
-                        glow: f.glow * seen,
-                        lamp: f.lamp * seen,
-                    });
+                if kind[c] == HULL || f.opaque == 0.0 {
+                    return;
                 }
+                if stuff_of[c] == 0 {
+                    filled.push((c, Filling::default()));
+                    stuff_of[c] = filled.len() as u32;
+                }
+                filled[stuff_of[c] as usize - 1].1.add(f);
+            });
+        }
+        let mut stuff = Vec::with_capacity(filled.len());
+        for (i, (c, f)) in filled.iter().enumerate() {
+            stuff_of[*c] = i as u32;
+            kind[*c] = match () {
+                () if f.opaque > FILLED => PART,
+                () if f.glowing > 0.0 => GLINT,
+                () => FREE,
+            };
+            let cover = f.glow_cover();
+            let light = cover / f.glowing.max(1e-6) * GLOW_LIGHT;
+            stuff.push(Stuff {
+                colour: f.colour / f.opaque,
+                glow: f.glow * light,
+                lamp: f.lamp * light,
+                cover,
             });
         }
         for door in &model.doors {
@@ -260,8 +295,15 @@ impl Scene {
     }
 
     /// Follows a ray from `p` along `d`, both in cells, for `length` times `d`. A ray that starts
-    /// in a doorway belongs to the side `inside` says, and does not come out on the other.
-    pub(super) fn trace(&self, p: Vec3, d: Vec3, length: f32, inside: Option<bool>) -> Hit {
+    /// in a doorway belongs to `room`, coded as in the hull, and does not come out on the other
+    /// side.
+    pub(super) fn trace(&self, p: Vec3, d: Vec3, length: f32, room: Option<u8>) -> Sight {
+        let mut glint = 0;
+        let hit = self.follow(p, d, length, room, &mut glint);
+        Sight { hit, glint }
+    }
+
+    fn follow(&self, p: Vec3, d: Vec3, length: f32, room: Option<u8>, glint: &mut u32) -> Hit {
         let mut at = [0, 1, 2].map(|k| p[k].floor() as i32);
         let size = self.cells.size.map(|s| s as i32);
         if (0..3).any(|k| at[k] < 0 || at[k] >= size[k]) {
@@ -314,7 +356,7 @@ impl Scene {
                     .face_at(cell, face)
                     .map_or(Hit::DARK, |f| Hit(f as u32));
             }
-            if !left && start == DOOR && inside.is_some_and(|i| i != (self.room[cell] != 0)) {
+            if !left && start == DOOR && room.is_some_and(|r| r != self.room[cell]) {
                 return Hit(Hit::STUFF);
             }
             if !left && kind == start {
@@ -324,6 +366,7 @@ impl Scene {
             match kind {
                 PART => return Hit(Hit::STUFF | (self.stuff_of[cell] + 1)),
                 DOOR => return Hit(Hit::STUFF),
+                GLINT if *glint == 0 => *glint = self.stuff_of[cell] + 1,
                 _ => {}
             }
         }
@@ -340,8 +383,19 @@ impl Scene {
         })
     }
 
+    /// Light of the small glow a ray passed, and the share of the view that it leaves.
+    pub(super) fn glint(&self, sight: &Sight, set: usize) -> (Vec3, f32) {
+        match sight.glint.checked_sub(1) {
+            None => (Vec3::ZERO, 1.0),
+            Some(i) => {
+                let stuff = &self.stuff[i as usize];
+                (stuff.own(set), 1.0 - stuff.cover)
+            }
+        }
+    }
+
     /// Light straight from the lamps of a set on a face at `p`.
-    pub(super) fn direct(&self, p: Vec3, normal: Vec3, set: usize, inside: Option<bool>) -> Vec3 {
+    pub(super) fn direct(&self, p: Vec3, normal: Vec3, set: usize, room: Option<u8>) -> Vec3 {
         let mut light = Vec3::ZERO;
         for lamp in &self.lamps[set] {
             let to = lamp.at - p;
@@ -351,7 +405,7 @@ impl Scene {
             if !(r < lamp.reach * LAMP_END && cosine > 0.0) {
                 continue;
             }
-            if self.trace(p, to / r, r - LAMP_GAP, inside) != Hit::SKY {
+            if self.trace(p, to / r, r - LAMP_GAP, room).hit != Hit::SKY {
                 continue;
             }
             let falloff = (1.0 - r / (lamp.reach * LAMP_END)) / (1.0 + (r / lamp.reach).powi(2));

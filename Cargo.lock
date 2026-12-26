@@ -3283,7 +3283,9 @@ dependencies = [
  "profiling",
  "puffin",
  "puffin_http",
+ "ron",
  "serde",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
  "vx_core",
@@ -3344,6 +3346,7 @@ dependencies = [
  "glam 0.34.1",
  "png",
  "vx_core",
+ "vx_engine",
  "vx_voxel",
  "vx_worldgen",
 ]

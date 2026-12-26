@@ -1,0 +1,14 @@
+{
+  "files": [
+    "voxel.js",
+    "cockpit.js",
+    "kit.js",
+    "parts.js",
+    "hauler4.js"
+  ],
+  "make": "HAULER.build({hull:'B',landed:true,cargo:false,crew:'berths'})",
+  "states": {
+    "flying": "HAULER.build({hull:'B',landed:false,cargo:false,crew:'berths'})"
+  },
+  "origin": "HAULER.at(0,0,0)"
+}

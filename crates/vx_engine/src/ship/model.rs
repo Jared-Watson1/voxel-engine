@@ -51,7 +51,10 @@ pub struct Hull {
     pub voxel_m: f64,
     /// Corner of cell (0, 0, 0) in ship space.
     pub at_m: DVec3,
-    /// 0 outside, else 1 plus the index of the room the empty cell belongs to.
+    /// 0 outside, else 1 plus the index of the room the empty cell belongs to. The cells of an
+    /// outer doorway split: the layers next to the room are the room's, the outermost is 0, so
+    /// that a shut door has a lit side and a side in the open. A door between two rooms splits
+    /// likewise into the one and the other.
     pub room: Vec<u8>,
     /// Paint of a solid cell's faces that border a room, same coding as the grid; 0 keeps the
     /// cell's own.

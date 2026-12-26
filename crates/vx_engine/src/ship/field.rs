@@ -20,10 +20,14 @@ pub struct HullField {
 }
 
 impl HullField {
+    /// Empty cells on every side. The outermost samples sit half a cell within the lattice.
+    pub(super) fn border_cells(voxel_m: f64) -> f64 {
+        (BORDER_M / voxel_m + 0.5).ceil()
+    }
+
     pub(crate) fn new(model: &ShipModel, threads: usize) -> Self {
         profiling::scope!("ship field");
-        // The outermost samples sit half a cell within the lattice.
-        let border = (BORDER_M / model.hull.voxel_m + 0.5).ceil() as usize;
+        let border = Self::border_cells(model.hull.voxel_m) as usize;
         let cells = Cells::around(model, border, |p| p.solid);
         let (solid, room) = Self::occupancy(model, &cells);
         let outside = squares_to(&cells, &solid, threads);

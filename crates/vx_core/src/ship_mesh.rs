@@ -108,3 +108,35 @@ impl ShipMesh {
 }
 
 const _: () = assert!(size_of::<ShipVertex>() == 24);
+
+/// The word of an `Rgb9e5Ufloat` texel: 9 bits per colour, red lowest, and a shared exponent.
+/// NaN is dark.
+pub fn rgb9e5(light: [f32; 3]) -> u32 {
+    let light = light.map(|v| v.clamp(0.0, 65408.0));
+    let max = light.iter().copied().fold(0.0, f32::max);
+    if light.iter().any(|v| v.is_nan()) || max < 2f32.powi(-25) {
+        return 0;
+    }
+    // The biased exponent of f32 is floor(log2) + 127; the texel's has a bias of 15.
+    let mut exponent = ((max.to_bits() >> 23) as i32 - 127 + 16).max(0);
+    if (max / 2f32.powi(exponent - 24)).round() > 511.0 {
+        exponent += 1;
+    }
+    let [r, g, b] = light.map(|v| (v / 2f32.powi(exponent - 24)).round() as u32);
+    r | g << 9 | b << 18 | (exponent as u32) << 27
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_light_word_has_the_format_of_the_graphics_apis() {
+        // 1.0 is a mantissa of 256 with an exponent of 16.
+        assert_eq!(rgb9e5([1.0, 0.0, 0.0]), 256 | 16 << 27);
+        assert_eq!(rgb9e5([0.0, 0.5, 1.0]), 128 << 9 | 256 << 18 | 16 << 27);
+        assert_eq!(rgb9e5([0.0; 3]), 0);
+        assert_eq!(rgb9e5([f32::NAN; 3]), 0);
+        assert_eq!(rgb9e5([0.999_99, 0.0, 0.0]), 256 | 16 << 27);
+    }
+}
