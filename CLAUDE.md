@@ -67,7 +67,7 @@ crates/vx_physics      rigid body integration, SDF terrain colliders, character 
 crates/vx_engine       the library a game builds on: window, loop, startup thread, planet scene, view and walker, overlay, measuring harness, the `Game` trait
 crates/vx_engine/examples/digger.rs   a second, small game on the engine
 crates/vx_game         this game: key bindings, brush, waypoints, landmarks, HUD, its flags and usage text
-crates/vx_tools        planet atlas viewer, chunk inspector, headless benchmarks
+crates/vx_tools        planet atlas viewer, chunk inspector, asset check, headless benchmarks
 assets/                   shaders (WGSL), config (RON), CC0 textures, data tables, voxel models from drawings (models/, D83); no hand authored meshes
 ```
 
@@ -77,7 +77,7 @@ M4.6 additions: `vx_core` (`FloraParams`, `PackedInstance`, the canopy bits of `
 
 M3 additions: `vx_core` (`AtlasParams`, the reworked `TerrainParams`, `Budgets::WATER_MS`), `vx_voxel` (`Material` ids 6 to 12, `LodTree::with_shell_test`), `vx_worldgen` (`atlas` with `PlanetAtlas`, its channels on face grids with ghost rings, mips, the surface range pyramid, the placeholder and the cache file; `rivers::river_tiles`; the sampler reading the atlas), `vx_render` (`WaterLevelMap`, `WaterView`, the river mesh API, the river depth and water passes, `water.wgsl` and `river.wgsl`), `vx_engine` (the atlas on the startup thread with its progress for the HUD, the river tile set, the root count guard, the spawn on land), `vx_tools` (`atlas` viewer, `bench-chunk --atlas-cells --placeholder`). M3 close additions: `Budgets::GPU_WATER_BYTES` and `GPU_FRAME_TARGET_BYTES` with `Renderer::gpu_memory()`, `vx_render::TERRAIN_MATERIAL_IDS` (13) and `frustum_planes`, `vx_engine::scene::rivers::RiverCull`, the determinism scan's allow list in `vx_worldgen`.
 
-`vx` is short for Voxel Engine. Dependencies point downward only: `vx_core` depends on nothing in the workspace. `vx_render` never depends on `vx_worldgen` or `vx_physics`; it receives meshes and parameters. `vx_engine` depends on `vx_core`, `vx_voxel`, `vx_worldgen`, `vx_universe` and `vx_render`, and only games depend on `vx_engine`.
+`vx` is short for Voxel Engine. Dependencies point downward only: `vx_core` depends on nothing in the workspace. `vx_render` never depends on `vx_worldgen` or `vx_physics`; it receives meshes and parameters. `vx_engine` depends on `vx_core`, `vx_voxel`, `vx_worldgen`, `vx_universe` and `vx_render`, and only games and `vx_tools` (the asset check) depend on `vx_engine`.
 
 ### Where new work goes (D65)
 
