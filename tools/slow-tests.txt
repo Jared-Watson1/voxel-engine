@@ -13,6 +13,7 @@ vx_engine scene::world::tests::released_chunks_fade_out_as_ghosts
 vx_engine scene::world::tests::the_lead_refines_ahead_at_both_ends_of_its_range
 vx_engine scene::world::tests::without_a_crossfade_every_level_change_in_view_is_a_pop
 vx_game discovery::tests::the_horizon_hides_a_form
+vx_physics tests::fast::an_orbit_left_alone_comes_back
 vx_render ao::tests::ao_pass_times_at_1080p
 vx_render atmosphere::ring_tests::the_orbit_ring_is_under_twice_the_median_step
 vx_render atmosphere::tests::gpu_pass_times_at_1080p

@@ -442,16 +442,13 @@ fn land(ship: &mut Flown, controls: Controls) {
         ship.name, state.touchdown_m_s
     );
     assert_eq!(state.touchdowns, 1);
-    assert!(
-        state.touchdown_m_s
-            < 0.5
-                * ship
-                    .physics
-                    .desc(ship.id)
-                    .unwrap()
-                    .handling
-                    .hard_landing_m_s
-    );
+    let hard_m_s = ship
+        .physics
+        .desc(ship.id)
+        .unwrap()
+        .handling
+        .hard_landing_m_s;
+    assert!(state.touchdown_m_s < 0.5 * hard_m_s);
     assert!(!state.hull_on_ground);
 }
 
