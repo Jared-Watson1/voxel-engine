@@ -111,7 +111,7 @@ fn edge(dir: Vec2, to_px: impl Fn(Vec2) -> (f32, f32)) -> Marker {
 
 /// East and north unit vectors of the tangent plane at `up` (north towards body +Y; at the poles
 /// any perpendicular pair).
-pub(crate) fn tangent_axes(up: DVec3) -> (DVec3, DVec3) {
+pub fn tangent_axes(up: DVec3) -> (DVec3, DVec3) {
     let east = DVec3::Y.cross(up);
     let east = if east.length_squared() < 1.0e-12 {
         up.any_orthonormal_vector()

@@ -31,5 +31,10 @@ vx_voxel.workspace = true
 vx_worldgen.workspace = true
 winit.workspace = true
 
+# Its search for a place to stand has tests.
+[[example]]
+name = "viewer"
+test = true
+
 [lints]
 workspace = true

@@ -1,26 +1,31 @@
 //! Looks at ships while they are made: an asset stands on the ground before the player, who walks
 //! round and into it, and is built again whenever its files change.
 
+#[path = "viewer/room.rs"]
+mod room;
+#[path = "viewer/site.rs"]
+mod site;
+
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use anyhow::Context as _;
 use glam::DVec3;
-use vx_core::{Pose, WorldPos};
-use vx_engine::ship::model::{Drive, ShipModel, SpotKind};
+use vx_core::{CancelToken, Priority, WorldPos};
+use vx_engine::ship::model::{Drive, SpotKind};
 use vx_engine::ship::physics::ShipId;
 use vx_engine::ship::{Ships, level_pose};
 use vx_engine::{
-    Ctx, EngineArgs, Game, Handled, InputEvent, PlanetScene, PlayerMode, SceneDesc, geometry,
+    Ctx, EngineArgs, Game, Handled, InputEvent, PlayerMode, STAGE_GAME, SceneDesc, geometry,
 };
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
-/// From the player to the asset's nearest side.
-const AWAY_M: f64 = 8.0;
+use site::{Bounds, EYE_M, Lens, Search, Site};
+
 /// The feet's centre over the ground.
 const FEET_M: f64 = 0.4;
-/// Eye height over a floor.
-const EYE_M: f64 = 1.7;
 /// Seconds a drive takes from one end to the other.
 const DRIVE_S: f64 = 1.0;
 
@@ -37,11 +42,12 @@ struct Viewer {
     /// `outside`, or a room by its name.
     view: String,
     ship: Option<ShipId>,
+    /// The search for a place for it.
+    searching: Option<Receiver<Site>>,
     /// The ship stands on the ground and the player before it.
     placed: bool,
-    /// The direction from the first stand to the asset.
-    ahead: DVec3,
-    stand: DVec3,
+    /// Around where to look for a place.
+    start: DVec3,
     lamps: bool,
     drive: usize,
     /// Share and target of the drive that runs.
@@ -59,10 +65,12 @@ viewer: look at a ship asset on the ground, from outside and from within
 
 USAGE: viewer [OPTIONS] [ASSET FOLDER]
 
-Without a folder it shows the first of assets/models.
+Without a folder it shows the first of assets/models. The asset stands on the nearest flat, dry and
+open ground, with the sun on the side that shows.
 
 OPTIONS:
-    --view <outside|room>   where the picture is taken from (default outside)
+    --view <outside|room>   where the picture is taken from (default outside); the room of an
+                            asset without a sheet is called inside
     --screenshot <path>     save a PNG once the asset is built, exit
     --time-of-day <f>       local solar time, fraction of a day (0.25 sunrise)
     --seed <n>              another planet (default 7)
@@ -78,6 +86,9 @@ to look, WASD walks, Shift sprints, Space jumps, V flies. E uses as well and get
 quits.";
     const CONTROLS: &'static str =
         "E use, RMB look, V fly, 1 2 3 time, L lamps, O doors, G drive, R run it, N next";
+
+    /// The pictures are for judging the look players get.
+    const AUTO_EXPOSURE: bool = true;
 
     fn parse_arg(
         args: &mut Args,
@@ -119,9 +130,9 @@ quits.";
             shown,
             view: args.view.unwrap_or_else(|| "outside".into()),
             ship: None,
+            searching: None,
             placed: false,
-            ahead: DVec3::ZERO,
-            stand: DVec3::ZERO,
+            start: DVec3::ZERO,
             lamps: true,
             drive: 0,
             share: 0.0,
@@ -133,12 +144,12 @@ quits.";
     fn scene_ready(&mut self, ctx: &mut Ctx) {
         // A rebuilt world may have other ground.
         self.placed = false;
+        self.searching = None;
         if self.ship.is_none() {
-            let (eye, ahead) = ctx.view.aim();
-            self.stand = eye.m;
-            self.ahead = ahead;
+            self.start = ctx.view.aim().0.m;
             self.show(ctx);
         }
+        ctx.shell.not_yet = self.ship.is_some();
     }
 
     fn input(&mut self, ctx: &mut Ctx, event: &InputEvent) -> Handled {
@@ -159,14 +170,12 @@ quits.";
 
     fn update(&mut self, ctx: &mut Ctx, dt_s: f64) {
         let Some(id) = self.ship else { return };
-        if !self.placed
-            && let (Some(scene), Some(model)) = (ctx.scene.as_deref(), ctx.ships.model(id))
-        {
-            let bounds = Bounds::of(model);
-            let pose = bounds.on_ground(scene, self.stand, self.ahead);
-            ctx.ships.place(id, pose);
-            self.placed = true;
-            self.look(ctx, id, pose);
+        if self.placed || ctx.ships.error(id).is_some() {
+            // From the frame after the one that moved the view, which has asked for its chunks.
+            ctx.shell.not_yet = false;
+        }
+        if !self.placed {
+            self.find_a_place(ctx, id);
         }
         if self.share != self.target
             && let Some(drive) = self.drives(ctx.ships).get(self.drive)
@@ -181,12 +190,13 @@ quits.";
         let Some(id) = self.ship else { return };
         let mut lines = Vec::new();
         if let Some(dir) = self.assets.get(self.shown) {
-            lines.push(dir.display().to_string());
+            let name = dir.file_name().unwrap_or(dir.as_os_str());
+            lines.push(name.to_string_lossy().into_owned());
         }
         match (ctx.ships.model(id), ctx.ships.facts(id)) {
             (Some(model), Some(facts)) => {
                 let rooms: Vec<&str> = model.rooms.iter().map(|r| r.name.as_str()).collect();
-                lines.push(format!("{}: rooms {}", model.name, rooms.join(", ")));
+                lines.push(format!("rooms: {}", rooms.join(", ")));
                 lines.push(format!(
                     "{} faces, {} texels, {:.1} MB, built in {:.0} ms",
                     facts.faces,
@@ -236,14 +246,13 @@ impl Viewer {
             return;
         };
         // Out of the way until its size is known.
-        let away = level_pose(
-            self.stand + geometry::radial_up(self.stand) * 1.0e3,
-            self.ahead,
-        );
+        let up = geometry::radial_up(self.start);
+        let away = level_pose(self.start + up * 1.0e3, up.any_orthonormal_vector());
         let id = ctx.ships.spawn_asset(ctx.jobs, dir, away);
         ctx.ships.set_lamps(id, self.lamps);
         self.ship = Some(id);
         self.placed = false;
+        self.searching = None;
         self.drive = 0;
         self.share = 0.0;
         self.target = 0.0;
@@ -311,47 +320,92 @@ impl Viewer {
         drives
     }
 
+    /// Looks for flat ground once the size of the asset is known, in a job, and moves there.
+    fn find_a_place(&mut self, ctx: &mut Ctx, id: ShipId) {
+        let (Some(scene), Some(model)) = (ctx.scene.as_deref_mut(), ctx.ships.model(id)) else {
+            return;
+        };
+        let Some(searching) = &self.searching else {
+            let Some(flora) = scene.flora().map(Arc::clone) else {
+                return;
+            };
+            let sampler = Arc::clone(scene.sampler());
+            let sun = scene.sky().sun_direction();
+            let bounds = Bounds::of(model);
+            let projection = ctx.view.camera.projection();
+            let half_height = f64::from(projection.fov_y_rad * 0.5).tan();
+            let lens = Lens {
+                half_width: half_height * f64::from(projection.aspect),
+                half_height,
+            };
+            let start = self.start;
+            let (tx, rx) = channel();
+            let job = move |_: &CancelToken| {
+                let search = Search {
+                    land: &(&*sampler, &*flora),
+                    bounds,
+                    sun,
+                    lens,
+                };
+                // Nobody waits any more after a change of the asset.
+                let _ = tx.send(search.run(start));
+            };
+            ctx.jobs
+                .spawn(STAGE_GAME, Priority::streaming(0), CancelToken::new(), job);
+            self.searching = Some(rx);
+            return;
+        };
+        let site = match searching.try_recv() {
+            Ok(site) => site,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                self.searching = None;
+                self.placed = true;
+                self.note = Some("the search for a place failed, see the log".into());
+                return;
+            }
+        };
+        self.searching = None;
+        self.placed = true;
+        tracing::info!(
+            "the asset stands {:.0} m from the start: slope {:.1} degrees, {:.2} m of fall, {}",
+            site.middle_m.distance(self.start),
+            site.slope_deg,
+            site.fall_m,
+            if site.open { "open" } else { "not open" }
+        );
+        // The hour of the start, which the sun was taken for.
+        let hour = scene.sky().local_time(self.start);
+        scene.sky_mut().set_local_time(site.middle_m, hour);
+        ctx.ships.place(id, site.pose);
+        self.look(ctx, id, &site);
+    }
+
     /// Puts the player before the asset, or the camera into the room asked for.
-    fn look(&mut self, ctx: &mut Ctx, id: ShipId, pose: Pose) {
-        let (Some(scene), Some(model)) = (ctx.scene.as_deref(), ctx.ships.model(id)) else {
+    fn look(&mut self, ctx: &mut Ctx, id: ShipId, site: &Site) {
+        let Some(model) = ctx.ships.model(id) else {
             return;
         };
         self.note = None;
-        let room = model.rooms.iter().find(|r| r.name == self.view);
-        if room.is_none() && self.view != "outside" {
-            let note = format!("no room is called {}", self.view);
+        if self.view != "outside" {
+            // The field knows the ship where `place` has just put it.
+            let air = |p: DVec3| ctx.ships.distance_m(site.pose.point_out(p));
+            let room = model.rooms.iter().position(|r| r.name == self.view);
+            if let Some((eye, way)) = room.and_then(|room| room::view(model, room, air)) {
+                ctx.view.player.mode = PlayerMode::Fly;
+                ctx.view.camera.position = WorldPos::body_fixed(site.pose.point_out(eye));
+                ctx.view.face(site.pose.dir_out(way));
+                return;
+            }
+            let rooms: Vec<&str> = model.rooms.iter().map(|r| r.name.as_str()).collect();
+            let note = format!("no view of {}; rooms: {}", self.view, rooms.join(", "));
             tracing::error!("{note}");
             self.note = Some(note);
         }
-        let Some(room) = room else {
-            let bounds = Bounds::of(model);
-            // From ahead and starboard, far enough to see the whole.
-            let middle = pose.point_out(0.5 * (bounds.low + bounds.high));
-            let half = 0.5 * (bounds.high - bounds.low).with_y(0.0).length();
-            let from = pose.dir_out(DVec3::new(1.0, 0.0, -0.8).normalize());
-            let ground = ground_at(scene, middle + from * (half + AWAY_M));
-            let feet = ground + geometry::radial_up(ground) * FEET_M;
-            let eye = feet + geometry::radial_up(ground) * (EYE_M - FEET_M);
-            ctx.view.place(WorldPos::body_fixed(feet), middle - eye);
-            return;
-        };
-        // From the corner with the most air to the opposite one.
-        let height = (room.min_m.y + EYE_M).min(0.5 * (room.min_m.y + room.max_m.y) + 0.5);
-        let middle = 0.5 * (room.min_m + room.max_m);
-        let inset = (0.5 * (room.max_m - room.min_m)).min(DVec3::splat(0.5));
-        let corners = [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)].map(|(x, z)| {
-            let half = 0.5 * (room.max_m - room.min_m) - inset;
-            (middle + DVec3::new(x * half.x, 0.0, z * half.z)).with_y(height)
-        });
-        // The field knows the ship where the step left it, which is where `place` just put it.
-        let air = |p: &DVec3| ctx.ships.distance_m(pose.point_out(*p));
-        let Some(eye) = corners.into_iter().max_by(|a, b| air(a).total_cmp(&air(b))) else {
-            return;
-        };
-        ctx.view.player.mode = PlayerMode::Fly;
-        ctx.view.camera.position = WorldPos::body_fixed(pose.point_out(eye));
+        let up = geometry::radial_up(site.stand_m);
+        let feet = WorldPos::body_fixed(site.stand_m + up * FEET_M);
         ctx.view
-            .face(pose.dir_out(middle.with_y(height - 0.3) - eye));
+            .place(feet, site.middle_m - site.stand_m - up * EYE_M);
     }
 }
 
@@ -368,56 +422,6 @@ fn use_aimed(ctx: &mut Ctx) {
         },
         None => ctx.view.stand_up(ctx.ships),
     }
-}
-
-/// The box around a ship at rest, with the soles of its legs as its lowest side.
-struct Bounds {
-    low: DVec3,
-    high: DVec3,
-}
-
-impl Bounds {
-    fn of(model: &ShipModel) -> Self {
-        let hull = &model.hull;
-        let size = hull.grid.size.as_dvec3() * hull.voxel_m;
-        let (mut low, mut high) = (hull.at_m, hull.at_m + size);
-        for part in &model.parts {
-            low = low.min(part.at_m);
-            high = high.max(part.at_m + part.grid.size.as_dvec3() * part.voxel_m);
-        }
-        let soles = model.physics.legs.iter().map(|l| l.hip_m.y - l.length_m);
-        low.y = soles.reduce(f64::min).unwrap_or(low.y);
-        Self { low, high }
-    }
-
-    /// The pose in which the ship stands level, broadside [`AWAY_M`] before `stand` and no corner
-    /// in the ground.
-    fn on_ground(&self, scene: &PlanetScene, stand: DVec3, ahead: DVec3) -> Pose {
-        let up = geometry::radial_up(stand);
-        let ahead = (ahead - up * ahead.dot(up)).normalize_or(up.any_orthonormal_vector());
-        let half = 0.5 * (self.high - self.low);
-        let middle = 0.5 * (self.low + self.high).with_y(0.0);
-        // The starboard side towards the player.
-        let bow = ahead.cross(up);
-        let level = level_pose(stand + ahead * (AWAY_M + half.x), bow);
-        let origin = level.point_out(-middle);
-        let highest = (0..25).map(|i| {
-            let share = DVec3::new(f64::from(i % 5), 0.0, f64::from(i / 5)) / 4.0;
-            let p = self.low + (self.high - self.low) * share;
-            ground_at(scene, origin + level.dir_out(p.with_y(0.0))).length()
-        });
-        let radius = highest.fold(0.0, f64::max) - self.low.y;
-        level_pose(geometry::radial_up(origin) * radius, bow)
-    }
-}
-
-/// The ground straight under or over `p`.
-fn ground_at(scene: &PlanetScene, p: DVec3) -> DVec3 {
-    let up = geometry::radial_up(p);
-    let from = WorldPos::body_fixed(p + up * 100.0);
-    scene
-        .raycast(from, -up, 400.0)
-        .unwrap_or_else(|| up * (scene.planet().radius_m() + scene.sampler().height_m(up)))
 }
 
 /// The folders in `dir`, by name.

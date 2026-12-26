@@ -156,3 +156,18 @@ fn a_level_pose_points_its_bow_ahead() {
     // Straight down there is no bow to point, but still a pose.
     assert!(level_pose(origin, -up).orientation.is_finite());
 }
+
+/// What the trials of the walker need beyond the public functions.
+impl Ships {
+    /// Changes the model alone, as a reload that keeps the hull would.
+    pub(crate) fn edit_model(&mut self, id: ShipId, edit: impl FnOnce(&mut ShipModel)) {
+        if let Some(body) = self.get_mut(id).and_then(|s| s.body.as_mut()) {
+            edit(&mut body.model);
+        }
+    }
+
+    pub(crate) fn radius_m(&self, id: ShipId) -> f64 {
+        let body = self.get(id).and_then(|s| s.body.as_ref());
+        body.map_or(0.0, |b| b.radius_m)
+    }
+}

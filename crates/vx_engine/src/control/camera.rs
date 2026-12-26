@@ -73,6 +73,11 @@ pub struct FlyCamera {
 }
 
 impl FlyCamera {
+    /// The lens: the field of view and the shape of the picture.
+    pub fn projection(&self) -> Projection {
+        self.projection
+    }
+
     pub(crate) fn looking_at(position: WorldPos, target: DVec3, projection: Projection) -> Self {
         let mut camera = Self {
             position,

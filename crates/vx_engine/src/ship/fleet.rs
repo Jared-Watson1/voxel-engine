@@ -534,20 +534,6 @@ impl Ships {
         })
     }
 
-    /// Changes the model alone, as a reload that keeps the hull would.
-    #[cfg(test)]
-    pub(crate) fn edit_model(&mut self, id: ShipId, edit: impl FnOnce(&mut ShipModel)) {
-        if let Some(body) = self.get_mut(id).and_then(|s| s.body.as_mut()) {
-            edit(&mut body.model);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn radius_m(&self, id: ShipId) -> f64 {
-        let body = self.get(id).and_then(|s| s.body.as_ref());
-        body.map_or(0.0, |b| b.radius_m)
-    }
-
     /// Has a ship move to `pose` in its next step, as the physics will.
     #[cfg(test)]
     pub(crate) fn fly_to(&mut self, id: ShipId, pose: Pose) {
