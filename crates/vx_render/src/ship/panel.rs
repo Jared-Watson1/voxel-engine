@@ -85,7 +85,12 @@ impl Panel {
     pub(super) fn bytes(&self) -> usize {
         let t = self.view.texture();
         (0..t.mip_level_count())
-            .map(|l| crate::target_bytes(((t.width() >> l).max(1), (t.height() >> l).max(1)), PANEL_FORMAT))
+            .map(|l| {
+                crate::target_bytes(
+                    ((t.width() >> l).max(1), (t.height() >> l).max(1)),
+                    PANEL_FORMAT,
+                )
+            })
             .sum()
     }
 

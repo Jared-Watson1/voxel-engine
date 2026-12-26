@@ -15,9 +15,10 @@
 //! map, 3 AO, 4 water uniform, 5 river depth, 6 water level map, 7 its sampler, 8 wave pattern,
 //! 9 its sampler, 10 star buckets, 11 shadow uniform; M4.6 adds 12 the river attribute target
 //! and 14 the river look palette (13 is the wave pattern pipeline's storage view of the same
-//! module), M5 16 the ship shadow maps and 17 their uniform (D85). Nineteen sampled textures reach the fragment stage with the half resolution target
-//! at group 2 binding 7 and the river attributes (M4.6), over the default limit of 16
-//! ([`crate::SAMPLED_TEXTURES_PER_STAGE`] is requested).
+//! module), M5 16 the ship shadow maps and 17 their uniform (D85). Nineteen sampled textures
+//! reach the fragment stage with the half resolution target at group 2 binding 7 and the river
+//! attributes (M4.6), over the default limit of 16 ([`crate::SAMPLED_TEXTURES_PER_STAGE`] is
+//! requested).
 //!
 //! The G-buffer carries the material model of D39: albedo rgb with the GGX roughness in alpha,
 //! the unit normal with the cavity (the share of the ambient light the surface's small scale

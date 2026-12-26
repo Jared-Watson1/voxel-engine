@@ -93,8 +93,7 @@ impl Builder {
                 light_uv,
             });
         }
-        self.indices
-            .extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
+        self.indices.extend([0, 1, 2, 0, 2, 3].map(|i| first + i));
     }
 
     /// The box from `lo` to `hi`, its faces turned out or, for a room, in.

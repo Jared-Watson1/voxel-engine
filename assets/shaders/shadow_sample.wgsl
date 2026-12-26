@@ -2,7 +2,7 @@
 // `atmosphere.wgsl`, this file, `ao_sample.wgsl`, `night.wgsl`, `water.wgsl` and `lighting.wgsl`
 // in that order (`crates/vx_render/src/lighting.rs`). Owns group 3 bindings 0, 1, 2, 11, 16 and
 // 17. `Shadow` matches `ShadowUniform` in `crates/vx_render/src/shadow.rs`, `ShipShadow`
-// `ShipShadowUniform` in `crates/vx_render/src/ship.rs` (engineering rule 9).
+// `ShipShadowUniform` in `crates/vx_render/src/ship/shadow.rs` (engineering rule 9).
 // Uses nothing from the files before it, so tests compile it on its own.
 //
 // Light space: right handed, w towards the light; orthographic depth 0 on the light's side of a

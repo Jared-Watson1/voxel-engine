@@ -107,7 +107,10 @@ impl Layouts {
             ),
             halve: layout(
                 "ship panel mips",
-                &[entry(2, S::FRAGMENT, texture), entry(3, S::FRAGMENT, sampler)],
+                &[
+                    entry(2, S::FRAGMENT, texture),
+                    entry(3, S::FRAGMENT, sampler),
+                ],
             ),
         }
     }
@@ -179,15 +182,15 @@ impl Pipelines {
                     cull_mode: meshes.then_some(wgpu::Face::Back),
                     ..Default::default()
                 },
-                depth_stencil: kind.depth.map(|(format, compare, write)| {
-                    wgpu::DepthStencilState {
+                depth_stencil: kind
+                    .depth
+                    .map(|(format, compare, write)| wgpu::DepthStencilState {
                         format,
                         depth_write_enabled: Some(write),
                         depth_compare: Some(compare),
                         stencil: Default::default(),
                         bias: Default::default(),
-                    }
-                }),
+                    }),
                 multisample: Default::default(),
                 fragment: kind.fragment.map(|entry| wgpu::FragmentState {
                     module: &module,

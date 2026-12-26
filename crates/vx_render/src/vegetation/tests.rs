@@ -229,9 +229,8 @@ fn an_instance_writes_the_gbuffer_and_a_hidden_or_disabled_one_does_not() {
     };
     let at_foot = Vec3::new(5.0, 0.0, 2.0);
     let half = Vec3::new(3.0, 1.0, 0.5);
-    let mut with = |centre, half| {
-        red_pixels_with(&mut passes, &device, &queue, &[ship(centre, half)])
-    };
+    let mut with =
+        |centre, half| red_pixels_with(&mut passes, &device, &queue, &[ship(centre, half)]);
     assert_eq!(with(at_foot, half), 0, "a plant stands in the ship");
     assert_eq!(with(at_foot + Vec3::X * 2.9, half), 0);
     assert_eq!(with(at_foot + Vec3::X * 3.1, half), drawn);
