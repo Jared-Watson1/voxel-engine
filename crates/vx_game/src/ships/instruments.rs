@@ -9,7 +9,7 @@ mod tests;
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, vec2};
 use glam::DVec3;
-use vx_physics::{Controls, ShipState};
+use vx_engine::ship::physics::{Controls, ShipState};
 
 use super::cockpit_shell::SCREENS;
 
@@ -27,12 +27,15 @@ pub const HOT: f64 = 0.8;
 pub const HEAVY_CARGO_KG: f64 = 5000.0;
 /// Time constant of the engine heat.
 pub const HEAT_TIME_S: f64 = 20.0;
-/// Full scale of the speed dial.
-pub const SPEED_MAX_M_S: f64 = 60.0;
-/// Full scale of the height dial.
+/// Full scale of the speed dial; red from [`SPEED_RED_M_S`] (the hauler cruises at 90, boosts to 180).
+pub const SPEED_MAX_M_S: f64 = 200.0;
+pub const SPEED_RED_M_S: f64 = 180.0;
+/// Full scale of the height dial's needle; the counter shows more.
 pub const HEIGHT_MAX_M: f64 = 400.0;
 /// The climb dial reads from minus to plus this.
 pub const CLIMB_MAX_M_S: f64 = 10.0;
+/// The heading is held while the nose is within this angle of straight up or down.
+const VERTICAL_HOLD_RAD: f64 = 5.0 * std::f64::consts::PI / 180.0;
 /// What the counters can show.
 const HEIGHT_COUNTER_MAX_M: f64 = 99_999.0;
 
@@ -58,6 +61,12 @@ impl HeatEase {
         let k = 1.0 - (-dt_s / HEAT_TIME_S).exp();
         self.value += (mean_thrust.clamp(0.0, 1.0) - self.value) * k;
     }
+}
+
+/// The last heading that was read with the nose clear of the vertical.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HeadingHold {
+    pub last_rad: f64,
 }
 
 /// Mean share of the greatest thrust over all thrusters.
@@ -109,6 +118,7 @@ impl Readings {
         north: DVec3,
         height_m: f64,
         aux: &Aux,
+        hold: &mut HeadingHold,
     ) -> Self {
         let up = up.normalize_or(DVec3::Y);
         let v = state.velocity_m_s;
@@ -119,13 +129,13 @@ impl Readings {
         let roll = (-up_s.x).atan2(up_s.y);
         let nose = state.pose.dir_out(DVec3::NEG_Z);
         let north_h = north - up * north.dot(up);
-        let heading = if north_h.length_squared() > 1e-12 {
+        let nose_h = nose - up * nose.dot(up);
+        if north_h.length_squared() > 1e-12 && nose_h.length() > VERTICAL_HOLD_RAD.sin() {
             let north_h = north_h.normalize();
             let east = north_h.cross(up);
-            nose.dot(east).atan2(nose.dot(north_h))
-        } else {
-            0.0
-        };
+            hold.last_rad = nose.dot(east).atan2(nose.dot(north_h));
+        }
+        let heading = hold.last_rad;
         let gear_down = if state.legs.is_empty() {
             controls.gear_down
         } else {
@@ -145,9 +155,9 @@ impl Readings {
                 climb.round().clamp(-99.0, 99.0)
             },
             heat: (aux.heat.clamp(0.0, 1.0) * 100.0).round() / 100.0,
-            pitch_rad: pitch,
-            roll_rad: roll,
-            heading_rad: heading,
+            pitch_rad: tenth_degree(pitch),
+            roll_rad: tenth_degree(roll),
+            heading_rad: tenth_degree(heading),
             fuel: (fuel * 100.0).round() / 100.0,
             thrust: mean_thrust(state),
             mass_t: state.mass_kg / 1000.0,
@@ -179,6 +189,11 @@ impl Readings {
     }
 }
 
+/// Angles change in steps of 0.1 degree, so equal readings can skip a redraw.
+fn tenth_degree(a: f64) -> f64 {
+    (a.to_degrees() * 10.0).round() / 10.0 * std::f64::consts::PI / 180.0
+}
+
 fn hold_height(h_m: f64) -> f64 {
     let h = h_m.clamp(0.0, HEIGHT_COUNTER_MAX_M);
     if h < 100.0 {
@@ -204,8 +219,10 @@ pub fn draw(painter: &Painter, i: &Readings) {
                 &Dial {
                     label: "SPEED",
                     unit: "METRES / SEC",
-                    f: i.speed_m_s / SPEED_MAX_M_S,
-                    ticks: ["15", "30", "45"],
+                    min: 0.0,
+                    max: SPEED_MAX_M_S,
+                    red_from: SPEED_RED_M_S,
+                    value: i.speed_m_s,
                     num: format!("{:03}", i.speed_m_s as u32),
                 },
             ),
@@ -215,8 +232,10 @@ pub fn draw(painter: &Painter, i: &Readings) {
                 &Dial {
                     label: "HEIGHT",
                     unit: "METRES",
-                    f: i.height_m / HEIGHT_MAX_M,
-                    ticks: ["100", "200", "300"],
+                    min: 0.0,
+                    max: HEIGHT_MAX_M,
+                    red_from: 0.85 * HEIGHT_MAX_M,
+                    value: i.height_m,
                     num: format!("{:05}", i.height_m as u32),
                 },
             ),
@@ -226,8 +245,10 @@ pub fn draw(painter: &Painter, i: &Readings) {
                 &Dial {
                     label: "CLIMB",
                     unit: "METRES / SEC",
-                    f: (i.climb_m_s + CLIMB_MAX_M_S) / (2.0 * CLIMB_MAX_M_S),
-                    ticks: ["-5", "0", "5"],
+                    min: -CLIMB_MAX_M_S,
+                    max: CLIMB_MAX_M_S,
+                    red_from: 0.7 * CLIMB_MAX_M_S,
+                    value: i.climb_m_s,
                     num: format!(
                         "{}{:02}",
                         if i.climb_m_s < 0.0 { '-' } else { '+' },
@@ -241,8 +262,10 @@ pub fn draw(painter: &Painter, i: &Readings) {
                 &Dial {
                     label: "ENGINE",
                     unit: "HEAT %",
-                    f: i.heat,
-                    ticks: ["25", "50", "75"],
+                    min: 0.0,
+                    max: 100.0,
+                    red_from: 85.0,
+                    value: i.heat * 100.0,
                     num: format!("{:03}", (i.heat * 100.0).round()),
                 },
             ),
@@ -391,10 +414,11 @@ pub(super) fn counter(pen: &Pen, x: f32, y: f32, s: &str, z: f32) {
 struct Dial {
     label: &'static str,
     unit: &'static str,
-    /// Needle position, 0 to 1 along the sweep; clamped.
-    f: f64,
-    /// The three numbers between the ends of the scale.
-    ticks: [&'static str; 3],
+    /// Scale ends, the value from which the ticks are red, and the needle's value (clamped).
+    min: f64,
+    max: f64,
+    red_from: f64,
+    value: f64,
     num: String,
 }
 
@@ -410,7 +434,8 @@ fn dial(p: &Painter, rect: Rect, d: &Dial) {
         let a = ang(n as f32 / 40.0);
         let big = n % 8 == 0;
         let len = if big { 22.0 } else { 15.0 };
-        let col = if n > 34 { ORANGE } else { CREAM };
+        let at = d.min + (d.max - d.min) * n as f64 / 40.0;
+        let col = if at >= d.red_from { ORANGE } else { CREAM };
         pen.path(
             &[
                 (R + a.cos() * (R - 7.0), R + a.sin() * (R - 7.0)),
@@ -421,10 +446,11 @@ fn dial(p: &Painter, rect: Rect, d: &Dial) {
             false,
         );
     }
-    for (n, s) in d.ticks.iter().enumerate() {
-        let a = ang((n + 1) as f32 / 4.0);
+    for n in 1..4 {
+        let a = ang(n as f32 / 4.0);
+        let s = format!("{:.0}", d.min + (d.max - d.min) * n as f64 / 4.0);
         pen.text(
-            s,
+            &s,
             R + a.cos() * (R - 38.0),
             R + a.sin() * (R - 38.0),
             17.0,
@@ -432,7 +458,6 @@ fn dial(p: &Painter, rect: Rect, d: &Dial) {
             Align2::CENTER_CENTER,
         );
     }
-    pen.text(d.label, R, R * 0.66, 17.0, CREAM, Align2::CENTER_CENTER);
     pen.text(
         d.unit,
         R,
@@ -444,7 +469,7 @@ fn dial(p: &Painter, rect: Rect, d: &Dial) {
     let z = 24.0;
     let w = d.num.chars().count() as f32 * z * 0.86;
     counter(&pen, R - w / 2.0, R * 1.46, &d.num, z);
-    let a = ang(d.f.clamp(0.0, 1.0) as f32);
+    let a = ang(((d.value - d.min) / (d.max - d.min)).clamp(0.0, 1.0) as f32);
     pen.path(
         &[
             (R - a.cos() * 14.0, R - a.sin() * 14.0),
@@ -455,6 +480,8 @@ fn dial(p: &Painter, rect: Rect, d: &Dial) {
         false,
     );
     pen.disc(R, R, 9.0, Color32::from_rgb(140, 132, 120));
+    // Under the hub and over the needle, where it hides the word only at the ends of the sweep.
+    pen.text(d.label, R, R * 1.18, 17.0, CREAM, Align2::CENTER_CENTER);
 }
 
 fn annunciators(p: &Painter, rect: Rect, i: &Readings) {
