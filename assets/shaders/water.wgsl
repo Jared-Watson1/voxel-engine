@@ -403,16 +403,16 @@ fn glint(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, n_l: f32) -> f32 {
         * pow(max(dot(n, half_vector), 0.0), shininess) * n_l;
 }
 
-// The view from under the water at the camera's own direction over `lit`, the radiance the
-// lighting computed for the pixel as if in air: the bottom, or the surface from below, through
-// the water with the same absorption and no Fresnel. Inside Snell's window the surface shows what
-// is above it, dimmed; outside it mirrors the water.
-// `through` is the share of `lit` in it.
+// What `under_water` finds: the radiance, and the share of `lit` in it.
 struct UnderWater {
     radiance: vec3<f32>,
     through: vec3<f32>,
 };
 
+// The view from under the water at the camera's own direction over `lit`, the radiance the
+// lighting computed for the pixel as if in air: the bottom, or the surface from below, through
+// the water with the same absorption and no Fresnel. Inside Snell's window the surface shows what
+// is above it, dimmed; outside it mirrors the water.
 fn under_water(lit: vec3<f32>, ray: vec3<f32>, b: f32, t_ground: f32, camera_level: f32) -> UnderWater {
     let up = normalize(frame.camera.xyz);
     let light = surface_light(bottom_radius() + camera_level, up);

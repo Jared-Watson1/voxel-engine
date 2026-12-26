@@ -1,8 +1,8 @@
 //! A ship's mesh on the GPU and what makes one unfit for it.
 
 use glam::Vec3;
-use vx_core::ShipMesh;
 use vx_core::ship_mesh::MAX_LIGHT_MAP;
+use vx_core::{FaceKind, ShipMesh};
 
 use super::ShipDraw;
 use super::pipelines::{Layouts, buffer_entry, texture_entry};
@@ -17,6 +17,8 @@ pub(super) struct ShipGpu {
     pub middles: Vec<Vec3>,
     /// The box about each room at rest.
     pub rooms: Vec<(Vec3, Vec3)>,
+    /// Whether each range holds a screen.
+    pub screens: Vec<bool>,
     pub centre_m: Vec3,
     pub radius_m: f32,
     pub bytes: usize,
@@ -31,7 +33,7 @@ impl ShipGpu {
         id: u32,
         (layouts, sampler): (&Layouts, &wgpu::Sampler),
     ) -> Result<Self, String> {
-        let boxes = check(mesh)?;
+        let (boxes, screens) = check(mesh)?;
         let filled = |label, contents: &[u8], usage| {
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -110,6 +112,7 @@ impl ShipGpu {
             ranges: mesh.ranges.clone(),
             middles: boxes.iter().map(|(min, max)| 0.5 * (min + max)).collect(),
             rooms: rooms(mesh, &boxes),
+            screens,
             centre_m: Vec3::from(mesh.centre_m),
             radius_m: mesh.radius_m,
             bytes: mesh.bytes(),
@@ -163,9 +166,12 @@ fn rooms(mesh: &ShipMesh, boxes: &[(Vec3, Vec3)]) -> Vec<(Vec3, Vec3)> {
     rooms.into_values().collect()
 }
 
-/// The box about each range at rest, or what the GPU could not draw in `mesh`. The one walk over
-/// the indices.
-pub(super) fn check(mesh: &ShipMesh) -> Result<Vec<(Vec3, Vec3)>, String> {
+/// Per range the box about it at rest, and whether it holds a screen.
+pub(super) type RangeFacts = (Vec<(Vec3, Vec3)>, Vec<bool>);
+
+/// What the pass must know of the ranges, or what the GPU could not draw in `mesh`. The one walk
+/// over the indices.
+pub(super) fn check(mesh: &ShipMesh) -> Result<RangeFacts, String> {
     let (w, h) = mesh.light.size;
     if w == 0 || h == 0 || w > MAX_LIGHT_MAP.0 || h > MAX_LIGHT_MAP.1 {
         return Err(format!("a light map of {w} x {h} texels"));
@@ -181,6 +187,7 @@ pub(super) fn check(mesh: &ShipMesh) -> Result<Vec<(Vec3, Vec3)>, String> {
         return Err("no faces".into());
     }
     let mut boxes = Vec::with_capacity(mesh.ranges.len());
+    let mut screens = Vec::with_capacity(mesh.ranges.len());
     for (n, r) in mesh.ranges.iter().enumerate() {
         let end = r.first_index as usize + r.index_count as usize;
         if end > mesh.indices.len() || !r.index_count.is_multiple_of(3) {
@@ -193,14 +200,17 @@ pub(super) fn check(mesh: &ShipMesh) -> Result<Vec<(Vec3, Vec3)>, String> {
             ));
         }
         let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+        let mut screen = false;
         for &i in &mesh.indices[r.first_index as usize..end] {
             let Some(vertex) = mesh.vertices.get(i as usize) else {
                 return Err(format!("range {n} has an index past the vertices"));
             };
             min = min.min(vertex.position_m.into());
             max = max.max(vertex.position_m.into());
+            screen |= vertex.kind == FaceKind::Screen as u8;
         }
         boxes.push((min, max));
+        screens.push(screen);
     }
-    Ok(boxes)
+    Ok((boxes, screens))
 }

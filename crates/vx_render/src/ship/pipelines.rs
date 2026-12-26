@@ -119,6 +119,8 @@ impl Layouts {
 pub(super) struct Pipelines {
     pub gbuffer: wgpu::RenderPipeline,
     pub light: wgpu::RenderPipeline,
+    /// Marks the screens in the alpha of the image.
+    pub mark: wgpu::RenderPipeline,
     pub glass: wgpu::RenderPipeline,
     pub shadow: wgpu::RenderPipeline,
     pub halve: wgpu::RenderPipeline,
@@ -203,11 +205,12 @@ impl Pipelines {
             })
         };
         // The lighting leaves in alpha what the water and the air let through (`fs_main`).
-        let add = |src_factor| wgpu::BlendComponent {
+        let blend = |src_factor, dst_factor| wgpu::BlendComponent {
             src_factor,
-            dst_factor: wgpu::BlendFactor::One,
+            dst_factor,
             operation: wgpu::BlendOperation::Add,
         };
+        use wgpu::BlendFactor as F;
         let pipelines = Self {
             gbuffer: make(Kind {
                 label: "ship gbuffer",
@@ -225,8 +228,22 @@ impl Pipelines {
                 targets: &[(
                     HDR_FORMAT,
                     Some(wgpu::BlendState {
-                        color: add(wgpu::BlendFactor::DstAlpha),
-                        alpha: add(wgpu::BlendFactor::One),
+                        color: blend(F::DstAlpha, F::One),
+                        alpha: blend(F::One, F::Zero),
+                    }),
+                )],
+                depth: Some((DEPTH_FORMAT, wgpu::CompareFunction::Equal, false)),
+            }),
+            mark: make(Kind {
+                label: "ship screen mark",
+                group2: Some(&layouts.light),
+                vertex: "vs_main",
+                fragment: Some("fs_mark"),
+                targets: &[(
+                    HDR_FORMAT,
+                    Some(wgpu::BlendState {
+                        color: blend(F::Zero, F::One),
+                        alpha: blend(F::One, F::Zero),
                     }),
                 )],
                 depth: Some((DEPTH_FORMAT, wgpu::CompareFunction::Equal, false)),

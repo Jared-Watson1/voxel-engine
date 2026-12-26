@@ -179,6 +179,8 @@ pub(crate) struct ShipPass {
     /// Group 2 of the light pass per frame parity, with the panel generation it was built for.
     light_groups: Option<(u64, [wgpu::BindGroup; 2])>,
     solid: Vec<Draw>,
+    /// Those of `solid` that hold a screen.
+    screens: Vec<Draw>,
     glass: Vec<Draw>,
     casters: Vec<Vec<Draw>>,
     /// Whether the frame draws or shadows any ship.
@@ -239,6 +241,7 @@ impl ShipPass {
             panel: Panel::new(device),
             light_groups: None,
             solid: Vec::new(),
+            screens: Vec::new(),
             glass: Vec::new(),
             casters: Vec::new(),
             active: false,
@@ -285,6 +288,7 @@ impl ShipPass {
 
     fn clear_draws(&mut self) {
         self.solid.clear();
+        self.screens.clear();
         self.glass.clear();
         self.casters.clear();
         self.active = false;
@@ -394,7 +398,7 @@ impl ShipPass {
             let mut water = water_over(centre).unwrap_or(WaterOver::NONE);
             water.absorption_per_m *= 1.0 - aboard;
             let mut casters = Vec::new();
-            for (range, &middle) in mesh.ranges.iter().zip(&mesh.middles) {
+            for (i, (range, &middle)) in mesh.ranges.iter().zip(&mesh.middles).enumerate() {
                 let piece = ship
                     .pieces
                     .get(usize::from(range.piece))
@@ -434,6 +438,9 @@ impl ShipPass {
                     glass.push((place.transform_point3(middle).length_squared(), draw));
                 } else if in_view {
                     self.solid.push(draw);
+                    if mesh.screens[i] {
+                        self.screens.push(draw);
+                    }
                 }
             }
             if let Some(light) = light {
@@ -601,6 +608,7 @@ impl ShipPass {
         });
         pass.set_bind_group(2, &groups[parity], &[]);
         self.draw(&mut pass, &self.pipelines.light, &self.solid);
+        self.draw(&mut pass, &self.pipelines.mark, &self.screens);
         self.draw(&mut pass, &self.pipelines.glass, &self.glass);
     }
 

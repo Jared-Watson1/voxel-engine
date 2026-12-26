@@ -1053,7 +1053,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
             m.night = select(1.0, 1.0 - side.cavity, side.inside);
             // Under a river the bed is wet ground (continuous with the wet bank where the surface
             // thins out at the shore) and keeps its gloss, which the water's transmission scales.
-            m.glossy = indoors || (!under && (!wet || hit.river));
+            m.glossy = sight.aboard > 0.0 || (!under && (!wet || hit.river));
             if !dry && !indoors {
                 let w = select(wetness(h_ground, hit.ground, wet_band_of(hit)), 1.0, hit.river) * water_fade(hit);
                 m.albedo *= mix(1.0, WET_ALBEDO, w);

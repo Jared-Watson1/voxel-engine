@@ -1,11 +1,12 @@
 // The ships (D76, D77, D84, D85): one voxel mesh per ship, pulled from its vertex buffer and drawn
-// by range, each range placed by its own `Part`. Four uses of the one vertex function, so every
+// by range, each range placed by its own `Part`. Five uses of the one vertex function, so every
 // pass meets the same depth:
 //   `fs_gbuffer`  the solid faces in the terrain's G-buffer pass (D39). The normal's w holds
 //                 the cavity `1 - openness`, plus 2 for a face inside a room, which
 //                 `lighting.wgsl` decodes.
 //   `fs_light`    after the lighting, added where the depth is equal: the baked light of the
 //                 lamps, and what glows of itself, with the instruments on the screens.
+//   `fs_mark`     the screens again, into the alpha alone, for the metering.
 //   `fs_glass`    after that, blended over the image.
 //   `vs_shadow`   depth only, into the ship's own shadow map.
 // `vs_cover` and `fs_halve` build the mips of the instrument texture.
@@ -103,10 +104,10 @@ const HDR_MAX: f32 = 60000.0;
 // `Exposure.pre` on, +5.6 EV or a cabin by day, they keep their brightness in the picture, down to
 // this share of their full light.
 const SCREEN_FULL_PRE: f32 = 48.5;
-const SCREEN_LEAST: f32 = 0.05;
+const SCREEN_LEAST: f32 = 0.02;
 // A screen is black glass: it mirrors and scatters nothing.
 const SCREEN_ROUGHNESS: f32 = 0.1;
-// Added to the alpha of a screen's pixels, which are 0 to 1 elsewhere: far enough under 0 that
+// The alpha of a screen's pixels, 0 to 1 elsewhere: far enough under 0 that
 // `bloom.wgsl` finds it after its bilinear taps and through a pane. The exposure leaves these
 // pixels out, or it would follow the light that follows it.
 const SCREEN_MARK: f32 = -1000.0;
@@ -224,8 +225,8 @@ fn fs_gbuffer(in: VertexOut) -> GBuffer {
 }
 
 // The pass multiplies the colour by the alpha of the image, what the water and the air in front of
-// the face let through (from the lighting), and adds the alpha to it, by which a screen marks its
-// pixels for the metering.
+// the face let through (from the lighting), and sets the alpha to 0: of faces that coincide only the
+// first adds its light, the one whose surface the G-buffer holds.
 @fragment
 fn fs_light(in: VertexOut) -> @location(0) vec4<f32> {
     let kind = kind_of(in.look);
@@ -251,8 +252,16 @@ fn fs_light(in: VertexOut) -> @location(0) vec4<f32> {
         }
     }
     let radiance = light * (in.light.z / PI);
-    let mark = select(0.0, SCREEN_MARK, kind == KIND_SCREEN);
-    return vec4<f32>(min(radiance * exposure.pre, vec3<f32>(HDR_MAX)), mark);
+    return vec4<f32>(min(radiance * exposure.pre, vec3<f32>(HDR_MAX)), 0.0);
+}
+
+// Marks the pixels of screens for the metering once all light is in; the pass keeps the colour.
+@fragment
+fn fs_mark(in: VertexOut) -> @location(0) vec4<f32> {
+    if kind_of(in.look) != KIND_SCREEN {
+        discard;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, SCREEN_MARK);
 }
 
 // Share of the light of a camera relative `p` that the water before it lets through.

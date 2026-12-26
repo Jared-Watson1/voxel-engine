@@ -136,7 +136,7 @@ fn a_room_in_shallow_water_is_dry_from_outside() {
 }
 
 /// The screens keep their brightness in the picture from the exposure of a cabin by day on, never
-/// glow brighter than their light and never less than a twentieth of it.
+/// glow brighter than their light and never less than a fiftieth of it.
 #[test]
 fn the_instruments_are_dimmed_as_the_eye_adapts() {
     let Some(mut t) = Test::new(&model::ship(false)) else {
@@ -152,10 +152,10 @@ fn the_instruments_are_dimmed_as_the_eye_adapts() {
     let (corner, width, height) = SCREEN;
     let middle = corner + Vec3::new(0.0, 0.5 * height, -0.5 * width);
     let pixel = t.pixel(frame.view_proj, eye, middle).expect("in view");
-    for ev in [0.0_f32, 4.0, 5.6, 7.0, 9.0, 12.0] {
+    for ev in [0.0_f32, 4.0, 5.6, 7.0, 9.0, 11.0, 13.0] {
         frame.exposure = crate::ExposureControl::Fixed { ev };
         let shot = t.shoot(&format!("dimmed-{ev}"), &frame, std::slice::from_ref(&draw));
-        let share = (5.6 - ev).exp2().clamp(0.05, 1.0);
+        let share = (5.6 - ev).exp2().clamp(0.02, 1.0);
         let expected = 3.0 * LUX_300 / std::f32::consts::PI * share * ev.exp2();
         let ratio = shot.at(pixel) / expected;
         assert!((ratio - 1.0).abs() < 0.02, "{ev}: {ratio}");
@@ -404,4 +404,77 @@ fn a_lake_dims_the_lamps_by_its_own_look() {
     let expected = through * (1.0 - pane * through) / (1.0 - pane);
     let share = wet.at(pixel) / dry.at(pixel);
     assert!((share / expected - 1.0).abs() < 0.1, "{share} {expected}");
+}
+
+/// Of a screen and a lit wall in the same place the first one drawn shows, alone and as bright as
+/// without the other.
+#[test]
+fn faces_that_coincide_light_a_pixel_once() {
+    let eye = Eye {
+        at: Vec3::new(0.6, 1.4, 0.0),
+        towards: Vec3::X * -1.0,
+    };
+    let plain = model::ship(false);
+    let screen = |v: &ShipVertex| v.kind == vx_core::FaceKind::Screen as u8;
+    // The room's first faces are its walls, lit by the lamps.
+    let wall = plain.vertices[plain.indices[plain.ranges[1].first_index as usize] as usize];
+    let as_wall = |v: &ShipVertex| ShipVertex {
+        position_m: v.position_m,
+        face: v.face,
+        ..wall
+    };
+    // The wall instead of the screen, and the wall in the place of the screen in a range of its
+    // own.
+    let mut only_wall = plain.clone();
+    for v in only_wall.vertices.iter_mut().filter(|v| screen(v)) {
+        *v = as_wall(v);
+    }
+    let first = plain.vertices.iter().position(screen).expect("a screen") as u32;
+    let mut both = plain.clone();
+    let copy = both.vertices.len() as u32;
+    for i in first..first + 4 {
+        both.vertices.push(as_wall(&plain.vertices[i as usize]));
+    }
+    let index = both.indices.len() as u32;
+    both.indices.extend([0, 1, 2, 0, 2, 3].map(|i| copy + i));
+    both.ranges.push(vx_core::ShipRange {
+        first_index: index,
+        index_count: 6,
+        ..plain.ranges[1]
+    });
+    let mut wall_first = both.clone();
+    wall_first.ranges.rotate_right(1);
+    let mut images = Vec::new();
+    for (name, mesh) in [
+        ("screen", &plain),
+        ("screen-then-wall", &both),
+        ("wall", &only_wall),
+        ("wall-then-screen", &wall_first),
+    ] {
+        let Some(mut t) = Test::new(mesh) else {
+            return;
+        };
+        show_white(&mut t, eye);
+        let mut frame = t.frame(eye, night());
+        frame.exposure = crate::ExposureControl::Fixed { ev: 8.0 };
+        let mut draw = t.draw(eye);
+        draw.lamps = 1.0;
+        let shot = t.shoot(&format!("coincide-{name}"), &frame, &[draw]);
+        let (corner, width, height) = SCREEN;
+        let middle = corner + Vec3::new(0.0, 0.5 * height, -0.5 * width);
+        let (x, y) = t.pixel(frame.view_proj, eye, middle).expect("in view");
+        let c = shot.hdr[(y * shot.width + x) as usize];
+        images.push([c[0], c[1], c[2]]);
+        // Every pixel of a screen is marked, also where a wall won it, and no other.
+        let marked = shot.hdr.iter().filter(|c| c[3] < 0.0).count();
+        assert_eq!(marked > 0, name != "wall", "{name}: {marked} marked");
+        assert!(c[0] > 0.0);
+    }
+    assert_ne!(images[0], images[2]);
+    let near = |a: [f32; 3], b: [f32; 3]| {
+        // The shade per voxel differs with the grid of a range by up to 4 percent.
+        (0..3).all(|c| (a[c] / b[c] - 1.0).abs() < 0.04)
+    };
+    assert!(near(images[1], images[0]), "{images:?}");
+    assert!(near(images[3], images[2]), "{images:?}");
 }

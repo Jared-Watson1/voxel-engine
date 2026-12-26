@@ -161,8 +161,8 @@ var<workgroup> first_keys: array<u32, 64>;
 
 // `downsample` of the first level, binning each stored texel's luminance (the pre-exposure
 // divided out) into the frame's histogram: the histogram `exposure.wgsl` builds from the stored
-// level, bin for bin, but for the screens of a ship. Each row of eight texels adds its runs of equal bins to a shared histogram,
-// merged into the frame's once per bin.
+// level, bin for bin, but for the screens of a ship. Each row of eight texels adds its runs of
+// equal bins to a shared histogram, merged into the frame's once per bin.
 @compute @workgroup_size(8, 8)
 fn downsample_first(
     @builtin(global_invocation_id) id: vec3<u32>,
