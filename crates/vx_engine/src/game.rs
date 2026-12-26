@@ -2,6 +2,8 @@
 //! loop and the planet; it calls the game's hooks with a [`Ctx`] and serves what they ask for in
 //! [`Shell`] (D65).
 
+use std::path::PathBuf;
+
 use vx_core::JobSystem;
 use vx_render::Renderer;
 use winit::event::MouseButton;
@@ -31,6 +33,13 @@ pub trait Game: Sized + 'static {
         _rest: &mut dyn Iterator<Item = String>,
     ) -> anyhow::Result<bool> {
         Ok(false)
+    }
+
+    /// The run is automated by the game's own script: it ignores input, measures at the High
+    /// preset and waits for the world to settle, then runs until the game sets
+    /// [`Shell::finished`], which prints the report and exits. Read once after parsing.
+    fn scripted(_args: &Self::Args) -> bool {
+        false
     }
 
     /// The planet the game wants, read once before the window opens.
@@ -115,6 +124,11 @@ pub struct Shell {
     pub quit: bool,
     /// Request: save a screenshot.
     pub capture: bool,
+    /// Request: save a screenshot to this path and go on. Several in a row are taken in turn.
+    pub capture_to: Option<PathBuf>,
+    /// Request of a scripted run: print the report and exit. Held back while a capture is
+    /// still being taken.
+    pub finished: bool,
     /// Request: stops to add to the exposure.
     pub exposure_step_ev: f32,
     /// Seconds since the start.
@@ -129,10 +143,12 @@ pub struct Shell {
 }
 
 /// The requests of one hook.
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub(crate) struct Requests {
     pub(crate) quit: bool,
     pub(crate) capture: bool,
+    pub(crate) capture_to: Option<PathBuf>,
+    pub(crate) finished: bool,
     pub(crate) exposure_step_ev: f32,
 }
 
@@ -142,6 +158,8 @@ impl Shell {
         Requests {
             quit: std::mem::take(&mut self.quit),
             capture: std::mem::take(&mut self.capture),
+            capture_to: self.capture_to.take(),
+            finished: std::mem::take(&mut self.finished),
             exposure_step_ev: std::mem::take(&mut self.exposure_step_ev),
         }
     }
@@ -204,6 +222,8 @@ mod tests {
         let mut shell = Shell {
             quit: true,
             capture: true,
+            capture_to: Some(PathBuf::from("a.png")),
+            finished: true,
             exposure_step_ev: 0.5,
             cursor_captured: true,
             show_overlay: true,
@@ -215,6 +235,8 @@ mod tests {
             Requests {
                 quit: true,
                 capture: true,
+                capture_to: Some(PathBuf::from("a.png")),
+                finished: true,
                 exposure_step_ev: 0.5
             }
         );
@@ -254,6 +276,11 @@ mod tests {
 
     fn parse(s: &str) -> anyhow::Result<Option<(EngineArgs, u32)>> {
         parse_args::<Lives>(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn a_game_is_scripted_only_when_it_says_so() {
+        assert!(!Lives::scripted(&3));
     }
 
     #[test]

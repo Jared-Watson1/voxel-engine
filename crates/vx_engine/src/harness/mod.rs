@@ -71,6 +71,10 @@ pub struct AutomationInputs {
     pub has_flight: bool,
     pub flight_done: bool,
     pub has_screenshot: bool,
+    /// The game runs its own script ([`Game::scripted`](crate::Game::scripted)).
+    pub scripted: bool,
+    /// The script asked to end the run and no capture is outstanding.
+    pub finished: bool,
 }
 
 impl AutomationInputs {
@@ -109,7 +113,7 @@ impl Automation {
                     s.exposure_settled || waited_s >= WARMUP_S + exposure::SETTLE_TIMEOUT_S;
                 if waited_s < WARMUP_S || !exposed {
                     stay
-                } else if s.bench_seconds.is_some() || s.has_flight {
+                } else if s.bench_seconds.is_some() || s.has_flight || s.scripted {
                     (
                         Self::Measuring { since: now },
                         AutomationAction::StartMeasuring,
@@ -120,7 +124,7 @@ impl Automation {
             }
             Self::Measuring { since } => {
                 let elapsed_s = (now - since).as_secs_f64();
-                if s.bench_seconds.is_some_and(|b| elapsed_s >= b) || s.flight_done {
+                if s.bench_seconds.is_some_and(|b| elapsed_s >= b) || s.flight_done || s.finished {
                     (Self::Capturing { since: now }, AutomationAction::Report)
                 } else {
                     stay
@@ -170,6 +174,8 @@ mod tests {
             has_flight: false,
             flight_done: false,
             has_screenshot: false,
+            scripted: false,
+            finished: false,
         }
     }
 
@@ -272,6 +278,49 @@ mod tests {
         assert_eq!(
             at(32.1, &adapting),
             (Automation::Capturing { since }, AutomationAction::None)
+        );
+    }
+
+    #[test]
+    fn a_scripted_run_measures_until_the_game_finishes_it() {
+        let t = Instant::now();
+        let script = AutomationInputs {
+            scripted: true,
+            ..inputs(t)
+        };
+        let warming = Automation::WarmingUp { since: t };
+        let since = after(t, 2.0);
+        let (measuring, action) = warming.advance(since, &script);
+        assert_eq!(
+            (measuring, action),
+            (
+                Automation::Measuring { since },
+                AutomationAction::StartMeasuring
+            )
+        );
+        // No capture and no exit however long it runs, without a bench time or a screenshot.
+        for sec in [1.0, 60.0, 3600.0] {
+            assert_eq!(
+                measuring.advance(after(t, sec), &script),
+                (measuring, AutomationAction::None)
+            );
+        }
+        let finished = AutomationInputs {
+            finished: true,
+            ..script
+        };
+        let now = after(t, 90.0);
+        assert_eq!(
+            measuring.advance(now, &finished),
+            (
+                Automation::Capturing { since: now },
+                AutomationAction::Report
+            )
+        );
+        let (capturing, _) = measuring.advance(now, &finished);
+        assert_eq!(
+            capturing.advance(now, &finished),
+            (Automation::Done, AutomationAction::Exit(0))
         );
     }
 
