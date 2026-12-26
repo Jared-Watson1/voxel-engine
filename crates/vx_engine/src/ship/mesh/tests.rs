@@ -242,7 +242,13 @@ fn more_faces_than_the_light_map_holds_are_an_error() {
     });
     model.parts[0].grid = sponge;
     let error = Faces::new(&model).unwrap_err();
-    assert!(matches!(error, ShipError::LightMapFull { texels } if texels > 3_000_000));
+    // 80^3 voxels with six faces of one texel each are 3,072,000 texels, 1500 rows of 2048; the
+    // hull and the seat take some more.
+    let ShipError::LightMapFull { width, height } = error else {
+        panic!("{error}");
+    };
+    assert_eq!(width, 2048);
+    assert!((1500..1600).contains(&height), "{height}");
 }
 
 #[test]

@@ -234,10 +234,12 @@ fn pack(quads: &mut [Quad]) -> Result<(u32, u32), ShipError> {
         .iter()
         .map(|q| u64::from(q.texels[0]) * u64::from(q.texels[1]))
         .sum();
-    let full = ShipError::LightMapFull { texels };
     let widest = quads.iter().map(|q| q.texels[0]).max().unwrap_or(1);
-    if widest > MAX_LIGHT_MAP.0 || texels > u64::from(MAX_LIGHT_MAP.0 * MAX_LIGHT_MAP.1) {
-        return Err(full);
+    if widest > MAX_LIGHT_MAP.0 {
+        return Err(ShipError::LightMapFull {
+            width: widest,
+            height: quads.iter().map(|q| q.texels[1]).max().unwrap_or(1),
+        });
     }
     let mut order: Vec<usize> = (0..quads.len()).collect();
     order.sort_by_key(|&i| {
@@ -265,7 +267,7 @@ fn pack(quads: &mut [Quad]) -> Result<(u32, u32), ShipError> {
             return Ok((width, height));
         }
         if width == MAX_LIGHT_MAP.0 {
-            return Err(full);
+            return Err(ShipError::LightMapFull { width, height });
         }
         width *= 2;
     }

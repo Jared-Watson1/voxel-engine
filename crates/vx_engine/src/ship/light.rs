@@ -6,12 +6,12 @@
 //! on over the edges of merged faces.
 
 use glam::{DVec3, Vec3};
-use vx_core::ship_mesh::ShipLightMap;
+use vx_core::ship_mesh::{ShipLightMap, rgb9e5};
 
 use super::build::in_blocks;
 use super::mesh::{FACES, Faces, Quad, axes, is_glass, looks_ahead};
 use super::model::{PaintKind, ShipModel};
-use scene::{HULL, Hit, HullFace, RAYS, Scene, normal_of};
+use scene::{HULL, Hit, HullFace, RAYS, Scene, Sight, normal_of};
 
 mod scene;
 
@@ -56,7 +56,7 @@ impl Lit {
     fn texel(&self, share: f32) -> Texel {
         let light = |s: usize| {
             let direct = 1.0 + (share - 1.0) * DIRECT_IN_CORNERS;
-            rgb9e5(self.direct[s] * direct + self.bounced[s] * share)
+            rgb9e5((self.direct[s] * direct + self.bounced[s] * share).to_array())
         };
         Texel {
             lamps: light(0),
@@ -204,14 +204,14 @@ impl HullLight {
             let front = scene.front(c, face);
             (centre + normal * (0.5 + LIFT), normal, front)
         };
-        let mut hits = vec![Hit::DARK; faces.len() * RAYS];
+        let mut hits = vec![Sight::DARK; faces.len() * RAYS];
         in_blocks(&mut hits, 256 * RAYS, threads, |first, block| {
             for (k, hits) in block.chunks_mut(RAYS).enumerate() {
                 let i = first / RAYS + k;
                 let (p, _, front) = sample(i);
-                let inside = Some(scene.room[front] != 0);
+                let room = Some(scene.room[front]);
                 for (hit, ray) in hits.iter_mut().zip(scene.rays(front, faces[i].face)) {
-                    *hit = scene.trace(p, ray, f32::INFINITY, inside);
+                    *hit = scene.trace(p, ray, f32::INFINITY, room);
                 }
             }
         });
@@ -238,7 +238,7 @@ impl HullLight {
         let radiosity = [0, 1].map(|set| {
             let direct = each(&|i| {
                 let (p, normal, front) = sample(i);
-                scene.direct(p, normal, set, Some(scene.room[front] != 0))
+                scene.direct(p, normal, set, Some(scene.room[front]))
             });
             let given = |bounced: &[Vec3]| {
                 each(&|i| {
@@ -256,11 +256,13 @@ impl HullLight {
                 let gathered = each(&|i| {
                     let near = bounced[i] * NEAR_BOUNCED + direct[i] * NEAR_DIRECT;
                     let mut sum = Vec3::ZERO;
-                    for &hit in &hits[i * RAYS..][..RAYS] {
-                        if let Some(stuff) = scene.stuff(hit) {
-                            sum += stuff.colour * near + stuff.own(set);
-                        } else if let Some(face) = hit.face() {
-                            sum += given[face];
+                    for sight in &hits[i * RAYS..][..RAYS] {
+                        let (glint, rest) = scene.glint(sight, set);
+                        sum += glint;
+                        if let Some(stuff) = scene.stuff(sight.hit) {
+                            sum += (stuff.colour * near + stuff.own(set)) * rest;
+                        } else if let Some(face) = sight.hit.face() {
+                            sum += given[face] * rest;
                         }
                     }
                     sum / RAYS as f32
@@ -276,7 +278,7 @@ impl HullLight {
         let open = each(&|i| {
             let sky = hits[i * RAYS..][..RAYS]
                 .iter()
-                .filter(|&&h| h == Hit::SKY)
+                .filter(|s| s.hit == Hit::SKY)
                 .count();
             Vec3::splat(sky as f32 / RAYS as f32)
         });
@@ -336,17 +338,23 @@ fn part_light(
     };
     let (mut sum, mut near, mut open) = ([Vec3::ZERO; 2], Vec3::ZERO, 0.0);
     for ray in scene.rays(scene.cell_of(p), quad.face) {
-        let hit = scene.trace(p, ray, f32::INFINITY, None);
-        if let Some(stuff) = scene.stuff(hit) {
-            near += stuff.colour;
+        let sight = scene.trace(p, ray, f32::INFINITY, None);
+        let mut rest = 1.0;
+        for (set, sum) in sum.iter_mut().enumerate() {
+            let glint;
+            (glint, rest) = scene.glint(&sight, set);
+            *sum += glint;
+        }
+        if let Some(stuff) = scene.stuff(sight.hit) {
+            near += stuff.colour * rest;
             for (set, sum) in sum.iter_mut().enumerate() {
-                *sum += stuff.own(set);
+                *sum += stuff.own(set) * rest;
             }
-        } else if hit == Hit::SKY {
+        } else if sight.hit == Hit::SKY {
             open += 1.0;
-        } else if let Some(face) = hit.face() {
+        } else if let Some(face) = sight.hit.face() {
             for (sum, given) in sum.iter_mut().zip(&hull.radiosity) {
-                *sum += given[face];
+                *sum += given[face] * rest;
             }
         }
     }
@@ -421,22 +429,6 @@ fn part_corner(model: &ShipModel, quad: &Quad, texel: [u32; 2]) -> f32 {
         }
     }
     sum / 4.0
-}
-
-/// The word of an `Rgb9e5Ufloat` texel: 9 bits per colour, red lowest, and a shared exponent.
-fn rgb9e5(light: Vec3) -> u32 {
-    let light = light.clamp(Vec3::ZERO, Vec3::splat(65408.0));
-    let max = light.max_element();
-    if max.is_nan() || max < 2f32.powi(-25) {
-        return 0;
-    }
-    // The biased exponent of f32 is floor(log2) + 127; the texel's has a bias of 15.
-    let mut exponent = ((max.to_bits() >> 23) as i32 - 127 + 16).max(0);
-    if (max / 2f32.powi(exponent - 24)).round() > 511.0 {
-        exponent += 1;
-    }
-    let part = |v: f32| (v / 2f32.powi(exponent - 24)).round() as u32;
-    part(light.x) | part(light.y) << 9 | part(light.z) << 18 | (exponent as u32) << 27
 }
 
 #[cfg(test)]
