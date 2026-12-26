@@ -64,9 +64,9 @@ fn within(block: &[std::ops::Range<u32>; 3], c: UVec3) -> bool {
     (0..3).all(|k| block[k].contains(&c[k]))
 }
 
-fn part(name: &'static str, grid: PartGrid, at_m: DVec3, room: Option<u8>, solid: bool) -> Part {
+fn part(name: &str, grid: PartGrid, at_m: DVec3, room: Option<u8>, solid: bool) -> Part {
     Part {
-        name,
+        name: name.into(),
         grid,
         voxel_m: 1.0 / 32.0,
         at_m,
@@ -170,7 +170,7 @@ pub(crate) fn test_ship() -> ShipModel {
     slope.piece = 2;
     let floor_m = AT_M.y + 0.25;
     ShipModel {
-        name: "test ship",
+        name: "test ship".into(),
         hull,
         parts: vec![
             part(
@@ -192,12 +192,12 @@ pub(crate) fn test_ship() -> ShipModel {
         ],
         pieces: vec![
             Piece {
-                name: "ship",
+                name: "ship".into(),
                 motions: Vec::new(),
                 blocks: Vec::new(),
             },
             Piece {
-                name: "door leaf",
+                name: "door leaf".into(),
                 motions: vec![(
                     Drive::Door(0),
                     Motion::Slide {
@@ -207,7 +207,7 @@ pub(crate) fn test_ship() -> ShipModel {
                 blocks: Vec::new(),
             },
             Piece {
-                name: "ramp",
+                name: "ramp".into(),
                 motions: vec![
                     (Drive::Door(0), Motion::Show { above: 0.0 }),
                     (
@@ -225,12 +225,12 @@ pub(crate) fn test_ship() -> ShipModel {
         ],
         rooms: vec![
             Room {
-                name: "front",
+                name: "front".into(),
                 min_m: AT_M + 0.25,
                 max_m: AT_M + DVec3::new(3.25, 2.5, 2.25),
             },
             Room {
-                name: "back",
+                name: "back".into(),
                 min_m: AT_M + DVec3::new(0.25, 0.25, 2.5),
                 max_m: AT_M + DVec3::new(3.25, 2.5, 6.75),
             },
@@ -248,7 +248,7 @@ pub(crate) fn test_ship() -> ShipModel {
             reach_m: 1.25,
         }],
         doors: vec![Door {
-            name: "hatch",
+            name: "hatch".into(),
             way: hatch,
             out: DVec3::X,
             ramp: Some(Ramp {
@@ -260,7 +260,7 @@ pub(crate) fn test_ship() -> ShipModel {
             open_s: 1.0,
         }],
         seats: vec![Seat {
-            name: "pilot",
+            name: "pilot".into(),
             eye_m: DVec3::new(0.75, floor_m + 1.2, -1.75),
             facing: DVec3::NEG_Z,
             stand_m: DVec3::new(0.0, floor_m, -1.75),
@@ -438,7 +438,7 @@ pub(crate) fn big_ship() -> ShipModel {
         })
         .collect();
     ShipModel {
-        name: "big ship",
+        name: "big ship".into(),
         hull: Hull {
             inside: vec![0; room.cells.len()],
             grid,

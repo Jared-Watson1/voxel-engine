@@ -107,12 +107,12 @@ fn check(model: &ShipModel) -> Result<(), ShipError> {
         return fail("pieces", "piece 0, the ship itself, is needed");
     }
     for part in &model.parts {
-        grid(part.name, &part.grid, part.voxel_m, part.at_m)?;
+        grid(&part.name, &part.grid, part.voxel_m, part.at_m)?;
         if part.piece as usize >= model.pieces.len() {
-            return fail(part.name, "its piece is not there");
+            return fail(&part.name, "its piece is not there");
         }
         if part.room.is_some_and(|r| r as usize >= model.rooms.len()) {
-            return fail(part.name, "its room is not there");
+            return fail(&part.name, "its room is not there");
         }
     }
     for door in &model.doors {
@@ -120,7 +120,7 @@ fn check(model: &ShipModel) -> Result<(), ShipError> {
             .ramp
             .is_some_and(|r| r.piece as usize >= model.pieces.len())
         {
-            return fail(door.name, "the piece of its ramp is not there");
+            return fail(&door.name, "the piece of its ramp is not there");
         }
     }
     if model
