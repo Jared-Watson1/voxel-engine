@@ -30,8 +30,13 @@ const LEAVES_AFTER_S: f64 = 1.0;
 const FULL: f64 = 0.999;
 /// Tilt from which a ship that lies still cannot take off again.
 const ON_ITS_SIDE_RAD: f64 = 0.785;
+/// Lines that the seat shows at most.
+pub const MOST_PROMPTS: usize = 5;
 /// How long a message stays.
 const NOTE_S: f64 = 5.0;
+
+/// What is told while the computer takes a ship back to the speed of an orbit (D94, D95).
+const SLOWS: &str = "hold to keep going: the ship slows to the speed of an orbit";
 
 /// What the rules look at.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,6 +67,8 @@ pub struct Seen {
     pub reserve: bool,
     /// So high that an orbit is possible (D94).
     pub orbit_here: bool,
+    /// Faster than a round orbit at its height, to which the computer slows it (D94).
+    pub over_orbit: bool,
     /// The ship flies itself, or is about to (D95).
     pub on_course: bool,
     pub touchdowns: u32,
@@ -124,6 +131,8 @@ pub struct Pilot {
     knows_ahead: bool,
     /// The last wish up or down was down.
     sinks: bool,
+    /// Shift is held, with which the ship goes faster than an orbit.
+    boosts: bool,
     /// For how long Space has been held at the dock. `None` for a press that began before, which
     /// counts for nothing there.
     held_up_s: Option<f64>,
@@ -150,6 +159,7 @@ impl Default for Pilot {
             flown: false,
             knows_ahead: false,
             sinks: false,
+            boosts: false,
             held_up_s: Some(0.0),
             ignores_up: false,
             wants_out: false,
@@ -351,6 +361,7 @@ impl Pilot {
         self.computer |= !seen.seated;
         self.flown |= self.engines && !down(seen) && seen.height_m > 1.0;
 
+        self.boosts = seen.seated && keys.boost;
         let is_up = seen.seated && keys.axes().up > 0.0;
         self.hold_to_leave(is_up, seen, dt_s);
 
@@ -424,6 +435,14 @@ impl Pilot {
             let at = last.unwrap_or(lines.len());
             lines.splice(at..at, courses);
         }
+        // Too many would reach the crosshair. What only tells how things are goes first, after a
+        // message: at a dock that the way is open, then how full the tank is.
+        let first = usize::from(self.note.is_some());
+        while lines.len() > MOST_PROMPTS
+            && let Some(i) = (first..lines.len()).find(|&i| lines[i].key.is_none())
+        {
+            lines.remove(i);
+        }
         lines
     }
 
@@ -484,6 +503,9 @@ impl Pilot {
             if tells_dry {
                 lines.push(Prompt::words("the tank is empty: land to fill it"));
             }
+            if seen.mode == FlightMode::Fast && seen.over_orbit && !self.boosts {
+                lines.push(Prompt::key("Shift", SLOWS));
+            }
             lines.extend(self.in_the_air(seen));
         }
         lines
@@ -515,7 +537,7 @@ impl Pilot {
     }
 }
 
-/// The name of a mode for the line below.
+/// The name of a mode, as the flight log has it.
 pub fn mode_name(mode: FlightMode) -> &'static str {
     match mode {
         FlightMode::Off => "engines off",
@@ -551,6 +573,7 @@ pub mod tests {
             tank: 1.0,
             reserve: false,
             orbit_here: false,
+            over_orbit: false,
             on_course: false,
             touchdowns: 0,
             touchdown_m_s: 0.0,
@@ -823,6 +846,75 @@ pub mod tests {
             assert_eq!(told.iter().map(|t| t.0).collect::<Vec<_>>(), keys);
         }
         assert_eq!(key(&mut pilot, up, &fast)[0].0, Some("Space"));
+    }
+
+    #[test]
+    fn a_ship_faster_than_an_orbit_says_that_it_slows() {
+        let mut pilot = flying();
+        let fast = Seen {
+            mode: FlightMode::Fast,
+            orbit_here: true,
+            over_orbit: true,
+            ..at(2.0e5)
+        };
+        step(&mut pilot, &fast);
+        assert_eq!(first(&pilot, &fast), (Some("Shift"), SLOWS.into()));
+        let shift = MoveInput {
+            boost: true,
+            ..MoveInput::default()
+        };
+        with(&mut pilot, &shift, &fast);
+        assert_ne!(first(&pilot, &fast).0, Some("Shift"));
+        step(&mut pilot, &fast);
+        let slowed = Seen {
+            over_orbit: false,
+            ..fast
+        };
+        for seen in [slowed, on_course(2.0e5)] {
+            assert_ne!(first(&pilot, &seen).0, Some("Shift"));
+        }
+    }
+
+    /// The most lines there are: at a dock, with and without a message, and in orbit.
+    #[test]
+    fn no_more_than_five_lines_show_and_the_keys_stay() {
+        let docked = Seen {
+            mode: FlightMode::Docked,
+            docking: Some(Docking::Docked),
+            on_ground: false,
+            door: 1.0,
+            tank: 0.5,
+            ..parked()
+        };
+        let line = || vec![Prompt::words("courses")];
+        let told = |pilot: &Pilot, seen: &Seen| -> Vec<String> {
+            let lines = pilot.prompts(seen, false, line()).into_iter();
+            lines.map(|p| p.text).collect()
+        };
+        let mut pilot = Pilot::default();
+        let keys = [
+            "start the engines",
+            "hold to leave by hand",
+            "courses",
+            "stand up",
+        ];
+        let quiet = told(&pilot, &docked);
+        assert_eq!(quiet[0], "the tank fills: 50 %");
+        assert_eq!(quiet[1..], keys);
+        pilot.say("arrived");
+        let noted = told(&pilot, &docked);
+        assert_eq!(noted[0], "arrived");
+        assert_eq!(noted[1..], keys);
+        let orbit = Seen {
+            mode: FlightMode::Orbit,
+            orbit_here: true,
+            ..at(4.0e4)
+        };
+        pilot.press(KeyCode::KeyR, &parked());
+        pilot.say("arrived");
+        let orbit = told(&pilot, &orbit);
+        assert_eq!(orbit.len(), MOST_PROMPTS);
+        assert!(orbit[1].contains("no hand") && orbit[4] == "hold to go down");
     }
 
     #[test]

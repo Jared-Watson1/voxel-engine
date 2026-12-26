@@ -1,7 +1,8 @@
 //! Discovery in game (D70): which landmarks the player has sighted and found this session.
 //!
-//! A landmark is sighted once it lies within its sight range from the eye (the horizon at the
-//! eye's height and the form's top, the air's range and the angle it subtends,
+//! A landmark is sighted once its top lies within its sight range from the eye, straight and not
+//! along the ground, so that a ship in orbit does not sight what lies far below it (the horizon
+//! at the eye's height and the form's top, the air's range and the angle it subtends,
 //! [`vx_worldgen::DiscoveryEntry::sight_range_m`]) and a line of sight to its top clears the
 //! atlas ground; it then shows as a faint marker on the compass and on screen with its name and
 //! distance. It is found once the player is inside its footprint, near the ground: it becomes a
@@ -181,7 +182,8 @@ impl DiscoveryState {
                 continue;
             }
             let range = e.sight_range_m(radius_m, air_m, eye_h);
-            if arc_m > range {
+            let top = e.dir * (radius_m + e.top_m());
+            if eye_m.distance(top) > range {
                 continue;
             }
             tests += 1;
@@ -281,6 +283,49 @@ mod tests {
         // Found only once.
         assert!(state.update(at, &atlas, 3.0).is_empty());
         assert_eq!(state.log().count(), 1);
+    }
+
+    /// Over the shipped size of planet: from an orbit nothing below is sighted. On foot and in low
+    /// flight a landmark is sighted from as far as along the ground.
+    #[test]
+    fn an_orbit_sights_nothing_and_low_flight_sights_as_far_as_ever() {
+        let mut params = PlanetParams::default().with_radius_km(300.0);
+        params.atlas.cells_per_face = 128;
+        let atlas = PlanetAtlas::build(12, &params, 4, &vx_worldgen::AtlasProgress::default());
+        let table = Arc::new(Discovery::new(&atlas, &params, 12));
+        assert!(table.entries().len() > 10);
+        let r = params.radius_m();
+        let seen_from = |eye: DVec3, id: u32| {
+            let mut state = DiscoveryState::new(Arc::clone(&table));
+            // Every landmark has its turn.
+            for frame in 0..table.entries().len() {
+                state.update(eye, &atlas, frame as f64);
+            }
+            (state.seen(id), state.log().count())
+        };
+        let mut sighted = 0;
+        for e in table.entries() {
+            assert_eq!(seen_from(e.dir * (r + 40_000.0), e.id).1, 0, "{}", e.name);
+            for (height_m, share) in [(2.0, 0.5), (2.0, 0.95), (2.0, 1.05), (300.0, 0.95)] {
+                let base_m = e.base_m.max(0.0);
+                let range = e.sight_range_m(r, table.atmosphere_m(), base_m + height_m);
+                let arc_m = share * range;
+                let dir = (e.dir + e.dir.any_orthonormal_vector() * (arc_m / r).tan()).normalize();
+                let eye = dir * (r + atlas.elevation_m(dir).max(0.0) + height_m);
+                let range = e.sight_range_m(r, table.atmosphere_m(), eye.length() - r);
+                let wanted = if arc_m <= e.footprint_m {
+                    Seen::Found
+                } else if arc_m <= range && clear_sight(&atlas, eye, e, r) {
+                    Seen::Sighted
+                } else {
+                    Seen::Unseen
+                };
+                sighted += u32::from(wanted == Seen::Sighted);
+                let seen = seen_from(eye, e.id).0;
+                assert_eq!(seen, wanted, "{} from {arc_m:.0} m", e.name);
+            }
+        }
+        assert!(sighted > 10, "{sighted}");
     }
 
     /// Scripts read the keys and compare them between runs, so they and their order are pinned.

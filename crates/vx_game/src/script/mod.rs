@@ -332,6 +332,7 @@ impl Script {
         let missed: Vec<String> = checks
             .filter_map(|(is_missed, what)| is_missed.then_some(what))
             .chain(r.missed_courses(stage.courses()))
+            .chain((stage != Stage::Hand).then(|| r.late_to_orbit()).flatten())
             .chain(
                 (stage == Stage::All)
                     .then(|| r.missed_goals())

@@ -17,7 +17,7 @@ pub struct GameArgs {
     pub flight_test: bool,
     /// Run the script of the trip to orbit instead, and which part of it.
     pub orbit_test: bool,
-    pub orbit_stage: Stage,
+    pub orbit_stage: Option<Stage>,
     /// Pictures of its stages go into this folder.
     pub flight_shots: Option<PathBuf>,
     /// Its path goes into this file.
@@ -78,15 +78,15 @@ OPTIONS:
                             downstream (30 s unless --bench-seconds says otherwise)
     --flight-test           by script on foot into the hauler, over the valley, down on a slope and on
                             water, with a walk aboard and outside; report in the BENCH-FLIGHT line
-    --flight-log <file>     write the path of either, ten lines a second, as a table
-    --flight-shots <dir>    save a picture at each stage of --flight-test or --orbit-test; with
-                            --no-overlay --auto-exposure, or they are covered and dark indoors
     --orbit-test            by script and the keys 1 to 3 from the valley to orbit, to the main ship and
                             through its rooms, and back to the valley, with a walk aboard on each
                             way; report in the BENCH-TRIP line (about 18 minutes)
     --orbit-stage <part>    of --orbit-test all (default), or another trip: hand, to orbit and back by
                             the pilot's keys alone (about 12 minutes), or courses, the same by the
                             keys 1 and 3 (about 10 minutes)
+    --flight-shots <dir>    save a picture at each stage of --flight-test or --orbit-test; with
+                            --no-overlay --auto-exposure, or they are covered and dark indoors
+    --flight-log <file>     write the path of either, ten lines a second, as a table
     --edit-test             apply scripted brushes during the measurement
     --landmark-list         open the list of sighted and found landmarks (L toggles it)
     --brush-radius <voxels> brush radius at startup (default 3)
@@ -156,12 +156,12 @@ impl GameArgs {
             "--orbit-test" => self.orbit_test = true,
             "--orbit-stage" => {
                 let stage = rest.next().context("--orbit-stage needs a part")?;
-                self.orbit_stage = match stage.as_str() {
+                self.orbit_stage = Some(match stage.as_str() {
                     "all" => Stage::All,
                     "hand" => Stage::Hand,
                     "courses" => Stage::Courses,
                     _ => anyhow::bail!("--orbit-stage is all, hand or courses, not {stage}"),
-                };
+                });
             }
             "--flight-shots" => {
                 let dir = rest.next().context("--flight-shots needs a folder")?;
@@ -174,6 +174,23 @@ impl GameArgs {
             _ => return self.ship.take_flag(flag, rest),
         }
         Ok(true)
+    }
+
+    /// What is said of the flags that do nothing without another one, or against it.
+    pub fn idle_flags(&self, no_ships: bool) -> Vec<&'static str> {
+        [
+            (
+                self.orbit_stage.is_some() && !self.orbit_test,
+                "--orbit-stage does nothing without --orbit-test",
+            ),
+            (
+                self.ship.at_main_ship && no_ships,
+                "--at-main-ship does nothing with --no-ships",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(is_idle, told)| is_idle.then_some(told))
+        .collect()
     }
 }
 
@@ -210,13 +227,29 @@ mod tests {
     fn the_trip_to_orbit_has_its_stages() {
         let (_, game) = parse("--orbit-test --orbit-stage hand").unwrap().unwrap();
         assert!(VoxelGame::scripted(&game) && game.orbit_test && !game.flight_test);
-        assert_eq!(game.orbit_stage, Stage::Hand);
+        assert_eq!(game.orbit_stage, Some(Stage::Hand));
         let (_, game) = parse("--orbit-stage courses").unwrap().unwrap();
-        assert_eq!(game.orbit_stage, Stage::Courses);
+        assert_eq!(game.orbit_stage, Some(Stage::Courses));
         let (_, game) = parse("--orbit-test").unwrap().unwrap();
-        assert_eq!(game.orbit_stage, Stage::All);
+        assert_eq!(game.orbit_stage.unwrap_or_default(), Stage::All);
         assert!(parse("--orbit-stage moon").is_err());
         assert!(parse("--orbit-stage").is_err());
+    }
+
+    #[test]
+    fn a_flag_that_does_nothing_says_so() {
+        for (flags, told) in [
+            ("--orbit-stage hand", Some("--orbit-test")),
+            ("--orbit-test --orbit-stage hand", None),
+            ("--at-main-ship --no-ships", Some("--no-ships")),
+            ("--at-main-ship", None),
+            ("--no-ships", None),
+        ] {
+            let (engine, game) = parse(flags).unwrap().unwrap();
+            let idle = game.idle_flags(engine.no_ships);
+            assert_eq!(idle.len(), usize::from(told.is_some()), "{flags}");
+            assert!(told.is_none_or(|told| idle[0].contains(told)), "{flags}");
+        }
     }
 
     #[test]

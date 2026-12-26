@@ -121,6 +121,26 @@ impl BrushSettings {
     }
 }
 
+/// How far a mark is from the player: along the ground on foot, straight in the air and in a ship,
+/// which may be in orbit over it.
+fn way_m(ctx: &Ctx, from: DVec3, to: DVec3, radius_m: f64) -> f64 {
+    let on_foot = ctx.view.player.mode == PlayerMode::Walk && ctx.view.aboard().is_none();
+    mark_distance_m(on_foot, from, to, radius_m)
+}
+
+fn mark_distance_m(on_foot: bool, from: DVec3, to: DVec3, radius_m: f64) -> f64 {
+    if on_foot {
+        geometry::surface_distance_m(from, to, radius_m)
+    } else {
+        to.distance(from)
+    }
+}
+
+/// Marks would hang in the walls of a room; from the seat they show the way.
+fn shows_marks(aboard: bool, seated: bool) -> bool {
+    seated || !aboard
+}
+
 /// The state of a session.
 pub struct VoxelGame {
     brush: BrushSettings,
@@ -156,6 +176,9 @@ impl Game for VoxelGame {
     }
 
     fn init(ctx: &mut Ctx, args: GameArgs) -> Self {
+        for idle in args.idle_flags(ctx.args.no_ships) {
+            tracing::error!("{idle}");
+        }
         Self::new(args, ctx.args.start_brush_radius_voxels())
     }
 
@@ -281,9 +304,10 @@ impl VoxelGame {
             // The script starts where a player does.
             args.ship.aboard = Some("outside".into());
             args.ship.at_main_ship = false;
+            args.ship.sit = false;
         }
         let trip = if args.orbit_test {
-            Some(Trip::Orbit(args.orbit_stage))
+            Some(Trip::Orbit(args.orbit_stage.unwrap_or_default()))
         } else {
             args.flight_test.then_some(Trip::Valley)
         };
@@ -339,8 +363,12 @@ impl VoxelGame {
         }
     }
 
-    /// Drops a waypoint at the aimed surface point within the brush reach, or at the feet.
+    /// Drops a waypoint at the aimed surface point within the brush reach, or at the feet. Not from
+    /// a ship: it would hang where the ship was.
     fn drop_waypoint(&mut self, ctx: &Ctx) {
+        if ctx.view.aboard().is_some() {
+            return;
+        }
         let Some(scene) = ctx.scene.as_deref() else {
             return;
         };
@@ -376,25 +404,19 @@ impl VoxelGame {
             active: true,
         });
         let is_ahead = ahead.is_some();
+        let aboard = ctx.view.aboard().is_some();
+        let shows = shows_marks(aboard, ctx.view.seat().is_some());
         let waypoints = self
             .waypoints
             .iter()
             .enumerate()
-            // Marks would hang in the walls of a room; from the seat they show the way, but for
-            // the hauler's own.
-            .filter(|(_, p)| match (ctx.view.aboard(), ctx.view.seat()) {
-                (None, _) => true,
-                (Some(_), None) => false,
-                (Some(_), Some(_)) => p.name != HAULER,
-            })
+            // In the hauler its own mark tells nothing.
+            .filter(|(_, p)| shows && !(aboard && p.name == HAULER))
             .map(|(i, p)| HudWaypoint {
                 name: p.name.clone(),
                 marker: geometry::project(view_proj, camera_m, p.position.m, w, h),
                 bearing_deg: geometry::bearing_deg(from, p.position.m),
-                distance_m: match player.mode {
-                    PlayerMode::Walk => geometry::surface_distance_m(from, p.position.m, radius_m),
-                    PlayerMode::Fly => (p.position.m - from).length(),
-                },
+                distance_m: way_m(ctx, from, p.position.m, radius_m),
                 active: !is_ahead && self.waypoints.active() == Some(i),
             })
             .chain(ahead)
@@ -459,15 +481,13 @@ impl VoxelGame {
         let begin = Instant::now();
         let camera_m = ctx.view.camera.position.m;
         let view_proj = ctx.view.camera.view_proj();
-        let distance = |p: DVec3| match ctx.view.player.mode {
-            PlayerMode::Walk => geometry::surface_distance_m(from, p, radius_m),
-            PlayerMode::Fly => (p - from).length(),
-        };
+        let distance = |p: DVec3| way_m(ctx, from, p, radius_m);
+        let shows = shows_marks(ctx.view.aboard().is_some(), ctx.view.seat().is_some());
         let mut markers = Vec::new();
         let mut list = d.show_list.then(Vec::new);
         for (e, seen) in d.log() {
             let top = e.dir * (radius_m + e.top_m());
-            if seen == Seen::Sighted {
+            if shows && seen == Seen::Sighted {
                 markers.push(HudLandmark {
                     name: e.name.clone(),
                     marker: geometry::project(view_proj, camera_m, top, w, h),
@@ -594,6 +614,35 @@ mod tests {
         assert_eq!(brush.radius_voxels, BRUSH_RADIUS_MAX_VOXELS);
         brush.switch();
         assert_eq!(brush.op, BrushOp::Dig);
+    }
+
+    #[test]
+    fn a_mark_under_a_ship_in_orbit_is_as_far_as_the_ship_is_high() {
+        let (up, radius_m) = (DVec3::new(0.0, 0.6, 0.8), 3.0e5);
+        let (start, ship) = (up * radius_m, up * (radius_m + 4.0e4));
+        assert!((mark_distance_m(false, ship, start, radius_m) - 4.0e4).abs() < 1.0e-6);
+        // On foot a hill counts for nothing.
+        assert!(mark_distance_m(true, up * (radius_m + 300.0), start, radius_m) < 1.0e-3);
+    }
+
+    #[test]
+    fn no_mark_hangs_in_a_room() {
+        assert!(shows_marks(false, false) && shows_marks(true, true));
+        assert!(!shows_marks(true, false));
+    }
+
+    #[test]
+    fn a_script_starts_on_foot_outside() {
+        for test in ["--flight-test", "--orbit-test"] {
+            let mut args = GameArgs::default();
+            for flag in ["--sit", "--at-main-ship", test] {
+                assert!(args.take_flag(flag, &mut std::iter::empty()).unwrap());
+            }
+            let game = VoxelGame::new(args, 3.0);
+            let options = game.hauler.options();
+            assert_eq!(options.aboard.as_deref(), Some("outside"));
+            assert!(!options.sit && !options.at_main_ship);
+        }
     }
 
     #[test]
