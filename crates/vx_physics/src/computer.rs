@@ -14,7 +14,7 @@ use crate::allocate::{Allocator, Wish};
 use crate::forces::ThrusterTarget;
 use crate::ground::{sin_cos, turn_about};
 use crate::lookout::{Ahead, Course, Lookout, Senses, View, heading, level};
-use crate::{Controls, FlightMode};
+use crate::{Controls, FlightMode, Handling};
 
 /// Speed over the ground above which the legs stay in.
 pub(crate) const LEGS_IN_M_S: f64 = 60.0;
@@ -78,9 +78,6 @@ const LANDING_SPEED_PER_M: f64 = 1.0;
 const STANDS_BELOW_M: f64 = 0.3;
 /// A level key asks the lookout for at least this share of the hover speed.
 const COURSE_SHARE: f64 = 0.5;
-/// With the key down held the ship gives way to rising ground only from this climb on; gentler
-/// slopes it lands on.
-const GIVES_WAY_M_S: f64 = 2.0;
 /// Share of the weight that the thrust still carries once feet are down, and how fast it gets
 /// there. The rest gives the feet the grip that a ship lying along a slope needs.
 const SETTLED_LIFT: f64 = 0.65;
@@ -161,6 +158,8 @@ pub(crate) struct Flight {
     /// How long the hull has lain still on something, and how long the ship has slid.
     pub lies_s: f64,
     pub slides_s: f64,
+    /// Speed of a slide, which falls no faster than one that will not end.
+    pub skid_m_s: f64,
     /// Back in the air from a slope too steep to stand on; and the key down was let go since.
     pub too_steep: bool,
     pub let_go: bool,
@@ -312,6 +311,7 @@ impl Flight {
             ending: false,
             lies_s: 0.0,
             slides_s: 0.0,
+            skid_m_s: 0.0,
             too_steep: false,
             let_go: false,
             up: 0.0,
@@ -355,14 +355,16 @@ impl Flight {
         let brakes_with = agility.push.min_element();
         let course = Course {
             wanted_m_s: keys * (COURSE_SHARE * handling.hover_m_s),
-            sinking: self.up < 0.0,
+            climb_m_s: self.up * handling.climb_m_s,
+            turn_rad_s: self.turn_rad_s,
+            wanted_turn_rad_s: self.wanted_turn(controls, handling, view),
             delay_s: 0.8 / (brakes_with * brakes_with),
         };
         let ahead = self.lookout.ahead(senses, view, &course);
 
         let hold = settling || lifting;
         self.steer_climb(senses, view, &ahead, agility.spare_m_s2, settling, lifting);
-        let turn_accel = self.steer_turn(controls, senses, view, &agility);
+        let turn_accel = self.steer_turn(senses, view, &agility, ahead.turn_rad_s);
         let jerk = self.steer_pace(controls, senses, view, &ahead, &agility, hold);
 
         // Level push to starboard and ahead: the command, the pull into the turn, the error.
@@ -458,8 +460,7 @@ impl Flight {
             }
             0.0
         };
-        let gives_way = up >= 0.0 || ahead.climb_m_s > GIVES_WAY_M_S;
-        let urgent = ahead.climb_m_s > goal && gives_way && !settling;
+        let urgent = ahead.climb_m_s > goal.max(-sink) && !settling;
         if urgent {
             goal = ahead.climb_m_s;
             self.rise_m = None;
@@ -485,22 +486,20 @@ impl Flight {
         (self.climb).ease(DVec2::new(goal, 0.0), accel, jerk, 1.0, dt_s);
     }
 
-    /// Turns the wanted heading and returns the change of its turn rate.
-    fn steer_turn(
-        &mut self,
-        controls: &Controls,
-        senses: &Senses,
-        view: &View,
-        agility: &Agility,
-    ) -> f64 {
-        let (handling, dt_s) = (&senses.desc.handling, senses.dt_s);
+    /// The turn that the keys ask for, as fast as the lean allows at this speed.
+    fn wanted_turn(&self, controls: &Controls, handling: &Handling, view: &View) -> f64 {
+        if view.contact {
+            return 0.0;
+        }
         let speed = self.pace.speed.length().max(0.1);
         let to_side = view.gravity * tan(TURN_LEAN_SHARE * handling.lean_rad);
-        let goal = if view.contact {
-            0.0
-        } else {
-            -axis(controls.turn) * handling.turn_rad_s.min(to_side / speed)
-        };
+        -axis(controls.turn) * handling.turn_rad_s.min(to_side / speed)
+    }
+
+    /// Turns the wanted heading and returns the change of its turn rate.
+    fn steer_turn(&mut self, senses: &Senses, view: &View, agility: &Agility, goal: f64) -> f64 {
+        let dt_s = senses.dt_s;
+        let speed = self.pace.speed.length().max(0.1);
         let jerk = JERK_M_S3 * agility.push.x * agility.push.x;
         let most = TURN_ACCEL_RAD_S2
             .min(0.5 * agility.spin_rad_s2.y)
@@ -558,9 +557,8 @@ impl Flight {
         } else {
             SPEED_PER_M
         };
-        let safe = (ahead.speed_m_s)
-            .min(SPEED_AT_GROUND_M_S + per_m * view.height_m)
-            .max(0.0);
+        let near = SPEED_AT_GROUND_M_S + per_m * view.height_m;
+        let safe = ahead.speed_m_s.min(near).max(0.0);
         let limited = goal.length() > safe;
         goal = goal.clamp_length_max(safe);
         if stay {
@@ -582,8 +580,9 @@ impl Flight {
             self.hold_m = Some(at);
         }
 
-        let braking = self.too_steep || limited && self.pace.speed.length() > safe;
+        // Whatever the keys say: a ship let go before a wall stops as hard as one held at it.
         let speed = self.pace.speed.length();
+        let braking = self.too_steep || speed > ahead.must_m_s.min(near).max(0.0);
         let share = if braking {
             1.0
         } else {

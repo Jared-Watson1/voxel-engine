@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use glam::{DQuat, DVec3, Vec3};
-use rapier3d_f64::geometry::{ColliderHandle, FeatureId, Ray, SharedShape, TriMesh, TriMeshFlags};
+use rapier3d_f64::geometry::{ColliderHandle, Ray, SharedShape, TriMesh, TriMeshFlags};
 use rapier3d_f64::math;
 use rapier3d_f64::na::ComplexField;
 use vx_core::Pose;
@@ -92,13 +92,8 @@ impl Ground {
     }
 
     /// The outward normal of a triangle that a ray hit, `None` if it was hit from behind.
-    fn front_normal(&self, feature: FeatureId, direction: DVec3) -> Option<DVec3> {
-        let mesh = self.shape.as_trimesh()?;
-        let FeatureId::Face(face) = feature else {
-            return None;
-        };
-        // The library counts a face hit from behind on from the number of triangles.
-        let normal = from_lib(mesh.triangle_normal(face % mesh.num_triangles() as u32)?);
+    fn front_normal(&self, triangle: u32, direction: DVec3) -> Option<DVec3> {
+        let normal = from_lib(self.shape.as_trimesh()?.triangle_normal(triangle)?);
         (normal.dot(direction) < 0.0).then_some(normal)
     }
 }
@@ -168,7 +163,8 @@ impl Patches {
                 .shape
                 .cast_local_ray_and_get_normal(&ray, reach, false)
             {
-                let normal = ground.front_normal(hit.feature, direction);
+                // The hit names the triangle as its sub shape; its feature is only the side.
+                let normal = ground.front_normal(hit.subshape, direction);
                 nearest = Some((hit.time_of_impact, normal));
             }
         }
