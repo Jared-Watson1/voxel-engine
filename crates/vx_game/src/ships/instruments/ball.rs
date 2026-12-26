@@ -10,6 +10,8 @@ use super::{BEZEL, CREAM, GREEN, ORANGE, Readings};
 const SKY: Color32 = Color32::from_rgb(226, 214, 186);
 const GROUND: Color32 = Color32::from_rgb(46, 40, 35);
 const STEPS: usize = 64;
+/// Radius of the ball the sizes of marks were drawn for.
+const REF_R: f32 = 166.0;
 
 /// A direction as (right, up, ahead) of the ship.
 type V = [f32; 3];
@@ -188,7 +190,10 @@ fn north_mark(p: &Painter, s: &Sphere) {
         (s.screen(v), Color32::from_rgb(47, 174, 98))
     } else {
         let dir = vec2(v[0], -v[1]).normalized();
-        (s.c + dir * (s.r - 22.0), Color32::from_rgb(30, 90, 55))
+        (
+            s.c + dir * (s.r - 22.0 * s.r / REF_R),
+            Color32::from_rgb(30, 90, 55),
+        )
     };
     let st = Stroke::new(5.0, col);
     p.circle_stroke(pos, 14.0, st);
@@ -210,7 +215,7 @@ fn north_mark(p: &Painter, s: &Sphere) {
 
 fn ship_symbol(p: &Painter, c: Pos2, r: f32) {
     let k = r / 111.0;
-    let st = Stroke::new(7.0, ORANGE);
+    let st = Stroke::new(7.0 * k, ORANGE);
     for sgn in [-1.0_f32, 1.0] {
         p.add(Shape::line(
             vec![
@@ -222,7 +227,7 @@ fn ship_symbol(p: &Painter, c: Pos2, r: f32) {
         ));
     }
     p.rect_filled(
-        Rect::from_center_size(c, vec2(12.0, 12.0)),
+        Rect::from_center_size(c, vec2(12.0, 12.0) * k),
         egui::CornerRadius::ZERO,
         ORANGE,
     );

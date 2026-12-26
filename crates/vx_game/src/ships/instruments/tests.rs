@@ -3,7 +3,7 @@ use glam::{DQuat, DVec3};
 use std::collections::HashMap;
 use std::sync::Arc;
 use vx_core::Pose;
-use vx_physics::{Controls, FlightMode, LegState, ShipState, ThrusterState};
+use vx_engine::ship::physics::{Controls, FlightMode, LegState, ShipState, ThrusterState};
 
 use super::*;
 use crate::ships::cockpit_shell::SHEET;
@@ -53,7 +53,15 @@ fn aux() -> Aux {
 }
 
 fn read(s: &ShipState, c: &Controls, h: f64, a: &Aux) -> Readings {
-    Readings::from(s, c, DVec3::Y, DVec3::NEG_Z, h, a)
+    Readings::from(
+        s,
+        c,
+        DVec3::Y,
+        DVec3::NEG_Z,
+        h,
+        a,
+        &mut HeadingHold::default(),
+    )
 }
 
 #[test]
@@ -151,6 +159,78 @@ fn lights_come_from_the_state() {
         on(&read(&s, &Controls::default(), 3.0, &a)),
         [false, true, false, true, true, true, true, true]
     );
+}
+
+#[test]
+fn heading_is_held_near_the_vertical() {
+    let mut hold = HeadingHold::default();
+    let mut s = state();
+    let c = Controls::default();
+    let go = |s: &ShipState, hold: &mut HeadingHold| {
+        Readings::from(s, &c, DVec3::Y, DVec3::NEG_Z, 3.0, &aux(), hold)
+    };
+    s.pose.orientation = DQuat::from_rotation_y(-1.0) * DQuat::from_rotation_x(0.5);
+    let before = go(&s, &mut hold).heading_rad;
+    assert!((before - 1.0).abs() < 1e-3);
+    // Nose 87 degrees up, turned elsewhere: the heading stays.
+    s.pose.orientation = DQuat::from_rotation_y(-2.0) * DQuat::from_rotation_x(87f64.to_radians());
+    assert_eq!(go(&s, &mut hold).heading_rad, before);
+    s.pose.orientation = DQuat::from_rotation_y(-2.0) * DQuat::from_rotation_x(80f64.to_radians());
+    assert!((go(&s, &mut hold).heading_rad - 2.0).abs() < 1e-3);
+}
+
+#[test]
+fn angles_come_in_tenths_of_a_degree() {
+    let mut s = state();
+    s.pose.orientation = DQuat::from_rotation_x(0.1000);
+    let a = read(&s, &Controls::default(), 3.0, &aux());
+    s.pose.orientation = DQuat::from_rotation_x(0.1001);
+    assert_eq!(a, read(&s, &Controls::default(), 3.0, &aux()));
+}
+
+#[test]
+fn speed_dial_reaches_the_boost_speed() {
+    let mut s = state();
+    s.velocity_m_s = DVec3::new(0.0, 0.0, -180.0);
+    let r = read(&s, &Controls::default(), 3.0, &aux());
+    assert_eq!(r.speed_m_s, 180.0);
+    assert!(
+        r.speed_m_s / SPEED_MAX_M_S < 1.0,
+        "the needle is not pegged"
+    );
+}
+
+/// Cost of one frame of drawing and tessellating, for the number in the report:
+/// `tools/dev cargo test --profile fast -p vx_game sheet_cost -- --ignored --nocapture`.
+#[test]
+#[ignore = "prints a measurement"]
+fn sheet_cost() {
+    let states = three_states();
+    let ctx = Context::default();
+    let frame = |r: &Readings| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(2048.0, 1024.0))),
+            ..RawInput::default()
+        };
+        let out = ctx.run_pass(input, |ctx| {
+            draw(&ctx.layer_painter(LayerId::background()), r)
+        });
+        let n = ctx.tessellate(out.shapes, 1.0).len();
+        out.textures_delta.free.len() + n
+    };
+    for r in &states {
+        frame(r);
+    }
+    for (k, r) in states.iter().enumerate() {
+        let t = std::time::Instant::now();
+        for _ in 0..200 {
+            frame(r);
+        }
+        println!(
+            "sheet {k}: {:.3} ms per frame",
+            t.elapsed().as_secs_f64() * 5.0
+        );
+    }
 }
 
 fn run_sheet(r: &Readings) -> (egui::FullOutput, Context) {
