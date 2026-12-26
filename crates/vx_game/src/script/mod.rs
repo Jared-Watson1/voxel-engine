@@ -32,6 +32,8 @@ const DRIFT_M: f64 = 1.0e-3;
 const LEAN_DEG: f64 = 10.0;
 /// How near a point of a way counts as reached.
 const NEAR_M: f64 = 0.3;
+/// The same through the doors between two docked ships.
+const NEAR_THE_HATCH_M: f64 = 0.15;
 /// For how long a way is looked for before a step fails.
 const LOOKS_S: f64 = 5.0;
 /// How far ahead on its way the walker looks.
@@ -48,16 +50,19 @@ pub enum Trip {
 /// A part of the trip to orbit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Stage {
-    /// By the pilot's keys alone.
+    /// All of it, by the keys of the courses: to orbit, to the main ship and home.
     #[default]
+    All,
+    /// To orbit and back by the pilot's keys alone.
     Hand,
-    /// By the keys of the courses.
+    /// The same by the keys of the courses.
     Courses,
 }
 
 impl Stage {
     fn name(self) -> &'static str {
         match self {
+            Self::All => "all",
             Self::Hand => "hand",
             Self::Courses => "courses",
         }
@@ -67,7 +72,7 @@ impl Stage {
     fn home_within_m(self) -> f64 {
         match self {
             Self::Hand => 5000.0,
-            Self::Courses => 10.0,
+            Self::All | Self::Courses => 10.0,
         }
     }
 
@@ -75,7 +80,7 @@ impl Stage {
     fn nose_within_deg(self) -> f64 {
         match self {
             Self::Hand => 180.0,
-            Self::Courses => 5.0,
+            Self::All | Self::Courses => 5.0,
         }
     }
 
@@ -83,6 +88,7 @@ impl Stage {
     fn courses(self) -> &'static [Destination] {
         match self {
             Self::Hand => &[],
+            Self::All => &Destination::ALL,
             Self::Courses => &[Destination::Orbit, Destination::Valley],
         }
     }
@@ -117,6 +123,12 @@ enum Step {
     Rise,
     /// Holds W until the ship is in orbit.
     Orbit,
+    /// On the way to the main ship: until it is this near, metres, with the view on it.
+    Close(f64),
+    /// On foot to a point of the main ship's space, on either side of its hatch.
+    Over(DVec3),
+    /// Turns the view along a direction in the main ship's space.
+    Look(DVec3),
     /// Until the ship has arrived by itself.
     Arrive(Destination),
     /// The ship is still in its orbit.
@@ -162,7 +174,7 @@ type Done = Result<bool, String>;
 /// Seconds that a step may take before the run gives up.
 fn patience_s(step: &Step) -> f64 {
     match step {
-        Step::Fly(Goal::Home, _) | Step::Arrive(_) => 600.0,
+        Step::Fly(Goal::Home, _) | Step::Arrive(_) | Step::Close(_) => 600.0,
         Step::Fly(..) | Step::Orbit | Step::Sink(_) => 240.0,
         Step::Land | Step::Rise => 120.0,
         Step::Climb(height_m) if *height_m > 1000.0 => 120.0,
@@ -185,6 +197,7 @@ impl Script {
             trip,
             steps: match trip {
                 Trip::Valley => trips::flight(),
+                Trip::Orbit(Stage::All) => trips::whole_trip(),
                 Trip::Orbit(Stage::Hand) => trips::orbit_by_hand(),
                 Trip::Orbit(Stage::Courses) => trips::orbit_by_courses(),
             },
@@ -319,6 +332,12 @@ impl Script {
         let missed: Vec<String> = checks
             .filter_map(|(is_missed, what)| is_missed.then_some(what))
             .chain(r.missed_courses(stage.courses()))
+            .chain(
+                (stage == Stage::All)
+                    .then(|| r.missed_goals())
+                    .into_iter()
+                    .flatten(),
+            )
             .collect();
         (!missed.is_empty()).then(|| missed.join(", "))
     }
@@ -346,7 +365,10 @@ impl Script {
         if in_orbit_at(&self.steps, self.now) && seen.mode != FlightMode::Orbit {
             self.results.orbit_misses += 1;
         }
-        let indoors = matches!(step, Step::Room(_) | Step::Near(_) | Step::Still(_));
+        let indoors = matches!(
+            step,
+            Step::Room(_) | Step::Near(_) | Step::Still(_) | Step::Over(_)
+        );
         if indoors && ctx.view.aboard().is_some() && !ctx.view.player.grounded {
             self.results.floor_misses += 1;
         }
@@ -435,13 +457,44 @@ impl Script {
                 }
                 Ok(true)
             }
-            Step::Press(key) => match hauler.press(ctx, key) {
-                true if Destination::of(key).is_some_and(|to| hauler.heading_for() != Some(to)) => {
-                    Err(format!("no course: {}", hauler.note().unwrap_or("")))
+            Step::Press(key) => {
+                if key == KeyCode::Digit3 && seen.mode == FlightMode::Docked {
+                    let model = ctx.ships.model(ship).ok_or("the ship is not ready")?;
+                    let short_kg = model.physics.tank.capacity_kg - seen.fuel_kg;
+                    self.results.short_kg = Some(short_kg);
                 }
-                true => Ok(true),
-                false => Err("the key does nothing".into()),
-            },
+                match hauler.press(ctx, key) {
+                    true if Destination::of(key)
+                        .is_some_and(|to| hauler.heading_for() != Some(to)) =>
+                    {
+                        Err(format!("no course: {}", hauler.note().unwrap_or("")))
+                    }
+                    true => Ok(true),
+                    false => Err("the key does nothing".into()),
+                }
+            }
+            Step::Close(near_m) => {
+                if hauler.heading_for() != Some(Destination::MainShip) {
+                    return Err("the ship is not on its way to the main ship".into());
+                }
+                let to = hauler.main_ship_ahead_m(ctx).ok_or("no main ship")?;
+                let way = to - ctx.view.camera.position.m;
+                ctx.view.face(way);
+                Ok(way.length() < near_m)
+            }
+            Step::Over(to) => {
+                let main = hauler.main_ship().ok_or("no main ship")?;
+                let there = walk_to(ctx, main, to, NEAR_THE_HATCH_M);
+                if there {
+                    self.results.at_the_hatch(ctx.view.aboard(), ship, main);
+                }
+                Ok(there)
+            }
+            Step::Look(way) => {
+                let main = hauler.main_ship().and_then(|id| ctx.ships.pose(id));
+                ctx.view.face(main.ok_or("no main ship")?.dir_out(way));
+                Ok(true)
+            }
             Step::Arrive(to) => match (hauler.heading_for(), hauler.ended()) {
                 (Some(on_way), _) if on_way == to => Ok(false),
                 (None, Some((ended, CourseOver::Arrived))) if ended == to => {

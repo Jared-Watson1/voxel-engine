@@ -296,7 +296,7 @@ impl Ships {
     }
 
     /// Calls off an undocking while the ship is still held or drawn in.
-    pub(super) fn stay_docked(&mut self, ship: ShipId) {
+    pub fn stay_docked(&mut self, ship: ShipId) {
         for link in &mut self.links {
             link.leaves &= link.ship != ship || link.is_out();
         }

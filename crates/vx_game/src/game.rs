@@ -27,6 +27,8 @@ const EXPOSURE_STEP_EV: f32 = 0.5;
 
 /// The name of the hauler's waypoint.
 const HAULER: &str = "Hauler";
+/// The mark of the main ship while a course leads there.
+const MAIN_SHIP: &str = "Main ship";
 
 /// What a bound key does.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -207,7 +209,8 @@ impl Game for VoxelGame {
         Handled::Yes
     }
 
-    fn fixed_update(&mut self, ctx: &mut Ctx, _dt_s: f64) {
+    fn fixed_update(&mut self, ctx: &mut Ctx, dt_s: f64) {
+        self.hauler.fixed_update(ctx, dt_s);
         if let Some(script) = &mut self.script {
             script.fixed_update(ctx, &self.hauler);
         }
@@ -277,6 +280,7 @@ impl VoxelGame {
         if args.flight_test || args.orbit_test {
             // The script starts where a player does.
             args.ship.aboard = Some("outside".into());
+            args.ship.at_main_ship = false;
         }
         let trip = if args.orbit_test {
             Some(Trip::Orbit(args.orbit_stage))
@@ -362,6 +366,16 @@ impl VoxelGame {
             PlayerMode::Walk => player.feet().m,
             PlayerMode::Fly => camera_m,
         };
+        // From the seat alone, as the other marks. It lies ahead in a straight line.
+        let ahead = (self.hauler.main_ship_ahead_m(ctx)).filter(|_| ctx.view.seat().is_some());
+        let ahead = ahead.map(|p| HudWaypoint {
+            name: MAIN_SHIP.into(),
+            marker: geometry::project(view_proj, camera_m, p, w, h),
+            bearing_deg: geometry::bearing_deg(from, p),
+            distance_m: p.distance(from),
+            active: true,
+        });
+        let is_ahead = ahead.is_some();
         let waypoints = self
             .waypoints
             .iter()
@@ -381,8 +395,9 @@ impl VoxelGame {
                     PlayerMode::Walk => geometry::surface_distance_m(from, p.position.m, radius_m),
                     PlayerMode::Fly => (p.position.m - from).length(),
                 },
-                active: self.waypoints.active() == Some(i),
+                active: !is_ahead && self.waypoints.active() == Some(i),
             })
+            .chain(ahead)
             .collect();
         let (landmarks, notice, landmark_list) = self.hud_landmarks(ctx, from, radius_m, w, h);
         let sky = scene.map(PlanetScene::sky);

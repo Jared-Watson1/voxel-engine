@@ -142,6 +142,8 @@ pub struct ShipStats {
     pub meshes: u32,
     /// Ships that met the view.
     pub drawn: u32,
+    /// Of those the ones too small for more than their solid outside.
+    pub plain: u32,
     /// Ships that did not.
     pub culled: u32,
     /// Ranges drawn, glass included.
@@ -179,12 +181,14 @@ pub(crate) struct ShipPass {
     /// Group 2 of the light pass per frame parity, with the panel generation it was built for.
     light_groups: Option<(u64, [wgpu::BindGroup; 2])>,
     solid: Vec<Draw>,
+    /// Those of `solid` that get the ships' own light: all but the ones of plain ships.
+    lit: Vec<Draw>,
     /// Those of `solid` that hold a screen.
     screens: Vec<Draw>,
     /// The panes, the farthest first, each with whether it is the side towards a room.
     glass: Vec<(bool, Draw)>,
     casters: Vec<Vec<Draw>>,
-    /// Whether the frame draws or shadows any ship.
+    /// Whether the frame draws any ship that is not plain, or shadows one.
     active: bool,
     stats: ShipStats,
 }
@@ -242,6 +246,7 @@ impl ShipPass {
             panel: Panel::new(device),
             light_groups: None,
             solid: Vec::new(),
+            lit: Vec::new(),
             screens: Vec::new(),
             glass: Vec::new(),
             casters: Vec::new(),
@@ -289,6 +294,7 @@ impl ShipPass {
 
     fn clear_draws(&mut self) {
         self.solid.clear();
+        self.lit.clear();
         self.screens.clear();
         self.glass.clear();
         self.casters.clear();
@@ -303,7 +309,7 @@ impl ShipPass {
         self.stats
     }
 
-    /// Whether this frame has ships, so the lighting must run with `SHIPS`.
+    /// Whether this frame has ships with rooms or shadows, so the lighting must run with `SHIPS`.
     pub(crate) fn active(&self) -> bool {
         self.active
     }
@@ -373,15 +379,20 @@ impl ShipPass {
         let mut parts: Vec<PartEntry> = Vec::new();
         let mut glass: Vec<(f32, bool, Draw)> = Vec::new();
         let mut shadows = Vec::new();
-        for (i, (ship, mesh_index, centre, distance)) in ships.into_iter().enumerate() {
+        let mut with_rooms = 0;
+        for (ship, mesh_index, centre, distance) in ships {
             let mesh = &self.meshes[mesh_index];
             let seen = sight.sees(centre, mesh.radius_m);
             let aboard = mesh.aboard(ship.rotation.inverse() * -ship.offset_m);
-            if i < MAX_SHIPS {
-                uniform.set_rooms(i, mesh.rooms_view(ship), aboard);
+            let plain = Sight::is_plain(distance, mesh.radius_m);
+            // The lighting looks at the rooms of each at every pixel.
+            if !plain && with_rooms < MAX_SHIPS {
+                uniform.set_rooms(with_rooms, mesh.rooms_view(ship), aboard);
+                with_rooms += 1;
             }
             if seen {
                 self.stats.drawn += 1;
+                self.stats.plain += u32::from(plain);
             } else {
                 self.stats.culled += 1;
             }
@@ -409,6 +420,7 @@ impl ShipPass {
                     continue;
                 }
                 let in_view = seen
+                    && !(plain && (range.glass || range.room.is_some()))
                     && range
                         .room
                         .is_none_or(|r| ship.rooms.checked_shr(r.into()).unwrap_or(0) & 1 == 1);
@@ -447,7 +459,10 @@ impl ShipPass {
                     glass.push((distance, range.room.is_some(), draw));
                 } else if in_view {
                     self.solid.push(draw);
-                    if mesh.screens[i] {
+                    if !plain {
+                        self.lit.push(draw);
+                    }
+                    if mesh.screens[i] && !plain {
                         self.screens.push(draw);
                     }
                 }
@@ -467,8 +482,8 @@ impl ShipPass {
             .extend(glass.into_iter().map(|(_, inside, draw)| (inside, draw)));
         self.stats.ranges = (self.solid.len() + self.glass.len()) as u32;
         self.stats.shadows = shadows.len() as u32;
-        self.active = self.stats.drawn > 0 || !shadows.is_empty();
-        if !self.active {
+        self.active = self.stats.drawn > self.stats.plain || !shadows.is_empty();
+        if parts.is_empty() {
             return;
         }
 
@@ -569,7 +584,7 @@ impl ShipPass {
         parity: usize,
         timer: &mut GpuTimer,
     ) {
-        if self.solid.is_empty() && self.glass.is_empty() {
+        if self.lit.is_empty() && self.glass.is_empty() {
             return;
         }
         profiling::scope!("ship light");
@@ -617,7 +632,7 @@ impl ShipPass {
             multiview_mask: None,
         });
         pass.set_bind_group(2, &groups[parity], &[]);
-        self.draw(&mut pass, &self.pipelines.light, &self.solid);
+        self.draw(&mut pass, &self.pipelines.light, &self.lit);
         for &(inside, draw) in &self.glass {
             if inside {
                 for pipeline in &self.pipelines.pane {

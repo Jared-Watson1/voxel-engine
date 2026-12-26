@@ -14,6 +14,11 @@ pub fn hauler_path(assets_dir: &Path) -> PathBuf {
     assets_dir.join("models/hauler")
 }
 
+/// The folder of the main ship (D98).
+pub fn mothership_path(assets_dir: &Path) -> PathBuf {
+    assets_dir.join("models/mothership")
+}
+
 /// Numbers of `SpotKind::Game`.
 pub mod spot {
     /// The switch by the door for the lamps of the rooms.

@@ -306,6 +306,48 @@ fn a_ship_out_of_sight_costs_no_pass() {
     }
 }
 
+/// A ship of a few pixels is its solid outside alone: no light of its own, no panes, no shadow map
+/// and no lighting variant. Its shadow on the ground stays.
+#[test]
+fn a_small_ship_is_drawn_plain() {
+    let Some(mut t) = Test::new(&model::ship(true)) else {
+        return;
+    };
+    let level = Eye {
+        at: Vec3::new(0.0, 3.0, 0.0),
+        towards: turned().inverse() * (turned() * OUTSIDE.towards).with_y(0.0).normalize(),
+    };
+    let ahead = (turned() * level.towards).normalize();
+    let from_behind = (-level.towards + 0.4 * Vec3::Y).normalize();
+    // The bar of its shadow goes up and away, and ends in space.
+    let from_below = (-level.towards - 0.1 * Vec3::Y).normalize();
+    let radius_m = t.scene.passes.ship.meshes[0].radius_m;
+    let mut shoot = |widths: f32, sun: Vec3| {
+        let mut frame = t.frame(level, sun);
+        frame.planet.occluder_radius_m = PLANET_M;
+        let mut draw = t.draw(level);
+        draw.offset_m = ahead * (2.0 * radius_m * widths) + Vec3::Y * 20.0;
+        draw.lamps = 1.0;
+        let with = t.shoot("plain", &frame, std::slice::from_ref(&draw));
+        let (ship, stats) = (&t.scene.passes.ship, t.scene.passes.ship.stats);
+        let passes = (ship.active(), !ship.lit.is_empty(), !ship.glass.is_empty());
+        let without = t.shoot("plain-none", &frame, &[]);
+        let changed = (with.hdr.iter().zip(&without.hdr)).filter(|(a, b)| a != b);
+        (stats, passes, changed.count())
+    };
+    let (stats, passes, _) = shoot(20.0, from_below);
+    assert_eq!((stats.drawn, stats.plain, stats.shadows), (1, 0, 1));
+    assert_eq!(passes, (true, true, true));
+    let (stats, passes, pixels) = shoot(80.0, from_below);
+    assert_eq!((stats.drawn, stats.plain, stats.shadows), (1, 1, 0));
+    assert_eq!(stats.ranges, 1, "the outside alone");
+    assert_eq!(passes, (false, false, false));
+    assert!(pixels > 0, "nothing of it shows");
+    let (stats, passes, _) = shoot(80.0, from_behind);
+    assert_eq!((stats.plain, stats.shadows), (1, 1));
+    assert_eq!(passes, (true, false, false));
+}
+
 /// In a closed deck the camera sees the walls of its room as in clear air, and nothing of a ship
 /// it stands beside.
 #[test]

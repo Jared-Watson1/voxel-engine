@@ -81,11 +81,12 @@ OPTIONS:
     --flight-log <file>     write the path of either, ten lines a second, as a table
     --flight-shots <dir>    save a picture at each stage of --flight-test or --orbit-test; with
                             --no-overlay --auto-exposure, or they are covered and dark indoors
-    --orbit-test            by script from the valley to orbit, a walk aboard there, and back down to the
-                            valley; report in the BENCH-TRIP line (about 12 minutes)
-    --orbit-stage <part>    the part of --orbit-test: hand, by the pilot's keys alone (default), or
-                            courses, by the keys 1 and 3 with a walk aboard on each way (about
-                            10 minutes)
+    --orbit-test            by script and the keys 1 to 3 from the valley to orbit, to the main ship and
+                            through its rooms, and back to the valley, with a walk aboard on each
+                            way; report in the BENCH-TRIP line (about 18 minutes)
+    --orbit-stage <part>    of --orbit-test all (default), or another trip: hand, to orbit and back by
+                            the pilot's keys alone (about 12 minutes), or courses, the same by the
+                            keys 1 and 3 (about 10 minutes)
     --edit-test             apply scripted brushes during the measurement
     --landmark-list         open the list of sighted and found landmarks (L toggles it)
     --brush-radius <voxels> brush radius at startup (default 3)
@@ -109,6 +110,8 @@ OPTIONS:
     --aboard <room>         start in a room of the hauler: cockpit, crew, passage, hold or engine;
                             outside looks at it from before it
     --sit                   start in the pilot seat
+    --at-main-ship          start docked at the main ship over the equator, in the pilot seat; with
+                            --aboard also in its rooms corridor, cabin or hatch, or outside of it
     --ship-lamps <on|off>   the lamps in the hauler's rooms at the start (default on)
     --no-surface-map        draw the far terrain without the planet surface map (neither loaded
                             nor baked; the A/B of its cost and look)
@@ -130,7 +133,7 @@ starts and stops the engines, W and S ahead and back, A and D turn, Space and C 
 (to orbit: hold Space up to 25 km, then W until in orbit; C comes down), Left and Right
 drift, Shift faster, G legs, B ball turret, L lamps, X flight computer off and on, 1, 2 and 3
 fly the ship by itself to orbit, to the main ship and to the river valley (the same key
-again, or a flight key, takes it back), E stands up. Fly: WASD, Space or E up, Q or C down
+again, or a flight key, takes it back), Space held at a dock leaves it, E stands up. Fly: WASD, Space or E up, Q or C down
 (up is away from the planet, speed follows altitude), scroll to scale the speed. Left mouse
 button applies the brush, B switches dig and place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab
 cycles the active one, Backspace removes it. Landmarks within sight show as faint marks with
@@ -154,9 +157,10 @@ impl GameArgs {
             "--orbit-stage" => {
                 let stage = rest.next().context("--orbit-stage needs a part")?;
                 self.orbit_stage = match stage.as_str() {
+                    "all" => Stage::All,
                     "hand" => Stage::Hand,
                     "courses" => Stage::Courses,
-                    _ => anyhow::bail!("--orbit-stage is hand or courses, not {stage}"),
+                    _ => anyhow::bail!("--orbit-stage is all, hand or courses, not {stage}"),
                 };
             }
             "--flight-shots" => {
@@ -209,6 +213,8 @@ mod tests {
         assert_eq!(game.orbit_stage, Stage::Hand);
         let (_, game) = parse("--orbit-stage courses").unwrap().unwrap();
         assert_eq!(game.orbit_stage, Stage::Courses);
+        let (_, game) = parse("--orbit-test").unwrap().unwrap();
+        assert_eq!(game.orbit_stage, Stage::All);
         assert!(parse("--orbit-stage moon").is_err());
         assert!(parse("--orbit-stage").is_err());
     }

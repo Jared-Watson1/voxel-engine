@@ -7,6 +7,7 @@ mod courses;
 mod discovery;
 mod game;
 mod hud;
+mod mothership;
 mod pilot;
 mod script;
 mod ships;

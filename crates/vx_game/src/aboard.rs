@@ -10,11 +10,12 @@ use vx_core::{CancelToken, Priority, WorldPos};
 use vx_engine::ship::model::{Drive, ShipModel, SpotKind};
 use vx_engine::ship::physics::{Controls, Course, Globe, ShipId, ShipState};
 use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, on_its_legs};
-use vx_engine::ship::{Aim, CourseOver, CourseState, Ships, Waits, level_pose, room};
+use vx_engine::ship::{Aim, CourseOver, CourseState, Docking, Ships, Waits, level_pose, room};
 use vx_engine::{Ctx, PlayerMode, STAGE_GAME, geometry};
 use winit::keyboard::KeyCode;
 
 use crate::courses::{self, Destination, Places, Press};
+use crate::mothership::{MainShip, NOT_YET};
 use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused};
 use crate::ships::instruments::{self, Aux, HeatEase, Held, Readings, mean_thrust};
 use crate::ships::{drive, hauler_path, path, spot};
@@ -32,6 +33,9 @@ const LEVER_S: f64 = 0.12;
 /// The pilot seat.
 const SEAT: usize = 0;
 
+/// Of the view of the main ship from outside, in its space: beside the hauler, before the bow.
+const BESIDE_IT_M: DVec3 = DVec3::new(150.0, 35.0, -110.0);
+
 /// `--aboard` and what goes with it, for pictures.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Options {
@@ -39,6 +43,8 @@ pub struct Options {
     /// `outside` looks at the ship from before it, else the name of a room.
     pub aboard: Option<String>,
     pub sit: bool,
+    /// The hauler starts docked at the main ship.
+    pub at_main_ship: bool,
 }
 
 impl Options {
@@ -51,6 +57,7 @@ impl Options {
         match flag {
             "--aboard" => self.aboard = Some(rest.next().context("--aboard needs a room")?),
             "--sit" => self.sit = true,
+            "--at-main-ship" => self.at_main_ship = true,
             "--ship-lamps" => {
                 let value = rest.next().context("--ship-lamps needs on or off")?;
                 self.lamps_off = match value.as_str() {
@@ -74,12 +81,17 @@ pub struct Hauler {
     site: Option<Site>,
     /// The view that the options ask for is still to be set, once the ship is there.
     to_look: bool,
+    /// It has been put to the main ship at the start.
+    is_put_there: bool,
+    main_ship: MainShip,
     lamps: bool,
     pilot: Pilot,
     /// Where the ship flies by itself, until the end of that course is told.
     heading_for: Option<Destination>,
     /// The last course that ended, and how.
     ended: Option<(Destination, CourseOver)>,
+    /// The pilot has sent the ship out of its dock by hand.
+    leaves_by_hand: bool,
     /// What the ship got last.
     controls: Controls,
     seen: Option<Seen>,
@@ -102,9 +114,12 @@ impl Hauler {
             searching: None,
             site: None,
             to_look: true,
+            is_put_there: false,
+            main_ship: MainShip::default(),
             pilot: Pilot::default(),
             heading_for: None,
             ended: None,
+            leaves_by_hand: false,
             controls: Controls::default(),
             seen: None,
             too_steep: false,
@@ -125,6 +140,17 @@ impl Hauler {
 
     pub fn ship(&self) -> Option<ShipId> {
         self.id
+    }
+
+    pub fn main_ship(&self) -> Option<ShipId> {
+        self.main_ship.id()
+    }
+
+    /// The middle of the main ship as it is drawn, while the hauler flies there by itself.
+    pub fn main_ship_ahead_m(&self, ctx: &Ctx) -> Option<DVec3> {
+        let is_ahead = self.heading_for == Some(Destination::MainShip);
+        let id = self.main_ship.id().filter(|_| is_ahead)?;
+        Some(ctx.ships.pose(id)?.position_m)
     }
 
     /// The first world gets the hauler; a rebuilt one keeps it where it is.
@@ -194,17 +220,23 @@ impl Hauler {
     /// The place of the hauler, in the frame in which it gets it.
     pub fn update(&mut self, ctx: &mut Ctx, dt_s: f64) -> Option<DVec3> {
         let id = self.id?;
-        if !self.to_look || ctx.ships.error(id).is_some() {
+        // A measurement begins with all the ships there.
+        let is_main_ship_open = self.site.is_some() && self.main_ship.is_here(ctx.ships).is_none();
+        let waits = self.to_look || (ctx.shell.automated && is_main_ship_open);
+        if !waits || ctx.ships.error(id).is_some() {
             // From the frame after the one that moved the view, which has asked for its chunks.
             ctx.shell.not_yet = false;
         }
         let placed = self.find_a_place(ctx, id);
-        if self.to_look
-            && let Some(site) = self.site
+        if let Some(site) = self.site
             && ctx.ships.ready(id)
         {
-            self.to_look = false;
-            self.look(ctx, id, &site);
+            // After the hauler, which the player waits for.
+            self.main_ship.update(ctx, id, SEAT, site.pose.position_m);
+            if self.to_look && self.is_at_start(ctx, id) {
+                self.to_look = false;
+                self.look(ctx, id, &site);
+            }
         }
         self.fly(ctx, id, dt_s);
         self.show_state(ctx, id, dt_s);
@@ -242,30 +274,77 @@ impl Hauler {
         Some(site.middle_m)
     }
 
-    /// The view into the ship that `--aboard` and `--sit` ask for.
+    /// Whether the hauler is where the run starts; puts it to the main ship for `--at-main-ship`.
+    fn is_at_start(&mut self, ctx: &mut Ctx, id: ShipId) -> bool {
+        if !self.options.at_main_ship {
+            return true;
+        }
+        match self.main_ship.is_here(ctx.ships) {
+            None => return false,
+            Some(true) => {}
+            Some(false) => {
+                tracing::error!("there is no main ship here: the start is in the valley");
+                self.options.at_main_ship = false;
+                return true;
+            }
+        }
+        if !self.is_put_there
+            && let Some(pose) = self.main_ship.docked_pose(ctx.ships, id)
+        {
+            ctx.ships.place(id, pose);
+            self.is_put_there = true;
+        }
+        ctx.ships.docking(id) == Some(Docking::Docked)
+    }
+
+    /// The fixed step of the game, of `dt_s`.
+    pub fn fixed_update(&mut self, ctx: &mut Ctx, dt_s: f64) {
+        if let Some(id) = self.id {
+            self.main_ship.fill(ctx.ships, id, dt_s);
+        }
+    }
+
+    /// The view into a ship that `--aboard`, `--sit` and `--at-main-ship` ask for.
     fn look(&self, ctx: &mut Ctx, id: ShipId, site: &Site) {
-        if self.options.sit {
+        let main = self.main_ship.id().filter(|_| self.options.at_main_ship);
+        if self.options.sit || (main.is_some() && self.options.aboard.is_none()) {
             ctx.view.sit(ctx.ships, id, SEAT);
             ctx.view.end_lens_ease(ctx.ships);
             return;
         }
-        let (Some(name), Some(model)) = (&self.options.aboard, ctx.ships.model(id)) else {
+        let Some(name) = &self.options.aboard else {
             return;
         };
-        if name == "outside" {
-            return;
-        }
-        let pose = site.pose;
-        let air = |p: DVec3| ctx.ships.distance_m(pose.point_out(p));
-        let index = model.rooms.iter().position(|r| r.name == *name);
-        match index.and_then(|room| room::view(model, room, air)) {
-            Some((eye, way)) => {
+        let ships: &Ships = ctx.ships;
+        let pose_of = |ship| match main {
+            Some(_) => ships.state(ship).map(|s| s.pose),
+            None => Some(site.pose),
+        };
+        let into = |ship: ShipId| {
+            let (model, pose) = (ships.model(ship)?, pose_of(ship)?);
+            let room = model.rooms.iter().position(|r| r.name == *name)?;
+            let air = |p: DVec3| ships.distance_m(pose.point_out(p));
+            let (eye, way) = room::view(model, room, air)?;
+            Some((pose, eye, way))
+        };
+        let view = match main {
+            None if name == "outside" => return,
+            Some(ship) if name == "outside" => {
+                pose_of(ship).map(|pose| (pose, BESIDE_IT_M, -BESIDE_IT_M))
+            }
+            _ => into(id).or_else(|| into(main?)),
+        };
+        match view {
+            Some((pose, eye, way)) => {
                 ctx.view.player.mode = PlayerMode::Fly;
                 ctx.view.camera.position = WorldPos::body_fixed(pose.point_out(eye));
                 ctx.view.face(pose.dir_out(way));
             }
             None => {
-                let rooms: Vec<&str> = model.rooms.iter().map(|r| r.name.as_str()).collect();
+                let models = [Some(id), main].into_iter().flatten();
+                let rooms: Vec<&str> = (models.filter_map(|ship| ships.model(ship)))
+                    .flat_map(|model| model.rooms.iter().map(|r| r.name.as_str()))
+                    .collect();
                 tracing::error!("no view of {name}; rooms: outside, {}", rooms.join(", "));
             }
         }
@@ -293,8 +372,10 @@ impl Hauler {
         let mut seen = see(state, model, ctx.ships.globe(), player, door);
         self.follow_course(ctx, id, player);
         seen.on_course = ctx.ships.course(id).is_some();
+        seen.docking = ctx.ships.docking(id);
         let now = ctx.ships.controls(id).copied().unwrap_or_default();
         self.controls = (self.pilot).update(&ctx.view.input, &seen, &now, hard_m_s, dt_s);
+        self.leave_by_hand(ctx, id, player);
         self.seen = Some(seen);
         if self.pilot.shuts_door(&seen) {
             ctx.ships.set_door(id, 0, false);
@@ -302,6 +383,38 @@ impl Hauler {
         ctx.ships.set_drive(id, drive::TURRET, self.pilot.turret());
         if let Some(controls) = ctx.ships.controls_mut(id) {
             *controls = self.controls;
+        }
+    }
+
+    /// Sends the ship out of its dock once the pilot asks, and tells why it stays after all.
+    fn leave_by_hand(&mut self, ctx: &mut Ctx, id: ShipId, player: Player) {
+        if self.pilot.leaves_dock() {
+            self.leaves_by_hand = match ctx.ships.undock(id) {
+                Ok(()) => true,
+                Err(_) => {
+                    self.pilot.say(courses::IN_THE_WAY);
+                    false
+                }
+            };
+            return;
+        }
+        if !self.leaves_by_hand || ctx.ships.course(id).is_some() {
+            self.leaves_by_hand = false;
+            return;
+        }
+        match ctx.ships.docking(id) {
+            Some(Docking::Closing) if !player.aboard => {
+                ctx.ships.stay_docked(id);
+                self.pilot.say(courses::NOBODY_ABOARD);
+                self.leaves_by_hand = false;
+            }
+            Some(Docking::Closing) => {}
+            // Somebody stepped in before the doors were shut.
+            Some(Docking::Docked) => {
+                self.pilot.say(courses::IN_THE_WAY);
+                self.leaves_by_hand = false;
+            }
+            _ => self.leaves_by_hand = false,
         }
     }
 
@@ -318,7 +431,7 @@ impl Hauler {
         let over = ctx.ships.course_over(id).unwrap_or(CourseOver::TakenBack);
         tracing::info!("the course to {} is over: {over:?}", to.name());
         self.pilot.say(&if is_left {
-            "the ship stays: nobody is aboard".into()
+            courses::NOBODY_ABOARD.into()
         } else {
             courses::ending(to, over)
         });
@@ -341,12 +454,12 @@ impl Hauler {
     }
 
     fn places(&self, ships: &Ships) -> Places {
-        let ship_m = self.id.and_then(|id| ships.state(id));
+        let state = self.id.and_then(|id| ships.state(id));
+        let main_ship = self.id.map(|id| self.main_ship.course(ships, id));
         Places {
-            ship_m: ship_m.map_or(DVec3::ZERO, |s| s.pose.position_m),
+            ship_m: state.map_or(DVec3::ZERO, |s| s.pose.position_m),
             valley: self.site.map(|site| site.pose),
-            // The world has no main ship yet.
-            main_ship: None,
+            main_ship: main_ship.unwrap_or(Err(NOT_YET)),
         }
     }
 
@@ -542,7 +655,8 @@ fn door_shut(on_course: bool) -> &'static str {
     }
 }
 
-/// The doors shut for a course and the player is outside: the ship would be gone for good.
+/// The doors shut for a course and the player is outside, or over in the main ship: the ship would
+/// be gone for good.
 fn leaves_alone(state: &CourseState, player: Player) -> bool {
     !player.aboard && matches!(state, CourseState::Waiting { why: Waits::Door })
 }
@@ -573,6 +687,8 @@ pub fn see(
         aboard: player.aboard,
         seated: player.seated,
         mode: state.mode,
+        // Known to the ships alone.
+        docking: None,
         door,
         height_m: state.height_m,
         speed_m_s: state.velocity_m_s.length(),
@@ -582,6 +698,7 @@ pub fn see(
         thrust: thrusts.fold(0.0, f64::max),
         tilt_rad: state.pose.dir_out(DVec3::Y).angle_between(up),
         fuel_kg: state.fuel_kg,
+        tank: state.fuel_kg / model.physics.tank.capacity_kg.max(1.0),
         reserve: model.physics.tank.reserve_thrust > 0.0,
         orbit_here: globe.is_some_and(|globe| path::is_free(&globe, centre_m(state))),
         on_course: state.course.is_some(),
@@ -664,6 +781,7 @@ mod tests {
             aboard: true,
             seated: false,
             mode: FlightMode::Hover,
+            docking: None,
             door: 0.0,
             height_m: 300.0,
             speed_m_s: 0.0,
@@ -673,6 +791,7 @@ mod tests {
             thrust: 0.5,
             tilt_rad: 0.0,
             fuel_kg: 100.0,
+            tank: 1.0,
             reserve: false,
             orbit_here: false,
             on_course: false,
@@ -709,7 +828,8 @@ mod tests {
     #[test]
     fn the_flags_of_the_pictures() {
         let options = parse("--ship-lamps off --aboard crew --sit").unwrap();
-        assert!(options.lamps_off && options.sit);
+        assert!(options.lamps_off && options.sit && !options.at_main_ship);
+        assert!(parse("--at-main-ship --aboard cabin").unwrap().at_main_ship);
         assert_eq!(options.aboard.as_deref(), Some("crew"));
         assert!(!parse("--ship-lamps on").unwrap().lamps_off);
         for wrong in ["--ship-lamps", "--ship-lamps dim", "--aboard"] {

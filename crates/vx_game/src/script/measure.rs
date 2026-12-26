@@ -18,6 +18,17 @@ const LOG_EVERY_S: f64 = 0.1;
 /// be, as a share.
 const ARRIVES_M_S: f64 = 1.0;
 const HEIGHT_SHARE: f64 = 0.1;
+/// What the whole trip has to keep to, in seconds: from lift off into orbit, on to the main ship
+/// and back to the valley. To orbit the climb out of the air takes most of it: there the
+/// ship may not go fast, however strong its engines are.
+const TO_ORBIT_S: f64 = 170.0;
+const COURSES_S: [(Destination, f64); 2] =
+    [(Destination::MainShip, 330.0), (Destination::Valley, 400.0)];
+/// The most speed at which the dock may catch the ship: 0.2 m/s in the hundredths that the line
+/// shows. The dock measures at its own centre, here it is the centre of mass.
+const DOCKS_M_S: f64 = 0.205;
+/// How much the tank may lack when the ship leaves the main ship.
+const FULL_WITHIN_KG: f64 = 1.0;
 /// Below this speed a ship rests.
 pub const RESTS_M_S: f64 = 0.02;
 
@@ -36,6 +47,7 @@ pub struct CourseRun {
     pub arrival_m_s: f64,
     /// Of the orbit at the end over the planet's radius.
     pub orbit_m: Option<f64>,
+    pub frame_max_s: f64,
 }
 
 /// What came of it.
@@ -71,6 +83,16 @@ pub struct Results {
     /// Frames out of the orbit that the ship was to keep.
     pub orbit_misses: u32,
     pub courses: Vec<CourseRun>,
+    /// The walker has been in the main ship, and in the hauler again after that.
+    pub crossed: bool,
+    pub came_back: bool,
+    /// Taken on at the dock.
+    pub filled_kg: f64,
+    /// What the tank lacked when the ship was sent home from the dock.
+    pub short_kg: Option<f64>,
+    /// Speed of the ship when it was last free, and its fuel in the last step at a dock.
+    free_m_s: f64,
+    docked_fuel_kg: Option<f64>,
     /// When the ship first left the ground, and when it was first in orbit.
     lifted_s: Option<f64>,
     orbit_s: Option<f64>,
@@ -111,6 +133,19 @@ impl Results {
     /// Looks at the ship once a fixed step, for what may last no longer.
     pub fn touch(&mut self, state: &ShipState) {
         self.hull_on_ground |= state.hull_on_ground;
+        if state.mode == FlightMode::Docked {
+            let before_kg = self.docked_fuel_kg.replace(state.fuel_kg);
+            self.filled_kg += state.fuel_kg - before_kg.unwrap_or(state.fuel_kg);
+        } else {
+            self.docked_fuel_kg = None;
+            self.free_m_s = state.velocity_m_s.length();
+        }
+    }
+
+    /// The walker is at a point about the hatch, `aboard` of one of the two ships or of none.
+    pub fn at_the_hatch(&mut self, aboard: Option<ShipId>, hauler: ShipId, main_ship: ShipId) {
+        self.came_back = self.crossed && aboard == Some(hauler);
+        self.crossed |= aboard == Some(main_ship);
     }
 
     /// Looks once a frame at where the ship flies by itself, and at how the last course `ended`.
@@ -134,12 +169,14 @@ impl Results {
                 drift_m: None,
                 arrival_m_s: 0.0,
                 orbit_m: None,
+                frame_max_s: 0.0,
             });
         }
         let Some(run) = self.courses.last_mut().filter(|run| run.over.is_none()) else {
             return Ok(());
         };
         run.seconds += dt_s;
+        run.frame_max_s = run.frame_max_s.max(dt_s);
         run.full_kg = run.full_kg.max(state.fuel_kg);
         run.fuel_kg = run.full_kg - state.fuel_kg;
         if heading_for == Some(run.to) {
@@ -155,7 +192,8 @@ impl Results {
                 path::off_round_m_s(&globe, centre_m, state.velocity_m_s)
             }),
             Destination::Valley => state.touchdown_m_s,
-            Destination::MainShip => state.velocity_m_s.length(),
+            // The dock has the ship by now and moves it.
+            Destination::MainShip => self.free_m_s,
         };
         match over {
             CourseOver::Arrived => Ok(()),
@@ -198,6 +236,51 @@ impl Results {
         missed
     }
 
+    #[cfg(test)]
+    pub fn in_orbit_after(&mut self, seconds: f64) {
+        (self.lifted_s, self.orbit_s) = (Some(0.0), Some(seconds));
+    }
+
+    /// Seconds from lift off into orbit.
+    fn to_orbit_s(&self) -> Option<f64> {
+        Some(self.orbit_s? - self.lifted_s?)
+    }
+
+    /// What the whole trip did not do well enough, beyond what every trip has to.
+    pub fn missed_goals(&self) -> Vec<String> {
+        let mut missed = Vec::new();
+        match self.to_orbit_s() {
+            Some(s) if s <= TO_ORBIT_S => {}
+            Some(s) => missed.push(format!("{s:.0} s to orbit")),
+            None => missed.push("never in orbit".into()),
+        }
+        for run in &self.courses {
+            let name = run.to.name();
+            let limit = COURSES_S.iter().find(|(to, _)| *to == run.to);
+            if limit.is_some_and(|(_, most_s)| run.seconds > *most_s) {
+                missed.push(format!("{:.0} s to {name}", run.seconds));
+            }
+            if run.to == Destination::MainShip && run.arrival_m_s > DOCKS_M_S {
+                missed.push(format!("{:.2} m/s at the dock", run.arrival_m_s));
+            }
+        }
+        for (is_done, what) in [
+            (self.crossed, "never in the main ship"),
+            (self.came_back, "never back from the main ship"),
+        ] {
+            if !is_done {
+                missed.push(what.into());
+            }
+        }
+        // The stay at the dock is several times as long as the tank takes to fill.
+        match self.short_kg {
+            Some(kg) if kg <= FULL_WITHIN_KG => {}
+            Some(kg) => missed.push(format!("{kg:.0} kg short of a full tank")),
+            None => missed.push("never sent home from the dock".into()),
+        }
+        missed
+    }
+
     pub fn bench_line(&self) -> BenchLine {
         let yes = |b: bool| u8::from(b);
         let mm = |m: f64| fixed(m * 1.0e3, 3);
@@ -229,7 +312,7 @@ impl Results {
     /// The line of a trip to orbit.
     pub fn trip_line(&self, stage: &str) -> BenchLine {
         let mm = |m: f64| fixed(m * 1.0e3, 3);
-        let to_orbit_s = self.orbit_s.zip(self.lifted_s).map_or(0.0, |(o, l)| o - l);
+        let to_orbit_s = self.to_orbit_s().unwrap_or(0.0);
         let mut line = BenchLine::new("BENCH-TRIP");
         line.push("stage", stage)
             .push("seconds", fixed(self.seconds, 1))
@@ -276,6 +359,15 @@ impl Results {
                     "valley_course_arrival_m_s",
                 ],
             ),
+            (
+                Destination::MainShip,
+                [
+                    "main_course_s",
+                    "main_course_fuel_kg",
+                    "main_course_drift_mm",
+                    "main_course_arrival_m_s",
+                ],
+            ),
         ] {
             let run = self.courses.iter().find(|run| run.to == to);
             // -1 for what was not flown or measured.
@@ -287,6 +379,18 @@ impl Results {
                 .push(drift, or_none(drift_mm, 3))
                 .push(arrival, or_none(run.map(|r| r.arrival_m_s), 2));
         }
+        for (to, key) in [
+            (Destination::Orbit, "orbit_course_frame_max_ms"),
+            (Destination::MainShip, "main_course_frame_max_ms"),
+            (Destination::Valley, "valley_course_frame_max_ms"),
+        ] {
+            let run = self.courses.iter().find(|run| run.to == to);
+            line.push(key, fixed(run.map_or(-1.0, |r| r.frame_max_s * 1.0e3), 1));
+        }
+        line.push("crossed", u8::from(self.crossed))
+            .push("came_back", u8::from(self.came_back))
+            .push("filled_kg", fixed(self.filled_kg, 0))
+            .push("short_kg", fixed(self.short_kg.unwrap_or(-1.0), 1));
         line
     }
 }

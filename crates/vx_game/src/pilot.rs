@@ -3,6 +3,7 @@
 //! so that every rule has a test without a world.
 
 use vx_engine::MoveInput;
+use vx_engine::ship::Docking;
 use vx_engine::ship::physics::{Controls, FlightMode};
 use winit::keyboard::KeyCode;
 
@@ -23,6 +24,10 @@ const TURRET_ABOVE_M: f64 = 15.0;
 const TURRET_S: f64 = 2.5;
 /// Thrust below this share has run down.
 const THRUST_GONE: f64 = 0.02;
+/// For how long Space is held at a dock to leave it.
+const LEAVES_AFTER_S: f64 = 1.0;
+/// A tank this full is not said to fill.
+const FULL: f64 = 0.999;
 /// Tilt from which a ship that lies still cannot take off again.
 const ON_ITS_SIDE_RAD: f64 = 0.785;
 /// How long a message stays.
@@ -35,6 +40,8 @@ pub struct Seen {
     pub aboard: bool,
     pub seated: bool,
     pub mode: FlightMode,
+    /// How far the ship is with a dock.
+    pub docking: Option<Docking>,
     /// 0 shut, 1 open.
     pub door: f64,
     /// Of the soles over the ground or the water.
@@ -49,6 +56,8 @@ pub struct Seen {
     pub thrust: f64,
     pub tilt_rad: f64,
     pub fuel_kg: f64,
+    /// Share of the tank that is full.
+    pub tank: f64,
     /// The engines keep a share of their thrust with an empty tank (D97).
     pub reserve: bool,
     /// So high that an orbit is possible (D94).
@@ -115,6 +124,12 @@ pub struct Pilot {
     knows_ahead: bool,
     /// The last wish up or down was down.
     sinks: bool,
+    /// For how long Space has been held at the dock. `None` for a press that began before, which
+    /// counts for nothing there.
+    held_up_s: Option<f64>,
+    /// The Space that left the dock is still held: the ship stays at rest until it is let go.
+    ignores_up: bool,
+    wants_out: bool,
     touchdowns: u32,
     note: Option<(String, f64)>,
 }
@@ -135,6 +150,9 @@ impl Default for Pilot {
             flown: false,
             knows_ahead: false,
             sinks: false,
+            held_up_s: Some(0.0),
+            ignores_up: false,
+            wants_out: false,
             touchdowns: 0,
             note: None,
         }
@@ -153,6 +171,11 @@ pub fn on_its_side(seen: &Seen) -> bool {
 /// Held at a dock, with the engines idle (D99): the door is the dock's business then.
 fn docked(seen: &Seen) -> bool {
     seen.mode == FlightMode::Docked
+}
+
+/// The same once it is drawn in, until it is to leave.
+fn is_held(seen: &Seen) -> bool {
+    seen.docking == Some(Docking::Docked)
 }
 
 /// Why the door has to stay shut, if it has to.
@@ -264,6 +287,29 @@ impl Pilot {
         }
     }
 
+    /// Counts for how long Space is held in the seat of a docked ship.
+    fn hold_to_leave(&mut self, is_up: bool, seen: &Seen, dt_s: f64) {
+        self.ignores_up &= is_up;
+        self.held_up_s = match self.held_up_s {
+            _ if !is_up => Some(0.0),
+            Some(s) if is_held(seen) && !seen.on_course => Some(s + dt_s),
+            _ => None,
+        };
+        if self.held_up_s.is_some_and(|s| s >= LEAVES_AFTER_S) {
+            self.held_up_s = None;
+            self.ignores_up = true;
+            self.wants_out = true;
+            // The ship would fall without them once it is let go.
+            self.engines = true;
+            self.computer = true;
+        }
+    }
+
+    /// Whether the pilot has just asked to leave the dock.
+    pub fn leaves_dock(&mut self) -> bool {
+        std::mem::take(&mut self.wants_out)
+    }
+
     pub fn engines(&self) -> bool {
         self.engines
     }
@@ -305,6 +351,9 @@ impl Pilot {
         self.computer |= !seen.seated;
         self.flown |= self.engines && !down(seen) && seen.height_m > 1.0;
 
+        let is_up = seen.seated && keys.axes().up > 0.0;
+        self.hold_to_leave(is_up, seen, dt_s);
+
         let is_armed = |below_m: f64| below_m >= GEAR_OUT_BELOW_M;
         if seen.height_m > GEAR_IN_ABOVE_M && !self.legs_out_below_m.is_some_and(is_armed) {
             self.legs_out_below_m = Some(GEAR_OUT_BELOW_M);
@@ -335,11 +384,11 @@ impl Pilot {
         };
         if seen.seated {
             let axes = keys.axes();
-            controls.up = axes.up;
+            controls.up = if self.ignores_up { 0.0 } else { axes.up };
             controls.turn = axes.starboard;
             controls.boost = keys.boost;
-            if axes.up != 0.0 {
-                self.sinks = axes.up < 0.0;
+            if controls.up != 0.0 {
+                self.sinks = controls.up < 0.0;
             }
             let (ahead, side) = (axes.ahead, axes.drift);
             if self.computer {
@@ -385,11 +434,20 @@ impl Pilot {
         // A note may be about the tank itself.
         let tells_dry = seen.fuel_kg <= 0.0 && self.note.is_none();
         if docked(seen) {
-            if seen.door > 0.0 {
+            if matches!(seen.docking, Some(Docking::Closing | Docking::Leaving)) {
+                lines.push(Prompt::words("leaving the dock"));
+            } else if seen.door > 0.0 {
                 lines.push(Prompt::words("docked: the way over is open"));
+            }
+            if is_held(seen) && seen.tank < FULL {
+                let percent = (seen.tank * 100.0).floor();
+                lines.push(Prompt::words(format!("the tank fills: {percent:.0} %")));
             }
             if !self.engines {
                 lines.push(Prompt::key("R", "start the engines"));
+            }
+            if is_held(seen) {
+                lines.push(Prompt::key("Space", "hold to leave by hand"));
             }
             lines.push(Prompt::key("E", "stand up"));
         } else if on_its_side(seen) {
@@ -480,6 +538,7 @@ pub mod tests {
             aboard: true,
             seated: true,
             mode: FlightMode::Off,
+            docking: None,
             door: 0.0,
             height_m: 0.0,
             speed_m_s: 0.0,
@@ -489,6 +548,7 @@ pub mod tests {
             thrust: 0.0,
             tilt_rad: 0.0,
             fuel_kg: 100.0,
+            tank: 1.0,
             reserve: false,
             orbit_here: false,
             on_course: false,
@@ -784,6 +844,7 @@ pub mod tests {
     fn a_docked_ship_leaves_its_door_open_and_its_engines_idle() {
         let docked = Seen {
             mode: FlightMode::Docked,
+            docking: Some(Docking::Docked),
             on_ground: false,
             orbit_here: true,
             door: 1.0,
@@ -791,6 +852,7 @@ pub mod tests {
         };
         let told = [
             (None, "docked: the way over is open".into()),
+            (Some("Space"), "hold to leave by hand".into()),
             (Some("E"), "stand up".into()),
         ];
         let mut pilot = flying();
@@ -808,12 +870,90 @@ pub mod tests {
         still.press(KeyCode::KeyR, &docked);
         assert_eq!(texts(&still, &docked), told);
         assert!(still.engines() && door_refused(true, &docked).is_none());
-        // On its way in or out, or with the door shut by hand.
+        let fills = Seen {
+            tank: 0.629,
+            ..docked
+        };
+        assert_eq!(
+            texts(&still, &fills)[1],
+            (None, "the tank fills: 62 %".into())
+        );
+        // Not before it is held.
+        let drawn_in = Seen {
+            docking: Some(Docking::Arriving),
+            door: 0.0,
+            ..fills
+        };
+        assert_eq!(texts(&still, &drawn_in), told[2..]);
+        // With the door shut by hand.
         let shut = Seen {
             door: 0.0,
             ..docked
         };
         assert_eq!(texts(&still, &shut), told[1..]);
+    }
+
+    #[test]
+    fn space_held_for_a_second_leaves_the_dock_at_rest() {
+        let docked = Seen {
+            mode: FlightMode::Docked,
+            docking: Some(Docking::Docked),
+            on_ground: false,
+            orbit_here: true,
+            door: 1.0,
+            ..parked()
+        };
+        let up = MoveInput {
+            up: true,
+            ..MoveInput::default()
+        };
+        // Steps of 0.1 s with Space held until the pilot asks to leave.
+        let asks = |pilot: &mut Pilot, seen: &Seen| {
+            (1..=30).find(|_| {
+                with(pilot, &up, seen);
+                pilot.leaves_dock()
+            })
+        };
+        let mut pilot = Pilot::default();
+        for _ in 0..3 {
+            // Let go too early.
+            for _ in 0..8 {
+                with(&mut pilot, &up, &docked);
+            }
+            step(&mut pilot, &docked);
+        }
+        assert!(!pilot.leaves_dock() && !pilot.engines());
+        let steps = asks(&mut pilot, &docked).unwrap();
+        assert!((10..=11).contains(&steps), "{steps}");
+        assert!(pilot.engines());
+        let leaves = Seen {
+            docking: Some(Docking::Leaving),
+            door: 0.0,
+            ..docked
+        };
+        assert!(with(&mut pilot, &up, &leaves).engines);
+        assert_eq!(texts(&pilot, &leaves)[0].1, "leaving the dock");
+        // Out, with the key still held; a new press climbs.
+        let out = at(3.0e5);
+        let controls = with(&mut pilot, &up, &out);
+        assert!(controls.engines && controls.computer && controls.up == 0.0);
+        step(&mut pilot, &out);
+        assert_eq!(with(&mut pilot, &up, &out).up, 1.0);
+        // A key held since the ship came, one that takes it from a course, and one on foot.
+        assert_eq!(asks(&mut pilot, &docked), None);
+        step(&mut pilot, &docked);
+        let on_course = Seen {
+            on_course: true,
+            ..docked
+        };
+        assert_eq!(with(&mut pilot, &up, &on_course).up, 1.0);
+        assert_eq!(asks(&mut pilot, &docked), None);
+        step(&mut pilot, &docked);
+        let on_foot = Seen {
+            seated: false,
+            ..docked
+        };
+        assert_eq!(asks(&mut pilot, &on_foot), None);
     }
 
     #[test]
