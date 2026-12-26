@@ -20,7 +20,7 @@ fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let Some(args) = args::Args::parse(std::env::args().skip(1))? else {
+    let Some((args, game_args)) = args::parse(std::env::args().skip(1))? else {
         println!("{}", args::USAGE);
         return Ok(());
     };
@@ -30,7 +30,7 @@ fn main() -> anyhow::Result<()> {
 
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = app::App::new(args);
+    let mut app = app::App::new(args, game_args);
     event_loop.run_app(&mut app)?;
     match app.exit_code() {
         0 => Ok(()),

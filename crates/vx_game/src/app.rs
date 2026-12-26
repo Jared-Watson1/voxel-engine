@@ -13,7 +13,7 @@ use vx_render::{
     PreparedMaterialTextures, PreparedStarCatalogue, RenderSettings, Renderer, SHADER_FILES,
 };
 use vx_universe::{StartPlace, SystemConfig};
-use vx_voxel::{Brush, BrushOp, BrushShape, DISTANCE_UNITS_PER_VOXEL, Material};
+use vx_voxel::{BrushOp, DISTANCE_UNITS_PER_VOXEL, Material};
 use vx_worldgen::{
     AtlasProgress, AtlasReport, AtlasStage, AtlasStats, PlanetAtlas, PlanetSampler, RiverCorridors,
     RockColumn, material_roughness, material_textures,
@@ -27,7 +27,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
-use crate::args::Args;
+use crate::args::GameArgs;
 use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
 use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
 use crate::overlay::{self, OverlayData};
@@ -36,6 +36,7 @@ use crate::report::{
     bench_report,
 };
 use crate::waypoints::Waypoints;
+use vx_engine::args::EngineArgs;
 use vx_engine::control::camera::{FlyCamera, MoveInput};
 use vx_engine::control::geometry as nav;
 use vx_engine::control::geometry::tangent_axes;
@@ -44,6 +45,9 @@ use vx_engine::harness::capture::{self, CaptureOutcome};
 use vx_engine::harness::flight::{Descent, EYE_HEIGHT_M, FastFlight, Flight, SurfaceLoop};
 use vx_engine::harness::river_walk::RiverWalk;
 use vx_engine::harness::stats::{FrameSamples, Summary};
+use vx_engine::scene::edits::{
+    BRUSH_RADIUS_MAX_VOXELS, BRUSH_RADIUS_MIN_VOXELS, BRUSH_REACH_CHUNKS, apply_brush_along_view,
+};
 use vx_engine::scene::exposure::{self, Exposure};
 use vx_engine::scene::resolution::{DynamicResolution, FrameGpuTime, ResolutionState};
 use vx_engine::scene::rivers::{RIVER_TILE_CELLS, RiverSet};
@@ -73,12 +77,6 @@ const MATERIAL_TEXTURE_SIZE: u32 = 512;
 // The terrain shader has a weight varying for material ids 0 to 12 only; a new material needs one
 // more there first.
 const _: () = assert!(Material::COUNT <= vx_render::TERRAIN_MATERIAL_IDS);
-/// Brush radius in voxels at startup; `[` and `]` change it.
-const BRUSH_RADIUS_VOXELS: f64 = 3.0;
-const BRUSH_RADIUS_MIN_VOXELS: f64 = 1.0;
-const BRUSH_RADIUS_MAX_VOXELS: f64 = 16.0;
-/// Reach of the brush pick ray in chunk extents.
-const BRUSH_REACH_CHUNKS: f64 = 8.0;
 /// Frames between scripted brushes in `--edit-test`.
 const EDIT_TEST_INTERVAL_FRAMES: u64 = 30;
 /// Start position: latitude in degrees, local solar time when none is given (a low morning sun)
@@ -99,15 +97,17 @@ const WALK_TEST_JUMP_HOLD_S: f64 = 0.1;
 const EXPOSURE_STEP_EV: f32 = 0.5;
 
 pub struct App {
-    args: Args,
+    args: EngineArgs,
+    game_args: GameArgs,
     running: Option<Running>,
     exit_code: i32,
 }
 
 impl App {
-    pub fn new(args: Args) -> Self {
+    pub fn new(args: EngineArgs, game_args: GameArgs) -> Self {
         Self {
             args,
+            game_args,
             running: None,
             exit_code: 0,
         }
@@ -237,6 +237,8 @@ struct Running {
     looking: bool,
     cursor_captured: bool,
     show_hud: bool,
+    /// `--landmark-list`: open the list of landmarks of each new world.
+    landmark_list_at_start: bool,
     show_overlay: bool,
     fly_clearance: bool,
     world_path: PathBuf,
@@ -287,7 +289,7 @@ struct Running {
     shadows: Shadows,
     shadow_bench: ShadowBench,
     /// The preset used when neither `world.ron` nor `--quality` names one (M4.7): High for an
-    /// automated run, else the adapter's ([`Args::fallback_quality`]).
+    /// automated run, else the adapter's ([`EngineArgs::fallback_quality`]).
     automatic_quality: QualityPreset,
     /// Dynamic resolution, when `display.dynamic_resolution` is on (M4.7).
     dynamic_resolution: Option<DynamicResolution>,
@@ -298,7 +300,7 @@ impl ApplicationHandler for App {
         if self.running.is_some() {
             return;
         }
-        match Running::new(event_loop, &self.args) {
+        match Running::new(event_loop, &self.args, &self.game_args) {
             Ok(running) => self.running = Some(running),
             Err(e) => {
                 tracing::error!("startup failed: {e:#}");
@@ -432,8 +434,16 @@ impl Running {
                 ..
             } if !response.consumed => {
                 if self.cursor_captured || self.looking {
-                    let op = self.brush.op;
-                    self.apply_brush_along_view(op, 0.0);
+                    if let Some(scene) = &mut self.scene {
+                        let brush = self.brush;
+                        apply_brush_along_view(
+                            scene,
+                            &self.camera,
+                            brush.op,
+                            brush.radius_voxels,
+                            0.0,
+                        );
+                    }
                 } else {
                     self.set_cursor_captured(true);
                 }
@@ -454,7 +464,11 @@ impl Running {
         }
     }
 
-    fn new(event_loop: &ActiveEventLoop, args: &Args) -> anyhow::Result<Self> {
+    fn new(
+        event_loop: &ActiveEventLoop,
+        args: &EngineArgs,
+        game_args: &GameArgs,
+    ) -> anyhow::Result<Self> {
         let attributes = Window::default_attributes()
             .with_title("Voxel Engine")
             .with_inner_size(PhysicalSize::new(args.width, args.height));
@@ -562,10 +576,7 @@ impl Running {
             shader_error: None,
             brush: BrushSettings {
                 op: BrushOp::Dig,
-                radius_voxels: args
-                    .brush_radius_voxels
-                    .unwrap_or(BRUSH_RADIUS_VOXELS)
-                    .clamp(BRUSH_RADIUS_MIN_VOXELS, BRUSH_RADIUS_MAX_VOXELS),
+                radius_voxels: args.start_brush_radius_voxels(),
             },
             flight: None,
             budget_monitor: BudgetMonitor::new(),
@@ -605,7 +616,8 @@ impl Running {
             discovery: None,
             cursor_captured: false,
             fly_clearance: !args.automated(),
-            show_hud: !args.no_hud,
+            show_hud: !game_args.no_hud,
+            landmark_list_at_start: game_args.landmark_list,
             show_overlay: args.automated() && !args.no_overlay,
         })
     }
@@ -667,7 +679,7 @@ impl Running {
 
     /// Sighted and found landmarks (D70): found ones become named waypoints. An automated run
     /// starts once the world has settled, so a notice is still showing at its screenshot.
-    fn update_discovery(&mut self, args: &Args) {
+    fn update_discovery(&mut self, args: &EngineArgs) {
         if args.automated() && self.automation == Automation::WaitingForWorld {
             return;
         }
@@ -719,37 +731,8 @@ impl Running {
         }
     }
 
-    /// Picks the surface along the view direction and applies the brush there. A dig is centred
-    /// on the hit; a place is pulled back by half a radius so the blob sits on the surface.
-    /// `side_offset_radii` shifts the centre along the camera's right axis in brush radii.
-    fn apply_brush_along_view(&mut self, op: BrushOp, side_offset_radii: f64) -> usize {
-        let Some(scene) = &mut self.scene else {
-            return 0;
-        };
-        let config = *scene.config();
-        let direction = self.camera.orientation() * DVec3::NEG_Z;
-        let right = self.camera.orientation() * DVec3::X;
-        let reach = BRUSH_REACH_CHUNKS * config.chunk_extent_m();
-        let Some(hit) = scene.raycast(self.camera.position, direction, reach) else {
-            return 0;
-        };
-        let radius_m = self.brush.radius_voxels * config.voxel_size_m;
-        let centre = match op {
-            BrushOp::Dig => hit,
-            BrushOp::Place(_) => hit - direction * (0.5 * radius_m),
-        } + right * (side_offset_radii * radius_m);
-        let brush = Brush {
-            shape: BrushShape::Sphere {
-                centre: WorldPos::body_fixed(centre),
-                radius_m,
-            },
-            op,
-        };
-        scene.apply_brush(&brush)
-    }
-
     /// Runs one frame. Returns an exit code when automation has finished.
-    fn frame(&mut self, args: &Args) -> Option<i32> {
+    fn frame(&mut self, args: &EngineArgs) -> Option<i32> {
         profiling::scope!("frame");
         let frame_start = Instant::now();
         let dt_s = (frame_start - self.last_frame).as_secs_f64();
@@ -1231,7 +1214,7 @@ impl Running {
 
     /// `--walk-test`: walk forward along the view, sprinting on alternate spans and jumping
     /// every few seconds, so the walker meets real terrain and chunk borders during a measurement.
-    fn scripted_walk(&mut self, args: &Args) {
+    fn scripted_walk(&mut self, args: &EngineArgs) {
         let Automation::Measuring { since } = self.automation else {
             return;
         };
@@ -1266,7 +1249,7 @@ impl Running {
         }
     }
 
-    fn record_walk(&mut self, args: &Args) {
+    fn record_walk(&mut self, args: &EngineArgs) {
         if !args.walk_test || !matches!(self.automation, Automation::Measuring { .. }) {
             return;
         }
@@ -1293,7 +1276,7 @@ impl Running {
         p.walk_penetration_m_max = p.walk_penetration_m_max.max(penetration_m);
     }
 
-    fn scripted_edit(&mut self, args: &Args) {
+    fn scripted_edit(&mut self, args: &EngineArgs) {
         if !args.edit_test
             || !matches!(self.automation, Automation::Measuring { .. })
             || !self.frame_index.is_multiple_of(EDIT_TEST_INTERVAL_FRAMES)
@@ -1306,7 +1289,10 @@ impl Running {
         } else {
             (BrushOp::Dig, 0.0)
         };
-        if self.apply_brush_along_view(op, side) > 0 {
+        let radius_voxels = args.start_brush_radius_voxels();
+        if let Some(scene) = &mut self.scene
+            && apply_brush_along_view(scene, &self.camera, op, radius_voxels, side) > 0
+        {
             self.peaks.edits += 1;
         }
     }
@@ -1398,7 +1384,7 @@ impl Running {
         uses
     }
 
-    fn poll_files(&mut self, args: &Args) {
+    fn poll_files(&mut self, args: &EngineArgs) {
         let Some(watcher) = &self.watcher else { return };
         for event in watcher.poll() {
             let contents = match event.contents {
@@ -1459,7 +1445,7 @@ impl Running {
         }
     }
 
-    fn poll_startup(&mut self, args: &Args) {
+    fn poll_startup(&mut self, args: &EngineArgs) {
         if let Some(scene) = &mut self.scene
             && scene.poll_pending(&mut self.renderer)
         {
@@ -1571,7 +1557,7 @@ impl Running {
     /// upscale's sharpening and whether ambient occlusion runs (`--no-ao` wins), M4.7. A reload
     /// that keeps the running world's quality and display fields keeps the render scale dynamic
     /// resolution reached and its controller.
-    fn apply_display(&mut self, config: &WorldConfig, args: &Args) {
+    fn apply_display(&mut self, config: &WorldConfig, args: &EngineArgs) {
         let display = config.display;
         self.renderer
             .set_upscale_sharpness(display.upscale_sharpness);
@@ -1608,7 +1594,7 @@ impl Running {
         );
     }
 
-    fn replace_world(&mut self, startup: Startup, args: &Args) {
+    fn replace_world(&mut self, startup: Startup, args: &EngineArgs) {
         let Startup {
             config,
             system,
@@ -1699,7 +1685,7 @@ impl Running {
         }
         self.river_walk = river_walk;
         let mut state = DiscoveryState::new(Arc::clone(scene.discovery()));
-        state.show_list = args.landmark_list;
+        state.show_list = self.landmark_list_at_start;
         self.discovery = Some(state);
         self.scene = Some(scene);
         self.world_since = Some(Instant::now());
@@ -1758,7 +1744,7 @@ impl Running {
         }
     }
 
-    fn overlay_data(&self, args: &Args) -> OverlayData {
+    fn overlay_data(&self, args: &EngineArgs) -> OverlayData {
         let info = self.renderer.info();
         let (w, h) = self.renderer.surface_size();
         let config = self.scene.as_ref().map(|w| *w.config());
@@ -1881,7 +1867,7 @@ impl Running {
         }
     }
 
-    fn poll_captures_and_automation(&mut self, args: &Args) -> Option<i32> {
+    fn poll_captures_and_automation(&mut self, args: &EngineArgs) -> Option<i32> {
         while let Ok(outcome) = self.capture_rx.try_recv() {
             match outcome {
                 Ok(path) => {
@@ -2025,7 +2011,7 @@ impl Running {
     }
 
     /// Everything the report of this run is built from, as it stands now.
-    fn bench_inputs(&self, args: &Args, summary: Summary) -> BenchInputs {
+    fn bench_inputs(&self, args: &EngineArgs, summary: Summary) -> BenchInputs {
         let no_rivers = RiverSet::default();
         let rivers = self.scene.as_ref().map_or(&no_rivers, PlanetScene::rivers);
         let (river_uploads, river_evictions) = rivers.churn();
@@ -2087,7 +2073,7 @@ impl Running {
         }
     }
 
-    fn report_bench(&self, args: &Args) {
+    fn report_bench(&self, args: &EngineArgs) {
         let Some(summary) = Summary::from_samples(&self.bench_samples) else {
             tracing::error!("benchmark collected no frames");
             return;
@@ -2133,7 +2119,7 @@ impl StageTimes {
 /// and loads or builds the atlas on a thread, so the main thread never reads a file or runs
 /// generation (D9).
 fn spawn_startup(
-    args: &Args,
+    args: &EngineArgs,
     automatic_quality: QualityPreset,
     world_path: &std::path::Path,
     system_path: &std::path::Path,
@@ -2329,7 +2315,7 @@ fn direction_at(latitude_deg: f64, longitude_deg: f64) -> DVec3 {
 /// Without a request it is the configured start place, moved to the nearest continent when it is
 /// at sea or on an island (D73). The orbit view (`--altitude`) keeps the direction. Runs on the
 /// startup thread (the land search can visit every node of a face).
-fn spawn_direction(args: &Args, start: Option<StartPlace>, sampler: &PlanetSampler) -> DVec3 {
+fn spawn_direction(args: &EngineArgs, start: Option<StartPlace>, sampler: &PlanetSampler) -> DVec3 {
     let requested = args.latitude_deg.is_some() || args.longitude_deg.is_some();
     let start = start.filter(|_| !requested);
     let dir = match start {
@@ -2379,7 +2365,11 @@ fn spawn_direction(args: &Args, start: Option<StartPlace>, sampler: &PlanetSampl
 
 /// Parses the world config text with its quality preset (`--quality`, else the file's, else
 /// `automatic`, M4.7) and applies the one run overrides, validating the result.
-fn parse_config(text: &str, args: &Args, automatic: QualityPreset) -> Result<WorldConfig, String> {
+fn parse_config(
+    text: &str,
+    args: &EngineArgs,
+    automatic: QualityPreset,
+) -> Result<WorldConfig, String> {
     let mut config = WorldConfig::from_ron_str_with_quality(text, args.quality, automatic)
         .map_err(|e| e.to_string())?;
     if let Some(r) = args.render_scale {
@@ -2418,7 +2408,7 @@ fn parse_config(text: &str, args: &Args, automatic: QualityPreset) -> Result<Wor
 /// preset's atmosphere and its Hill sphere included).
 fn parse_system(
     text: &str,
-    args: &Args,
+    args: &EngineArgs,
     preset: Option<&PlanetParams>,
 ) -> Result<SystemConfig, String> {
     let mut system = SystemConfig::from_ron_str(text).map_err(|e| e.to_string())?;

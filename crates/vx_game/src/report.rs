@@ -7,7 +7,7 @@ use vx_core::{Budgets, PlanetParams, QualityPreset, StageStats, WorldConfig};
 use vx_render::{CullStats, GpuInfo, GpuMemory, PoolStats, VegetationStats};
 use vx_worldgen::AtlasReport;
 
-use crate::args::Args;
+use vx_engine::args::EngineArgs;
 use vx_engine::control::geometry as nav;
 use vx_engine::harness::bench_line::{BenchLine, fixed};
 use vx_engine::harness::river_coverage::RiverCoverageTrack;
@@ -128,7 +128,7 @@ pub struct DiscoveryCounts {
 
 /// Everything the report reads.
 pub struct BenchInputs {
-    pub args: Args,
+    pub args: EngineArgs,
     pub summary: Summary,
     pub peaks: BenchPeaks,
     pub world: Option<WorldInputs>,
@@ -532,7 +532,7 @@ impl BenchInputs {
     /// A run with a world, a planet and a discovery table, on the default flags.
     fn sample() -> Self {
         Self {
-            args: Args::parse(std::iter::empty())
+            args: EngineArgs::parse_with(std::iter::empty(), "", &mut |_, _| Ok(false))
                 .expect("no flags to reject")
                 .expect("no help flag"),
             summary: Summary {

@@ -7,12 +7,58 @@
 //! [`EditBatches`] holds the remeshes one edit causes until every chunk it regenerates has a
 //! result, so the fine and coarse meshes of an edit appear in the same frame and no seam opens
 //! between levels while they upload (rule 6).
+//!
+//! [`apply_brush_along_view`] is where an edit of the player or of `--edit-test` starts.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use vx_core::WorldConfig;
-use vx_voxel::{Brush, ChunkKey, Face};
+use glam::DVec3;
+use vx_core::{WorldConfig, WorldPos};
+use vx_voxel::{Brush, BrushOp, BrushShape, ChunkKey, Face};
+
+use super::PlanetScene;
+use crate::control::camera::FlyCamera;
+
+/// Brush radius in voxels at startup, and the range the keys move it in.
+pub const BRUSH_RADIUS_VOXELS: f64 = 3.0;
+pub const BRUSH_RADIUS_MIN_VOXELS: f64 = 1.0;
+pub const BRUSH_RADIUS_MAX_VOXELS: f64 = 16.0;
+/// Reach of the brush pick ray in chunk extents.
+pub const BRUSH_REACH_CHUNKS: f64 = 8.0;
+
+/// Picks the surface along the view direction, applies the brush there and returns the number of
+/// chunks it changes. A dig is centred on the hit; a place is pulled back by half a radius so the
+/// blob sits on the surface. `side_offset_radii` shifts the centre along the camera's right axis
+/// in brush radii.
+pub fn apply_brush_along_view(
+    scene: &mut PlanetScene,
+    camera: &FlyCamera,
+    op: BrushOp,
+    radius_voxels: f64,
+    side_offset_radii: f64,
+) -> usize {
+    let config = *scene.config();
+    let direction = camera.orientation() * DVec3::NEG_Z;
+    let right = camera.orientation() * DVec3::X;
+    let reach = BRUSH_REACH_CHUNKS * config.chunk_extent_m();
+    let Some(hit) = scene.raycast(camera.position, direction, reach) else {
+        return 0;
+    };
+    let radius_m = radius_voxels * config.voxel_size_m;
+    let centre = match op {
+        BrushOp::Dig => hit,
+        BrushOp::Place(_) => hit - direction * (0.5 * radius_m),
+    } + right * (side_offset_radii * radius_m);
+    let brush = Brush {
+        shape: BrushShape::Sphere {
+            centre: WorldPos::body_fixed(centre),
+            radius_m,
+        },
+        op,
+    };
+    scene.apply_brush(&brush)
+}
 
 #[derive(Default)]
 pub struct EditLog {
