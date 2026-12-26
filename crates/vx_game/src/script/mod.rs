@@ -1,14 +1,18 @@
-//! `--flight-test`: a player made of script, who does with the same keys what a player does, and
-//! writes down what came of it (D81).
+//! `--flight-test` and `--orbit-test`: a player made of script, who does with the same keys what a
+//! player does, and writes down what came of it (D81).
 
 mod goals;
+mod helm;
 mod measure;
 mod route;
+#[cfg(test)]
+mod tests;
+mod trips;
 
 use std::path::PathBuf;
 
 use glam::DVec3;
-use vx_engine::ship::model::SpotKind;
+use vx_engine::ship::model::{Room, SpotKind};
 use vx_engine::ship::physics::{FlightMode, ShipId};
 use vx_engine::{BenchLine, Ctx, geometry};
 use winit::keyboard::KeyCode;
@@ -16,14 +20,45 @@ use winit::keyboard::KeyCode;
 use crate::aboard::Hauler;
 use crate::pilot::Seen;
 use goals::{Found, Goal, Search};
-use measure::{Log, RESTS_M_S, Results, Still};
+use helm::Helm;
+use measure::{Log, Results, Still};
 
-/// How hard the script brakes before a stop, well under what the hauler can.
-const BRAKE_M_S2: f64 = 2.0;
+/// How far from the start a trip to orbit may land.
+const HOME_WITHIN_M: f64 = 5000.0;
+/// The most that somebody who stands still may move in ship space.
+const DRIFT_M: f64 = 1.0e-3;
+/// The most that the ship may lean after a trip to orbit.
+const LEAN_DEG: f64 = 10.0;
 /// How near a point of a way counts as reached.
 const NEAR_M: f64 = 0.3;
+/// For how long a way is looked for before a step fails.
+const LOOKS_S: f64 = 5.0;
 /// How far ahead on its way the walker looks.
 const AHEAD_M: f64 = 0.7;
+
+/// Which script runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trip {
+    /// A loop over the valley with two landings.
+    Valley,
+    Orbit(Stage),
+}
+
+/// A part of the trip to orbit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Stage {
+    /// By the pilot's keys alone.
+    #[default]
+    Hand,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hand => "hand",
+        }
+    }
+}
 
 /// One thing the player does.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +85,14 @@ enum Step {
     RunDown,
     /// Up to this height of the soles.
     Climb(f64),
+    /// Holds Space until an orbit is possible.
+    Rise,
+    /// Holds W until the ship is in orbit.
+    Orbit,
+    /// The ship is still in its orbit.
+    InOrbit,
+    /// Holds C down to this height of the soles.
+    Sink(f64),
     /// Past a place, or to a stop over it.
     Fly(Goal, bool),
     /// Holds C down to the ground or the water, and waits until the ship lies still.
@@ -62,92 +105,13 @@ enum Step {
     Refused,
 }
 
-const DOOR: SpotKind = SpotKind::Door(0);
-const SEAT: SpotKind = SpotKind::Seat(0);
-
-/// In voxels of an eighth of a metre, as the sheet has them.
-fn at(x: f64, y: f64, z: f64) -> Step {
-    Step::Straight(DVec3::new(x, y, z) / 8.0)
-}
-
-/// From before the ramp over its foot and the sill to inside, or the way back.
-fn go_in() -> [Step; 3] {
-    [
-        at(50.0, -4.0, 42.0),
-        at(20.0, 14.0, 42.0),
-        at(11.0, 14.0, 42.0),
-    ]
-}
-
-fn sit() -> [Step; 3] {
-    [Step::Near(SEAT), Step::Use(SEAT), Step::Wait(1.5)]
-}
-
-fn go_out(to_x: f64) -> [Step; 7] {
-    let [foot, sill, inside] = go_in();
-    let (near, open) = (Step::Near(DOOR), Step::Use(DOOR));
-    [
-        near,
-        open,
-        Step::Door(true),
-        inside,
-        sill,
-        foot,
-        at(to_x, -4.0, 42.0),
-    ]
-}
-
-/// The whole flight: aboard and through the rooms, a loop, a walk aboard in the air, a landing on
-/// a slope with a walk outside, and one on the water.
-fn flight() -> Vec<Step> {
-    use Step::{Climb, Creep, Door, Fly, Land, Press, Refused, Room, RunDown, Running};
-    use Step::{Shot, StandUp, Still, Use, Wait};
-    let mut steps = vec![at(63.0, -4.0, 42.0), Shot("ramp"), Use(DOOR)];
-    steps.extend([Door(true), Shot("open")]);
-    steps.extend(go_in());
-    for room in ["crew", "passage", "hold", "engine", "crew", "cockpit"] {
-        steps.extend([Room(room), Shot(room)]);
-    }
-    steps.extend(sit());
-    steps.extend([Shot("seat"), Press(KeyCode::KeyR), Running, Shot("running")]);
-    steps.extend([Climb(30.0), Shot("up"), Climb(230.0), Shot("high")]);
-    steps.extend([1, 2, 3, 4].map(|n| Fly(Goal::Corner(n), false)));
-    // Up from the seat at full speed: the ship brakes under the standing pilot.
-    steps.extend([Shot("cruise"), StandUp, Still(8.0), Shot("standing")]);
-    steps.extend([Room("engine"), Still(3.0), Shot("engine-in-flight")]);
-    steps.extend(sit());
-    steps.extend([Fly(Goal::Slope, true), Land, Shot("slope")]);
-    steps.extend([
-        Press(KeyCode::KeyR),
-        RunDown,
-        Creep(8.0),
-        StandUp,
-        Wait(0.5),
-    ]);
-    // 20 m from the foot of the ramp and back.
-    steps.extend(go_out(210.0));
-    steps.push(Shot("outside"));
-    steps.extend(go_in());
-    steps.extend(sit());
-    steps.extend([Press(KeyCode::KeyR), Running, Climb(60.0)]);
-    steps.extend([Fly(Goal::Water, true), Land, Shot("water")]);
-    steps.extend([Press(KeyCode::KeyR), RunDown, StandUp, Wait(0.5)]);
-    steps.extend([
-        Step::Near(DOOR),
-        Use(DOOR),
-        Wait(1.5),
-        Refused,
-        Shot("afloat"),
-    ]);
-    steps
-}
-
 pub struct Script {
+    trip: Trip,
     steps: Vec<Step>,
     now: usize,
-    /// Seconds in the step, and in a state that has to last.
+    /// Seconds in the step.
     spent_s: f64,
-    lasted_s: f64,
+    helm: Helm,
     way: Option<Vec<DVec3>>,
     /// Where the hauler stood first.
     home: Option<DVec3>,
@@ -168,20 +132,33 @@ type Done = Result<bool, String>;
 /// Seconds that a step may take before the run gives up.
 fn patience_s(step: &Step) -> f64 {
     match step {
-        Step::Fly(..) => 240.0,
-        Step::Land => 120.0,
+        Step::Fly(Goal::Home, _) => 600.0,
+        Step::Fly(..) | Step::Orbit | Step::Sink(_) => 240.0,
+        Step::Land | Step::Rise => 120.0,
+        Step::Climb(height_m) if *height_m > 1000.0 => 120.0,
         _ => 40.0,
     }
 }
 
+/// Whether the ship has to stay in its orbit all through the step `now`: after `Orbit`, up to and
+/// with `InOrbit`.
+fn in_orbit_at(steps: &[Step], now: usize) -> bool {
+    let (before, rest) = steps.split_at(now.min(steps.len()));
+    before.contains(&Step::Orbit) && rest.contains(&Step::InOrbit)
+}
+
 impl Script {
     /// `shots` is the folder for the pictures of the stages, `log` the file for the path.
-    pub fn new(shots: Option<PathBuf>, log: Option<PathBuf>) -> Self {
+    pub fn new(trip: Trip, shots: Option<PathBuf>, log: Option<PathBuf>) -> Self {
         Self {
-            steps: flight(),
+            trip,
+            steps: match trip {
+                Trip::Valley => trips::flight(),
+                Trip::Orbit(Stage::Hand) => trips::orbit_by_hand(),
+            },
             now: 0,
             spent_s: 0.0,
-            lasted_s: 0.0,
+            helm: Helm::default(),
             way: None,
             home: None,
             search: Search::default(),
@@ -196,7 +173,10 @@ impl Script {
     }
 
     pub fn bench_line(&self) -> BenchLine {
-        self.results.bench_line()
+        match self.trip {
+            Trip::Valley => self.results.bench_line(),
+            Trip::Orbit(stage) => self.results.trip_line(stage.name()),
+        }
     }
 
     /// One frame of the run, once the world has settled.
@@ -205,10 +185,16 @@ impl Script {
             return;
         }
         let Some(step) = self.steps.get(self.now).cloned() else {
+            if let Some(missed) = self.missed() {
+                tracing::error!("the script missed its goal: {missed}");
+                ctx.shell.failed = true;
+                self.results.failed = Some(missed);
+            }
             self.end(ctx);
             return;
         };
         self.results.seconds += dt_s;
+        self.results.frame_max_s = self.results.frame_max_s.max(dt_s);
         self.spent_s += dt_s;
         let done = match (hauler.ship(), hauler.seen()) {
             (Some(ship), Some(seen)) => {
@@ -226,7 +212,7 @@ impl Script {
                 tracing::info!("script: {step:?} after {:.1} s", self.spent_s);
                 self.now += 1;
                 self.spent_s = 0.0;
-                self.lasted_s = 0.0;
+                self.helm = Helm::default();
                 self.way = None;
                 self.goal = None;
                 self.search = Search::default();
@@ -248,6 +234,43 @@ impl Script {
         }
     }
 
+    /// What a trip to orbit that went through to its end did not do well enough.
+    fn missed(&self) -> Option<String> {
+        let r = &self.results;
+        if self.trip == Trip::Valley {
+            return None;
+        }
+        let checks = [
+            (r.hard_landings > 0, "a hard landing".into()),
+            (r.hull_on_ground, "the hull on the ground".into()),
+            (r.afloat, "down on the water".into()),
+            (
+                r.slope_deg > LEAN_DEG,
+                format!("a lean of {:.1} degrees", r.slope_deg),
+            ),
+            (
+                r.landed_off_m > HOME_WITHIN_M,
+                format!("landed {:.0} m off", r.landed_off_m),
+            ),
+            (
+                r.orbit_misses > 0,
+                format!("{} frames out of the orbit", r.orbit_misses),
+            ),
+            (
+                r.floor_misses > 0,
+                format!("{} frames without a floor", r.floor_misses),
+            ),
+            (
+                r.drift_max_m > DRIFT_M,
+                format!("a drift of {:.3} mm", r.drift_max_m * 1.0e3),
+            ),
+        ];
+        let missed: Vec<String> = (checks.into_iter())
+            .filter_map(|(is_missed, what)| is_missed.then_some(what))
+            .collect();
+        (!missed.is_empty()).then(|| missed.join(", "))
+    }
+
     fn end(&mut self, ctx: &mut Ctx) {
         ctx.view.release_keys();
         self.done = true;
@@ -262,6 +285,9 @@ impl Script {
         self.home.get_or_insert(state.pose.position_m);
         let hard_m_s = model.physics.handling.hard_landing_m_s;
         self.results.look(ctx, state, seen, hard_m_s);
+        if in_orbit_at(&self.steps, self.now) && seen.mode != FlightMode::Orbit {
+            self.results.orbit_misses += 1;
+        }
         let indoors = matches!(step, Step::Room(_) | Step::Near(_) | Step::Still(_));
         if indoors && ctx.view.aboard().is_some() && !ctx.view.player.grounded {
             self.results.floor_misses += 1;
@@ -275,12 +301,6 @@ impl Script {
                 &format!("{step:?}"),
             );
         }
-    }
-
-    /// Whether `now` has held for `for_s` without a break.
-    fn lasts(&mut self, now: bool, for_s: f64, dt_s: f64) -> bool {
-        self.lasted_s = if now { self.lasted_s + dt_s } else { 0.0 };
-        self.lasted_s >= for_s
     }
 
     fn take(
@@ -348,25 +368,23 @@ impl Script {
             },
             Step::Running => Ok(seen.mode != FlightMode::Off && self.spent_s > 1.0),
             Step::RunDown => Ok(seen.mode == FlightMode::Off && seen.thrust < 0.01),
-            Step::Climb(height_m) => {
-                let there = seen.height_m >= height_m;
-                ctx.view.hold_key(KeyCode::Space, !there);
-                Ok(there)
-            }
-            Step::Fly(goal, stop) => self.fly(ctx, ship, seen, goal, stop, dt_s),
-            Step::Land => {
-                let down = seen.on_ground || seen.afloat;
-                ctx.view.hold_key(KeyCode::KeyC, !down);
-                let rests = down && seen.speed_m_s < RESTS_M_S;
-                let there = self.lasts(rests, 1.0, dt_s);
-                if there {
-                    self.results.rests += 1;
-                    self.results.afloat |= seen.afloat;
-                    if !seen.afloat {
-                        self.results.slope_deg = seen.tilt_rad.to_degrees();
-                    }
+            Step::Climb(_) | Step::Rise | Step::Orbit | Step::Sink(_) | Step::Land => {
+                let there = self.steer(ctx, ship, seen, step, None, dt_s)?;
+                if there && *step == Step::Land {
+                    self.landed(ctx, ship, seen);
                 }
                 Ok(there)
+            }
+            Step::InOrbit => match seen.mode {
+                FlightMode::Orbit => Ok(true),
+                _ => Err("the ship has left its orbit".into()),
+            },
+            Step::Fly(goal, _) => {
+                let to = match self.goal {
+                    Some(to) => to,
+                    None => return self.look_for(ctx, goal),
+                };
+                self.steer(ctx, ship, seen, step, Some(to), dt_s)
             }
             Step::Still(seconds) => {
                 // The eye glides up from the seat for 0.6 s.
@@ -390,67 +408,52 @@ impl Script {
                 self.results.door_refused = ctx.ships.door(ship, 0) == 0.0;
                 match self.results.door_refused {
                     true => Ok(true),
-                    false => Err("the door opened on the water".into()),
+                    false => Err("the door opened".into()),
                 }
             }
         }
     }
 
-    /// Turns to the goal with A and D and flies there with W, to a stop over it or past it.
-    fn fly(
+    /// Finds the place of a goal, over several frames.
+    fn look_for(&mut self, ctx: &Ctx, goal: Goal) -> Done {
+        let scene = ctx.scene.as_deref().ok_or("there is no world")?;
+        let home = self.home.ok_or("the start is not known")?;
+        match self.search.look(goal, home, scene.sampler()) {
+            Found::NotYet => {}
+            Found::Nothing => return Err("no such place around".into()),
+            Found::At(place) => self.goal = Some(place),
+        }
+        Ok(false)
+    }
+
+    /// Holds the pilot's keys for a step.
+    fn steer(
         &mut self,
         ctx: &mut Ctx,
         ship: ShipId,
         seen: &Seen,
-        goal: Goal,
-        stop: bool,
+        step: &Step,
+        to: Option<DVec3>,
         dt_s: f64,
     ) -> Done {
-        let Some(to) = self.goal else {
-            let scene = ctx.scene.as_deref().ok_or("there is no world")?;
-            let home = self.home.ok_or("the start is not known")?;
-            match self.search.look(goal, home, scene.sampler()) {
-                Found::NotYet => {}
-                Found::Nothing => return Err("no such place around".into()),
-                Found::At(place) => self.goal = Some(place),
-            }
-            return Ok(false);
-        };
         let state = ctx.ships.state(ship).ok_or("the ship is gone")?;
-        let from = state.pose.point_out(state.centre_of_mass_m);
-        let up = geometry::radial_up(from);
-        let away = to - from;
-        let away_m = (away - up * away.dot(up)).length();
-        let nose = geometry::heading_deg(from, state.pose.dir_out(DVec3::NEG_Z));
-        let turn = geometry::turn_deg(nose, geometry::bearing_deg(from, to));
-        let over = away_m < if stop { 10.0 } else { 100.0 };
-        let steer = !over;
-        ctx.view.hold_key(KeyCode::KeyA, steer && turn < -4.0);
-        ctx.view.hold_key(KeyCode::KeyD, steer && turn > 4.0);
-        // The computer holds the speed when both keys are let go, so S brakes: before a stop as
-        // hard as the way left asks for, and in a turn because slower it is tighter.
-        let nose = state.pose.dir_out(DVec3::NEG_Z);
-        let speed = state.velocity_m_s.dot(nose);
-        // Near the place it stops, turns and goes on: a curve would lead round it for ever.
-        let turns_first = away_m < 200.0 && turn.abs() > 15.0;
-        let mut wanted = if stop && (over || turns_first) {
-            0.0
-        } else if turn.abs() > 40.0 {
-            20.0
-        } else {
-            f64::INFINITY
-        };
-        if stop {
-            wanted = wanted.min((2.0 * BRAKE_M_S2 * away_m).sqrt());
+        let stick = self.helm.take(step, state, seen, to, dt_s);
+        for (key, held) in stick.keys {
+            ctx.view.hold_key(key, held);
         }
-        ctx.view.hold_key(KeyCode::KeyW, speed < wanted - 1.0);
-        ctx.view.hold_key(KeyCode::KeyS, speed > wanted + 0.5);
-        let there = if stop {
-            self.lasts(over && seen.speed_m_s < 0.5, 1.0, dt_s)
-        } else {
-            over
-        };
-        Ok(there)
+        Ok(stick.there)
+    }
+
+    /// Writes down a landing.
+    fn landed(&mut self, ctx: &Ctx, ship: ShipId, seen: &Seen) {
+        self.results.rests += 1;
+        self.results.afloat |= seen.afloat;
+        if !seen.afloat {
+            self.results.slope_deg = seen.tilt_rad.to_degrees();
+        }
+        if let (Some(home), Some(state)) = (self.home, ctx.ships.state(ship)) {
+            self.results.landed_off_m = home.distance(state.pose.position_m);
+        }
     }
 
     /// Goes to within `near_m` of a point in the ship by a way that is found once.
@@ -460,9 +463,18 @@ impl Script {
         let way = match &mut self.way {
             Some(way) => way,
             none => {
-                let air = |p: DVec3| ctx.ships.distance_m(pose.point_out(p));
-                let way = route::find(feet, to, near_m, feet.y, air).ok_or("there is no way")?;
-                none.insert(way)
+                let grounded = ctx.view.player.grounded;
+                // In ship space: the picture shows a fast ship metres from where it is.
+                let air = |p| ctx.ships.distance_aboard_m(ship, p).unwrap_or(0.0);
+                let find = || route::find(feet, to, near_m, feet.y, air);
+                match grounded.then(find).flatten() {
+                    Some(way) => none.insert(way),
+                    None if self.spent_s < LOOKS_S => return Ok(false),
+                    None => {
+                        let rooms = ctx.ships.model(ship).map_or(&[][..], |m| &m.rooms);
+                        return Err(no_way(feet, grounded, rooms));
+                    }
+                }
             }
         };
         let left = way
@@ -474,6 +486,14 @@ impl Script {
         let next = way[0];
         Ok(walk_to(ctx, ship, next, NEAR_M) && last)
     }
+}
+
+/// Why the walker does not get on: `feet_m` is where it stands in ship space.
+fn no_way(feet_m: DVec3, grounded: bool, rooms: &[Room]) -> String {
+    let inside = |r: &&Room| feet_m.cmpge(r.min_m).all() && feet_m.cmple(r.max_m).all();
+    let room = rooms.iter().find(inside).map_or("no room", |r| &r.name);
+    let stands = if grounded { "on" } else { "off" };
+    format!("there is no way from {feet_m:.3} in ship space, {stands} the ground, in {room}")
 }
 
 /// The centre of the feet over the floor.
@@ -506,26 +526,4 @@ fn walk_to(ctx: &mut Ctx, ship: ShipId, to: DVec3, near_m: f64) -> bool {
         ctx.view.face(level);
     }
     there
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_flight_goes_through_every_room_of_the_hauler() {
-        let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
-        let model = vx_engine::ship::load(&crate::ships::hauler_path(&assets)).unwrap();
-        let steps = flight();
-        for room in &model.rooms {
-            let goes = |s: &Step| matches!(s, Step::Room(name) if *name == room.name);
-            assert!(steps.iter().any(goes), "{}", room.name);
-        }
-        for step in &steps {
-            if let Step::Use(what) | Step::Near(what) = step {
-                assert!(model.spots.iter().any(|s| s.what == *what));
-            }
-        }
-        assert!(matches!(steps.last(), Some(Step::Shot(_))));
-    }
 }

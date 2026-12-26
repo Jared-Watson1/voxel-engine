@@ -9,7 +9,7 @@ use std::time::Instant;
 use glam::{DQuat, DVec3};
 use vx_core::{FileWatcher, JobSystem, Pose, ShipMesh};
 use vx_physics::{
-    Controls, FlightMode, LegState, Physics, ShipDesc, ShipId, ShipState, ThrusterState,
+    Controls, FlightMode, Globe, LegState, Physics, ShipDesc, ShipId, ShipState, ThrusterState,
 };
 use vx_render::{Renderer, ShipDraw, ShipHandle};
 
@@ -138,6 +138,8 @@ pub struct Ships {
     pub(super) next_id: u32,
     pub(super) physics: Physics,
     pub(super) ground: GroundPatches,
+    /// The planet of the last step.
+    pub(super) globe: Option<Globe>,
     /// The ships in docks, on their way in or on their way out.
     pub(super) links: Vec<Link>,
     /// `--no-ships` leaves them out of the picture; they are there all the same.
@@ -223,6 +225,7 @@ impl Ships {
             next_id: 0,
             physics: Physics::new(),
             ground: GroundPatches::default(),
+            globe: None,
             links: Vec::new(),
             draw,
             draws: Vec::new(),
@@ -343,6 +346,11 @@ impl Ships {
     /// The ship after the last step.
     pub fn state(&self, id: ShipId) -> Option<&ShipState> {
         Some(&self.get(id)?.state)
+    }
+
+    /// The planet that the ships fly round, once they have flown over one.
+    pub fn globe(&self) -> Option<Globe> {
+        self.globe
     }
 
     pub fn controls_mut(&mut self, id: ShipId) -> Option<&mut Controls> {

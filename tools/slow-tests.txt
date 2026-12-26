@@ -17,6 +17,7 @@ vx_engine ship::mothership_tests::a_walker_goes_through_the_collar_into_the_dock
 vx_engine ship::mothership_tests::the_collar_has_a_floor_from_the_haulers_place_to_the_corridor
 vx_engine ship::mothership_tests::the_hauler_undocks_from_the_main_ship
 vx_game discovery::tests::the_horizon_hides_a_form
+vx_game script::tests::the_keys_of_the_script_fly_to_orbit_and_home
 vx_physics tests::fast::a_range_ahead_is_flown_over
 vx_physics tests::fast::a_ship_sinks_gently_onto_a_range
 vx_physics tests::fast::an_orbit_left_alone_comes_back

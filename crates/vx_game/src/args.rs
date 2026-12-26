@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use anyhow::Context as _;
 
 use crate::aboard;
+use crate::script::Stage;
 
 /// The command line options that belong to this game rather than to the engine.
 #[derive(Debug, Clone, Default)]
@@ -14,6 +15,9 @@ pub struct GameArgs {
     pub ship: aboard::Options,
     /// Run the script of the first flight and report (`crate::script`).
     pub flight_test: bool,
+    /// Run the script of the trip to orbit instead, and which part of it.
+    pub orbit_test: bool,
+    pub orbit_stage: Stage,
     /// Pictures of its stages go into this folder.
     pub flight_shots: Option<PathBuf>,
     /// Its path goes into this file.
@@ -74,8 +78,12 @@ OPTIONS:
                             downstream (30 s unless --bench-seconds says otherwise)
     --flight-test           by script on foot into the hauler, over the valley, down on a slope and on
                             water, with a walk aboard and outside; report in the BENCH-FLIGHT line
-    --flight-log <file>     write its path, ten lines a second, as a table
-    --flight-shots <dir>    save a picture at each stage of --flight-test
+    --flight-log <file>     write the path of either, ten lines a second, as a table
+    --flight-shots <dir>    save a picture at each stage of --flight-test or --orbit-test; with
+                            --no-overlay --auto-exposure, or they are covered and dark indoors
+    --orbit-test            by script from the valley to orbit, a walk aboard there, and back down to the
+                            valley; report in the BENCH-TRIP line (about 12 minutes)
+    --orbit-stage <part>    the part of --orbit-test: hand, by the pilot's keys alone (default)
     --edit-test             apply scripted brushes during the measurement
     --landmark-list         open the list of sighted and found landmarks (L toggles it)
     --brush-radius <voxels> brush radius at startup (default 3)
@@ -115,16 +123,17 @@ OPTIONS:
 
 CONTROLS: a left click captures the mouse (Esc releases it; Esc quits when it is free), or
 hold the right mouse button to look. V switches walk and fly. Walk: WASD, Space jumps, Shift
-sprints, E uses what is looked at (the door, the seat, the lamps). In the
-pilot's seat: R starts and stops the engines, W and S ahead and back, A and D turn, Space and C
-up and down, Left and Right drift, Shift faster, G legs, B ball turret, L lamps, X flight
-computer off and on, E stands up. Fly: WASD, Space or E up, Q or C down (up is away from the
-planet, speed follows altitude), scroll to scale the speed. Left mouse button applies the brush, B switches dig and
-place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab cycles the
-active one, Backspace removes it. Landmarks within sight show as faint marks with their name;
-arriving at one finds it (a named waypoint); L lists the sighted and found ones. H toggles the
-HUD, F3 the debug overlay. , and . slow or
-speed up time (the slowest step pauses), - and = change the exposure, F12 screenshot.";
+sprints, E uses what is looked at (the door, the seat, the lamps). In the pilot's seat: R
+starts and stops the engines, W and S ahead and back, A and D turn, Space and C up and down
+(to orbit: hold Space up to 25 km, then W until in orbit; C comes down), Left and Right
+drift, Shift faster, G legs, B ball turret, L lamps, X flight computer off and on, E stands
+up. Fly: WASD, Space or E up, Q or C down (up is away from the planet, speed follows
+altitude), scroll to scale the speed. Left mouse button applies the brush, B switches dig
+and place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab
+cycles the active one, Backspace removes it. Landmarks within sight show as faint marks with
+their name; arriving at one finds it (a named waypoint); L lists the sighted and found ones.
+H toggles the HUD, F3 the debug overlay. , and . slow or speed up time (the slowest step
+pauses), - and = change the exposure, F12 screenshot.";
 
 impl GameArgs {
     /// Sets the option of a flag, with its value from `rest`; `Ok(false)` for one that is not the
@@ -138,6 +147,14 @@ impl GameArgs {
             "--no-hud" => self.no_hud = true,
             "--landmark-list" => self.landmark_list = true,
             "--flight-test" => self.flight_test = true,
+            "--orbit-test" => self.orbit_test = true,
+            "--orbit-stage" => {
+                let stage = rest.next().context("--orbit-stage needs a part")?;
+                self.orbit_stage = match stage.as_str() {
+                    "hand" => Stage::Hand,
+                    _ => anyhow::bail!("--orbit-stage is hand, not {stage}"),
+                };
+            }
             "--flight-shots" => {
                 let dir = rest.next().context("--flight-shots needs a folder")?;
                 self.flight_shots = Some(PathBuf::from(dir));
@@ -156,7 +173,7 @@ impl GameArgs {
 mod tests {
     use super::*;
     use crate::game::VoxelGame;
-    use vx_engine::{EngineArgs, parse_args};
+    use vx_engine::{EngineArgs, Game as _, parse_args};
 
     fn parse(s: &str) -> anyhow::Result<Option<(EngineArgs, GameArgs)>> {
         parse_args::<VoxelGame>(s.split_whitespace().map(String::from))
@@ -179,6 +196,15 @@ mod tests {
             .unwrap();
         assert!(g.no_hud && g.landmark_list && e.walk_test);
         assert_eq!(e.seed, Some(12));
+    }
+
+    #[test]
+    fn the_trip_to_orbit_has_its_stages() {
+        let (_, game) = parse("--orbit-test --orbit-stage hand").unwrap().unwrap();
+        assert!(VoxelGame::scripted(&game) && game.orbit_test && !game.flight_test);
+        assert_eq!(game.orbit_stage, Stage::Hand);
+        assert!(parse("--orbit-stage moon").is_err());
+        assert!(parse("--orbit-stage").is_err());
     }
 
     #[test]

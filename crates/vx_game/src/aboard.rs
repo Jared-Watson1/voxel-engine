@@ -8,7 +8,7 @@ use anyhow::Context as _;
 use glam::DVec3;
 use vx_core::{CancelToken, Priority, WorldPos};
 use vx_engine::ship::model::{Drive, ShipModel, SpotKind};
-use vx_engine::ship::physics::{Controls, FlightMode, ShipId, ShipState};
+use vx_engine::ship::physics::{Controls, FlightMode, Globe, ShipId, ShipState};
 use vx_engine::ship::site::{Bounds, EYE_M, Lens, Search, Site, on_its_legs};
 use vx_engine::ship::{Aim, Ships, level_pose, room};
 use vx_engine::{Ctx, PlayerMode, STAGE_GAME, geometry};
@@ -16,7 +16,7 @@ use winit::keyboard::KeyCode;
 
 use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused, mode_name};
 use crate::ships::instruments::{self, Aux, HeatEase, Held, Readings, mean_thrust};
-use crate::ships::{drive, hauler_path, spot};
+use crate::ships::{drive, hauler_path, path, spot};
 
 /// How far from the start the hauler may stand.
 const REACH_M: f64 = 200.0;
@@ -272,35 +272,21 @@ impl Hauler {
         else {
             return;
         };
-        let up = geometry::radial_up(state.pose.position_m);
         if state.waits_for_ground {
             // Just placed: its height is still that of before.
             return;
         }
-        let seen = Seen {
+        let player = Player {
             aboard: ctx.view.aboard() == Some(id),
             seated: ctx.view.seat().is_some_and(|(ship, _)| ship == id),
-            mode: state.mode,
-            door: ctx.ships.door(id, 0),
-            height_m: state.height_m,
-            speed_m_s: state.velocity_m_s.length(),
-            on_ground: state.hull_on_ground || state.legs.iter().any(|leg| leg.on_ground),
-            afloat: state.afloat > 0.0,
-            legs_in: state.legs.iter().all(|leg| leg.out <= 0.0),
-            thrust: state
-                .thrusters
-                .iter()
-                .fold(0.0, |most, t| t.thrust.max(most)),
-            tilt_rad: state.pose.dir_out(DVec3::Y).angle_between(up),
-            fuel_kg: state.fuel_kg,
-            touchdowns: state.touchdowns,
-            touchdown_m_s: state.touchdown_m_s,
         };
+        let door = ctx.ships.door(id, 0);
+        let seen = see(state, model, ctx.ships.globe(), player, door);
         self.too_steep = state.too_steep;
         let hard_m_s = model.physics.handling.hard_landing_m_s;
         self.controls = self.pilot.update(&ctx.view.input, &seen, hard_m_s, dt_s);
         self.seen = Some(seen);
-        if self.pilot.engines() {
+        if self.pilot.shuts_door(&seen) {
             ctx.ships.set_door(id, 0, false);
         }
         ctx.ships.set_drive(id, drive::TURRET, self.pilot.turret());
@@ -355,15 +341,16 @@ impl Hauler {
         let up = geometry::radial_up(state.pose.position_m);
         let north = geometry::tangent_axes(up).1;
         let height_m = self.seen.map_or(0.0, |s| s.height_m);
+        let round = (ctx.ships.globe())
+            .and_then(|globe| path::round(&globe, centre_m(state), state.velocity_m_s));
         let aux = Aux {
             fuel_capacity_kg: model.physics.tank.capacity_kg,
             turret_out: self.pilot.turret(),
             door_open: ctx.ships.door(id, 0) > 0.0,
             heat: self.heat.value,
             thrust,
-            // The path round the planet comes with the fast law (D94).
-            orbit: None,
-            lowest_point_m: None,
+            orbit: round.and_then(|r| r.orbit),
+            lowest_point_m: round.map(|r| r.lowest_m),
         };
         let readings = Readings::from(
             state,
@@ -412,8 +399,11 @@ impl Hauler {
         };
         let text = match aim.what {
             SpotKind::Door(door) if is_open(ctx.ships, aim.ship, door) => "close the door",
-            SpotKind::Door(_) => match self.door_refused() {
+            SpotKind::Door(door) => match self.door_refused(aim.ship) {
                 Some(why) => return vec![Prompt::words(why)],
+                None if !ctx.ships.door_may_open(aim.ship, door) => {
+                    return vec![Prompt::words("the door stays shut: no ship is docked")];
+                }
                 None => "open the door",
             },
             SpotKind::Seat(_) => "sit down",
@@ -424,16 +414,21 @@ impl Hauler {
         vec![Prompt::key("E", text)]
     }
 
-    fn door_refused(&self) -> Option<&'static str> {
-        door_refused(self.pilot.engines(), &self.seen?)
+    /// The pilot's rules hold for the hauler's door alone.
+    fn door_refused(&self, ship: ShipId) -> Option<&'static str> {
+        let seen = self.seen.filter(|_| self.id == Some(ship))?;
+        door_refused(self.pilot.engines(), &seen)
     }
 
     /// E: uses what the player looks at, or gets up from the seat.
     pub fn use_aimed(&mut self, ctx: &mut Ctx) {
         // Shutting it is always right.
-        let open = self.id.is_some_and(|id| is_open(ctx.ships, id, 0));
-        let door_moves = open || self.door_refused().is_none();
-        let allow = |aim: &Aim| door_moves || !matches!(aim.what, SpotKind::Door(_));
+        let open = self.id.filter(|id| is_open(ctx.ships, *id, 0));
+        let allow = |aim: &Aim| {
+            !matches!(aim.what, SpotKind::Door(_))
+                || open == Some(aim.ship)
+                || self.door_refused(aim.ship).is_none()
+        };
         let aim = ctx.ships.use_aimed(ctx.view, allow);
         if let Some(Aim {
             ship,
@@ -443,6 +438,48 @@ impl Hauler {
         {
             self.switch_lamps(ctx, ship);
         }
+    }
+}
+
+/// Where the player is, as far as the ship cares.
+#[derive(Debug, Clone, Copy)]
+pub struct Player {
+    pub aboard: bool,
+    pub seated: bool,
+}
+
+/// The centre of mass, which the ship's velocity belongs to.
+fn centre_m(state: &ShipState) -> DVec3 {
+    state.pose.point_out(state.centre_of_mass_m)
+}
+
+/// What the pilot's rules see of a ship.
+pub fn see(
+    state: &ShipState,
+    model: &ShipModel,
+    globe: Option<Globe>,
+    player: Player,
+    door: f64,
+) -> Seen {
+    let up = geometry::radial_up(state.pose.position_m);
+    let thrusts = state.thrusters.iter().map(|t| t.thrust);
+    Seen {
+        aboard: player.aboard,
+        seated: player.seated,
+        mode: state.mode,
+        door,
+        height_m: state.height_m,
+        speed_m_s: state.velocity_m_s.length(),
+        on_ground: state.hull_on_ground || state.legs.iter().any(|leg| leg.on_ground),
+        afloat: state.afloat > 0.0,
+        legs_in: state.legs.iter().all(|leg| leg.out <= 0.0),
+        thrust: thrusts.fold(0.0, f64::max),
+        tilt_rad: state.pose.dir_out(DVec3::Y).angle_between(up),
+        fuel_kg: state.fuel_kg,
+        reserve: model.physics.tank.reserve_thrust > 0.0,
+        orbit_here: globe.is_some_and(|globe| path::is_free(&globe, centre_m(state))),
+        touchdowns: state.touchdowns,
+        touchdown_m_s: state.touchdown_m_s,
     }
 }
 
@@ -508,6 +545,34 @@ fn engine_glows(model: &ShipModel, state: &ShipState) -> Vec<(usize, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_haulers_engines_keep_only_its_own_door_shut() {
+        let (own, other) = (ShipId(3), ShipId(4));
+        let mut hauler = Hauler::new(Options::default());
+        hauler.id = Some(own);
+        // High in the air.
+        hauler.seen = Some(Seen {
+            aboard: true,
+            seated: false,
+            mode: FlightMode::Hover,
+            door: 0.0,
+            height_m: 300.0,
+            speed_m_s: 0.0,
+            on_ground: false,
+            afloat: false,
+            legs_in: true,
+            thrust: 0.5,
+            tilt_rad: 0.0,
+            fuel_kg: 100.0,
+            reserve: false,
+            orbit_here: false,
+            touchdowns: 0,
+            touchdown_m_s: 0.0,
+        });
+        assert!(hauler.door_refused(own).is_some());
+        assert_eq!(hauler.door_refused(other), None);
+    }
 
     fn parse(words: &str) -> anyhow::Result<Options> {
         let mut options = Options::default();

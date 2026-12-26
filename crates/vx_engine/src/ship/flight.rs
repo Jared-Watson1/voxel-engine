@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use glam::DVec3;
 use vx_core::Pose;
-use vx_physics::{FlightMode, Physics, ShipId};
+use vx_physics::{FlightMode, Physics, ShipId, Surroundings as _};
 
 use super::aboard::Deck;
 use super::around::{Around, Terrain};
@@ -115,7 +115,9 @@ impl Ships {
         let begin = Instant::now();
         {
             profiling::scope!("ships physics");
-            self.physics.step(dt_s, &Around::new(terrain, &waters));
+            let around = Around::new(terrain, &waters);
+            self.globe = around.globe();
+            self.physics.step(dt_s, &around);
         }
         self.spent.step_ms += ms_since(begin);
         for ship in &mut self.ships {
@@ -161,6 +163,12 @@ impl Ships {
             Some(deck.distance_m(ship.state.pose.point_in(p_m)))
         });
         each.fold(f64::INFINITY, f64::min)
+    }
+
+    /// Signed distance to everything solid of a ship at a point of its own space, wherever it flies:
+    /// between two steps the pose of the picture is not that of the last step.
+    pub fn distance_aboard_m(&self, id: ShipId, p_m: DVec3) -> Option<f64> {
+        Some(self.deck(id)?.distance_m(p_m))
     }
 
     /// The ship that takes in a walker whose feet are at `feet_m`.

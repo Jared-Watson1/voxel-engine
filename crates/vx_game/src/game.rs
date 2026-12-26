@@ -19,7 +19,7 @@ use crate::aboard::Hauler;
 use crate::args::{GameArgs, USAGE};
 use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
 use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
-use crate::script::Script;
+use crate::script::{Script, Trip};
 use crate::waypoints::Waypoints;
 
 /// Exposure change per key press in stops.
@@ -129,7 +129,7 @@ pub struct VoxelGame {
     /// `--landmark-list`: open the list of landmarks of each new world.
     landmark_list_at_start: bool,
     hauler: Hauler,
-    /// `--flight-test`.
+    /// `--flight-test` or `--orbit-test`.
     script: Option<Script>,
 }
 
@@ -150,7 +150,7 @@ impl Game for VoxelGame {
     }
 
     fn scripted(args: &GameArgs) -> bool {
-        args.flight_test
+        args.flight_test || args.orbit_test
     }
 
     fn init(ctx: &mut Ctx, args: GameArgs) -> Self {
@@ -268,10 +268,15 @@ impl Game for VoxelGame {
 
 impl VoxelGame {
     fn new(mut args: GameArgs, brush_radius_voxels: f64) -> Self {
-        if args.flight_test {
+        if args.flight_test || args.orbit_test {
             // The script starts where a player does.
             args.ship.aboard = Some("outside".into());
         }
+        let trip = if args.orbit_test {
+            Some(Trip::Orbit(args.orbit_stage))
+        } else {
+            args.flight_test.then_some(Trip::Valley)
+        };
         Self {
             brush: BrushSettings {
                 op: BrushOp::Dig,
@@ -282,9 +287,7 @@ impl VoxelGame {
             show_hud: !args.no_hud,
             landmark_list_at_start: args.landmark_list,
             hauler: Hauler::new(args.ship),
-            script: args
-                .flight_test
-                .then(|| Script::new(args.flight_shots, args.flight_log)),
+            script: trip.map(|trip| Script::new(trip, args.flight_shots, args.flight_log)),
         }
     }
 

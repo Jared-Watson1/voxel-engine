@@ -42,6 +42,10 @@ pub struct Seen {
     pub thrust: f64,
     pub tilt_rad: f64,
     pub fuel_kg: f64,
+    /// The engines keep a share of their thrust with an empty tank (D97).
+    pub reserve: bool,
+    /// So high that an orbit is possible (D94).
+    pub orbit_here: bool,
     pub touchdowns: u32,
     pub touchdown_m_s: f64,
 }
@@ -94,6 +98,8 @@ pub struct Pilot {
     flown: bool,
     /// The pilot has flown ahead once, and needs no telling.
     knows_ahead: bool,
+    /// The last wish up or down was down.
+    sinks: bool,
     touchdowns: u32,
     note: Option<(String, f64)>,
 }
@@ -110,6 +116,7 @@ impl Default for Pilot {
             turret: 0.0,
             flown: false,
             knows_ahead: false,
+            sinks: false,
             touchdowns: 0,
             note: None,
         }
@@ -124,12 +131,23 @@ fn on_its_side(seen: &Seen) -> bool {
     seen.on_ground && seen.tilt_rad > ON_ITS_SIDE_RAD && seen.speed_m_s < 0.2
 }
 
+/// Held at a dock, with the engines idle (D99): the door is the dock's business then.
+fn docked(seen: &Seen) -> bool {
+    seen.mode == FlightMode::Docked
+}
+
 /// Why the door has to stay shut, if it has to.
 pub fn door_refused(engines: bool, seen: &Seen) -> Option<&'static str> {
-    if seen.afloat {
+    if docked(seen) {
+        None
+    } else if seen.afloat {
         Some("the door stays shut on the water")
-    } else if !seen.on_ground {
-        Some("the door stays shut in the air")
+    } else if !down(seen) {
+        Some(if seen.orbit_here {
+            "the door stays shut in space"
+        } else {
+            "the door stays shut in the air"
+        })
     } else if engines || seen.thrust > THRUST_GONE {
         Some("the door stays shut while the engines run")
     } else {
@@ -145,12 +163,20 @@ impl Pilot {
                 self.engines = false;
                 return Some(Some(Wish::Right));
             }
-            KeyCode::KeyR if !self.engines && seen.fuel_kg <= 0.0 => self.say("the tank is empty"),
+            KeyCode::KeyR if !self.engines && seen.fuel_kg <= 0.0 && !seen.reserve => {
+                self.say("the tank is empty");
+            }
             KeyCode::KeyR if !self.engines => {
+                if seen.fuel_kg <= 0.0 {
+                    self.say("the tank is empty: the engines run on their reserve");
+                }
                 self.engines = true;
                 self.flown = false;
+                self.sinks = false;
                 self.gear_by_hand = false;
             }
+            // Without them the ship would fall as soon as its dock lets go.
+            KeyCode::KeyR if docked(seen) => self.say("the engines idle while docked"),
             KeyCode::KeyR if down(seen) => self.engines = false,
             KeyCode::KeyR => self.say("land before the engines stop"),
             KeyCode::KeyG if self.gear_down && seen.on_ground => {
@@ -233,7 +259,7 @@ impl Pilot {
         self.turret = (self.turret + if out { way } else { -way }).clamp(0.0, 1.0);
 
         let mut controls = Controls {
-            engines: self.engines && seen.door <= 0.0,
+            engines: self.engines && (seen.door <= 0.0 || docked(seen)),
             computer: self.computer,
             gear_down: self.gear_down,
             ..Controls::default()
@@ -243,6 +269,9 @@ impl Pilot {
             controls.up = axes.up;
             controls.turn = axes.starboard;
             controls.boost = keys.boost;
+            if axes.up != 0.0 {
+                self.sinks = axes.up < 0.0;
+            }
             let (ahead, side) = (axes.ahead, axes.drift);
             if self.computer {
                 controls.ahead = ahead;
@@ -257,6 +286,11 @@ impl Pilot {
         controls
     }
 
+    /// The door is to shut and stay so.
+    pub fn shuts_door(&self, seen: &Seen) -> bool {
+        self.engines && !docked(seen)
+    }
+
     /// What the seat tells the pilot, the next step first.
     pub fn prompts(&self, seen: &Seen, too_steep: bool) -> Vec<Prompt> {
         let mut lines = Vec::new();
@@ -265,7 +299,14 @@ impl Pilot {
         }
         let stop = Prompt::key("R", "stop the engines");
         let lift = Prompt::key("Space", "hold to lift off");
-        if on_its_side(seen) {
+        // A note may be about the tank itself.
+        let tells_dry = seen.fuel_kg <= 0.0 && self.note.is_none();
+        if docked(seen) {
+            if seen.door > 0.0 {
+                lines.push(Prompt::words("docked: the way over is open"));
+            }
+            lines.push(Prompt::key("E", "stand up"));
+        } else if on_its_side(seen) {
             lines.push(Prompt::key("R", "set the ship upright"));
         } else if !self.engines {
             lines.push(Prompt::key("R", "start the engines"));
@@ -273,10 +314,15 @@ impl Pilot {
         } else if seen.door > 0.0 {
             lines.push(Prompt::words("the door shuts"));
         } else if down(seen) && seen.fuel_kg <= 0.0 {
-            lines.push(Prompt::words(
-                "the tank is empty: it fills once the engines stop",
-            ));
+            if tells_dry {
+                lines.push(Prompt::words(
+                    "the tank is empty: it fills once the engines stop",
+                ));
+            }
             lines.push(stop);
+            if seen.reserve {
+                lines.push(lift);
+            }
         } else if down(seen) {
             let next = if self.flown {
                 [stop, lift]
@@ -291,15 +337,37 @@ impl Pilot {
         } else if !self.computer {
             lines.push(Prompt::key("X", "flight computer on"));
         } else {
-            if !self.knows_ahead {
-                lines.push(Prompt::key("W", "fly ahead"));
-                lines.push(Prompt::key("A D", "turn"));
+            if tells_dry {
+                lines.push(Prompt::words("the tank is empty: land to fill it"));
             }
-            if seen.mode == FlightMode::Hover && self.knows_ahead {
-                lines.push(Prompt::key("C", "hold to land"));
-            }
+            lines.extend(self.in_the_air(seen));
         }
         lines
+    }
+
+    /// The way up to an orbit and down again, under the hands of the computer.
+    fn in_the_air(&self, seen: &Seen) -> Vec<Prompt> {
+        let climb = Prompt::key("Space", "hold to climb to orbit");
+        let land = Prompt::key("C", "hold to land");
+        let go_down = Prompt::key("C", "hold to go down");
+        match seen.mode {
+            FlightMode::Orbit => vec![
+                Prompt::words("in orbit: the ship needs no hand now"),
+                Prompt::key("E", "stand up and walk about"),
+                go_down,
+            ],
+            FlightMode::Fast if self.sinks => vec![go_down, Prompt::key("S", "brake")],
+            FlightMode::Fast if seen.orbit_here => {
+                vec![Prompt::key("W", "hold until in orbit"), go_down]
+            }
+            FlightMode::Fast => vec![climb, go_down],
+            _ if self.sinks => vec![land, climb],
+            _ if !self.knows_ahead => {
+                vec![Prompt::key("W", "fly ahead"), Prompt::key("A D", "turn")]
+            }
+            FlightMode::Hover => vec![land, climb],
+            _ => vec![climb, land],
+        }
     }
 }
 
@@ -335,6 +403,8 @@ mod tests {
             thrust: 0.0,
             tilt_rad: 0.0,
             fuel_kg: 100.0,
+            reserve: false,
+            orbit_here: false,
             touchdowns: 0,
             touchdown_m_s: 0.0,
         }
@@ -547,6 +617,145 @@ mod tests {
         step(&mut pilot, &parked());
         assert_eq!(first(&pilot, &parked()).0, Some("R"));
         assert_eq!(first(&pilot, &parked()).1, "stop the engines");
+    }
+
+    fn texts(pilot: &Pilot, seen: &Seen) -> Vec<(Option<&'static str>, String)> {
+        let prompts = pilot.prompts(seen, false).into_iter();
+        prompts.map(|p| (p.key, p.text)).collect()
+    }
+
+    #[test]
+    fn the_prompts_lead_to_an_orbit_and_down_again() {
+        let mut pilot = flying();
+        let key = |pilot: &mut Pilot, keys: MoveInput, seen: &Seen| {
+            pilot.update(&keys, seen, 4.0, 0.1);
+            texts(pilot, seen)
+        };
+        let up = MoveInput {
+            up: true,
+            ..MoveInput::default()
+        };
+        let ahead = MoveInput {
+            forward: true,
+            ..MoveInput::default()
+        };
+        let sinks = MoveInput {
+            down: true,
+            ..MoveInput::default()
+        };
+        let mode = |mode, height_m, orbit_here| Seen {
+            mode,
+            orbit_here,
+            ..at(height_m)
+        };
+        let cruise = mode(FlightMode::Cruise, 500.0, false);
+        let fast = mode(FlightMode::Fast, 9.0e3, false);
+        let high = mode(FlightMode::Fast, 3.0e4, true);
+        let orbit = mode(FlightMode::Orbit, 3.0e4, true);
+        assert_eq!(key(&mut pilot, up, &fast)[0].0, Some("Space"));
+        assert_eq!(key(&mut pilot, ahead, &cruise)[0].0, Some("Space"));
+        assert_eq!(key(&mut pilot, up, &high)[0].0, Some("W"));
+        let round = key(&mut pilot, ahead, &orbit);
+        assert!(round[0].1.contains("in orbit") && round[1].0 == Some("E"));
+        assert_eq!(round[2].0, Some("C"));
+        for (seen, keys) in [
+            (high, vec![Some("C"), Some("S")]),
+            (fast, vec![Some("C"), Some("S")]),
+            (cruise, vec![Some("C"), Some("Space")]),
+            (at(100.0), vec![Some("C"), Some("Space")]),
+        ] {
+            let told = key(&mut pilot, sinks, &seen);
+            assert_eq!(told.iter().map(|t| t.0).collect::<Vec<_>>(), keys);
+        }
+        assert_eq!(key(&mut pilot, up, &fast)[0].0, Some("Space"));
+    }
+
+    #[test]
+    fn a_pilot_who_never_flew_ahead_is_told_how_to_land() {
+        let mut pilot = flying();
+        step(&mut pilot, &at(100.0));
+        assert_eq!(first(&pilot, &at(100.0)).0, Some("W"));
+        let sinks = MoveInput {
+            down: true,
+            ..MoveInput::default()
+        };
+        pilot.update(&sinks, &at(100.0), 4.0, 0.1);
+        step(&mut pilot, &at(90.0));
+        let keys: Vec<_> = texts(&pilot, &at(90.0)).iter().map(|t| t.0).collect();
+        assert_eq!(keys, [Some("C"), Some("Space")]);
+    }
+
+    #[test]
+    fn a_docked_ship_leaves_its_door_open_and_its_engines_idle() {
+        let docked = Seen {
+            mode: FlightMode::Docked,
+            on_ground: false,
+            orbit_here: true,
+            door: 1.0,
+            ..parked()
+        };
+        let told = [
+            (None, "docked: the way over is open".into()),
+            (Some("E"), "stand up".into()),
+        ];
+        let mut pilot = flying();
+        assert_eq!(texts(&pilot, &docked), told);
+        assert_eq!(door_refused(pilot.engines(), &docked), None);
+        assert!(!pilot.shuts_door(&docked) && pilot.shuts_door(&at(100.0)));
+        // The key does not leave the ship without engines when it is let go.
+        pilot.press(KeyCode::KeyR, &docked);
+        assert!(step(&mut pilot, &docked).engines);
+        assert_eq!(texts(&pilot, &docked)[1..], told);
+        // One that was caught with its engines off may start them.
+        let mut still = Pilot::default();
+        assert_eq!(texts(&still, &docked), told);
+        still.press(KeyCode::KeyR, &docked);
+        assert!(still.engines() && door_refused(true, &docked).is_none());
+        // On its way in or out, or with the door shut by hand.
+        let shut = Seen {
+            door: 0.0,
+            ..docked
+        };
+        assert_eq!(texts(&still, &shut), told[1..]);
+    }
+
+    #[test]
+    fn the_door_says_whether_there_is_air_outside() {
+        let space = Seen {
+            orbit_here: true,
+            ..at(3.0e4)
+        };
+        assert!(door_refused(false, &space).unwrap().contains("space"));
+        assert!(door_refused(false, &at(300.0)).unwrap().contains("air"));
+    }
+
+    #[test]
+    fn an_empty_tank_with_a_reserve_still_starts_the_engines() {
+        let dry = Seen {
+            fuel_kg: 0.0,
+            reserve: true,
+            ..parked()
+        };
+        let mut pilot = Pilot::default();
+        pilot.press(KeyCode::KeyR, &dry);
+        assert!(step(&mut pilot, &dry).engines);
+        assert!(first(&pilot, &dry).1.contains("reserve"));
+        let keys: Vec<_> = texts(&pilot, &dry).iter().map(|t| t.0).collect();
+        assert_eq!(keys, [None, Some("R"), Some("Space")]);
+        let flies = Seen {
+            fuel_kg: 0.0,
+            ..at(300.0)
+        };
+        let is_told = |pilot: &Pilot| {
+            let mut told = texts(pilot, &flies).into_iter();
+            told.any(|t| t.1.contains("land to fill"))
+        };
+        assert!(!is_told(&pilot));
+        for _ in 0..60 {
+            step(&mut pilot, &flies);
+        }
+        assert!(is_told(&pilot));
+        assert!(first(&pilot, &dry).1.contains("fills once"));
     }
 
     #[test]

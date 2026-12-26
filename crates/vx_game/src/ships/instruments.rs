@@ -56,8 +56,8 @@ pub struct Aux {
     /// Mean share of the thrust of the main engines.
     pub thrust: f64,
     pub orbit: Option<OrbitReading>,
-    /// The lowest point of the path of a ship in free fall, over the ground; negative where the
-    /// path meets it.
+    /// The lowest point of the path that a ship above the air would fall along, over the planet's
+    /// radius; negative where the path meets it.
     pub lowest_point_m: Option<f64>,
 }
 
@@ -97,6 +97,7 @@ impl From<&Progress> for CourseReading {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrbitReading {
+    /// Over the planet's radius, in the mean of the way round.
     pub height_m: f64,
     pub period_s: f64,
 }
