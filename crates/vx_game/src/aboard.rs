@@ -90,6 +90,8 @@ pub struct Hauler {
     heading_for: Option<Destination>,
     /// The last course that ended, and how.
     ended: Option<(Destination, CourseOver)>,
+    /// The pilot has sent the ship out of its dock by hand.
+    leaves_by_hand: bool,
     /// What the ship got last.
     controls: Controls,
     seen: Option<Seen>,
@@ -117,6 +119,7 @@ impl Hauler {
             pilot: Pilot::default(),
             heading_for: None,
             ended: None,
+            leaves_by_hand: false,
             controls: Controls::default(),
             seen: None,
             too_steep: false,
@@ -229,7 +232,7 @@ impl Hauler {
             && ctx.ships.ready(id)
         {
             // After the hauler, which the player waits for.
-            self.main_ship.update(ctx, id, site.pose.position_m);
+            self.main_ship.update(ctx, id, SEAT, site.pose.position_m);
             if self.to_look && self.is_at_start(ctx, id) {
                 self.to_look = false;
                 self.look(ctx, id, &site);
@@ -369,8 +372,10 @@ impl Hauler {
         let mut seen = see(state, model, ctx.ships.globe(), player, door);
         self.follow_course(ctx, id, player);
         seen.on_course = ctx.ships.course(id).is_some();
+        seen.docking = ctx.ships.docking(id);
         let now = ctx.ships.controls(id).copied().unwrap_or_default();
         self.controls = (self.pilot).update(&ctx.view.input, &seen, &now, hard_m_s, dt_s);
+        self.leave_by_hand(ctx, id, player);
         self.seen = Some(seen);
         if self.pilot.shuts_door(&seen) {
             ctx.ships.set_door(id, 0, false);
@@ -378,6 +383,38 @@ impl Hauler {
         ctx.ships.set_drive(id, drive::TURRET, self.pilot.turret());
         if let Some(controls) = ctx.ships.controls_mut(id) {
             *controls = self.controls;
+        }
+    }
+
+    /// Sends the ship out of its dock once the pilot asks, and tells why it stays after all.
+    fn leave_by_hand(&mut self, ctx: &mut Ctx, id: ShipId, player: Player) {
+        if self.pilot.leaves_dock() {
+            self.leaves_by_hand = match ctx.ships.undock(id) {
+                Ok(()) => true,
+                Err(_) => {
+                    self.pilot.say(courses::IN_THE_WAY);
+                    false
+                }
+            };
+            return;
+        }
+        if !self.leaves_by_hand || ctx.ships.course(id).is_some() {
+            self.leaves_by_hand = false;
+            return;
+        }
+        match ctx.ships.docking(id) {
+            Some(Docking::Closing) if !player.aboard => {
+                ctx.ships.stay_docked(id);
+                self.pilot.say(courses::NOBODY_ABOARD);
+                self.leaves_by_hand = false;
+            }
+            Some(Docking::Closing) => {}
+            // Somebody stepped in before the doors were shut.
+            Some(Docking::Docked) => {
+                self.pilot.say(courses::IN_THE_WAY);
+                self.leaves_by_hand = false;
+            }
+            _ => self.leaves_by_hand = false,
         }
     }
 
@@ -394,7 +431,7 @@ impl Hauler {
         let over = ctx.ships.course_over(id).unwrap_or(CourseOver::TakenBack);
         tracing::info!("the course to {} is over: {over:?}", to.name());
         self.pilot.say(&if is_left {
-            "the ship stays: nobody is aboard".into()
+            courses::NOBODY_ABOARD.into()
         } else {
             courses::ending(to, over)
         });
@@ -650,6 +687,8 @@ pub fn see(
         aboard: player.aboard,
         seated: player.seated,
         mode: state.mode,
+        // Known to the ships alone.
+        docking: None,
         door,
         height_m: state.height_m,
         speed_m_s: state.velocity_m_s.length(),
@@ -742,6 +781,7 @@ mod tests {
             aboard: true,
             seated: false,
             mode: FlightMode::Hover,
+            docking: None,
             door: 0.0,
             height_m: 300.0,
             speed_m_s: 0.0,

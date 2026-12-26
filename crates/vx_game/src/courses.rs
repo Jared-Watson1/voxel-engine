@@ -12,6 +12,9 @@ use crate::ships::instruments::{CourseReading, Left, time, way};
 
 /// Height of the orbit over the planet's radius, well above the air.
 pub const ORBIT_M: f64 = 40_000.0;
+/// Why a ship stays at its dock or on the ground.
+pub const IN_THE_WAY: &str = "the ship stays: somebody is in the door";
+pub const NOBODY_ABOARD: &str = "the ship stays: nobody is aboard";
 /// A ship on the ground this near its place is there.
 const THERE_M: f64 = 50.0;
 
@@ -116,7 +119,8 @@ pub fn press(to: Destination, running: Option<Destination>, places: &Places, see
     }
     match to.course(places) {
         // By hand the ship may be in another orbit than that of the course.
-        Ok(_) if to != Destination::Orbit && to.is_there(places, seen) => {
+        // On a course it is about to leave its place.
+        Ok(_) if running.is_none() && to != Destination::Orbit && to.is_there(places, seen) => {
             Press::Refused(format!("the ship is at {} already", to.name()))
         }
         Ok(course) => Press::Go(course),
@@ -146,7 +150,7 @@ pub fn ending(to: Destination, over: CourseOver) -> String {
             format!("no landing at {}: the ship hovers over it", to.name())
         }
         (CourseOver::NoProgress, _) => "gave up: no progress, the ship holds".into(),
-        (CourseOver::SomeoneInTheWay, _) => "the ship stays: somebody is in the door".into(),
+        (CourseOver::SomeoneInTheWay, _) => IN_THE_WAY.into(),
         (CourseOver::Refused(why), _) => refusal(to, why),
     }
 }
@@ -303,6 +307,10 @@ mod tests {
             ..high
         };
         assert!(!told(&places, &docked).contains('2'));
+        let stays = |running| press(Destination::MainShip, running, &places, &docked);
+        assert!(matches!(stays(None), Press::Refused(why) if why.contains("already")));
+        // While another course shuts the doors or pushes off.
+        assert_eq!(stays(Some(Destination::Valley)), Press::Go(berth()));
     }
 
     #[test]

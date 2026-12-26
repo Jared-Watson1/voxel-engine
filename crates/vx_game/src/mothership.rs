@@ -71,13 +71,17 @@ pub struct MainShip {
 
 impl MainShip {
     /// Keeps the ship at its place, also over a planet that has been changed, and opens both doors
-    /// once the hauler is held. `valley_m` is where the hauler stood first.
-    pub fn update(&mut self, ctx: &mut Ctx, hauler: ShipId, valley_m: DVec3) {
+    /// once the hauler is held. `valley_m` is where the hauler stood first, `seat` its pilot's.
+    pub fn update(&mut self, ctx: &mut Ctx, hauler: ShipId, seat: usize, valley_m: DVec3) {
         let Some(globe) = ctx.ships.globe() else {
             return;
         };
         let berth = berth(&globe, valley_m);
         if berth != self.berth || !self.is_known {
+            if berth.is_none() && self.id.is_some() && ctx.view.aboard() == self.id {
+                // Nobody is left in space when the ship is taken away.
+                ctx.view.sit(ctx.ships, hauler, seat);
+            }
             self.move_to(ctx, berth, globe.radius_m);
         }
         self.is_known = true;
@@ -116,7 +120,9 @@ impl MainShip {
 
     /// Whether there is one on this planet, `None` before that is known.
     pub fn is_here(&self, ships: &Ships) -> Option<bool> {
-        let id = self.id.filter(|id| ships.error(*id).is_none());
+        // One whose files could not be built again is there as it was.
+        let is_there = |id: &ShipId| ships.error(*id).is_none() || ships.ready(*id);
+        let id = self.id.filter(is_there);
         self.is_known.then_some(id.is_some())
     }
 

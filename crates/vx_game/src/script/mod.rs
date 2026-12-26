@@ -365,7 +365,10 @@ impl Script {
         if in_orbit_at(&self.steps, self.now) && seen.mode != FlightMode::Orbit {
             self.results.orbit_misses += 1;
         }
-        let indoors = matches!(step, Step::Room(_) | Step::Near(_) | Step::Still(_));
+        let indoors = matches!(
+            step,
+            Step::Room(_) | Step::Near(_) | Step::Still(_) | Step::Over(_)
+        );
         if indoors && ctx.view.aboard().is_some() && !ctx.view.player.grounded {
             self.results.floor_misses += 1;
         }
@@ -454,13 +457,22 @@ impl Script {
                 }
                 Ok(true)
             }
-            Step::Press(key) => match hauler.press(ctx, key) {
-                true if Destination::of(key).is_some_and(|to| hauler.heading_for() != Some(to)) => {
-                    Err(format!("no course: {}", hauler.note().unwrap_or("")))
+            Step::Press(key) => {
+                if key == KeyCode::Digit3 && seen.mode == FlightMode::Docked {
+                    let model = ctx.ships.model(ship).ok_or("the ship is not ready")?;
+                    let short_kg = model.physics.tank.capacity_kg - seen.fuel_kg;
+                    self.results.short_kg = Some(short_kg);
                 }
-                true => Ok(true),
-                false => Err("the key does nothing".into()),
-            },
+                match hauler.press(ctx, key) {
+                    true if Destination::of(key)
+                        .is_some_and(|to| hauler.heading_for() != Some(to)) =>
+                    {
+                        Err(format!("no course: {}", hauler.note().unwrap_or("")))
+                    }
+                    true => Ok(true),
+                    false => Err("the key does nothing".into()),
+                }
+            }
             Step::Close(near_m) => {
                 if hauler.heading_for() != Some(Destination::MainShip) {
                     return Err("the ship is not on its way to the main ship".into());
@@ -474,7 +486,7 @@ impl Script {
                 let main = hauler.main_ship().ok_or("no main ship")?;
                 let there = walk_to(ctx, main, to, NEAR_THE_HATCH_M);
                 if there {
-                    self.results.crossed_to(ctx.view.aboard() == Some(main));
+                    self.results.at_the_hatch(ctx.view.aboard(), ship, main);
                 }
                 Ok(there)
             }

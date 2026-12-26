@@ -106,6 +106,9 @@ impl Surroundings for Planet {
     }
 }
 
+/// Stands for the main ship, which has no body here.
+const MAIN_SHIP: ShipId = ShipId(99);
+
 struct Rig {
     planet: Planet,
     physics: Physics,
@@ -375,6 +378,10 @@ impl Rig {
                 }
                 Step::Press(key) if let Some(to) = Destination::of(*key) => {
                     assert!(self.seated);
+                    if seen.mode == FlightMode::Docked {
+                        let capacity_kg = self.model.physics.tank.capacity_kg;
+                        self.results.short_kg = Some(capacity_kg - seen.fuel_kg);
+                    }
                     self.choose(to);
                     true
                 }
@@ -416,7 +423,12 @@ impl Rig {
                 }
                 Step::Over(to) if spent_s >= WALK_S => {
                     assert_eq!(seen.mode, FlightMode::Docked);
-                    self.results.crossed_to(to.x < 72.5 / 8.0);
+                    let aboard = if to.x < 72.5 / 8.0 {
+                        MAIN_SHIP
+                    } else {
+                        self.id
+                    };
+                    self.results.at_the_hatch(Some(aboard), self.id, MAIN_SHIP);
                     true
                 }
                 Step::Shot(_) => true,
@@ -734,14 +746,20 @@ fn the_whole_trip_fails_on_each_of_its_goals() {
         run(Destination::Valley, 400.0, 0.9),
     ];
     r.in_orbit_after(170.0);
-    r.crossed_to(false);
-    assert!(!r.came_back);
-    r.crossed_to(true);
-    r.crossed_to(false);
-    r.filled_kg = 900.0;
+    let hauler = ShipId(1);
+    for (aboard, came_back) in [
+        (Some(hauler), false),
+        (Some(MAIN_SHIP), false),
+        (None, false),
+        (Some(hauler), true),
+    ] {
+        r.at_the_hatch(aboard, hauler, MAIN_SHIP);
+        assert_eq!(r.came_back, came_back, "{aboard:?}");
+    }
+    r.short_kg = Some(0.9);
     let good = r.clone();
     assert_eq!(script.missed(), None);
-    let misses: [(Spoil, &str); 9] = [
+    let misses: [(Spoil, &str); 10] = [
         (|r| r.in_orbit_after(171.0), "171 s to orbit"),
         (|r| r.courses[1].seconds = 331.0, "331 s to the main ship"),
         (
@@ -753,7 +771,8 @@ fn the_whole_trip_fails_on_each_of_its_goals() {
         (|r| r.landed_off_m = 11.0, "landed 11 m off"),
         (|r| r.crossed = false, "never in the main ship"),
         (|r| r.came_back = false, "never back from the main ship"),
-        (|r| r.filled_kg = 0.0, "no fuel from the main ship"),
+        (|r| r.short_kg = Some(40.0), "40 kg short of a full tank"),
+        (|r| r.short_kg = None, "never sent home from the dock"),
     ];
     for (spoil, told) in misses {
         script.results = good.clone();

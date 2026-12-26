@@ -70,6 +70,7 @@ fn walk(t: &mut Trial, x: f64, z: f64) {
         let feet = t.feet();
         let height = feet.y - BODY_RADIUS_M;
         assert!(height.abs() < FLAT_M, "{height} m at {}", feet / VOXEL_M);
+        assert!(t.view.player.grounded, "no floor at {}", feet / VOXEL_M);
     }
     panic!("stuck at {} on the way to {to}", t.feet() / VOXEL_M);
 }
@@ -388,4 +389,21 @@ fn the_hauler_comes_by_a_course_is_filled_and_goes_home() {
     rig.ships.place(id, pose);
     rig.until("held", |r| r.ships.docking(id) == Some(Docking::Docked));
     assert_eq!((rig.state().pose, rig.view.aboard()), (pose, None));
+
+    // An undocking that is called off, then one by hand: with the engines on it comes to rest.
+    rig.ships.undock(id).unwrap();
+    assert_eq!(rig.ships.docking(id), Some(Docking::Closing));
+    rig.ships.stay_docked(id);
+    rig.steps(200);
+    assert_eq!(rig.ships.docking(id), Some(Docking::Docked));
+    rig.ships.controls_mut(id).unwrap().engines = true;
+    rig.ships.undock(id).unwrap();
+    rig.until("out", |r| r.ships.docking(id).is_none());
+    rig.steps(120 * 10);
+    let (off_m, m_s) = (
+        rig.state().pose.position_m.distance(pose.position_m),
+        rig.state().velocity_m_s.length(),
+    );
+    println!("{off_m:.2} m out, {m_s:.4} m/s");
+    assert!((10.0..15.0).contains(&off_m) && m_s < 0.05);
 }

@@ -19,14 +19,16 @@ const LOG_EVERY_S: f64 = 0.1;
 const ARRIVES_M_S: f64 = 1.0;
 const HEIGHT_SHARE: f64 = 0.1;
 /// What the whole trip has to keep to, in seconds: from lift off into orbit, on to the main ship
-/// and back to the valley. The brief had 120 s to orbit, which the climb through the air alone
-/// takes (D97).
+/// and back to the valley. To orbit the climb out of the air takes most of it: there the
+/// ship may not go fast, however strong its engines are.
 const TO_ORBIT_S: f64 = 170.0;
 const COURSES_S: [(Destination, f64); 2] =
     [(Destination::MainShip, 330.0), (Destination::Valley, 400.0)];
 /// The most speed at which the dock may catch the ship: 0.2 m/s in the hundredths that the line
 /// shows. The dock measures at its own centre, here it is the centre of mass.
 const DOCKS_M_S: f64 = 0.205;
+/// How much the tank may lack when the ship leaves the main ship.
+const FULL_WITHIN_KG: f64 = 1.0;
 /// Below this speed a ship rests.
 pub const RESTS_M_S: f64 = 0.02;
 
@@ -86,6 +88,8 @@ pub struct Results {
     pub came_back: bool,
     /// Taken on at the dock.
     pub filled_kg: f64,
+    /// What the tank lacked when the ship was sent home from the dock.
+    pub short_kg: Option<f64>,
     /// Speed of the ship when it was last free, and its fuel in the last step at a dock.
     free_m_s: f64,
     docked_fuel_kg: Option<f64>,
@@ -138,10 +142,10 @@ impl Results {
         }
     }
 
-    /// The walker is at a point about the hatch, in the main ship or in the hauler.
-    pub fn crossed_to(&mut self, is_main_ship: bool) {
-        self.came_back = self.crossed && !is_main_ship;
-        self.crossed |= is_main_ship;
+    /// The walker is at a point about the hatch, `aboard` of one of the two ships or of none.
+    pub fn at_the_hatch(&mut self, aboard: Option<ShipId>, hauler: ShipId, main_ship: ShipId) {
+        self.came_back = self.crossed && aboard == Some(hauler);
+        self.crossed |= aboard == Some(main_ship);
     }
 
     /// Looks once a frame at where the ship flies by itself, and at how the last course `ended`.
@@ -263,11 +267,16 @@ impl Results {
         for (is_done, what) in [
             (self.crossed, "never in the main ship"),
             (self.came_back, "never back from the main ship"),
-            (self.filled_kg > 0.0, "no fuel from the main ship"),
         ] {
             if !is_done {
                 missed.push(what.into());
             }
+        }
+        // The stay at the dock is several times as long as the tank takes to fill.
+        match self.short_kg {
+            Some(kg) if kg <= FULL_WITHIN_KG => {}
+            Some(kg) => missed.push(format!("{kg:.0} kg short of a full tank")),
+            None => missed.push("never sent home from the dock".into()),
         }
         missed
     }
@@ -380,7 +389,8 @@ impl Results {
         }
         line.push("crossed", u8::from(self.crossed))
             .push("came_back", u8::from(self.came_back))
-            .push("filled_kg", fixed(self.filled_kg, 0));
+            .push("filled_kg", fixed(self.filled_kg, 0))
+            .push("short_kg", fixed(self.short_kg.unwrap_or(-1.0), 1));
         line
     }
 }
