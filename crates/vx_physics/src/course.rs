@@ -11,8 +11,20 @@ pub enum Course {
     /// A pose that stands still in the frame the ships move in. The ship lines up at `pose` moved
     /// by `from_m`, then closes in and stops.
     Meet { pose: Pose, from_m: DVec3 },
-    /// Down to a place on the ground, with the bow along `ahead`.
+    /// Down to a place on the ground, with the ship's origin over it and the bow along `ahead`.
     Land { at_m: DVec3, ahead: DVec3 },
+}
+
+impl Course {
+    pub(crate) fn is_finite(&self) -> bool {
+        match self {
+            Self::Orbit { height_m } => height_m.is_finite(),
+            Self::Meet { pose, from_m } => {
+                pose.position_m.is_finite() && pose.orientation.is_finite() && from_m.is_finite()
+            }
+            Self::Land { at_m, ahead } => at_m.is_finite() && ahead.is_finite(),
+        }
+    }
 }
 
 /// What a course does now, in the order of a whole flight.
