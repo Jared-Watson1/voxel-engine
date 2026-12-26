@@ -9,6 +9,7 @@ use rapier3d_f64::math;
 use rapier3d_f64::pipeline::PhysicsWorld;
 use vx_core::Pose;
 
+use crate::allocate::Balance;
 use crate::computer::{Answer, Computer, LEGS_IN_M_S};
 use crate::forces::{self, Load, Moment, ThrusterTarget, Weight};
 use crate::ground::{Bounds, Ground, Patches, from_lib, pose_to_lib, rotation_from_lib, to_lib};
@@ -47,8 +48,10 @@ struct Ship {
     /// Reach of hull, legs and floats from the ship's origin.
     reach_m: f64,
     weight: Weight,
-    /// Share of its thrust that each thruster still gives.
+    /// Share of its thrust that each thruster still gives, and what of that the tank allows.
     limits: Vec<f64>,
+    fuelled: Vec<f64>,
+    balance: Balance,
     targets: Vec<ThrusterTarget>,
     computer: Computer,
     anchors: Vec<Anchor>,
@@ -170,6 +173,8 @@ impl Physics {
             reach_m,
             weight,
             limits: vec![1.0; desc.thrusters.len()],
+            fuelled: vec![1.0; desc.thrusters.len()],
+            balance: Balance::default(),
             targets: vec![ThrusterTarget::default(); desc.thrusters.len()],
             computer: Computer::default(),
             anchors: vec![None; desc.legs.len()],
@@ -573,6 +578,14 @@ impl Ship {
         } else {
             DVec3::ZERO
         };
+        // The turning of the planet acts on the speed in the middle of the step. Taken at its
+        // start it would feed an orbit energy.
+        let gravity = if around.globe().is_some() {
+            let middle = around.gravity_m_s2(centre, now.velocity_m_s + gravity * (0.5 * dt_s));
+            if middle.is_finite() { middle } else { gravity }
+        } else {
+            gravity
+        };
         let mut load = Load::default();
         for (thruster, state) in self.desc.thrusters.iter().zip(&self.state.thrusters) {
             if state.thrust > 0.0 {
@@ -629,15 +642,29 @@ impl Ship {
         around: &dyn Surroundings,
         dt_s: f64,
     ) {
-        let senses = Senses {
+        // An empty tank leaves the main thrusters a share (D97).
+        let has_fuel = self.state.fuel_kg > 0.0;
+        for (i, thruster) in self.desc.thrusters.iter().enumerate() {
+            self.fuelled[i] = if thruster.main && !has_fuel {
+                self.limits[i] * self.desc.tank.reserve_thrust.clamp(0.0, 1.0)
+            } else {
+                self.limits[i]
+            };
+        }
+        let mut senses = Senses {
             desc: &self.desc,
             state: &self.state,
             weight: &self.weight,
-            limits: &self.limits,
+            limits: &self.fuelled,
+            balanced_n: self.balance.thrust_n,
             ground,
             around,
             dt_s,
         };
+        if self.desc.handling.fast.is_some() && !self.balance.holds(&senses) {
+            self.balance = Balance::new(&senses);
+            senses.balanced_n = self.balance.thrust_n;
+        }
         let (mode, flown_by_m) = if self.controls.engines {
             (self.computer).steer(&self.controls, &senses, &mut self.targets)
         } else {
@@ -649,15 +676,14 @@ impl Ship {
         self.state.mode = mode;
         self.state.height_m = height_m;
         self.state.too_steep = self.computer.too_steep();
-        let has_fuel = self.state.fuel_kg > 0.0;
         let mut main_n = 0.0;
         for (i, thruster) in self.desc.thrusters.iter().enumerate() {
             let state = &mut self.state.thrusters[i];
             let mut target = self.targets[i];
-            target.thrust = target.thrust.min(self.limits[i]);
+            target.thrust = target.thrust.min(self.fuelled[i]);
             forces::follow(thruster, state, target, dt_s);
             if thruster.main && !has_fuel {
-                state.thrust = 0.0;
+                state.thrust = state.thrust.min(self.fuelled[i]);
             }
             if thruster.main {
                 main_n += thruster.max_n * state.thrust;
@@ -736,7 +762,8 @@ impl Ship {
             ship_rad_s2: (self.state.spin_rad_s - before.spin_rad_s) / dt_s,
         };
         let contact = self.stands() || self.state.afloat > 0.0;
-        self.computer.learn(&answer, contact, dt_s);
+        let is_fast = self.desc.handling.fast.is_some();
+        self.computer.learn(&answer, contact, is_fast, dt_s);
         let on_hull = self
             .state
             .hull_on_ground
@@ -780,5 +807,45 @@ impl Ship {
             self.state.spin_rad_s = DVec3::ZERO;
             self.state.felt_m_s2 = self.state.pose.dir_in(-gravity_m_s2);
         }
+    }
+}
+
+/// What the tests of the fast law look at.
+#[cfg(test)]
+pub(crate) struct Inside {
+    /// Speed along the flight, acceleration down, and the greatest sink.
+    pub limits: crate::fast::Limits,
+    pub sink_m_s: f64,
+    /// Push of the air and the greatest thrust, per kilogram.
+    pub air_m_s2: f64,
+    pub thrust_m_s2: f64,
+    pub off_rad: DVec3,
+}
+
+#[cfg(test)]
+impl Physics {
+    pub(crate) fn inside(&self, id: ShipId, around: &dyn Surroundings) -> Option<Inside> {
+        let ship = self.ships.get(&id)?;
+        let senses = Senses {
+            desc: &ship.desc,
+            state: &ship.state,
+            weight: &ship.weight,
+            limits: &ship.fuelled,
+            balanced_n: ship.balance.thrust_n,
+            ground: &self.ground,
+            around,
+            dt_s: 1.0 / 120.0,
+        };
+        let (up, _) = senses.up()?;
+        let height_m = lookout::height_m(&senses);
+        let place = crate::fast::Place::new(&senses, ship.desc.handling.fast?, up, height_m);
+        let flight = ship.state.velocity_m_s.normalize_or(up);
+        Some(Inside {
+            limits: crate::fast::limits(&senses, flight, -up)?,
+            sink_m_s: place.sink_after(0.0),
+            air_m_s2: crate::fast::air(&senses).0.length(),
+            thrust_m_s2: senses.thrust_n() / senses.weight.mass_kg,
+            off_rad: ship.computer.fast().map_or(DVec3::ZERO, |f| f.off_rad()),
+        })
     }
 }

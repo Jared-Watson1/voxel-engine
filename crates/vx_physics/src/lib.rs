@@ -7,6 +7,7 @@ mod allocate;
 mod computer;
 mod course;
 mod desc;
+mod fast;
 mod forces;
 mod ground;
 mod legs;
