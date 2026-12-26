@@ -281,3 +281,20 @@ impl Lookout {
         found
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::DQuat;
+
+    #[test]
+    fn a_nose_that_stands_upright_heads_where_it_swings_down_to() {
+        // Pitched from a heading of -Z by a little less than a right angle and by a little more:
+        // the heading is that of the way back to level.
+        for pitch in [-1.571, -1.55, 1.55, 1.571] {
+            let pose = Pose::body_fixed(DVec3::ZERO, DQuat::from_rotation_x(pitch));
+            let heads = heading(&pose, DVec3::Y);
+            assert!((heads - DVec3::NEG_Z).length() < 1.0e-9, "{pitch}: {heads}");
+        }
+    }
+}

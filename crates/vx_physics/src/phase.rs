@@ -19,6 +19,8 @@ const SETTLE_AT_MOST_S: f64 = 4.0;
 const LIFT_AT_MOST_S: f64 = 4.0;
 /// A ship that slides at this speed for this long where it wants to stand is on too steep a
 /// slope, and goes back up to this height.
+/// Measured with a friction of 0.9: the freighter of the tests stands up to 20 degrees across a
+/// slope and 38 along it, the box of 2 t up to 14.
 const SLIDES_M_S: f64 = 0.3;
 const SLIDES_S: f64 = 2.0;
 const FAST_SLIDE_M_S: f64 = 1.0;

@@ -339,24 +339,28 @@ fn ground_too_steep_to_stand_on_is_left_again() {
 
 #[test]
 fn a_ship_flies_with_no_handling_at_all() {
-    let mut desc = hauler();
-    desc.handling = Handling {
-        cruise_m_s: 0.0,
-        boost_m_s: f64::NAN,
-        hover_m_s: 0.0,
-        hover_below_m: 0.0,
-        climb_m_s: 0.0,
-        accel_m_s2: 0.0,
-        turn_rad_s: f64::INFINITY,
-        lean_rad: 0.0,
-        hard_landing_m_s: 0.0,
-    };
-    let mut pilot = Pilot::hovering(desc, planet(), 50.0);
-    pilot.fly(5.0, |c| {
-        (c.ahead, c.turn, c.starboard, c.boost) = (1.0, 1.0, 1.0, true);
-    });
-    let end = pilot.fly(20.0, |_| {});
-    assert!(end.most(|s| s.tilt_deg) < 20.0);
+    for (name, mut desc) in both() {
+        desc.handling = Handling {
+            cruise_m_s: 0.0,
+            boost_m_s: f64::NAN,
+            hover_m_s: 0.0,
+            hover_below_m: 0.0,
+            climb_m_s: 0.0,
+            accel_m_s2: 0.0,
+            turn_rad_s: f64::INFINITY,
+            lean_rad: 0.0,
+            hard_landing_m_s: 0.0,
+        };
+        let mut pilot = Pilot::aboard(desc, planet(), planet().above(6.0));
+        planet().lay_wide(&mut pilot.physics);
+        let start = pilot.fly(5.0, |_| {}).last().at;
+        let moved = pilot.fly(5.0, |c| (c.ahead, c.boost) = (1.0, true));
+        let moved = (moved.last().at - start).length();
+        println!("{name}: moves {moved:.2} m in 5 s");
+        assert!(moved > 0.5);
+        let down = pilot.fly_until(60.0, |c| c.up = -1.0, |s| s.asleep);
+        assert!(pilot.state().asleep && down.most(|s| s.tilt_deg) < 5.0);
+    }
 }
 
 #[test]

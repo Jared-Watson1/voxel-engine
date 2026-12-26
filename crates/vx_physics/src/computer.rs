@@ -66,7 +66,7 @@ const SINK_BRAKE_M_S2: f64 = 1.5;
 const LEAST_SINK_M_S: f64 = 0.6;
 /// A fall that needs a stronger brake than this to end over the ground gets it, up to the thrust
 /// there is and without regard for the jerk.
-const HARD_BRAKE_M_S2: f64 = 2.3;
+const HARD_BRAKE_M_S2: f64 = 3.5;
 const HARD_JERK_M_S3: f64 = 60.0;
 const HARD_BRAKE_ROOM_M: f64 = 3.0;
 /// Greatest level speed at the ground, and by the height over it: in flight, and with the key down
