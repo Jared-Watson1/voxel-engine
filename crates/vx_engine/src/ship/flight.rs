@@ -1,0 +1,264 @@
+//! The ships' part of a fixed step (D81): flight over the ground there is, doors and ramps, and
+//! what a walker meets of them.
+
+use std::time::Instant;
+
+use glam::DVec3;
+use vx_core::Pose;
+use vx_physics::{Physics, ShipId};
+
+use super::aboard::Deck;
+use super::around::{Around, Terrain};
+use super::fleet::{Ship, Ships};
+use super::ground::Place;
+use crate::app::motion::Ground;
+use crate::control::player::{Footing, Player, PlayerMode};
+
+/// A sleeping ship keeps its ground while the player is this near.
+const GROUND_KEPT_M: f64 = 2_000.0;
+/// After a change of the world a ship may be this far off the new ground before it is moved.
+const OFF_THE_GROUND_M: f64 = 1.0;
+/// How far around a ship the walker meets it.
+const BESIDE_M: f64 = 1.5;
+
+impl Ships {
+    /// One fixed step of `dt_s`: the ships' flight, then their doors, ramps and what they block.
+    /// `eye_m` is where the player looks from; `ground` is `None` before there is a planet, and all
+    /// ships wait then.
+    pub(crate) fn step(
+        &mut self,
+        dt_s: f64,
+        player: &Player,
+        eye_m: DVec3,
+        ground: Option<&dyn Ground>,
+    ) {
+        profiling::scope!("ships step");
+        let begin = Instant::now();
+        for ship in &mut self.ships {
+            ship.before = ship.state.pose;
+        }
+        match ground.and_then(Ground::terrain) {
+            Some(terrain) => self.fly(dt_s, eye_m, &terrain),
+            None => self.wait(),
+        }
+        let field = ground.map(|ground| |p: DVec3| ground.distance_m(p));
+        let field = field.as_ref().map(|f| f as &dyn Fn(DVec3) -> f64);
+        for ship in &mut self.ships {
+            #[cfg(test)]
+            if let Some(pose) = ship.next.take() {
+                ship.state.velocity_m_s = (pose.position_m - ship.state.pose.position_m) / dt_s;
+                ship.state.pose = pose;
+            }
+            ship.step_doors(dt_s, player, field);
+            ship.arrange();
+        }
+        self.spend(begin);
+    }
+
+    /// Holds every ship where it is.
+    fn wait(&mut self) {
+        for ship in self.ships.iter_mut().filter(|s| !s.only_stands()) {
+            if let Some(flown) = ship.flown {
+                self.physics.hold(flown, true);
+                ship.state.waits_for_ground = true;
+            }
+        }
+    }
+
+    /// The step of the physics over the ground there is so far (D81, D87).
+    fn fly(&mut self, dt_s: f64, eye_m: DVec3, terrain: &Terrain) {
+        for ship in &mut self.ships {
+            if std::mem::take(&mut ship.moved_worlds) {
+                ship.come_up(terrain, &mut self.physics);
+            }
+        }
+        let places: Vec<Option<Place>> = self.ships.iter().map(|s| s.place(eye_m)).collect();
+        let edited = self.ground.update(terrain, &places, &mut self.physics);
+        for (i, ship) in self.ships.iter_mut().enumerate() {
+            let Some(flown) = ship.flown else { continue };
+            let Some(place) = places[i] else {
+                // A thing that only stands is there for others to run into.
+                self.physics.hold(flown, true);
+                ship.state.asleep = true;
+                continue;
+            };
+            let covered = self.ground.covers(&place, terrain);
+            if !covered && place.asleep {
+                ship.parked.get_or_insert(ship.controls);
+            }
+            // Remembered until the ground is there: a dig may come before it.
+            ship.disturbed |= ship.parked.is_some_and(|parked| {
+                parked != ship.controls
+                    || edited.iter().any(|key| place.touches(*key, terrain))
+                    || places.iter().enumerate().any(|(k, other)| {
+                        k != i && other.is_some_and(|other| other.may_reach(&place))
+                    })
+            });
+            if covered && ship.disturbed {
+                ship.parked = None;
+                ship.disturbed = false;
+            }
+            self.physics.hold(flown, !covered || ship.parked.is_some());
+            if let Some(controls) = self.physics.controls_mut(flown) {
+                *controls = ship.controls;
+            }
+            let centre = ship.state.pose.position_m;
+            if ship.water.is_none_or(|(at, _)| at != centre) {
+                ship.water = Some((centre, terrain.water_radius_m(centre)));
+            }
+        }
+        let waters: Vec<_> = self.ships.iter().filter_map(|s| s.water).collect();
+        self.physics.step(dt_s, &Around::new(terrain, &waters));
+        for ship in &mut self.ships {
+            if ship.parked.is_none() && !ship.only_stands() {
+                ship.take_state(&self.physics);
+            }
+        }
+    }
+
+    /// The world has been replaced: every ship stays where it is, with everybody in it, until its
+    /// new ground is there.
+    pub(crate) fn change_worlds(&mut self) {
+        self.ground.clear(&mut self.physics);
+        for ship in &mut self.ships {
+            ship.water = None;
+            ship.parked = None;
+            ship.moved_worlds = true;
+        }
+        self.wait();
+    }
+
+    /// The nearest ship that a walker at `feet_m` meets, after the last step.
+    pub(crate) fn beside(&self, feet_m: DVec3) -> Option<(&Deck, Pose)> {
+        let near = self.ships.iter().filter_map(|ship| {
+            let over_m = ship.sphere_distance_m(feet_m)?;
+            let deck = &ship.body.as_ref()?.deck;
+            (over_m < BESIDE_M).then_some((over_m, deck, ship.state.pose))
+        });
+        near.min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, deck, pose)| (deck, pose))
+    }
+
+    /// Signed distance to the nearest ship at a body fixed point after the last step, a lower
+    /// bound of it from afar; infinite without ships.
+    pub fn distance_m(&self, p_m: DVec3) -> f64 {
+        let each = self.ships.iter().filter_map(|ship| {
+            let over_m = ship.sphere_distance_m(p_m)?;
+            // Never a small number away from a surface, which would read as one.
+            if over_m > 1.0 {
+                return Some(over_m);
+            }
+            let deck = &ship.body.as_ref()?.deck;
+            Some(deck.distance_m(ship.state.pose.point_in(p_m)))
+        });
+        each.fold(f64::INFINITY, f64::min)
+    }
+
+    /// The ship that takes in a walker whose feet are at `feet_m`.
+    pub(super) fn taking_in(&self, feet_m: DVec3) -> Option<(ShipId, Pose)> {
+        self.ships.iter().find_map(|ship| {
+            let deck = &ship.body.as_ref()?.deck;
+            let pose = ship.state.pose;
+            let near = ship.sphere_distance_m(feet_m)? < 0.0;
+            (near && deck.takes_in(pose.point_in(feet_m))).then_some((ship.id, pose))
+        })
+    }
+
+    /// The pose before the last step.
+    pub(super) fn pose_before(&self, id: ShipId) -> Option<Pose> {
+        Some(self.get(id)?.before)
+    }
+
+    /// Velocity of the ship at the body fixed point `p_m`. One that waits does not move, whatever
+    /// velocity it goes on with.
+    pub(super) fn velocity_at(&self, id: ShipId, p_m: DVec3) -> DVec3 {
+        let state = self.state(id).filter(|s| !s.waits_for_ground);
+        state.map_or(DVec3::ZERO, |s| {
+            let arm = p_m - s.pose.point_out(s.centre_of_mass_m);
+            s.velocity_m_s + s.spin_rad_s.cross(arm)
+        })
+    }
+
+    /// Has a ship move to `pose` in its next step, as the physics will.
+    #[cfg(test)]
+    pub(crate) fn fly_to(&mut self, id: ShipId, pose: Pose) {
+        if let Some(ship) = self.get_mut(id) {
+            ship.next = Some(pose);
+        }
+    }
+}
+
+impl Ship {
+    /// Where the ship needs ground; `None` for a thing that only stands.
+    fn place(&self, eye_m: DVec3) -> Option<Place> {
+        let body = self.body.as_ref().filter(|_| !self.only_stands())?;
+        let state = &self.state;
+        let centre_m = state.pose.point_out(body.centre_m);
+        let asleep = state.asleep;
+        Some(Place {
+            centre_m,
+            radius_m: body.radius_m,
+            velocity_m_s: state.velocity_m_s,
+            asleep,
+            wanted: !asleep || centre_m.distance(eye_m) < GROUND_KEPT_M,
+        })
+    }
+
+    /// Lifts a ship out of the ground of a new world, and puts one that stood back onto it.
+    fn come_up(&mut self, terrain: &Terrain, physics: &mut Physics) {
+        let (Some(body), Some(flown), false) = (&self.body, self.flown, self.only_stands()) else {
+            return;
+        };
+        let desc = &body.model.physics;
+        let pose = self.state.pose;
+        let soles = desc.legs.iter().map(|l| l.hip_m - DVec3::Y * l.length_m);
+        let corners = desc.hull.iter().flat_map(|b| {
+            [-1.0, 1.0].into_iter().flat_map(move |x| {
+                [-1.0, 1.0].map(|z| b.centre_m + b.half_m * DVec3::new(x, -1.0, z))
+            })
+        });
+        let over = |p: DVec3| terrain.above_ground_m(pose.point_out(p));
+        let mut height_m = soles.chain(corners).map(over).fold(f64::INFINITY, f64::min);
+        if let (true, Some(water_m)) = (self.state.asleep, terrain.water_radius_m(pose.position_m))
+        {
+            height_m = height_m.min(pose.position_m.length() - water_m);
+        }
+        let stood_off = self.state.asleep && height_m > OFF_THE_GROUND_M;
+        if height_m.is_finite() && (height_m < -OFF_THE_GROUND_M || stood_off) {
+            let mut pose = pose;
+            pose.position_m -= pose.position_m.normalize_or_zero() * height_m;
+            physics.place(flown, pose, DVec3::ZERO);
+        } else if self.state.asleep {
+            // Awake, so that it settles on what is there now.
+            physics.place(flown, pose, DVec3::ZERO);
+        }
+        self.take_state(physics);
+    }
+
+    fn step_doors(&mut self, dt_s: f64, player: &Player, ground: Option<&dyn Fn(DVec3) -> f64>) {
+        let Some(body) = &self.body else { return };
+        let pose = self.state.pose;
+        // Whoever is aboard stands in the ship's space, wherever the ship has gone since their step.
+        let here = match player.footing() {
+            Footing::Aboard { ship, .. } | Footing::Seated { ship, .. } if ship == self.id => {
+                (player.local_feet_m(), player.local_up())
+            }
+            _ => (pose.point_in(player.feet().m), pose.dir_in(player.up())),
+        };
+        let ground = ground.map(|g| move |p: DVec3| g(pose.point_out(p)));
+        let ground = ground.as_ref().map(|g| g as &dyn Fn(DVec3) -> f64);
+        for (door, state) in body.model.doors.iter().zip(&mut self.doors) {
+            let shutting = *state;
+            let in_the_way = || {
+                player.mode == PlayerMode::Walk && {
+                    let (feet, up) = here;
+                    Deck::in_the_way(door, &shutting, feet, up)
+                }
+            };
+            self.moved |= state.step(door, dt_s, in_the_way, ground);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

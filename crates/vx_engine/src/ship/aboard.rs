@@ -278,8 +278,12 @@ impl ViewController {
             self.player.mode = PlayerMode::Walk;
         }
         if self.aboard() != Some(ship) {
-            self.player.leave(DVec3::ZERO);
-            self.player.board(ship, pose, DVec3::ZERO);
+            if let Footing::Aboard { pose, .. } | Footing::Seated { pose, .. } =
+                self.player.footing()
+            {
+                self.player.leave(pose, DVec3::ZERO);
+            }
+            self.player.board(ship, pose, pose, DVec3::ZERO);
         }
         self.camera.change_base(pose.orientation);
     }
@@ -292,7 +296,9 @@ impl ViewController {
     }
 
     /// Hands the walker the ships' poses of this frame's picture and moves the camera to its eye.
-    pub(crate) fn follow_ships(&mut self, ships: &Ships) {
+    /// `alpha` is how far the picture is between the last two steps.
+    pub(crate) fn follow_ships(&mut self, ships: &Ships, alpha: f64) {
+        self.player.show(alpha);
         if let Some(pose) = self.aboard().and_then(|ship| ships.pose(ship)) {
             self.player.carry(pose);
         }
@@ -302,8 +308,8 @@ impl ViewController {
     /// Puts the camera to the walker's eye.
     fn follow(&mut self) {
         let player = &self.player;
-        self.camera
-            .follow(player.eye_m(), player.local_up(), player.base());
+        let (eye_m, up) = player.drawn_eye();
+        self.camera.follow(eye_m, up, player.base());
         if let Some((from, to)) = self.turning {
             let left = player.glide_left();
             let angle = angle_between(from, to);
@@ -341,17 +347,21 @@ impl ViewController {
             Footing::Ground => {
                 if let Some((ship, pose)) = ships.taking_in(walker.local_feet_m()) {
                     let ship_m_s = ships.velocity_at(ship, walker.local_feet_m());
-                    walker.board(ship, pose, ship_m_s);
-                    self.camera.change_base(pose.orientation);
+                    let before = ships.pose_before(ship).unwrap_or(pose);
+                    walker.board(ship, before, pose, ship_m_s);
+                    self.camera.change_base(before.orientation);
                 }
             }
-            Footing::Aboard { ship, .. } | Footing::Seated { ship, .. } => {
+            Footing::Aboard { ship, pose } | Footing::Seated { ship, pose, .. } => {
                 let seated = matches!(walker.footing(), Footing::Seated { .. });
                 // A ship that is taken away leaves whoever was in it where they were.
                 let left = |deck: &Deck| !seated && !deck.keeps(walker.local_feet_m());
                 if ships.deck(ship).is_none_or(left) {
                     let ship_m_s = ships.velocity_at(ship, walker.feet().m);
-                    walker.leave(ship_m_s);
+                    // The picture goes on from where the ship was at the start of the step.
+                    let before = ships.pose_before(ship).unwrap_or(pose);
+                    walker.leave(before, ship_m_s);
+                    self.camera.turn_base(before.orientation);
                     self.camera.change_base(DQuat::IDENTITY);
                 }
             }

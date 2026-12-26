@@ -2,6 +2,7 @@
 
 mod aboard;
 mod aim;
+pub(crate) mod around;
 mod art;
 mod asset;
 pub mod build;
@@ -9,8 +10,11 @@ pub mod check;
 mod delivery;
 mod door;
 mod doorway;
+mod draw;
 pub mod field;
 mod fleet;
+mod flight;
+mod ground;
 mod light;
 mod mesh;
 pub mod model;

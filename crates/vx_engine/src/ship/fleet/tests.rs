@@ -1,7 +1,7 @@
 use super::*;
-use crate::control::player::STEP_S;
+use crate::control::player::{Player, PlayerMode, STEP_S};
 use crate::ship::testship::test_ship;
-use crate::ship::trial::{Meshes, R, Trial, jobs, sphere, standing, wait};
+use crate::ship::trial::{Meshes, R, Sphere, Trial, jobs, standing, wait};
 use vx_core::WorldPos;
 
 fn outside() -> Player {
@@ -21,7 +21,7 @@ fn a_ship_is_there_when_built_and_keeps_what_was_set_before() {
     assert_eq!(ships.state(id).unwrap().fuel_kg, 100.0);
     assert!(ships.facts(id).unwrap().faces > 0);
     for _ in 0..130 {
-        ships.step(STEP_S, &outside(), Some(&sphere));
+        ships.step(STEP_S, &outside(), DVec3::X * R, Some(&Sphere));
     }
     assert_eq!(ships.door(id, 0), 1.0);
     ships.remove(id);
@@ -62,7 +62,7 @@ fn a_changed_asset_replaces_the_ship_in_place_and_a_broken_one_does_not() {
     wait(&mut ships, &jobs, &mut meshes);
     ships.set_door(id, 0, true);
     for _ in 0..1200 {
-        ships.step(STEP_S, &outside(), Some(&sphere));
+        ships.step(STEP_S, &outside(), DVec3::X * R, Some(&Sphere));
     }
     let mut change = |text: &str, meshes: &mut Meshes, done: &dyn Fn(&Ships, &Meshes) -> bool| {
         std::fs::write(dir.join("sheet.ron"), text).unwrap();
@@ -96,7 +96,7 @@ fn the_picture_shows_the_ship_between_its_steps() {
     let mut next = start;
     next.position_m += DVec3::X * 1.5;
     t.ships.fly_to(t.id, next);
-    t.ships.step(STEP_S, &outside(), None);
+    t.ships.step(STEP_S, &outside(), DVec3::X * R, None);
     t.ships.begin_frame(0.25);
     let moved = t.ships.pose(t.id).unwrap().position_m - start.position_m;
     assert!((moved.x - 0.375).abs() < 1.0e-9);

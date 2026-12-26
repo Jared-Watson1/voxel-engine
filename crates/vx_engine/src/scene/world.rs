@@ -43,7 +43,6 @@ pub const STAGE_GAME: Stage = Stage(3);
 /// Building ships from their models (D76).
 pub const STAGE_SHIPS: Stage = Stage(4);
 /// Collision meshes of the ground near ships (D87).
-#[expect(dead_code, reason = "the ground under ships of M5 uses it")]
 pub const STAGE_SHIP_GROUND: Stage = Stage(5);
 pub const STAGE_NAMES: [&str; 6] = ["generate", "mesh", "rivers", "game", "ships", "ship ground"];
 
@@ -498,6 +497,10 @@ impl World {
 
     pub fn sampler(&self) -> &Arc<PlanetSampler> {
         &self.sampler
+    }
+
+    pub fn edits(&self) -> &EditLog {
+        &self.edits
     }
 
     pub fn flora(&self) -> Option<&Arc<Flora>> {

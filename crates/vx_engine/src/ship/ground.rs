@@ -1,0 +1,273 @@
+//! The ground under the ships (D87): a triangle mesh per level 0 chunk, made by a job from the
+//! same generation, edits and mesher as the drawn chunk, along the way of the next seconds.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use glam::{DVec3, Vec3};
+use vx_core::{CancelToken, Priority};
+use vx_physics::{Ground, GroundKey, Physics};
+use vx_voxel::{Brush, Chunk, ChunkKey, PackedMesh, mesh_chunk};
+use vx_worldgen::PlanetSampler;
+
+use super::around::Terrain;
+use crate::control::player::STEP_S;
+use crate::scene::world::STAGE_SHIP_GROUND;
+
+/// Ground is wanted this far around a ship's sphere and this far ahead on its way.
+const MARGIN_M: f64 = 4.0;
+const AHEAD_S: f64 = 3.0;
+/// At most this many patches with a surface are wanted at once.
+const MOST_PATCHES: usize = 64;
+/// At most this many places are looked at along the way of a fast ship.
+const MOST_LOOKS: f64 = 96.0;
+/// At most this many chunks are looked at for the first time in one look ahead, the soonest
+/// first; the next look goes on.
+const MOST_NEW: usize = 64;
+/// Steps between two looks ahead.
+const LOOK_EVERY_STEPS: u64 = 8;
+/// Steps after which a patch that nobody wants any more is dropped.
+const KEEP_STEPS: u64 = (5.0 / STEP_S) as u64;
+
+/// A ship as its ground sees it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Place {
+    /// The sphere around the ship.
+    pub centre_m: DVec3,
+    pub radius_m: f64,
+    pub velocity_m_s: DVec3,
+    pub asleep: bool,
+    /// Whether it needs ground; a sleeping ship far from the player does not.
+    pub wanted: bool,
+}
+
+impl Place {
+    /// Whether the ship reaches into the chunk of `key`.
+    pub fn touches(&self, key: ChunkKey, terrain: &Terrain) -> bool {
+        let (low, high) = key.bounds_m(terrain.config.voxel_size_m);
+        let c = self.centre_m;
+        c.distance(c.clamp(low, high)) <= self.radius_m
+    }
+
+    /// Whether this ship, on its way, may run into `other` within a second.
+    pub fn may_reach(&self, other: &Self) -> bool {
+        !self.asleep
+            && self.centre_m.distance(other.centre_m)
+                < self.radius_m + other.radius_m + self.velocity_m_s.length() + 1.0
+    }
+}
+
+/// The level 0 chunks that a sphere reaches into.
+fn keys_in(centre_m: DVec3, radius_m: f64, voxel_m: f64) -> impl Iterator<Item = ChunkKey> {
+    let extent = ChunkKey::at_level(0, 0, 0, 0).extent_m(voxel_m);
+    let low = ((centre_m - radius_m) / extent).floor().as_ivec3();
+    let high = ((centre_m + radius_m) / extent).floor().as_ivec3();
+    let all = (low.x..=high.x).flat_map(move |x| {
+        (low.y..=high.y).flat_map(move |y| (low.z..=high.z).map(move |z| (x, y, z)))
+    });
+    all.map(|(x, y, z)| ChunkKey::at_level(0, x, y, z))
+        .filter(move |key| {
+            let (low, high) = key.bounds_m(voxel_m);
+            centre_m.distance(centre_m.clamp(low, high)) <= radius_m
+        })
+}
+
+fn ground_key(key: ChunkKey) -> GroundKey {
+    let k = key.as_ivec3();
+    GroundKey([k.x, k.y, k.z, i32::from(key.level)])
+}
+
+/// The mesh of the chunk of `key` as it is drawn, without its colours.
+pub(crate) fn patch_mesh(sampler: &PlanetSampler, edits: &[Brush], key: ChunkKey) -> PackedMesh {
+    let mut chunk = Chunk::new(key, sampler.base_voxel_size_m());
+    sampler.fill_chunk(&mut chunk);
+    for brush in edits {
+        brush.apply(&mut chunk);
+    }
+    mesh_chunk(&chunk)
+}
+
+fn patch(sampler: &PlanetSampler, edits: &[Brush], key: ChunkKey) -> Option<Ground> {
+    let mesh = patch_mesh(sampler, edits, key);
+    let voxel_m = sampler.base_voxel_size_m();
+    let vertices: Vec<Vec3> = (mesh.vertices.iter())
+        .map(|v| v.unpack().position_voxels * voxel_m as f32)
+        .collect();
+    let triangles: Vec<[u32; 3]> = mesh.indices.as_chunks().0.to_vec();
+    Ground::build(key.origin_m(voxel_m), &vertices, &triangles)
+}
+
+struct Patch {
+    /// The last step that wanted it.
+    wanted: u64,
+    /// There is something to build; otherwise the chunk is all air or all rock.
+    has_surface: bool,
+    /// The physics knows it, or knows that nothing is there.
+    ready: bool,
+    /// Of the job that makes its newest state.
+    generation: u64,
+    job: CancelToken,
+}
+
+type Made = (ChunkKey, u64, Option<Ground>);
+
+/// The patches under all ships.
+pub(crate) struct GroundPatches {
+    patches: BTreeMap<ChunkKey, Patch>,
+    /// Brushes of the edit log already taken in.
+    edits_seen: usize,
+    step: u64,
+    generation: u64,
+    tx: Sender<Made>,
+    rx: Receiver<Made>,
+}
+
+impl Default for GroundPatches {
+    fn default() -> Self {
+        let (tx, rx) = channel();
+        Self {
+            patches: BTreeMap::new(),
+            edits_seen: 0,
+            step: 0,
+            generation: 0,
+            tx,
+            rx,
+        }
+    }
+}
+
+impl GroundPatches {
+    /// One step: hands finished patches to the physics, starts those that edits changed or ships
+    /// will need, and drops the old. Returns the chunks that new edits reach.
+    pub fn update(
+        &mut self,
+        terrain: &Terrain,
+        places: &[Option<Place>],
+        physics: &mut Physics,
+    ) -> Vec<ChunkKey> {
+        while let Ok((key, generation, ground)) = self.rx.try_recv() {
+            if let Some(patch) = self.patches.get_mut(&key)
+                && patch.generation == generation
+            {
+                patch.ready = true;
+                physics.set_ground(ground_key(key), ground);
+            }
+        }
+        let mut edited = Vec::new();
+        for brush in terrain.edits.since(self.edits_seen) {
+            edited.extend(brush.affected_chunks_at(terrain.config, 0));
+        }
+        self.edits_seen = terrain.edits.len();
+        edited.sort();
+        edited.dedup();
+        for &key in &edited {
+            // The old patch holds until the new one is there.
+            if self.patches.contains_key(&key) {
+                self.build(terrain, key, Priority::EDIT);
+            }
+        }
+        if self.step.is_multiple_of(LOOK_EVERY_STEPS) {
+            self.look_ahead(terrain, places);
+            let step = self.step;
+            self.patches.retain(|key, patch| {
+                let keep = step - patch.wanted <= KEEP_STEPS;
+                if !keep {
+                    patch.job.cancel();
+                    physics.drop_ground(ground_key(*key));
+                }
+                keep
+            });
+        }
+        self.step += 1;
+        edited
+    }
+
+    /// Whether every patch in the ship's sphere is there.
+    pub fn covers(&self, place: &Place, terrain: &Terrain) -> bool {
+        keys_in(place.centre_m, place.radius_m, terrain.config.voxel_size_m)
+            .all(|key| self.patches.get(&key).is_some_and(|p| p.ready))
+    }
+
+    /// Forgets everything, for another world.
+    pub fn clear(&mut self, physics: &mut Physics) {
+        for (key, patch) in std::mem::take(&mut self.patches) {
+            patch.job.cancel();
+            physics.drop_ground(ground_key(key));
+        }
+        self.edits_seen = 0;
+    }
+
+    /// Wants the ground along the way of every ship, the soonest first and that of sleeping ships
+    /// last.
+    fn look_ahead(&mut self, terrain: &Terrain, places: &[Option<Place>]) {
+        let voxel_m = terrain.config.voxel_size_m;
+        let mut soonest: BTreeMap<ChunkKey, f64> = BTreeMap::new();
+        for place in places.iter().flatten().filter(|p| p.wanted) {
+            let half_chunk_m = 0.5 * terrain.config.chunk_extent_m();
+            let way_m = place.velocity_m_s.length() * AHEAD_S;
+            let looks = (way_m / half_chunk_m).ceil().min(MOST_LOOKS);
+            for look in 0..=looks as u32 {
+                let ahead_s = AHEAD_S * f64::from(look) / looks.max(1.0);
+                let at = place.centre_m + place.velocity_m_s * ahead_s;
+                let when = if place.asleep { AHEAD_S } else { ahead_s };
+                for key in keys_in(at, place.radius_m + MARGIN_M, voxel_m) {
+                    let soon = soonest.entry(key).or_insert(when);
+                    *soon = soon.min(when);
+                }
+            }
+        }
+        let mut wanted: Vec<(f64, ChunkKey)> = soonest.into_iter().map(|(k, s)| (s, k)).collect();
+        wanted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let (mut surfaces, mut new) = (0, 0);
+        for (when_s, key) in wanted {
+            if surfaces == MOST_PATCHES || new == MOST_NEW {
+                break;
+            }
+            if let Some(patch) = self.patches.get_mut(&key) {
+                patch.wanted = self.step;
+            } else {
+                new += 1;
+                self.build(terrain, key, Priority::streaming((4.0 * when_s) as u64));
+            }
+            surfaces += usize::from(self.patches.get(&key).is_some_and(|p| p.has_surface));
+        }
+    }
+
+    /// Starts the job for a patch, or notes at once that nothing is there.
+    fn build(&mut self, terrain: &Terrain, key: ChunkKey, priority: Priority) {
+        self.generation += 1;
+        let generation = self.generation;
+        let edits = terrain.edits.for_key(key);
+        let has_surface = !edits.is_empty() || terrain.sampler.may_hold_surface(key);
+        let job = CancelToken::new();
+        let old = self.patches.insert(
+            key,
+            Patch {
+                wanted: self.step,
+                has_surface,
+                ready: !has_surface,
+                generation,
+                job: job.clone(),
+            },
+        );
+        if let (Some(old), Some(patch)) = (old, self.patches.get_mut(&key)) {
+            old.job.cancel();
+            patch.wanted = old.wanted;
+            patch.ready |= old.ready;
+        }
+        if has_surface {
+            let (sampler, tx) = (Arc::clone(terrain.sampler), self.tx.clone());
+            let work = move |token: &CancelToken| {
+                if !token.is_cancelled() {
+                    // The ships may be gone by now.
+                    let _ = tx.send((key, generation, patch(&sampler, &edits, key)));
+                }
+            };
+            terrain.jobs.spawn(STAGE_SHIP_GROUND, priority, job, work);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

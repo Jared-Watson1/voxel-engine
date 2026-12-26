@@ -291,6 +291,7 @@ impl Running {
             }
             old.release(&mut self.renderer);
             running_sky = Some(old.into_sky());
+            self.ships.change_worlds();
             tracing::info!("world or planet config changed, rebuilding the world");
         }
         self.renderer

@@ -346,6 +346,45 @@ fn physics() -> ShipDesc {
     }
 }
 
+/// The test ship with a hull, four legs whose soles are 0.9 m under its origin, and four engines
+/// that push up with twice its weight.
+#[cfg(test)]
+pub(crate) fn flying_ship() -> ShipModel {
+    let mut model = test_ship();
+    let at = |y: f64| {
+        [(-1.5, -2.5), (1.5, -2.5), (-1.5, 3.5), (1.5, 3.5)].map(|(x, z)| DVec3::new(x, y, z))
+    };
+    let physics = &mut model.physics;
+    physics.centre_of_mass_m.z = 0.5;
+    physics.hull = vec![ShipBox {
+        centre_m: AT_M + SIZE.as_dvec3() * 0.5 * VOXEL_M,
+        half_m: SIZE.as_dvec3() * 0.5 * VOXEL_M,
+    }];
+    physics.legs = at(0.5)
+        .map(|hip_m| vx_physics::Leg {
+            hip_m,
+            length_m: 1.4,
+            travel_m: 0.35,
+            spring_n_m: 132_000.0,
+            damping_n_s_m: 20_000.0,
+            foot_radius_m: 0.3,
+            friction: 0.9,
+            deploy_s: 1.0,
+        })
+        .to_vec();
+    physics.thrusters = at(0.5)
+        .map(|position_m| vx_physics::Thruster {
+            position_m,
+            direction: DVec3::Y,
+            max_n: 40_000.0,
+            response_s: 0.1,
+            swing: None,
+            main: true,
+        })
+        .to_vec();
+    model
+}
+
 /// A ship of the hauler's size: 132 x 66 x 152 hull cells with five rooms, 63 parts of 1/32 m
 /// voxels, 27 paints, 20 lamps, and a skin of plates that keeps the faces from merging too well.
 #[cfg(test)]
