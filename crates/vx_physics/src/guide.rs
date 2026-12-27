@@ -59,6 +59,12 @@ const TURN_RAD_S: f64 = 0.6;
 const LOST_IN_TURN: f64 = 0.7;
 /// A ship is turned round once it lies this near the attitude wished for.
 const TURNED_RAD: f64 = 0.35;
+/// The thrust wished for changes sides in this time, and until then the ship lies as before.
+const TURNS_AT_LEAST_S: f64 = 1.5;
+/// A ship on its way down that has turned round brakes with this share of the acceleration at least,
+/// and less below the speed.
+const COASTS_SHARE: f64 = 0.1;
+const COASTS_FROM_M_S: f64 = 1000.0;
 /// A ship slower than this brakes without a word about it.
 const SLOW_M_S: f64 = 30.0;
 /// Least level part of a direction that a ship turns its bow to.
@@ -161,6 +167,8 @@ pub(crate) struct Guide {
     way: DVec3,
     /// Time lost while the ship turns round.
     turn_s: f64,
+    /// Since when it does.
+    turning_s: f64,
     /// The axes that do not count as the pilot's.
     axes: [f64; 6],
     plan: Plan,
@@ -271,6 +279,7 @@ impl Guide {
             ended: None,
             way,
             turn_s: LOST_IN_TURN * turn_s,
+            turning_s: 0.0,
             axes: axes(controls),
             plan: Plan::default(),
             left_s: 0.0,
@@ -679,12 +688,18 @@ impl Guide {
         most = most.min(place.speed_after(dir, LAG_S));
 
         match self.phase {
-            Phase::TurnRound if off_rad < TURNED_RAD => self.phase = Phase::Brake,
-            Phase::TurnRound | Phase::Brake => {}
+            Phase::TurnRound => {
+                self.turning_s += senses.dt_s;
+                if off_rad < TURNED_RAD && self.turning_s > TURNS_AT_LEAST_S {
+                    self.phase = Phase::Brake;
+                }
+            }
+            Phase::Brake => {}
             _ => {
                 let ends = falling(self.turn_s, LAG_S);
                 if pace > SLOW_M_S && pace >= ends - 1.0 {
                     self.phase = Phase::TurnRound;
+                    self.turning_s = 0.0;
                 } else {
                     most = most.min(ends);
                 }
@@ -695,6 +710,15 @@ impl Guide {
             most = most.min(falling(0.0, 1.0 / SPEED_GAIN));
         }
         let mut ahead = SPEED_GAIN * (most - pace);
+        if is_braking && lands && pace > SLOW_M_S {
+            // A ship that has turned round does not turn back for a little speed it is short of.
+            let least = if self.phase == Phase::TurnRound {
+                level_accel
+            } else {
+                COASTS_SHARE * accel * (pace / COASTS_FROM_M_S).min(1.0)
+            };
+            ahead = ahead.min(-least);
+        }
         if !lands {
             let near = stops(route.left_m, brakes, NEAR_PER_S);
             let left_m = route.left_m;
@@ -734,7 +758,6 @@ impl Guide {
         Order {
             accel_m_s2: stays_upright(place, wished),
             face: match self.course {
-                Course::Land { ahead, .. } if place.level_m_s.length() < SLOW_M_S => ahead,
                 Course::Meet { pose, .. } if is_braking && speed < 3.0 * SLOW_M_S => {
                     pose.dir_out(DVec3::NEG_Z)
                 }
@@ -1016,7 +1039,7 @@ fn come_down(place: &Place, at_m: DVec3, ahead: DVec3) -> Order {
     let aside = ((to - place.level_m_s) * SPEED_GAIN).clamp_length_max(PART_SHARE * accel);
     let sink = (SPEED_GAIN * (-place.sink() - place.climb_m_s)).clamp(-accel, accel);
     Order {
-        accel_m_s2: stays_upright(place, aside + place.up * sink),
+        accel_m_s2: held_upright(place, aside + place.up * sink),
         face: ahead,
         pose: None,
         nose_rad: 0.0,
@@ -1027,8 +1050,14 @@ fn come_down(place: &Place, at_m: DVec3, ahead: DVec3) -> Order {
 /// weight is always left to the engines, whatever the air holds.
 fn stays_upright(place: &Place, wished: DVec3) -> DVec3 {
     if place.height_m > UPRIGHT_BELOW_M {
-        return wished;
+        wished
+    } else {
+        held_upright(place, wished)
     }
+}
+
+/// The same at any height.
+fn held_upright(place: &Place, wished: DVec3) -> DVec3 {
     let sink = wished.dot(place.up);
     let held = air(place.senses).0.dot(place.up).max(0.0);
     let least = held - FALLING_SHARE * place.weight().max(0.0);
