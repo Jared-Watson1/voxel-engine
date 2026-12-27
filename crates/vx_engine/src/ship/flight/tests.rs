@@ -645,3 +645,33 @@ fn stepping_off_a_moving_ship_keeps_its_speed_and_the_eye_smooth() {
         "{speed}"
     );
 }
+
+/// The job that makes ground ahead ends with the next one and with the world.
+#[test]
+fn ground_is_made_ahead_until_the_next_job_or_another_world() {
+    let mut rig = Rig::new(150.0);
+    rig.lift_off();
+    let controls = rig.ships.controls_mut(rig.id).unwrap();
+    (controls.engines, controls.ahead) = (true, 1.0);
+    let first = rig.ships.tiles_job.clone();
+    rig.steps(240);
+    let last = rig.ships.tiles_job.clone();
+    assert!(first.is_cancelled() && !last.is_cancelled());
+    rig.ships.change_worlds();
+    assert!(last.is_cancelled());
+}
+
+/// The waits are told only while somebody watches.
+#[test]
+fn the_waits_are_told_to_who_watches() {
+    let mut rig = Rig::new(150.0);
+    rig.steps(2);
+    rig.ships.draws(DVec3::ZERO);
+    assert_eq!(rig.ships.stats().spent.waited_ms, None);
+    rig.ships.watch_waits(true);
+    rig.steps(2);
+    rig.ships.draws(DVec3::ZERO);
+    let waited_ms = rig.ships.stats().spent.waited_ms;
+    assert_eq!(waited_ms.is_some(), cfg!(target_os = "linux"));
+    assert!(waited_ms.is_none_or(|ms| ms >= 0.0));
+}

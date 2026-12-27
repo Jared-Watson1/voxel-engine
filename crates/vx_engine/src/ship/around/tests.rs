@@ -341,7 +341,11 @@ fn ground_made_before_is_there_when_a_ship_asks() {
     let cold = ask();
     assert!(sampler.height_cache_stats().misses > 10);
     sampler.clear_height_cache();
-    make_ground(sampler, &points);
+    let token = CancelToken::new();
+    token.cancel();
+    make_ground(sampler, &points, &token);
+    assert_eq!(sampler.height_cache_stats().misses, 0);
+    make_ground(sampler, &points, &CancelToken::new());
     let made = sampler.height_cache_stats().misses;
     assert_eq!(ask(), cold);
     assert_eq!(sampler.height_cache_stats().misses, made);

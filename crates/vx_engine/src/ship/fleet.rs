@@ -7,7 +7,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use glam::{DQuat, DVec3};
-use vx_core::{FileWatcher, JobSystem, Pose};
+use vx_core::{CancelToken, FileWatcher, JobSystem, Pose};
 use vx_physics::{
     Controls, FlightMode, Globe, LegState, Physics, ShipDesc, ShipId, ShipState, ThrusterState,
 };
@@ -22,6 +22,7 @@ use super::door::{DoorState, Placed};
 use super::field::HullField;
 use super::ground::GroundPatches;
 use super::model::{Drive, ShipModel};
+use crate::harness::peaks::WaitClock;
 
 /// What a build came to, for a tool to show.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -145,6 +146,9 @@ pub(crate) struct Spent {
     pub upload_ms: f64,
     /// Fixed steps in the frame.
     pub steps: u32,
+    /// How long the main thread waited in this time for a processor that others had. It tells a
+    /// slow ship from a busy machine. `None` when nobody watches or the system does not say.
+    pub waited_ms: Option<f64>,
 }
 
 impl Spent {
@@ -158,6 +162,14 @@ pub(super) fn ms_since(begin: Instant) -> f64 {
     begin.elapsed().as_secs_f64() * 1.0e3
 }
 
+/// The begin of some work of the ships on the main thread, see [`Ships::spend`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Span {
+    pub begin: Instant,
+    /// What the clock of the waits said.
+    waited_ms: Option<f64>,
+}
+
 /// The ships, reached through [`Ctx::ships`](crate::Ctx::ships).
 pub struct Ships {
     pub(super) ships: Vec<Ship>,
@@ -166,6 +178,8 @@ pub struct Ships {
     pub(super) ground: GroundPatches,
     /// Counts the steps, for [`Ships::step`].
     pub(super) steps_flown: u32,
+    /// The last job that makes ground for the flight computers.
+    pub(super) tiles_job: CancelToken,
     /// The ships in docks, on their way in or on their way out.
     pub(super) links: Vec<Link>,
     /// The planet of the last step, `None` while there is none.
@@ -180,6 +194,8 @@ pub struct Ships {
     /// Main thread time since the last frame's picture, and that of the last frame.
     pub(super) spent: Spent,
     pub(super) last_frame: Spent,
+    /// Open while somebody watches.
+    waits: Option<WaitClock>,
     pub(super) upload_ms_max: f64,
 }
 
@@ -257,6 +273,7 @@ impl Ships {
             physics: Physics::new(),
             ground: GroundPatches::default(),
             steps_flown: 0,
+            tiles_job: CancelToken::new(),
             links: Vec::new(),
             sky: None,
             draw,
@@ -265,6 +282,7 @@ impl Ships {
             to_drop: Vec::new(),
             spent: Spent::default(),
             last_frame: Spent::default(),
+            waits: None,
             upload_ms_max: 0.0,
         }
     }
@@ -510,9 +528,32 @@ impl Ships {
         }
     }
 
-    /// Counts the time since `begin` as the ships' of this frame.
-    pub(crate) fn spend(&mut self, begin: Instant) {
-        self.spent.main_ms += ms_since(begin);
+    /// Whether the ships tell from now on what the main thread waited in their time. Called on
+    /// that thread, whose clock it opens.
+    pub(crate) fn watch_waits(&mut self, watches: bool) {
+        if !watches {
+            self.waits = None;
+        } else if self.waits.is_none() {
+            self.waits = WaitClock::open();
+        }
+    }
+
+    pub(crate) fn begin_span(&self) -> Span {
+        // The reading of the clock stays outside of the time.
+        let waited_ms = self.waits.as_ref().and_then(WaitClock::waited_ms);
+        Span {
+            begin: Instant::now(),
+            waited_ms,
+        }
+    }
+
+    /// Counts the time since `span` began as the ships' of this frame.
+    pub(crate) fn spend(&mut self, span: Span) {
+        self.spent.main_ms += ms_since(span.begin);
+        let now_ms = self.waits.as_ref().and_then(WaitClock::waited_ms);
+        if let (Some(before_ms), Some(now_ms)) = (span.waited_ms, now_ms) {
+            *self.spent.waited_ms.get_or_insert(0.0) += now_ms - before_ms;
+        }
     }
 
     pub(crate) fn deck(&self, id: ShipId) -> Option<&Deck> {

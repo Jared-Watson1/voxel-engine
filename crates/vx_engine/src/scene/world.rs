@@ -42,7 +42,8 @@ pub const STAGE_RIVERS: Stage = Stage(2);
 pub const STAGE_GAME: Stage = Stage(3);
 /// Building ships from their models (D76).
 pub const STAGE_SHIPS: Stage = Stage(4);
-/// Collision meshes of the ground near ships (D87).
+/// The ground of the ships: collision meshes near them (D87), and the height tiles that their
+/// flight computers will measure.
 pub const STAGE_SHIP_GROUND: Stage = Stage(5);
 /// The planet's picture for the hologram (D104), once per world.
 pub const STAGE_HOLOGRAM: Stage = Stage(6);

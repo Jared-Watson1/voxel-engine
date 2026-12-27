@@ -45,6 +45,15 @@ const GATHER_STEPS: u64 = LOOK_EVERY_STEPS - START_STEPS;
 /// Steps after which a patch that nobody wants any more is dropped.
 const KEEP_STEPS: u64 = (5.0 / STEP_S) as u64;
 
+/// Of a patch needed in `when_s`, up to [`AHEAD_S`].
+fn patch_priority(when_s: f64) -> Priority {
+    Priority::streaming((4.0 * when_s) as u64)
+}
+
+/// Of the tiles that the flight computers will measure, after every patch: a ship is held without
+/// a patch, while a missing tile only costs time. One more than [`patch_priority`] at [`AHEAD_S`].
+pub(super) const TILES_PRIORITY: Priority = Priority((4.0 * AHEAD_S) as u32 + 2);
+
 /// A ship as its ground sees it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Place {
@@ -324,11 +333,7 @@ impl GroundPatches {
                 patch.wanted = self.step;
             } else {
                 new += 1;
-                self.build(
-                    terrain,
-                    key,
-                    Priority::streaming((4.0 * urgency.when_s) as u64),
-                );
+                self.build(terrain, key, patch_priority(urgency.when_s));
             }
             let has_surface = self.patches.get(&key).is_some_and(|p| p.has_surface);
             self.looking.ahead += usize::from(urgency.ahead && has_surface);

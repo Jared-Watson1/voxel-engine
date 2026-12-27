@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use glam::DVec3;
-use vx_core::{CancelToken, Pose, Priority};
+use vx_core::{CancelToken, Pose};
 use vx_physics::{FlightMode, Physics, ShipId};
 
 use super::aboard::Deck;
 use super::around::{Around, Sky, Terrain, make_ground};
 use super::dock::{DoorUse, Link};
 use super::fleet::{Ship, Ships, ms_since};
-use super::ground::Place;
+use super::ground::{Place, TILES_PRIORITY};
 use crate::app::motion::Ground;
 use crate::control::player::{Footing, Player, PlayerMode};
 use crate::scene::world::STAGE_SHIP_GROUND;
@@ -43,7 +43,7 @@ impl Ships {
         ground: Option<&dyn Ground>,
     ) {
         profiling::scope!("ships step");
-        let begin = Instant::now();
+        let span = self.begin_span();
         for ship in &mut self.ships {
             ship.before = ship.state.pose;
         }
@@ -69,7 +69,7 @@ impl Ships {
             ship.arrange();
         }
         self.spent.steps += 1;
-        self.spend(begin);
+        self.spend(span);
     }
 
     /// Holds every ship where it is.
@@ -150,6 +150,8 @@ impl Ships {
         if !self.steps_flown.is_multiple_of(GROUND_MADE_EVERY_STEPS) {
             return;
         }
+        // So that late jobs never pile up: what one has not made is left to the steps.
+        self.tiles_job.cancel();
         let from = GROUND_MADE_AHEAD_STEPS + 1;
         let steps = from..from + GROUND_MADE_EVERY_STEPS;
         let flying = self.ships.iter().filter(|s| s.parked.is_none());
@@ -160,9 +162,10 @@ impl Ships {
             return;
         }
         let sampler = Arc::clone(terrain.sampler);
-        let job = move |_: &CancelToken| make_ground(&sampler, &points);
-        let soon = Priority::streaming(0);
-        (terrain.jobs).spawn(STAGE_SHIP_GROUND, soon, CancelToken::new(), job);
+        let job = move |token: &CancelToken| make_ground(&sampler, &points, token);
+        self.tiles_job = CancelToken::new();
+        let token = self.tiles_job.clone();
+        (terrain.jobs).spawn(STAGE_SHIP_GROUND, TILES_PRIORITY, token, job);
     }
 
     /// The water at every ship, for [`Around`].
@@ -174,6 +177,7 @@ impl Ships {
     /// new ground is there. Courses end.
     pub(crate) fn change_worlds(&mut self) {
         self.end_courses();
+        self.tiles_job.cancel();
         self.ground.clear(&mut self.physics);
         for ship in &mut self.ships {
             ship.water = None;

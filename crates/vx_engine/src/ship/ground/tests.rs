@@ -375,3 +375,9 @@ fn what_is_wanted_when_depends_on_the_steps_alone() {
     assert!(started > 40);
     assert!(quick == run(Duration::from_millis(2)));
 }
+
+#[test]
+fn the_patches_go_before_the_tiles() {
+    assert!(patch_priority(AHEAD_S) < TILES_PRIORITY);
+    assert_eq!(patch_priority(AHEAD_S).0 + 1, TILES_PRIORITY.0);
+}

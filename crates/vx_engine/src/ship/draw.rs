@@ -1,7 +1,5 @@
 //! The ships in a frame's picture: the poses between two steps (D81), and what the renderer draws.
 
-use std::time::Instant;
-
 use glam::{DVec3, Vec3};
 use vx_physics::ShipBox;
 use vx_render::{PieceDraw, ShipDraw};
@@ -25,7 +23,7 @@ impl Ships {
     /// Sets the poses of this frame's picture, a share `alpha` of a step after the step before the
     /// last. Everything in the picture reads them from [`Ships::pose`].
     pub(crate) fn begin_frame(&mut self, alpha: f64) {
-        let begin = Instant::now();
+        let begin = self.begin_span();
         for ship in &mut self.ships {
             let now = &ship.state.pose;
             ship.drawn = if ship.before == *now {
@@ -40,7 +38,7 @@ impl Ships {
 
     /// The ships of this frame's picture, seen from `camera_m`.
     pub(crate) fn draws(&mut self, camera_m: DVec3) -> &[ShipDraw] {
-        let begin = Instant::now();
+        let begin = self.begin_span();
         self.draws.clear();
         if self.draw {
             let draws = self.ships.iter().filter_map(|s| s.draw(camera_m));

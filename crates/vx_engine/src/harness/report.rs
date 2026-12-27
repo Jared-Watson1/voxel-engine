@@ -125,7 +125,7 @@ fn ships_line(i: &BenchInputs) -> BenchLine {
         .push("worst_rest_ms", fixed(ships.worst.rest_ms(), 3))
         .push(
             "worst_waited_ms",
-            fixed(ships.worst_waited_ms.unwrap_or(f64::NAN), 3),
+            fixed(ships.worst.waited_ms.unwrap_or(f64::NAN), 3),
         )
         .push("worst_jobs_running", ships.worst_jobs_running)
         .push("ship_frames_over_own", ships.over_budget_own)
@@ -590,8 +590,8 @@ mod tests {
                 plan_ms: 0.2,
                 upload_ms: 0.0,
                 steps: 8,
+                waited_ms: Some(0.05),
             },
-            worst_waited_ms: Some(0.05),
             worst_jobs_running: 7,
             over_budget_own: 0,
             own_ms_max: 0.85,

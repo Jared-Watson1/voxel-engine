@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use glam::DVec3;
-use vx_core::{JobSystem, PlanetParams, WorldConfig};
+use vx_core::{CancelToken, JobSystem, PlanetParams, WorldConfig};
 use vx_physics::{Globe, Surroundings};
 use vx_worldgen::PlanetSampler;
 
@@ -187,9 +187,13 @@ fn seen_above_ground_m(sampler: &PlanetSampler, p: DVec3, away_m: f64) -> f64 {
 }
 
 /// Makes the tiles of ground that these points will be measured in, `away_m` from their ship. They
-/// are made once and kept, and hold the same whoever makes them.
-pub(crate) fn make_ground(sampler: &PlanetSampler, points: &[(DVec3, f64)]) {
+/// are made once and kept, and hold the same whoever makes them. Ends early once `token` is
+/// cancelled.
+pub(crate) fn make_ground(sampler: &PlanetSampler, points: &[(DVec3, f64)], token: &CancelToken) {
     for &(p, away_m) in points {
+        if token.is_cancelled() {
+            return;
+        }
         seen_above_ground_m(sampler, p, away_m);
         water_radius_m(sampler, p);
     }

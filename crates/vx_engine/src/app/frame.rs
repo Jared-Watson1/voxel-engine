@@ -14,7 +14,6 @@ use crate::control::player::{self, PlayerMode, STEP_S};
 use crate::game::Game;
 use crate::harness::flight::Flight;
 use crate::harness::peaks::BenchPeaks;
-use crate::harness::peaks::waited_ms;
 use crate::harness::stats::FrameSections;
 use crate::harness::{
     Automation, AutomationAction, AutomationInputs, CAPTURE_TIMEOUT_S, capture, scripted,
@@ -35,8 +34,8 @@ const LONG_FRAME_MS: f64 = 2.0 * Budgets::FRAME_MS;
 
 /// A ship with screens this near has its instruments drawn.
 const PANEL_RANGE_M: f64 = 6.0;
-/// The game is asked for the instruments at most this often, a little under three frames at 60 Hz: in flight the
-/// horizon and the compass change in every one.
+/// The game is asked for the instruments at most this often, a little under three frames at 60 Hz:
+/// in flight the horizon and the compass change in every one.
 const PANEL_EVERY_S: f64 = 0.045;
 
 /// A frame's steps with the game that takes part in them.
@@ -75,7 +74,7 @@ impl Running {
         // Read from the system, so only for a report about ships.
         let watches_ships =
             matches!(self.automation, Automation::Measuring { .. }) && self.ships.stats().count > 0;
-        let waited_before = watches_ships.then(waited_ms).flatten();
+        self.ships.watch_waits(watches_ships);
 
         let ms_since = |t: Instant| t.elapsed().as_secs_f64() * 1.0e3;
         // The input hooks since the last frame ran outside of it and are in no other section.
@@ -181,7 +180,6 @@ impl Running {
             .map(|(_, light)| light);
         let ships = self.ships.draws(camera_m);
         let hologram_lines = self.hologram.lines();
-        let waited_ms = waited_before.and_then(|before| Some(waited_ms()? - before));
         let jobs_running = || self.jobs.all_stats().iter().map(|s| s.running).sum();
         let jobs_running = watches_ships.then(jobs_running).unwrap_or_default();
         sections.draw_list_ms = ms_since(draw_list_start);
@@ -260,7 +258,7 @@ impl Running {
                 self.peaks.cpu_ms_max = self.peaks.cpu_ms_max.max(cpu_ms);
                 self.record_stream(dt_s * 1.0e3);
                 let spent = self.ships.stats().spent;
-                self.peaks.ships.add(&spent, waited_ms, jobs_running);
+                self.peaks.ships.add(&spent, jobs_running);
                 if dt_s * 1.0e3 > LONG_FRAME_MS {
                     self.peaks.long_frames += 1;
                     self.peaks.long_frame_cpu_ms_sum += cpu_ms;
