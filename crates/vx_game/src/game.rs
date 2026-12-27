@@ -19,6 +19,7 @@ use crate::aboard::Hauler;
 use crate::args::{GameArgs, USAGE};
 use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
 use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
+use crate::map::Map;
 use crate::script::{Script, Trip};
 use crate::waypoints::Waypoints;
 
@@ -42,6 +43,7 @@ enum Action {
     /// Voxels added to the brush radius.
     StepBrushRadius(f64),
     ToggleHud,
+    ToggleMap,
     ToggleLandmarks,
     ToggleOverlay,
     Screenshot,
@@ -66,6 +68,7 @@ fn action(code: KeyCode, repeat: bool) -> Option<Action> {
         KeyCode::Backspace => Action::RemoveWaypoint,
         KeyCode::KeyB => Action::SwitchBrush,
         KeyCode::KeyH => Action::ToggleHud,
+        KeyCode::KeyM => Action::ToggleMap,
         KeyCode::KeyL => Action::ToggleLandmarks,
         KeyCode::F3 => Action::ToggleOverlay,
         KeyCode::F12 => Action::Screenshot,
@@ -151,6 +154,7 @@ pub struct VoxelGame {
     /// `--landmark-list`: open the list of landmarks of each new world.
     landmark_list_at_start: bool,
     hauler: Hauler,
+    map: Map,
     /// `--flight-test` or `--orbit-test`.
     script: Option<Script>,
 }
@@ -160,7 +164,7 @@ impl Game for VoxelGame {
     const TITLE: &'static str = "Voxel Engine";
     const USAGE: &'static str = USAGE;
     const CONTROLS: &'static str = "RMB look, WASD move, Space/E up, Q/C down, Shift boost, Ctrl slow, scroll speed, LMB brush, B dig/place, [ ] radius, \
-         , . time, - = exposure, F12 screenshot; \
+         , . time, - = exposure, M map, F12 screenshot; \
          in the pilot's seat: R engines, WASD, Space/C up/down, arrows drift, G legs, B turret, L lamps, X computer, 1 2 3 courses, E stand up";
 
     fn parse_arg(
@@ -179,6 +183,7 @@ impl Game for VoxelGame {
         for idle in args.idle_flags(ctx.args.no_ships) {
             tracing::error!("{idle}");
         }
+        ctx.hologram.hold(args.map);
         Self::new(args, ctx.args.start_brush_radius_voxels())
     }
 
@@ -247,6 +252,7 @@ impl Game for VoxelGame {
         } else if let Some(place) = self.hauler.middle_m(ctx) {
             self.waypoints.follow(HAULER, WorldPos::body_fixed(place));
         }
+        self.map.update(ctx, &self.hauler);
         if ctx.shell.automated && !ctx.shell.settled {
             return;
         }
@@ -276,14 +282,15 @@ impl Game for VoxelGame {
         }
     }
 
-    fn panel(&mut self, _ctx: &Ctx, egui: &egui::Context) -> bool {
-        self.hauler.panel(egui)
+    fn panel(&mut self, ctx: &Ctx, egui: &egui::Context) -> bool {
+        self.hauler.panel(ctx, egui)
     }
 
     fn ui(&mut self, ctx: &Ctx, egui: &egui::Context) {
         if self.show_hud {
             hud::draw(egui, &self.hud_data(ctx, egui.pixels_per_point()));
         }
+        self.map.draw(ctx, egui);
     }
 
     fn overlay_rows(&self) -> Vec<(&'static str, String)> {
@@ -321,6 +328,7 @@ impl VoxelGame {
             show_hud: !args.no_hud,
             landmark_list_at_start: args.landmark_list,
             hauler: Hauler::new(args.ship),
+            map: Map::default(),
             script: trip.map(|trip| Script::new(trip, args.flight_shots, args.flight_log)),
         }
     }
@@ -334,6 +342,7 @@ impl VoxelGame {
             Action::RemoveWaypoint => self.waypoints.remove_active(),
             Action::SwitchBrush => self.brush.switch(),
             Action::StepBrushRadius(voxels) => self.brush.step_radius(voxels),
+            Action::ToggleMap => ctx.hologram.hold(!ctx.hologram.is_held()),
             Action::ToggleHud => self.show_hud = !self.show_hud,
             Action::ToggleLandmarks => {
                 if let Some(d) = &mut self.discovery {
@@ -455,6 +464,7 @@ impl VoxelGame {
             on_ground: self.hauler.seen().is_some_and(|s| s.on_ground || s.afloat),
             seated: ctx.view.seat().is_some(),
             course: self.hauler.course_line(ctx),
+            map_held: ctx.hologram.is_held(),
             cursor_captured: ctx.shell.cursor_captured,
             pixels_per_point,
             status: ctx.shell.status.clone(),
@@ -542,6 +552,7 @@ mod tests {
             (KeyCode::Backspace, Action::RemoveWaypoint),
             (KeyCode::KeyB, Action::SwitchBrush),
             (KeyCode::KeyH, Action::ToggleHud),
+            (KeyCode::KeyM, Action::ToggleMap),
             (KeyCode::KeyL, Action::ToggleLandmarks),
             (KeyCode::F3, Action::ToggleOverlay),
             (KeyCode::F12, Action::Screenshot),

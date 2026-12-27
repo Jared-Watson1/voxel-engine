@@ -36,6 +36,8 @@ const NEAR_M: f64 = 0.3;
 const NEAR_THE_HATCH_M: f64 = 0.15;
 /// For how long a way is looked for before a step fails.
 const LOOKS_S: f64 = 5.0;
+/// For how long the map is looked at before its picture.
+const MAP_S: f64 = 1.0;
 /// How far ahead on its way the walker looks.
 const AHEAD_M: f64 = 0.7;
 
@@ -115,6 +117,8 @@ enum Step {
     Door(bool),
     /// A picture under this name.
     Shot(&'static str),
+    /// Holds up the map, until it shows, or puts it away.
+    Map(bool),
     /// A key of the pilot's.
     Press(KeyCode),
     /// Until the engines run and the ship knows where it is.
@@ -468,6 +472,11 @@ impl Script {
                     ctx.shell.capture_to = Some(dir.join(format!("{:02}-{name}.png", self.now)));
                 }
                 Ok(true)
+            }
+            Step::Map(held) => {
+                ctx.hologram.hold(held);
+                // It opens and turns to its places.
+                Ok(!held || (ctx.hologram.picture().is_some() && self.spent_s >= MAP_S))
             }
             Step::Press(key) => {
                 if key == KeyCode::Digit3 && seen.mode == FlightMode::Docked {

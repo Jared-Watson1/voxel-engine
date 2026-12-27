@@ -21,7 +21,8 @@ use super::goals::{Found, Goal, Search};
 use super::helm::Helm;
 use super::measure::{CourseRun, Results};
 use super::{
-    Script, Stage, Step, Trip, in_orbit_at, level_way, no_way, nose_off_deg, patience_s, trips,
+    MAP_S, Script, Stage, Step, Trip, in_orbit_at, level_way, no_way, nose_off_deg, patience_s,
+    trips,
 };
 use crate::aboard::{Player, see};
 use crate::courses::{self, Destination, Places, Press};
@@ -433,7 +434,8 @@ impl Rig {
                     self.results.at_the_hatch(Some(aboard), self.id, MAIN_SHIP);
                     true
                 }
-                Step::Shot(_) => true,
+                Step::Shot(_) | Step::Map(false) => true,
+                Step::Map(true) => spent_s >= MAP_S,
                 _ => spent_s >= WALK_S,
             };
             self.frame();

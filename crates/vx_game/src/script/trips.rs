@@ -32,6 +32,12 @@ fn sit() -> [Step; 3] {
     [Step::Near(SEAT), Step::Use(SEAT), Step::Wait(1.5)]
 }
 
+/// Up with the map for a picture, and away with it once the picture is taken.
+fn look_at_the_map(name: &'static str) -> [Step; 4] {
+    use Step::{Map, Shot, Wait};
+    [Map(true), Shot(name), Wait(0.5), Map(false)]
+}
+
 fn go_out(to_x: f64) -> [Step; 7] {
     let [foot, sill, inside] = go_in();
     let (near, open) = (Step::Near(DOOR), Step::Use(DOOR));
@@ -95,12 +101,15 @@ pub fn flight() -> Vec<Step> {
 pub fn orbit_by_hand() -> Vec<Step> {
     use Step::{Climb, Creep, Door, Fly, InOrbit, Land, Orbit, Press, Refused, Rise, Room};
     use Step::{RunDown, Running, Shot, Sink, StandUp, Still, Use, Wait};
-    let mut steps = vec![at(63.0, -4.0, 42.0), Use(DOOR), Door(true)];
+    let mut steps = vec![at(63.0, -4.0, 42.0)];
+    steps.extend(look_at_the_map("map-on-foot"));
+    steps.extend([Use(DOOR), Door(true)]);
     steps.extend(go_in());
     steps.extend(sit());
     steps.extend([Press(KeyCode::KeyR), Running, Shot("seat")]);
     steps.extend([Climb(900.0), Shot("cruise"), Climb(8000.0), Shot("fast")]);
     steps.extend([Rise, Shot("high"), Orbit, Shot("orbit")]);
+    steps.extend(look_at_the_map("map-in-orbit"));
     // Nobody at the stick from here on.
     steps.extend([StandUp, Wait(0.5), Room("crew"), Shot("crew")]);
     steps.extend([Step::Near(DOOR), Use(DOOR), Wait(1.5), Refused]);
@@ -124,10 +133,13 @@ fn walk_aboard() -> Vec<Step> {
     steps
 }
 
-/// Aboard in the valley, away by the key of a course, and a walk until the seat again.
+/// Aboard in the valley, away by the key of a course, and a walk until the seat again, with a look
+/// at the map before and after.
 fn leave_by(key: KeyCode) -> Vec<Step> {
     use Step::{Door, Press, Shot, StandUp, Use, Wait};
-    let mut steps = vec![at(63.0, -4.0, 42.0), Use(DOOR), Door(true)];
+    let mut steps = vec![at(63.0, -4.0, 42.0)];
+    steps.extend(look_at_the_map("map-on-foot"));
+    steps.extend([Use(DOOR), Door(true)]);
     steps.extend(go_in());
     steps.extend(sit());
     steps.extend([Shot("seat"), Press(key), Wait(0.5), StandUp]);
@@ -135,6 +147,7 @@ fn leave_by(key: KeyCode) -> Vec<Step> {
     steps.extend([Door(false), Shot("away")]);
     steps.extend(walk_aboard());
     steps.extend(sit());
+    steps.extend(look_at_the_map("map-on-the-way"));
     steps
 }
 
@@ -196,7 +209,7 @@ fn visit() -> Vec<Step> {
 /// In the seat on the course to the main ship: until both doors are open.
 fn dock_by_course() -> Vec<Step> {
     use Step::{Arrive, Close, Door, Shot, Wait};
-    vec![
+    let mut steps = vec![
         Close(200.0),
         Shot("main-ship"),
         Arrive(Destination::MainShip),
@@ -205,7 +218,9 @@ fn dock_by_course() -> Vec<Step> {
         Door(true),
         Wait(1.0),
         Shot("docked"),
-    ]
+    ];
+    steps.extend(look_at_the_map("map-docked"));
+    steps
 }
 
 /// From the valley to the main ship by its key alone, and home from its dock.
@@ -275,6 +290,9 @@ mod tests {
                 }
             }
             assert!(matches!(steps.last(), Some(Step::Shot(_))));
+            let ups = steps.iter().filter(|s| **s == Step::Map(true)).count();
+            let downs = steps.iter().filter(|s| **s == Step::Map(false)).count();
+            assert_eq!(ups, downs);
         }
     }
 }

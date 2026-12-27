@@ -16,9 +16,10 @@ use winit::keyboard::KeyCode;
 
 use crate::company::Company;
 use crate::courses::{self, Destination, Places, Press};
+use crate::map::Places as MapPlaces;
 use crate::mothership::{MainShip, NOT_YET};
-use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused};
-use crate::ships::instruments::{self, Aux, HeatEase, Held, Readings, mean_thrust};
+use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused, with_map};
+use crate::ships::instruments::{self, Aux, Chart, HeatEase, Held, Readings, mean_thrust};
 use crate::ships::{drive, hauler_path, path, spot};
 
 /// How far from the start the hauler may stand.
@@ -109,6 +110,8 @@ pub struct Hauler {
     readings: Option<Readings>,
     /// What the screens show, so that equal readings are not drawn twice.
     shown: Option<Readings>,
+    /// The planet on the green screen.
+    chart: Chart,
 }
 
 impl Hauler {
@@ -136,6 +139,7 @@ impl Hauler {
             levers: [0.0; drive::LEVERS.end - drive::LEVERS.start],
             readings: None,
             shown: None,
+            chart: Chart::default(),
         }
     }
 
@@ -155,6 +159,18 @@ impl Hauler {
         self.id
     }
 
+    /// The river valley: where the hauler stood first.
+    pub fn valley_m(&self) -> Option<DVec3> {
+        self.site.map(|site| site.pose.position_m)
+    }
+
+    /// The middle of the main ship as it is drawn, on a planet that has one.
+    pub fn main_ship_m(&self, ctx: &Ctx) -> Option<DVec3> {
+        let is_here = self.main_ship.is_here(ctx.ships) == Some(true);
+        let id = self.main_ship.id().filter(|_| is_here)?;
+        Some(ctx.ships.pose(id)?.position_m)
+    }
+
     pub fn main_ship(&self) -> Option<ShipId> {
         self.main_ship.id()
     }
@@ -168,6 +184,8 @@ impl Hauler {
 
     /// The first world gets the hauler; a rebuilt one keeps it where it is.
     pub fn scene_ready(&mut self, ctx: &mut Ctx) {
+        // Of the planet before.
+        self.chart = Chart::default();
         let Some(scene) = ctx.scene.as_deref() else {
             return;
         };
@@ -584,16 +602,25 @@ impl Hauler {
     }
 
     /// Draws the instruments; `false` while they show the same as before.
-    pub fn panel(&mut self, egui: &egui::Context) -> bool {
-        let Some(readings) = self
-            .readings
-            .as_ref()
-            .filter(|r| Some(*r) != self.shown.as_ref())
-        else {
+    pub fn panel(&mut self, ctx: &Ctx, egui: &egui::Context) -> bool {
+        let radius_m = ctx.ships.globe().map(|globe| globe.radius_m);
+        let is_new = if let Some(picture) = ctx.hologram.picture()
+            && let Some(radius_m) = radius_m
+            && let Some(places) = MapPlaces::of(ctx, self)
+        {
+            let contents = places.contents();
+            self.chart.update(egui, picture, &contents, radius_m)
+        } else {
+            false
+        };
+        let Some(readings) = &self.readings else {
             return false;
         };
+        if !is_new && Some(readings) == self.shown.as_ref() {
+            return false;
+        }
         let layer = egui::LayerId::new(egui::Order::Background, egui::Id::unique("instruments"));
-        instruments::draw(&egui.layer_painter(layer), readings);
+        instruments::draw(&egui.layer_painter(layer), readings, &self.chart);
         self.shown = Some(readings.clone());
         true
     }
@@ -603,6 +630,16 @@ impl Hauler {
         if ctx.view.player.mode != PlayerMode::Walk {
             return Vec::new();
         }
+        let lines = self.prompts_without_map(ctx);
+        let is_held = ctx.hologram.is_held();
+        let in_a_room = ctx.view.aboard().is_some() && ctx.view.seat().is_none();
+        if in_a_room && !is_held {
+            return lines;
+        }
+        with_map(lines, is_held)
+    }
+
+    fn prompts_without_map(&self, ctx: &Ctx) -> Vec<Prompt> {
         let Some(aim) = ctx.ships.aim(ctx.view) else {
             let Some(seen) = self.seen.filter(|s| s.seated) else {
                 // How a course ended matters on foot too.

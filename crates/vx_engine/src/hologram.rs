@@ -11,13 +11,13 @@ use std::time::Instant;
 
 use glam::{DQuat, DVec2, DVec3, Mat3, Quat, Vec2, Vec3};
 use vx_core::{CancelToken, JobSystem, Priority};
-use vx_render::{HologramLine, HologramMap, HologramMark, HologramView};
+use vx_render::{HologramLine, HologramMark, HologramView};
 use vx_worldgen::PlanetSampler;
 
 use crate::scene::world::STAGE_HOLOGRAM;
 use crate::ship::physics::ShipId;
 
-pub use vx_render::MarkShape;
+pub use vx_render::{HologramMap, MarkShape};
 
 /// Of the globe in the picture, and its radius in shares of the picture's height.
 /// The foot of its cone of light, 2.15 radii under the middle, just stays in the picture.
@@ -151,6 +151,11 @@ impl Hologram {
         Some(view.project(shown_at(at_m, self.radius_m), self.aspect))
     }
 
+    /// Radius of the globe on the screen in shares of the picture's height; 0 while it is away.
+    pub fn radius_on_screen(&self) -> f32 {
+        self.view(&[]).map_or(0.0, |view| view.radius)
+    }
+
     /// The planet's picture, once it is made.
     pub fn picture(&self) -> Option<&HologramMap> {
         self.picture.as_ref()
@@ -237,9 +242,11 @@ impl Hologram {
         lines.collect()
     }
 
-    /// The hologram of this frame; `None` while it is away.
+    /// The hologram of this frame; `None` while it is away, or in a window without a height or a
+    /// width.
     pub(crate) fn view<'a>(&'a self, lines: &'a [HologramLine<'a>]) -> Option<HologramView<'a>> {
-        if self.open == 0.0 {
+        let is_picture = self.aspect.is_finite() && self.aspect > 0.0;
+        if self.open == 0.0 || !is_picture {
             return None;
         }
         let open = (self.open * self.open * (3.0 - 2.0 * self.open)) as f32;
@@ -262,6 +269,15 @@ impl Hologram {
 fn shown_at(at_m: DVec3, radius_m: f64) -> Vec3 {
     let r_m = at_m.length();
     (at_m.normalize_or_zero() * squeezed(r_m, radius_m)).as_vec3()
+}
+
+/// How a globe lies that shows the direction `faces` (D106), from the planet's axes to x right, y
+/// up and z to the eye.
+pub fn turned_to(faces: DVec3) -> Quat {
+    let mut turn = Turn::default();
+    turn.face(faces);
+    turn.jump();
+    turn.rotation()
 }
 
 /// How the globe turns: always north up, by the longitude and the latitude of the eye over it.
