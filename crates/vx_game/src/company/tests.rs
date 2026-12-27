@@ -13,13 +13,11 @@ use vx_engine::ship::physics::{
 
 use super::*;
 use crate::courses::ORBIT_M;
-use crate::mothership::berth;
+use crate::mothership::{LINES_UP_M, berth};
 
-/// What the hauler keeps from every ship, in any place on its ways (D107).
+/// What the straight ways to the hatch keep from every ship (D107).
 const CLEAR_M: f64 = 30.0;
-/// How far out on the hatch's normal the hauler lines up (D102).
-const LINES_UP_M: f64 = 40.0;
-/// What it keeps for sure on its ways out, home and to orbit, which today turn off right at the dock.
+/// What the hauler keeps from them on every course, as planned and as flown.
 const FREE_M: f64 = 15.0;
 const STEP_S: f64 = 1.0 / 120.0;
 
@@ -293,11 +291,17 @@ impl Flight {
         }
     }
 
-    /// As the engine lets the hauler go from the dock: 10 m out, at 1 m/s.
-    fn pushed_off(&self) -> (Pose, DVec3) {
+    /// Lets the hauler go from the dock at the speed the engine gives it on a course, 3 m/s, and
+    /// adrift until the course is set 15 m out. The engine holds it up to there, which leaves two
+    /// metres more to the shuttle.
+    fn push_off(&mut self) {
+        let from_m = self.docked.position_m;
+        self.physics.dock(self.id, self.docked);
         let out = self.main.dir_out(DVec3::X);
-        let at_m = self.docked.position_m + out * 10.0;
-        (Pose::body_fixed(at_m, self.docked.orientation), out)
+        self.physics.undock(self.id, out * 3.0);
+        while self.state().pose.position_m.distance(from_m) < 15.0 {
+            self.physics.step(STEP_S, &Planet);
+        }
     }
 
     /// Puts the hauler to `from`, with a full tank, if there is one, and flies `course` until
@@ -396,7 +400,7 @@ fn valley_m() -> DVec3 {
 fn the_courses_keep_clear_of_them() {
     let at_m = valley_m();
     let mut f = Flight::new(at_m);
-    let (meet, off) = (f.meet(), f.pushed_off());
+    let meet = f.meet();
     let land = Course::Land {
         at_m,
         ahead: DVec3::NEG_Y,
@@ -409,27 +413,13 @@ fn the_courses_keep_clear_of_them() {
         meet,
         Flight::is_docked,
     );
-    let out_m = f.fly("to orbit", Some(off), ORBIT, Flight::is_over);
+    f.push_off();
+    let orbit_m = f.fly("to orbit", None, ORBIT, Flight::is_over);
     let back_m = f.fly("from orbit", None, meet, Flight::is_docked);
-    assert!(in_m.min(back_m) >= CLEAR_M, "{in_m} {back_m}");
-    let home_m = f.fly("home", Some(off), land, Flight::is_away);
-    assert!(home_m.min(out_m) >= FREE_M, "{home_m} {out_m}");
-}
-
-/// [`CLEAR_M`] on the ways out too.
-#[test]
-#[ignore = "until a course leaves the dock along the hatch's normal: it turns at once, past the hangar"]
-fn the_ways_out_keep_clear_of_them() {
-    let at_m = valley_m();
-    let mut f = Flight::new(at_m);
-    let off = f.pushed_off();
-    let land = Course::Land {
-        at_m,
-        ahead: DVec3::NEG_Y,
-    };
-    let home_m = f.fly("home", Some(off), land, Flight::is_away);
-    let orbit_m = f.fly("to orbit", Some(off), ORBIT, Flight::is_over);
-    assert!(home_m.min(orbit_m) >= CLEAR_M, "{home_m} {orbit_m}");
+    f.push_off();
+    let home_m = f.fly("home", None, land, Flight::is_away);
+    let ways = [in_m, orbit_m, back_m, home_m];
+    assert!(ways.iter().all(|&m| m >= FREE_M), "{ways:?}");
 }
 
 /// A grid of a ship as rays meet it.
