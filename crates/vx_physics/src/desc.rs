@@ -139,6 +139,10 @@ pub struct Handling {
     /// `None` for a ship that never leaves the calm law.
     #[serde(default)]
     pub fast: Option<FastFlight>,
+    /// What a pilot gets of a ship whose courses use more. All of it unless the sheet says
+    /// otherwise.
+    #[serde(default)]
+    pub by_hand: ByHand,
 }
 
 /// Flight high above the ground (D93).
@@ -147,6 +151,28 @@ pub struct FastFlight {
     pub accel_m_s2: f64,
     /// Greatest speed over the ground.
     pub top_m_s: f64,
+}
+
+/// The limits of flight by hand in a ship with more thrust than suits the keys (D93, D102).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ByHand {
+    /// Share of their greatest thrust that the main thrusters keep to. An empty tank and damage
+    /// take theirs from that.
+    pub thrust_share: f64,
+    /// These replace the ones of [`FastFlight`] where they are lower.
+    pub accel_m_s2: f64,
+    pub top_m_s: f64,
+}
+
+impl Default for ByHand {
+    fn default() -> Self {
+        Self {
+            thrust_share: 1.0,
+            accel_m_s2: f64::INFINITY,
+            top_m_s: f64::INFINITY,
+        }
+    }
 }
 
 /// A small calm ship: 40 m/s at most, 15 m/s near the ground, gentle turns.
@@ -163,6 +189,7 @@ impl Default for Handling {
             lean_rad: 0.45,
             hard_landing_m_s: 4.0,
             fast: None,
+            by_hand: ByHand::default(),
         }
     }
 }
@@ -204,6 +231,25 @@ impl Handling {
                 accel_m_s2: at_least(f.accel_m_s2, 0.5),
                 top_m_s: at_least(f.top_m_s, 1.0),
             }),
+            by_hand: self.by_hand.checked(),
+        }
+    }
+}
+
+impl ByHand {
+    /// A value that is no number does not limit.
+    fn checked(self) -> Self {
+        let or_all = |value: f64, least: f64, all: f64| {
+            if value.is_nan() {
+                all
+            } else {
+                value.max(least)
+            }
+        };
+        Self {
+            thrust_share: or_all(self.thrust_share, 0.01, 1.0).min(1.0),
+            accel_m_s2: or_all(self.accel_m_s2, 0.5, f64::INFINITY),
+            top_m_s: or_all(self.top_m_s, 1.0, f64::INFINITY),
         }
     }
 }

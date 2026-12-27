@@ -8,7 +8,9 @@ use rapier3d_f64::na::RealField;
 
 use crate::agility::Agility;
 use crate::computer::{Flight, axis};
-use crate::fast::{Fast, LAG_S, NEAR_ORBIT_M_S, NO_DIVE_BELOW_M, Place, air, view_pitch_rad};
+use crate::fast::{
+    FALLS_M_S, Fast, LAG_S, NEAR_ORBIT_M_S, NO_DIVE_BELOW_M, Place, air, view_pitch_rad,
+};
 use crate::lookout::{Senses, View, level};
 use crate::plan::Plan;
 use crate::{Controls, Course, CourseEnd, FlightMode, Globe, Phase, Progress};
@@ -337,8 +339,9 @@ impl Guide {
         };
         guide.phase = if guide.is_at_the_goal(senses, globe) {
             Phase::Approach
-        } else if height_m < LIFT_M
-            || (along.length() > SLOW_M_S && centre.length() < open_radius_m(globe))
+        } else if velocity.dot(up) > -FALLS_M_S
+            && (height_m < LIFT_M
+                || (along.length() > SLOW_M_S && centre.length() < open_radius_m(globe)))
         {
             // One that flies along the ground is flown as with keys, which see what is ahead.
             Phase::Lift

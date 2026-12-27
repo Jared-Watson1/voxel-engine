@@ -23,7 +23,7 @@ use crate::guide::Order;
 use crate::lookout::{
     Asks, Course, Lookout, Means, NOTHING_ASKED, Senses, View, bend_per_m, heading, level,
 };
-use crate::{Controls, FastFlight, FlightMode, Globe};
+use crate::{ByHand, Controls, FastFlight, FlightMode, Globe};
 
 /// The fast law takes over from the calm one this high over the ground, and gives back at
 /// [`CALM_BELOW_M`].
@@ -38,10 +38,8 @@ const DRAG_SHARE: f64 = 0.25;
 /// acceleration with the height out as well (D102), but for a gentle start from the calm law.
 const COURSE_DRAG_SHARE: f64 = 0.5;
 const COURSE_ACCEL_M: [f64; 2] = [300.0, 1500.0];
-/// Greatest acceleration by the pilot's keys, and the thrust per kilogram that the engines keep to
-/// for it (D93). Only a course, which knows its way, takes all there is.
-const BY_HAND_M_S2: f64 = 40.0;
-pub(crate) const BY_HAND_N_KG: f64 = 47.0;
+/// A ship on a course that sinks faster than this ends that with all it has.
+pub(crate) const FALLS_M_S: f64 = 20.0;
 /// Thrust that is left to hold the hull against the air, for the push of that.
 const HOLDS_AIR: f64 = 0.35;
 /// Speed allowed at any height, and the time to the ground that it has to leave above that.
@@ -284,23 +282,19 @@ fn horizon_turn(velocity_m_s: DVec3, centre_m: DVec3) -> DVec3 {
 }
 
 impl FastFlight {
-    /// What there is of it for a ship whose engines hold back for the pilot, or do not.
-    fn within(self, throttle: f64) -> Self {
-        let most = if throttle < 1.0 {
-            BY_HAND_M_S2
-        } else {
-            f64::INFINITY
-        };
+    /// What there is of it `by_hand`, or for a ship that is that `strong` still.
+    fn within(self, by_hand: &ByHand, strong: f64) -> Self {
+        let mix = |all: f64, most: f64| all - (all - most.min(all)) * (1.0 - strong);
         Self {
-            accel_m_s2: self.accel_m_s2.min(most),
-            ..self
+            accel_m_s2: mix(self.accel_m_s2, by_hand.accel_m_s2),
+            top_m_s: mix(self.top_m_s, by_hand.top_m_s),
         }
     }
 }
 
 impl<'a> Place<'a> {
     pub fn new(senses: &'a Senses<'a>, fast: FastFlight, up: DVec3, height_m: f64) -> Self {
-        let fast = fast.within(senses.throttle);
+        let fast = fast.within(&senses.desc.handling.by_hand, senses.strong);
         let centre = senses.weight.centre_out_m();
         let velocity = senses.state.velocity_m_s;
         let radius_m = centre.length();
@@ -343,7 +337,13 @@ impl<'a> Place<'a> {
             [CALM_BELOW_M, FULL_ACCEL_FROM_M]
         };
         let share = (height_m - from_m) / (to_m - from_m);
-        low + (self.fast.accel_m_s2 - low) * share.clamp(0.0, 1.0)
+        // A fall ends with all there is, however low.
+        let falls = if self.rises {
+            (-self.climb_m_s / FALLS_M_S).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        low + (self.fast.accel_m_s2 - low) * share.clamp(falls, 1.0)
     }
 
     pub fn accel(&self, push_dir: DVec3) -> f64 {
@@ -667,6 +667,7 @@ impl Fast {
             return (FlightMode::Fast, None);
         };
         let place = Place::new(senses, fast, up, view.height_m);
+        (self.nose_rad, self.on_course) = (0.0, false);
         // The key ahead asks for no more than the round orbit, which the ship is in.
         let coasts = axis(controls.up) == 0.0
             && axis(controls.starboard) == 0.0
@@ -676,7 +677,6 @@ impl Fast {
             return (mode, wish);
         }
         self.round = Round::No;
-        (self.nose_rad, self.on_course) = (0.0, false);
         self.low = place.height_m < NO_DIVE_BELOW_M;
         let wished = self.wished(controls, &globe, &place, view);
         let step = (self.accel_limit(&place) / BUILD_UP_S) * senses.dt_s;

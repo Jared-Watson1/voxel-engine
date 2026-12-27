@@ -69,6 +69,18 @@ impl Rig {
                 h > 20.0 && level && sampler.river_at(up).is_none()
             })
             .expect("level land");
+        Self::above(scene, model, up, height_m)
+    }
+
+    /// The same over a place in the direction `up`, which the caller knows to be level.
+    pub fn above(
+        scene: PlanetScene,
+        model: impl FnOnce() -> ShipModel + Send + 'static,
+        up: DVec3,
+        height_m: f64,
+    ) -> Self {
+        let sampler = scene.sampler();
+        let r = sampler.radius_m();
         let ground = r + sampler.height_m(up);
         let jobs = jobs();
         let mut ships = Ships::new(true);

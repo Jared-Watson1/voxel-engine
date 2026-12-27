@@ -365,6 +365,8 @@ impl Ship {
 }
 
 #[cfg(test)]
+mod by_hand;
+#[cfg(test)]
 pub(super) mod speed;
 #[cfg(test)]
 pub(crate) mod tests;
