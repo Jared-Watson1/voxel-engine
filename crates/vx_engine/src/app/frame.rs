@@ -182,6 +182,8 @@ impl Running {
         let ships = self.ships.draws(camera_m);
         let hologram_lines = self.hologram.lines();
         let waited_ms = waited_before.and_then(|before| Some(waited_ms()? - before));
+        let jobs_running = || self.jobs.all_stats().iter().map(|s| s.running).sum();
+        let jobs_running = watches_ships.then(jobs_running).unwrap_or_default();
         sections.draw_list_ms = ms_since(draw_list_start);
         let render_start = Instant::now();
         let rendered = {
@@ -257,7 +259,8 @@ impl Running {
                 self.bench_samples.push(dt_s * 1.0e3, cpu_ms);
                 self.peaks.cpu_ms_max = self.peaks.cpu_ms_max.max(cpu_ms);
                 self.record_stream(dt_s * 1.0e3);
-                self.peaks.ships.add(&self.ships.stats().spent, waited_ms);
+                let spent = self.ships.stats().spent;
+                self.peaks.ships.add(&spent, waited_ms, jobs_running);
                 if dt_s * 1.0e3 > LONG_FRAME_MS {
                     self.peaks.long_frames += 1;
                     self.peaks.long_frame_cpu_ms_sum += cpu_ms;

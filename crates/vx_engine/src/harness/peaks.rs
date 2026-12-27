@@ -75,6 +75,13 @@ pub struct ShipPeaks {
     /// How long the main thread waited in that frame for a processor that others had, up to the
     /// drawing. It tells a slow ship from a busy machine. `None` where the system does not say.
     pub worst_waited_ms: Option<f64>,
+    /// Jobs that ran in that frame when its draws were listed: with all workers busy they and the
+    /// main thread compete for the processors.
+    pub worst_jobs_running: usize,
+    /// The same frames and the longest without what the main thread waited in them: at least that
+    /// was the ships' own work.
+    pub over_budget_own: u32,
+    pub own_ms_max: f64,
     /// GPU passes, over [`BenchPeaks::gpu_samples`].
     pub shadow_ms_sum: f64,
     pub light_ms_sum: f64,
@@ -88,7 +95,7 @@ pub(crate) fn waited_ms() -> Option<f64> {
 }
 
 impl ShipPeaks {
-    pub(crate) fn add(&mut self, spent: &Spent, waited_ms: Option<f64>) {
+    pub(crate) fn add(&mut self, spent: &Spent, waited_ms: Option<f64>, jobs_running: usize) {
         self.frames += 1;
         self.main_ms_sum += spent.main_ms;
         self.main_ms_max = self.main_ms_max.max(spent.main_ms);
@@ -96,9 +103,13 @@ impl ShipPeaks {
         self.ground_ms_max = self.ground_ms_max.max(spent.ground_ms);
         self.plan_ms_max = self.plan_ms_max.max(spent.plan_ms);
         self.over_budget += u32::from(spent.main_ms > Budgets::SHIP_MAIN_MS);
+        let own_ms = spent.main_ms - waited_ms.unwrap_or(0.0);
+        self.over_budget_own += u32::from(own_ms > Budgets::SHIP_MAIN_MS);
+        self.own_ms_max = self.own_ms_max.max(own_ms);
         if spent.main_ms > self.worst.main_ms {
             self.worst = *spent;
             self.worst_waited_ms = waited_ms;
+            self.worst_jobs_running = jobs_running;
         }
     }
 }
@@ -121,4 +132,28 @@ pub struct StreamPeaks {
     pub world_ms_sum: f64,
     pub fading_max: usize,
     pub ghosts_max: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_for_a_processor_is_not_the_ships_own_work() {
+        let mut peaks = ShipPeaks::default();
+        let frame = |main_ms| Spent {
+            main_ms,
+            ..Spent::default()
+        };
+        peaks.add(&frame(2.4), Some(2.0), 15);
+        peaks.add(&frame(1.2), Some(0.0), 3);
+        // The system does not say.
+        peaks.add(&frame(1.1), None, 0);
+        assert_eq!((peaks.over_budget, peaks.over_budget_own), (3, 2));
+        assert_eq!(peaks.own_ms_max, 1.2);
+        assert_eq!(
+            (peaks.worst_waited_ms, peaks.worst_jobs_running),
+            (Some(2.0), 15)
+        );
+    }
 }

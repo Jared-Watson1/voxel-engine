@@ -223,3 +223,67 @@ fn a_ship_that_skids_on_the_flat_is_not_on_too_steep_a_slope() {
         }
     }
 }
+
+/// Remembers where it was asked for the ground.
+struct Asked<'a>(&'a Site, std::cell::RefCell<Vec<DVec3>>);
+
+impl Surroundings for Asked<'_> {
+    fn gravity_m_s2(&self, p_m: DVec3, v_m_s: DVec3) -> DVec3 {
+        self.0.gravity_m_s2(p_m, v_m_s)
+    }
+
+    fn air_density_kg_m3(&self, p_m: DVec3) -> f64 {
+        self.0.air_density_kg_m3(p_m)
+    }
+
+    fn above_water_m(&self, p_m: DVec3) -> Option<f64> {
+        self.0.above_water_m(p_m)
+    }
+
+    fn above_ground_m(&self, p_m: DVec3) -> f64 {
+        self.1.borrow_mut().push(p_m);
+        self.0.above_ground_m(p_m)
+    }
+}
+
+/// Straight on and in a steady turn the points are off by less than a tile of ground, which the
+/// engine makes at least a 32nd of the distance wide.
+#[test]
+fn the_ground_is_asked_for_where_it_was_foretold() {
+    for turn in [0.0, 1.0] {
+        let site = Site::planet();
+        let mut physics = Physics::new();
+        let id = physics.add_ship(boxy(), site.above(150.0));
+        assert!(physics.looks_ahead(id, 1..9, DT_S).is_empty());
+        let controls = physics.controls_mut(id).unwrap();
+        (controls.engines, controls.computer) = (true, true);
+        (controls.ahead, controls.turn) = (1.0, turn);
+        for _ in 0..1_200 {
+            physics.step(DT_S, &site);
+        }
+        let foretold = physics.looks_ahead(id, 9..13, DT_S);
+        assert_eq!(foretold.len(), if turn == 0.0 { 8 } else { 16 });
+        let asked = Asked(&site, std::cell::RefCell::default());
+        for step in 1..13 {
+            if step == 9 {
+                asked.1.borrow_mut().clear();
+            }
+            physics.step(DT_S, &asked);
+        }
+        let asked = asked.1.into_inner();
+        let mut far_m = 0.0_f64;
+        for (at_m, away_m) in foretold {
+            let off = asked.iter().map(|p| {
+                let off = *p - at_m;
+                (off - site.up() * off.dot(site.up())).length()
+            });
+            let off_m = off.fold(f64::INFINITY, f64::min);
+            assert!(
+                off_m < 0.5 + away_m / 32.0,
+                "{off_m} m off, {away_m} m away"
+            );
+            far_m = far_m.max(away_m);
+        }
+        assert!(far_m > 30.0, "{far_m}");
+    }
+}

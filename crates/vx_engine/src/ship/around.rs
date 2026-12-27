@@ -186,6 +186,15 @@ fn seen_above_ground_m(sampler: &PlanetSampler, p: DVec3, away_m: f64) -> f64 {
     }
 }
 
+/// Makes the tiles of ground that these points will be measured in, `away_m` from their ship. They
+/// are made once and kept, and hold the same whoever makes them.
+pub(crate) fn make_ground(sampler: &PlanetSampler, points: &[(DVec3, f64)]) {
+    for &(p, away_m) in points {
+        seen_above_ground_m(sampler, p, away_m);
+        water_radius_m(sampler, p);
+    }
+}
+
 /// The planet without what lies on it, for questions between two steps too.
 #[derive(Clone)]
 pub(crate) struct Sky {

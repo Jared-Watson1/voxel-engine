@@ -1,19 +1,21 @@
 //! The ships' part of a fixed step (D81): flight over the ground there is, doors and ramps, and
 //! what a walker meets of them.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use glam::DVec3;
-use vx_core::Pose;
+use vx_core::{CancelToken, Pose, Priority};
 use vx_physics::{FlightMode, Physics, ShipId};
 
 use super::aboard::Deck;
-use super::around::{Around, Sky, Terrain};
+use super::around::{Around, Sky, Terrain, make_ground};
 use super::dock::{DoorUse, Link};
 use super::fleet::{Ship, Ships, ms_since};
 use super::ground::Place;
 use crate::app::motion::Ground;
 use crate::control::player::{Footing, Player, PlayerMode};
+use crate::scene::world::STAGE_SHIP_GROUND;
 
 /// A sleeping ship keeps its ground while the player is this near.
 const GROUND_KEPT_M: f64 = 2_000.0;
@@ -21,6 +23,13 @@ const GROUND_KEPT_M: f64 = 2_000.0;
 const OFF_THE_GROUND_M: f64 = 1.0;
 /// How far around a ship the walker meets it.
 const BESIDE_M: f64 = 1.5;
+/// The flight computer measures the ground at a few points of the way in every step, and most of
+/// the time goes into tiles of ground that nothing has touched yet. A job makes those this many
+/// steps ahead. What it does not finish in time the step makes itself, so that a flight never
+/// depends on when a job is done (rule 8).
+const GROUND_MADE_AHEAD_STEPS: u32 = 8;
+/// Steps between two such jobs.
+const GROUND_MADE_EVERY_STEPS: u32 = 4;
 
 impl Ships {
     /// One fixed step of `dt_s`: the ships' flight, then their doors, ramps and what they block.
@@ -126,12 +135,34 @@ impl Ships {
             self.physics.step(dt_s, &around);
         }
         self.sky = Some(sky);
+        self.make_ground_ahead(dt_s, terrain);
         self.spent.step_ms += ms_since(begin);
         for ship in &mut self.ships {
             if ship.parked.is_none() && !ship.only_stands() {
                 ship.take_state(&self.physics);
             }
         }
+    }
+
+    /// Starts the job that makes the ground which the flight computers will ask for.
+    fn make_ground_ahead(&mut self, dt_s: f64, terrain: &Terrain) {
+        self.steps_flown = self.steps_flown.wrapping_add(1);
+        if !self.steps_flown.is_multiple_of(GROUND_MADE_EVERY_STEPS) {
+            return;
+        }
+        let from = GROUND_MADE_AHEAD_STEPS + 1;
+        let steps = from..from + GROUND_MADE_EVERY_STEPS;
+        let flying = self.ships.iter().filter(|s| s.parked.is_none());
+        let points: Vec<(DVec3, f64)> = (flying.filter_map(|s| s.flown))
+            .flat_map(|id| self.physics.looks_ahead(id, steps.clone(), dt_s))
+            .collect();
+        if points.is_empty() {
+            return;
+        }
+        let sampler = Arc::clone(terrain.sampler);
+        let job = move |_: &CancelToken| make_ground(&sampler, &points);
+        let soon = Priority::streaming(0);
+        (terrain.jobs).spawn(STAGE_SHIP_GROUND, soon, CancelToken::new(), job);
     }
 
     /// The water at every ship, for [`Around`].

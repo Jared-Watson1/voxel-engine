@@ -336,3 +336,42 @@ fn no_patch_is_waited_for_only_above_all_that_the_generator_adds() {
     }
     assert!(sky_m(&PlanetParams::load_preset("default").unwrap()) > 2_160.0);
 }
+
+/// A look ahead asks for the same patches in the same steps whether the jobs are quick or do
+/// nothing at all, and no step starts more than its share.
+#[test]
+fn what_is_wanted_when_depends_on_the_steps_alone() {
+    let scene = crate::scene::tests::scene();
+    let r = scene.terrain().planet.radius_m();
+    let up = DVec3::new(0.6, 0.48, 0.64);
+    let way = up.any_orthonormal_vector();
+    let run = |pause: Duration| {
+        let terrain = scene.terrain();
+        let (mut physics, mut ground) = (Physics::new(), GroundPatches::default());
+        let height_m = terrain.sampler.height_m(up) + 60.0;
+        let mut counts = Vec::new();
+        for step in 0..120 {
+            let place = Place {
+                centre_m: (up * r + way * (1.5 * f64::from(step))).normalize() * (r + height_m),
+                radius_m: 14.0,
+                velocity_m_s: way * 180.0,
+                asleep: false,
+                wanted: true,
+            };
+            let before = ground.generation;
+            ground.update(&terrain, &[Some(place)], &mut physics);
+            assert!(ground.generation - before <= MOST_NEW as u64);
+            counts.push((
+                ground.generation,
+                ground.patches.keys().copied().collect::<Vec<_>>(),
+            ));
+            std::thread::sleep(pause);
+        }
+        counts
+    };
+    let quick = run(Duration::ZERO);
+    let started = quick.last().map_or(0, |(started, _)| *started);
+    println!("{started} patches started");
+    assert!(started > 40);
+    assert!(quick == run(Duration::from_millis(2)));
+}

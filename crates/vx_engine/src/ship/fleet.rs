@@ -164,6 +164,8 @@ pub struct Ships {
     pub(super) next_id: u32,
     pub(super) physics: Physics,
     pub(super) ground: GroundPatches,
+    /// Counts the steps, for [`Ships::step`].
+    pub(super) steps_flown: u32,
     /// The ships in docks, on their way in or on their way out.
     pub(super) links: Vec<Link>,
     /// The planet of the last step, `None` while there is none.
@@ -254,6 +256,7 @@ impl Ships {
             next_id: 0,
             physics: Physics::new(),
             ground: GroundPatches::default(),
+            steps_flown: 0,
             links: Vec::new(),
             sky: None,
             draw,
