@@ -903,7 +903,12 @@ impl Guide {
         let level_part = (off.length() / ends_s).min(LEVEL_MOST * part);
         let climb_part = (part * part - level_part * level_part).sqrt();
         let turning_s = self.turn_s * TURN_IN_CLIMB * (nears / FAST_CLIMB_M_S).clamp(0.0, 1.0);
-        let brakes_at = stops_after(turning_s + LAG_S * 0.5, rise_m, climb_part, INTO_ORBIT_PER_S);
+        let brakes_at = stops_after(
+            turning_s + LAG_S * 0.5,
+            rise_m,
+            climb_part,
+            INTO_ORBIT_PER_S,
+        );
         if self.phase == Phase::Go && nears > SLOW_M_S && nears >= brakes_at {
             self.phase = Phase::Brake;
         } else if self.phase == Phase::Brake && nears < 0.0 && rise_m > ORBIT_NEAR_M {
@@ -1027,9 +1032,7 @@ impl Guide {
             ..Controls::default()
         };
         if self.phase < Phase::Approach {
-            if self.phase == Phase::Lift
-                && view.height_m > LIFT_M
-                && view.pace.length() < SLOW_M_S
+            if self.phase == Phase::Lift && view.height_m > LIFT_M && view.pace.length() < SLOW_M_S
             {
                 self.phase = Phase::Climb;
             }

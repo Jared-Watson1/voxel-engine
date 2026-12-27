@@ -764,8 +764,7 @@ impl Trips {
         let was_docked = self.rig.ships.docking(id).is_some();
         let before_kg = self.rig.state().fuel_kg;
         self.rig.ships.set_course(id, course).unwrap();
-        let mut log =
-            String::from("time_s,height_m,climb_m_s,along_ground_m_s,accel_m_s2,phase\n");
+        let mut log = String::from("time_s,height_m,climb_m_s,along_ground_m_s,accel_m_s2,phase\n");
         let (mut room_m, mut before) = (f64::INFINITY, self.rig.state().velocity_m_s);
         let mut steps = 0;
         while let Some(now) = self.rig.ships.course(id) {
@@ -830,7 +829,10 @@ fn the_courses_keep_their_times() {
     let to_dock = trips.to_dock();
     let mut late = vec![];
     let mut burnt_kg = 0.0;
-    for ((name, most_s), course) in TIMES_S.into_iter().zip([orbit, to_dock, to_valley, to_dock]) {
+    for ((name, most_s), course) in TIMES_S
+        .into_iter()
+        .zip([orbit, to_dock, to_valley, to_dock])
+    {
         let (seconds, kg, room_m) = trips.fly(name, course);
         assert!(room_m > CLEAR_OF_DOCK_M, "{name}: {room_m}");
         burnt_kg += kg;

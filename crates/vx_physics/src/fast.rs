@@ -58,7 +58,7 @@ pub(crate) const LAG_S: f64 = 1.0 / SPEED_GAIN;
 const HEIGHT_GAIN: f64 = 0.2;
 const MAX_BACK_M_S: f64 = 50.0;
 /// The wished acceleration goes from nothing to all that is allowed in this time.
-const BUILD_UP_S: f64 = 1.0;
+pub(crate) const BUILD_UP_S: f64 = 1.0;
 /// Share of the acceleration that the speed along the ground gets before the climb does, for a
 /// ship that is to stop and for any other.
 const BRAKE_FIRST: f64 = 0.9;
@@ -581,6 +581,8 @@ pub(crate) struct Fast {
     /// How far down the nose of a hull points that lies as it likes: 0 but on a course into an
     /// orbit, which ends with the horizon in view.
     nose_rad: f64,
+    /// The last step was one of a course.
+    on_course: bool,
     pub lookout: Lookout,
     /// Height over the highest ground that comes soon.
     over_m: f64,
@@ -614,6 +616,7 @@ impl Fast {
             arc: Arc::new(senses),
             off_rad: DVec3::ZERO,
             nose_rad: 0.0,
+            on_course: false,
             over_m: f64::INFINITY,
             lookout: calm.map_or_else(Lookout::default, |c| c.lookout.clone()),
         }
@@ -653,7 +656,7 @@ impl Fast {
             return (mode, wish);
         }
         self.round = Round::No;
-        self.nose_rad = 0.0;
+        (self.nose_rad, self.on_course) = (0.0, false);
         self.low = place.height_m < NO_DIVE_BELOW_M;
         let wished = self.wished(controls, &globe, &place, view);
         let step = (self.accel_limit(&place) / BUILD_UP_S) * senses.dt_s;
@@ -689,7 +692,7 @@ impl Fast {
         let faces = (level(order.face, place.up).try_normalize())
             .unwrap_or_else(|| heading(&senses.state.pose, place.up));
         self.goes_on(place, faces);
-        self.nose_rad = order.nose_rad;
+        (self.nose_rad, self.on_course) = (order.nose_rad, true);
         let step = (self.accel_limit(place) / BUILD_UP_S) * senses.dt_s;
         self.accel_m_s2 += (order.accel_m_s2 - self.accel_m_s2).clamp_length_max(step);
         match order.pose {
@@ -715,7 +718,8 @@ impl Fast {
         self.off_rad = pose.dir_in(turn_between(pose.orientation, wanted));
         let asked = pose.dir_in(thrust);
         let agility = Agility::in_space(senses, thrust.normalize_or(pose.dir_out(DVec3::Y)), 0.0);
-        let turn = turn_to(senses, &agility, wanted, turning_rad_s, DVec3::ZERO) - pose.dir_in(spin);
+        let turn =
+            turn_to(senses, &agility, wanted, turning_rad_s, DVec3::ZERO) - pose.dir_in(spin);
         let greatest = agility.spin_rad_s2.min(DVec3::ONE);
         Wish {
             axes: [DVec3::X, DVec3::Y, DVec3::NEG_Z],
@@ -1197,12 +1201,16 @@ impl Fast {
             };
 
         let agility = Agility::in_space(senses, pose.dir_out(along), given);
-        // The air is held against with all there is, or it would take the hull along.
-        let greatest = agility.spin_rad_s2;
-        let gentle = greatest.min(DVec3::ONE);
-        let spin = turn_to(senses, &agility, wanted, turning_rad_s, DVec3::ZERO)
-            .clamp(-gentle, gentle)
-            - pose.dir_in(air(senses).1);
+        let turn = turn_to(senses, &agility, wanted, turning_rad_s, DVec3::ZERO);
+        let by_air = pose.dir_in(air(senses).1);
+        let gentle = agility.spin_rad_s2.min(DVec3::ONE);
+        // On a course, which climbs faster, the air is held against with all there is: it would
+        // take the hull along.
+        let (spin, greatest) = if self.on_course {
+            (turn.clamp(-gentle, gentle) - by_air, agility.spin_rad_s2)
+        } else {
+            (turn - by_air, gentle)
+        };
         Wish {
             axes: [DVec3::X, along, DVec3::X.cross(along)],
             push_m_s2: DVec3::new(asked.x.clamp(-ASIDE_M_S2, ASIDE_M_S2), given, 0.0),
@@ -1239,8 +1247,8 @@ impl Fast {
         let (pitch, lean, _) = tilt(face);
         let along = level(aim, up);
         // A burn in an orbit has no level to keep, and pitches all the way.
-        self.turned_away =
-            !burns && (lean.abs() > LEAN_RAD[i] || (arc.swings() && (pitch - nose).abs() > PITCH_RAD[i]));
+        self.turned_away = !burns
+            && (lean.abs() > LEAN_RAD[i] || (arc.swings() && (pitch - nose).abs() > PITCH_RAD[i]));
         let [from, to] = BROADSIDE_SHARE;
         let in_air = smooth((self.broadside(senses) - from) / (to - from));
         let mut held_level = false;
