@@ -568,7 +568,7 @@ fn taking_over_in_every_phase() {
                 assert!(last.level > held.level - 10.0);
             }
             // The push of a course builds up by 0.83 m/s2 in a step.
-            assert!(step < 2.0 && climb < 0.5);
+            assert!(step < 1.25 && climb < 0.5);
             if let Err(e) = ship.physics.set_course(ship.id, course, &Turning) {
                 panic!("{name}: {e}");
             }
@@ -954,7 +954,7 @@ fn a_course_from_an_orbit_starts_without_a_kick() {
             false
         });
         println!("@ {name}: accel changes by {jump:.2} in a step, by {soon:.2} in 0.1 s");
-        assert!(ship.state().course.is_some() && jump < 1.5 && soon < 6.0);
+        assert!(ship.state().course.is_some() && jump < 1.0 && soon < 4.0);
     }
 }
 

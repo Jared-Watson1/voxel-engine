@@ -186,9 +186,10 @@ pub(crate) struct Guide {
     way: DVec3,
     /// Time lost while the ship turns round.
     turn_s: f64,
-    turn_in_climb: f64,
     /// Since when it does.
     turning_s: f64,
+    /// See [`TURN_IN_CLIMB`].
+    turn_in_climb: f64,
     /// The way out of a dock, while the ship is on it.
     leaves: Option<Leaves>,
     /// The axes that do not count as the pilot's.
