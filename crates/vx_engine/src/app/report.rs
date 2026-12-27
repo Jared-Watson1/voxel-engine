@@ -123,7 +123,7 @@ impl Running {
         }
         uses.push(BudgetUse::bytes(
             "gpu hologram memory",
-            self.hologram.gpu_bytes(),
+            memory.hologram_bytes,
             Budgets::GPU_HOLOGRAM_BYTES,
         ));
         if let Some(c) = self.renderer.cull_stats() {

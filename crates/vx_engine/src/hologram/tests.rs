@@ -9,6 +9,8 @@ use crate::scene::world::STAGE_NAMES;
 
 const DT_S: f64 = 1.0 / 60.0;
 const WIDE: f32 = 16.0 / 9.0;
+/// Of the cone under the globe in `hologram.wgsl`, in radii.
+const CONE_FOOT: f32 = 2.15;
 
 fn planet(seed: u64) -> Arc<PlanetSampler> {
     let mut params = PlanetParams::default().with_radius_km(300.0);
@@ -167,7 +169,8 @@ fn a_new_world_brings_its_own_picture() {
     let of = |planet| picture::make(planet, picture::SIZE, &CancelToken::new());
     assert!(hologram.picture() == of(&second).as_ref());
     assert!(hologram.picture() != of(&first).as_ref());
-    assert!(hologram.gpu_bytes() <= vx_core::Budgets::GPU_HOLOGRAM_BYTES);
+    let bytes = size_of_val(hologram.picture().unwrap().texels.as_slice());
+    assert!(bytes <= vx_core::Budgets::GPU_HOLOGRAM_BYTES);
     // It is handed over once.
     assert!(hologram.take_new_picture().is_none());
 }
@@ -185,12 +188,24 @@ fn it_lags_a_view_that_turns_and_stays_in_the_picture() {
             let reach = REACH * view.radius;
             assert!(view.centre[0] > 0.5 || aspect < 1.0);
             assert!(view.centre[0] + reach / aspect <= 1.0 + 1.0e-6);
-            assert!(view.centre[1] + reach <= 1.0);
+            assert!(view.centre[1] + CONE_FOOT * view.radius <= 1.0);
         }
         for _ in 0..60 {
             hologram.update(DQuat::from_rotation_y(turned), None, aspect, DT_S);
         }
         assert!((hologram.view(&[]).unwrap().centre[0] - 0.5).abs() < 1.0e-3);
+    }
+    // Up as fast as can be: the globe goes down in the picture.
+    let mut lowest = 0.0_f32;
+    for n in 0..20 {
+        let up = DQuat::from_rotation_x(0.1 * f64::from(n));
+        hologram.update(up, None, WIDE, DT_S);
+        let view = hologram.view(&[]).unwrap();
+        lowest = lowest.max(view.centre[1] + CONE_FOOT * view.radius);
+    }
+    assert!((0.98..=1.0).contains(&lowest), "{lowest}");
+    for _ in 0..60 {
+        hologram.update(DQuat::IDENTITY, None, WIDE, DT_S);
     }
     // A ship that turns takes the hand with it.
     let ship = |angle| Some((ShipId(1), DQuat::from_rotation_y(angle)));

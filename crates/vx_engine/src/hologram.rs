@@ -20,8 +20,9 @@ use crate::ship::physics::ShipId;
 pub use vx_render::MarkShape;
 
 /// Of the globe in the picture, and its radius in shares of the picture's height.
-const CENTRE: [f32; 2] = [0.5, 0.66];
-const RADIUS: f32 = 0.17;
+/// The foot of its cone of light, 2.15 radii under the middle, just stays in the picture.
+const CENTRE: [f32; 2] = [0.5, 0.62];
+const RADIUS: f32 = 0.16;
 /// The same against the width, for a picture higher than wide.
 const RADIUS_OF_WIDTH: f32 = 0.34;
 /// How far from its middle marks may lie, in radii. They stay in the picture too.
@@ -195,12 +196,6 @@ impl Hologram {
                 None
             }
         }
-    }
-
-    /// Bytes of the picture on the GPU.
-    pub(crate) fn gpu_bytes(&self) -> usize {
-        let texels = self.picture.as_ref().map(|p| p.texels.as_slice());
-        texels.map_or(0, size_of_val)
     }
 
     /// Once a frame, after the game has said what it shows. `view` is how the view lies, and the
