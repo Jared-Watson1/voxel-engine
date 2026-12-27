@@ -186,6 +186,7 @@ impl Hauler {
     pub fn scene_ready(&mut self, ctx: &mut Ctx) {
         // Of the planet before.
         self.chart = Chart::default();
+        self.shown = None;
         let Some(scene) = ctx.scene.as_deref() else {
             return;
         };
