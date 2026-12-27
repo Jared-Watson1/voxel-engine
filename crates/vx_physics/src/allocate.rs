@@ -137,7 +137,7 @@ impl Allocator {
             let mut rest = along;
             if t.swing.is_some() {
                 let side = settings.next().copied().unwrap_or(0.0);
-                if along.max(side.abs()) > wish.least_to_swing {
+                if along.max(side.abs()) > wish.least_to_swing * senses.throttle {
                     targets[i].swing_rad = RealField::atan2(side, along);
                 }
                 let (sin, cos) = sin_cos(states[i].swing_rad);
@@ -148,7 +148,7 @@ impl Allocator {
                 low: 0.0,
                 high: if wish.engines_out { 0.0 } else { limits[i] },
                 rest,
-                cost: ENGINE_COST,
+                cost: engine_cost(senses),
             });
         }
         self.real = allocate(&real, wanted, weights, &self.real, ROUNDS);
@@ -223,7 +223,7 @@ impl Wish {
                 low: 0.0,
                 high: limits[i],
                 rest: share_straight(t.direction) * limits[i],
-                cost: ENGINE_COST,
+                cost: engine_cost(senses),
             });
             if let Some(swing) = &t.swing {
                 let side = across(swing, t);
@@ -232,12 +232,17 @@ impl Wish {
                     low: sin_cos(swing.min_rad).0 * limits[i],
                     high: sin_cos(swing.max_rad).0 * limits[i],
                     rest: share_across(side) * limits[i],
-                    cost: ENGINE_COST,
+                    cost: engine_cost(senses),
                 });
             }
         }
         ideal
     }
+}
+
+/// Engines that hold back cost as much as weaker ones that do not.
+fn engine_cost(senses: &Senses) -> f64 {
+    ENGINE_COST / (senses.throttle * senses.throttle)
 }
 
 /// Jets come first in the search, so that they answer first.

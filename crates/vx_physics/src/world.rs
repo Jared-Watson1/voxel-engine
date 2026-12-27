@@ -10,7 +10,7 @@ use rapier3d_f64::pipeline::PhysicsWorld;
 use vx_core::Pose;
 
 use crate::allocate::Balance;
-use crate::computer::{Answer, Computer, LEGS_IN_M_S};
+use crate::computer::{Answer, Computer, LEGS_IN_M_S, RISES_FROM_M};
 use crate::forces::{self, Load, Moment, ThrusterTarget, Weight};
 use crate::ground::{Bounds, Ground, Patches, from_lib, pose_to_lib, rotation_from_lib, to_lib};
 use crate::guide::Guide;
@@ -39,6 +39,8 @@ const BOUNCE_S: f64 = 1.0;
 /// Refuelling on the ground with the engines off, and the share of the tank it goes up to.
 const REFILL_KG_S: f64 = 20.0;
 const REFILL_SHARE: f64 = 0.25;
+/// A ship that climbs or sinks slower than this holds its height.
+const HELD_CLIMB_M_S: f64 = 1.0;
 /// A course is taken with this much more fuel than it is to burn.
 const SPARE_FUEL: f64 = 1.1;
 
@@ -69,6 +71,10 @@ struct Ship {
     /// Where the last dock let the ship go, body fixed at the centre of mass, and the way it did.
     let_go: Option<(DVec3, DVec3)>,
     guide: Option<Guide>,
+    /// See [`Senses::throttle`].
+    throttle: f64,
+    /// Its course has all the engines, or the ship still has the speed of one.
+    is_strong: bool,
 }
 
 /// What of a ship the reading of a step's result needs from before it.
@@ -190,6 +196,8 @@ impl Physics {
             water_seen: Vec::new(),
             docked: false,
             let_go: None,
+            throttle: 1.0,
+            is_strong: false,
             guide: None,
             desc,
             state,
@@ -536,6 +544,7 @@ impl Ship {
             weight: &self.weight,
             limits: &self.limits,
             balanced_n: 0.0,
+            throttle: 1.0,
             ground,
             around,
             dt_s: 0.0,
@@ -755,12 +764,14 @@ impl Ship {
         if (self.guide.as_mut()).is_some_and(|g| globe.is_none() || g.is_taken(&self.controls)) {
             self.end_course(CourseEnd::TakenBack);
         }
+        self.hold_back();
         let mut senses = Senses {
             desc: &self.desc,
             state: &self.state,
             weight: &self.weight,
             limits: &self.fuelled,
             balanced_n: self.balance.thrust_n,
+            throttle: self.throttle,
             ground,
             around,
             dt_s,
@@ -817,6 +828,29 @@ impl Ship {
         if fuel != self.state.fuel_kg {
             self.state.fuel_kg = fuel;
             self.weigh(lib);
+        }
+    }
+
+    /// By hand the engines give no more than suits the keys (D93). A ship that is taken back from
+    /// its course may be too fast for that, and has all of them until it neither climbs nor sinks.
+    /// Low flight has all of them too: it asks for little.
+    fn hold_back(&mut self) {
+        let up = self.weight.centre_out_m().normalize_or(DVec3::Y);
+        let climbs = self.state.velocity_m_s.dot(up).abs() > HELD_CLIMB_M_S;
+        self.is_strong = self.guide.is_some() || (self.is_strong && climbs);
+        self.throttle = 1.0;
+        let is_low = self.state.height_m < RISES_FROM_M && self.computer.fast().is_none();
+        if self.is_strong || is_low || self.desc.handling.fast.is_none() {
+            return;
+        }
+        let engines = || (self.desc.thrusters.iter().enumerate()).filter(|(_, t)| t.main);
+        let thrust_n: f64 = engines().map(|(i, t)| t.max_n * self.fuelled[i]).sum();
+        let most_n = crate::fast::BY_HAND_N_KG * self.weight.mass_kg;
+        self.throttle = (most_n / thrust_n.max(1.0)).min(1.0);
+        for (i, t) in self.desc.thrusters.iter().enumerate() {
+            if t.main {
+                self.fuelled[i] *= self.throttle;
+            }
         }
     }
 
@@ -954,6 +988,7 @@ impl Physics {
             weight: &ship.weight,
             limits: &ship.fuelled,
             balanced_n: ship.balance.thrust_n,
+            throttle: ship.throttle,
             ground: &self.ground,
             around,
             dt_s: 1.0 / 120.0,

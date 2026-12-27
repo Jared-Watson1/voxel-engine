@@ -38,6 +38,10 @@ const DRAG_SHARE: f64 = 0.25;
 /// acceleration with the height out as well (D102), but for a gentle start from the calm law.
 const COURSE_DRAG_SHARE: f64 = 0.5;
 const COURSE_ACCEL_M: [f64; 2] = [300.0, 1500.0];
+/// Greatest acceleration by the pilot's keys, and the thrust per kilogram that the engines keep to
+/// for it (D93). Only a course, which knows its way, takes all there is.
+const BY_HAND_M_S2: f64 = 40.0;
+pub(crate) const BY_HAND_N_KG: f64 = 47.0;
 /// Thrust that is left to hold the hull against the air, for the push of that.
 const HOLDS_AIR: f64 = 0.35;
 /// Speed allowed at any height, and the time to the ground that it has to leave above that.
@@ -279,8 +283,24 @@ fn horizon_turn(velocity_m_s: DVec3, centre_m: DVec3) -> DVec3 {
     centre_m.cross(velocity_m_s) / centre_m.length_squared()
 }
 
+impl FastFlight {
+    /// What there is of it for a ship whose engines hold back for the pilot, or do not.
+    fn within(self, throttle: f64) -> Self {
+        let most = if throttle < 1.0 {
+            BY_HAND_M_S2
+        } else {
+            f64::INFINITY
+        };
+        Self {
+            accel_m_s2: self.accel_m_s2.min(most),
+            ..self
+        }
+    }
+}
+
 impl<'a> Place<'a> {
     pub fn new(senses: &'a Senses<'a>, fast: FastFlight, up: DVec3, height_m: f64) -> Self {
+        let fast = fast.within(senses.throttle);
         let centre = senses.weight.centre_out_m();
         let velocity = senses.state.velocity_m_s;
         let radius_m = centre.length();

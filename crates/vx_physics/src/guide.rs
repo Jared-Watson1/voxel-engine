@@ -65,6 +65,8 @@ const TURNS_AT_LEAST_S: f64 = 1.5;
 /// and less below the speed.
 const COASTS_SHARE: f64 = 0.1;
 const COASTS_FROM_M_S: f64 = 1000.0;
+/// Below this share of the speed allowed it speeds up again.
+const TOO_SLOW: f64 = 0.6;
 /// A ship slower than this brakes without a word about it.
 const SLOW_M_S: f64 = 30.0;
 /// Least level part of a direction that a ship turns its bow to.
@@ -116,9 +118,9 @@ const LEVEL_MOST: f64 = 0.8;
 const UP_SHARE: f64 = 0.85;
 /// Share of the speed allowed that a climb to an orbit takes.
 const CLIMB_FIRST: f64 = 0.9;
-/// Share of the time for a turn that the end of a climb at this speed or more is begun earlier.
-const TURN_IN_CLIMB: f64 = 0.4;
-const FAST_CLIMB_M_S: f64 = 300.0;
+/// Share of the time for a turn that the end of a climb is begun earlier, for a ship whose engines
+/// swing half the way round and for any other.
+const TURN_IN_CLIMB: [f64; 2] = [0.4, 1.0];
 /// A course ends when for so long what is left of it has not fallen below this share of the least
 /// so far. The longest trim into an orbit takes 40 s.
 const GIVES_UP_S: f64 = 180.0;
@@ -184,6 +186,7 @@ pub(crate) struct Guide {
     way: DVec3,
     /// Time lost while the ship turns round.
     turn_s: f64,
+    turn_in_climb: f64,
     /// Since when it does.
     turning_s: f64,
     /// The way out of a dock, while the ship is on it.
@@ -308,6 +311,7 @@ impl Guide {
         let way = way
             .try_normalize()
             .unwrap_or_else(|| crate::lookout::heading(&senses.state.pose, up));
+        let swings = (senses.desc.thrusters.iter()).any(|t| t.main && t.swing.is_some());
         // A ship that flies away from its goal comes no nearer until it is back where it was.
         let accel = senses.desc.handling.fast.map_or(1.0, |f| f.accel_m_s2);
         let turns_back_s = 4.0 * velocity.length() / accel.max(1.0);
@@ -317,6 +321,7 @@ impl Guide {
             ended: None,
             way,
             turn_s: LOST_IN_TURN * turn_s,
+            turn_in_climb: TURN_IN_CLIMB[usize::from(!swings)],
             turning_s: 0.0,
             leaves: None,
             axes: axes(controls),
@@ -613,16 +618,20 @@ impl Guide {
         if self.phase == Phase::Lift && place.height_m > LIFT_M && is_slow {
             self.phase = Phase::Climb;
         }
+        if self.phase <= Phase::Climb && place.radius_m > self.climbs_to_m(globe) {
+            self.phase = Phase::Go;
+        }
+    }
+
+    /// Distance from the planet's middle at which the climb straight up ends.
+    fn climbs_to_m(&self, globe: &Globe) -> f64 {
         let open_m = open_radius_m(globe);
-        let ends_m = match self.course {
+        match self.course {
             // The least orbit lies there: the climb goes over into it before.
             Course::Orbit { height_m } => {
                 open_m.min(Self::orbit_radius_m(globe, height_m) - INTO_ORBIT_SHARE * ROOM_M)
             }
             _ => open_m,
-        };
-        if self.phase <= Phase::Climb && place.radius_m > ends_m {
-            self.phase = Phase::Go;
         }
     }
 
@@ -631,12 +640,20 @@ impl Guide {
     pub fn climb_m_s(&self, place: &Place, globe: &Globe) -> f64 {
         let centre = place.centre_m();
         let to = self.aim(place.senses, globe, centre).length();
-        let over_m = match self.course {
-            Course::Orbit { .. } => 0.0,
-            _ => 0.2 * ROOM_M,
+        let brakes = PART_SHARE * place.accel(-place.up);
+        let climbs = if matches!(self.course, Course::Orbit { .. }) {
+            // The weight alone slows a hull that stays level. From the end of this climb on the
+            // ship turns and brakes with all it has.
+            let ends_m = self.climbs_to_m(globe);
+            let turn_s = self.turn_s * self.turn_in_climb;
+            let there = stops_after(turn_s, to - ends_m, brakes, NEAR_PER_S);
+            let falls = place.weight().max(0.0) * (ends_m - place.radius_m).max(0.0);
+            (there * there + 2.0 * falls).sqrt()
+        } else {
+            let top = to.max(open_radius_m(globe)) + 0.2 * ROOM_M - place.radius_m;
+            stops(top, brakes, NEAR_PER_S)
         };
-        let top = to.max(open_radius_m(globe)) + over_m - place.radius_m;
-        stops(top, PART_SHARE * place.accel(-place.up), NEAR_PER_S).min(place.speed(place.up))
+        climbs.min(place.speed(place.up))
     }
 
     /// What to do on the way, for a hull that is `off_rad` from the attitude wished for.
@@ -743,12 +760,27 @@ impl Guide {
         };
         most = most.min(place.speed_after(dir, LAG_S));
 
+        // What it may still have so near to a goal in space, but for the last stretch before it,
+        // which it takes slower.
+        let near = stops(route.left_m, brakes, NEAR_PER_S);
+        let is_near = route.left_m < 0.6 * brakes / (NEAR_PER_S * NEAR_PER_S);
+        let allowed = if lands {
+            most.min(falling(0.0, LAG_S))
+        } else if is_near {
+            0.0
+        } else {
+            most.min(near)
+        };
         match self.phase {
             Phase::TurnRound => {
                 self.turning_s += senses.dt_s;
                 if off_rad < TURNED_RAD && self.turning_s > TURNS_AT_LEAST_S {
                     self.phase = Phase::Brake;
                 }
+            }
+            // Much slower than it may be, it has a long way before it still.
+            Phase::Brake if pace < TOO_SLOW * allowed => {
+                self.phase = Phase::Go;
             }
             Phase::Brake => {}
             _ => {
@@ -776,9 +808,8 @@ impl Guide {
             ahead = ahead.min(-least);
         }
         if !lands {
-            let near = stops(route.left_m, brakes, NEAR_PER_S);
             let left_m = route.left_m;
-            if left_m < 0.6 * brakes / (NEAR_PER_S * NEAR_PER_S) && pace < near {
+            if is_near && pace < near {
                 ahead = ahead.min(SPEED_GAIN * (near - pace) - NEAR_PER_S * pace);
             } else if is_braking {
                 ahead = ahead.min(-braking(left_m, pace.max(0.0), NEAR_PER_S));
@@ -902,7 +933,7 @@ impl Guide {
         let off = around - place.level_m_s;
         let level_part = (off.length() / ends_s).min(LEVEL_MOST * part);
         let climb_part = (part * part - level_part * level_part).sqrt();
-        let turning_s = self.turn_s * TURN_IN_CLIMB * (nears / FAST_CLIMB_M_S).clamp(0.0, 1.0);
+        let turning_s = self.turn_s * self.turn_in_climb;
         let brakes_at = stops_after(
             turning_s + LAG_S * 0.5,
             rise_m,

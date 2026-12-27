@@ -806,7 +806,8 @@ fn crosses(
         let fast = now.mode == FlightMode::Fast;
         found.changes += u32::from(mode.is_some_and(|m| m != fast));
         mode = Some(fast);
-        if now.climb.abs() > 5.0 {
+        // A height held while the ship slows down sways by about this much, which is no reversal.
+        if now.climb.abs() > 6.0 {
             let up = now.climb > 0.0;
             found.reversals += u32::from(climbs.is_some_and(|c| c != up));
             climbs = Some(up);
