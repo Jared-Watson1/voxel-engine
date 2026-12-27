@@ -8,9 +8,9 @@ use super::pipelines::texture_entry;
 
 /// Size of the instrument texture in texels.
 pub const PANEL_SIZE: (u32, u32) = (2048, 1024);
+const PANEL_LEVELS: u32 = PANEL_SIZE.0.ilog2() + 1;
 /// egui blends in sRGB space, so it draws through a view that leaves its colours as they are;
 /// everything else reads them through [`PANEL_VIEW_FORMAT`].
-const PANEL_LEVELS: u32 = PANEL_SIZE.0.ilog2() + 1;
 const PANEL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub(super) const PANEL_VIEW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 

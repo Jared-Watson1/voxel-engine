@@ -19,7 +19,7 @@ use crate::mothership::berth;
 const CLEAR_M: f64 = 30.0;
 /// How far out on the hatch's normal the hauler lines up (D102).
 const LINES_UP_M: f64 = 40.0;
-/// What it keeps for sure on its way home, which today turns off right at the dock.
+/// What it keeps for sure on its ways out, home and to orbit, which today turn off right at the dock.
 const FREE_M: f64 = 15.0;
 const STEP_S: f64 = 1.0 / 120.0;
 
@@ -409,11 +409,11 @@ fn the_courses_keep_clear_of_them() {
         meet,
         Flight::is_docked,
     );
-    f.fly("to orbit", Some(off), ORBIT, Flight::is_over);
+    let out_m = f.fly("to orbit", Some(off), ORBIT, Flight::is_over);
     let back_m = f.fly("from orbit", None, meet, Flight::is_docked);
     assert!(in_m.min(back_m) >= CLEAR_M, "{in_m} {back_m}");
     let home_m = f.fly("home", Some(off), land, Flight::is_away);
-    assert!(home_m >= FREE_M, "{home_m}");
+    assert!(home_m.min(out_m) >= FREE_M, "{home_m} {out_m}");
 }
 
 /// [`CLEAR_M`] on the ways out too.
