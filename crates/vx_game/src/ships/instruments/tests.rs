@@ -310,7 +310,8 @@ fn the_green_screen_tells_the_course() {
         assert_eq!(text.rows, [("WAY", way.into()), ("TIME", time.into())]);
     }
     let waits = read(&state(), &Controls::default(), 3.0, &on_course(None));
-    assert!(screens::course_text(&waits).rows.is_empty());
+    let text = screens::course_text(&waits);
+    assert!(text.rows.is_empty() && text.done_percent == Some(0));
     // On arrival the ship is the pilot's again while the screen still names the place.
     let there = on_course(Some(Left::NOTHING));
     let there = read(&state(), &Controls::default(), 3.0, &there);

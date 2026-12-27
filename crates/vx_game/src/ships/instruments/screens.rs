@@ -154,7 +154,7 @@ pub(super) fn course_text(i: &Readings) -> CourseText {
             by: if course.has_arrived() { by } else { "AUTO" },
             name: course.name.into(),
             phase: course.phase,
-            done_percent: course.left.map(|left| left.done_percent),
+            done_percent: Some(course.left.map_or(0, |left| left.done_percent)),
             rows: course.left.map_or_else(Vec::new, |left| {
                 vec![("WAY", way(left.way_m)), ("TIME", time(left.time_s))]
             }),
