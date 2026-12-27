@@ -95,6 +95,7 @@ pub struct Hauler {
     heading_for: Option<Destination>,
     /// The last course that ended, and how.
     ended: Option<(Destination, CourseOver)>,
+    course_shown: courses::Shown,
     /// The pilot has sent the ship out of its dock by hand.
     leaves_by_hand: bool,
     /// What the ship got last.
@@ -125,6 +126,7 @@ impl Hauler {
             pilot: Pilot::default(),
             heading_for: None,
             ended: None,
+            course_shown: courses::Shown::default(),
             leaves_by_hand: false,
             controls: Controls::default(),
             seen: None,
@@ -453,6 +455,7 @@ impl Hauler {
         });
         self.heading_for = None;
         self.ended = Some((to, over));
+        self.course_shown.end(to, over);
     }
 
     /// Where the ship flies by itself.
@@ -548,6 +551,7 @@ impl Hauler {
         let height_m = self.seen.map_or(0.0, |s| s.height_m);
         let round = (ctx.ships.globe())
             .and_then(|globe| path::round(&globe, centre_m(state), state.velocity_m_s));
+        let running = self.heading_for.zip(ctx.ships.course(id));
         let aux = Aux {
             fuel_capacity_kg: model.physics.tank.capacity_kg,
             turret_out: self.pilot.turret(),
@@ -556,8 +560,7 @@ impl Hauler {
             thrust,
             orbit: round.and_then(|r| r.orbit),
             lowest_point_m: round.map(|r| r.lowest_m),
-            course: (self.heading_for.zip(ctx.ships.course(id)))
-                .map(|(to, state)| courses::reading(to, &state)),
+            course: self.course_shown.reading(running, dt_s),
         };
         let readings = Readings::from(
             state,
