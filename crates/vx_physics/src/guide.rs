@@ -68,6 +68,7 @@ const BRAKES_AHEAD_S: f64 = 0.1;
 const BRAKES_LAG_S: f64 = 0.3;
 /// Below this share of the speed allowed it speeds up again: on its way to a place in space, and to
 /// a landing, where the last of the braking leaves it slower than it may be.
+const LONG_WAY_M: f64 = 60_000.0;
 const TOO_SLOW: [f64; 2] = [0.6, 0.25];
 /// A ship slower than this brakes without a word about it.
 const SLOW_M_S: f64 = 30.0;
@@ -87,7 +88,7 @@ const LEAVES_ASIDE_M: f64 = 20.0;
 
 /// Where the last stretch to a pose begins.
 const APPROACH_M: f64 = 12.0;
-const APPROACH_M_S: f64 = 3.0;
+const APPROACH_M_S: f64 = 2.0;
 /// Its greatest and least speed, its acceleration, and the speed per metre left.
 const CLOSING_M_S: f64 = 6.0;
 const LAST_M_S: f64 = 0.1;
@@ -840,7 +841,9 @@ impl Guide {
                 }
             }
             // Much slower than it may be, it has a long way before it still.
-            Phase::Brake if pace < TOO_SLOW[usize::from(lands)] * allowed => {
+            Phase::Brake
+                if pace < TOO_SLOW[usize::from(lands && ground_m < LONG_WAY_M)] * allowed =>
+            {
                 self.phase = Phase::Go;
             }
             Phase::Brake => {}
@@ -961,8 +964,11 @@ impl Guide {
             (stops(soon, CLOSING_M_S2, CLOSING_PER_S).max(least)).min(CLOSING_M_S)
                 + CLOSING_PER_S * left.min(0.0)
         } else {
-            stops((left - waits_m).max(0.0), CLOSING_M_S2, CLOSING_PER_S).min(CLOSING_M_S)
-                + (CLOSING_PER_S * (left - waits_m)).clamp(-CLOSING_M_S, 0.0)
+            // Back with half of it: the same jets take the ship to the line.
+            let (on_m, back_m) = ((left - waits_m).max(0.0), (waits_m - left).max(0.0));
+            let on = stops(on_m, CLOSING_M_S2, CLOSING_PER_S);
+            let back = stops(back_m, 0.5 * CLOSING_M_S2, CLOSING_PER_S);
+            on.min(CLOSING_M_S) - back.min(CLOSING_M_S)
         };
         let off = aside.length();
         let back = aside.normalize_or_zero() * stops(off, 0.5 * CLOSING_M_S2, CLOSING_PER_S);
