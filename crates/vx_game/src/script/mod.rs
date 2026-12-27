@@ -133,6 +133,8 @@ enum Step {
     Orbit,
     /// On the way to the main ship: until it is this near, metres.
     Close(f64),
+    /// Until this share of the course that the ship is on is done.
+    Share(f64),
     /// On foot to a point of the main ship's space, on either side of its hatch.
     Over(DVec3),
     /// Turns the view along a direction in the main ship's space.
@@ -182,7 +184,7 @@ type Done = Result<bool, String>;
 /// Seconds that a step may take before the run gives up.
 fn patience_s(step: &Step) -> f64 {
     match step {
-        Step::Fly(Goal::Home, _) | Step::Arrive(_) | Step::Close(_) => 600.0,
+        Step::Fly(Goal::Home, _) | Step::Arrive(_) | Step::Close(_) | Step::Share(_) => 600.0,
         Step::Fly(..) | Step::Orbit | Step::Sink(_) => 240.0,
         Step::Land | Step::Rise => 120.0,
         Step::Climb(height_m) if *height_m > 1000.0 => 120.0,
@@ -500,6 +502,11 @@ impl Script {
                 }
                 let to = hauler.main_ship_ahead_m(ctx).ok_or("no main ship")?;
                 Ok(to.distance(ctx.view.camera.position.m) < near_m)
+            }
+            Step::Share(share) => {
+                let state = ctx.ships.state(ship).ok_or("the ship is not ready")?;
+                let progress = state.course.ok_or("the ship is on no course")?;
+                Ok(progress.done >= share)
             }
             Step::Over(to) => {
                 let main = hauler.main_ship().ok_or("no main ship")?;
