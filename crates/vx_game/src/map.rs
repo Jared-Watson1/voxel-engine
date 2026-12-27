@@ -20,8 +20,13 @@ const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 const AMBER: [f32; 3] = [1.0, 0.68, 0.2];
 const GREEN: [f32; 3] = [0.45, 1.0, 0.45];
 const CYAN: [f32; 3] = [0.3, 0.95, 1.0];
-const WAY: [f32; 3] = [1.0, 0.9, 0.5];
+/// Of no ground, sea or mark: a pale yellow was lost on the grassland.
+const WAY: [f32; 3] = [1.0, 0.25, 0.75];
 const ORBIT: [f32; 3] = [0.45, 0.62, 0.7];
+
+/// Half the width of the ring round a goal. The band takes a third of it, and the mark of the main
+/// ship fits inside.
+const RING: f32 = 0.125;
 
 const FONT_PT: f32 = 14.0;
 const PAD_PT: Vec2 = vec2(7.0, 3.0);
@@ -126,7 +131,7 @@ impl Places {
         let hauler = (self.hauler).filter(|h| h.at_m.distance(you) > ONE_PLACE_M);
         let goal_m = self.way_m.last().copied();
         if let Some(goal_m) = goal_m {
-            add("", ground(goal_m), WAY, 0.09, MarkShape::Ring);
+            add("", ground(goal_m), WAY, RING, MarkShape::Ring);
         }
         if let Some(valley_m) = self.valley_m {
             let is_apart = |at_m: DVec3| at_m.distance(valley_m) > ONE_PLACE_M;
@@ -321,6 +326,8 @@ fn places_of_names(
 
 #[cfg(test)]
 mod tests {
+    use vx_engine::hologram::{squeezed, turned_to};
+
     use super::*;
 
     const R: f64 = 3.0e5;
@@ -436,6 +443,68 @@ mod tests {
             ..at_the_start()
         };
         assert!((across.contents().faces - DVec3::X).length() < 1.0e-6);
+    }
+
+    /// As the globe lies in a window of 1920 by 1080: pixels, and whether the globe hides it.
+    fn drawn(contents: &Contents, at_m: DVec3) -> (Pos2, bool) {
+        let rotation = turned_to(contents.faces).as_dquat();
+        let p = rotation * at_m.normalize() * squeezed(at_m.length(), R);
+        let hidden = p.z < 0.0 && p.truncate().length() < 1.0;
+        let at = MIDDLE + vec2(p.x as f32, -p.y as f32) * RADIUS_PX;
+        (at, hidden)
+    }
+
+    const MIDDLE: Pos2 = pos2(960.0, 670.0);
+    const RADIUS_PX: f32 = 173.0;
+
+    /// The whole way to the main ship, up to both marks on one spot.
+    #[test]
+    fn the_way_ahead_is_drawn_from_the_player_to_a_ring_with_the_names_apart() {
+        let main_ship = at(1.0, 0.9, 2.8e5);
+        let place = |share: f64| at(1.0, 0.9 * share, 2.0 + 2.8e5 * share);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for done in [0.0, 0.1, 0.4, 0.7, 0.9, 0.97, 0.99, 0.999, 1.0] {
+            let way = (0..=64).map(|n| place(done + (1.0 - done) * f64::from(n) / 64.0));
+            let contents = Places {
+                player: place(done),
+                hauler: Some(place(done)),
+                main_ship: Some(main_ship),
+                way_m: way.map(|p| p.at_m).collect(),
+                ..at_the_start()
+            }
+            .contents();
+            let mark = |name| contents.marks.iter().find(|m| m.name == name).unwrap();
+            let shown = |name| drawn(&contents, mark(name).mark.at_m).0;
+            let line = &contents.lines[0].points_m;
+            let ends = [line[0], line[64]].map(|p| drawn(&contents, p).0);
+            assert!(ends[0].distance(shown("YOU")) < 1.0, "{done}");
+            assert!(ends[1].distance(shown("")) < 1.0, "{done}");
+            assert!(ends[1].distance(shown("MAIN SHIP")) < 1.0, "{done}");
+            // The mark of the ship fits into the ring, whose band `hologram.wgsl` draws 0.34 wide.
+            assert!(mark("").mark.size * (1.0 - 0.34) > mark("MAIN SHIP").mark.size);
+            let seen = line.iter().filter(|p| !drawn(&contents, **p).1).count();
+            assert_eq!(seen, line.len(), "{done}");
+
+            let marks = contents.marks.iter().rev();
+            let points: Vec<(Pos2, Vec2)> = (marks.clone())
+                .filter(|m| !m.name.is_empty())
+                .map(|m| (shown(m.name), vec2(9.0 * m.name.len() as f32 + 70.0, 23.0)))
+                .collect();
+            let marks: Vec<Rect> = marks
+                .map(|m| {
+                    let size = Vec2::splat(2.0 * m.mark.size * RADIUS_PX);
+                    Rect::from_center_size(drawn(&contents, m.mark.at_m).0, size)
+                })
+                .collect();
+            let names = places_of_names(&points, &marks, MIDDLE.x, screen);
+            for (n, name) in names.iter().enumerate() {
+                assert!(
+                    names[..n].iter().all(|other| !other.intersects(*name)),
+                    "{done}"
+                );
+                assert!(marks.iter().all(|mark| !mark.intersects(*name)), "{done}");
+            }
+        }
     }
 
     #[test]

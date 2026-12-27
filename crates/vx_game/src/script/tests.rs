@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use glam::{DQuat, DVec3, Vec3};
 use vx_core::{PlanetParams, Pose};
+use vx_engine::hologram::squeezed;
 use vx_engine::ship::model::{ShipModel, SpotKind};
 use vx_engine::ship::physics::{
     Controls, Course, CourseEnd, FlightMode, Globe, Ground, GroundKey, Phase, Physics, Progress,
@@ -338,6 +339,31 @@ impl Rig {
         )
     }
 
+    /// The line on the map goes from the ship to its goal, and is long enough to see.
+    fn look_at_the_way_ahead(&self, name: &str) {
+        let way = self.physics.way_ahead(self.id);
+        let radii = |p: &DVec3| p.normalize() * squeezed(p.length(), GLOBE.radius_m);
+        let long: f64 = way
+            .windows(2)
+            .map(|w| radii(&w[0]).distance(radii(&w[1])))
+            .sum();
+        println!(
+            "{name}: a line of {long:.2} radii, {:.2} done",
+            seen_share(self.state())
+        );
+        // Between the valley, the orbit and the main ship over it the rest of a way is short; the one
+        // straight there and back is what the pictures are for.
+        let is_direct = self.results.courses[0].to == Destination::MainShip;
+        let least = if is_direct { 0.4 } else { 0.05 };
+        assert!(long > least, "{name}: {long}");
+        assert!(way[0].distance(self.state().pose.position_m) < 1.0);
+        let goal = match self.state().course.unwrap().course {
+            Course::Meet { pose, .. } => pose.position_m,
+            _ => self.home.position_m,
+        };
+        assert!(way.last().unwrap().distance(goal) < 100.0, "{name}");
+    }
+
     fn print(&mut self, what: &str) {
         self.since_print_s = 0.0;
         let state = self.state();
@@ -424,6 +450,18 @@ impl Rig {
                     let (docked, _) = self.main_ship.unwrap();
                     self.state().pose.position_m.distance(docked.position_m) < *near_m
                 }
+                Step::Share(share) => {
+                    let done = seen_share(self.state());
+                    // A share that is over before its step would show another part of the way.
+                    assert!(spent_s > 0.0 || done < *share, "{step:?} at {done}");
+                    done >= *share
+                }
+                Step::Shot(name)
+                    if name.contains("the-way-home") || name.contains("to-the-main") =>
+                {
+                    self.look_at_the_way_ahead(name);
+                    true
+                }
                 Step::Over(to) if spent_s >= WALK_S => {
                     assert_eq!(seen.mode, FlightMode::Docked);
                     let aboard = if to.x < 72.5 / 8.0 {
@@ -448,6 +486,11 @@ impl Rig {
         }
         self.print(&format!("{name} done"));
     }
+}
+
+/// Of the course that the ship is on.
+fn seen_share(state: &ShipState) -> f64 {
+    state.course.expect("the ship is on no course").done
 }
 
 /// Flies all of `--orbit-test`.
