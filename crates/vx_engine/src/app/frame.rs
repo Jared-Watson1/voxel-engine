@@ -84,6 +84,9 @@ impl Running {
         self.poll_files(args);
         self.poll_startup(game, args);
         self.ships.poll(&self.jobs, dt_s, &mut self.renderer);
+        if let Some(picture) = self.hologram.take_new_picture() {
+            self.renderer.set_hologram_map(picture);
+        }
         sections.polls_ms = ms_since(frame_start) - self.take_game_ms(&mut sections);
 
         let update_start = Instant::now();
@@ -124,6 +127,7 @@ impl Running {
                 }
             }
             self.hook(args, |ctx| game.update(ctx, dt_s));
+            self.update_hologram(dt_s);
         }
         sections.update_ms = ms_since(update_start) - self.take_game_ms(&mut sections);
 
@@ -176,6 +180,7 @@ impl Running {
             .and_then(|sky| shadow_light(sky, camera_m))
             .map(|(_, light)| light);
         let ships = self.ships.draws(camera_m);
+        let hologram_lines = self.hologram.lines();
         let waited_ms = waited_before.and_then(|before| Some(waited_ms()? - before));
         sections.draw_list_ms = ms_since(draw_list_start);
         let render_start = Instant::now();
@@ -226,7 +231,7 @@ impl Running {
                     textures_delta: full_output.textures_delta,
                     pixels_per_point,
                 }),
-                hologram: self.hologram.view(),
+                hologram: self.hologram.view(&hologram_lines),
             })
         };
         self.shadows
@@ -391,6 +396,16 @@ impl Running {
             let primitives = panel_ctx.tessellate(output.shapes, output.pixels_per_point);
             self.panel_waiting = Some(primitives);
         }
+    }
+
+    /// Before the UI, which names the marks where they show.
+    fn update_hologram(&mut self, dt_s: f64) {
+        let camera = &self.view.camera;
+        let ship = self.view.aboard();
+        let aboard = ship.and_then(|id| Some((id, self.ships.pose(id)?.orientation)));
+        let aspect = camera.projection.aspect;
+        self.hologram
+            .update(camera.orientation(), aboard, aspect, dt_s);
     }
 
     /// Moves the camera of a scripted flight and of the fly mode; the walker's stands already.

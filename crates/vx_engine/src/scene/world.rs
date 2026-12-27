@@ -44,7 +44,17 @@ pub const STAGE_GAME: Stage = Stage(3);
 pub const STAGE_SHIPS: Stage = Stage(4);
 /// Collision meshes of the ground near ships (D87).
 pub const STAGE_SHIP_GROUND: Stage = Stage(5);
-pub const STAGE_NAMES: [&str; 6] = ["generate", "mesh", "rivers", "game", "ships", "ship ground"];
+/// The planet's picture for the hologram (D104), once per world.
+pub const STAGE_HOLOGRAM: Stage = Stage(6);
+pub const STAGE_NAMES: [&str; 7] = [
+    "generate",
+    "mesh",
+    "rivers",
+    "game",
+    "ships",
+    "ship ground",
+    "hologram",
+];
 
 /// Seconds between repeated pool full log lines.
 const POOL_FULL_LOG_INTERVAL_S: f64 = 2.0;
@@ -2068,6 +2078,7 @@ mod tests {
             ("game", 1, 0, 0),
             ("ships", 0, 0, 0),
             ("ship ground", 0, 0, 0),
+            ("hologram", 0, 0, 0),
         ];
         assert_eq!(done, expected);
         for (stage, name) in [
