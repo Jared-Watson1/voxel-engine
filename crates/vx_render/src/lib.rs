@@ -1673,6 +1673,7 @@ impl Renderer {
     /// Gives the hologram its planet (D104), in place of the one it had.
     pub fn set_hologram_map(&mut self, map: &HologramMap) {
         self.passes.hologram.set_map(&self.device, &self.queue, map);
+        self.warn_if_over_budget("the hologram map upload");
     }
 
     /// Encodes, submits and presents one frame in the pass order of the module docs, and applies the egui
