@@ -26,8 +26,13 @@ const CAPTURE_HALF_SPIN_RAD_S: f64 = std::f64::consts::PI / 180.0;
 const DRAWN_IN_S: f64 = 2.0;
 /// Speed at which a ship is pushed off, after a second of push, and how far until it is given back.
 const PUSH_OFF_M_S: f64 = 1.0;
+/// The same for a ship on a course, which goes on that way.
+const PUSH_OFF_ON_COURSE_M_S: f64 = 3.0;
 const PUSH_OFF_M_S2: f64 = 1.0;
 const GIVEN_BACK_M: f64 = 10.0;
+/// 10 m out there are only 4 m between the hauler and the rooms beside hatch 1 of the main ship,
+/// too few for one that turns on its way.
+const GIVEN_BACK_ON_COURSE_M: f64 = 15.0;
 /// The walker changes ship this far past the plane between the docks, so that nobody who stands on
 /// it goes back and forth.
 const PAST_THE_PLANE_M: f64 = 0.01;
@@ -274,7 +279,7 @@ impl Ships {
 
     /// Lets a docked ship go: both doors shut, then it is pushed off at 1 m/s along the other
     /// ship's dock and given back to its controls 10 m out, when [`Ships::docking`] is `None`
-    /// again. A ship that is still being drawn in leaves as soon as it is there; one that is not at
+    /// again (on a course at 3 m/s and 15 m out). A ship that is still being drawn in leaves as soon as it is there; one that is not at
     /// a dock stays as it is.
     ///
     /// Refused while somebody stands in the hatch or the collar. Whoever steps in there before the
@@ -409,6 +414,12 @@ impl Ships {
                 };
             }
         }
+        let on_course = self.get(link.ship).is_some_and(|ship| ship.trip.is_some());
+        let (push_off_m_s, given_back_m) = if on_course {
+            (PUSH_OFF_ON_COURSE_M_S, GIVEN_BACK_ON_COURSE_M)
+        } else {
+            (PUSH_OFF_M_S, GIVEN_BACK_M)
+        };
         let mut velocity_m_s = DVec3::ZERO;
         link.at = docked;
         match &mut link.way {
@@ -428,14 +439,14 @@ impl Ships {
             }
             Way::Held => {}
             Way::Out { gone_m, speed_m_s } => {
-                *speed_m_s = (*speed_m_s + PUSH_OFF_M_S2 * dt_s).min(PUSH_OFF_M_S);
+                *speed_m_s = (*speed_m_s + PUSH_OFF_M_S2 * dt_s).min(push_off_m_s);
                 *gone_m += *speed_m_s * dt_s;
                 link.at.position_m += other.outward * *gone_m;
                 velocity_m_s = outer.dir_out(other.outward) * *speed_m_s;
             }
         }
         self.hold_at(link.ship, compose(&outer, &link.at), velocity_m_s);
-        let left = matches!(link.way, Way::Out { gone_m, .. } if gone_m >= GIVEN_BACK_M);
+        let left = matches!(link.way, Way::Out { gone_m, .. } if gone_m >= given_back_m);
         if left {
             self.release(link.ship, velocity_m_s);
         }

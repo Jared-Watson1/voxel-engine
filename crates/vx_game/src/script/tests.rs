@@ -26,7 +26,7 @@ use super::{
 };
 use crate::aboard::{Player, see};
 use crate::courses::{self, Destination, Places, Press};
-use crate::mothership::{NOT_YET, berth};
+use crate::mothership::{LINES_UP_M, NOT_YET, berth};
 use crate::pilot::{Pilot, Seen};
 
 const STEP_S: f64 = 1.0 / 120.0;
@@ -243,7 +243,7 @@ impl Rig {
         assert_eq!((its.outward, dock.outward), (DVec3::X, DVec3::X));
         let turn = at.orientation * DQuat::from_rotation_y(std::f64::consts::PI);
         let docked = Pose::body_fixed(at.point_out(dock.centre_m) - turn * its.centre_m, turn);
-        let from_m = at.dir_out(dock.outward) * 100.0;
+        let from_m = at.dir_out(dock.outward) * LINES_UP_M;
         let course = Course::Meet {
             pose: docked,
             from_m,
@@ -590,7 +590,6 @@ fn a_trip_straight_to_the_main_ship_docks_and_comes_home() {
 }
 
 #[test]
-#[ignore = "the ship reaches these times with the quicker law of courses (D102)"]
 fn the_courses_keep_their_times() {
     for stage in [Stage::All, Stage::Direct] {
         let results = by_courses(Rig::new(None).with_main_ship(), stage);

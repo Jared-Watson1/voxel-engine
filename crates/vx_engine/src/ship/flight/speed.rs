@@ -23,7 +23,7 @@ use crate::ship::testship::flying_ship;
 use crate::ship::{level_pose, load};
 
 /// A smooth planet of 300 km with nothing resident.
-fn wide_scene() -> PlanetScene {
+pub(in crate::ship) fn wide_scene() -> PlanetScene {
     let mut params = PlanetParams {
         radius_km: 300.0,
         ..PlanetParams::default()

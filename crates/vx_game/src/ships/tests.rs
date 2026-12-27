@@ -172,20 +172,20 @@ fn the_engines_lift_the_laden_ship_and_push_it_past_180_m_s() {
 }
 
 #[test]
-fn a_full_tank_hovers_for_97_minutes_and_the_reserve_carries_full_loads() {
+fn a_full_tank_hovers_for_146_minutes_and_the_reserve_carries_full_loads() {
     let p = hauler().physics;
     let fast = p.handling.fast.unwrap();
-    assert_eq!((fast.accel_m_s2, fast.top_m_s), (40.0, 6000.0));
+    assert_eq!((fast.accel_m_s2, fast.top_m_s), (100.0, 8000.0));
     let thrust_n: f64 = p.thrusters.iter().filter(|t| t.main).map(|t| t.max_n).sum();
-    assert_eq!(thrust_n, 1_800_000.0);
+    assert_eq!(thrust_n, 4_500_000.0);
     // 30 % carries even a full tank and a full hold (D97).
     let reserve_n = p.tank.reserve_thrust * thrust_n;
-    assert!((reserve_n - 540_000.0).abs() < 1e-3);
+    assert!((reserve_n - 1_350_000.0).abs() < 1e-3);
     assert!(reserve_n > 1.05 * G * (p.dry_mass_kg + p.tank.capacity_kg + 12_000.0));
     // The mass falls as exp(-g burn t).
     let empty = (p.dry_mass_kg + p.tank.capacity_kg) / p.dry_mass_kg;
     let minutes = empty.ln() / (G * p.tank.burn_kg_n_s) / 60.0;
-    assert!((minutes - 97.25).abs() < 0.1, "{minutes}");
+    assert!((minutes - 146.4).abs() < 0.1, "{minutes}");
 }
 
 #[test]

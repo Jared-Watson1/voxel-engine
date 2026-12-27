@@ -49,6 +49,8 @@ pub(crate) struct Senses<'a> {
     pub limits: &'a [f64],
     /// What the main thrusters push along the ship's up without turning it, for the fast law.
     pub balanced_n: f64,
+    /// The share of their thrust that the main thrusters keep to for the pilot, 1 for a course.
+    pub throttle: f64,
     pub ground: &'a Patches,
     pub around: &'a dyn Surroundings,
     pub dt_s: f64,
