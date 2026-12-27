@@ -15,8 +15,8 @@ use crate::lookout::{Senses, View, level};
 use crate::plan::Plan;
 use crate::{Controls, Course, CourseEnd, FlightMode, Globe, Phase, Progress, ShipState};
 
-/// Height over the ground up to which a ship lifts off straight.
-const LIFT_M: f64 = 300.0;
+/// Height over the ground up to which a ship lifts off straight, by the calm law of the pilot.
+const LIFT_M: f64 = 200.0;
 /// Room over the highest ground that a ship on its way keeps. The calm law has to stay out of it.
 const ROOM_M: f64 = 1500.0;
 /// Below this height over the planet's radius, where the air allows little speed, a way that leads up
@@ -66,8 +66,9 @@ const TURNS_AT_LEAST_S: f64 = 1.5;
 /// The speed allowed is looked at so far ahead to brake as it falls, and with this lag.
 const BRAKES_AHEAD_S: f64 = 0.1;
 const BRAKES_LAG_S: f64 = 0.3;
-/// Below this share of the speed allowed it speeds up again.
-const TOO_SLOW: f64 = 0.6;
+/// Below this share of the speed allowed it speeds up again: on its way to a place in space, and to
+/// a landing, where the last of the braking leaves it slower than it may be.
+const TOO_SLOW: [f64; 2] = [0.6, 0.25];
 /// A ship slower than this brakes without a word about it.
 const SLOW_M_S: f64 = 30.0;
 /// A ship that tumbled is upright from this cosine of its lean on, and with a spin below this.
@@ -90,8 +91,11 @@ const APPROACH_M_S: f64 = 7.0;
 /// Its greatest and least speed, its acceleration, and the speed per metre left.
 const CLOSING_M_S: f64 = 6.0;
 const LAST_M_S: f64 = 0.1;
-const CLOSING_M_S2: f64 = 0.4;
+const CLOSING_M_S2: f64 = 0.5;
 const CLOSING_PER_S: f64 = 0.5;
+/// Share of the last stretch that is left for the way in with the hull as it has to lie. The ship
+/// turns on the way there, and waits there until it lies so.
+const TURNS_UNTIL: f64 = 0.65;
 /// How far a ship may be off its line and its attitude to begin.
 const LINED_UP_M: f64 = 1.0;
 const LINED_UP_RAD: f64 = 0.09;
@@ -831,7 +835,7 @@ impl Guide {
                 }
             }
             // Much slower than it may be, it has a long way before it still.
-            Phase::Brake if pace < TOO_SLOW * allowed => {
+            Phase::Brake if pace < TOO_SLOW[usize::from(lands)] * allowed => {
                 self.phase = Phase::Go;
             }
             Phase::Brake => {}
@@ -938,7 +942,12 @@ impl Guide {
         }
         let gain = 1.0;
         let pace = velocity.dot(line);
-        let begun = left < long - 2.0 * LINED_UP_M;
+        let waits_m = if aside.length() < 3.0 * LINED_UP_M {
+            TURNS_UNTIL * long
+        } else {
+            long
+        };
+        let begun = left < TURNS_UNTIL * long - 2.0 * LINED_UP_M;
         let lined_up = off_rad < LINED_UP_RAD && aside.length() < LINED_UP_M;
         let closing = if lined_up || begun {
             let soon = left - pace.max(0.0) / gain;
@@ -946,7 +955,8 @@ impl Guide {
             (stops(soon, CLOSING_M_S2, CLOSING_PER_S).max(least)).min(CLOSING_M_S)
                 + CLOSING_PER_S * left.min(0.0)
         } else {
-            (CLOSING_PER_S * (left - long)).clamp(-CLOSING_M_S, CLOSING_M_S)
+            stops((left - waits_m).max(0.0), CLOSING_M_S2, CLOSING_PER_S).min(CLOSING_M_S)
+                + (CLOSING_PER_S * (left - waits_m)).clamp(-CLOSING_M_S, 0.0)
         };
         let wanted = line * closing + (aside * CLOSING_PER_S).clamp_length_max(2.0);
         if to.length() < 1.0 {

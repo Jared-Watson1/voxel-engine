@@ -37,7 +37,7 @@ const DRAG_SHARE: f64 = 0.25;
 /// The same for a course on its way up, which leaves the time to the ground and the rise of the
 /// acceleration with the height out as well (D102), but for a gentle start from the calm law.
 const COURSE_DRAG_SHARE: f64 = 0.5;
-const COURSE_ACCEL_M: [f64; 2] = [300.0, 1500.0];
+const COURSE_ACCEL_M: [f64; 2] = [200.0, 1000.0];
 /// A ship on a course that sinks faster than this ends that with all it has.
 pub(crate) const FALLS_M_S: f64 = 20.0;
 /// Thrust that is left to hold the hull against the air, for the push of that.

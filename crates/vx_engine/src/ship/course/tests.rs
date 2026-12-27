@@ -691,6 +691,8 @@ const TIMES_S: [(&str, f64); 4] = [
     ("dock to valley", 300.0),
     ("valley to dock", 240.0),
 ];
+/// Of those times is left over at least, for what the game has that this planet has not.
+const SPARE_S: f64 = 8.0;
 /// What a ship on its way out keeps between its hull and that of the main ship.
 const CLEAR_OF_DOCK_M: f64 = 8.0;
 
@@ -726,9 +728,13 @@ fn gap_m(a: &[ShipBox], a_at: &Pose, b: &[ShipBox], b_at: &Pose) -> f64 {
 
 impl Trips {
     fn new() -> Self {
-        let mut rig = Rig::over(wide_scene(), || asset("hauler"), 4.0);
+        // At the latitude of the valley.
+        let scene = wide_scene();
+        let globe = scene.terrain().globe();
+        let axis = globe.spin_rad_s.normalize();
+        let valley = axis.any_orthonormal_vector() * 0.8276 + axis * 0.5613;
+        let mut rig = Rig::above(scene, || asset("hauler"), valley.normalize(), 4.0);
         rig.until("asleep", |r| r.state().asleep);
-        let globe = rig.scene.as_ref().unwrap().terrain().globe();
         let spin = globe.spin_rad_s;
         let still_m = (globe.mu_m3_s2 / spin.length_squared()).cbrt();
         let (axis, home) = (spin.normalize(), rig.state().pose.position_m);
@@ -760,7 +766,8 @@ impl Trips {
         use std::fmt::Write as _;
         let id = self.rig.id;
         self.rig.ships.set_door(id, 0, true);
-        self.rig.steps(250);
+        // Who arrived looks round first, and in an orbit goes on by some degrees.
+        self.rig.steps(600);
         let was_docked = self.rig.ships.docking(id).is_some();
         let before_kg = self.rig.state().fuel_kg;
         self.rig.ships.set_course(id, course).unwrap();
@@ -825,6 +832,41 @@ impl Trips {
     }
 }
 
+impl Trips {
+    /// Puts the ship into its orbit, `turn_rad` from under the main ship towards the east.
+    fn orbits_at(&mut self, turn_rad: f64) {
+        let globe = self.rig.scene.as_ref().unwrap().terrain().globe();
+        let main = self.rig.ships.state(self.main).unwrap().pose.position_m;
+        let axis = globe.spin_rad_s.normalize();
+        let up = DQuat::from_axis_angle(axis, turn_rad) * main.normalize();
+        let east = axis.cross(up);
+        let r = globe.radius_m + 40_000.0;
+        let speed = (globe.mu_m3_s2 / r).sqrt() - globe.spin_rad_s.length() * r;
+        let id = self.rig.id;
+        let flown = self.rig.ships.get(id).unwrap().flown.unwrap();
+        (self.rig.ships.physics).place(flown, level_pose(up * r, east), east * speed);
+        self.rig.ships.physics.load(flown, 10_000.0, 0.0);
+    }
+}
+
+/// From elsewhere in the orbit the way to the main ship is longer, up to that from behind the
+/// planet, with the same fuel to spare.
+#[test]
+fn the_main_ship_is_reached_from_anywhere_in_the_orbit() {
+    let mut trips = Trips::new();
+    let to_dock = trips.to_dock();
+    for (name, turn_deg, most_s) in [
+        ("orbit to dock from 45 degrees", 45.0, 180.0),
+        ("orbit to dock from 90 degrees", 90.0, 240.0),
+        ("orbit to dock from the far side", 180.0, 330.0),
+        ("orbit to dock from 270 degrees", 270.0, 240.0),
+    ] {
+        trips.orbits_at(f64::to_radians(turn_deg));
+        let (seconds, burnt_kg, _) = trips.fly(name, to_dock);
+        assert!(seconds < most_s && burnt_kg < 3000.0, "{name}: {seconds}");
+    }
+}
+
 /// The key presses of a whole trip and the straight way to the main ship. On the ways out of the
 /// dock nothing comes near the hulls: neither the hangar nor the radiators beside it.
 #[test]
@@ -850,7 +892,7 @@ fn the_courses_keep_their_times() {
             // 5 t of the 10 for the whole trip.
             assert!(burnt_kg < 5000.0, "{burnt_kg}");
         }
-        if seconds > most_s {
+        if seconds > most_s - SPARE_S {
             late.push((name, seconds));
         }
     }
