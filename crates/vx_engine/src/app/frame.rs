@@ -35,7 +35,7 @@ const LONG_FRAME_MS: f64 = 2.0 * Budgets::FRAME_MS;
 
 /// A ship with screens this near has its instruments drawn.
 const PANEL_RANGE_M: f64 = 6.0;
-/// The instruments are drawn at most this often, a little under three frames at 60 Hz: in flight the
+/// The game is asked for the instruments at most this often, a little under three frames at 60 Hz: in flight the
 /// horizon and the compass change in every one.
 const PANEL_EVERY_S: f64 = 0.045;
 
@@ -365,7 +365,7 @@ impl Running {
     fn draw_panel<G: Game>(&mut self, game: &mut G, args: &EngineArgs) {
         let eye_m = self.view.camera.position.m;
         let now_s = self.started.elapsed().as_secs_f64();
-        if now_s - self.panel_drawn_s < PANEL_EVERY_S
+        if now_s - self.panel_asked_s < PANEL_EVERY_S
             || !self.ships.screens_near(eye_m, PANEL_RANGE_M)
         {
             return;
@@ -380,6 +380,8 @@ impl Running {
             time: Some(now_s),
             ..Default::default()
         };
+        // Also when nothing is drawn: to find that out costs the game time in a frame as well.
+        self.panel_asked_s = now_s;
         let mut drawn = false;
         let panel_ctx = self.panel_ctx.clone();
         let output = panel_ctx.run_pass(input, |ctx| {
@@ -387,9 +389,6 @@ impl Running {
         });
         let picture = drawn.then(|| panel_ctx.tessellate(output.shapes, output.pixels_per_point));
         self.panel.add(output.textures_delta, picture);
-        if drawn {
-            self.panel_drawn_s = now_s;
-        }
     }
 
     /// Before the UI, which names the marks where they show.
