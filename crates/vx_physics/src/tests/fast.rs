@@ -6,7 +6,7 @@ use crate::world::Inside;
 use crate::{Controls, FastFlight, FlightMode};
 use rapier3d_f64::na::RealField;
 
-/// The hauler of the game with the thrust and burn of D96 and the reserve of D97.
+/// The hauler of the game with the thrust and burn of D102 and the reserve of D97.
 pub(super) fn freighter() -> ShipDesc {
     let mut desc = hauler();
     desc.centre_of_mass_m = DVec3::new(0.0, 2.9, 7.6);

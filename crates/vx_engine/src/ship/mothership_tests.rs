@@ -21,7 +21,7 @@ use crate::scene::tests::scene;
 
 const VOXEL_M: f64 = 0.125;
 
-fn asset(name: &str) -> ShipModel {
+pub(super) fn asset(name: &str) -> ShipModel {
     let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/models");
     load(&models.join(name)).unwrap()
 }

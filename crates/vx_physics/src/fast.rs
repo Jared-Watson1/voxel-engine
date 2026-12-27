@@ -1101,7 +1101,13 @@ impl Fast {
                 aim: aim.map(carried),
             };
             let steady = if aim.is_none() {
-                self.off_rad.length() < LEVEL_RAD && spin < STEADY_RAD_S
+                // On a course the jets go on to hold the nose, and take the rest of the turn.
+                let most = if self.nose_rad > 0.0 {
+                    STOPPED_RAD_S
+                } else {
+                    STEADY_RAD_S
+                };
+                self.off_rad.length() < LEVEL_RAD && spin < most
             } else {
                 spin < STOPPED_RAD_S && !burns
             };

@@ -17,15 +17,20 @@ const FAR_STEP_S: f64 = 2.0;
 const FAR_M: f64 = 60_000.0;
 /// The last stretch is flown in fine steps, or a turn that lasts one too long misses the goal.
 const LAST_M: f64 = 20_000.0;
+/// So near to a goal in space the steps are this short: a ship that brakes with nearly all it has
+/// would shoot past in longer ones.
+const CLOSE_M: f64 = 5000.0;
+const CLOSE_STEP_S: f64 = 0.2;
 /// Steps that a plan has at most.
 const STEPS: usize = 3000;
 /// Every so many steps become a row.
 const STEPS_A_ROW: usize = 2;
-/// Time for the thrust to come on at a lift off and to go after a landing, and for the trim into
-/// an orbit.
+/// Time for the thrust to come on at a lift off, for the first turn of a ship in space, for the
+/// thrust to go after a landing, and for the trim into an orbit.
 const LIFT_S: f64 = 3.0;
+const FIRST_TURN_S: f64 = 3.0;
 const LAND_S: f64 = 3.0;
-const TRIM_S: f64 = 8.0;
+const TRIM_S: f64 = 3.0;
 /// Off the speed of its orbit by less than this the point is in it.
 const ROUND_M_S: f64 = 3.0;
 /// The heights over the ground at the start and at the landing place count this far from them.
@@ -72,6 +77,8 @@ impl Plan {
         let (mut t, mut way_m, mut turned_s) = (0.0, 0.0, 0.0);
         if state.mode == FlightMode::Landed || state.mode == FlightMode::Off || height_m < 1.0 {
             t += LIFT_S;
+        } else if guide.phase == Phase::Go {
+            t += FIRST_TURN_S;
         }
         // The time from the last step to the end, once the ship is there.
         let mut ends_s = None;
@@ -80,7 +87,14 @@ impl Plan {
             let is_far = at.length() - globe.radius_m > FAR_M
                 && left > LAST_M
                 && guide.phase < Phase::Approach;
-            let step_s = if is_far { FAR_STEP_S } else { STEP_S };
+            let is_close = left < CLOSE_M && guide.is_high() && guide.phase > Phase::Climb;
+            let step_s = if is_far {
+                FAR_STEP_S
+            } else if is_close {
+                CLOSE_STEP_S
+            } else {
+                STEP_S
+            };
             let up = at.normalize_or(DVec3::Y);
             let bow = level(state.velocity_m_s, up)
                 .try_normalize()

@@ -233,7 +233,7 @@
                 name: "front port",
                 at: (vox: (-34, 36, 16.5)),
                 direction: "up",
-                max_n: 450000,
+                max_n: 1125000,
                 response_s: 0.3,
                 swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
                 main: true,
@@ -242,7 +242,7 @@
                 name: "rear port",
                 at: (vox: (-34, 36, 104.5)),
                 direction: "up",
-                max_n: 450000,
+                max_n: 1125000,
                 response_s: 0.3,
                 swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
                 main: true,
@@ -251,7 +251,7 @@
                 name: "front starboard",
                 at: (vox: (34, 36, 16.5)),
                 direction: "up",
-                max_n: 450000,
+                max_n: 1125000,
                 response_s: 0.3,
                 swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
                 main: true,
@@ -260,7 +260,7 @@
                 name: "rear starboard",
                 at: (vox: (34, 36, 104.5)),
                 direction: "up",
-                max_n: 450000,
+                max_n: 1125000,
                 response_s: 0.3,
                 swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
                 main: true,
@@ -329,9 +329,9 @@
             spin_damping_n_m_s: 100000,
         ),
         floats: [(m: (-2.6, 0.85, 0, 2.6, 4.1, 15.6))],
-        // A full tank gives the ship without cargo 57 km/s, ln(38.4 / 28.4) / burn, or 97 minutes of
-        // hovering. Dry, 30 % of the thrust is left (D96, D97).
-        tank: (capacity_kg: 10000, centre: (0, 1.7, 7.6), burn_kg_n_s: 0.00000527, reserve_thrust: 0.3),
+        // A full tank gives the ship without cargo 86 km/s, ln(38.4 / 28.4) / burn, or 146 minutes of
+        // hovering. Dry, 30 % of the thrust is left (D96, D97, D102).
+        tank: (capacity_kg: 10000, centre: (0, 1.7, 7.6), burn_kg_n_s: 0.0000035, reserve_thrust: 0.3),
         // The middle of the crates.
         hold: (vox: (-1, 22, 92.5)),
         handling: (
@@ -344,7 +344,7 @@
             turn_rad_s: 0.5,
             lean_rad: 0.6,
             hard_landing_m_s: 4,
-            fast: (accel_m_s2: 40, top_m_s: 6000),
+            fast: (accel_m_s2: 100, top_m_s: 8000),
         ),
     ),
 )

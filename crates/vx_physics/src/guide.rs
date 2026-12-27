@@ -45,7 +45,7 @@ const HOLD_WITHIN_M: f64 = 14.0;
 const SPEED_GAIN: f64 = 0.8;
 /// Shares of the acceleration allowed: what braking counts on, what a bend of the path may take,
 /// and what is planned for climbs and for the way along the ground when both share it.
-const BRAKE_SHARE: f64 = 0.8;
+const BRAKE_SHARE: f64 = 0.9;
 const BEND_SHARE: f64 = 0.4;
 const PART_SHARE: f64 = 0.5;
 /// The last of any way is flown at this speed per metre left.
@@ -69,6 +69,14 @@ const COASTS_FROM_M_S: f64 = 1000.0;
 const SLOW_M_S: f64 = 30.0;
 /// Least level part of a direction that a ship turns its bow to.
 const LEAST_WAY: f64 = 0.2;
+
+/// So far a ship that leaves a dock goes straight on from where it was let go, with this
+/// acceleration and up to this speed, before its course begins. Aside of that line by more than the
+/// last the dock does not count.
+const LEAVES_M: f64 = 45.0;
+const LEAVES_M_S2: f64 = 20.0;
+const LEAVES_M_S: f64 = 25.0;
+const LEAVES_ASIDE_M: f64 = 20.0;
 
 /// Where the last stretch to a pose begins.
 const APPROACH_M: f64 = 12.0;
@@ -98,11 +106,11 @@ const INTO_ORBIT_SHARE: f64 = 0.6;
 const LEAST_WEIGHT_M_S2: f64 = 0.5;
 /// Share of the acceleration with which a climb to an orbit ends, and its last speed per metre.
 const CLIMB_ENDS: f64 = 0.95;
-const INTO_ORBIT_PER_S: f64 = 0.9;
+const INTO_ORBIT_PER_S: f64 = 1.0;
 /// Share of the speed of the orbit that is reached during the climb, the time after the end of the
 /// climb in which the last of it comes, and the greatest share of the acceleration for it.
 const LEVEL_SOON: f64 = 0.2;
-const LEVEL_AFTER_S: f64 = 1.5;
+const LEVEL_AFTER_S: f64 = 1.2;
 const LEVEL_MOST: f64 = 0.8;
 /// Share of the acceleration for a climb to an orbit; the rest goes along the ground.
 const UP_SHARE: f64 = 0.85;
@@ -158,6 +166,15 @@ struct Route {
     bend: Option<(f64, f64)>,
 }
 
+/// A straight way out from a dock.
+#[derive(Debug, Clone, Copy)]
+struct Leaves {
+    from_m: DVec3,
+    out: DVec3,
+    /// Where the bow points meanwhile.
+    bow: DVec3,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Guide {
     pub course: Course,
@@ -169,6 +186,8 @@ pub(crate) struct Guide {
     turn_s: f64,
     /// Since when it does.
     turning_s: f64,
+    /// The way out of a dock, while the ship is on it.
+    leaves: Option<Leaves>,
     /// The axes that do not count as the pilot's.
     axes: [f64; 6],
     plan: Plan,
@@ -241,6 +260,25 @@ fn open_radius_m(globe: &Globe) -> f64 {
     globe.radius_m + globe.clear_m.max(0.0) + ROOM_M
 }
 
+impl Leaves {
+    /// Whether the ship is still near the dock.
+    fn goes_on(&self, senses: &Senses) -> bool {
+        let gone_m = (senses.weight.centre_out_m() - self.from_m).dot(self.out);
+        (-LEAVES_ASIDE_M..LEAVES_M).contains(&gone_m)
+    }
+
+    fn order(&self, place: &Place) -> Order {
+        let accel = place.accel(self.out).min(LEAVES_M_S2);
+        let off = self.out * LEAVES_M_S - place.senses.state.velocity_m_s;
+        Order {
+            accel_m_s2: (off * SPEED_GAIN).clamp_length_max(accel),
+            face: self.bow,
+            pose: None,
+            nose_rad: 0.0,
+        }
+    }
+}
+
 impl Guide {
     /// A guide for a ship as it is now, `height_m` over the ground, without a plan yet.
     pub fn new(
@@ -280,6 +318,7 @@ impl Guide {
             way,
             turn_s: LOST_IN_TURN * turn_s,
             turning_s: 0.0,
+            leaves: None,
             axes: axes(controls),
             plan: Plan::default(),
             left_s: 0.0,
@@ -303,6 +342,19 @@ impl Guide {
             Phase::Go
         };
         guide
+    }
+
+    /// Begins with the way out of the dock that let the ship go at a place and in a direction.
+    pub fn leave(&mut self, let_go: Option<(DVec3, DVec3)>, senses: &Senses) {
+        let Some((from_m, out)) = let_go.filter(|_| self.phase == Phase::Go) else {
+            return;
+        };
+        let bow = senses.state.pose.dir_out(DVec3::NEG_Z);
+        let leaves = Leaves { from_m, out, bow };
+        let to = senses.weight.centre_out_m() - from_m;
+        if leaves.goes_on(senses) && (to - out * to.dot(out)).length() < LEAVES_ASIDE_M {
+            self.leaves = Some(leaves);
+        }
     }
 
     /// Time in which a ship that turns round does not brake.
@@ -589,6 +641,10 @@ impl Guide {
 
     /// What to do on the way, for a hull that is `off_rad` from the attitude wished for.
     pub fn order(&mut self, place: &Place, globe: &Globe, off_rad: f64) -> Order {
+        self.leaves = self.leaves.filter(|l| l.goes_on(place.senses));
+        if let Some(leaves) = &self.leaves {
+            return leaves.order(place);
+        }
         match self.course {
             Course::Orbit { height_m } => self.orbit(place, globe, height_m),
             Course::Meet { pose, from_m } if self.phase >= Phase::Approach => self

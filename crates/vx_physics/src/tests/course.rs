@@ -1112,7 +1112,7 @@ fn a_new_course_begins_at_nothing() {
 
 /// Times of the game that no flight has: the door shuts, or the ship is let go and pushed off.
 const DOOR_S: f64 = 2.1;
-const PUSH_OFF_S: f64 = 13.0;
+const PUSH_OFF_S: f64 = 6.9;
 
 /// One line of a path, ten a second.
 #[derive(Debug, Clone, Copy)]
@@ -1279,7 +1279,8 @@ fn four_paths(desc: &ShipDesc, out_m: f64) -> Vec<Path> {
         let mut pose = berth();
         let out = pose.dir_out(DVec3::X);
         pose.position_m += out * 10.0;
-        ship.physics.place(ship.id, pose, out);
+        ship.physics.dock(ship.id, pose);
+        ship.physics.undock(ship.id, out * 3.0);
         ship.physics.load(ship.id, 10_000.0, 0.0);
         paths.push(path(&mut ship, "dock to valley", down, PUSH_OFF_S));
         paths.push(direct.join().unwrap());

@@ -66,6 +66,8 @@ struct Ship {
     /// Height of the floats above the water when the ship fell asleep.
     water_seen: Vec<Option<f64>>,
     docked: bool,
+    /// Where the last dock let the ship go, body fixed at the centre of mass, and the way it did.
+    let_go: Option<(DVec3, DVec3)>,
     guide: Option<Guide>,
 }
 
@@ -187,6 +189,7 @@ impl Physics {
             clear_s: None,
             water_seen: Vec::new(),
             docked: false,
+            let_go: None,
             guide: None,
             desc,
             state,
@@ -380,6 +383,7 @@ impl Physics {
         self.place(id, pose, DVec3::ZERO);
         if let Some(ship) = self.ships.get_mut(&id) {
             ship.docked = true;
+            ship.let_go = None;
             ship.state.mode = FlightMode::Docked;
             ship.state.felt_m_s2 = DVec3::ZERO;
             for thruster in &mut ship.state.thrusters {
@@ -388,12 +392,15 @@ impl Physics {
         }
     }
 
-    /// Lets a docked ship go with a velocity.
+    /// Lets a docked ship go with a velocity. A course set near the dock first goes on that way,
+    /// until the ship may turn beside what it was docked at.
     pub fn undock(&mut self, id: ShipId, velocity_m_s: DVec3) {
         if let Some(ship) = self.ships.get_mut(&id)
             && ship.docked
         {
             ship.docked = false;
+            let out = velocity_m_s.try_normalize();
+            ship.let_go = out.map(|out| (ship.weight.centre_out_m(), out));
             ship.state.velocity_m_s = velocity_m_s;
             ship.wake();
         }
@@ -535,7 +542,8 @@ impl Ship {
         };
         senses.balanced_n = Balance::new(&senses).thrust_n;
         let height_m = lookout::height_m(&senses);
-        let guide = Guide::new(course, &self.controls, &senses, &globe, height_m);
+        let mut guide = Guide::new(course, &self.controls, &senses, &globe, height_m);
+        guide.leave(self.let_go, &senses);
         if !guide.is_open(&globe) {
             return Err(Refusal::NoWay);
         }
