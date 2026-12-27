@@ -951,3 +951,161 @@ fn a_course_from_an_orbit_starts_without_a_kick() {
         assert!(ship.state().course.is_some() && jump < 1.0 && soon < 4.0);
     }
 }
+
+/// What a whole course told of itself.
+struct Told {
+    name: &'static str,
+    /// Share done at the start and after every step.
+    done: Vec<f64>,
+    /// Every five seconds the place of the ship and the way ahead.
+    ways: Vec<(DVec3, Vec<DVec3>)>,
+    goal: Course,
+}
+
+/// Flies a course to its end and keeps what it tells.
+fn listen(ship: &mut Flown, name: &'static str, goal: Course) -> Told {
+    let mut told = Told {
+        name,
+        done: vec![],
+        ways: vec![],
+        goal,
+    };
+    assert!(ship.physics.way_ahead(ship.id).is_empty());
+    let trip = fly(ship, goal, 1500.0, |s, _| {
+        let Some(progress) = s.state().course else {
+            return;
+        };
+        if told.done.len().is_multiple_of(600) {
+            let at = s.state().pose.position_m;
+            told.ways.push((at, s.physics.way_ahead(s.id)));
+        }
+        told.done.push(progress.done);
+    });
+    told.done.insert(0, trip.first.done);
+    arrived(ship);
+    assert!(ship.physics.way_ahead(ship.id).is_empty());
+    let last = told.done.last().unwrap();
+    println!("@ {name}: {:.1} s, done {last:.4}", trip.seconds);
+    told
+}
+
+/// The three courses one after the other, the main ship from the ground, and courses from odd
+/// places. Flown once for all tests of what a course tells.
+fn told() -> &'static [Told] {
+    static TOLD: std::sync::OnceLock<Vec<Told>> = std::sync::OnceLock::new();
+    TOLD.get_or_init(|| {
+        let (up, ahead) = valley();
+        let up = up.normalize();
+        let down = Course::Land {
+            at_m: up * Turning::GLOBE.radius_m,
+            ahead,
+        };
+        let orbit = Course::Orbit { height_m: 40_000.0 };
+        let mut ship = standing("freighter", freighter());
+        let mut told = vec![
+            listen(&mut ship, "orbit", orbit),
+            listen(&mut ship, "berth from orbit", to_berth()),
+            listen(&mut ship, "valley", down),
+            listen(&mut ship, "berth from the ground", to_berth()),
+        ];
+
+        let mut at = |name, pose: Pose, goal| {
+            let mut ship = Flown::new("freighter", freighter(), pose, DVec3::ZERO);
+            Turning::lay(&mut ship.physics, up);
+            told.push(listen(&mut ship, name, goal));
+        };
+        let berth = berth();
+        let beside = berth.position_m + berth.dir_out(DVec3::X) * 60.0;
+        let beside = Pose::body_fixed(beside, berth.orientation);
+        at("beside the berth", beside, to_berth());
+        let aside = up * Turning::GLOBE.radius_m + up.any_orthonormal_vector() * 50.0;
+        at("50 m aside", Turning::at(aside, 30.0, ahead), down);
+        let mut ship = in_orbit("freighter", freighter(), (-up, ahead));
+        Turning::lay(&mut ship.physics, up);
+        told.push(listen(&mut ship, "valley from the far side", down));
+        told
+    })
+}
+
+#[test]
+fn the_share_done_never_falls() {
+    for Told { name, done, .. } in told() {
+        assert!(done[0] < 0.01 && done[1] < 0.01, "{name}");
+        assert!(done.windows(2).all(|d| d[0] <= d[1]), "{name}");
+        let last = *done.last().unwrap();
+        assert!(last > 0.97 && last < 1.0, "{name}: {last}");
+    }
+}
+
+#[test]
+fn the_share_done_keeps_going() {
+    let still = (5.0 / DT_S).round() as usize;
+    for Told { name, done, .. } in told() {
+        let jump = done.windows(2).map(|d| d[1] - d[0]).fold(0.0, f64::max);
+        let least = (done.windows(still + 1).enumerate())
+            .map(|(i, d)| (d[still] - d[0], i))
+            .fold((1.0, 0), |a, b| if b.0 < a.0 { b } else { a });
+        let (least, i) = least;
+        println!(
+            "@ {name}: at most {jump:.5} in a step, at least {least:.6} in 5 s from {:.1} s of {:.1} on, at {:.4}",
+            i as f64 * DT_S,
+            done.len() as f64 * DT_S,
+            done[i.min(done.len() - 1)],
+        );
+        assert!(jump < 0.03 && least > 0.0, "{name}");
+    }
+}
+
+#[test]
+fn the_way_ahead_leads_from_the_ship_to_the_goal() {
+    let radius_m = Turning::GLOBE.radius_m;
+    for Told {
+        name, ways, goal, ..
+    } in told()
+    {
+        for (at, way) in ways {
+            assert!((2..=128).contains(&way.len()), "{name}");
+            assert!(way[0].distance(*at) < 1.0, "{name}");
+            let last = way[way.len() - 1];
+            let off = match goal {
+                Course::Orbit { height_m } => (last.length() - radius_m - height_m).abs(),
+                Course::Meet { pose, .. } => last.distance(pose.position_m),
+                Course::Land { at_m, .. } => last.distance(*at_m),
+            };
+            assert!(off < 200.0, "{name}: {off}");
+            let gaps: Vec<f64> = way.windows(2).map(|w| w[0].distance(w[1])).collect();
+            let whole: f64 = gaps.iter().sum();
+            let widest = gaps.iter().copied().fold(0.0, f64::max);
+            assert!(widest <= whole / 20.0, "{name}: {widest} of {whole}");
+            // The ship stands on the mean radius, give or take the bend of its ground.
+            assert!(way.iter().all(|p| p.length() > radius_m - 1.0), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_new_course_begins_at_nothing() {
+    let mut ship = standing("freighter", freighter());
+    let orbit = Course::Orbit { height_m: 40_000.0 };
+    let half_way = |ship: &mut Flown| {
+        ship.until(300.0, Controls::default(), |s, _| {
+            s.state().course.is_none_or(|c| c.done > 0.5)
+        });
+        assert!(ship.state().course.is_some_and(|c| c.done > 0.5));
+    };
+    let begins = |ship: &mut Flown, course| {
+        let set = ship.physics.set_course(ship.id, course, &Turning).unwrap();
+        assert_eq!(set.done, 0.0);
+        ship.step(Controls::default());
+        let done = ship.state().course.unwrap().done;
+        assert!(done < 0.01, "{done}");
+    };
+    begins(&mut ship, orbit);
+    half_way(&mut ship);
+    ship.physics.end_course(ship.id);
+    assert!(ship.physics.way_ahead(ship.id).is_empty());
+    begins(&mut ship, orbit);
+    half_way(&mut ship);
+    // In place of the one that still runs.
+    begins(&mut ship, to_berth());
+}

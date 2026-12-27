@@ -30,6 +30,8 @@ const TRIM_S: f64 = 8.0;
 const ROUND_M_S: f64 = 3.0;
 /// The heights over the ground at the start and at the landing place count this far from them.
 const NEAR_M: f64 = 5000.0;
+/// Even pieces of the way ahead.
+const WAY_PIECES: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 struct Row {
@@ -37,6 +39,8 @@ struct Row {
     left: f64,
     seconds: f64,
     metres: f64,
+    /// Where the centre of mass is.
+    at_m: DVec3,
 }
 
 /// Time and way left by what is left of a course.
@@ -45,6 +49,8 @@ pub(crate) struct Plan {
     /// From the end to the start.
     rows: Vec<Row>,
     pub fuel_kg: f64,
+    /// Of the planet.
+    radius_m: f64,
 }
 
 impl Plan {
@@ -52,7 +58,10 @@ impl Plan {
     /// the ship does not get there in [`STEPS`], or comes no nearer for as long as ends a course.
     pub fn new(mut guide: Guide, senses: &Senses, globe: &Globe, height_m: f64) -> Option<Self> {
         let limits = senses.desc.handling.fast?;
-        let mut plan = Self::default();
+        let mut plan = Self {
+            radius_m: globe.radius_m,
+            ..Self::default()
+        };
         let none = Patches::default();
         let mut state = senses.state.clone();
         let start = senses.weight.centre_out_m();
@@ -111,6 +120,7 @@ impl Plan {
                     left,
                     seconds: t,
                     metres: way_m,
+                    at_m: at,
                 });
             }
             let phase = guide.phase;
@@ -126,8 +136,10 @@ impl Plan {
                 };
                 straight(&place, goes, calm, step_s)
             } else {
-                // A ship that turns round lies as it should after a while.
-                let off = if turned_s < guide.turn_s() { 1.0 } else { 0.0 };
+                // A ship that turns round lies as it should after a while, and on its last metre
+                // it has long done so.
+                let turns = guide.phase < Phase::Settle && turned_s < guide.turn_s();
+                let off = if turns { 1.0 } else { 0.0 };
                 let order = guide.order(&place, globe, off);
                 if guide.ended.is_some() {
                     ends_s = Some(0.0);
@@ -159,11 +171,20 @@ impl Plan {
             way_m += gone.length();
             t += step_s;
         }
-        t += ends_s?;
+        let ends_s = ends_s?;
+        // A ship has arrived with a little left to its goal, and takes the last seconds from there.
+        plan.rows.push(Row {
+            left,
+            seconds: t,
+            metres: way_m,
+            at_m: at,
+        });
+        t += ends_s;
         plan.rows.push(Row {
             left: 0.0,
             seconds: t,
             metres: way_m,
+            at_m: at,
         });
         plan.rows.reverse();
         let mut most = 0.0_f64;
@@ -202,6 +223,38 @@ impl Plan {
         };
         let mix = |a: f64, b: f64| a + (b - a) * share;
         (mix(low.seconds, high.seconds), mix(low.metres, high.metres))
+    }
+
+    /// The last `left_m` of the way in even pieces, for a ship at `from_m`. What the ship is off the
+    /// plan goes evenly along the way, which so has no corner and still ends at the goal.
+    pub fn way(&self, left_m: f64, from_m: DVec3) -> Vec<DVec3> {
+        let off = from_m - self.place(left_m);
+        let point = |i: usize| {
+            let share = (WAY_PIECES - i) as f64 / WAY_PIECES as f64;
+            let at = self.place(share * left_m) + off * share;
+            // The place of the ship itself may lie in a hollow.
+            if i == 0 {
+                from_m
+            } else {
+                at * (self.radius_m / at.length().max(1.0)).max(1.0)
+            }
+        };
+        (0..=WAY_PIECES).map(point).collect()
+    }
+
+    /// Where the plan is with so many metres left.
+    fn place(&self, left_m: f64) -> DVec3 {
+        let i = self.rows.partition_point(|r| r.metres < left_m);
+        let (Some(high), Some(low)) = (self.rows.get(i), self.rows.get(i.saturating_sub(1))) else {
+            return self.rows.last().map_or(DVec3::ZERO, |r| r.at_m);
+        };
+        let long_m = high.metres - low.metres;
+        let share = if long_m > 0.0 {
+            (left_m - low.metres) / long_m
+        } else {
+            0.0
+        };
+        low.at_m.lerp(high.at_m, share)
     }
 }
 
