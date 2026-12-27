@@ -120,6 +120,14 @@ const CLIMB_COUNTS: f64 = 3.0;
 const SPEED_COUNTS_S: f64 = 20.0;
 /// How fast the time left follows the plan when the flight is off it, per second.
 const TIME_GAIN: f64 = 0.1;
+/// Share done that a course shows at most before it has arrived, and the one up to which it goes by
+/// the time left. The rest is for a ship that comes later than the plan said.
+const NOT_YET_DONE: f64 = 0.999;
+const DONE_BY_PLAN: f64 = 0.99;
+/// Least and greatest pace of the share done, in those of a flight that keeps to its plan, and the
+/// time in which it closes in on its greatest value.
+const DONE_PACE: [f64; 2] = [0.2, 3.0];
+const DONE_ENDS_S: f64 = 60.0;
 
 /// What the guide wishes for in a step.
 #[derive(Debug, Clone, Copy)]
@@ -155,6 +163,9 @@ pub(crate) struct Guide {
     plan: Plan,
     left_s: f64,
     left_m: f64,
+    /// Time that the whole course was to take, and the share of it that is done (D103).
+    whole_s: f64,
+    done: f64,
     nearest_left: f64,
     no_nearer_s: f64,
     gives_up_s: f64,
@@ -261,6 +272,8 @@ impl Guide {
             plan: Plan::default(),
             left_s: 0.0,
             left_m: 0.0,
+            whole_s: 0.0,
+            done: 0.0,
             nearest_left: f64::INFINITY,
             no_nearer_s: 0.0,
             gives_up_s: GIVES_UP_S + turns_back_s,
@@ -285,6 +298,8 @@ impl Guide {
     pub fn follow_plan(&mut self, plan: Plan) {
         self.left_s = plan.seconds();
         self.left_m = plan.metres();
+        self.whole_s = self.left_s;
+        self.done = 0.0;
         self.plan = plan;
     }
 
@@ -294,8 +309,13 @@ impl Guide {
             phase: self.phase,
             left_s: self.left_s,
             left_m: self.left_m,
-            done: 0.0,
+            done: self.done,
         }
+    }
+
+    /// The way from a ship at `from_m` to the goal.
+    pub fn way_ahead(&self, from_m: DVec3) -> Vec<DVec3> {
+        self.plan.way(self.left_m, from_m)
     }
 
     /// Whether the pilot took the ship. A key that was down when the course was set, and only goes
@@ -462,9 +482,20 @@ impl Guide {
         self.left_s += ((left_s - self.left_s) * TIME_GAIN - 1.0) * senses.dt_s;
         self.left_s = self.left_s.max(0.0);
         self.left_m = left_m;
+        self.go_on(left_s, senses.dt_s);
         if !self.gets_nearer(left, senses.dt_s) && self.ended.is_none() {
             self.ended = Some(CourseEnd::NoProgress);
         }
+    }
+
+    /// Moves the share done on, for a ship that the plan sees `plan_s` before the end. It always
+    /// moves, also while the ship is behind its plan, and never by a leap.
+    fn go_on(&mut self, plan_s: f64, dt_s: f64) {
+        let whole_s = self.whole_s.max(dt_s);
+        let by_time = 1.0 - self.left_s.min(plan_s) / whole_s;
+        let [least, most] = DONE_PACE.map(|pace| pace * dt_s / whole_s);
+        let least = least.min((NOT_YET_DONE - self.done) * dt_s / DONE_ENDS_S);
+        self.done += (by_time.min(DONE_BY_PLAN) - self.done).clamp(least, most);
     }
 
     /// Whether what is left has fallen in the last minutes.
