@@ -207,6 +207,8 @@ pub(crate) struct Place<'a> {
     calm: Climbs,
     /// A course that leads up flies the ship.
     rises: bool,
+    /// So much lower than the ship the place is.
+    lowered_m: f64,
 }
 
 /// Greatest speed for a flight along `flight_dir` and greatest acceleration along `push_dir`, both
@@ -317,6 +319,17 @@ impl<'a> Place<'a> {
             thrust_m_s2,
             calm: Climbs::at(&senses.desc.handling, CALM_BELOW_M, spare),
             rises: false,
+            lowered_m: 0.0,
+        }
+    }
+
+    /// The limits further down.
+    pub fn lowered(self, by_m: f64) -> Self {
+        Self {
+            radius_m: self.radius_m - by_m,
+            height_m: self.height_m - by_m,
+            lowered_m: self.lowered_m + by_m,
+            ..self
         }
     }
 
@@ -388,7 +401,7 @@ impl<'a> Place<'a> {
 
     /// The speed at which the air takes a share of the thrust.
     fn speed_in_air(&self, share: f64, drop_m: f64, area_m2: f64) -> f64 {
-        let at = self.senses.weight.centre_out_m() - self.up * drop_m;
+        let at = self.senses.weight.centre_out_m() - self.up * (self.lowered_m + drop_m);
         let per_v2 = 0.5 * self.senses.around.air_density_kg_m3(at).max(0.0) * area_m2;
         if per_v2 > 0.0 {
             (share * self.senses.thrust_n() / per_v2).sqrt()
@@ -406,7 +419,8 @@ impl<'a> Place<'a> {
         let area = self.senses.desc.air.drag_area_m2;
         let ahead = (1.0 - sinks * sinks).max(0.0).sqrt();
         let area = DVec2::new(area.y * sinks, area.z * ahead).length();
-        if sinks <= 0.01 && self.rises {
+        // One that leads to a place in space has no ground to slow down for.
+        if self.rises {
             let by_air = self.speed_in_air(COURSE_DRAG_SHARE, 0.0, area);
             return by_air.min(self.fast.top_m_s);
         }

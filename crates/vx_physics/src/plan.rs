@@ -63,6 +63,7 @@ impl Plan {
     /// the ship does not get there in [`STEPS`], or comes no nearer for as long as ends a course.
     pub fn new(mut guide: Guide, senses: &Senses, globe: &Globe, height_m: f64) -> Option<Self> {
         let limits = senses.desc.handling.fast?;
+        guide.is_upright();
         let mut plan = Self {
             radius_m: globe.radius_m,
             ..Self::default()

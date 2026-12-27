@@ -439,7 +439,9 @@ impl Ships {
             }
             Way::Held => {}
             Way::Out { gone_m, speed_m_s } => {
-                *speed_m_s = (*speed_m_s + PUSH_OFF_M_S2 * dt_s).min(push_off_m_s);
+                // Down as gently as up for a pilot who takes the ship back meanwhile.
+                let step = PUSH_OFF_M_S2 * dt_s;
+                *speed_m_s += (push_off_m_s - *speed_m_s).clamp(-step, step);
                 *gone_m += *speed_m_s * dt_s;
                 link.at.position_m += other.outward * *gone_m;
                 velocity_m_s = outer.dir_out(other.outward) * *speed_m_s;

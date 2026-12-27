@@ -853,7 +853,8 @@ impl Ship {
     /// comes down to that whatever the keys do, but keeps what it needs to end a fall in time.
     fn hold_back(&mut self, around: &dyn Surroundings, dt_s: f64) {
         let share = self.desc.handling.by_hand.thrust_share;
-        self.strong = if self.guide.is_some() {
+        let state = &self.state;
+        self.strong = if (self.guide.as_mut()).is_some_and(|g| !g.rights(state)) {
             1.0
         } else if self.strong > 0.0 {
             let needs = self.falls_with(around, share).min(self.strong);

@@ -764,7 +764,10 @@ impl Trips {
         let was_docked = self.rig.ships.docking(id).is_some();
         let before_kg = self.rig.state().fuel_kg;
         self.rig.ships.set_course(id, course).unwrap();
-        let mut log = String::from("time_s,height_m,climb_m_s,along_ground_m_s,accel_m_s2,phase\n");
+        let mut log = String::from(
+            "time_s,height_m,climb_m_s,along_ground_m_s,accel_m_s2,phase,nose_over_horizon_deg,\
+             turn_deg_s\n",
+        );
         let (mut room_m, mut before) = (f64::INFINITY, self.rig.state().velocity_m_s);
         let mut steps = 0;
         while let Some(now) = self.rig.ships.course(id) {
@@ -784,6 +787,11 @@ impl Trips {
             if steps % 12 == 0 {
                 let up = state.pose.position_m.normalize();
                 let climb = state.velocity_m_s.dot(up);
+                // The horizon lies below the level by the angle that the planet falls away.
+                let r = state.pose.position_m.length();
+                let radius_m = r - state.height_m.max(0.0);
+                let dip = (radius_m / r).min(1.0).acos();
+                let nose = state.pose.dir_out(DVec3::NEG_Z).dot(up).asin();
                 let phase = match now {
                     CourseState::Flying(progress) => format!("{:?}", progress.phase),
                     CourseState::Undocking => "Undocking".into(),
@@ -791,11 +799,13 @@ impl Trips {
                 };
                 writeln!(
                     log,
-                    "{:.1},{:.1},{climb:.2},{:.2},{:.2},{phase}",
+                    "{:.1},{:.1},{climb:.2},{:.2},{:.2},{phase},{:.1},{:.2}",
                     f64::from(steps) * STEP_S,
                     state.height_m,
                     (state.velocity_m_s - up * climb).length(),
                     (state.velocity_m_s - before).length() / (12.0 * STEP_S),
+                    (nose + dip).to_degrees(),
+                    state.spin_rad_s.length().to_degrees(),
                 )
                 .unwrap();
                 before = state.velocity_m_s;

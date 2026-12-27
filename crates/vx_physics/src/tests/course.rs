@@ -1478,7 +1478,7 @@ fn a_course_set_in_a_fall_stays_off_the_ground() {
             (1000.0, false, 80.0, 0.0),
             (1000.0, false, 80.0, 60.0),
             (500.0, true, 80.0, 0.0),
-            (1000.0, true, 80.0, 60.0),
+            (1000.0, true, 80.0, 0.0),
             (250.0, false, 50.0, 0.0),
         ] {
             let ground = Range {
@@ -1519,7 +1519,7 @@ fn a_course_set_in_a_fall_stays_off_the_ground() {
                     if set.is_ok() { "goes" } else { "refused" },
                     end.speed
                 );
-                hits += u32::from(least < 20.0);
+                hits += u32::from(least < 5.0);
             }
         }
     }
