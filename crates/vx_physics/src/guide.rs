@@ -261,6 +261,12 @@ fn axes(controls: &Controls) -> [f64; 6] {
     [c.ahead, c.starboard, c.up, c.turn, c.pitch, c.roll].map(axis)
 }
 
+/// A ship that falls on its side or its head. The calm law rights it sooner than the fast one.
+fn tumbles(senses: &Senses, up: DVec3) -> bool {
+    let state = senses.state;
+    state.pose.dir_out(DVec3::Y).dot(up) < 0.5 && state.velocity_m_s.dot(up) < -FALLS_M_S
+}
+
 /// Distance from the planet's middle from which on no ground is in the way.
 fn open_radius_m(globe: &Globe) -> f64 {
     globe.radius_m + globe.clear_m.max(0.0) + ROOM_M
@@ -339,9 +345,10 @@ impl Guide {
         };
         guide.phase = if guide.is_at_the_goal(senses, globe) {
             Phase::Approach
-        } else if velocity.dot(up) > -FALLS_M_S
+        } else if (velocity.dot(up) > -FALLS_M_S
             && (height_m < LIFT_M
-                || (along.length() > SLOW_M_S && centre.length() < open_radius_m(globe)))
+                || (along.length() > SLOW_M_S && centre.length() < open_radius_m(globe))))
+            || (tumbles(senses, up) && centre.length() < open_radius_m(globe))
         {
             // One that flies along the ground is flown as with keys, which see what is ahead.
             Phase::Lift
@@ -619,6 +626,7 @@ impl Guide {
     /// Goes on to the next phase on the way up.
     pub fn rise(&mut self, place: &Place, globe: &Globe) {
         let is_slow = place.level_m_s.length() < SLOW_M_S;
+        let is_slow = is_slow && !tumbles(place.senses, place.up);
         if self.phase == Phase::Lift && place.height_m > LIFT_M && is_slow {
             self.phase = Phase::Climb;
         }
@@ -1067,8 +1075,8 @@ impl Guide {
             ..Controls::default()
         };
         if self.phase < Phase::Approach {
-            if self.phase == Phase::Lift && view.height_m > LIFT_M && view.pace.length() < SLOW_M_S
-            {
+            let is_slow = view.pace.length() < SLOW_M_S && !tumbles(senses, view.up);
+            if self.phase == Phase::Lift && view.height_m > LIFT_M && is_slow {
                 self.phase = Phase::Climb;
             }
             return keys;

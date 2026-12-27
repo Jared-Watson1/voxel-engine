@@ -601,8 +601,6 @@ pub(crate) struct Fast {
     /// How far down the nose of a hull points that lies as it likes: 0 but on a course into an
     /// orbit, which ends with the horizon in view.
     nose_rad: f64,
-    /// The last step was one of a course.
-    on_course: bool,
     pub lookout: Lookout,
     /// Height over the highest ground that comes soon.
     over_m: f64,
@@ -636,7 +634,6 @@ impl Fast {
             arc: Arc::new(senses),
             off_rad: DVec3::ZERO,
             nose_rad: 0.0,
-            on_course: false,
             over_m: f64::INFINITY,
             lookout: calm.map_or_else(Lookout::default, |c| c.lookout.clone()),
         }
@@ -667,7 +664,7 @@ impl Fast {
             return (FlightMode::Fast, None);
         };
         let place = Place::new(senses, fast, up, view.height_m);
-        (self.nose_rad, self.on_course) = (0.0, false);
+        self.nose_rad = 0.0;
         // The key ahead asks for no more than the round orbit, which the ship is in.
         let coasts = axis(controls.up) == 0.0
             && axis(controls.starboard) == 0.0
@@ -712,7 +709,7 @@ impl Fast {
         let faces = (level(order.face, place.up).try_normalize())
             .unwrap_or_else(|| heading(&senses.state.pose, place.up));
         self.goes_on(place, faces);
-        (self.nose_rad, self.on_course) = (order.nose_rad, true);
+        self.nose_rad = order.nose_rad;
         let step = (self.accel_limit(place) / BUILD_UP_S) * senses.dt_s;
         self.accel_m_s2 += (order.accel_m_s2 - self.accel_m_s2).clamp_length_max(step);
         match order.pose {
@@ -1224,13 +1221,9 @@ impl Fast {
         let turn = turn_to(senses, &agility, wanted, turning_rad_s, DVec3::ZERO);
         let by_air = pose.dir_in(air(senses).1);
         let gentle = agility.spin_rad_s2.min(DVec3::ONE);
-        // On a course, which climbs faster, the air is held against with all there is: it would
-        // take the hull along.
-        let (spin, greatest) = if self.on_course {
-            (turn.clamp(-gentle, gentle) - by_air, agility.spin_rad_s2)
-        } else {
-            (turn - by_air, gentle)
-        };
+        // The air is held against with all there is: it would take the hull along in the climb of a
+        // course, also when a pilot has just taken the ship.
+        let (spin, greatest) = (turn.clamp(-gentle, gentle) - by_air, agility.spin_rad_s2);
         Wish {
             axes: [DVec3::X, along, DVec3::X.cross(along)],
             push_m_s2: DVec3::new(asked.x.clamp(-ASIDE_M_S2, ASIDE_M_S2), given, 0.0),

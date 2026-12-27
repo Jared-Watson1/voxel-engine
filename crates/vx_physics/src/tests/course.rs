@@ -544,7 +544,7 @@ fn taking_over_in_every_phase() {
                 false
             });
             if held.star > held.round {
-                ship.until(120.0, Controls::default(), |_, now| {
+                ship.until(240.0, Controls::default(), |_, now| {
                     now.star - now.round < 5.0
                 });
             }
@@ -568,7 +568,7 @@ fn taking_over_in_every_phase() {
                 assert!(last.level > held.level - 10.0);
             }
             // The push of a course builds up by 0.83 m/s2 in a step.
-            assert!(step < 1.25 && climb < 0.5);
+            assert!(step < 1.0 && climb < 0.5);
             if let Err(e) = ship.physics.set_course(ship.id, course, &Turning) {
                 panic!("{name}: {e}");
             }
