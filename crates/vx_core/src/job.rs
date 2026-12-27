@@ -893,4 +893,56 @@ mod tests {
             stats.mean_ms,
         );
     }
+
+    /// Measurement, not a check: how often a main thread with 1.5 ms of work in a frame of 8.3 ms
+    /// waits for a processor while all workers are busy (Linux only).
+    /// `tools/dev cargo test --profile fast --workspace what_a_main_thread -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, on a quiet machine"]
+    fn what_a_main_thread_waits_for_busy_workers() {
+        const FRAMES: usize = 600;
+        let waited_ms = || {
+            let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap_or_default();
+            let ns = stat.split_whitespace().nth(1).map(str::parse::<f64>);
+            ns.and_then(Result::ok).unwrap_or(0.0) / 1.0e6
+        };
+        let spin = |ms: f64| {
+            let begin = Instant::now();
+            while begin.elapsed().as_secs_f64() * 1.0e3 < ms {
+                std::hint::spin_loop();
+            }
+        };
+        let processors = thread::available_parallelism().map_or(1, |n| n.get());
+        // Twice round, since what else runs changes with time. One worker shows what the other
+        // programs take.
+        let fewer = [processors - 1, 8, 4, 3, 2, 1, 0];
+        for fewer in [fewer; 2].concat() {
+            let workers = processors.saturating_sub(fewer).max(1);
+            let js = JobSystem::new(workers, &["busy"]);
+            let mut waits = Vec::with_capacity(FRAMES);
+            let done_before = js.stats(Stage(0)).completed;
+            let begin = Instant::now();
+            for frame in 0..FRAMES {
+                while js.queued_total() < 2 * workers {
+                    js.spawn(Stage(0), Priority(1), CancelToken::new(), move |_| {
+                        spin(5.0)
+                    });
+                }
+                let before = waited_ms();
+                spin(1.5);
+                waits.push(waited_ms() - before);
+                let due = Duration::from_micros(8_333 * (frame as u64 + 1));
+                thread::sleep(due.saturating_sub(begin.elapsed()));
+            }
+            waits.sort_by(f64::total_cmp);
+            let over = waits.iter().filter(|ms| **ms > 0.5).count();
+            println!(
+                "BENCH wait: {workers} workers on {processors} processors: {over} of \
+                 {FRAMES} frames waited over 0.5 ms, 99 of 100 {:.3}, max {:.3} ms, {} jobs",
+                waits[FRAMES * 99 / 100],
+                waits[FRAMES - 1],
+                js.stats(Stage(0)).completed - done_before,
+            );
+        }
+    }
 }

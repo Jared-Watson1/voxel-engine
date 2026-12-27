@@ -90,7 +90,7 @@ impl Ships {
     /// is there.
     pub(crate) fn poll(&mut self, jobs: &JobSystem, dt_s: f64, meshes: &mut impl ShipMeshes) {
         profiling::scope!("ships poll");
-        let begin = Instant::now();
+        let span = self.begin_span();
         for handle in self.to_free.drain(..) {
             meshes.free(handle);
         }
@@ -109,7 +109,7 @@ impl Ships {
             ship.follow_files(jobs, dt_s);
         }
         self.upload_ms_max = self.upload_ms_max.max(self.spent.upload_ms);
-        self.spend(begin);
+        self.spend(span);
     }
 }
 

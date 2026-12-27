@@ -215,13 +215,13 @@ mod tests {
 
     const R: f64 = 3.0e5;
 
-    fn picture() -> HologramMap {
-        let texels = (0..6 * 64 * 64).map(|n| match n / 64 % 64 {
+    fn picture(size: u32) -> HologramMap {
+        let texels = (0..6 * size * size).map(|n| match n / size % size * 64 / size {
             0..32 => [90, 120, 60, 255],
             _ => [10, 20, 60, 0],
         });
         HologramMap {
-            size: 64,
+            size,
             texels: texels.collect(),
         }
     }
@@ -249,7 +249,7 @@ mod tests {
     /// Updates of a chart in the frames of one egui.
     fn updates(chart: &mut Chart, all: &[Contents]) -> Vec<bool> {
         let ctx = Context::default();
-        let picture = picture();
+        let picture = picture(64);
         let mut new = Vec::new();
         for contents in all {
             let out = ctx.run_pass(egui::RawInput::default(), |ctx| {
@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn the_planet_is_round_with_land_and_sea() {
-        let image = paint(&picture(), turned_to(DVec3::X));
+        let image = paint(&picture(64), turned_to(DVec3::X));
         let at = |i: usize, j: usize| image.pixels[j * TEXELS + i];
         assert_eq!(at(0, 0), Color32::TRANSPARENT);
         assert_eq!(at(TEXELS / 2, TEXELS / 2).a(), 255);
@@ -294,13 +294,29 @@ mod tests {
     #[test]
     #[ignore = "prints a measurement"]
     fn chart_cost() {
-        let picture = picture();
-        let begin = std::time::Instant::now();
-        for n in 0..500 {
-            let turned = turned_to(DVec3::new(1.0, 0.0, f64::from(n) * 0.01));
-            std::hint::black_box(paint(&picture, turned));
+        // As the engine makes it, of a planet that turns in every frame, and of one at rest.
+        let picture = picture(256);
+        let (mut chart, ctx) = (Chart::default(), Context::default());
+        for (what, step) in [("turned", 0.05), ("at rest", 0.0)] {
+            let mut ms: Vec<f64> = (0..500)
+                .map(|n| {
+                    let contents = contents(f64::from(n) * step);
+                    let mut ms = 0.0;
+                    let out = ctx.run_pass(egui::RawInput::default(), |ctx| {
+                        let begin = std::time::Instant::now();
+                        let is_new = chart.update(ctx, &picture, &contents, R);
+                        ms = begin.elapsed().as_secs_f64() * 1.0e3;
+                        assert!(is_new == (step > 0.0) || n == 0);
+                    });
+                    out.drop_without_applying_deltas();
+                    ms
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!(
+                "chart, {what}: median {:.3}, 99 of 100 {:.3} ms",
+                ms[250], ms[494]
+            );
         }
-        let ms = begin.elapsed().as_secs_f64() * 2.0;
-        println!("the chart's picture: {ms:.3} ms");
     }
 }

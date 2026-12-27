@@ -19,6 +19,9 @@ impl PanelQueue {
     /// Takes what a pass of egui has changed, with the picture if the game drew one.
     pub fn add(&mut self, mut textures: TexturesDelta, picture: Option<Vec<ClippedPrimitive>>) {
         let let_go = std::mem::take(&mut textures.free);
+        // Textures are held back only when they are freed, not when they change. Egui clears its
+        // font atlas once that is mostly full and sends it whole; a picture that waits then would
+        // show wrong letters until the next one. It waits only while the window takes no frames.
         if picture.is_some() {
             self.waiting = picture;
             self.free_let_go();

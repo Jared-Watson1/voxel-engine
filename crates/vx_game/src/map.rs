@@ -71,17 +71,13 @@ pub struct Contents {
 }
 
 impl Places {
-    /// `None` before there is a world.
+    /// All heights 0: they take two samples of the generated ground each, see
+    /// [`Places::with_heights`]. `None` before there is a world.
     pub fn of(ctx: &Ctx, hauler: &Hauler) -> Option<Self> {
-        let scene = ctx.scene.as_deref()?;
-        let place = |at_m: DVec3| {
-            // Over the sea its water counts.
-            let depth_m = scene.sampler().water_level_m(at_m);
-            let depth_m = depth_m.map_or(0.0, |w| w - scene.sampler().height_m(at_m));
-            Place {
-                at_m,
-                height_m: scene.altitude_m(at_m) - depth_m.max(0.0),
-            }
+        ctx.scene.as_deref()?;
+        let place = |at_m| Place {
+            at_m,
+            height_m: 0.0,
         };
         let ships = &ctx.ships;
         let flown = hauler.ship().and_then(|id| Some((id, ships.state(id)?)));
@@ -98,6 +94,14 @@ impl Places {
                 path::once_round(&globe, centre_m, state.velocity_m_s)
             }),
         })
+    }
+
+    pub fn with_heights(mut self, height_m: impl Fn(DVec3) -> f64) -> Self {
+        let others = self.hauler.iter_mut().chain(&mut self.main_ship);
+        for place in others.chain([&mut self.player]) {
+            place.height_m = height_m(place.at_m);
+        }
+        self
     }
 
     pub fn contents(self) -> Contents {
@@ -183,9 +187,15 @@ impl Map {
         if !ctx.hologram.is_held() {
             return;
         }
-        let Some(places) = Places::of(ctx, hauler) else {
+        let (Some(places), Some(scene)) = (Places::of(ctx, hauler), ctx.scene.as_deref()) else {
             return;
         };
+        let places = places.with_heights(|at_m| {
+            // Over the sea its water counts.
+            let depth_m = scene.sampler().water_level_m(at_m);
+            let depth_m = depth_m.map_or(0.0, |w| w - scene.sampler().height_m(at_m));
+            scene.altitude_m(at_m) - depth_m.max(0.0)
+        });
         let Contents {
             marks,
             lines,
@@ -388,6 +398,22 @@ mod tests {
         ] {
             assert_eq!(height_text(m), text);
         }
+    }
+
+    #[test]
+    fn heights_change_what_is_told_and_nothing_else() {
+        let flat = at_the_start().with_heights(|_| 0.0);
+        let high = flat.clone().with_heights(|p| p.length() - R);
+        let (flat, high) = (flat.contents(), high.contents());
+        assert!(flat.marks.iter().all(|m| m.height_m.is_none()));
+        assert!(
+            high.marks[0]
+                .height_m
+                .is_some_and(|h| (h - 2.8e5).abs() < 1.0)
+        );
+        let marks = |c: &Contents| c.marks.iter().map(|m| m.mark).collect::<Vec<_>>();
+        assert_eq!(marks(&flat), marks(&high));
+        assert_eq!((flat.lines, flat.faces), (high.lines, high.faces));
     }
 
     #[test]

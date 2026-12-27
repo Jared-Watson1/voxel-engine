@@ -25,9 +25,10 @@ const AHEAD_S: f64 = 3.0;
 const MOST_AHEAD: usize = 64;
 /// At most this many places are looked at along the way of a fast ship.
 const MOST_LOOKS: f64 = 96.0;
-/// At most this many chunks are looked at for the first time in one look ahead, the most urgent
-/// first; the next look goes on, so the ships' own spheres fill up whatever their number.
-const MOST_NEW: usize = 64;
+/// At most this many chunks are looked at for the first time in one step, the most urgent first,
+/// and in [`START_STEPS`] times as many in one look ahead; the next look goes on, so the ships' own
+/// spheres fill up whatever their number.
+const MOST_NEW: usize = 16;
 /// Largest gain of a canyon's depth on a light world, `GRAVITY_CAP` of the canyons in
 /// `vx_worldgen`.
 const CANYON_GRAVITY_CAP: f64 = 2.0;
@@ -35,10 +36,23 @@ const CANYON_GRAVITY_CAP: f64 = 2.0;
 const SKY_MARGIN_M: f64 = 250.0;
 /// Chunks of this level are asked for edits up there.
 const EDITS_LEVEL: u8 = 5;
-/// Steps between two looks ahead.
+/// Steps from one look ahead to the next. A look takes them all, so that no step has the whole of
+/// it to do: in the first ones the chunks are gathered, in the last [`START_STEPS`] they are
+/// started. What is wanted when depends on the count of steps alone (rule 8).
 const LOOK_EVERY_STEPS: u64 = 8;
+const START_STEPS: u64 = 4;
+const GATHER_STEPS: u64 = LOOK_EVERY_STEPS - START_STEPS;
 /// Steps after which a patch that nobody wants any more is dropped.
 const KEEP_STEPS: u64 = (5.0 / STEP_S) as u64;
+
+/// Of a patch needed in `when_s`, up to [`AHEAD_S`].
+fn patch_priority(when_s: f64) -> Priority {
+    Priority::streaming((4.0 * when_s) as u64)
+}
+
+/// Of the tiles that the flight computers will measure, after every patch: a ship is held without
+/// a patch, while a missing tile only costs time. One more than [`patch_priority`] at [`AHEAD_S`].
+pub(super) const TILES_PRIORITY: Priority = Priority((4.0 * AHEAD_S) as u32 + 2);
 
 /// A ship as its ground sees it.
 #[derive(Debug, Clone, Copy)]
@@ -180,9 +194,22 @@ fn may_touch_ground(terrain: &Terrain, centre_m: DVec3, radius_m: f64) -> bool {
             .any(|key| terrain.edits.reaches(key))
 }
 
+/// A look ahead under way.
+#[derive(Default)]
+struct Looking {
+    /// The ships as they were when it began.
+    places: Vec<Place>,
+    urgent: BTreeMap<ChunkKey, Urgency>,
+    /// By urgency, once all are gathered.
+    wanted: std::vec::IntoIter<(ChunkKey, Urgency)>,
+    /// Patches with a surface around the ships and on their way, so far.
+    ahead: usize,
+}
+
 /// The patches under all ships.
 pub(crate) struct GroundPatches {
     patches: BTreeMap<ChunkKey, Patch>,
+    looking: Looking,
     /// Brushes of the edit log already taken in.
     edits_seen: usize,
     step: u64,
@@ -196,6 +223,7 @@ impl Default for GroundPatches {
         let (tx, rx) = channel();
         Self {
             patches: BTreeMap::new(),
+            looking: Looking::default(),
             edits_seen: 0,
             step: 0,
             generation: 0,
@@ -235,8 +263,24 @@ impl GroundPatches {
                 self.build(terrain, key, Priority::EDIT);
             }
         }
-        if self.step.is_multiple_of(LOOK_EVERY_STEPS) {
-            self.look_ahead(terrain, places);
+        let turn = self.step % LOOK_EVERY_STEPS;
+        if turn == 0 {
+            self.looking = Looking {
+                places: places
+                    .iter()
+                    .flatten()
+                    .filter(|p| p.wanted)
+                    .copied()
+                    .collect(),
+                ..Looking::default()
+            };
+        }
+        if turn < GATHER_STEPS {
+            self.looking.gather(terrain, turn);
+        } else {
+            self.start_wanted(terrain);
+        }
+        if turn == LOOK_EVERY_STEPS - 1 {
             let step = self.step;
             self.patches.retain(|key, patch| {
                 let keep = step - patch.wanted <= KEEP_STEPS;
@@ -272,70 +316,27 @@ impl GroundPatches {
             patch.job.cancel();
             physics.drop_ground(ground_key(key));
         }
+        self.looking = Looking::default();
         self.edits_seen = 0;
     }
 
     /// Wants the ground in the sphere of every ship, then as much of that around it and on its way
     /// as the cap allows, by time and then by distance, that of sleeping ships last.
-    fn look_ahead(&mut self, terrain: &Terrain, places: &[Option<Place>]) {
-        profiling::scope!("ships ground look ahead");
-        let voxel_m = terrain.config.voxel_size_m;
-        let extent_m = terrain.config.chunk_extent_m();
-        let mut urgent: BTreeMap<ChunkKey, Urgency> = BTreeMap::new();
-        let mut want = |key: ChunkKey, urgency: Urgency| {
-            let most = urgent.entry(key).or_insert(urgency);
-            if urgency.before(most).is_lt() {
-                *most = urgency;
-            }
-        };
-        for place in places.iter().flatten().filter(|p| p.wanted) {
-            let own = may_touch_ground(terrain, place.centre_m, place.radius_m)
-                .then(|| keys_in(place.centre_m, place.radius_m, voxel_m));
-            for key in own.into_iter().flatten() {
-                want(key, Urgency::own(place));
-            }
-            let half_chunk_m = 0.5 * extent_m;
-            // Close enough that no chunk is stepped over: at a very high speed the looks reach
-            // less far ahead.
-            let way_m = place.velocity_m_s.length() * AHEAD_S;
-            let looks = (way_m / half_chunk_m).ceil();
-            for look in 0..=looks.min(MOST_LOOKS) as u32 {
-                let ahead_s = AHEAD_S * f64::from(look) / looks.max(1.0);
-                let at = place.centre_m + place.velocity_m_s * ahead_s;
-                if !may_touch_ground(terrain, at, place.radius_m + MARGIN_M) {
-                    continue;
-                }
-                let when = if place.asleep { AHEAD_S } else { ahead_s };
-                for key in keys_in(at, place.radius_m + MARGIN_M, voxel_m) {
-                    let middle = key.origin_m(voxel_m) + 0.5 * extent_m;
-                    let urgency = Urgency {
-                        ahead: true,
-                        when_s: when,
-                        distance_m: at.distance(middle),
-                    };
-                    want(key, urgency);
-                }
-            }
-        }
-        let mut wanted: Vec<(ChunkKey, Urgency)> = urgent.into_iter().collect();
-        wanted.sort_by(|a, b| a.1.before(&b.1).then(a.0.cmp(&b.0)));
-        let (mut ahead, mut new) = (0, 0);
-        for (key, urgency) in wanted {
-            if ahead == MOST_AHEAD || new == MOST_NEW {
-                break;
-            }
+    fn start_wanted(&mut self, terrain: &Terrain) {
+        profiling::scope!("ships ground start");
+        let mut new = 0;
+        while self.looking.ahead < MOST_AHEAD
+            && new < MOST_NEW
+            && let Some((key, urgency)) = self.looking.wanted.next()
+        {
             if let Some(patch) = self.patches.get_mut(&key) {
                 patch.wanted = self.step;
             } else {
                 new += 1;
-                self.build(
-                    terrain,
-                    key,
-                    Priority::streaming((4.0 * urgency.when_s) as u64),
-                );
+                self.build(terrain, key, patch_priority(urgency.when_s));
             }
             let has_surface = self.patches.get(&key).is_some_and(|p| p.has_surface);
-            ahead += usize::from(urgency.ahead && has_surface);
+            self.looking.ahead += usize::from(urgency.ahead && has_surface);
         }
     }
 
@@ -371,6 +372,59 @@ impl GroundPatches {
                 }
             };
             terrain.jobs.spawn(STAGE_SHIP_GROUND, priority, job, work);
+        }
+    }
+}
+
+impl Looking {
+    fn want(&mut self, key: ChunkKey, urgency: Urgency) {
+        let most = self.urgent.entry(key).or_insert(urgency);
+        if urgency.before(most).is_lt() {
+            *most = urgency;
+        }
+    }
+
+    /// Gathers one share of the chunks that the ships want, and sorts them with the last one.
+    fn gather(&mut self, terrain: &Terrain, turn: u64) {
+        profiling::scope!("ships ground look ahead");
+        let voxel_m = terrain.config.voxel_size_m;
+        let extent_m = terrain.config.chunk_extent_m();
+        for place in std::mem::take(&mut self.places) {
+            if turn == 0 && may_touch_ground(terrain, place.centre_m, place.radius_m) {
+                for key in keys_in(place.centre_m, place.radius_m, voxel_m) {
+                    self.want(key, Urgency::own(&place));
+                }
+            }
+            let half_chunk_m = 0.5 * extent_m;
+            // Close enough that no chunk is stepped over: at a very high speed the looks reach
+            // less far ahead.
+            let way_m = place.velocity_m_s.length() * AHEAD_S;
+            let looks = (way_m / half_chunk_m).ceil();
+            let mine = (0..=looks.min(MOST_LOOKS) as u32).skip(turn as usize);
+            for look in mine.step_by(GATHER_STEPS as usize) {
+                let ahead_s = AHEAD_S * f64::from(look) / looks.max(1.0);
+                let at = place.centre_m + place.velocity_m_s * ahead_s;
+                if !may_touch_ground(terrain, at, place.radius_m + MARGIN_M) {
+                    continue;
+                }
+                let when = if place.asleep { AHEAD_S } else { ahead_s };
+                for key in keys_in(at, place.radius_m + MARGIN_M, voxel_m) {
+                    let middle = key.origin_m(voxel_m) + 0.5 * extent_m;
+                    let urgency = Urgency {
+                        ahead: true,
+                        when_s: when,
+                        distance_m: at.distance(middle),
+                    };
+                    self.want(key, urgency);
+                }
+            }
+            self.places.push(place);
+        }
+        if turn == GATHER_STEPS - 1 {
+            let urgent = std::mem::take(&mut self.urgent);
+            let mut wanted: Vec<(ChunkKey, Urgency)> = urgent.into_iter().collect();
+            wanted.sort_by(|a, b| a.1.before(&b.1).then(a.0.cmp(&b.0)));
+            self.wanted = wanted.into_iter();
         }
     }
 }

@@ -1,6 +1,7 @@
 //! The one world of all ships and the step that moves them (D81, D82).
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use glam::DVec3;
 use rapier3d_f64::dynamics::{MassProperties, RigidBodyBuilder, RigidBodyHandle, RigidBodyType};
@@ -205,6 +206,14 @@ impl Physics {
 
     pub fn ship(&self, id: ShipId) -> Option<&ShipState> {
         self.ships.get(&id).map(|s| &s.state)
+    }
+
+    /// Where the flight computer of a ship will ask for the ground in `steps` from now, 1 being the
+    /// next, should the ship fly on as it does, and how far from the ship: for surroundings that
+    /// make their ground ahead of time. Nothing for a ship that goes nowhere.
+    pub fn looks_ahead(&self, id: ShipId, steps: Range<u32>, dt_s: f64) -> Vec<(DVec3, f64)> {
+        let lookout = self.ships.get(&id).and_then(|s| s.computer.lookout());
+        lookout.map_or_else(Vec::new, |l| l.soon(steps, dt_s))
     }
 
     pub fn desc(&self, id: ShipId) -> Option<&ShipDesc> {

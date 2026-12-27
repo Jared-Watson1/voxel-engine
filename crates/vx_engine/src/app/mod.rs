@@ -88,8 +88,8 @@ struct Running {
     /// The egui context of the instruments (D90), and what of them the renderer has not drawn yet.
     panel_ctx: egui::Context,
     panel: PanelQueue,
-    /// When the instruments were drawn last, in seconds since `started`.
-    panel_drawn_s: f64,
+    /// When the game was asked last to draw the instruments, in seconds since `started`.
+    panel_asked_s: f64,
     view: ViewController,
     /// The ships, which outlive a rebuilt world.
     ships: Ships,
@@ -432,7 +432,7 @@ impl Running {
             egui_state,
             panel_ctx: egui::Context::default(),
             panel: PanelQueue::default(),
-            panel_drawn_s: f64::NEG_INFINITY,
+            panel_asked_s: f64::NEG_INFINITY,
             view: ViewController::new(camera, player, !args.automated()),
             ships: Ships::new(!args.no_ships),
             hologram: Hologram::default(),

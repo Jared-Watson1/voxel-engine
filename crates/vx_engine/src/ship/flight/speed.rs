@@ -16,7 +16,6 @@ use super::tests::Rig;
 use crate::app::motion::run_steps;
 use crate::control::geometry::radial_up;
 use crate::control::player::STEP_S;
-use crate::harness::peaks::waited_ms;
 use crate::scene::PlanetScene;
 use crate::scene::tests::scene_of;
 use crate::scene::world::STAGE_SHIP_GROUND;
@@ -255,6 +254,7 @@ fn what_a_course_costs_a_frame() {
         "taken in, without the copies: {:.3} ms in the longest frame",
         rig.ships.stats().upload_ms_max
     );
+    rig.ships.watch_waits(true);
     rig.until("asleep", |r| r.state().asleep);
     let home = rig.state().pose;
     let bow = home.dir_out(DVec3::NEG_Z);
@@ -276,14 +276,17 @@ fn what_a_course_costs_a_frame() {
         println!("{name}: set in {:.3} ms", rig.ships.stats().spent.plan_ms);
         let (mut frames, mut put_off) = (Vec::new(), Vec::new());
         while rig.ships.course(rig.id).is_some() {
-            let (before, waited) = (times_put_off(), waited_ms().unwrap_or(0.0));
+            let before = times_put_off();
             run_steps(&mut rig, f64::from(steps) * STEP_S);
             rig.ships.draws(DVec3::ZERO);
             if times_put_off() == before {
                 frames.push((rig.height_m(), rig.ships.stats().spent));
             } else {
-                let ms = rig.ships.stats().spent.main_ms;
-                put_off.push((ms, ms - (waited_ms().unwrap_or(0.0) - waited)));
+                let spent = rig.ships.stats().spent;
+                put_off.push((
+                    spent.main_ms,
+                    spent.main_ms - spent.waited_ms.unwrap_or(0.0),
+                ));
             }
             if rig.state().waits_for_ground {
                 std::thread::sleep(Duration::from_millis(1));

@@ -112,6 +112,8 @@ pub struct Hauler {
     shown: Option<Readings>,
     /// The planet on the green screen.
     chart: Chart,
+    /// The map has been in the hand: the player knows its key.
+    knows_map: bool,
 }
 
 impl Hauler {
@@ -140,6 +142,7 @@ impl Hauler {
             readings: None,
             shown: None,
             chart: Chart::default(),
+            knows_map: false,
         }
     }
 
@@ -251,6 +254,7 @@ impl Hauler {
 
     /// The place of the hauler, in the frame in which it gets it.
     pub fn update(&mut self, ctx: &mut Ctx, dt_s: f64) -> Option<DVec3> {
+        self.knows_map |= ctx.hologram.is_held();
         let id = self.id?;
         // A measurement begins with all the ships there.
         let is_main_ship_open = self.site.is_some() && self.main_ship.is_here(ctx.ships).is_none();
@@ -633,11 +637,14 @@ impl Hauler {
         }
         let lines = self.prompts_without_map(ctx);
         let is_held = ctx.hologram.is_held();
-        let in_a_room = ctx.view.aboard().is_some() && ctx.view.seat().is_none();
-        if in_a_room && !is_held {
-            return lines;
+        let place = Player {
+            aboard: ctx.view.aboard().is_some(),
+            seated: ctx.view.seat().is_some(),
+        };
+        if tells_map(place, is_held, self.knows_map) {
+            return with_map(lines, is_held);
         }
-        with_map(lines, is_held)
+        lines
     }
 
     fn prompts_without_map(&self, ctx: &Ctx) -> Vec<Prompt> {
@@ -716,6 +723,13 @@ fn door_shut(on_course: bool) -> &'static str {
 /// be gone for good.
 fn leaves_alone(state: &CourseState, player: Player) -> bool {
     !player.aboard && matches!(state, CourseState::Waiting { why: Waits::Door })
+}
+
+/// Whether the prompts end with the key of the map: always in a seat, among the other keys. On foot
+/// it would stand under the crosshair for good, so there only while the map is held, and outside
+/// until it has been held once.
+fn tells_map(player: Player, is_held: bool, was_held: bool) -> bool {
+    player.seated || is_held || !(player.aboard || was_held)
 }
 
 /// Where the player is, as far as the ship cares.
@@ -954,6 +968,21 @@ mod tests {
         }
         let glows = engine_glows(&model, &state_with(thrusters));
         assert!(glows.iter().all(|(_, glow)| *glow == 0.5));
+    }
+
+    #[test]
+    fn on_foot_the_key_of_the_map_is_told_until_it_was_used() {
+        let at = |aboard, seated| Player { aboard, seated };
+        let (outside, room, seat) = (at(false, false), at(true, false), at(true, true));
+        assert!(tells_map(outside, false, false) && !tells_map(outside, false, true));
+        assert!(!tells_map(room, false, false) && !tells_map(room, false, true));
+        assert!(tells_map(seat, false, false) && tells_map(seat, false, true));
+        // How it is put away is told wherever it is held.
+        assert!(
+            [outside, room, seat]
+                .iter()
+                .all(|p| tells_map(*p, true, true))
+        );
     }
 
     fn state_with(thrusters: Vec<vx_engine::ship::physics::ThrusterState>) -> ShipState {
