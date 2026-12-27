@@ -246,11 +246,9 @@ impl Hauler {
         {
             // After the hauler, which the player waits for.
             self.main_ship.update(ctx, id, SEAT, site.pose.position_m);
-            let main_ship = self.main_ship.id().and_then(|id| ctx.ships.state(id));
-            let main_ship = main_ship.map(|state| state.pose);
-            let hatch_m = self.main_ship.docked_pose(ctx.ships, id);
-            self.company
-                .update(ctx, main_ship, hatch_m.map(|pose| pose.position_m));
+            let main_ship = self.main_ship.id().filter(|id| ctx.ships.ready(*id));
+            let main_ship = main_ship.and_then(|id| ctx.ships.state(id));
+            self.company.update(ctx, main_ship.map(|state| state.pose));
             if self.to_look && self.is_at_start(ctx, id) {
                 self.to_look = false;
                 self.look(ctx, id, &site);
