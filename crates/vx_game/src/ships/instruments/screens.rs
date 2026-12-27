@@ -108,11 +108,27 @@ pub(super) fn map(p: &Painter, rect: Rect, i: &Readings) {
     let col = if round { GREEN } else { dim };
     pen.text(&text.name, 302.0, 86.0, name, col, Align2::RIGHT_CENTER);
     pen.text(text.phase, 302.0, 126.0, 24.0, GREEN, Align2::RIGHT_CENTER);
+    if let Some(percent) = text.done_percent {
+        bar(&pen, percent, dim);
+    }
     for (n, (label, value)) in text.rows.iter().enumerate() {
         let y = 186.0 + 40.0 * n as f32;
         pen.text(label, 18.0, y, 22.0, GREEN, Align2::LEFT_CENTER);
         pen.text(value, 302.0, y, 30.0, GREEN, Align2::RIGHT_CENTER);
     }
+}
+
+/// How much of a course is done, under its name and beside the planet.
+fn bar(pen: &Pen, percent: u8, frame: Color32) {
+    let (x, y, w, h) = (140.0, 146.0, 90.0, 14.0);
+    let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+    pen.path(&corners, frame, 2.0, true);
+    if percent > 0 {
+        let done = (w - 6.0) * f32::from(percent) / 100.0;
+        pen.fill(x + 3.0, y + 3.0, done, h - 6.0, GREEN);
+    }
+    let text = format!("{percent} %");
+    pen.text(&text, 302.0, y + 0.5 * h, 20.0, GREEN, Align2::RIGHT_CENTER);
 }
 
 /// What the green screen says.
@@ -122,25 +138,28 @@ pub(super) struct CourseText {
     pub by: &'static str,
     pub name: String,
     pub phase: &'static str,
+    /// `None` without a bar.
+    pub done_percent: Option<u8>,
     pub rows: Vec<(&'static str, String)>,
 }
 
 pub(super) fn course_text(i: &Readings) -> CourseText {
-    if let Some(course) = &i.course {
-        return CourseText {
-            by: "AUTO",
-            name: course.name.into(),
-            phase: course.phase,
-            rows: course.left.map_or_else(Vec::new, |left| {
-                vec![("WAY", way(left.way_m)), ("TIME", time(left.time_s))]
-            }),
-        };
-    }
     let (by, name) = match i.mode {
         FlightMode::Orbit => ("BY ITSELF", "ORBIT"),
         FlightMode::Docked => ("HELD", "DOCKED"),
         _ => ("BY HAND", "NO COURSE"),
     };
+    if let Some(course) = &i.course {
+        return CourseText {
+            by: if course.has_arrived() { by } else { "AUTO" },
+            name: course.name.into(),
+            phase: course.phase,
+            done_percent: course.left.map(|left| left.done_percent),
+            rows: course.left.map_or_else(Vec::new, |left| {
+                vec![("WAY", way(left.way_m)), ("TIME", time(left.time_s))]
+            }),
+        };
+    }
     let mut rows = Vec::new();
     if let Some(orbit) = i.orbit.filter(|_| i.mode == FlightMode::Orbit) {
         rows.push(("HEIGHT", way(orbit.height_m)));
@@ -157,6 +176,7 @@ pub(super) fn course_text(i: &Readings) -> CourseText {
         by,
         name: name.into(),
         phase: "",
+        done_percent: None,
         rows,
     }
 }
