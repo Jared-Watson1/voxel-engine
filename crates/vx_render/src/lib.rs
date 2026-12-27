@@ -23,7 +23,8 @@
 //! writing a pre-exposed HDR target; bloom, the histogram auto exposure and the PBR Neutral
 //! tonemap into the swapchain ([`ExposureControl`], D41), with egui on top. Below a render scale
 //! of 1 ([`Renderer::set_render_scale`], M4.7) every scene pass runs at the scene size, the
-//! tonemap writes a scene sized target and an upscale pass writes the swapchain before egui. The mountain shadows
+//! tonemap writes a scene sized target and an upscale pass writes the swapchain before egui. The
+//! hologram ([`HologramView`], D104) lies over that picture and under egui. The mountain shadows
 //! beyond the cascades (D38, [`Renderer::set_elevation_map`]) are a stretch, not built.
 //!
 //! Frame order, as `FramePasses::encode` records it: the shadow cascades (one compute pass culls
@@ -34,9 +35,9 @@
 //! prefilter, main and denoise passes; the far shadow (encodes nothing until D38); the atmosphere
 //! LUTs; the sky SH; the water's wave pattern (only when stale); lighting with the water; the
 //! instruments and the ships' own light, glass and screens (D84, D90); bloom; exposure; tonemap;
-//! the upscale (below a render scale of 1); egui. Each pass is timed with
-//! timestamp queries at its boundaries when the adapter has them ([`GpuTimings`], with the
-//! budget groups of D46); [`GpuMemory`] counts every GPU resource by budgeted group.
+//! the upscale (below a render scale of 1); the hologram while it is held (D104); egui.
+//! Each pass is timed with timestamp queries at its boundaries when the adapter has them
+//! ([`GpuTimings`], with the budget groups of D46); [`GpuMemory`] counts every GPU resource by budgeted group.
 
 mod air;
 mod ao;
@@ -513,9 +514,9 @@ impl GpuTimings {
     /// Names of the passes whose cost does not follow the scene's pixel count (M4.7): the
     /// shadow cascades and their culls, the main view's cull, the vegetation cull, the atmosphere
     /// LUTs and the sky SH (fixed sizes), the ships' shadow maps and instruments, the exposure
-    /// (reads the histogram), the upscale and egui (the window's size). Dynamic resolution scales
-    /// the rest ([`GpuTimings::scene_scaled_ms`]).
-    pub const FIXED_PASSES: [&'static str; 20] = [
+    /// (reads the histogram), the upscale, the hologram and egui (the window's size).
+    /// Dynamic resolution scales the rest ([`GpuTimings::scene_scaled_ms`]).
+    pub const FIXED_PASSES: [&'static str; 21] = [
         "shadow 0",
         "shadow 1",
         "shadow 2",
@@ -535,6 +536,7 @@ impl GpuTimings {
         "ship panel",
         "exposure",
         "upscale",
+        "hologram",
         "egui",
     ];
 
@@ -754,6 +756,9 @@ pub struct GpuMemory {
     /// instrument texture from the first instruments on, against [`Budgets::GPU_SHIP_BYTES`]; not
     /// a frame resource.
     pub ship_bytes: usize,
+    /// The hologram's map and its points and marks (D104), part of
+    /// [`Budgets::GPU_FRAME_RESOURCES_BYTES`]: 1.6 MB with a map of 256 texels a side.
+    pub hologram_bytes: usize,
 }
 
 impl GpuMemory {
@@ -770,6 +775,7 @@ impl GpuMemory {
             + self.star_bytes
             + self.lut_bytes
             + self.cull_bytes
+            + self.hologram_bytes
     }
 }
 
@@ -805,7 +811,7 @@ pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// pipelines for `atmosphere.wgsl`); `terrain.wgsl` rebuilds the terrain's and the shadow
 /// cascades', which copy its vertex section; every other file rebuilds the pipelines of its own
 /// pass.
-pub const SHADER_FILES: [&str; 20] = [
+pub const SHADER_FILES: [&str; 21] = [
     "terrain.wgsl",
     "terrain_cull.wgsl",
     "atmosphere.wgsl",
@@ -826,6 +832,7 @@ pub const SHADER_FILES: [&str; 20] = [
     "impostor.wgsl",
     "ship.wgsl",
     "upscale.wgsl",
+    "hologram.wgsl",
 ];
 /// Depth clear value for reverse-Z: 0.0 is infinitely far.
 pub const DEPTH_CLEAR: f32 = 0.0;
@@ -1664,7 +1671,9 @@ impl Renderer {
     }
 
     /// Gives the hologram its planet (D104), in place of the one it had.
-    pub fn set_hologram_map(&mut self, _map: &HologramMap) {}
+    pub fn set_hologram_map(&mut self, map: &HologramMap) {
+        self.passes.hologram.set_map(&self.device, &self.queue, map);
+    }
 
     /// Encodes, submits and presents one frame in the pass order of the module docs, and applies the egui
     /// texture deltas. A frame the surface cannot take is skipped.
@@ -1768,6 +1777,15 @@ impl Renderer {
             );
         }
 
+        self.passes.hologram.encode(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            (&scene_view, surface_size),
+            frame.hologram.as_ref(),
+            &mut self.passes.timer,
+        );
+
         let mut extra_buffers = Vec::new();
         if let Some(ui) = &frame.egui {
             profiling::scope!("egui pass");
@@ -1848,6 +1866,8 @@ pub(crate) struct FramePasses {
     panel_commands: Vec<wgpu::CommandBuffer>,
     /// The render scale's upscale into the surface (M4.7); idle at a scale of 1.
     upscale: upscale::UpscalePass,
+    /// Drawn after [`FramePasses::encode`] and the upscale, on the window (D104).
+    hologram: hologram::HologramPass,
     timer: timing::GpuTimer,
     /// The local air the passes draw (D60).
     air: AirView,
@@ -1888,6 +1908,7 @@ impl FramePasses {
             ship: ship::ShipPass::new(device),
             panel_commands: Vec::new(),
             upscale: upscale::UpscalePass::new(device, scene_format),
+            hologram: hologram::HologramPass::new(device, queue, scene_format),
             timer: timing::GpuTimer::new(device, queue),
             air: AirView::default(),
             frame: 0,
@@ -1934,6 +1955,7 @@ impl FramePasses {
             vegetation_bytes: self.vegetation.bytes(),
             surface_map_bytes: self.terrain.surface_map_bytes(),
             ship_bytes: self.ship.bytes(),
+            hologram_bytes: self.hologram.bytes(),
         }
     }
 
@@ -1968,6 +1990,7 @@ impl FramePasses {
             "river.wgsl" => self.river.reload(device, source),
             "tonemap.wgsl" => self.post.reload(device, source),
             "upscale.wgsl" => self.upscale.reload(device, source),
+            "hologram.wgsl" => self.hologram.reload(device, source),
             "bloom.wgsl" => self.post.reload_bloom(device, source),
             "exposure.wgsl" => self.post.reload_exposure(device, source),
             "shadow.wgsl" => self.shadow.reload(device, source),
@@ -2482,6 +2505,7 @@ mod tests {
             ("bloom.wgsl", post::BLOOM_WGSL),
             ("exposure.wgsl", post::EXPOSURE_WGSL),
             ("ship.wgsl", ship::SHIP_WGSL),
+            ("hologram.wgsl", hologram::HOLOGRAM_WGSL),
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(source)
                 .unwrap_or_else(|e| panic!("{file} parses: {e}"));
@@ -2578,6 +2602,7 @@ mod tests {
                 ("exposure", 0.05),
                 ("tonemap", 0.25),
                 ("upscale", 0.1),
+                ("hologram", 0.1),
                 ("egui", 0.1),
             ],
             frames_old: 0,
@@ -2590,10 +2615,10 @@ mod tests {
         assert!(close(t.sky_and_lighting_ms(), 1.25));
         assert!(close(t.post_ms(), 0.8));
         assert!(close(t.sky_and_post_ms(), 2.05));
-        assert!((t.total_ms() - 9.9).abs() < 1.0e-9);
-        // Shadows, cull, sky view LUT, sky SH, exposure, upscale and egui do not scale with the
-        // scene's pixels; the terrain, river depth, AO, lighting, bloom and tonemap do.
-        assert!(close(t.fixed_ms(), 2.6));
+        assert!((t.total_ms() - 10.0).abs() < 1.0e-9);
+        // Shadows, cull, sky view LUT, sky SH, exposure, upscale, hologram and egui do not scale
+        // with the scene's pixels; the terrain, river depth, AO, lighting, bloom and tonemap do.
+        assert!(close(t.fixed_ms(), 2.7));
         assert!(close(t.scene_scaled_ms(), 7.3));
         assert!((t.fixed_ms() + t.scene_scaled_ms() - t.total_ms()).abs() < 1.0e-9);
         // Every pass the renderer times belongs to at most one budget group.
@@ -2647,6 +2672,7 @@ mod tests {
             vegetation_bytes: 0,
             surface_map_bytes: 0,
             ship_bytes: 0,
+            hologram_bytes: 6 * 4 * 256 * 256,
         }
     }
 
@@ -2833,6 +2859,7 @@ mod tests {
                 + full.star_bytes
                 + full.lut_bytes
                 + full.cull_bytes
+                + full.hologram_bytes
         );
         assert!(full.frame_resources_bytes() <= Budgets::GPU_FRAME_RESOURCES_BYTES);
     }
