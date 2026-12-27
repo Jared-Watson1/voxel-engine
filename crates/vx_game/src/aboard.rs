@@ -232,23 +232,31 @@ impl Hauler {
 
     /// The place of the hauler, in the frame in which it gets it.
     pub fn update(&mut self, ctx: &mut Ctx, dt_s: f64) -> Option<DVec3> {
+        let placed = self.update_ships(ctx, dt_s);
+        // Without the hauler and its place nobody looks after the main ship.
+        let main_ship = self.main_ship.id().filter(|id| {
+            let is_cared_for = self.id.is_some_and(|hauler| ctx.ships.ready(hauler));
+            is_cared_for && self.site.is_some() && ctx.ships.ready(*id)
+        });
+        let main_ship = main_ship.and_then(|id| ctx.ships.state(id));
+        self.company.update(ctx, main_ship.map(|state| state.pose));
+        placed
+    }
+
+    fn update_ships(&mut self, ctx: &mut Ctx, dt_s: f64) -> Option<DVec3> {
         let id = self.id?;
         // A measurement begins with all the ships there.
         let is_main_ship_open = self.site.is_some() && self.main_ship.is_here(ctx.ships).is_none();
-        let waits = self.to_look || (ctx.shell.automated && is_main_ship_open);
-        if !waits || ctx.ships.error(id).is_some() {
-            // From the frame after the one that moved the view, which has asked for its chunks.
-            ctx.shell.not_yet = false;
-        }
+        let is_one_missing = is_main_ship_open || self.company.is_awaited(ctx.ships);
+        let waits = self.to_look || (ctx.shell.automated && is_one_missing);
+        // From the frame after the one that moved the view, which has asked for its chunks.
+        ctx.shell.not_yet = waits && ctx.ships.error(id).is_none();
         let placed = self.find_a_place(ctx, id);
         if let Some(site) = self.site
             && ctx.ships.ready(id)
         {
             // After the hauler, which the player waits for.
             self.main_ship.update(ctx, id, SEAT, site.pose.position_m);
-            let main_ship = self.main_ship.id().filter(|id| ctx.ships.ready(*id));
-            let main_ship = main_ship.and_then(|id| ctx.ships.state(id));
-            self.company.update(ctx, main_ship.map(|state| state.pose));
             if self.to_look && self.is_at_start(ctx, id) {
                 self.to_look = false;
                 self.look(ctx, id, &site);

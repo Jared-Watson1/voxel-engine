@@ -94,7 +94,7 @@ pub use shadow::{
 };
 pub use ship::{
     CheckedShip, MAX_SHIP_SHADOWS, MAX_SHIPS, PANEL_SIZE, PieceDraw, ShipDraw, ShipHandle,
-    ShipStats,
+    ShipStats, ship_gpu_bytes,
 };
 pub use stars::{NightView, PreparedStarCatalogue, StarRecord};
 pub use surface_map::{

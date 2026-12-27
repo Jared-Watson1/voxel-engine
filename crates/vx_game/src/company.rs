@@ -4,6 +4,7 @@
 use glam::{DMat3, DQuat, DVec3};
 use vx_core::Pose;
 use vx_engine::Ctx;
+use vx_engine::ship::Ships;
 use vx_engine::ship::physics::ShipId;
 
 /// A ship's folder below `models`, its origin (the nose, under the floor) and the way its bow
@@ -15,22 +16,22 @@ struct Place {
 }
 
 /// To the left of the docked pilot, who looks to the main ship's stern, beside every way to the
-/// hatch from below (D107).
+/// hatch from below (D107): the shuttle near, the others small behind it.
 const PLACES: [Place; 3] = [
     Place {
         name: "shuttle",
-        at_m: DVec3::new(59.0, 0.5, 74.0),
-        ahead: DVec3::new(0.5, 0.0, -1.0),
+        at_m: DVec3::new(35.5, 6.5, 60.0),
+        ahead: DVec3::new(-1.0, 0.0, 0.25),
     },
     Place {
         name: "explorer",
-        at_m: DVec3::new(76.0, 11.0, 103.0),
-        ahead: DVec3::new(-1.0, 0.0, -0.35),
+        at_m: DVec3::new(67.0, 0.0, 104.0),
+        ahead: DVec3::new(1.0, 0.0, -0.3),
     },
     Place {
         name: "escort",
-        at_m: DVec3::new(57.0, 14.0, 110.0),
-        ahead: DVec3::new(1.0, 0.0, 0.3),
+        at_m: DVec3::new(53.0, 14.0, 107.0),
+        ahead: DVec3::new(0.6, 0.0, -0.8),
     },
 ];
 
@@ -48,6 +49,29 @@ pub fn places(main: &Pose) -> [(&'static str, Pose); PLACES.len()] {
     })
 }
 
+/// What a frame does with them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// All go.
+    Leave,
+    /// Those that are there move to their places about the main ship's new pose, and the next one
+    /// comes.
+    Stay { moves: bool, next: Option<usize> },
+}
+
+/// The step of a frame with the main ship at `main`, whose places `count` ships took for a main
+/// ship at `before`. They come one after the other, so that no two are built or copied to the GPU
+/// at once: the next one when the last is there or has failed, `is_last_over`.
+fn step(main: Option<&Pose>, before: Option<&Pose>, count: usize, is_last_over: bool) -> Step {
+    if main.is_none() {
+        return Step::Leave;
+    }
+    Step::Stay {
+        moves: main != before,
+        next: (count < PLACES.len() && (count == 0 || is_last_over)).then_some(count),
+    }
+}
+
 /// The ships that hang about the main ship.
 #[derive(Debug, Default)]
 pub struct Company {
@@ -59,28 +83,40 @@ pub struct Company {
 impl Company {
     /// Keeps the ships about the main ship at `main`, and takes them away without one.
     pub fn update(&mut self, ctx: &mut Ctx, main: Option<Pose>) {
-        let Some(at) = main else {
+        let is_last_over = self.is_last_over(ctx.ships);
+        let step = step(
+            main.as_ref(),
+            self.main.as_ref(),
+            self.ids.len(),
+            is_last_over,
+        );
+        self.main = main;
+        let places = main.map(|main| places(&main));
+        let (Step::Stay { moves, next }, Some(places)) = (step, places) else {
             for id in self.ids.drain(..) {
                 ctx.ships.remove(id);
             }
-            self.main = None;
             return;
         };
-        let places = places(&at);
-        if self.main != main {
-            self.main = main;
+        if moves {
             for (id, (_, pose)) in self.ids.iter().zip(&places) {
                 ctx.ships.place(*id, *pose);
             }
         }
-        // One after the other, so that no two are built or copied to the GPU at once.
-        let is_over = |id: &ShipId| ctx.ships.ready(*id) || ctx.ships.error(*id).is_some();
-        if self.ids.last().is_none_or(is_over)
-            && let Some((name, pose)) = places.get(self.ids.len())
-        {
+        if let Some((name, pose)) = next.map(|i| places[i]) {
             let dir = ctx.args.assets_dir.join("models").join(name);
-            self.ids.push(ctx.ships.spawn_asset(ctx.jobs, &dir, *pose));
+            self.ids.push(ctx.ships.spawn_asset(ctx.jobs, &dir, pose));
         }
+    }
+
+    /// Whether some of them are still to come to the main ship that is there.
+    pub fn is_awaited(&self, ships: &Ships) -> bool {
+        self.main.is_some() && (self.ids.len() < PLACES.len() || !self.is_last_over(ships))
+    }
+
+    fn is_last_over(&self, ships: &Ships) -> bool {
+        let last = self.ids.last();
+        last.is_some_and(|id| ships.ready(*id) || ships.error(*id).is_some())
     }
 }
 

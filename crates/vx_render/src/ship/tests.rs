@@ -474,6 +474,8 @@ fn rooms_pieces_and_ships_hide_on_their_own() {
     let stats = t.scene.passes.ship.stats();
     assert_eq!((stats.drawn, stats.culled, stats.ranges), (0, 1, 0));
     let bytes = t.scene.passes.ship.bytes();
+    let mesh = model::ship(true);
+    assert_eq!(bytes, ship_gpu_bytes(mesh.bytes(), mesh.ranges.len()));
     t.scene.passes.ship.free(t.ship);
     assert!(t.scene.passes.ship.bytes() < bytes);
     t.shoot("freed", &frame, &[draw]);

@@ -47,6 +47,20 @@ pub const MAX_SHIPS: usize = 8;
 /// Ships that cast a shadow in one frame, the nearest whose shadow can show.
 pub const MAX_SHIP_SHADOWS: usize = 2;
 
+/// What the ships take on the GPU with meshes of `mesh_bytes` and `ranges` ranges in all of them:
+/// with the shadow maps, the instrument texture and the part buffer, as [`Budgets::GPU_SHIP_BYTES`]
+/// counts them.
+///
+/// [`Budgets::GPU_SHIP_BYTES`]: vx_core::Budgets::GPU_SHIP_BYTES
+pub fn ship_gpu_bytes(mesh_bytes: usize, ranges: usize) -> usize {
+    let side = (SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+    let entries = ranges.next_power_of_two().max(INITIAL_PARTS);
+    mesh_bytes
+        + MAX_SHIP_SHADOWS * crate::target_bytes(side, crate::SHADOW_FORMAT)
+        + panel::most_bytes()
+        + entries * size_of::<PartEntry>()
+}
+
 /// A ship in a frame.
 #[derive(Debug, Clone)]
 pub struct ShipDraw {
