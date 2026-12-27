@@ -1,14 +1,16 @@
 use glam::{DQuat, DVec3};
 use vx_core::WorldPos;
-use vx_physics::{FastFlight, FlightMode, Swing, Thruster};
+use vx_physics::{FastFlight, FlightMode, ShipBox, Swing, Thruster};
 
 use super::*;
 use crate::control::player::{BODY_RADIUS_M, STEP_S};
 use crate::scene::tests::scene;
 use crate::ship::dock::tests::{Flight, spawn_station};
+use crate::ship::flight::speed::wide_scene;
 use crate::ship::flight::tests::Rig;
 use crate::ship::level_pose;
 use crate::ship::model::ShipModel;
+use crate::ship::mothership_tests::asset;
 use crate::ship::testship::docking_ship;
 use crate::ship::trial::{Meshes, jobs, wait};
 
@@ -230,7 +232,7 @@ fn a_docked_ship_leaves_its_dock_first() {
     assert_eq!(seen, [Some(waits), Some(CourseState::Undocking)]);
     assert_eq!(f.rig.ships.docking(id), None);
     let gone = f.rig.state().pose.position_m.distance(f.docked.position_m);
-    assert!((10.0..10.1).contains(&gone), "{gone}");
+    assert!((15.0..15.1).contains(&gone), "{gone}");
     assert!(engines(&f.rig) && f.rig.ships.controls(id).unwrap().computer);
 }
 
@@ -679,4 +681,172 @@ fn a_ship_that_loses_its_ground_as_it_leaves_still_leaves() {
     assert!(rig.ships.get(id).unwrap().parked.is_some());
     rig.until("up", |r| r.state().height_m > 20.0);
     assert!(matches!(rig.ships.course(id), Some(CourseState::Flying(_))));
+}
+
+/// From the press of a key, with the doors, to orbit, on to the main ship, home, and from the
+/// valley straight to the main ship (D102).
+const TIMES_S: [(&str, f64); 4] = [
+    ("orbit", 90.0),
+    ("orbit to dock", 180.0),
+    ("dock to valley", 300.0),
+    ("valley to dock", 240.0),
+];
+/// What a ship on its way out keeps between its hull and that of the main ship.
+const CLEAR_OF_DOCK_M: f64 = 8.0;
+
+/// The hauler of the game on a smooth planet of 300 km, with the main ship at its berth.
+struct Trips {
+    rig: Rig,
+    main: ShipId,
+    hulls: [Vec<ShipBox>; 2],
+}
+
+/// Lower bound of the distance between the boxes of two ships: for every pair the widest gap along
+/// a face normal of either or an edge of both.
+fn gap_m(a: &[ShipBox], a_at: &Pose, b: &[ShipBox], b_at: &Pose) -> f64 {
+    let (u, v) = (
+        DVec3::AXES.map(|axis| a_at.dir_out(axis)),
+        DVec3::AXES.map(|axis| b_at.dir_out(axis)),
+    );
+    let edges = u.map(|u| v.map(|v| u.cross(v).normalize_or_zero()));
+    let normals: Vec<DVec3> = [u, v].into_iter().chain(edges).flatten().collect();
+    let reach = |axes: &[DVec3; 3], half: DVec3, n: DVec3| {
+        (0..3).map(|k| axes[k].dot(n).abs() * half[k]).sum::<f64>()
+    };
+    let pairs = a.iter().flat_map(|a| b.iter().map(move |b| (a, b)));
+    pairs
+        .map(|(a, b)| {
+            let way = a_at.point_out(a.centre_m) - b_at.point_out(b.centre_m);
+            let gap =
+                |n: &DVec3| way.dot(*n).abs() - reach(&u, a.half_m, *n) - reach(&v, b.half_m, *n);
+            normals.iter().map(gap).fold(f64::NEG_INFINITY, f64::max)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+impl Trips {
+    fn new() -> Self {
+        let mut rig = Rig::over(wide_scene(), || asset("hauler"), 4.0);
+        rig.until("asleep", |r| r.state().asleep);
+        let globe = rig.scene.as_ref().unwrap().terrain().globe();
+        let spin = globe.spin_rad_s;
+        let still_m = (globe.mu_m3_s2 / spin.length_squared()).cbrt();
+        let (axis, home) = (spin.normalize(), rig.state().pose.position_m);
+        let north_m = home.dot(axis);
+        let up = (home - axis * north_m).normalize();
+        let starboard = axis * north_m.signum();
+        let berth = level_pose(up * still_m, up.cross(starboard));
+        let jobs = jobs();
+        let main = (rig.ships).spawn(&jobs, || asset("mothership"), berth);
+        wait(&mut rig.ships, &jobs, &mut Meshes::default());
+        rig.ships.begin_frame(0.0);
+        rig.view.sit(&rig.ships, rig.id, 0);
+        let hulls = ["hauler", "mothership"].map(|name| asset(name).physics.hull);
+        Self { rig, main, hulls }
+    }
+
+    /// Out of the hatch, `LINES_UP_M` of the game.
+    fn to_dock(&self) -> Course {
+        let (ships, id) = (&self.rig.ships, self.rig.id);
+        Course::Meet {
+            pose: ships.docking_pose(id, 0, self.main, 0).unwrap(),
+            from_m: ships.state(self.main).unwrap().pose.dir_out(DVec3::X) * 40.0,
+        }
+    }
+
+    /// Flies a course with the door open at first: the seconds, the fuel, and the least room to the
+    /// main ship once the dock has let the ship go. `VX_FLIGHT_LOG` names a folder for the path.
+    fn fly(&mut self, name: &str, course: Course) -> (f64, f64, f64) {
+        use std::fmt::Write as _;
+        let id = self.rig.id;
+        self.rig.ships.set_door(id, 0, true);
+        self.rig.steps(250);
+        let was_docked = self.rig.ships.docking(id).is_some();
+        let before_kg = self.rig.state().fuel_kg;
+        self.rig.ships.set_course(id, course).unwrap();
+        let mut log = String::from("time_s,height_m,climb_m_s,along_ground_m_s,accel_m_s2,phase\n");
+        let (mut room_m, mut before) = (f64::INFINITY, self.rig.state().velocity_m_s);
+        let mut steps = 0;
+        while let Some(now) = self.rig.ships.course(id) {
+            self.rig.steps(1);
+            steps += 1;
+            assert!(steps < 120 * 600, "{name}: {:?}", self.rig.state());
+            let state = self.rig.state();
+            if state.waits_for_ground {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let main = self.rig.ships.state(self.main).unwrap().pose;
+            let is_near = state.pose.position_m.distance(main.position_m) < 400.0;
+            if was_docked && is_near && self.rig.ships.docking(id).is_none() {
+                let gap = gap_m(&self.hulls[0], &state.pose, &self.hulls[1], &main);
+                room_m = room_m.min(gap);
+            }
+            if steps % 12 == 0 {
+                let up = state.pose.position_m.normalize();
+                let climb = state.velocity_m_s.dot(up);
+                let phase = match now {
+                    CourseState::Flying(progress) => format!("{:?}", progress.phase),
+                    CourseState::Undocking => "Undocking".into(),
+                    CourseState::Waiting { .. } => "Waiting".into(),
+                };
+                writeln!(
+                    log,
+                    "{:.1},{:.1},{climb:.2},{:.2},{:.2},{phase}",
+                    f64::from(steps) * STEP_S,
+                    state.height_m,
+                    (state.velocity_m_s - up * climb).length(),
+                    (state.velocity_m_s - before).length() / (12.0 * STEP_S),
+                )
+                .unwrap();
+                before = state.velocity_m_s;
+            }
+        }
+        if let Ok(dir) = std::env::var("VX_FLIGHT_LOG") {
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = format!("{}.csv", name.replace(' ', "-"));
+            std::fs::write(std::path::Path::new(&dir).join(file), log).unwrap();
+        }
+        let over = self.rig.ships.course_over(id);
+        assert_eq!(over, Some(CourseOver::Arrived), "{name}");
+        let seconds = f64::from(steps) * STEP_S;
+        let burnt_kg = before_kg - self.rig.state().fuel_kg;
+        println!("{name}: {seconds:.1} s, {burnt_kg:.0} kg, {room_m:.1} m from the main ship");
+        (seconds, burnt_kg, room_m)
+    }
+}
+
+/// The key presses of a whole trip and the straight way to the main ship. On the ways out of the
+/// dock nothing comes near the hulls: neither the hangar nor the radiators beside it.
+#[test]
+fn the_courses_keep_their_times() {
+    let mut trips = Trips::new();
+    let home = trips.rig.state().pose;
+    let to_valley = Course::Land {
+        at_m: home.position_m,
+        ahead: home.dir_out(DVec3::NEG_Z),
+    };
+    let orbit = Course::Orbit { height_m: 40_000.0 };
+    let to_dock = trips.to_dock();
+    let mut late = vec![];
+    let mut burnt_kg = 0.0;
+    for ((name, most_s), course) in TIMES_S
+        .into_iter()
+        .zip([orbit, to_dock, to_valley, to_dock])
+    {
+        let (seconds, kg, room_m) = trips.fly(name, course);
+        assert!(room_m > CLEAR_OF_DOCK_M, "{name}: {room_m}");
+        burnt_kg += kg;
+        if name == "dock to valley" {
+            // 5 t of the 10 for the whole trip.
+            assert!(burnt_kg < 5000.0, "{burnt_kg}");
+        }
+        if seconds > most_s {
+            late.push((name, seconds));
+        }
+    }
+    assert!(late.is_empty(), "{late:?}");
+
+    // The other way out of a dock: along the main ship's side, past the hangar.
+    let (_, _, room_m) = trips.fly("dock to orbit", orbit);
+    assert!(room_m > CLEAR_OF_DOCK_M, "{room_m}");
 }

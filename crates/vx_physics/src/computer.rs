@@ -208,7 +208,6 @@ impl Computer {
         *self = Self::default();
     }
 
-    #[cfg(test)]
     pub fn fast(&self) -> Option<&Fast> {
         self.fast.as_ref()
     }
@@ -775,7 +774,7 @@ pub(crate) struct Climbs {
 }
 
 /// Where the limits begin to rise, where the calm law ends, and the climb it reaches there.
-const RISES_FROM_M: f64 = 200.0;
+pub(crate) const RISES_FROM_M: f64 = 200.0;
 pub(crate) const CALM_BELOW_M: f64 = 1000.0;
 const TOP_CLIMB_M_S: f64 = 120.0;
 /// Share of the acceleration that slowing down with the falling limit takes.
