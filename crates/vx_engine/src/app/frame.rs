@@ -226,6 +226,7 @@ impl Running {
                     textures_delta: full_output.textures_delta,
                     pixels_per_point,
                 }),
+                hologram: self.hologram.view(),
             })
         };
         self.shadows

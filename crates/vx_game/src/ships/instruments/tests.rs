@@ -290,6 +290,7 @@ fn the_green_screen_tells_the_course() {
             phase: Phase::Go,
             left_s,
             left_m,
+            done: 0.0,
         });
         read(&state(), &Controls::default(), 3.0, &on_course(Some(left)))
     };

@@ -269,6 +269,7 @@ fn enabled(frame: &FrameInput<'static>) -> FrameInput<'static> {
         ship_light: None,
         panel: None,
         egui: None,
+        hologram: None,
         ..*frame
     }
 }
@@ -1052,6 +1053,7 @@ fn gpu_pass_times_at_1080p() {
             ship_light: None,
             panel: None,
             egui: None,
+            hologram: None,
             ..*frame
         };
         let dry = measure(&mut s, &dry_frame, 30);
@@ -1149,6 +1151,7 @@ fn lighting_variant_times() {
         ship_light: None,
         panel: None,
         egui: None,
+        hologram: None,
         ..shore
     };
     let builtin = crate::lighting::LightingSources::builtin();
@@ -1531,6 +1534,7 @@ fn lighting_cost_breakdown() {
                 ship_light: None,
                 panel: None,
                 egui: None,
+                hologram: None,
                 ..*frame
             };
             let dry = measure(&mut s, &dry_frame, 20);

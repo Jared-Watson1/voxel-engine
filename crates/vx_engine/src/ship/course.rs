@@ -7,6 +7,7 @@
 
 use std::time::Instant;
 
+use glam::DVec3;
 use vx_core::Pose;
 use vx_physics::{Controls, Course, CourseEnd, Phase, Progress, Refusal, ShipId};
 
@@ -221,6 +222,13 @@ impl Ships {
                 Some(CourseState::Flying(progress))
             }
         }
+    }
+
+    /// The way that the ship still has before it, body fixed, from where it is to the goal. Empty
+    /// for a ship that does not fly by itself.
+    pub fn way_ahead(&self, id: ShipId) -> Vec<DVec3> {
+        let flown = self.get(id).and_then(|ship| ship.flown);
+        flown.map_or_else(Vec::new, |flown| self.physics.way_ahead(flown))
     }
 
     /// How the last course ended, until the next one is set. The state of the ship tells only of

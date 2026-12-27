@@ -7,6 +7,7 @@ mod args;
 mod control;
 mod game;
 mod harness;
+pub mod hologram;
 mod scene;
 pub mod ship;
 mod ui;

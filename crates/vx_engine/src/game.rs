@@ -12,6 +12,7 @@ use winit::keyboard::KeyCode;
 use crate::args::EngineArgs;
 use crate::control::ViewController;
 use crate::harness::bench_line::BenchLine;
+use crate::hologram::Hologram;
 use crate::scene::PlanetScene;
 use crate::ship::Ships;
 
@@ -117,6 +118,8 @@ pub struct Ctx<'a> {
     pub view: &'a mut ViewController,
     /// The ships, which outlive a rebuilt world.
     pub ships: &'a mut Ships,
+    /// The planet in the player's hand (D104), away until the game holds it.
+    pub hologram: &'a mut Hologram,
     pub renderer: &'a mut Renderer,
     /// The workers for heavy work (D9), shared with the engine. A game spawns its jobs under
     /// [`STAGE_GAME`](crate::STAGE_GAME), with a `Priority` and a `CancelToken` of `vx_core`.

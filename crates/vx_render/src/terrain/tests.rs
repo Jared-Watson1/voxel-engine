@@ -99,6 +99,7 @@ fn frame_input(view_proj: Mat4, camera_offset_m: Vec3, planet: PlanetView) -> Fr
         ship_light: None,
         panel: None,
         egui: None,
+        hologram: None,
     }
 }
 

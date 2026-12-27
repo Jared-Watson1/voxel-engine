@@ -456,6 +456,7 @@ pub(crate) fn frame_input(
         ship_light: None,
         panel: None,
         egui: None,
+        hologram: None,
     }
 }
 

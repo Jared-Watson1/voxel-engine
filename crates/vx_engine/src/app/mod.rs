@@ -36,6 +36,7 @@ use crate::harness::capture::{CaptureOutcome, CaptureQueue};
 use crate::harness::peaks::BenchPeaks;
 use crate::harness::river_walk::RiverWalk;
 use crate::harness::stats::{FrameSamples, FrameSections};
+use crate::hologram::Hologram;
 use crate::scene::PlanetScene;
 use crate::scene::exposure::Exposure;
 use crate::scene::resolution::DynamicResolution;
@@ -93,6 +94,7 @@ struct Running {
     view: ViewController,
     /// The ships, which outlive a rebuilt world.
     ships: Ships,
+    hologram: Hologram,
     camera_placed: bool,
     shell: Shell,
     /// What the window's cursor is, which follows `Shell::cursor_captured`.
@@ -244,6 +246,7 @@ impl Running {
             scene: self.scene.as_mut(),
             view: &mut self.view,
             ships: &mut self.ships,
+            hologram: &mut self.hologram,
             renderer: &mut self.renderer,
             jobs: &self.jobs,
             args,
@@ -434,6 +437,7 @@ impl Running {
             panel_drawn_s: f64::NEG_INFINITY,
             view: ViewController::new(camera, player, !args.automated()),
             ships: Ships::new(!args.no_ships),
+            hologram: Hologram::default(),
             camera_placed: false,
             shell: Shell {
                 show_overlay: args.automated() && !args.no_overlay,

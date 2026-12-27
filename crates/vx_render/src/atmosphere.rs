@@ -1657,6 +1657,7 @@ pub(crate) mod tests {
             ship_light: None,
             panel: None,
             egui: None,
+            hologram: None,
         }
     }
 

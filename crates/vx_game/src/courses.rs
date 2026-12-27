@@ -254,6 +254,7 @@ mod tests {
             phase,
             left_s: 731.0,
             left_m: 412_300.0,
+            done: 0.0,
         })
     }
 

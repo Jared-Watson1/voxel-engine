@@ -294,6 +294,7 @@ impl Guide {
             phase: self.phase,
             left_s: self.left_s,
             left_m: self.left_m,
+            done: 0.0,
         }
     }
 

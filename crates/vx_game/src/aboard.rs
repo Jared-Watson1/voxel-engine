@@ -14,6 +14,7 @@ use vx_engine::ship::{Aim, CourseOver, CourseState, Docking, Ships, Waits, level
 use vx_engine::{Ctx, PlayerMode, STAGE_GAME, geometry};
 use winit::keyboard::KeyCode;
 
+use crate::company::Company;
 use crate::courses::{self, Destination, Places, Press};
 use crate::mothership::{MainShip, NOT_YET};
 use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused};
@@ -87,6 +88,7 @@ pub struct Hauler {
     /// It has been put to the main ship at the start.
     is_put_there: bool,
     main_ship: MainShip,
+    company: Company,
     lamps: bool,
     pilot: Pilot,
     /// Where the ship flies by itself, until the end of that course is told.
@@ -119,6 +121,7 @@ impl Hauler {
             to_look: true,
             is_put_there: false,
             main_ship: MainShip::default(),
+            company: Company::default(),
             pilot: Pilot::default(),
             heading_for: None,
             ended: None,
@@ -241,6 +244,11 @@ impl Hauler {
         {
             // After the hauler, which the player waits for.
             self.main_ship.update(ctx, id, SEAT, site.pose.position_m);
+            let main_ship = self.main_ship.id().and_then(|id| ctx.ships.state(id));
+            let main_ship = main_ship.map(|state| state.pose);
+            let hatch_m = self.main_ship.docked_pose(ctx.ships, id);
+            self.company
+                .update(ctx, main_ship, hatch_m.map(|pose| pose.position_m));
             if self.to_look && self.is_at_start(ctx, id) {
                 self.to_look = false;
                 self.look(ctx, id, &site);

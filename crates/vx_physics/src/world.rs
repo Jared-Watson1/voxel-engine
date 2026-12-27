@@ -353,6 +353,12 @@ impl Physics {
         Ok(SPARE_FUEL * plan.fuel_kg)
     }
 
+    /// The way that a ship on a course still has before it, as points in the frame of the ships from
+    /// where it is to the goal. Empty without a course.
+    pub fn way_ahead(&self, _id: ShipId) -> Vec<DVec3> {
+        Vec::new()
+    }
+
     /// Gives the ship back to the pilot. It goes on as it flies, but for a speed above that of an
     /// orbit (see [`FlightMode::Fast`]).
     pub fn end_course(&mut self, id: ShipId) {

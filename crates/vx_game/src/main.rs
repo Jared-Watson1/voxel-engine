@@ -3,6 +3,7 @@
 
 mod aboard;
 mod args;
+mod company;
 mod courses;
 mod discovery;
 mod game;

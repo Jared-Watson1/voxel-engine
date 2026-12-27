@@ -143,6 +143,7 @@ fn draw_ships(
         shadow,
         panel: None,
         egui: None,
+        hologram: None,
         ..frame_input(
             10_000.0,
             30.0,

@@ -142,6 +142,7 @@ impl Test {
             ships,
             panel: None,
             egui: None,
+            hologram: None,
             ..*frame
         };
         self.scene.render(&frame, 4);
@@ -304,6 +305,7 @@ fn without_ships_the_image_is_the_same_to_the_byte() {
             ships: &[],
             panel: None,
             egui: None,
+            hologram: None,
             ..frame
         };
         let ship = t.shoot(&format!("beach-ship-{split}"), &near, &[draw]);

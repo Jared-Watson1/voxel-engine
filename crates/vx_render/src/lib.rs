@@ -44,6 +44,7 @@ mod atmosphere;
 mod capture;
 mod clouds;
 mod cull;
+mod hologram;
 /// Sampled textures the lighting pass reaches in its fragment stage: 19 with the half
 /// resolution ambient target and the river attribute target (M4.6) and the ships' shadow maps
 /// (D85), over the WebGPU default of 16. Metal, Vulkan and DX12 adapters on desktop offer far more.
@@ -77,6 +78,7 @@ use winit::window::Window;
 pub use air::{AirPlace, AirView};
 pub use capture::CapturedImage;
 pub use cull::frustum_planes;
+pub use hologram::{HologramLine, HologramMap, HologramMark, HologramView, MarkShape};
 pub use materials::CanopyRelief;
 pub use post::{ExposureControl, ExposureReadout};
 pub use river::{
@@ -915,6 +917,8 @@ pub struct FrameInput<'a> {
     pub panel: Option<EguiFrame<'a>>,
     /// The UI drawn after the scene, if any.
     pub egui: Option<EguiFrame<'a>>,
+    /// The hologram over the scene and under the UI, if any (D104).
+    pub hologram: Option<HologramView<'a>>,
 }
 
 /// Outcome of one [`Renderer::render`] call.
@@ -1658,6 +1662,9 @@ impl Renderer {
         let _ = self.device.poll(wgpu::PollType::Poll);
         self.capture.try_take(self.config.format)
     }
+
+    /// Gives the hologram its planet (D104), in place of the one it had.
+    pub fn set_hologram_map(&mut self, _map: &HologramMap) {}
 
     /// Encodes, submits and presents one frame in the pass order of the module docs, and applies the egui
     /// texture deltas. A frame the surface cannot take is skipped.

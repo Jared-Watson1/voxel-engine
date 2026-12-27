@@ -53,6 +53,8 @@ pub struct Progress {
     pub left_s: f64,
     /// Way left along the path.
     pub left_m: f64,
+    /// Share of the whole course that is done, 0 at its start and 1 on arrival. It never falls (D103).
+    pub done: f64,
 }
 
 /// How the last course ended.
