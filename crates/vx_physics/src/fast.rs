@@ -104,6 +104,13 @@ const NOSE_AIM_M_S2: f64 = 4.0;
 /// For more it turns about the radial, and turns back when it would need the lesser ones.
 const LEAN_RAD: [f64; 2] = [0.75, 0.6];
 const PITCH_RAD: [f64; 2] = [0.35, 0.2];
+/// Off its attitude by less than the first of these a ship on a course pushes with all it wishes
+/// for, and from the second on with the share below. Not in air that pushes harder than the last.
+const PUSHES_WITHIN_RAD: [f64; 2] = [0.35, 1.0];
+const LEAST_PUSH: f64 = 0.2;
+const IN_AIR_M_S2: f64 = 0.5;
+/// Level part of a push down that does not tell yet which way round the ship turns for it.
+const STRAIGHT_DOWN: f64 = 0.1;
 /// In an orbit the nose goes down until the horizon lies this far below it, but no further than the
 /// second, at the rate below and with that change of it.
 const HORIZON_BELOW_NOSE_RAD: f64 = 0.1745;
@@ -725,7 +732,17 @@ impl Fast {
         self.goes_on(place, faces);
         self.nose_rad = order.nose_rad;
         let step = (self.accel_limit(place) / BUILD_UP_S) * senses.dt_s;
-        self.accel_m_s2 += (order.accel_m_s2 - self.accel_m_s2).clamp_length_max(step);
+        // A ship that turns far for its push gives all of it only once it nearly lies right: engines
+        // that already push that hard have nothing left to end the turn with. In air they hold on.
+        let turned = if order.waits && air(senses).0.length() < IN_AIR_M_S2 {
+            let [near, far] = PUSHES_WITHIN_RAD;
+            let off = self.off_rad.length();
+            LEAST_PUSH + (1.0 - LEAST_PUSH) * smooth((far - off) / (far - near))
+        } else {
+            1.0
+        };
+        let wished = order.accel_m_s2 * turned;
+        self.accel_m_s2 += (wished - self.accel_m_s2).clamp_length_max(step);
         match order.pose {
             Some(pose) => self.lie(senses, self.accel_m_s2, pose, DVec3::ZERO),
             None => self.steer_to(senses, self.accel_m_s2, order.face),
@@ -1264,7 +1281,16 @@ impl Fast {
         let (arc, nose) = (&self.arc, self.nose_rad);
         let tilt = |bow: DVec3| {
             let (high, along) = (aim.dot(up), aim.dot(bow));
-            let angle = RealField::atan2(along, high);
+            let mut angle = RealField::atan2(along, high);
+            if high < 0.0 && along.abs() < STRAIGHT_DOWN {
+                // Either way round is as far. It goes the one that the engines swing further to.
+                angle = angle.abs()
+                    * if -arc.back_rad > arc.ahead_rad {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+            }
             let within = arc.nearest(turned(angle - nose));
             let aside = aim.dot(bow.cross(up));
             let lean = RealField::atan2(aside, (high * high + along * along).sqrt());

@@ -33,9 +33,9 @@ const STEEPER: f64 = 0.5;
 const STEEPER_FROM_M: f64 = 60_000.0;
 /// A ship this near the line over its landing place, and this slow along the ground, comes
 /// straight down from this height over the gate on.
-const OVER_PLACE_M: f64 = 40.0;
+const OVER_PLACE_M: f64 = 300.0;
 const OVER_PLACE_M_S: f64 = 20.0;
-const COLUMN_M: f64 = 2000.0;
+const COLUMN_M: f64 = 3000.0;
 /// A ship this near its place goes down without a climb first.
 const AT_PLACE_M: f64 = 15.0;
 /// Below this height the landing counts as the last of the course.
@@ -87,7 +87,7 @@ const LEAVES_ASIDE_M: f64 = 20.0;
 
 /// Where the last stretch to a pose begins.
 const APPROACH_M: f64 = 12.0;
-const APPROACH_M_S: f64 = 7.0;
+const APPROACH_M_S: f64 = 3.0;
 /// Its greatest and least speed, its acceleration, and the speed per metre left.
 const CLOSING_M_S: f64 = 6.0;
 const LAST_M_S: f64 = 0.1;
@@ -95,7 +95,7 @@ const CLOSING_M_S2: f64 = 0.5;
 const CLOSING_PER_S: f64 = 0.5;
 /// Share of the last stretch that is left for the way in with the hull as it has to lie. The ship
 /// turns on the way there, and waits there until it lies so.
-const TURNS_UNTIL: f64 = 0.65;
+const TURNS_UNTIL: f64 = 0.3;
 /// How far a ship may be off its line and its attitude to begin.
 const LINED_UP_M: f64 = 1.0;
 const LINED_UP_RAD: f64 = 0.09;
@@ -165,6 +165,8 @@ pub(crate) struct Order {
     pub pose: Option<DQuat>,
     /// How far the nose points down where the thrust leaves that open.
     pub nose_rad: f64,
+    /// The push waits until the ship nearly lies right for it.
+    pub waits: bool,
 }
 
 /// The way from a place to the goal, at that place.
@@ -299,6 +301,7 @@ impl Leaves {
             face: self.bow,
             pose: None,
             nose_rad: 0.0,
+            waits: false,
         }
     }
 }
@@ -723,6 +726,7 @@ impl Guide {
                         face: pose.dir_out(DVec3::NEG_Z),
                         pose: Some(pose.orientation),
                         nose_rad: 0.0,
+                        waits: false,
                     },
                 ),
             Course::Land { at_m, ahead } if self.phase >= Phase::Approach => {
@@ -805,7 +809,8 @@ impl Guide {
             let by_way = if lands {
                 let level_m = (ground_m - level_share * on_m).max(0.0);
                 let ends = stops_after(turn_s + lag_s, level_m, level_accel, NEAR_PER_S);
-                (ends / level_share).max(through)
+                let ends = ends / level_share;
+                (ends * ends + through * through).sqrt()
             } else if turn_s > 0.0 {
                 stops_after(turn_s, route.left_m, brakes, NEAR_PER_S)
             } else {
@@ -875,7 +880,7 @@ impl Guide {
                 self.phase = Phase::Approach;
             }
         } else if ground_m < OVER_PLACE_M
-            && place.level_m_s.length() < OVER_PLACE_M_S
+            && place.level_m_s.length() < OVER_PLACE_M_S + NEAR_PER_S * ground_m
             && place.radius_m < open_radius_m(globe) + COLUMN_M
         {
             self.phase = Phase::Approach;
@@ -919,6 +924,7 @@ impl Guide {
             },
             pose: None,
             nose_rad: 0.0,
+            waits: self.phase == Phase::Go,
         }
     }
 
@@ -958,7 +964,9 @@ impl Guide {
             stops((left - waits_m).max(0.0), CLOSING_M_S2, CLOSING_PER_S).min(CLOSING_M_S)
                 + (CLOSING_PER_S * (left - waits_m)).clamp(-CLOSING_M_S, 0.0)
         };
-        let wanted = line * closing + (aside * CLOSING_PER_S).clamp_length_max(2.0);
+        let off = aside.length();
+        let back = aside.normalize_or_zero() * stops(off, 0.5 * CLOSING_M_S2, CLOSING_PER_S);
+        let wanted = line * closing + back;
         if to.length() < 1.0 {
             self.phase = Phase::Settle;
         }
@@ -1054,6 +1062,7 @@ impl Guide {
             face: self.way,
             pose: None,
             nose_rad,
+            waits: self.phase == Phase::Go,
         }
     }
 
@@ -1068,6 +1077,7 @@ impl Guide {
             face: self.way,
             pose: None,
             nose_rad: 0.0,
+            waits: false,
         }
     }
 
@@ -1197,13 +1207,22 @@ fn come_down(place: &Place, at_m: DVec3, ahead: DVec3) -> Order {
     let far = off.length();
     let accel = place.accel(place.up);
     let to = off.normalize_or_zero() * stops(far, 0.25 * accel, NEAR_PER_S);
-    let aside = ((to - place.level_m_s) * SPEED_GAIN).clamp_length_max(PART_SHARE * accel);
+    // With the slowing down that goes on all the way there.
+    let slows = to
+        * if to.dot(place.level_m_s) > 0.0 {
+            NEAR_PER_S
+        } else {
+            0.0
+        };
+    let aside = (to - place.level_m_s) * SPEED_GAIN - slows;
+    let aside = aside.clamp_length_max(PART_SHARE * accel);
     let sink = (SPEED_GAIN * (-place.sink() - place.climb_m_s)).clamp(-accel, accel);
     Order {
         accel_m_s2: held_upright(place, aside + place.up * sink),
         face: ahead,
         pose: None,
         nose_rad: 0.0,
+        waits: false,
     }
 }
 
