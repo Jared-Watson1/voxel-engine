@@ -5,9 +5,11 @@
     "kit.js",
     "parts.js",
     "modules.js",
-    "hauler4.js",
-    "fleet.js"
+    "cockpit5.js",
+    "cockpits.js",
+    "hauler5.js",
+    "fleet5.js"
   ],
-  "make": "FLEET.build({ship:'shuttle',landed:true})",
+  "make": "FLEET.build({ship:'shuttle',landed:false})",
   "origin": "FLEET.at(0,0,0)"
 }

@@ -396,6 +396,88 @@ fn a_line_is_whole_and_a_dashed_one_is_not() {
     assert_eq!(count(&mut rig, &[single, none]), 0);
 }
 
+/// More points than the buffer holds at first, so it grows in the frame that draws them.
+#[test]
+fn a_long_line_is_drawn_to_its_end() {
+    let Some(mut rig) = Rig::new(&map_of(8, |_| SEA)) else {
+        return;
+    };
+    let last = FIRST_ENTRIES * 2 + 40;
+    let points: Vec<_> = (0..=last)
+        .map(|i| Vec3::new(i as f32 / last as f32 * 2.0 - 1.0, 1.2, 0.0))
+        .collect();
+    let line = HologramLine {
+        points: &points,
+        color: [1.0, 0.8, 0.2],
+        dashed: false,
+    };
+    let view = HologramView {
+        lines: &[line],
+        ..globe()
+    };
+    let (shot, _) = rig.draw(&Picture::plain((1920, 1080), BLACK), Some(&view));
+    let row = 540 - (1.2 * 270.0) as u32;
+    // The globe's radius is 270 pixels about the middle.
+    let drawn = |x: u32| shot.pixel(x, row)[0] > 150;
+    assert!((692..1228).all(drawn));
+    assert!(!drawn(684) && !drawn(1236));
+}
+
+#[test]
+fn a_line_behind_the_globe_is_dim() {
+    let Some(mut rig) = Rig::new(&map_of(8, |_| SEA)) else {
+        return;
+    };
+    let under = Picture::plain((1920, 1080), BLACK);
+    let (empty, _) = rig.draw(&under, Some(&globe()));
+    // Off the graticule, before the globe and behind it.
+    let mut red = |z: f32| {
+        let points = [-0.5, 0.0, 0.5].map(|x| Vec3::new(x, 0.35, z));
+        let line = HologramLine {
+            points: &points,
+            color: [1.0, 0.8, 0.2],
+            dashed: false,
+        };
+        let view = HologramView {
+            lines: &[line],
+            ..globe()
+        };
+        let (at, hidden) = view.project(Vec3::new(0.1, 0.35, z), 16.0 / 9.0);
+        assert_eq!(hidden, z < 0.0);
+        let (shot, _) = rig.draw(&under, Some(&view));
+        (shot.at(at)[0], empty.at(at)[0])
+    };
+    let ((before, _), (behind, bare)) = (red(1.0), red(-1.0));
+    assert!(before > 240, "{before}");
+    assert!(behind - bare > 30 && behind < 170, "{behind} over {bare}");
+}
+
+#[test]
+fn a_ring_has_its_colour_on_its_band_alone() {
+    let Some(mut rig) = Rig::new(&map_of(8, |_| SEA)) else {
+        return;
+    };
+    let ring = HologramMark {
+        at: Vec3::new(1.4, 0.0, 0.5),
+        color: [1.0, 0.5, 0.1],
+        size: 0.1,
+        shape: MarkShape::Ring,
+    };
+    let view = HologramView {
+        marks: &[ring],
+        ..globe()
+    };
+    let (shot, _) = rig.draw(&Picture::plain((1920, 1080), BLACK), Some(&view));
+    // 27 pixels to its outer edge.
+    let (x, y) = (960 + 378, 540);
+    let reds: Vec<_> = (0..40).map(|r| shot.pixel(x + r, y)[0]).collect();
+    let lit: Vec<_> = (0..40).filter(|&r| reds[r] > 240).collect();
+    assert!((3..12).contains(&lit.len()), "{lit:?}");
+    assert!(lit[0] > 13 && lit[lit.len() - 1] < 28, "{lit:?}");
+    // The middle and the surroundings have only the halo.
+    assert!(reds[0] < 80 && reds[35] < 100, "{reds:?}");
+}
+
 #[test]
 fn away_it_encodes_nothing() {
     let Some(mut rig) = Rig::new(&map_of(8, |_| LAND)) else {
@@ -425,7 +507,7 @@ fn the_buffer_grows_with_the_marks_and_a_wrong_map_is_refused() {
         return;
     };
     let full = rig.pass.bytes();
-    assert!(full <= MAP_MOST_BYTES, "{full}");
+    assert!(full <= vx_core::Budgets::GPU_HOLOGRAM_BYTES, "{full}");
     let marks = vec![
         HologramMark {
             at: Vec3::Z,
