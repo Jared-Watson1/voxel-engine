@@ -169,6 +169,16 @@ impl Default for Pilot {
     }
 }
 
+/// The line of the map's key at the end of the prompts, where there is room for it: whatever else
+/// there is to tell comes before it.
+pub fn with_map(mut lines: Vec<Prompt>, is_held: bool) -> Vec<Prompt> {
+    if lines.len() < MOST_PROMPTS {
+        let text = if is_held { "put the map away" } else { "map" };
+        lines.push(Prompt::key("M", text));
+    }
+    lines
+}
+
 fn down(seen: &Seen) -> bool {
     seen.on_ground || seen.afloat
 }
@@ -962,7 +972,11 @@ pub mod tests {
             if is(6) {
                 pilot.say("arrived");
             }
-            let lines = pilot.prompts(&seen, is(7), vec![Prompt::words("courses")]);
+            let without = pilot.prompts(&seen, is(7), vec![Prompt::words("courses")]);
+            let lines = with_map(without.clone(), is(0));
+            assert!(lines.starts_with(&without));
+            let has_map = lines.iter().any(|p| p.key == Some("M"));
+            assert_eq!(has_map, without.len() < MOST_PROMPTS);
             let told: Vec<_> = lines.iter().map(|p| p.text.as_str()).collect();
             assert!(told.contains(&"courses"), "{told:?}, {seen:?}");
             assert!(told.len() <= MOST_PROMPTS, "{told:?}, {seen:?}");
@@ -970,6 +984,14 @@ pub mod tests {
             most = most.max(told.len());
         }
         assert_eq!(most, MOST_PROMPTS);
+    }
+
+    #[test]
+    fn the_key_of_the_map_is_none_of_the_pilots() {
+        for seen in [parked(), at(100.0), on_course(4.0e4)] {
+            let mut pilot = flying();
+            assert_eq!(pilot.press(KeyCode::KeyM, &seen), None);
+        }
     }
 
     #[test]

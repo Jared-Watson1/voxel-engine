@@ -446,7 +446,11 @@ fn sheet_cost() {
             ..RawInput::default()
         };
         let out = ctx.run_pass(input, |ctx| {
-            draw(&ctx.layer_painter(LayerId::background()), r)
+            draw(
+                &ctx.layer_painter(LayerId::background()),
+                r,
+                &Chart::default(),
+            )
         });
         let n = ctx.tessellate(out.shapes, 1.0).len();
         out.textures_delta.free.len() + n
@@ -467,6 +471,11 @@ fn sheet_cost() {
 }
 
 fn run_sheet(r: &Readings) -> (egui::FullOutput, Context) {
+    run_sheet_with(r, |_| Chart::default())
+}
+
+/// The sheet with a chart that is made in the same frame.
+fn run_sheet_with(r: &Readings, chart: impl Fn(&Context) -> Chart) -> (egui::FullOutput, Context) {
     let ctx = Context::default();
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(
@@ -475,9 +484,12 @@ fn run_sheet(r: &Readings) -> (egui::FullOutput, Context) {
         )),
         ..RawInput::default()
     };
+    // It keeps its texture until the picture is drawn.
+    let mut kept = Chart::default();
     let out = ctx.run_pass(input, |ctx| {
+        kept = chart(ctx);
         let p = ctx.layer_painter(LayerId::background());
-        draw(&p, r);
+        draw(&p, r, &kept);
     });
     (out, ctx)
 }
@@ -544,11 +556,42 @@ fn some_states() -> Vec<Readings> {
     vec![parked, flying, wild, orbit, trip]
 }
 
+/// Every kind of mark, as far out as they come, with a way and an orbit.
+fn chart(ctx: &Context) -> Chart {
+    use crate::map::{Place, Places};
+    use vx_engine::hologram::HologramMap;
+    const R: f64 = 3.0e5;
+    let place = |x: f64, y: f64, r: f64| Place {
+        at_m: DVec3::new(x, y, 1.0).normalize() * r * R,
+        height_m: (r - 1.0) * R,
+    };
+    let round = |a: f64| DVec3::new(a.cos(), a.sin(), 0.2).normalize() * 1.2 * R;
+    let places = Places {
+        player: place(0.3, 0.4, 1.0),
+        hauler: Some(place(-0.9, 0.2, 1.1)),
+        valley_m: Some(place(0.5, -0.5, 1.0).at_m),
+        main_ship: Some(place(3.0, 0.0, 100.0)),
+        way_m: vec![place(0.3, 0.4, 1.0).at_m, place(3.0, 0.0, 100.0).at_m],
+        orbit_m: (0..=96).map(|n| round(f64::from(n) / 15.28)).collect(),
+    };
+    let texel = |n: usize| match (n / 9 + n / 700) % 3 {
+        0 => [10, 20, 60, 0],
+        k => [90, 70 + 60 * k as u8, 60, 255],
+    };
+    let picture = HologramMap {
+        size: 32,
+        texels: (0..6 * 32 * 32).map(texel).collect(),
+    };
+    let mut chart = Chart::default();
+    assert!(chart.update(ctx, &picture, &places.contents(), R));
+    chart
+}
+
 #[test]
 fn every_shape_stays_in_its_own_rectangle() {
     let shares = [0.0, 0.09, 0.42, 1.0].map(on_the_way);
-    for r in some_states().into_iter().chain(shares) {
-        let (out, _ctx) = run_sheet(&r);
+    let with_chart = |r: Readings| [run_sheet(&r), run_sheet_with(&r, chart)];
+    for (out, _ctx) in (some_states().into_iter().chain(shares)).flat_map(with_chart) {
         let rects: Vec<Rect> = SCREENS
             .iter()
             .map(|(_, [l, t, w, h])| {
@@ -669,4 +712,7 @@ fn sheet_pictures() {
         let (out, ctx) = run_sheet(r);
         std::fs::write(format!("{dir}/sheet-{n}.ppm"), rasterise(&ctx, out)).unwrap();
     }
+    let trip = some_states().pop().unwrap();
+    let (out, ctx) = run_sheet_with(&trip, chart);
+    std::fs::write(format!("{dir}/sheet-chart.ppm"), rasterise(&ctx, out)).unwrap();
 }

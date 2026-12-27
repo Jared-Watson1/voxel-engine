@@ -3,6 +3,7 @@
 //! Round instruments fill their rectangle with a dark bezel and draw their own rim.
 
 mod ball;
+mod chart;
 mod screens;
 #[cfg(test)]
 mod tests;
@@ -12,6 +13,7 @@ use glam::DVec3;
 use vx_engine::ship::physics::{Controls, FlightMode, Progress, ShipState, Thruster};
 
 use super::cockpit_shell::SCREENS;
+pub use chart::Chart;
 
 const AMBER: Color32 = Color32::from_rgb(255, 179, 71);
 const GREEN: Color32 = Color32::from_rgb(141, 255, 176);
@@ -354,13 +356,13 @@ pub fn time(s: f64) -> String {
 }
 
 /// Draws the whole sheet. `painter` is in sheet points, origin at the top left of the texture.
-pub fn draw(painter: &Painter, i: &Readings) {
+pub fn draw(painter: &Painter, i: &Readings, chart: &Chart) {
     for (name, [l, t, w, h]) in SCREENS {
         let rect = Rect::from_min_size(Pos2::new(l as f32, t as f32), vec2(w as f32, h as f32));
         let p = painter.with_clip_rect(rect);
         match name {
             "ship" => screens::ship(&p, rect, i),
-            "map" => screens::map(&p, rect, i),
+            "map" => screens::map(&p, rect, i, chart),
             "fuel" => screens::fuel(&p, rect, i),
             "ball" => ball::draw(&p, rect, i),
             "speed" => dial(&p, rect, &speed_dial(i)),

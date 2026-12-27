@@ -3,6 +3,7 @@
 mod frame;
 mod install;
 pub(crate) mod motion;
+mod panel;
 mod report;
 mod startup;
 
@@ -44,6 +45,7 @@ use crate::scene::rivers::RiverSet;
 use crate::scene::shadows::{ShadowBench, Shadows};
 use crate::scene::world::STAGE_NAMES;
 use crate::ship::Ships;
+use panel::PanelQueue;
 use startup::{Startup, spawn_startup};
 
 const FOV_Y_RAD: f32 = std::f32::consts::FRAC_PI_3;
@@ -83,12 +85,9 @@ struct Running {
     renderer: Renderer,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
-    /// The egui context of the instruments (D90) and its texture changes not yet drawn.
+    /// The egui context of the instruments (D90), and what of them the renderer has not drawn yet.
     panel_ctx: egui::Context,
-    panel_textures: egui::TexturesDelta,
-    /// The instruments as they were drawn last, until a frame has shown them: the game draws them
-    /// again only once they change, and the surface may skip a frame.
-    panel_waiting: Option<Vec<egui::ClippedPrimitive>>,
+    panel: PanelQueue,
     /// When the instruments were drawn last, in seconds since `started`.
     panel_drawn_s: f64,
     view: ViewController,
@@ -432,8 +431,7 @@ impl Running {
             egui_ctx,
             egui_state,
             panel_ctx: egui::Context::default(),
-            panel_textures: egui::TexturesDelta::default(),
-            panel_waiting: None,
+            panel: PanelQueue::default(),
             panel_drawn_s: f64::NEG_INFINITY,
             view: ViewController::new(camera, player, !args.automated()),
             ships: Ships::new(!args.no_ships),

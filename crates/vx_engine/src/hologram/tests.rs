@@ -135,6 +135,35 @@ fn it_opens_and_closes_and_away_it_hands_nothing_over() {
 }
 
 #[test]
+fn a_window_without_a_size_shows_nothing() {
+    let mut hologram = open();
+    for (w, h) in [(0, 0), (1920, 0), (0, 1080)] {
+        let aspect = w as f32 / h as f32;
+        hologram.update(DQuat::IDENTITY, None, aspect, DT_S);
+        assert!(hologram.view(&[]).is_none(), "{w} x {h}");
+        assert_eq!(hologram.on_screen(DVec3::X * 3.0e5), None);
+    }
+    hologram.update(DQuat::IDENTITY, None, WIDE, DT_S);
+    assert!(hologram.view(&[]).is_some());
+}
+
+#[test]
+fn a_globe_drawn_elsewhere_lies_as_the_one_in_the_hand() {
+    let mut hologram = open();
+    for faces in [DVec3::X, DVec3::new(-0.3, 0.8, 0.4), DVec3::Y] {
+        hologram.show(Vec::new(), Vec::new(), faces);
+        for _ in 0..600 {
+            hologram.update(DQuat::IDENTITY, None, WIDE, DT_S);
+        }
+        let view = hologram.view(&[]).unwrap();
+        // Over a pole the longitude of before stays.
+        if faces != DVec3::Y {
+            assert!(view.rotation.angle_between(turned_to(faces)) < 1.0e-2);
+        }
+    }
+}
+
+#[test]
 fn without_a_world_nothing_shows_and_nothing_fails() {
     let mut hologram = Hologram::default();
     hologram.hold(true);

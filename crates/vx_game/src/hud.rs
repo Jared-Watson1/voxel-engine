@@ -26,9 +26,11 @@ const LANDMARK_RING_PT: f32 = 5.0;
 const PROMPTS_PT: f32 = 46.0;
 const PROMPTS_SEATED_PT: f32 = -174.0;
 const PROMPT_EVERY_PT: f32 = 32.0;
+/// How far the map reaches over the crosshair, in shares of the window's height.
+const MAP_TOP: f32 = 0.05;
 
 /// The keys of the pilot's seat.
-const PILOT_HELP: &str = "W S ahead and back   A D turn   Space C up and down   arrows drift   Shift fast\nR engines   G legs   B ball turret   L lamps   X flight computer   1 2 3 courses   E stand up";
+const PILOT_HELP: &str = "W S ahead and back   A D turn   Space C up and down   arrows drift   Shift fast\nR engines   G legs   B ball turret   L lamps   X flight computer   1 2 3 courses   M map   E stand up";
 
 pub struct HudWaypoint {
     pub name: String,
@@ -84,6 +86,8 @@ pub struct HudData {
     pub seated: bool,
     /// Where the ship flies by itself, and how far it still is, away from the seat.
     pub course: Option<String>,
+    /// The map is held under the crosshair, where the prompts of a walker are otherwise.
+    pub map_held: bool,
     pub cursor_captured: bool,
     /// Pixels per egui point, to place markers computed in physical pixels.
     pub pixels_per_point: f32,
@@ -370,7 +374,10 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     }
 
     for (i, prompt) in d.prompts.iter().enumerate() {
-        let p = c + Vec2::Y * prompt_pt(d.seated, i);
+        let mut p = c + Vec2::Y * prompt_pt(d.seated || d.map_held, i);
+        if d.map_held {
+            p.y -= clear_of_map_pt(screen.height());
+        }
         let line = match prompt.key {
             Some(key) => format!("{key}   {}", prompt.text),
             None => prompt.text.clone(),
@@ -445,14 +452,14 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     }
     if d.seated {
         // Between the crosshair and the panel, which it would cover further down.
-        if d.on_ground {
+        if d.on_ground && !d.map_held {
             backed(c + Vec2::Y * 30.0, PILOT_HELP, 12.0, dim);
         }
     } else if !d.aboard {
         let help = if d.cursor_captured {
-            "Esc releases the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
+            "Esc releases the mouse. V fly/walk, M map, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
         } else {
-            "Click to capture the mouse. V fly/walk, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
+            "Click to capture the mouse. V fly/walk, M map, N waypoint, Tab next, Backspace remove, L landmarks, H hud, F3 overlay"
         };
         painter.text(
             Pos2::new(c.x, screen.bottom() - MARGIN_PT),
@@ -464,14 +471,16 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     }
 }
 
-/// The middle of the prompt `i`, down from the crosshair.
-fn prompt_pt(seated: bool, i: usize) -> f32 {
-    let first = if seated {
-        PROMPTS_SEATED_PT
-    } else {
-        PROMPTS_PT
-    };
+/// The middle of the prompt `i`, down from the crosshair. `over` it they leave free what is under it.
+fn prompt_pt(over: bool, i: usize) -> f32 {
+    let first = if over { PROMPTS_SEATED_PT } else { PROMPTS_PT };
     first + PROMPT_EVERY_PT * i as f32
+}
+
+/// How much higher the prompts begin over the map in a high window, where it reaches further up.
+fn clear_of_map_pt(height_pt: f32) -> f32 {
+    let last_pt = prompt_pt(true, crate::pilot::MOST_PROMPTS - 1) + 0.5 * PROMPT_EVERY_PT;
+    (MAP_TOP * height_pt + last_pt).max(0.0)
 }
 
 fn speed_line(m_s: f64, scale: f64) -> String {
@@ -500,6 +509,15 @@ mod tests {
         let last = prompt_pt(true, crate::pilot::MOST_PROMPTS - 1);
         assert!(last + 0.5 * PROMPT_EVERY_PT < -2.0 * CROSSHAIR_PT);
         assert!(prompt_pt(false, 0) - 0.5 * PROMPT_EVERY_PT > 2.0 * CROSSHAIR_PT);
+    }
+
+    #[test]
+    fn no_prompt_reaches_the_map() {
+        for height_pt in [360.0, 540.0, 1080.0, 1440.0] {
+            let last = prompt_pt(true, crate::pilot::MOST_PROMPTS - 1) + 0.5 * PROMPT_EVERY_PT;
+            assert!(last - clear_of_map_pt(height_pt) <= -MAP_TOP * height_pt);
+        }
+        assert_eq!(clear_of_map_pt(540.0), 0.0);
     }
 
     #[test]

@@ -221,11 +221,7 @@ impl Running {
                 exposure: self.exposure.control(),
                 ships,
                 ship_light: ship_light.filter(|_| !args.no_shadows),
-                panel: self.panel_waiting.as_ref().map(|primitives| EguiFrame {
-                    primitives,
-                    textures_delta: std::mem::take(&mut self.panel_textures),
-                    pixels_per_point: 1.0,
-                }),
+                panel: self.panel.frame(),
                 egui: Some(EguiFrame {
                     primitives: &primitives,
                     textures_delta: full_output.textures_delta,
@@ -240,7 +236,7 @@ impl Running {
         self.sections = sections;
         let status = rendered.status;
         if status == FrameStatus::Presented {
-            self.panel_waiting = None;
+            self.panel.presented();
         }
         let cpu_ms = frame_start.elapsed().as_secs_f64() * 1.0e3 - rendered.acquire_ms;
         if status != self.last_status {
@@ -365,8 +361,7 @@ impl Running {
     }
 
     /// Lets the game draw its instruments while a ship with screens is near (D90). Without new ones
-    /// their texture stays as it is; what egui changed of its own textures then waits for the next
-    /// time, because it says so only once.
+    /// their texture stays as it is.
     fn draw_panel<G: Game>(&mut self, game: &mut G, args: &EngineArgs) {
         let eye_m = self.view.camera.position.m;
         let now_s = self.started.elapsed().as_secs_f64();
@@ -390,11 +385,10 @@ impl Running {
         let output = panel_ctx.run_pass(input, |ctx| {
             drawn = self.hook(args, |game_ctx| game.panel(game_ctx, ctx));
         });
-        self.panel_textures.append(output.textures_delta);
+        let picture = drawn.then(|| panel_ctx.tessellate(output.shapes, output.pixels_per_point));
+        self.panel.add(output.textures_delta, picture);
         if drawn {
             self.panel_drawn_s = now_s;
-            let primitives = panel_ctx.tessellate(output.shapes, output.pixels_per_point);
-            self.panel_waiting = Some(primitives);
         }
     }
 
