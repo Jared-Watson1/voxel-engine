@@ -69,11 +69,28 @@ pub struct CourseReading {
     pub left: Option<Left>,
 }
 
+impl CourseReading {
+    /// The ship is there and nobody flies it any more.
+    fn has_arrived(&self) -> bool {
+        self.left.is_some_and(|left| left.done_percent == 100)
+    }
+}
+
 /// What is left of a course, in the steps in which it is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Left {
     pub way_m: f64,
     pub time_s: f64,
+    /// Of the whole course, rounded down: 100 only on arrival (D103).
+    pub done_percent: u8,
+}
+
+impl Left {
+    pub const NOTHING: Self = Self {
+        way_m: 0.0,
+        time_s: 0.0,
+        done_percent: 100,
+    };
 }
 
 impl From<&Progress> for Left {
@@ -81,6 +98,7 @@ impl From<&Progress> for Left {
         Self {
             way_m: way_step(progress.left_m),
             time_s: time_step(progress.left_s),
+            done_percent: (progress.done.clamp(0.0, 1.0) * 100.0) as u8,
         }
     }
 }
@@ -264,7 +282,7 @@ impl Readings {
         match self.mode {
             FlightMode::Orbit => ("ORBIT", true),
             FlightMode::Docked => ("DOCKED", true),
-            _ if self.course.is_some() => ("AUTOPILOT", true),
+            _ if self.course.is_some_and(|c| !c.has_arrived()) => ("AUTOPILOT", true),
             _ => ("COMPUTER", self.computer),
         }
     }
