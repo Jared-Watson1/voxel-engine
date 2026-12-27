@@ -124,17 +124,24 @@ fn walk_aboard() -> Vec<Step> {
     steps
 }
 
-/// Aboard in the valley, and to an orbit by its key.
-fn up_by_course() -> Vec<Step> {
-    use Step::{Arrive, Door, Near, Press, Refused, Shot, StandUp, Use, Wait};
+/// Aboard in the valley, away by the key of a course, and a walk until the seat again.
+fn leave_by(key: KeyCode) -> Vec<Step> {
+    use Step::{Door, Press, Shot, StandUp, Use, Wait};
     let mut steps = vec![at(63.0, -4.0, 42.0), Use(DOOR), Door(true)];
     steps.extend(go_in());
     steps.extend(sit());
-    steps.extend([Shot("seat"), Press(KeyCode::Digit1), Wait(0.5), StandUp]);
+    steps.extend([Shot("seat"), Press(key), Wait(0.5), StandUp]);
     // Whoever walks past the door while it shuts would keep it open.
     steps.extend([Door(false), Shot("away")]);
     steps.extend(walk_aboard());
     steps.extend(sit());
+    steps
+}
+
+/// Aboard in the valley, and to an orbit by its key.
+fn up_by_course() -> Vec<Step> {
+    use Step::{Arrive, Near, Refused, Shot, StandUp, Use, Wait};
+    let mut steps = leave_by(KeyCode::Digit1);
     steps.extend([Shot("climb"), Arrive(Destination::Orbit), Shot("orbit")]);
     steps.extend([StandUp, Near(DOOR), Use(DOOR), Wait(1.5), Refused]);
     steps.extend(sit());
@@ -186,18 +193,40 @@ fn visit() -> Vec<Step> {
     steps
 }
 
+/// In the seat on the course to the main ship: until both doors are open.
+fn dock_by_course() -> Vec<Step> {
+    use Step::{Arrive, Close, Door, Shot, Wait};
+    vec![
+        Close(200.0),
+        Shot("main-ship"),
+        Arrive(Destination::MainShip),
+        Shot("caught"),
+        // Both open once the dock has drawn the ship in.
+        Door(true),
+        Wait(1.0),
+        Shot("docked"),
+    ]
+}
+
+/// From the valley to the main ship by its key alone, and home from its dock.
+pub fn straight_to_the_main_ship() -> Vec<Step> {
+    use Step::{Door, Press};
+    let mut steps = leave_by(KeyCode::Digit2);
+    steps.extend(dock_by_course());
+    steps.extend([Press(KeyCode::Digit3), Door(false)]);
+    steps.extend(home_by_course());
+    steps
+}
+
 /// All of it: to an orbit, on to the main ship, into its rooms, and home to the valley.
 pub fn whole_trip() -> Vec<Step> {
-    use Step::{Arrive, Close, Door, InOrbit, Press, Shot, StandUp, Wait};
+    use Step::{Door, InOrbit, Press, Shot, StandUp, Wait};
     let mut steps = up_by_course();
     steps.extend([InOrbit, Press(KeyCode::Digit2), Wait(5.0), Shot("on")]);
     steps.push(StandUp);
     steps.extend(walk_aboard());
     steps.extend(sit());
-    steps.extend([Close(200.0), Shot("main-ship")]);
-    steps.extend([Arrive(Destination::MainShip), Shot("caught")]);
-    // Both open once the dock has drawn the ship in.
-    steps.extend([Door(true), Wait(1.0), Shot("docked")]);
+    steps.extend(dock_by_course());
     steps.extend(visit());
     steps.extend(sit());
     // As above, whoever walks past the door would keep the ship at the dock.
@@ -227,7 +256,13 @@ mod tests {
     #[test]
     fn the_hauler_has_every_room_and_spot_of_the_scripts() {
         let model = hauler();
-        for steps in [flight(), orbit_by_hand(), orbit_by_courses(), whole_trip()] {
+        for steps in [
+            flight(),
+            orbit_by_hand(),
+            orbit_by_courses(),
+            straight_to_the_main_ship(),
+            whole_trip(),
+        ] {
             for step in &steps {
                 match step {
                     Step::Use(what) | Step::Near(what) => {

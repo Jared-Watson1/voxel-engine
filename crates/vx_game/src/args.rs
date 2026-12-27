@@ -82,8 +82,9 @@ OPTIONS:
                             through its rooms, and back to the valley, with a walk aboard on each
                             way; report in the BENCH-TRIP line (about 18 minutes)
     --orbit-stage <part>    of --orbit-test all (default), or another trip: hand, to orbit and back by
-                            the pilot's keys alone (about 12 minutes), or courses, the same by the
-                            keys 1 and 3 (about 10 minutes)
+                            the pilot's keys alone (about 12 minutes), courses, the same by the
+                            keys 1 and 3 (about 10 minutes), or direct, by the keys 2 and 3 to the
+                            main ship without a stop in orbit and back
     --flight-shots <dir>    save a picture at each stage of --flight-test or --orbit-test; with
                             --no-overlay --auto-exposure, or they are covered and dark indoors
     --flight-log <file>     write the path of either, ten lines a second, as a table
@@ -160,7 +161,10 @@ impl GameArgs {
                     "all" => Stage::All,
                     "hand" => Stage::Hand,
                     "courses" => Stage::Courses,
-                    _ => anyhow::bail!("--orbit-stage is all, hand or courses, not {stage}"),
+                    "direct" => Stage::Direct,
+                    _ => {
+                        anyhow::bail!("--orbit-stage is all, hand, courses or direct, not {stage}")
+                    }
                 });
             }
             "--flight-shots" => {
@@ -230,6 +234,8 @@ mod tests {
         assert_eq!(game.orbit_stage, Some(Stage::Hand));
         let (_, game) = parse("--orbit-stage courses").unwrap().unwrap();
         assert_eq!(game.orbit_stage, Some(Stage::Courses));
+        let (_, game) = parse("--orbit-stage direct").unwrap().unwrap();
+        assert_eq!(game.orbit_stage, Some(Stage::Direct));
         let (_, game) = parse("--orbit-test").unwrap().unwrap();
         assert_eq!(game.orbit_stage.unwrap_or_default(), Stage::All);
         assert!(parse("--orbit-stage moon").is_err());

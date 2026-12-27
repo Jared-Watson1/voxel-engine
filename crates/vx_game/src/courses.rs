@@ -17,6 +17,8 @@ pub const IN_THE_WAY: &str = "the ship stays: somebody is in the door";
 pub const NOBODY_ABOARD: &str = "the ship stays: nobody is aboard";
 /// A ship on the ground this near its place is there.
 const THERE_M: f64 = 50.0;
+/// For how long the green screen tells an arrival.
+const ARRIVED_S: f64 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Destination {
@@ -176,8 +178,39 @@ pub fn prompts(
     vec![Prompt::words(format!("by itself:  {}", keys.join(",  ")))]
 }
 
-/// For the green screen.
-pub fn reading(to: Destination, state: &CourseState) -> CourseReading {
+/// The course on the green screen: the one that the ship flies, and for a while one that arrived.
+#[derive(Debug, Default)]
+pub struct Shown {
+    /// With the seconds for which it is shown still.
+    arrived: Option<(Destination, f64)>,
+}
+
+impl Shown {
+    pub fn end(&mut self, to: Destination, over: CourseOver) {
+        self.arrived = (over == CourseOver::Arrived).then_some((to, ARRIVED_S));
+    }
+
+    /// Once a frame.
+    pub fn reading(
+        &mut self,
+        running: Option<(Destination, CourseState)>,
+        dt_s: f64,
+    ) -> Option<CourseReading> {
+        if let Some((to, state)) = running {
+            self.arrived = None;
+            return Some(reading(to, &state));
+        }
+        let (to, left_s) = self.arrived.filter(|(_, left_s)| *left_s > 0.0)?;
+        self.arrived = Some((to, left_s - dt_s));
+        Some(CourseReading {
+            name: to.label(),
+            phase: "ARRIVED",
+            left: Some(Left::NOTHING),
+        })
+    }
+}
+
+fn reading(to: Destination, state: &CourseState) -> CourseReading {
     CourseReading {
         name: to.label(),
         phase: phase_names(state)[0],
@@ -188,13 +221,14 @@ pub fn reading(to: Destination, state: &CourseState) -> CourseReading {
     }
 }
 
-/// For everybody aboard: where the ship goes, what it does, how far and how long it still is.
+/// For everybody aboard: where the ship goes, what it does, how far and how long it still is, and
+/// how much is done.
 pub fn line(to: Destination, state: &CourseState) -> String {
     let start = format!("to {}: {}", to.name(), phase_names(state)[1]);
     match reading(to, state).left {
         Some(left) => {
-            let left = format!("{}, {}", way(left.way_m), time(left.time_s));
-            format!("{start}, {}", left.to_lowercase())
+            let far = format!("{}, {}", way(left.way_m), time(left.time_s));
+            format!("{start}, {}, {} %", far.to_lowercase(), left.done_percent)
         }
         None => start,
     }
@@ -254,7 +288,7 @@ mod tests {
             phase,
             left_s: 731.0,
             left_m: 412_300.0,
-            done: 0.0,
+            done: 0.4279,
         })
     }
 
@@ -386,7 +420,7 @@ mod tests {
         let to = Destination::Orbit;
         assert_eq!(
             line(to, &flying(to, Phase::Climb)),
-            "to orbit: climbing, 412 km, 12 min"
+            "to orbit: climbing, 412 km, 12 min, 42 %"
         );
         assert!(line(to, &flying(to, Phase::Settle)).contains("settling into orbit"));
         let valley = Destination::Valley;
@@ -397,5 +431,42 @@ mod tests {
         assert_eq!(reading(to, &CourseState::Undocking).left, None);
         let on_screen = reading(to, &flying(to, Phase::TurnRound));
         assert_eq!((on_screen.name, on_screen.phase), ("ORBIT", "TURN ROUND"));
+    }
+    #[test]
+    fn an_arrival_shows_a_hundred_percent() {
+        let to = Destination::MainShip;
+        let mut shown = Shown::default();
+        let on_way = flying(Destination::Orbit, Phase::Settle);
+        let reading = shown.reading(Some((to, on_way)), 0.5).unwrap();
+        assert_eq!(reading.left.unwrap().done_percent, 42);
+        shown.end(to, CourseOver::Arrived);
+        for _ in 0..12 {
+            let reading = shown.reading(None, 0.5).unwrap();
+            assert_eq!((reading.name, reading.phase), ("MAIN SHIP", "ARRIVED"));
+            assert_eq!(reading.left.unwrap().done_percent, 100);
+        }
+        assert_eq!(shown.reading(None, 0.5), None);
+    }
+
+    #[test]
+    fn a_course_taken_back_leaves_the_screen() {
+        let orbit = Destination::Orbit;
+        let running = Some((orbit, flying(orbit, Phase::Go)));
+        let mut shown = Shown::default();
+        for over in [
+            CourseOver::TakenBack,
+            CourseOver::CannotLand,
+            CourseOver::NoProgress,
+        ] {
+            assert!(shown.reading(running, 0.5).is_some());
+            shown.end(orbit, over);
+            assert_eq!(shown.reading(None, 0.5), None);
+        }
+        // One that begins right after an arrival and is taken back does not bring that back.
+        shown.end(orbit, CourseOver::Arrived);
+        let next = Some((Destination::Valley, CourseState::Undocking));
+        assert_eq!(shown.reading(next, 0.5).unwrap().name, "VALLEY");
+        shown.end(Destination::Valley, CourseOver::TakenBack);
+        assert_eq!(shown.reading(None, 0.5), None);
     }
 }

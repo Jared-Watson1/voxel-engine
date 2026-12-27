@@ -11,6 +11,7 @@ use vx_engine::{BenchLine, Ctx, fixed, geometry};
 
 use crate::courses::{Destination, ORBIT_M};
 use crate::pilot::{Seen, mode_name};
+use crate::ships::instruments::Left;
 use crate::ships::path;
 
 const LOG_EVERY_S: f64 = 0.1;
@@ -18,12 +19,10 @@ const LOG_EVERY_S: f64 = 0.1;
 /// be, as a share.
 const ARRIVES_M_S: f64 = 1.0;
 const HEIGHT_SHARE: f64 = 0.1;
-/// What the whole trip has to keep to, in seconds: from lift off into orbit, on to the main ship
-/// and back to the valley. To orbit the climb out of the air takes most of it: there the
-/// ship may not go fast, however strong its engines are.
-const TO_ORBIT_S: f64 = 170.0;
-const COURSES_S: [(Destination, f64); 2] =
-    [(Destination::MainShip, 330.0), (Destination::Valley, 400.0)];
+/// The most seconds from lift off into orbit.
+const TO_ORBIT_S: f64 = 90.0;
+/// Below this height a course began on the ground.
+const ON_GROUND_M: f64 = 50.0;
 /// The most speed at which the dock may catch the ship: 0.2 m/s in the hundredths that the line
 /// shows. The dock measures at its own centre, here it is the centre of mass.
 const DOCKS_M_S: f64 = 0.205;
@@ -37,7 +36,11 @@ pub const RESTS_M_S: f64 = 0.02;
 pub struct CourseRun {
     pub to: Destination,
     pub over: Option<CourseOver>,
+    pub from_ground: bool,
+    /// From the press of its key.
     pub seconds: f64,
+    /// Of the way, as the panel shows it.
+    pub done_percent: u8,
     /// The most in the tank on the way, and what was gone of it at the end.
     pub full_kg: f64,
     pub fuel_kg: f64,
@@ -48,6 +51,18 @@ pub struct CourseRun {
     /// Of the orbit at the end over the planet's radius.
     pub orbit_m: Option<f64>,
     pub frame_max_s: f64,
+}
+
+impl CourseRun {
+    /// The most seconds that it may take (D101).
+    fn limit_s(&self) -> f64 {
+        match self.to {
+            Destination::Orbit => 90.0,
+            Destination::MainShip if self.from_ground => 240.0,
+            Destination::MainShip => 180.0,
+            Destination::Valley => 300.0,
+        }
+    }
 }
 
 /// What came of it.
@@ -83,6 +98,8 @@ pub struct Results {
     /// Frames out of the orbit that the ship was to keep.
     pub orbit_misses: u32,
     pub courses: Vec<CourseRun>,
+    /// Frames in which the panel showed less of a course done than before.
+    pub progress_falls: u32,
     /// The walker has been in the main ship, and in the hauler again after that.
     pub crossed: bool,
     pub came_back: bool,
@@ -163,7 +180,9 @@ impl Results {
             self.courses.push(CourseRun {
                 to,
                 over: None,
+                from_ground: state.height_m < ON_GROUND_M,
                 seconds: 0.0,
+                done_percent: 0,
                 full_kg: state.fuel_kg,
                 fuel_kg: 0.0,
                 drift_m: None,
@@ -180,6 +199,11 @@ impl Results {
         run.full_kg = run.full_kg.max(state.fuel_kg);
         run.fuel_kg = run.full_kg - state.fuel_kg;
         if heading_for == Some(run.to) {
+            if let Some(progress) = &state.course {
+                let done_percent = Left::from(progress).done_percent;
+                self.progress_falls += u32::from(done_percent < run.done_percent);
+                run.done_percent = done_percent;
+            }
             return Ok(());
         }
         let over = ended.filter(|(to, _)| *to == run.to).map(|(_, over)| over);
@@ -224,6 +248,9 @@ impl Results {
             if run.arrival_m_s > ARRIVES_M_S {
                 missed.push(format!("{:.2} m/s at {name}", run.arrival_m_s));
             }
+            if run.to == Destination::MainShip && run.arrival_m_s > DOCKS_M_S {
+                missed.push(format!("{:.2} m/s at the dock", run.arrival_m_s));
+            }
             if let Some(m) = run.orbit_m
                 && (m - ORBIT_M).abs() > HEIGHT_SHARE * ORBIT_M
             {
@@ -246,28 +273,28 @@ impl Results {
         Some(self.orbit_s? - self.lifted_s?)
     }
 
+    /// The courses that took too long.
+    pub fn late_courses(&self) -> Vec<String> {
+        let late = self
+            .courses
+            .iter()
+            .filter(|run| run.seconds > run.limit_s());
+        late.map(|run| format!("{:.0} s to {}", run.seconds, run.to.name()))
+            .collect()
+    }
+
     /// What is missed of the way up by a course, in every trip that has one.
     pub fn late_to_orbit(&self) -> Option<String> {
         match self.to_orbit_s() {
             Some(s) if s <= TO_ORBIT_S => None,
-            Some(s) => Some(format!("{s:.0} s to orbit")),
+            Some(s) => Some(format!("{s:.0} s from lift off into orbit")),
             None => Some("never in orbit".into()),
         }
     }
 
-    /// What the whole trip did not do well enough, beyond what every trip has to.
-    pub fn missed_goals(&self) -> Vec<String> {
+    /// What was not done at the main ship by a trip with a walk through its rooms.
+    pub fn missed_visit(&self) -> Vec<String> {
         let mut missed = Vec::new();
-        for run in &self.courses {
-            let name = run.to.name();
-            let limit = COURSES_S.iter().find(|(to, _)| *to == run.to);
-            if limit.is_some_and(|(_, most_s)| run.seconds > *most_s) {
-                missed.push(format!("{:.0} s to {name}", run.seconds));
-            }
-            if run.to == Destination::MainShip && run.arrival_m_s > DOCKS_M_S {
-                missed.push(format!("{:.2} m/s at the dock", run.arrival_m_s));
-            }
-        }
         for (is_done, what) in [
             (self.crossed, "never in the main ship"),
             (self.came_back, "never back from the main ship"),
@@ -395,6 +422,13 @@ impl Results {
             .push("came_back", u8::from(self.came_back))
             .push("filled_kg", fixed(self.filled_kg, 0))
             .push("short_kg", fixed(self.short_kg.unwrap_or(-1.0), 1));
+        let direct =
+            (self.courses.iter()).find(|run| run.to == Destination::MainShip && run.from_ground);
+        line.push(
+            "direct_course_s",
+            fixed(direct.map_or(-1.0, |r| r.seconds), 1),
+        )
+        .push("progress_falls", self.progress_falls);
         line
     }
 }

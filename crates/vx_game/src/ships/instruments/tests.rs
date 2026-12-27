@@ -311,6 +311,12 @@ fn the_green_screen_tells_the_course() {
     }
     let waits = read(&state(), &Controls::default(), 3.0, &on_course(None));
     assert!(screens::course_text(&waits).rows.is_empty());
+    // On arrival the ship is the pilot's again while the screen still names the place.
+    let there = on_course(Some(Left::NOTHING));
+    let there = read(&state(), &Controls::default(), 3.0, &there);
+    let text = screens::course_text(&there);
+    assert_eq!((text.by, text.name.as_str()), ("BY HAND", "MAIN SHIP"));
+    assert_eq!(there.lights()[1].0, "COMPUTER");
 }
 
 #[test]
@@ -354,6 +360,64 @@ fn the_panel_says_orbit_and_docked_and_no_course() {
     assert_eq!(text.rows, [("LOWEST", "52 KM".into())]);
     let text = screens::course_text(&read(&s, &c, 3.0, &low(-9.0e5)));
     assert_eq!(text.rows, [("LOWEST", "GROUND".into())]);
+}
+
+/// The ship on a course of which this share is done.
+fn on_the_way(done: f64) -> Readings {
+    let left = Left::from(&Progress {
+        course: Course::Orbit { height_m: 40_000.0 },
+        phase: Phase::Go,
+        left_s: 7260.0,
+        left_m: 412_300.0,
+        done,
+    });
+    let a = Aux {
+        course: Some(CourseReading {
+            name: "MAIN SHIP",
+            phase: "ON THE WAY",
+            left: Some(left),
+        }),
+        ..aux()
+    };
+    read(&state(), &Controls::default(), 3.0, &a)
+}
+
+/// The width of what is filled of the bar on the green screen, in points of the sheet.
+fn bar_width(r: &Readings) -> f32 {
+    let (_, [l, t, w, h]) = SCREENS.into_iter().find(|s| s.0 == "map").unwrap();
+    let screen = Rect::from_min_size(Pos2::new(l as f32, t as f32), vec2(w as f32, h as f32));
+    let (out, _ctx) = run_sheet(r);
+    let shapes = out.shapes.iter().filter(|s| s.clip_rect == screen);
+    let filled = shapes.filter_map(|s| match &s.shape {
+        egui::Shape::Rect(rect) if rect.fill == GREEN => Some(rect.rect.width()),
+        _ => None,
+    });
+    let width = filled.sum();
+    out.drop_without_applying_deltas();
+    width
+}
+
+#[test]
+fn the_bar_goes_from_nothing_to_all() {
+    let steps = [
+        (0.0, 0),
+        (0.0099, 0),
+        (0.095, 9),
+        (0.425, 42),
+        (0.9999, 99),
+        (1.0, 100),
+    ];
+    let full = bar_width(&on_the_way(1.0));
+    assert!(full > 50.0);
+    for (done, percent) in steps {
+        let r = on_the_way(done);
+        assert_eq!(screens::course_text(&r).done_percent, Some(percent));
+        let share = bar_width(&r) / full;
+        assert!((share - f32::from(percent) / 100.0).abs() < 1.0e-3);
+    }
+    let no_course = read(&state(), &Controls::default(), 3.0, &aux());
+    assert_eq!(screens::course_text(&no_course).done_percent, None);
+    assert_eq!(bar_width(&no_course), 0.0);
 }
 
 /// A screen of the sheet without a drawing would show the bare texture.
@@ -473,6 +537,7 @@ fn some_states() -> Vec<Readings> {
         left: Some(Left {
             way_m: 218_000.0,
             time_s: 720.0,
+            done_percent: 42,
         }),
     });
     vec![parked, flying, wild, orbit, trip]
@@ -480,7 +545,8 @@ fn some_states() -> Vec<Readings> {
 
 #[test]
 fn every_shape_stays_in_its_own_rectangle() {
-    for r in some_states() {
+    let shares = [0.0, 0.09, 0.42, 1.0].map(on_the_way);
+    for r in some_states().into_iter().chain(shares) {
         let (out, _ctx) = run_sheet(&r);
         let rects: Vec<Rect> = SCREENS
             .iter()

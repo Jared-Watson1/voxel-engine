@@ -57,6 +57,8 @@ pub enum Stage {
     Hand,
     /// The same by the keys of the courses.
     Courses,
+    /// By those keys from the valley to the main ship without a stop in orbit, and home.
+    Direct,
 }
 
 impl Stage {
@@ -65,6 +67,7 @@ impl Stage {
             Self::All => "all",
             Self::Hand => "hand",
             Self::Courses => "courses",
+            Self::Direct => "direct",
         }
     }
 
@@ -72,7 +75,7 @@ impl Stage {
     fn home_within_m(self) -> f64 {
         match self {
             Self::Hand => 5000.0,
-            Self::All | Self::Courses => 10.0,
+            Self::All | Self::Courses | Self::Direct => 10.0,
         }
     }
 
@@ -80,7 +83,7 @@ impl Stage {
     fn nose_within_deg(self) -> f64 {
         match self {
             Self::Hand => 180.0,
-            Self::All | Self::Courses => 5.0,
+            Self::All | Self::Courses | Self::Direct => 5.0,
         }
     }
 
@@ -90,6 +93,7 @@ impl Stage {
             Self::Hand => &[],
             Self::All => &Destination::ALL,
             Self::Courses => &[Destination::Orbit, Destination::Valley],
+            Self::Direct => &[Destination::MainShip, Destination::Valley],
         }
     }
 }
@@ -200,6 +204,7 @@ impl Script {
                 Trip::Orbit(Stage::All) => trips::whole_trip(),
                 Trip::Orbit(Stage::Hand) => trips::orbit_by_hand(),
                 Trip::Orbit(Stage::Courses) => trips::orbit_by_courses(),
+                Trip::Orbit(Stage::Direct) => trips::straight_to_the_main_ship(),
             },
             now: 0,
             spent_s: 0.0,
@@ -327,15 +332,21 @@ impl Script {
                 r.drift_max_m > DRIFT_M,
                 format!("a drift of {:.3} mm", r.drift_max_m * 1.0e3),
             ),
+            (
+                r.progress_falls > 0,
+                format!("the share done fell {} times", r.progress_falls),
+            ),
         ];
         let checks = checks.into_iter();
+        let by_orbit = stage.courses().contains(&Destination::Orbit);
         let missed: Vec<String> = checks
             .filter_map(|(is_missed, what)| is_missed.then_some(what))
             .chain(r.missed_courses(stage.courses()))
-            .chain((stage != Stage::Hand).then(|| r.late_to_orbit()).flatten())
+            .chain(r.late_courses())
+            .chain(by_orbit.then(|| r.late_to_orbit()).flatten())
             .chain(
                 (stage == Stage::All)
-                    .then(|| r.missed_goals())
+                    .then(|| r.missed_visit())
                     .into_iter()
                     .flatten(),
             )

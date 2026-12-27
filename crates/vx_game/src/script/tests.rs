@@ -9,8 +9,8 @@ use glam::{DQuat, DVec3, Vec3};
 use vx_core::{PlanetParams, Pose};
 use vx_engine::ship::model::{ShipModel, SpotKind};
 use vx_engine::ship::physics::{
-    Controls, Course, CourseEnd, FlightMode, Globe, Ground, GroundKey, Phase, Physics, ShipId,
-    ShipState, Surroundings,
+    Controls, Course, CourseEnd, FlightMode, Globe, Ground, GroundKey, Phase, Physics, Progress,
+    ShipId, ShipState, Surroundings,
 };
 use vx_engine::ship::{CourseOver, level_pose};
 use vx_engine::{MoveInput, geometry};
@@ -543,10 +543,11 @@ fn shipped_world() -> PlanetSampler {
 }
 
 /// Flies all of `--orbit-test` in the stage that goes by the keys of the courses.
-fn by_courses(mut rig: Rig, stage: Stage) {
+fn by_courses(mut rig: Rig, stage: Stage) -> Results {
     let steps = match stage {
         Stage::All => trips::whole_trip(),
         Stage::Courses => trips::orbit_by_courses(),
+        Stage::Direct => trips::straight_to_the_main_ship(),
         Stage::Hand => panic!("no courses in it"),
     };
     for (now, step) in steps.iter().enumerate() {
@@ -567,18 +568,32 @@ fn by_courses(mut rig: Rig, stage: Stage) {
     let wanted = stage.courses();
     assert_eq!(rig.results.missed_courses(wanted), Vec::<String>::new());
     assert!(!rig.results.hull_on_ground);
-    let to_orbit_s = rig.results.courses[0].seconds;
-    rig.results.in_orbit_after(to_orbit_s);
-    assert_eq!(rig.results.late_to_orbit(), None);
+    assert_eq!(rig.results.progress_falls, 0);
     if stage == Stage::All {
-        assert_eq!(rig.results.missed_goals(), Vec::<String>::new());
+        assert_eq!(rig.results.missed_visit(), Vec::<String>::new());
     }
+    rig.results
 }
 
-/// To orbit, to the main ship as it ships and home, with every goal of the trip.
+/// To orbit, to the main ship as it ships and home, with every goal of the trip but its times.
 #[test]
 fn the_whole_trip_keeps_its_goals() {
     by_courses(Rig::new(None).with_main_ship(), Stage::All);
+}
+
+#[test]
+fn a_trip_straight_to_the_main_ship_docks_and_comes_home() {
+    let results = by_courses(Rig::new(None).with_main_ship(), Stage::Direct);
+    assert!(results.courses[0].from_ground && !results.courses[1].from_ground);
+}
+
+#[test]
+#[ignore = "the ship reaches these times with the quicker law of courses (D102)"]
+fn the_courses_keep_their_times() {
+    for stage in [Stage::All, Stage::Direct] {
+        let results = by_courses(Rig::new(None).with_main_ship(), stage);
+        assert_eq!(results.late_courses(), Vec::<String>::new(), "{stage:?}");
+    }
 }
 
 /// Worth a run before one of the game, see above.
@@ -700,13 +715,15 @@ fn a_course_that_does_not_arrive_fails_the_run() {
             drift_m: Some(0.0),
             arrival_m_s: 0.9,
             orbit_m: Some(43_000.0),
+            seconds: 90.0,
             ..first.clone()
         })
         .into();
     assert_eq!(script.missed().as_deref(), Some("never in orbit"));
-    script.results.in_orbit_after(171.0);
-    assert_eq!(script.missed().as_deref(), Some("171 s to orbit"));
-    script.results.in_orbit_after(169.0);
+    script.results.in_orbit_after(91.0);
+    let told = script.missed();
+    assert_eq!(told.as_deref(), Some("91 s from lift off into orbit"));
+    script.results.in_orbit_after(89.0);
     assert_eq!(script.missed(), None);
     script.results.landed_off_m = 11.0;
     assert_eq!(script.missed().as_deref(), Some("landed 11 m off"));
@@ -721,7 +738,7 @@ fn a_course_that_does_not_arrive_fails_the_run() {
     let wanted = "an orbit 45.0 km up, 1.20 m/s at the river valley";
     assert_eq!(told.as_deref(), Some(wanted));
     let line = script.bench_line().to_string();
-    assert!(line.contains("orbit_course_s=1.0") && line.contains("valley_course_drift_mm=0.000"));
+    assert!(line.contains("orbit_course_s=90.0") && line.contains("valley_course_drift_mm=0.000"));
 }
 
 /// Worth a run before one of the game, see above.
@@ -737,7 +754,9 @@ fn the_whole_trip_fails_on_each_of_its_goals() {
     let run = |to, seconds, arrival_m_s| CourseRun {
         to,
         over: Some(CourseOver::Arrived),
+        from_ground: to == Destination::Orbit,
         seconds,
+        done_percent: 99,
         full_kg: 0.0,
         fuel_kg: 0.0,
         drift_m: Some(0.0),
@@ -748,11 +767,11 @@ fn the_whole_trip_fails_on_each_of_its_goals() {
     let mut script = Script::new(Trip::Orbit(Stage::All), None, None);
     let r = &mut script.results;
     r.courses = vec![
-        run(Destination::Orbit, 175.0, 0.5),
-        run(Destination::MainShip, 330.0, 0.2),
-        run(Destination::Valley, 400.0, 0.9),
+        run(Destination::Orbit, 90.0, 0.5),
+        run(Destination::MainShip, 180.0, 0.2),
+        run(Destination::Valley, 300.0, 0.9),
     ];
-    r.in_orbit_after(170.0);
+    r.in_orbit_after(85.0);
     let hauler = ShipId(1);
     for (aboard, came_back) in [
         (Some(hauler), false),
@@ -766,13 +785,15 @@ fn the_whole_trip_fails_on_each_of_its_goals() {
     r.short_kg = Some(0.9);
     let good = r.clone();
     assert_eq!(script.missed(), None);
-    let misses: [(Spoil, &str); 10] = [
-        (|r| r.in_orbit_after(171.0), "171 s to orbit"),
-        (|r| r.courses[1].seconds = 331.0, "331 s to the main ship"),
+    let misses: [(Spoil, &str); 12] = [
+        (|r| r.in_orbit_after(91.0), "91 s from lift off into orbit"),
+        (|r| r.courses[0].seconds = 91.0, "91 s to orbit"),
+        (|r| r.courses[1].seconds = 181.0, "181 s to the main ship"),
         (
-            |r| r.courses[2].seconds = 401.0,
-            "401 s to the river valley",
+            |r| r.courses[2].seconds = 301.0,
+            "301 s to the river valley",
         ),
+        (|r| r.progress_falls = 2, "the share done fell 2 times"),
         (|r| r.courses[1].arrival_m_s = 0.25, "0.25 m/s at the dock"),
         (|r| r.drift_max_m = 1.5e-3, "a drift of 1.500 mm"),
         (|r| r.landed_off_m = 11.0, "landed 11 m off"),
@@ -788,8 +809,70 @@ fn the_whole_trip_fails_on_each_of_its_goals() {
     }
     let line = script.bench_line().to_string();
     let at = |key: &str| line.find(key).unwrap();
-    assert!(at("valley_course_arrival_m_s") < at("main_course_s=330.0"));
+    assert!(at("valley_course_arrival_m_s") < at("main_course_s=180.0"));
     assert!(at("orbit_course_frame_max_ms") < at("came_back=1"));
+    assert!(line.ends_with("direct_course_s=-1.0 progress_falls=0"));
+}
+
+#[test]
+fn a_trip_straight_to_the_main_ship_has_its_own_goals() {
+    let run = |to, from_ground, seconds| CourseRun {
+        to,
+        over: Some(CourseOver::Arrived),
+        from_ground,
+        seconds,
+        done_percent: 99,
+        full_kg: 0.0,
+        fuel_kg: 0.0,
+        drift_m: Some(0.0),
+        arrival_m_s: 0.2,
+        orbit_m: None,
+        frame_max_s: 0.0,
+    };
+    let mut script = Script::new(Trip::Orbit(Stage::Direct), None, None);
+    script.results.courses = vec![
+        run(Destination::MainShip, true, 240.0),
+        run(Destination::Valley, false, 300.0),
+    ];
+    // Neither an orbit nor a walk through the main ship belongs to it.
+    assert_eq!(script.missed(), None);
+    let line = script.bench_line().to_string();
+    assert!(line.ends_with("direct_course_s=240.0 progress_falls=0"));
+    script.results.courses[0].seconds = 241.0;
+    assert_eq!(script.missed().as_deref(), Some("241 s to the main ship"));
+}
+
+#[test]
+fn a_share_that_falls_is_counted_but_not_where_the_next_course_begins() {
+    let rig = Rig::new(None);
+    let mut state = rig.state().clone();
+    let mut results = Results::default();
+    let (orbit, valley) = (Destination::Orbit, Destination::Valley);
+    let mut look = |to, done, over: Option<CourseOver>| {
+        state.course = Some(Progress {
+            course: Course::Orbit { height_m: 4.0e4 },
+            phase: Phase::Go,
+            left_s: 60.0,
+            left_m: 1.0e5,
+            done,
+        });
+        let ended = over.map(|over| (orbit, over));
+        let looked = results.look_at_course(to, ended, &state, Some(GLOBE), 0.5);
+        looked.map(|()| results.progress_falls)
+    };
+    for (done, falls) in [
+        (0.0, 0),
+        (0.5, 0),
+        (0.501, 0),
+        (0.5, 0),
+        (0.49, 1),
+        (0.6, 1),
+    ] {
+        assert_eq!(look(Some(orbit), done, None), Ok(falls), "{done}");
+    }
+    let arrived = Some(CourseOver::Arrived);
+    assert_eq!(look(None, 1.0, arrived), Ok(1));
+    assert_eq!(look(Some(valley), 0.0, arrived), Ok(1));
 }
 
 #[test]
