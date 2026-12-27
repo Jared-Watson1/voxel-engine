@@ -31,6 +31,7 @@ const HIGHER_M: f64 = 30_000.0;
 /// left, up to the second, so that the ship comes down ever steeper.
 const STEEPER: f64 = 0.5;
 const STEEPER_FROM_M: f64 = 60_000.0;
+const SINKS_ON: f64 = 0.3;
 /// A ship this near the line over its landing place, and this slow along the ground, comes
 /// straight down from this height over the gate on.
 const OVER_PLACE_M: f64 = 300.0;
@@ -88,7 +89,7 @@ const LEAVES_ASIDE_M: f64 = 20.0;
 
 /// Where the last stretch to a pose begins.
 const APPROACH_M: f64 = 12.0;
-const APPROACH_M_S: f64 = 2.0;
+const APPROACH_M_S: f64 = 2.5;
 /// Its greatest and least speed, its acceleration, and the speed per metre left.
 const CLOSING_M_S: f64 = 6.0;
 const LAST_M_S: f64 = 0.1;
@@ -731,7 +732,9 @@ impl Guide {
                     },
                 ),
             Course::Land { at_m, ahead } if self.phase >= Phase::Approach => {
-                come_down(place, stands_at(place.senses, at_m, ahead), ahead)
+                let gate_m = place.radius_m - open_radius_m(globe);
+                let at_gate = place.lowered(gate_m.max(0.0)).sink();
+                come_down(place, stands_at(place.senses, at_m, ahead), ahead, at_gate)
             }
             _ => self.along(place, globe, off_rad),
         }
@@ -1207,7 +1210,7 @@ fn stands_at(senses: &Senses, at_m: DVec3, ahead: DVec3) -> DVec3 {
 }
 
 /// Straight down over the landing place, as fast as the limits allow.
-fn come_down(place: &Place, at_m: DVec3, ahead: DVec3) -> Order {
+fn come_down(place: &Place, at_m: DVec3, ahead: DVec3, at_gate_m_s: f64) -> Order {
     let up = at_m.normalize_or(place.up);
     let off = -level(place.centre_m(), up);
     let far = off.length();
@@ -1222,7 +1225,15 @@ fn come_down(place: &Place, at_m: DVec3, ahead: DVec3) -> Order {
         };
     let aside = (to - place.level_m_s) * SPEED_GAIN - slows;
     let aside = aside.clamp_length_max(PART_SHARE * accel);
-    let sink = (SPEED_GAIN * (-place.sink() - place.climb_m_s)).clamp(-accel, accel);
+    // A ship that comes in fast gains no more: the air soon slows it down anyway.
+    let sinks = -place.climb_m_s;
+    let most = place.sink();
+    let sinks_to = if sinks > SINKS_ON * most.min(at_gate_m_s) {
+        most.min(sinks)
+    } else {
+        most
+    };
+    let sink = (SPEED_GAIN * (sinks - sinks_to)).clamp(-accel, accel);
     Order {
         accel_m_s2: held_upright(place, aside + place.up * sink),
         face: ahead,

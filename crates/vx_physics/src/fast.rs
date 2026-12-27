@@ -108,7 +108,15 @@ const PITCH_RAD: [f64; 2] = [0.35, 0.2];
 /// for, and from the second on with the share below. Not in air that pushes harder than the last.
 const PUSHES_WITHIN_RAD: [f64; 2] = [0.35, 1.0];
 const LEAST_PUSH: f64 = 0.2;
+const SWINGS_S: f64 = 0.5;
+/// So much slower the push builds up meanwhile: the turn of the hull adds to it.
+const WAITS_BUILD: f64 = 0.7;
 const IN_AIR_M_S2: f64 = 0.5;
+/// Above this share of the acceleration the round flight takes, a ship cannot hold its height and
+/// slow down: of all there is these parts go down and back.
+const BENDS_MOST: f64 = 0.7;
+const HOLDS_SHARE: f64 = 0.6;
+const SLOWS_SHARE: f64 = 0.8;
 /// Level part of a push down that does not tell yet which way round the ship turns for it.
 const STRAIGHT_DOWN: f64 = 0.1;
 /// In an orbit the nose goes down until the horizon lies this far below it, but no further than the
@@ -619,6 +627,8 @@ pub(crate) struct Fast {
     arc: Arc,
     /// How far the hull is off the attitude wished for, in ship space.
     off_rad: DVec3,
+    /// A ship on a course has turned for its push, and waits with it no more.
+    lined_up: bool,
     /// How far down the nose of a hull points that lies as it likes: 0 but on a course into an
     /// orbit, which ends with the horizon in view.
     nose_rad: f64,
@@ -654,6 +664,7 @@ impl Fast {
             low: false,
             arc: Arc::new(senses),
             off_rad: DVec3::ZERO,
+            lined_up: false,
             nose_rad: 0.0,
             over_m: f64::INFINITY,
             lookout: calm.map_or_else(Lookout::default, |c| c.lookout.clone()),
@@ -731,17 +742,22 @@ impl Fast {
             .unwrap_or_else(|| heading(&senses.state.pose, place.up));
         self.goes_on(place, faces);
         self.nose_rad = order.nose_rad;
-        let step = (self.accel_limit(place) / BUILD_UP_S) * senses.dt_s;
-        // A ship that turns far for its push gives all of it only once it nearly lies right: engines
-        // that already push that hard have nothing left to end the turn with. In air they hold on.
-        let turned = if order.waits && air(senses).0.length() < IN_AIR_M_S2 {
-            let [near, far] = PUSHES_WITHIN_RAD;
-            let off = self.off_rad.length();
-            LEAST_PUSH + (1.0 - LEAST_PUSH) * smooth((far - off) / (far - near))
+        // A ship that turns far for its first push gives all of it only once it nearly lies right:
+        // engines that already push that hard have nothing left to end the turn with. In air they
+        // hold on. A hull that still swings is not there yet.
+        let off = self.off_rad.length() + SWINGS_S * senses.state.spin_rad_s.length();
+        let [near, far] = PUSHES_WITHIN_RAD;
+        let pushes = self.accel_m_s2.length() > 0.5 * LEAST_PUSH * order.accel_m_s2.length();
+        self.lined_up = order.waits && (self.lined_up || (pushes && off < 0.5 * near));
+        let waits = order.waits && !self.lined_up && air(senses).0.length() < IN_AIR_M_S2;
+        let (share, builds) = if waits {
+            let there = smooth((far - off) / (far - near));
+            (LEAST_PUSH + (1.0 - LEAST_PUSH) * there, WAITS_BUILD)
         } else {
-            1.0
+            (1.0, 1.0)
         };
-        let wished = order.accel_m_s2 * turned;
+        let step = builds * (self.accel_limit(place) / BUILD_UP_S) * senses.dt_s;
+        let wished = order.accel_m_s2 * share;
         self.accel_m_s2 += (wished - self.accel_m_s2).clamp_length_max(step);
         match order.pose {
             Some(pose) => self.lie(senses, self.accel_m_s2, pose, DVec3::ZERO),
@@ -886,6 +902,14 @@ impl Fast {
         self.turn_rad_s += (-axis(controls.turn) * most_turn - self.turn_rad_s).clamp(-step, step);
         self.way = turn_about(up, self.turn_rad_s * senses.dt_s) * self.way;
 
+        let limit = self.accel_limit(place);
+        if place.bend_m_s2.length() > BENDS_MOST * limit && climbs == 0.0 {
+            // Far too fast to keep the height with what the engines give a pilot, as after a course
+            // near its top speed: most of the push slows the ship down, and the rest holds it.
+            self.held_radius_m = None;
+            return place.bend_m_s2.normalize() * (HOLDS_SHARE * limit)
+                - place.level_m_s.normalize_or_zero() * (SLOWS_SHARE * limit);
+        }
         off_level.normalize_or_zero() * level_accel
             + up * climb_accel
             + port * (self.turn_rad_s * pace)
