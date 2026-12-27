@@ -16,9 +16,10 @@ use winit::keyboard::KeyCode;
 
 use crate::company::Company;
 use crate::courses::{self, Destination, Places, Press};
+use crate::map::Places as MapPlaces;
 use crate::mothership::{MainShip, NOT_YET};
-use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused};
-use crate::ships::instruments::{self, Aux, HeatEase, Held, Readings, mean_thrust};
+use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused, with_map};
+use crate::ships::instruments::{self, Aux, Chart, HeatEase, Held, Readings, mean_thrust};
 use crate::ships::{drive, hauler_path, path, spot};
 
 /// How far from the start the hauler may stand.
@@ -109,6 +110,10 @@ pub struct Hauler {
     readings: Option<Readings>,
     /// What the screens show, so that equal readings are not drawn twice.
     shown: Option<Readings>,
+    /// The planet on the green screen.
+    chart: Chart,
+    /// The map has been in the hand: the player knows its key.
+    knows_map: bool,
 }
 
 impl Hauler {
@@ -136,6 +141,8 @@ impl Hauler {
             levers: [0.0; drive::LEVERS.end - drive::LEVERS.start],
             readings: None,
             shown: None,
+            chart: Chart::default(),
+            knows_map: false,
         }
     }
 
@@ -155,6 +162,18 @@ impl Hauler {
         self.id
     }
 
+    /// The river valley: where the hauler stood first.
+    pub fn valley_m(&self) -> Option<DVec3> {
+        self.site.map(|site| site.pose.position_m)
+    }
+
+    /// The middle of the main ship as it is drawn, on a planet that has one.
+    pub fn main_ship_m(&self, ctx: &Ctx) -> Option<DVec3> {
+        let is_here = self.main_ship.is_here(ctx.ships) == Some(true);
+        let id = self.main_ship.id().filter(|_| is_here)?;
+        Some(ctx.ships.pose(id)?.position_m)
+    }
+
     pub fn main_ship(&self) -> Option<ShipId> {
         self.main_ship.id()
     }
@@ -168,6 +187,9 @@ impl Hauler {
 
     /// The first world gets the hauler; a rebuilt one keeps it where it is.
     pub fn scene_ready(&mut self, ctx: &mut Ctx) {
+        // Of the planet before.
+        self.chart = Chart::default();
+        self.shown = None;
         let Some(scene) = ctx.scene.as_deref() else {
             return;
         };
@@ -232,6 +254,7 @@ impl Hauler {
 
     /// The place of the hauler, in the frame in which it gets it.
     pub fn update(&mut self, ctx: &mut Ctx, dt_s: f64) -> Option<DVec3> {
+        self.knows_map |= ctx.hologram.is_held();
         let id = self.id?;
         // A measurement begins with all the ships there.
         let is_main_ship_open = self.site.is_some() && self.main_ship.is_here(ctx.ships).is_none();
@@ -584,16 +607,25 @@ impl Hauler {
     }
 
     /// Draws the instruments; `false` while they show the same as before.
-    pub fn panel(&mut self, egui: &egui::Context) -> bool {
-        let Some(readings) = self
-            .readings
-            .as_ref()
-            .filter(|r| Some(*r) != self.shown.as_ref())
-        else {
+    pub fn panel(&mut self, ctx: &Ctx, egui: &egui::Context) -> bool {
+        let radius_m = ctx.ships.globe().map(|globe| globe.radius_m);
+        let is_new = if let Some(picture) = ctx.hologram.picture()
+            && let Some(radius_m) = radius_m
+            && let Some(places) = MapPlaces::of(ctx, self)
+        {
+            let contents = places.contents();
+            self.chart.update(egui, picture, &contents, radius_m)
+        } else {
+            false
+        };
+        let Some(readings) = &self.readings else {
             return false;
         };
+        if !is_new && Some(readings) == self.shown.as_ref() {
+            return false;
+        }
         let layer = egui::LayerId::new(egui::Order::Background, egui::Id::unique("instruments"));
-        instruments::draw(&egui.layer_painter(layer), readings);
+        instruments::draw(&egui.layer_painter(layer), readings, &self.chart);
         self.shown = Some(readings.clone());
         true
     }
@@ -603,6 +635,19 @@ impl Hauler {
         if ctx.view.player.mode != PlayerMode::Walk {
             return Vec::new();
         }
+        let lines = self.prompts_without_map(ctx);
+        let is_held = ctx.hologram.is_held();
+        let place = Player {
+            aboard: ctx.view.aboard().is_some(),
+            seated: ctx.view.seat().is_some(),
+        };
+        if tells_map(place, is_held, self.knows_map) {
+            return with_map(lines, is_held);
+        }
+        lines
+    }
+
+    fn prompts_without_map(&self, ctx: &Ctx) -> Vec<Prompt> {
         let Some(aim) = ctx.ships.aim(ctx.view) else {
             let Some(seen) = self.seen.filter(|s| s.seated) else {
                 // How a course ended matters on foot too.
@@ -678,6 +723,13 @@ fn door_shut(on_course: bool) -> &'static str {
 /// be gone for good.
 fn leaves_alone(state: &CourseState, player: Player) -> bool {
     !player.aboard && matches!(state, CourseState::Waiting { why: Waits::Door })
+}
+
+/// Whether the prompts end with the key of the map: always in a seat, among the other keys. On foot
+/// it would stand under the crosshair for good, so there only while the map is held, and outside
+/// until it has been held once.
+fn tells_map(player: Player, is_held: bool, was_held: bool) -> bool {
+    player.seated || is_held || !(player.aboard || was_held)
 }
 
 /// Where the player is, as far as the ship cares.
@@ -916,6 +968,21 @@ mod tests {
         }
         let glows = engine_glows(&model, &state_with(thrusters));
         assert!(glows.iter().all(|(_, glow)| *glow == 0.5));
+    }
+
+    #[test]
+    fn on_foot_the_key_of_the_map_is_told_until_it_was_used() {
+        let at = |aboard, seated| Player { aboard, seated };
+        let (outside, room, seat) = (at(false, false), at(true, false), at(true, true));
+        assert!(tells_map(outside, false, false) && !tells_map(outside, false, true));
+        assert!(!tells_map(room, false, false) && !tells_map(room, false, true));
+        assert!(tells_map(seat, false, false) && tells_map(seat, false, true));
+        // How it is put away is told wherever it is held.
+        assert!(
+            [outside, room, seat]
+                .iter()
+                .all(|p| tells_map(*p, true, true))
+        );
     }
 
     fn state_with(thrusters: Vec<vx_engine::ship::physics::ThrusterState>) -> ShipState {

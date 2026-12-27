@@ -8,6 +8,7 @@ mod courses;
 mod discovery;
 mod game;
 mod hud;
+mod map;
 mod mothership;
 mod pilot;
 mod script;

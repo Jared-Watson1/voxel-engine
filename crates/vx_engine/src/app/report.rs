@@ -121,6 +121,11 @@ impl Running {
                 Budgets::SHIP_MAIN_MS,
             ));
         }
+        uses.push(BudgetUse::bytes(
+            "gpu hologram memory",
+            memory.hologram_bytes,
+            Budgets::GPU_HOLOGRAM_BYTES,
+        ));
         if let Some(c) = self.renderer.cull_stats() {
             uses.push(BudgetUse::count(
                 "triangles on screen",
@@ -151,6 +156,10 @@ impl Running {
                     t.ship_shadow_ms() + t.ship_light_ms(),
                     Budgets::SHIP_GPU_MS,
                 ));
+            }
+            // Timed only while it is held.
+            if let Some(ms) = t.pass_ms("hologram") {
+                uses.push(BudgetUse::ms("gpu hologram", ms, Budgets::HOLOGRAM_GPU_MS));
             }
             uses.push(BudgetUse::ms("gpu ao", t.ao_ms(), Budgets::AO_MS));
             // The water is shaded inside the lighting pass (D42); `--no-water` separates it.

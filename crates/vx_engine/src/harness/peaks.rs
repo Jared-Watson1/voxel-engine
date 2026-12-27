@@ -1,5 +1,8 @@
 //! The sums and maxima gathered over the measured frames of a run, which the report reads.
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+
 use glam::DVec3;
 use vx_core::Budgets;
 
@@ -72,23 +75,43 @@ pub struct ShipPeaks {
     /// Frames over `Budgets::SHIP_MAIN_MS`, and where the time of the longest one went.
     pub over_budget: u32,
     pub worst: Spent,
-    /// How long the main thread waited in that frame for a processor that others had, up to the
-    /// drawing. It tells a slow ship from a busy machine. `None` where the system does not say.
-    pub worst_waited_ms: Option<f64>,
+    /// Jobs that ran in that frame when its draws were listed: with all workers busy they and the
+    /// main thread compete for the processors.
+    pub worst_jobs_running: usize,
+    /// The same frames and the longest without what the main thread waited in the ships' part of
+    /// them ([`Spent::waited_ms`]): the ships' own work.
+    pub over_budget_own: u32,
+    pub own_ms_max: f64,
     /// GPU passes, over [`BenchPeaks::gpu_samples`].
     pub shadow_ms_sum: f64,
     pub light_ms_sum: f64,
 }
 
-/// How long this thread has waited so far for a processor that others had. Linux only.
-pub(crate) fn waited_ms() -> Option<f64> {
-    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok()?;
-    let ns: f64 = stat.split_whitespace().nth(1)?.parse().ok()?;
-    Some(ns / 1.0e6)
+/// Tells how long the thread that opened it has waited for a processor that others had. It stays
+/// open, since it is read several times a frame.
+#[derive(Debug)]
+pub(crate) struct WaitClock(File);
+
+impl WaitClock {
+    /// `None` where the system does not say: on Linux alone it does.
+    pub fn open() -> Option<Self> {
+        let clock = Self(File::open("/proc/thread-self/schedstat").ok()?);
+        clock.waited_ms().map(|_| clock)
+    }
+
+    /// Since the thread began.
+    pub fn waited_ms(&self) -> Option<f64> {
+        let (mut file, mut text) = (&self.0, [0; 96]);
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let len = file.read(&mut text).ok()?;
+        let text = std::str::from_utf8(text.get(..len)?).ok()?;
+        let ns: f64 = text.split_whitespace().nth(1)?.parse().ok()?;
+        Some(ns / 1.0e6)
+    }
 }
 
 impl ShipPeaks {
-    pub(crate) fn add(&mut self, spent: &Spent, waited_ms: Option<f64>) {
+    pub(crate) fn add(&mut self, spent: &Spent, jobs_running: usize) {
         self.frames += 1;
         self.main_ms_sum += spent.main_ms;
         self.main_ms_max = self.main_ms_max.max(spent.main_ms);
@@ -96,9 +119,12 @@ impl ShipPeaks {
         self.ground_ms_max = self.ground_ms_max.max(spent.ground_ms);
         self.plan_ms_max = self.plan_ms_max.max(spent.plan_ms);
         self.over_budget += u32::from(spent.main_ms > Budgets::SHIP_MAIN_MS);
+        let own_ms = spent.main_ms - spent.waited_ms.unwrap_or(0.0);
+        self.over_budget_own += u32::from(own_ms > Budgets::SHIP_MAIN_MS);
+        self.own_ms_max = self.own_ms_max.max(own_ms);
         if spent.main_ms > self.worst.main_ms {
             self.worst = *spent;
-            self.worst_waited_ms = waited_ms;
+            self.worst_jobs_running = jobs_running;
         }
     }
 }
@@ -121,4 +147,42 @@ pub struct StreamPeaks {
     pub world_ms_sum: f64,
     pub fading_max: usize,
     pub ghosts_max: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_for_a_processor_is_not_the_ships_own_work() {
+        let mut peaks = ShipPeaks::default();
+        let frame = |main_ms, waited_ms| Spent {
+            main_ms,
+            waited_ms,
+            ..Spent::default()
+        };
+        peaks.add(&frame(2.4, Some(2.0)), 15);
+        peaks.add(&frame(1.2, Some(0.0)), 3);
+        // The system does not say.
+        peaks.add(&frame(1.1, None), 0);
+        assert_eq!((peaks.over_budget, peaks.over_budget_own), (3, 2));
+        assert_eq!(peaks.own_ms_max, 1.2);
+        assert_eq!(
+            (peaks.worst.waited_ms, peaks.worst_jobs_running),
+            (Some(2.0), 15)
+        );
+    }
+
+    /// The clock says something new each time, also when it is kept open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_clock_of_the_waits_goes_on() {
+        let clock = WaitClock::open().unwrap();
+        let before = clock.waited_ms().unwrap();
+        // Each sleep ends in a short wait for a processor.
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+        assert!(clock.waited_ms().unwrap() > before);
+    }
 }

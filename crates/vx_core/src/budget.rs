@@ -146,6 +146,11 @@ impl Budgets {
     /// [`Budgets::UPLOAD_BYTES_PER_FRAME`]: about a quarter of a millisecond of
     /// [`Budgets::SHIP_MAIN_MS`]. The ship is drawn once it is whole.
     pub const SHIP_UPLOAD_BYTES_PER_FRAME: usize = 1_000_000;
+    /// GPU time of the planet in the player's hand at 1080p while it is held (D104, proposed).
+    pub const HOLOGRAM_GPU_MS: f64 = 0.3;
+    /// GPU bytes of the hologram (D104, proposed): the planet's picture, 1.6 MB at 256 texels per
+    /// edge of a face, with the marks and lines.
+    pub const GPU_HOLOGRAM_BYTES: usize = 2_500_000;
     /// Terrain triangles on screen after culling.
     pub const TERRAIN_TRIANGLES_ON_SCREEN: u64 = 3_000_000;
 }

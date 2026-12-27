@@ -94,8 +94,8 @@ pub trait Game: Sized + 'static {
     fn ui(&mut self, _ctx: &Ctx, _egui: &egui::Context) {}
 
     /// Draws the instruments that the ships' screens show (D90), on a context of its own of 2048 x
-    /// 1024 points. Called once a frame while a ship with screens is within 6 m of the eye; `false`
-    /// leaves the texture as it is.
+    /// 1024 points. Called at most every 45 ms while a ship with screens is within 6 m of the eye;
+    /// `false` leaves the texture as it is.
     fn panel(&mut self, _ctx: &Ctx, _egui: &egui::Context) -> bool {
         false
     }

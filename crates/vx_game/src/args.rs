@@ -12,6 +12,8 @@ pub struct GameArgs {
     pub no_hud: bool,
     /// Open the list of sighted and found landmarks at the start (D70; L toggles it).
     pub landmark_list: bool,
+    /// Hold the map up from the start (M toggles it).
+    pub map: bool,
     pub ship: aboard::Options,
     /// Run the script of the first flight and report (`crate::script`).
     pub flight_test: bool,
@@ -90,6 +92,7 @@ OPTIONS:
     --flight-log <file>     write the path of either, ten lines a second, as a table
     --edit-test             apply scripted brushes during the measurement
     --landmark-list         open the list of sighted and found landmarks (L toggles it)
+    --map                   hold up the map, a small planet with the places on it (M toggles it)
     --brush-radius <voxels> brush radius at startup (default 3)
     --no-overlay            hide the debug overlay (shown by default in automated runs, F3 otherwise)
     --no-hud                hide the HUD (with --no-overlay, the terrain alone)
@@ -139,7 +142,7 @@ again, or a flight key, takes it back), Space held at a dock leaves it, E stands
 button applies the brush, B switches dig and place, [ and ] change the brush radius. N drops a waypoint at the aimed point, Tab
 cycles the active one, Backspace removes it. Landmarks within sight show as faint marks with
 their name; arriving at one finds it (a named waypoint); L lists the sighted and found ones.
-H toggles the HUD, F3 the debug overlay. , and . slow or speed up time (the slowest step
+M holds up the map, everywhere, and puts it away. H toggles the HUD, F3 the debug overlay. , and . slow or speed up time (the slowest step
 pauses), - and = change the exposure, F12 screenshot.";
 
 impl GameArgs {
@@ -153,6 +156,7 @@ impl GameArgs {
         match flag {
             "--no-hud" => self.no_hud = true,
             "--landmark-list" => self.landmark_list = true,
+            "--map" => self.map = true,
             "--flight-test" => self.flight_test = true,
             "--orbit-test" => self.orbit_test = true,
             "--orbit-stage" => {
@@ -220,10 +224,10 @@ mod tests {
 
     #[test]
     fn engine_and_game_flags_mix_in_any_order() {
-        let (e, g) = parse("--no-hud --seed 12 --landmark-list --walk-test")
+        let (e, g) = parse("--no-hud --seed 12 --map --landmark-list --walk-test")
             .unwrap()
             .unwrap();
-        assert!(g.no_hud && g.landmark_list && e.walk_test);
+        assert!(g.no_hud && g.landmark_list && g.map && e.walk_test);
         assert_eq!(e.seed, Some(12));
     }
 

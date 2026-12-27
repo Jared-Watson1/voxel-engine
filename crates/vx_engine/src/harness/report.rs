@@ -125,8 +125,11 @@ fn ships_line(i: &BenchInputs) -> BenchLine {
         .push("worst_rest_ms", fixed(ships.worst.rest_ms(), 3))
         .push(
             "worst_waited_ms",
-            fixed(ships.worst_waited_ms.unwrap_or(f64::NAN), 3),
-        );
+            fixed(ships.worst.waited_ms.unwrap_or(f64::NAN), 3),
+        )
+        .push("worst_jobs_running", ships.worst_jobs_running)
+        .push("ship_frames_over_own", ships.over_budget_own)
+        .push("ship_own_max_ms", fixed(ships.own_ms_max, 3));
     line
 }
 
@@ -587,8 +590,11 @@ mod tests {
                 plan_ms: 0.2,
                 upload_ms: 0.0,
                 steps: 8,
+                waited_ms: Some(0.05),
             },
-            worst_waited_ms: Some(0.05),
+            worst_jobs_running: 7,
+            over_budget_own: 0,
+            own_ms_max: 0.85,
             shadow_ms_sum: 0.5,
             light_ms_sum: 1.0,
         };
@@ -602,7 +608,8 @@ mod tests {
                  ship_step_max_ms=0.700 ship_ground_max_ms=0.100 \
                  ship_plan_max_ms=0.300 ship_upload_max_ms=0.600 ship_frames_over=1 \
                  worst_steps=8 worst_step_ms=0.400 worst_ground_ms=0.100 worst_plan_ms=0.200 \
-                 worst_upload_ms=0.000 worst_rest_ms=0.200 worst_waited_ms=0.050",
+                 worst_upload_ms=0.000 worst_rest_ms=0.200 worst_waited_ms=0.050 \
+                 worst_jobs_running=7 ship_frames_over_own=0 ship_own_max_ms=0.850",
                 inputs.memory.ship_bytes
             )
         );

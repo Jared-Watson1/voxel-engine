@@ -302,6 +302,7 @@ impl Running {
         self.renderer.set_lighting_params(&config.lighting);
         self.renderer.set_surface_params(&config.lighting);
         self.renderer.set_water_level_map(&water_map);
+        self.hologram.change_worlds(&sampler, &self.jobs);
         let mut scene = PlanetScene::new(
             SceneParts {
                 config,

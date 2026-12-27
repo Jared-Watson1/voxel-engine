@@ -158,10 +158,10 @@ impl Ships {
             return Ok(());
         }
         // Set from the game's part of a frame, outside every step.
-        let begin = Instant::now();
+        let span = self.begin_span();
         let checked = self.check_course(id, course);
-        self.spent.plan_ms += ms_since(begin);
-        self.spend(begin);
+        self.spent.plan_ms += ms_since(span.begin);
+        self.spend(span);
         checked?;
         let Some(ship) = self.get_mut(id) else {
             return Err(Refusal::NoShip);

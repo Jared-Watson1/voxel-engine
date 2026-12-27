@@ -5,7 +5,12 @@ use egui::{Align2, Color32, Painter, Rect};
 
 use vx_engine::ship::physics::FlightMode;
 
-use super::{AMBER, BEZEL, CREAM, GREEN, LOW_FUEL, ORANGE, Pen, Readings, counter, time, way};
+use super::{
+    AMBER, BEZEL, CREAM, Chart, GREEN, LOW_FUEL, ORANGE, Pen, Readings, counter, time, way,
+};
+
+/// What is there but does not count now.
+pub(super) const DIM: Color32 = Color32::from_rgb(52, 120, 78);
 
 /// Dark glass with a glow in the colour of the tube and fine scan lines.
 fn tube(pen: &mut Pen, w: f32, h: f32, glass: Color32) {
@@ -79,42 +84,47 @@ pub(super) fn ship(p: &Painter, rect: Rect, i: &Readings) {
     pen.text(&cargo, 267.0, 212.0, 28.0, AMBER, Align2::RIGHT_CENTER);
 }
 
-/// The course that the ship flies, else its orbit, else that there is none. The planet beside it is
-/// a sign, not a map.
-pub(super) fn map(p: &Painter, rect: Rect, i: &Readings) {
+/// The course that the ship flies, else its orbit, else that there is none. Beside it the
+/// planet with the marks of the map, or a sign for it until its picture is made.
+pub(super) fn map(p: &Painter, rect: Rect, i: &Readings, chart: &Chart) {
     let mut pen = Pen::new(p, rect, 320.0);
     tube(&mut pen, 320.0, 271.0, Color32::from_rgb(8, 26, 17));
     let text = course_text(i);
     pen.text("COURSE", 18.0, 28.0, 22.0, GREEN, Align2::LEFT_CENTER);
     pen.text(text.by, 302.0, 28.0, 22.0, GREEN, Align2::RIGHT_CENTER);
 
-    let dim = Color32::from_rgb(52, 120, 78);
     let round = i.mode == FlightMode::Orbit || i.course.is_some();
     let (x, y) = (74.0, 106.0);
-    for s in [1.0, 0.62, 0.2] {
-        pen.ellipse(x, y, 36.0 * s, 36.0, dim, 2.5);
+    if !chart.draw(&pen, x, y) {
+        sign(&pen, x, y, round);
     }
-    for dy in [-19.0, 0.0, 19.0_f32] {
-        let r = (36.0 * 36.0 - dy * dy).sqrt();
-        pen.ellipse(x, y + dy, r, r * 0.18, dim, 2.5);
-    }
-    let col = if round { GREEN } else { dim };
-    pen.ellipse(x, y, 52.0, 52.0, col, 2.5);
-    if round {
-        pen.disc(x + 45.0, y - 26.0, 6.0, GREEN);
-    }
-
     let name = if text.name.len() > 5 { 24.0 } else { 40.0 };
-    let col = if round { GREEN } else { dim };
+    let col = if round { GREEN } else { DIM };
     pen.text(&text.name, 302.0, 86.0, name, col, Align2::RIGHT_CENTER);
     pen.text(text.phase, 302.0, 126.0, 24.0, GREEN, Align2::RIGHT_CENTER);
     if let Some(percent) = text.done_percent {
-        bar(&pen, percent, dim);
+        bar(&pen, percent, DIM);
     }
     for (n, (label, value)) in text.rows.iter().enumerate() {
         let y = 186.0 + 40.0 * n as f32;
         pen.text(label, 18.0, y, 22.0, GREEN, Align2::LEFT_CENTER);
         pen.text(value, 302.0, y, 30.0, GREEN, Align2::RIGHT_CENTER);
+    }
+}
+
+/// A planet of wires and a ring for its orbits.
+fn sign(pen: &Pen, x: f32, y: f32, round: bool) {
+    for s in [1.0, 0.62, 0.2] {
+        pen.ellipse(x, y, 36.0 * s, 36.0, DIM, 2.5);
+    }
+    for dy in [-19.0, 0.0, 19.0_f32] {
+        let r = (36.0 * 36.0 - dy * dy).sqrt();
+        pen.ellipse(x, y + dy, r, r * 0.18, DIM, 2.5);
+    }
+    let col = if round { GREEN } else { DIM };
+    pen.ellipse(x, y, 52.0, 52.0, col, 2.5);
+    if round {
+        pen.disc(x + 45.0, y - 26.0, 6.0, GREEN);
     }
 }
 
@@ -154,7 +164,7 @@ pub(super) fn course_text(i: &Readings) -> CourseText {
             by: if course.has_arrived() { by } else { "AUTO" },
             name: course.name.into(),
             phase: course.phase,
-            done_percent: course.left.map(|left| left.done_percent),
+            done_percent: Some(course.left.map_or(0, |left| left.done_percent)),
             rows: course.left.map_or_else(Vec::new, |left| {
                 vec![("WAY", way(left.way_m)), ("TIME", time(left.time_s))]
             }),

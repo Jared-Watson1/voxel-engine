@@ -78,6 +78,26 @@ pub fn round(globe: &Globe, centre_m: DVec3, velocity_m_s: DVec3) -> Option<Roun
     })
 }
 
+/// Points once round the path that a ship above the air falls along, as it lies over the planet now:
+/// the planet turns under it. Empty for a path that does not come round.
+pub fn once_round(globe: &Globe, centre_m: DVec3, velocity_m_s: DVec3) -> Vec<DVec3> {
+    const POINTS: u32 = 96;
+    if round(globe, centre_m, velocity_m_s).is_none_or(|r| r.orbit.is_none()) {
+        return Vec::new();
+    }
+    let v = velocity_m_s + globe.spin_rad_s.cross(centre_m);
+    let swept = centre_m.cross(v);
+    let up = centre_m.normalize();
+    let ahead = swept.cross(up).normalize_or_zero();
+    // It points to the lowest point, and is as long as the path is flat.
+    let flat = v.cross(swept) / globe.mu_m3_s2 - up;
+    let wide_m = swept.length_squared() / globe.mu_m3_s2;
+    let angles = (0..=POINTS).map(|n| f64::from(n) / f64::from(POINTS) * TAU);
+    let dirs = angles.map(|a| up * a.cos() + ahead * a.sin());
+    dirs.map(|dir| dir * (wide_m / (1.0 + flat.dot(dir))))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -115,6 +135,26 @@ mod tests {
             assert!(off(way * v) < 1.0e-6);
             assert!((off(way * (v - 3.0) + DVec3::X * 4.0) - 5.0).abs() < 1.0e-6);
         }
+    }
+
+    #[test]
+    fn the_way_round_begins_and_ends_at_the_ship_and_keeps_its_heights() {
+        let at = DVec3::X * (R + 4.0e4);
+        let turning = GLOBE.spin_rad_s.cross(at);
+        let v = circular_m_s(4.0e4);
+        let once = |v: DVec3| once_round(&GLOBE, at, v - turning);
+        let round = once(DVec3::Y * v);
+        assert!(round[0].distance(at) < 1.0e-3 && round[96].distance(at) < 1.0e-3);
+        assert!(round.iter().all(|p| (p.length() - at.length()).abs() < 1.0));
+        // A quarter round the ship is where it was going.
+        assert!(round[24].normalize().dot(DVec3::Y) > 0.999);
+        // From the lowest point of a flat one the highest is across, where the path says.
+        let fast = v * 1.1;
+        let flat = once(DVec3::Z * fast);
+        let half_axis_m = 1.0 / (2.0 / at.length() - fast * fast / GLOBE.mu_m3_s2);
+        let top_m = 2.0 * half_axis_m - at.length();
+        assert!((flat[48].length() - top_m).abs() < 1.0);
+        assert!(once(DVec3::ZERO).is_empty() && once(DVec3::Z * 2.0 * v).is_empty());
     }
 
     #[test]

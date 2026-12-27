@@ -212,6 +212,12 @@ impl Computer {
         self.fast.as_ref()
     }
 
+    /// Of the law that flies.
+    pub fn lookout(&self) -> Option<&Lookout> {
+        let calm = self.flight.as_ref().map(|f| &f.lookout);
+        calm.or_else(|| self.fast.as_ref().map(|f| &f.lookout))
+    }
+
     /// The ship hovers over a slope it slid on.
     pub fn too_steep(&self) -> bool {
         self.flight.as_ref().is_some_and(|f| f.too_steep)

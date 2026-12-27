@@ -317,3 +317,36 @@ fn a_river_has_water_only_near_its_banks() {
     }
     assert!(wet > 20 && dry > 20, "{wet} wet, {dry} dry");
 }
+
+/// A step that asks for ground which a job has made computes no tile of it.
+#[test]
+fn ground_made_before_is_there_when_a_ship_asks() {
+    let scene = scene();
+    let terrain = scene.terrain();
+    let sampler = terrain.sampler;
+    let up = DVec3::new(0.6, 0.48, 0.64);
+    let along = up.any_orthonormal_vector();
+    let ship_m = up * (sampler.radius_m() + sampler.height_m(up) + 120.0);
+    let points: Vec<(DVec3, f64)> = (0..12)
+        .map(|i| (ship_m + along * (40.0 * f64::from(i)), 40.0 * f64::from(i)))
+        .collect();
+    let sky = Sky::new(&terrain);
+    let waters = [(ship_m, None)];
+    let around = Around::new(&sky, &waters);
+    let ask = || -> Vec<(f64, Option<f64>)> {
+        let look = |(p, _): &(DVec3, f64)| (around.above_ground_m(*p), around.above_water_m(*p));
+        points.iter().map(look).collect()
+    };
+    sampler.clear_height_cache();
+    let cold = ask();
+    assert!(sampler.height_cache_stats().misses > 10);
+    sampler.clear_height_cache();
+    let token = CancelToken::new();
+    token.cancel();
+    make_ground(sampler, &points, &token);
+    assert_eq!(sampler.height_cache_stats().misses, 0);
+    make_ground(sampler, &points, &CancelToken::new());
+    let made = sampler.height_cache_stats().misses;
+    assert_eq!(ask(), cold);
+    assert_eq!(sampler.height_cache_stats().misses, made);
+}

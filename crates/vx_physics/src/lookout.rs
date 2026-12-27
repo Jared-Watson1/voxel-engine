@@ -1,6 +1,7 @@
 //! What the flight computer sees: the ship against the horizon, and the ground under and ahead.
 
 use std::f64::consts::TAU;
+use std::ops::Range;
 
 use glam::{DVec2, DVec3};
 use rapier3d_f64::na::RealField;
@@ -17,7 +18,7 @@ const PROBE_M: f64 = 70.0;
 /// Points ahead that are remembered. One is measured each step, and this many in a turn, where
 /// they lie spread over all the ways between straight on and the turn.
 const LOOKS: usize = 96;
-const LOOKS_IN_A_TURN: usize = 3;
+const LOOKS_IN_A_TURN: u32 = 3;
 /// Ways tried between the turn asked for and each end of what the ship can fly now.
 const WAYS: u32 = 4;
 /// A turn is looked at as if flown at this speed at least, and this share of a full circle far.
@@ -404,6 +405,65 @@ pub(crate) const NOTHING_ASKED: Asks = Asks {
 pub(crate) struct Lookout {
     looks: [Option<Look>; LOOKS],
     count: u32,
+    /// Of the last step; `None` for a ship that goes nowhere.
+    sweep: Option<Sweep>,
+}
+
+/// What decides where a ship looks, for one step.
+#[derive(Debug, Clone, Copy)]
+struct Sweep {
+    /// The keel and the ship's origin.
+    from_m: DVec3,
+    ship_m: DVec3,
+    velocity_m_s: DVec3,
+    up: DVec3,
+    along: DVec3,
+    aside: DVec3,
+    speed: f64,
+    side_m: f64,
+    /// Length of a straight way.
+    far_m: f64,
+    /// The turn that the ship is in, and the ends of those looked into.
+    turn_rad_s: f64,
+    turns: (f64, f64),
+    looks_a_step: u32,
+}
+
+impl Sweep {
+    /// The point of the look with the number `count`. They lie evenly however long the row is,
+    /// closer near the ship, and as wide as the hull.
+    fn point_m(&self, count: u32) -> DVec3 {
+        let n = f64::from(count);
+        let share = (n * 0.618_033_988_749_895).fract();
+        let beside = f64::from(count % 3) - 1.0;
+        let (least, most) = self.turns;
+        let turn = least + (most - least) * (n * 0.754_877_666_246_693).fract();
+        let way = Way::new(turn, self.speed);
+        let far = if way.per_m == 0.0 {
+            self.far_m
+        } else {
+            self.far_m.min(MOST_OF_A_TURN * TAU / way.per_m.abs())
+        };
+        let at = way.point(far * share * share.sqrt(), beside * self.side_m);
+        self.from_m + self.along * at.x + self.aside * at.y
+    }
+
+    /// The same `time_s` later, for a ship that flies on as it does.
+    fn later(&self, time_s: f64) -> Self {
+        let turned = |v: DVec3, angle: f64| {
+            let (sin, cos) = sin_cos(angle);
+            v * cos + self.up.cross(v) * sin
+        };
+        let angle = self.turn_rad_s * time_s;
+        let way_m = turned(self.velocity_m_s, 0.5 * angle) * time_s;
+        Self {
+            from_m: self.from_m + way_m,
+            ship_m: self.ship_m + way_m,
+            along: turned(self.along, angle),
+            aside: turned(self.aside, angle),
+            ..*self
+        }
+    }
 }
 
 impl Default for Lookout {
@@ -411,6 +471,7 @@ impl Default for Lookout {
         Self {
             looks: [None; LOOKS],
             count: 0,
+            sweep: None,
         }
     }
 }
@@ -559,6 +620,7 @@ impl Lookout {
         climbs: &Climbs,
     ) -> Ahead {
         let wanted = course.wanted_turn_rad_s;
+        self.sweep = None;
         let means = |speed: f64| Means::calm(senses, view, climbs, speed);
         let Some(flown) = Flown::new(senses, view, course, means) else {
             return Ahead {
@@ -572,9 +634,8 @@ impl Lookout {
         let least = wanted.min(course.turn_rad_s).min(0.0);
         let most = wanted.max(course.turn_rad_s).max(0.0);
         let turns = most - least > 1.0e-3;
-        for _ in 0..if turns { LOOKS_IN_A_TURN } else { 1 } {
-            self.look(senses, &flown, course.delay_s, (least, most));
-        }
+        let looks = if turns { LOOKS_IN_A_TURN } else { 1 };
+        self.look(senses, &flown, looks, (least, most));
 
         let ask = |turn: f64| flown.ask(&self.looks, Way::new(turn, speed));
         let first = ask(wanted);
@@ -628,38 +689,62 @@ impl Lookout {
     /// The climb and the speed that clear what is on the one way of `course`, by the `means` of
     /// the fast law. Measures one more point of it.
     pub fn over(&mut self, senses: &Senses, view: &View, course: &Course, means: Means) -> Asks {
+        self.sweep = None;
         let Some(flown) = Flown::new(senses, view, course, |_| means) else {
             return NOTHING_ASKED;
         };
         let turn = course.turn_rad_s;
-        self.look(senses, &flown, course.delay_s, (turn, turn));
+        self.look(senses, &flown, 1, (turn, turn));
         flown.ask(&self.looks, Way::new(turn, flown.speed))
     }
 
-    /// Measures one point on one of the ways from the `turns.0` to the `turns.1`.
-    fn look(&mut self, senses: &Senses, flown: &Flown, delay_s: f64, turns: (f64, f64)) {
-        let speed = flown.speed;
+    /// Measures points on the ways from the `turns.0` to the `turns.1`.
+    fn look(&mut self, senses: &Senses, flown: &Flown, looks: u32, turns: (f64, f64)) {
+        let (speed, delay_s) = (flown.speed, flown.course.delay_s);
         let braking_m = speed * speed / (2.0 * flown.means.brake_m_s2) + delay_s * speed;
-        let far = flown.front_m + flown.means.hold_off_m + braking_m + speed + 30.0;
-        // Spread evenly however long the row is, closer near the ship, and as wide as the hull.
-        self.count = self.count.wrapping_add(1);
-        let count = f64::from(self.count);
-        let share = (count * 0.618_033_988_749_895).fract();
-        let beside = f64::from(self.count % 3) - 1.0;
-        let turn = turns.0 + (turns.1 - turns.0) * (count * 0.754_877_666_246_693).fract();
-        let way = Way::new(turn, speed);
-        let far = if way.per_m == 0.0 {
-            far
-        } else {
-            far.min(MOST_OF_A_TURN * TAU / way.per_m.abs())
+        let sweep = Sweep {
+            from_m: flown.view.keel_m,
+            ship_m: senses.state.pose.position_m,
+            velocity_m_s: senses.state.velocity_m_s,
+            up: flown.view.up,
+            along: flown.along,
+            aside: flown.aside,
+            speed,
+            side_m: flown.side_m,
+            far_m: flown.front_m + flown.means.hold_off_m + braking_m + speed + 30.0,
+            turn_rad_s: flown.course.turn_rad_s,
+            turns,
+            looks_a_step: looks,
         };
-        let at = way.point(far * share * share.sqrt(), beside * flown.side_m);
-        let at_m = flown.view.keel_m + flown.along * at.x + flown.aside * at.y;
-        let water = senses.around.above_water_m(at_m).unwrap_or(f64::INFINITY);
-        self.looks[self.count as usize % LOOKS] = Some(Look {
-            at_m,
-            clear_m: senses.around.above_ground_m(at_m).min(water),
-        });
+        for _ in 0..looks {
+            self.count = self.count.wrapping_add(1);
+            let at_m = sweep.point_m(self.count);
+            let water = senses.around.above_water_m(at_m).unwrap_or(f64::INFINITY);
+            self.looks[self.count as usize % LOOKS] = Some(Look {
+                at_m,
+                clear_m: senses.around.above_ground_m(at_m).min(water),
+            });
+        }
+        self.sweep = Some(sweep);
+    }
+
+    /// Where the ground will be measured in `steps` from now, 1 being the next, should the ship fly
+    /// on as it does: the points and how far from the ship each will be, its own keel among them.
+    pub fn soon(&self, steps: Range<u32>, dt_s: f64) -> Vec<(DVec3, f64)> {
+        let Some(sweep) = &self.sweep else {
+            return Vec::new();
+        };
+        let mut points = Vec::with_capacity(steps.len() * (1 + sweep.looks_a_step as usize));
+        for step in steps {
+            let then = sweep.later(f64::from(step) * dt_s);
+            points.push((then.from_m, 0.0));
+            let before = step.saturating_sub(1) * sweep.looks_a_step;
+            for look in 1..=sweep.looks_a_step {
+                let at_m = then.point_m(self.count.wrapping_add(before + look));
+                points.push((at_m, at_m.distance(then.ship_m)));
+            }
+        }
+        points
     }
 }
 

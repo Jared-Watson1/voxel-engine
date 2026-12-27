@@ -14,7 +14,6 @@ use crate::control::player::{self, PlayerMode, STEP_S};
 use crate::game::Game;
 use crate::harness::flight::Flight;
 use crate::harness::peaks::BenchPeaks;
-use crate::harness::peaks::waited_ms;
 use crate::harness::stats::FrameSections;
 use crate::harness::{
     Automation, AutomationAction, AutomationInputs, CAPTURE_TIMEOUT_S, capture, scripted,
@@ -35,8 +34,8 @@ const LONG_FRAME_MS: f64 = 2.0 * Budgets::FRAME_MS;
 
 /// A ship with screens this near has its instruments drawn.
 const PANEL_RANGE_M: f64 = 6.0;
-/// The instruments are drawn at most this often, a little under three frames at 60 Hz: in flight the
-/// horizon and the compass change in every one.
+/// The game is asked for the instruments at most this often, a little under three frames at 60 Hz:
+/// in flight the horizon and the compass change in every one.
 const PANEL_EVERY_S: f64 = 0.045;
 
 /// A frame's steps with the game that takes part in them.
@@ -75,7 +74,7 @@ impl Running {
         // Read from the system, so only for a report about ships.
         let watches_ships =
             matches!(self.automation, Automation::Measuring { .. }) && self.ships.stats().count > 0;
-        let waited_before = watches_ships.then(waited_ms).flatten();
+        self.ships.watch_waits(watches_ships);
 
         let ms_since = |t: Instant| t.elapsed().as_secs_f64() * 1.0e3;
         // The input hooks since the last frame ran outside of it and are in no other section.
@@ -84,6 +83,9 @@ impl Running {
         self.poll_files(args);
         self.poll_startup(game, args);
         self.ships.poll(&self.jobs, dt_s, &mut self.renderer);
+        if let Some(picture) = self.hologram.take_new_picture() {
+            self.renderer.set_hologram_map(picture);
+        }
         sections.polls_ms = ms_since(frame_start) - self.take_game_ms(&mut sections);
 
         let update_start = Instant::now();
@@ -124,6 +126,7 @@ impl Running {
                 }
             }
             self.hook(args, |ctx| game.update(ctx, dt_s));
+            self.update_hologram(dt_s);
         }
         sections.update_ms = ms_since(update_start) - self.take_game_ms(&mut sections);
 
@@ -176,7 +179,9 @@ impl Running {
             .and_then(|sky| shadow_light(sky, camera_m))
             .map(|(_, light)| light);
         let ships = self.ships.draws(camera_m);
-        let waited_ms = waited_before.and_then(|before| Some(waited_ms()? - before));
+        let hologram_lines = self.hologram.lines();
+        let jobs_running = || self.jobs.all_stats().iter().map(|s| s.running).sum();
+        let jobs_running = watches_ships.then(jobs_running).unwrap_or_default();
         sections.draw_list_ms = ms_since(draw_list_start);
         let render_start = Instant::now();
         let rendered = {
@@ -216,17 +221,13 @@ impl Running {
                 exposure: self.exposure.control(),
                 ships,
                 ship_light: ship_light.filter(|_| !args.no_shadows),
-                panel: self.panel_waiting.as_ref().map(|primitives| EguiFrame {
-                    primitives,
-                    textures_delta: std::mem::take(&mut self.panel_textures),
-                    pixels_per_point: 1.0,
-                }),
+                panel: self.panel.frame(),
                 egui: Some(EguiFrame {
                     primitives: &primitives,
                     textures_delta: full_output.textures_delta,
                     pixels_per_point,
                 }),
-                hologram: self.hologram.view(),
+                hologram: self.hologram.view(&hologram_lines),
             })
         };
         self.shadows
@@ -235,7 +236,7 @@ impl Running {
         self.sections = sections;
         let status = rendered.status;
         if status == FrameStatus::Presented {
-            self.panel_waiting = None;
+            self.panel.presented();
         }
         let cpu_ms = frame_start.elapsed().as_secs_f64() * 1.0e3 - rendered.acquire_ms;
         if status != self.last_status {
@@ -256,7 +257,8 @@ impl Running {
                 self.bench_samples.push(dt_s * 1.0e3, cpu_ms);
                 self.peaks.cpu_ms_max = self.peaks.cpu_ms_max.max(cpu_ms);
                 self.record_stream(dt_s * 1.0e3);
-                self.peaks.ships.add(&self.ships.stats().spent, waited_ms);
+                let spent = self.ships.stats().spent;
+                self.peaks.ships.add(&spent, jobs_running);
                 if dt_s * 1.0e3 > LONG_FRAME_MS {
                     self.peaks.long_frames += 1;
                     self.peaks.long_frame_cpu_ms_sum += cpu_ms;
@@ -360,12 +362,11 @@ impl Running {
     }
 
     /// Lets the game draw its instruments while a ship with screens is near (D90). Without new ones
-    /// their texture stays as it is; what egui changed of its own textures then waits for the next
-    /// time, because it says so only once.
+    /// their texture stays as it is.
     fn draw_panel<G: Game>(&mut self, game: &mut G, args: &EngineArgs) {
         let eye_m = self.view.camera.position.m;
         let now_s = self.started.elapsed().as_secs_f64();
-        if now_s - self.panel_drawn_s < PANEL_EVERY_S
+        if now_s - self.panel_asked_s < PANEL_EVERY_S
             || !self.ships.screens_near(eye_m, PANEL_RANGE_M)
         {
             return;
@@ -380,17 +381,25 @@ impl Running {
             time: Some(now_s),
             ..Default::default()
         };
+        // Also when nothing is drawn: to find that out costs the game time in a frame as well.
+        self.panel_asked_s = now_s;
         let mut drawn = false;
         let panel_ctx = self.panel_ctx.clone();
         let output = panel_ctx.run_pass(input, |ctx| {
             drawn = self.hook(args, |game_ctx| game.panel(game_ctx, ctx));
         });
-        self.panel_textures.append(output.textures_delta);
-        if drawn {
-            self.panel_drawn_s = now_s;
-            let primitives = panel_ctx.tessellate(output.shapes, output.pixels_per_point);
-            self.panel_waiting = Some(primitives);
-        }
+        let picture = drawn.then(|| panel_ctx.tessellate(output.shapes, output.pixels_per_point));
+        self.panel.add(output.textures_delta, picture);
+    }
+
+    /// Before the UI, which names the marks where they show.
+    fn update_hologram(&mut self, dt_s: f64) {
+        let camera = &self.view.camera;
+        let ship = self.view.aboard();
+        let aboard = ship.and_then(|id| Some((id, self.ships.pose(id)?.orientation)));
+        let aspect = camera.projection.aspect;
+        self.hologram
+            .update(camera.orientation(), aboard, aspect, dt_s);
     }
 
     /// Moves the camera of a scripted flight and of the fly mode; the walker's stands already.

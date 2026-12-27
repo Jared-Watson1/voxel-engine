@@ -2,8 +2,6 @@
 //! step the ships, then the walker, then the game; after the last one the poses of the picture,
 //! and last the camera, at the walker's eye in those poses, as far between its own steps.
 
-use std::time::Instant;
-
 use glam::DVec3;
 use vx_core::FixedStep;
 
@@ -70,7 +68,7 @@ pub(crate) fn run_steps(mover: &mut impl Mover, dt_s: f64) {
         if let (Some(ground), true) = (ground, walks(view)) {
             let field = |p: DVec3| ground.distance_m(p);
             let at_ship = view.aboard().is_some() || ships.beside(view.player.feet().m).is_some();
-            let begin = Instant::now();
+            let begin = ships.begin_span();
             view.step_walker(input, STEP_S, ground.gravity_m_s2(), ships, &field);
             // The plain walker is no cost of the ships.
             if at_ship {
