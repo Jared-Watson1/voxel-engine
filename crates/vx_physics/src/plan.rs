@@ -109,6 +109,7 @@ impl Plan {
             let height_m = (at.length() - ground_m).max(0.0);
             let place = Place::new(&now, limits, up, height_m);
             guide.rise(&place, globe);
+            let place = guide.limits(place);
             left = guide.left(&now, globe);
             // Ends early for a ship that gets nowhere, or has too long a way for the steps left.
             let reach_m = limits.top_m_s * FAR_STEP_S * (STEPS - i) as f64;

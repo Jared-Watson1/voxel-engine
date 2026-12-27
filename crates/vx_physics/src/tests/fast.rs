@@ -18,7 +18,7 @@ pub(super) fn freighter() -> ShipDesc {
         spin_damping_n_m_s: 1.0e5,
     };
     for (i, engine) in desc.thrusters.iter_mut().filter(|t| t.main).enumerate() {
-        engine.max_n = 450_000.0;
+        engine.max_n = 1_125_000.0;
         let side = if i % 2 == 0 { -1.0 } else { 1.0 };
         engine.position_m = DVec3::new(4.25 * side, 4.5, if i < 2 { 2.1 } else { 13.1 });
     }
@@ -45,14 +45,14 @@ pub(super) fn freighter() -> ShipDesc {
     desc.tank = Tank {
         capacity_kg: 10_000.0,
         centre_m: DVec3::new(0.0, 1.7, 7.6),
-        burn_kg_n_s: 5.27e-6,
+        burn_kg_n_s: 3.5e-6,
         reserve_thrust: 0.3,
     };
     desc.handling.accel_m_s2 = 6.5;
     desc.handling.lean_rad = 0.6;
     desc.handling.fast = Some(FastFlight {
-        accel_m_s2: 40.0,
-        top_m_s: 6000.0,
+        accel_m_s2: 100.0,
+        top_m_s: 8000.0,
     });
     desc
 }

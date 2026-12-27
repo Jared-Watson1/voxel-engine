@@ -1109,3 +1109,189 @@ fn a_new_course_begins_at_nothing() {
     // In place of the one that still runs.
     begins(&mut ship, to_berth());
 }
+
+/// Times of the game that no flight has: the door shuts, or the ship is let go and pushed off.
+const DOOR_S: f64 = 2.1;
+const PUSH_OFF_S: f64 = 13.0;
+
+/// One line of a path, ten a second.
+#[derive(Debug, Clone, Copy)]
+struct Point {
+    now: Moment,
+    phase: Phase,
+    left_m: f64,
+    wished: DVec3,
+    /// Speed towards the goal and distance to it.
+    towards: f64,
+    to_goal: f64,
+    nose_deg: f64,
+    tilt_deg: f64,
+    off_deg: f64,
+    thrust: f64,
+    air: f64,
+    fuel_kg: f64,
+}
+
+struct Path {
+    name: &'static str,
+    /// With the times of the game.
+    seconds: f64,
+    trip: Trip,
+    needs_kg: f64,
+    points: Vec<Point>,
+    state: ShipState,
+}
+
+/// Flies a course and keeps its path. `VX_FLIGHT_LOG` names a folder for it.
+fn path(ship: &mut Flown, name: &'static str, course: Course, lost_s: f64) -> Path {
+    let needs_kg = needs(ship, course);
+    let goal = match course {
+        Course::Meet { pose, .. } => Some(pose.position_m),
+        Course::Land { at_m, .. } => Some(at_m),
+        Course::Orbit { .. } => None,
+    };
+    let begin = ship.t;
+    let mut points: Vec<Point> = vec![];
+    let trip = fly(ship, course, 1500.0, |s, now| {
+        let state = s.state();
+        let (Some(progress), true) = (state.course, points.len() as f64 * 0.1 <= s.t - begin)
+        else {
+            return;
+        };
+        let at = state.pose.position_m;
+        let up = at.normalize();
+        let bow = state.pose.dir_out(DVec3::NEG_Z);
+        let inside = s.inside();
+        let line = goal.map_or(up, |g| (g - at).normalize_or(up));
+        points.push(Point {
+            now: Moment {
+                t: now.t - begin,
+                ..*now
+            },
+            phase: progress.phase,
+            left_m: progress.left_m,
+            wished: inside.wished_m_s2,
+            towards: state.velocity_m_s.dot(line),
+            to_goal: goal.map_or(340_000.0 - at.length(), |g| g.distance(at)),
+            nose_deg: bow.dot(up).clamp(-1.0, 1.0).asin().to_degrees(),
+            tilt_deg: now.tilt_deg,
+            off_deg: inside.off_rad.length().to_degrees(),
+            thrust: inside.thrust_m_s2,
+            air: inside.air_m_s2,
+            fuel_kg: state.fuel_kg,
+        });
+    });
+    if let Ok(dir) = std::env::var("VX_FLIGHT_LOG") {
+        use std::fmt::Write as _;
+        let mut text = String::from(
+            "t_s,phase,height_m,climb_m_s,level_m_s,accel_m_s2,wished_m_s2,towards_m_s,to_goal_m,\
+             left_m,nose_deg,tilt_deg,off_deg,thrust_m_s2,air_m_s2,fuel_kg\n",
+        );
+        for p in &points {
+            writeln!(
+                text,
+                "{:.1},{:?},{:.1},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.1},{:.2},{:.2},{:.2},{:.1},{:.2},{:.0}",
+                p.now.t,
+                p.phase,
+                p.now.height,
+                p.now.climb,
+                p.now.level,
+                p.now.accel.length(),
+                p.wished.length(),
+                p.towards,
+                p.to_goal,
+                p.left_m,
+                p.nose_deg,
+                p.tilt_deg,
+                p.off_deg,
+                p.thrust,
+                p.air,
+                p.fuel_kg
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::path::Path::new(&dir).join(format!("{}.csv", name.replace(' ', "-")));
+        std::fs::write(file, text).unwrap();
+    }
+    let seconds = trip.seconds + lost_s;
+    println!(
+        "= {name}: {seconds:.1} s with {lost_s} lost, plan {:.1}, {:.0} kg of {:.0}, {:?}",
+        trip.first.left_s + lost_s,
+        trip.burnt_kg,
+        needs_kg / 1.1,
+        ship.state().course_end
+    );
+    let mut last = None;
+    for p in &points {
+        if last != Some(p.phase) {
+            last = Some(p.phase);
+            println!(
+                "=   {:5.1} {:?} h {:.0} climb {:.0} level {:.0} to {:.0}",
+                p.now.t, p.phase, p.now.height, p.now.climb, p.now.level, p.to_goal
+            );
+        }
+    }
+    Path {
+        name,
+        seconds,
+        trip,
+        needs_kg,
+        points,
+        state: ship.state().clone(),
+    }
+}
+
+/// The ship on the ground of a planet with land as high as the shipped one has somewhere else.
+fn at_home(desc: ShipDesc) -> Flown {
+    let mut ship = standing("freighter", desc);
+    let high = Walls::at(&ship.state().pose, f64::INFINITY, 8554.0, false);
+    ship.around = Box::new(high);
+    ship
+}
+
+fn lined_up(out_m: f64) -> Course {
+    let pose = berth();
+    Course::Meet {
+        pose,
+        from_m: pose.dir_out(DVec3::X) * out_m,
+    }
+}
+
+/// To orbit, on to the main ship and home, and the straight way to the main ship.
+fn four_paths(desc: &ShipDesc, out_m: f64) -> Vec<Path> {
+    let (up, ahead) = valley();
+    let down = Course::Land {
+        at_m: up.normalize() * Turning::GLOBE.radius_m,
+        ahead,
+    };
+    std::thread::scope(|scope| {
+        let direct = scope.spawn(|| {
+            let mut ship = at_home(desc.clone());
+            path(&mut ship, "valley to dock", lined_up(out_m), DOOR_S)
+        });
+        let mut ship = at_home(desc.clone());
+        let orbit = Course::Orbit { height_m: 40_000.0 };
+        let mut paths = vec![
+            path(&mut ship, "orbit", orbit, DOOR_S),
+            path(&mut ship, "orbit to dock", lined_up(out_m), 0.0),
+        ];
+        let mut pose = berth();
+        let out = pose.dir_out(DVec3::X);
+        pose.position_m += out * 10.0;
+        ship.physics.place(ship.id, pose, out);
+        ship.physics.load(ship.id, 10_000.0, 0.0);
+        paths.push(path(&mut ship, "dock to valley", down, PUSH_OFF_S));
+        paths.push(direct.join().unwrap());
+        paths
+    })
+}
+
+#[test]
+fn probe() {
+    let out_m = std::env::var("OUT_M").map_or(100.0, |s| s.parse().unwrap());
+    let paths = four_paths(&freighter(), out_m);
+    for p in &paths {
+        println!("== {}: {:.1}", p.name, p.seconds);
+    }
+}

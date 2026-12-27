@@ -932,6 +932,8 @@ pub(crate) struct Inside {
     pub air_m_s2: f64,
     pub thrust_m_s2: f64,
     pub off_rad: DVec3,
+    /// The acceleration that the fast law wishes for.
+    pub wished_m_s2: DVec3,
 }
 
 #[cfg(test)]
@@ -958,6 +960,7 @@ impl Physics {
             air_m_s2: crate::fast::air(&senses).0.length(),
             thrust_m_s2: senses.thrust_n() / senses.weight.mass_kg,
             off_rad: ship.computer.fast().map_or(DVec3::ZERO, |f| f.off_rad()),
+            wished_m_s2: ship.computer.fast().map_or(DVec3::ZERO, |f| f.accel_m_s2),
         })
     }
 }
