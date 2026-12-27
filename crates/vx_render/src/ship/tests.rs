@@ -208,6 +208,7 @@ fn the_layouts_match_the_wgsl() {
                 0,
                 std::mem::offset_of!(ShipShadowUniform, light) as u32,
                 std::mem::offset_of!(ShipShadowUniform, texel_m) as u32,
+                std::mem::offset_of!(ShipShadowUniform, strength) as u32,
                 std::mem::offset_of!(ShipShadowUniform, rooms) as u32,
                 std::mem::offset_of!(ShipShadowUniform, aboard) as u32
             ]

@@ -428,3 +428,49 @@ fn the_light_does_not_depend_on_the_number_of_threads() {
         assert!(bake(&model, &faces, threads) == one, "{threads} threads");
     }
 }
+
+/// A wall across from a small window that glows, as the hangar's by night: each voxel gets the light
+/// that the window's size and place make, and no two side by side differ more than those of a
+/// smooth light do.
+#[test]
+fn a_small_light_far_off_leaves_no_patches() {
+    const SIDE: u32 = 40;
+    const AWAY: u32 = 24;
+    // Two walls that face each other; the window is 3 by 2 voxels in the near one.
+    let grey = solid([128; 3]);
+    let walls = filled(
+        glam::UVec3::new(SIDE, SIDE, AWAY + 2),
+        vec![grey, WHITE_GLOW],
+        |c| match c.z {
+            0 if (18..21).contains(&c.x) && (19..21).contains(&c.y) => 2,
+            z if z == 0 || z == AWAY + 1 => 1,
+            _ => 0,
+        },
+    );
+    let part = Part {
+        voxel_m: 0.5,
+        shell: true,
+        ..back_room_part(walls, DVec3::ZERO)
+    };
+    let scene = Scene::new(&as_hull(&part));
+    let light = HullLight::solve(&scene, 4);
+    let size = scene.cells.size;
+    let mut wall = vec![0.0; (SIDE * SIDE) as usize];
+    for (face, lit) in scene.faces.iter().zip(&light.lit) {
+        let c = face.cell as usize;
+        let [x, y, z] = [c % size[0], c / size[0] % size[1], c / (size[0] * size[1])];
+        if face.face == 5 && z == AWAY as usize + 2 {
+            wall[x - 1 + (y - 1) * SIDE as usize] = lit.bounced[0].x;
+        }
+    }
+    let at = |x: u32, y: u32| wall[(x + y * SIDE) as usize];
+    // 0.6 over 6 voxels, 24 voxels away: 0.6 * 6 / (pi 24^2) = 0.002.
+    let middle = at(19, 19);
+    assert!((0.0018..0.0024).contains(&middle), "{middle}");
+    for (x, y) in (1..SIDE - 1).flat_map(|y| (1..SIDE - 1).map(move |x| (x, y))) {
+        for next in [at(x + 1, y), at(x, y + 1)] {
+            let step = (at(x, y) - next).abs();
+            assert!(step < 0.08 * middle, "{x} {y}: {step} of {middle}");
+        }
+    }
+}

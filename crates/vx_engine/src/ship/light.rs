@@ -3,7 +3,8 @@
 //!
 //! The light is solved on the hull's voxel faces and on the texels of the parts. A texel of the
 //! hull lies on a corner of voxel faces and takes the mean of those around it, so the light runs
-//! on over the edges of merged faces. A shell is lit the same way, as a hull of its own that
+//! on over the edges of merged faces. What glows on the hull is looked at itself, see [`glow`]; the
+//! rays gather what is lit. A shell is lit the same way, as a hull of its own that
 //! neither gives light to the ship's nor takes any from it.
 
 use std::collections::{BTreeMap, HashMap};
@@ -14,8 +15,10 @@ use vx_core::ship_mesh::{ShipLightMap, rgb9e5};
 use super::build::in_blocks;
 use super::mesh::{FACES, Faces, Quad, axes, is_glass, looks_ahead};
 use super::model::{Hull, PaintKind, Part, ShipModel};
+use glow::Glows;
 use scene::{HULL, Hit, HullFace, RAYS, Scene, Sight, normal_of};
 
+mod glow;
 mod scene;
 
 const BOUNCES: usize = 3;
@@ -260,6 +263,23 @@ impl HullLight {
             }
         });
 
+        // Rays spread over the whole view find a small light far off or miss it, and one that finds
+        // it brings much: patches as wide as the smoothing. What glows is looked at itself.
+        let glows = Glows::new((0..faces.len()).filter_map(|i| {
+            let (at, normal, _) = sample(i);
+            (faces[i].glow != [Vec3::ZERO; 2]).then_some((at, faces[i].face, normal, faces[i].glow))
+        }));
+        let mut from_glows = vec![[Vec3::ZERO; 2]; faces.len()];
+        in_blocks(&mut from_glows, 64, threads, |first, block| {
+            for (k, light) in block.iter_mut().enumerate() {
+                let (p, normal, front) = sample(first + k);
+                let room = Some(scene.room[front]);
+                *light = glows.light(p, normal, |to| {
+                    scene.trace(p, to, 1.0, room).hit == Hit::SKY
+                });
+            }
+        });
+
         // Which faces of the plane each face is smoothed with, itself included.
         let smooth = |values: &[Vec3], i: usize| {
             let HullFace { cell, face, .. } = faces[i];
@@ -305,11 +325,13 @@ impl HullLight {
                         sum += glint;
                         if let Some(stuff) = scene.stuff(sight.hit) {
                             sum += (stuff.colour * near + stuff.own(set)) * rest;
-                        } else if let Some(face) = sight.hit.face() {
+                        } else if let Some(face) = sight.hit.face()
+                            && faces[face].glow[set] == Vec3::ZERO
+                        {
                             sum += given[face] * rest;
                         }
                     }
-                    sum / RAYS as f32
+                    sum / RAYS as f32 + from_glows[i][set]
                 });
                 bounced = each(&|i| smooth(&gathered, i));
             }

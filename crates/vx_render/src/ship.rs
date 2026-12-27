@@ -428,10 +428,12 @@ impl ShipPass {
             } else {
                 self.stats.culled += 1;
             }
-            let light = frame.ship_light.filter(|light| {
-                self.casters.len() < MAX_SHIP_SHADOWS
-                    && sight.sees_shadow(centre, mesh.radius_m, light.direction)
-            });
+            let light = frame
+                .ship_light
+                .filter(|_| self.casters.len() < MAX_SHIP_SHADOWS);
+            let light = light
+                .map(|light| (light, sight.shadow(centre, mesh.radius_m, light.direction)))
+                .filter(|(_, strength)| *strength > 0.0);
             if !seen && light.is_none() {
                 continue;
             }
@@ -504,7 +506,7 @@ impl ShipPass {
                     }
                 }
             }
-            if let Some(light) = light {
+            if let Some((light, strength)) = light {
                 let held = &mut self.cast[self.casters.len()];
                 let now = Cast::new(mesh.id, ship, light.direction);
                 let is_new = !held
@@ -517,12 +519,9 @@ impl ShipPass {
                 let towards = held
                     .as_ref()
                     .map_or(light.direction, |held| held.light(ship));
-                shadows.push(shadow::ship_shadow(
-                    towards,
-                    ship.rotation,
-                    centre,
-                    mesh.radius_m,
-                ));
+                let (view_proj, texel_m) =
+                    shadow::ship_shadow(towards, ship.rotation, centre, mesh.radius_m);
+                shadows.push((view_proj, texel_m, strength));
                 self.casters.push(Casters { draws, is_new });
             }
         }
@@ -551,9 +550,10 @@ impl ShipPass {
         }
         queue.write_buffer(&self.parts, 0, bytemuck::cast_slice(&parts));
 
-        for (i, (view_proj, texel_m)) in shadows.iter().enumerate() {
+        for (i, (view_proj, texel_m, strength)) in shadows.iter().enumerate() {
             uniform.view_proj[i] = view_proj.to_cols_array_2d();
             uniform.texel_m[i] = *texel_m;
+            uniform.strength[i] = *strength;
             queue.write_buffer(
                 &self.shadow_views,
                 i as u64 * SHADOW_VIEW_STRIDE,
