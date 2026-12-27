@@ -20,8 +20,13 @@ const WHITE: [f32; 3] = [1.0, 1.0, 1.0];
 const AMBER: [f32; 3] = [1.0, 0.68, 0.2];
 const GREEN: [f32; 3] = [0.45, 1.0, 0.45];
 const CYAN: [f32; 3] = [0.3, 0.95, 1.0];
-const WAY: [f32; 3] = [1.0, 0.9, 0.5];
+/// Of no ground, sea or mark: a pale yellow was lost on the grassland.
+const WAY: [f32; 3] = [1.0, 0.25, 0.75];
 const ORBIT: [f32; 3] = [0.45, 0.62, 0.7];
+
+/// Half the width of the ring round a goal. The band takes a third of it, and the mark of the main
+/// ship fits inside.
+const RING: f32 = 0.125;
 
 const FONT_PT: f32 = 14.0;
 const PAD_PT: Vec2 = vec2(7.0, 3.0);
@@ -126,7 +131,7 @@ impl Places {
         let hauler = (self.hauler).filter(|h| h.at_m.distance(you) > ONE_PLACE_M);
         let goal_m = self.way_m.last().copied();
         if let Some(goal_m) = goal_m {
-            add("", ground(goal_m), WAY, 0.09, MarkShape::Ring);
+            add("", ground(goal_m), WAY, RING, MarkShape::Ring);
         }
         if let Some(valley_m) = self.valley_m {
             let is_apart = |at_m: DVec3| at_m.distance(valley_m) > ONE_PLACE_M;
@@ -475,8 +480,8 @@ mod tests {
             assert!(ends[0].distance(shown("YOU")) < 1.0, "{done}");
             assert!(ends[1].distance(shown("")) < 1.0, "{done}");
             assert!(ends[1].distance(shown("MAIN SHIP")) < 1.0, "{done}");
-            // The ring stands clear round the mark of the ship.
-            assert!(mark("").mark.size > mark("MAIN SHIP").mark.size);
+            // The mark of the ship fits into the ring, whose band `hologram.wgsl` draws 0.34 wide.
+            assert!(mark("").mark.size * (1.0 - 0.34) > mark("MAIN SHIP").mark.size);
             let seen = line.iter().filter(|p| !drawn(&contents, **p).1).count();
             assert_eq!(seen, line.len(), "{done}");
 
