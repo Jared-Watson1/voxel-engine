@@ -173,16 +173,18 @@ mod tests {
         );
     }
 
-    /// The clock says something new each time, also when it is kept open.
+    /// A clock that is kept open says at any time what a new one says. A quiet machine may make
+    /// the thread wait for nothing, so that it goes on is not asked for.
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_clock_of_the_waits_goes_on() {
+    fn a_clock_kept_open_tells_the_waits_of_now() {
+        let anew = || WaitClock::open().unwrap().waited_ms().unwrap();
         let clock = WaitClock::open().unwrap();
-        let before = clock.waited_ms().unwrap();
-        // Each sleep ends in a short wait for a processor.
         for _ in 0..50 {
+            let before = anew();
+            let kept = clock.waited_ms().unwrap();
+            assert!((before..=anew()).contains(&kept));
             std::thread::sleep(std::time::Duration::from_micros(100));
         }
-        assert!(clock.waited_ms().unwrap() > before);
     }
 }
