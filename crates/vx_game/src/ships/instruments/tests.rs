@@ -274,6 +274,34 @@ fn thrust_is_that_of_the_main_engines() {
     assert_eq!(mean_thrust(&model.physics.thrusters, &s), 1.0);
 }
 
+/// Full by hand is all that the keys may use, and full on a course all there is.
+#[test]
+fn the_thrust_bar_is_full_at_what_the_ship_may_use() {
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+    let model = vx_engine::ship::load(&crate::ships::hauler_path(&assets)).unwrap();
+    let share = model.physics.handling.by_hand.thrust_share;
+    assert!(share < 1.0);
+    let mut s = state();
+    let at = |thrust| ThrusterState {
+        thrust,
+        ..ThrusterState::default()
+    };
+    s.thrusters = vec![at(share); model.physics.thrusters.len()];
+    assert!((thrust_shown(&model.physics, &s) - 1.0).abs() < 1e-9);
+    // Taken back from a course the engines come down from more.
+    s.thrusters.fill(at(1.0));
+    assert_eq!(thrust_shown(&model.physics, &s), 1.0);
+    s.course = Some(Progress {
+        course: Course::Orbit { height_m: 40_000.0 },
+        phase: Phase::Go,
+        left_s: 1.0,
+        left_m: 1.0,
+        done: 0.0,
+    });
+    s.thrusters.fill(at(share));
+    assert!((thrust_shown(&model.physics, &s) - share).abs() < 1e-9);
+}
+
 #[test]
 fn the_green_screen_tells_the_course() {
     let on_course = |left| Aux {

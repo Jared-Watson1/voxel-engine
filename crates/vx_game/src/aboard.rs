@@ -19,7 +19,9 @@ use crate::courses::{self, Destination, Places, Press};
 use crate::map::Places as MapPlaces;
 use crate::mothership::{MainShip, NOT_YET};
 use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused, with_map};
-use crate::ships::instruments::{self, Aux, Chart, HeatEase, Held, Readings, mean_thrust};
+use crate::ships::instruments::{
+    self, Aux, Chart, HeatEase, Held, Readings, mean_thrust, thrust_shown,
+};
 use crate::ships::{drive, hauler_path, path, spot};
 
 /// How far from the start the hauler may stand.
@@ -586,7 +588,7 @@ impl Hauler {
             turret_out: self.pilot.turret(),
             door_open: ctx.ships.door(id, 0) > 0.0,
             heat: self.heat.value,
-            thrust,
+            thrust: thrust_shown(&model.physics, state),
             orbit: round.and_then(|r| r.orbit),
             lowest_point_m: round.map(|r| r.lowest_m),
             course: self.course_shown.reading(running, dt_s),
