@@ -224,8 +224,16 @@ impl Computer {
         self.flight.as_ref().is_some_and(|f| f.too_steep)
     }
 
+    /// A course begins, or takes the place of another.
+    pub fn begin_course(&mut self) {
+        if let Some(fast) = &mut self.fast {
+            fast.begin();
+        }
+    }
+
     /// Goes on at the speed there is for a pilot who takes the ship from a course.
     pub fn take_back(&mut self) {
+        self.begin_course();
         if let Some(flight) = &mut self.flight {
             flight.cruise_m_s = flight.pace.speed.y;
         }

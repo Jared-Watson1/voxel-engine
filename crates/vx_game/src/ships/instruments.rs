@@ -10,7 +10,7 @@ mod tests;
 
 use egui::{Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, Stroke, vec2};
 use glam::DVec3;
-use vx_engine::ship::physics::{Controls, FlightMode, Progress, ShipState, Thruster};
+use vx_engine::ship::physics::{Controls, FlightMode, Progress, ShipDesc, ShipState, Thruster};
 
 use super::cockpit_shell::SCREENS;
 pub use chart::Chart;
@@ -157,6 +157,17 @@ pub fn mean_thrust(thrusters: &[Thruster], state: &ShipState) -> f64 {
     let mains = thrusters.iter().zip(&state.thrusters).filter(|t| t.0.main);
     let (sum, count) = mains.fold((0.0, 0), |(sum, n), t| (sum + t.1.thrust, n + 1));
     sum / f64::from(count.max(1))
+}
+
+/// The same for the thrust bar: of all there is on a course, and by hand of the part of it that the
+/// keys may use (D102).
+pub fn thrust_shown(desc: &ShipDesc, state: &ShipState) -> f64 {
+    let may = if state.course.is_some() {
+        1.0
+    } else {
+        desc.handling.by_hand.thrust_share
+    };
+    (mean_thrust(&desc.thrusters, state) / may.max(1.0e-6)).min(1.0)
 }
 
 /// Everything the sheet shows, rounded the way it is read: numbers change in whole steps so the

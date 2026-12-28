@@ -1140,3 +1140,77 @@ fn a_ship_let_go_beside_the_main_ship_stands() {
         }
     }
 }
+
+/// What an orbit that boost leaves, or a turn in one, does: the pushes against the flight, the times
+/// that the push along it changed its side, and the range of the speed over the last 20 s.
+fn leaves_orbit(ship: &mut Flown, seconds: f64, keys: Controls) -> (f64, u32, [f64; 2], Moment) {
+    let from_s = ship.t;
+    let (mut back, mut turns, mut side) = (0.0_f64, 0, 0.0_f64);
+    let mut last = [f64::INFINITY, 0.0_f64];
+    let now = ship.until(seconds, keys, |s, now| {
+        let up = s.state().pose.position_m.normalize();
+        let level = s.state().velocity_m_s.reject_from_normalized(up);
+        let along = now.accel.dot(level.normalize());
+        back = back.max(-along);
+        if along.abs() > 2.0 {
+            turns += u32::from(side * along < 0.0);
+            side = along;
+        }
+        if now.t > from_s + seconds - 20.0 {
+            last = [last[0].min(now.speed), last[1].max(now.speed)];
+        }
+        false
+    });
+    println!(
+        "@ {}: back by {back:.2} m/s2, {turns} turns of the push, {last:.0?} m/s, climb {:.1}, \
+         {:.0} m up, star {:.0} of {:.0}",
+        ship.name, now.climb, now.height, now.star, now.round
+    );
+    (back, turns, last, now)
+}
+
+/// Boost ends at the speed at which the engines still hold the height, and stays there.
+#[test]
+fn boost_out_of_an_orbit_settles() {
+    let mut ship = in_orbit("freighter", freighter(), valley());
+    let start_m = ship.state().height_m;
+    let keys = Controls {
+        ahead: 1.0,
+        boost: true,
+        ..Controls::default()
+    };
+    let (_, turns, last, now) = leaves_orbit(&mut ship, 120.0, keys);
+    assert_eq!(turns, 0);
+    assert!(last[1] - last[0] < 5.0 && now.climb.abs() < 1.0, "{last:?}");
+    assert!((now.height - start_m).abs() < 200.0);
+    // The keys let go: one braking down to the orbit there (D94).
+    let (_, turns, _, now) = leaves_orbit(&mut ship, 60.0, Controls::default());
+    assert!(turns == 0 && (now.star - now.round).abs() < 5.0);
+}
+
+/// Against the spin an orbit is far faster over the ground, and no less an orbit.
+#[test]
+fn a_turn_in_an_orbit_against_the_spin_brakes_nothing() {
+    let mut desc = freighter();
+    desc.handling.fast.as_mut().unwrap().accel_m_s2 = 10.0;
+    let up = DVec3::X;
+    let west = up.cross(Turning::GLOBE.spin_rad_s).normalize();
+    for keys in [
+        Controls {
+            turn: 1.0,
+            ..Controls::default()
+        },
+        Controls {
+            ahead: 1.0,
+            boost: true,
+            ..Controls::default()
+        },
+    ] {
+        let mut ship = in_orbit("ten west", desc.clone(), (up, west));
+        let begin = ship.step(Controls::default());
+        let (back, _, _, now) = leaves_orbit(&mut ship, 30.0, keys);
+        println!("@ level {:.0} then {:.0}", begin.level, now.level);
+        // The turn takes a little trim of the orbit.
+        assert!(back < 3.0 && now.level > begin.level - 5.0);
+    }
+}
