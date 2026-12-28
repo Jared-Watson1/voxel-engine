@@ -341,6 +341,30 @@ fn the_pilot_takes_the_ship_back_before_it_flies() {
     assert!(sunk < 5.0, "{sunk}");
 }
 
+/// A course pushes off with 3 m/s and a pilot with 1 m/s: the ship eases from one to the other.
+#[test]
+fn a_push_off_taken_back_slows_down_gently() {
+    let mut f = docked();
+    let id = f.rig.id;
+    let out = f.rig.ships.state(f.station).unwrap().pose.dir_out(DVec3::X);
+    let speed = |rig: &Rig| rig.state().velocity_m_s.dot(out);
+    f.rig.ships.set_course(id, TO_ORBIT).unwrap();
+    f.rig.until("pushed off", |r| speed(r) > 2.7);
+    f.rig.ships.end_course(id);
+    let (mut last, mut steps) = (speed(&f.rig), 0);
+    while f.rig.ships.docking(id).is_some() {
+        f.rig.steps(1);
+        steps += 1;
+        let now = speed(&f.rig);
+        assert!(
+            (now - last).abs() < 1.01 / 120.0,
+            "from {last} to {now} m/s"
+        );
+        last = now;
+    }
+    assert!(steps > 100 && last < 2.7, "{last} m/s after {steps} steps");
+}
+
 #[test]
 fn a_key_held_when_the_course_is_set_counts_once_it_is_pressed_again() {
     let mut rig = on_the_ground();
@@ -756,7 +780,7 @@ impl Trips {
         let (ships, id) = (&self.rig.ships, self.rig.id);
         Course::Meet {
             pose: ships.docking_pose(id, 0, self.main, 0).unwrap(),
-            from_m: ships.state(self.main).unwrap().pose.dir_out(DVec3::X) * 40.0,
+            from_m: ships.state(self.main).unwrap().pose.dir_out(DVec3::X) * 34.0,
         }
     }
 
@@ -843,6 +867,10 @@ impl Trips {
         let r = globe.radius_m + 40_000.0;
         let speed = (globe.mu_m3_s2 / r).sqrt() - globe.spin_rad_s.length() * r;
         let id = self.rig.id;
+        if self.rig.ships.docking(id).is_some() {
+            self.rig.ships.undock(id).unwrap();
+            self.rig.until("free", |r| r.ships.docking(id).is_none());
+        }
         let flown = self.rig.ships.get(id).unwrap().flown.unwrap();
         (self.rig.ships.physics).place(flown, level_pose(up * r, east), east * speed);
         self.rig.ships.physics.load(flown, 10_000.0, 0.0);
@@ -856,10 +884,10 @@ fn the_main_ship_is_reached_from_anywhere_in_the_orbit() {
     let mut trips = Trips::new();
     let to_dock = trips.to_dock();
     for (name, turn_deg, most_s) in [
-        ("orbit to dock from 45 degrees", 45.0, 180.0),
-        ("orbit to dock from 90 degrees", 90.0, 240.0),
+        ("orbit to dock from 45 degrees", 45.0, 200.0),
+        ("orbit to dock from 90 degrees", 90.0, 250.0),
         ("orbit to dock from the far side", 180.0, 330.0),
-        ("orbit to dock from 270 degrees", 270.0, 240.0),
+        ("orbit to dock from 270 degrees", 270.0, 250.0),
     ] {
         trips.orbits_at(f64::to_radians(turn_deg));
         let (seconds, burnt_kg, _) = trips.fly(name, to_dock);

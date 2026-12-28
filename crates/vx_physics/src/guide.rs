@@ -16,7 +16,7 @@ use crate::plan::Plan;
 use crate::{Controls, Course, CourseEnd, FlightMode, Globe, Phase, Progress, ShipState};
 
 /// Height over the ground up to which a ship lifts off straight, by the calm law of the pilot.
-const LIFT_M: f64 = 200.0;
+const LIFT_M: f64 = 120.0;
 /// Room over the highest ground that a ship on its way keeps. The calm law has to stay out of it.
 const ROOM_M: f64 = 1500.0;
 /// Below this height over the planet's radius, where the air allows little speed, a way that leads up
@@ -95,11 +95,15 @@ const CLOSING_M_S: f64 = 6.0;
 const LAST_M_S: f64 = 0.1;
 const CLOSING_M_S2: f64 = 0.5;
 const CLOSING_PER_S: f64 = 0.5;
+/// Metres before the pose, the speed there, and what slows the ship down to it.
+const SOFTLY: [f64; 2] = [0.5, 0.18];
+const ARRIVES_M_S2: f64 = 0.4;
 /// Share of the last stretch that is left for the way in with the hull as it has to lie. The ship
 /// turns on the way there, and waits there until it lies so.
-const TURNS_UNTIL: f64 = 0.3;
+const TURNS_UNTIL: f64 = 0.35;
 /// How far a ship may be off its line and its attitude to begin.
 const LINED_UP_M: f64 = 1.0;
+const FUNNEL: f64 = 3.0;
 const LINED_UP_RAD: f64 = 0.09;
 /// Within these the ship is there.
 const THERE_M: f64 = 0.15;
@@ -217,6 +221,17 @@ pub(crate) struct Guide {
     nearest_left: f64,
     no_nearer_s: f64,
     gives_up_s: f64,
+}
+
+/// Speed towards a pose on the last stretch: slow enough on the last half metre that a dock takes
+/// the ship at once and softly.
+fn arrives(left_m: f64) -> f64 {
+    let [last_m, last_m_s] = SOFTLY;
+    if left_m <= last_m {
+        left_m.max(0.0) * last_m_s / last_m
+    } else {
+        (last_m_s * last_m_s + 2.0 * ARRIVES_M_S2 * (left_m - last_m)).sqrt()
+    }
 }
 
 /// Greatest speed from which a ship stops within `left_m` with an acceleration, the last of the
@@ -954,18 +969,20 @@ impl Guide {
         }
         let gain = 1.0;
         let pace = velocity.dot(line);
-        let waits_m = if aside.length() < 3.0 * LINED_UP_M {
+        // In a funnel: the nearer, the less it may still be off its line.
+        let waits_m = if off_rad < LINED_UP_RAD {
+            (FUNNEL * aside.length()).min(TURNS_UNTIL * long)
+        } else if aside.length() < 3.0 * LINED_UP_M {
             TURNS_UNTIL * long
         } else {
             long
         };
         let begun = left < TURNS_UNTIL * long - 2.0 * LINED_UP_M;
-        let lined_up = off_rad < LINED_UP_RAD && aside.length() < LINED_UP_M;
+        let lined_up = off_rad < LINED_UP_RAD && waits_m < LINED_UP_M;
         let closing = if lined_up || begun {
             let soon = left - pace.max(0.0) / gain;
             let least = if left > 0.5 * THERE_M { LAST_M_S } else { 0.0 };
-            (stops(soon, CLOSING_M_S2, CLOSING_PER_S).max(least)).min(CLOSING_M_S)
-                + CLOSING_PER_S * left.min(0.0)
+            (arrives(soon).max(least)).min(CLOSING_M_S) + CLOSING_PER_S * left.min(0.0)
         } else {
             // Back with half of it: the same jets take the ship to the line.
             let (on_m, back_m) = ((left - waits_m).max(0.0), (waits_m - left).max(0.0));

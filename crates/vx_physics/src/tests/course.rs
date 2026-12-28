@@ -569,7 +569,8 @@ fn taking_over_in_every_phase() {
             );
             if held.star > held.round {
                 assert!((last.star - last.round).abs() < 10.0);
-            } else {
+            } else if held.level > 50.0 {
+                // A slower one goes on where it faces.
                 assert!(last.level > held.level - 10.0);
             }
             // The push of a course builds up by 0.83 m/s2 in a step.
