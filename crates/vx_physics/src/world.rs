@@ -1001,6 +1001,7 @@ pub(crate) struct Inside {
     /// Speed along the flight, acceleration down, and the greatest sink.
     pub limits: crate::fast::Limits,
     pub sink_m_s: f64,
+    pub nose_rad: f64,
     /// Push of the air and the greatest thrust, per kilogram.
     pub air_m_s2: f64,
     pub thrust_m_s2: f64,
@@ -1035,6 +1036,7 @@ impl Physics {
             air_m_s2: crate::fast::air(&senses).0.length(),
             thrust_m_s2: senses.thrust_n() / senses.weight.mass_kg,
             off_rad: ship.computer.fast().map_or(DVec3::ZERO, |f| f.off_rad()),
+            nose_rad: ship.computer.fast().map_or(0.0, |f| f.nose_rad()),
             wished_m_s2: ship.computer.fast().map_or(DVec3::ZERO, |f| f.accel_m_s2),
         })
     }

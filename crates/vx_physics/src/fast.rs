@@ -723,6 +723,12 @@ impl Fast {
         (FlightMode::Fast, Some(wish))
     }
 
+    /// How far down a course holds the nose, zero by hand.
+    #[cfg(test)]
+    pub fn nose_rad(&self) -> f64 {
+        self.nose_rad
+    }
+
     /// Holds no speed over the ground any more.
     pub fn stop(&mut self) {
         self.held_m_s = 0.0;

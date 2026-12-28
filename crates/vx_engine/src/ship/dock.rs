@@ -61,7 +61,7 @@ pub enum Docking {
     Docked,
     /// Held while both doors shut, after [`Ships::undock`].
     Closing,
-    /// Pushed off, up to 10 m out.
+    /// Pushed off, up to 10 m out, on a course 15 m.
     Leaving,
 }
 
@@ -279,8 +279,8 @@ impl Ships {
 
     /// Lets a docked ship go: both doors shut, then it is pushed off at 1 m/s along the other
     /// ship's dock and given back to its controls 10 m out, when [`Ships::docking`] is `None`
-    /// again (on a course at 3 m/s and 15 m out). A ship that is still being drawn in leaves as soon as it is there; one that is not at
-    /// a dock stays as it is.
+    /// again (on a course at 3 m/s and 15 m out). A ship that is still being drawn in leaves as soon
+    /// as it is there; one that is not at a dock stays as it is.
     ///
     /// Refused while somebody stands in the hatch or the collar. Whoever steps in there before the
     /// doors are shut calls it off: the doors open again and the ship is

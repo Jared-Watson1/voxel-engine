@@ -1475,6 +1475,22 @@ fn the_strength_of_a_course_goes_with_it() {
     }
 }
 
+/// The nose that a course holds down for the view goes with the course, also where the ship is in
+/// its orbit already and only coasts on from there.
+#[test]
+fn a_ship_taken_back_in_its_orbit_keeps_nothing_of_the_course() {
+    let mut ship = standing("freighter", freighter());
+    let orbit = Course::Orbit { height_m: 40_000.0 };
+    ship.physics.set_course(ship.id, orbit, &Turning).unwrap();
+    ship.until(200.0, Controls::default(), |s, now| {
+        (now.star - now.round).abs() < 1.5 && now.climb.abs() < 1.5 && s.inside().nose_rad > 0.0
+    });
+    assert!(ship.state().course.is_some() && ship.inside().nose_rad > 0.0);
+    ship.physics.end_course(ship.id);
+    ship.step(Controls::default());
+    assert_eq!(ship.inside().nose_rad, 0.0);
+}
+
 /// A course set in a fall ends the fall first, whatever the ground and however the ship lies.
 #[test]
 fn a_course_set_in_a_fall_stays_off_the_ground() {
