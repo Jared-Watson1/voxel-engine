@@ -332,6 +332,7 @@ pub fn boxy() -> ShipDesc {
             lean_rad: 0.4,
             hard_landing_m_s: 3.0,
             fast: None,
+            by_hand: Default::default(),
         },
     }
 }

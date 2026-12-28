@@ -87,6 +87,7 @@ pub fn hauler() -> ShipDesc {
             lean_rad: 0.5,
             hard_landing_m_s: 4.0,
             fast: None,
+            by_hand: Default::default(),
         },
     }
 }
@@ -151,6 +152,7 @@ pub fn little_box() -> ShipDesc {
         lean_rad: 0.45,
         hard_landing_m_s: 4.0,
         fast: None,
+        by_hand: Default::default(),
     };
     desc
 }

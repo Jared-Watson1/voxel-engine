@@ -341,6 +341,30 @@ fn the_pilot_takes_the_ship_back_before_it_flies() {
     assert!(sunk < 5.0, "{sunk}");
 }
 
+/// A course pushes off with 3 m/s and a pilot with 1 m/s: the ship eases from one to the other.
+#[test]
+fn a_push_off_taken_back_slows_down_gently() {
+    let mut f = docked();
+    let id = f.rig.id;
+    let out = f.rig.ships.state(f.station).unwrap().pose.dir_out(DVec3::X);
+    let speed = |rig: &Rig| rig.state().velocity_m_s.dot(out);
+    f.rig.ships.set_course(id, TO_ORBIT).unwrap();
+    f.rig.until("pushed off", |r| speed(r) > 2.7);
+    f.rig.ships.end_course(id);
+    let (mut last, mut steps) = (speed(&f.rig), 0);
+    while f.rig.ships.docking(id).is_some() {
+        f.rig.steps(1);
+        steps += 1;
+        let now = speed(&f.rig);
+        assert!(
+            (now - last).abs() < 1.01 / 120.0,
+            "from {last} to {now} m/s"
+        );
+        last = now;
+    }
+    assert!(steps > 100 && last < 2.7, "{last} m/s after {steps} steps");
+}
+
 #[test]
 fn a_key_held_when_the_course_is_set_counts_once_it_is_pressed_again() {
     let mut rig = on_the_ground();
@@ -691,6 +715,8 @@ const TIMES_S: [(&str, f64); 4] = [
     ("dock to valley", 300.0),
     ("valley to dock", 240.0),
 ];
+/// Of those times is left over at least, for what the game has that this planet has not.
+const SPARE_S: f64 = 8.0;
 /// What a ship on its way out keeps between its hull and that of the main ship.
 const CLEAR_OF_DOCK_M: f64 = 8.0;
 
@@ -726,9 +752,13 @@ fn gap_m(a: &[ShipBox], a_at: &Pose, b: &[ShipBox], b_at: &Pose) -> f64 {
 
 impl Trips {
     fn new() -> Self {
-        let mut rig = Rig::over(wide_scene(), || asset("hauler"), 4.0);
+        // At the latitude of the valley.
+        let scene = wide_scene();
+        let globe = scene.terrain().globe();
+        let axis = globe.spin_rad_s.normalize();
+        let valley = axis.any_orthonormal_vector() * 0.8276 + axis * 0.5613;
+        let mut rig = Rig::above(scene, || asset("hauler"), valley.normalize(), 4.0);
         rig.until("asleep", |r| r.state().asleep);
-        let globe = rig.scene.as_ref().unwrap().terrain().globe();
         let spin = globe.spin_rad_s;
         let still_m = (globe.mu_m3_s2 / spin.length_squared()).cbrt();
         let (axis, home) = (spin.normalize(), rig.state().pose.position_m);
@@ -760,11 +790,15 @@ impl Trips {
         use std::fmt::Write as _;
         let id = self.rig.id;
         self.rig.ships.set_door(id, 0, true);
-        self.rig.steps(250);
+        // Who arrived looks round first, and in an orbit goes on by some degrees.
+        self.rig.steps(600);
         let was_docked = self.rig.ships.docking(id).is_some();
         let before_kg = self.rig.state().fuel_kg;
         self.rig.ships.set_course(id, course).unwrap();
-        let mut log = String::from("time_s,height_m,climb_m_s,along_ground_m_s,accel_m_s2,phase\n");
+        let mut log = String::from(
+            "time_s,height_m,climb_m_s,along_ground_m_s,accel_m_s2,phase,nose_over_horizon_deg,\
+             turn_deg_s\n",
+        );
         let (mut room_m, mut before) = (f64::INFINITY, self.rig.state().velocity_m_s);
         let mut steps = 0;
         while let Some(now) = self.rig.ships.course(id) {
@@ -784,6 +818,11 @@ impl Trips {
             if steps % 12 == 0 {
                 let up = state.pose.position_m.normalize();
                 let climb = state.velocity_m_s.dot(up);
+                // The horizon lies below the level by the angle that the planet falls away.
+                let r = state.pose.position_m.length();
+                let radius_m = r - state.height_m.max(0.0);
+                let dip = (radius_m / r).min(1.0).acos();
+                let nose = state.pose.dir_out(DVec3::NEG_Z).dot(up).asin();
                 let phase = match now {
                     CourseState::Flying(progress) => format!("{:?}", progress.phase),
                     CourseState::Undocking => "Undocking".into(),
@@ -791,11 +830,13 @@ impl Trips {
                 };
                 writeln!(
                     log,
-                    "{:.1},{:.1},{climb:.2},{:.2},{:.2},{phase}",
+                    "{:.1},{:.1},{climb:.2},{:.2},{:.2},{phase},{:.1},{:.2}",
                     f64::from(steps) * STEP_S,
                     state.height_m,
                     (state.velocity_m_s - up * climb).length(),
                     (state.velocity_m_s - before).length() / (12.0 * STEP_S),
+                    (nose + dip).to_degrees(),
+                    state.spin_rad_s.length().to_degrees(),
                 )
                 .unwrap();
                 before = state.velocity_m_s;
@@ -812,6 +853,45 @@ impl Trips {
         let burnt_kg = before_kg - self.rig.state().fuel_kg;
         println!("{name}: {seconds:.1} s, {burnt_kg:.0} kg, {room_m:.1} m from the main ship");
         (seconds, burnt_kg, room_m)
+    }
+}
+
+impl Trips {
+    /// Puts the ship into its orbit, `turn_rad` from under the main ship towards the east.
+    fn orbits_at(&mut self, turn_rad: f64) {
+        let globe = self.rig.scene.as_ref().unwrap().terrain().globe();
+        let main = self.rig.ships.state(self.main).unwrap().pose.position_m;
+        let axis = globe.spin_rad_s.normalize();
+        let up = DQuat::from_axis_angle(axis, turn_rad) * main.normalize();
+        let east = axis.cross(up);
+        let r = globe.radius_m + 40_000.0;
+        let speed = (globe.mu_m3_s2 / r).sqrt() - globe.spin_rad_s.length() * r;
+        let id = self.rig.id;
+        if self.rig.ships.docking(id).is_some() {
+            self.rig.ships.undock(id).unwrap();
+            self.rig.until("free", |r| r.ships.docking(id).is_none());
+        }
+        let flown = self.rig.ships.get(id).unwrap().flown.unwrap();
+        (self.rig.ships.physics).place(flown, level_pose(up * r, east), east * speed);
+        self.rig.ships.physics.load(flown, 10_000.0, 0.0);
+    }
+}
+
+/// From elsewhere in the orbit the way to the main ship is longer, up to that from behind the
+/// planet, with the same fuel to spare.
+#[test]
+fn the_main_ship_is_reached_from_anywhere_in_the_orbit() {
+    let mut trips = Trips::new();
+    let to_dock = trips.to_dock();
+    for (name, turn_deg, most_s) in [
+        ("orbit to dock from 45 degrees", 45.0, 200.0),
+        ("orbit to dock from 90 degrees", 90.0, 250.0),
+        ("orbit to dock from the far side", 180.0, 350.0),
+        ("orbit to dock from 270 degrees", 270.0, 250.0),
+    ] {
+        trips.orbits_at(f64::to_radians(turn_deg));
+        let (seconds, burnt_kg, _) = trips.fly(name, to_dock);
+        assert!(seconds < most_s && burnt_kg < 3500.0, "{name}: {seconds}");
     }
 }
 
@@ -840,7 +920,7 @@ fn the_courses_keep_their_times() {
             // 5 t of the 10 for the whole trip.
             assert!(burnt_kg < 5000.0, "{burnt_kg}");
         }
-        if seconds > most_s {
+        if seconds > most_s - SPARE_S {
             late.push((name, seconds));
         }
     }

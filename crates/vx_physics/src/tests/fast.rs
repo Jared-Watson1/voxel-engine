@@ -3,7 +3,7 @@
 use super::pilot::{hauler, little_box};
 use super::*;
 use crate::world::Inside;
-use crate::{Controls, FastFlight, FlightMode};
+use crate::{ByHand, Controls, FastFlight, FlightMode};
 use rapier3d_f64::na::RealField;
 
 /// The hauler of the game with the thrust and burn of D102 and the reserve of D97.
@@ -54,6 +54,11 @@ pub(super) fn freighter() -> ShipDesc {
         accel_m_s2: 100.0,
         top_m_s: 8000.0,
     });
+    desc.handling.by_hand = ByHand {
+        thrust_share: 0.4,
+        accel_m_s2: 40.0,
+        top_m_s: 6000.0,
+    };
     desc
 }
 
@@ -685,16 +690,16 @@ fn only_boost_goes_past_the_orbit() {
 /// The planet with a range across the way: up by `rise` metres per metre from `from_m` on, flat on
 /// top for 4 km, and down again.
 pub(super) struct Range {
-    start: DVec3,
-    ahead: DVec3,
-    from_m: f64,
-    rise: f64,
+    pub start: DVec3,
+    pub ahead: DVec3,
+    pub from_m: f64,
+    pub rise: f64,
 }
 
 impl Range {
-    const HIGH_M: f64 = 3000.0;
+    pub const HIGH_M: f64 = 3000.0;
 
-    fn height_m(&self, p_m: DVec3) -> f64 {
+    pub fn height_m(&self, p_m: DVec3) -> f64 {
         let up = p_m.normalize();
         let along = RealField::atan2(up.dot(self.ahead), up.dot(self.start));
         let past_m = along * Turning::GLOBE.radius_m - self.from_m;

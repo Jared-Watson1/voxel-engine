@@ -816,6 +816,7 @@ fn still(hull: &Hull, pieces: &[Piece], parts: &[Part]) -> ShipDesc {
             lean_rad: 1.0,
             hard_landing_m_s: 1.0,
             fast: None,
+            by_hand: Default::default(),
         },
     }
 }

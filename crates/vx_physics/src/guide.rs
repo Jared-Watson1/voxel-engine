@@ -8,13 +8,15 @@ use rapier3d_f64::na::RealField;
 
 use crate::agility::Agility;
 use crate::computer::{Flight, axis};
-use crate::fast::{Fast, LAG_S, NEAR_ORBIT_M_S, NO_DIVE_BELOW_M, Place, air, view_pitch_rad};
+use crate::fast::{
+    FALLS_M_S, Fast, LAG_S, NEAR_ORBIT_M_S, NO_DIVE_BELOW_M, Place, air, view_pitch_rad,
+};
 use crate::lookout::{Senses, View, level};
 use crate::plan::Plan;
-use crate::{Controls, Course, CourseEnd, FlightMode, Globe, Phase, Progress};
+use crate::{Controls, Course, CourseEnd, FlightMode, Globe, Phase, Progress, ShipState};
 
-/// Height over the ground up to which a ship lifts off straight.
-const LIFT_M: f64 = 300.0;
+/// Height over the ground up to which a ship lifts off straight, by the calm law of the pilot.
+const LIFT_M: f64 = 120.0;
 /// Room over the highest ground that a ship on its way keeps. The calm law has to stay out of it.
 const ROOM_M: f64 = 1500.0;
 /// Below this height over the planet's radius, where the air allows little speed, a way that leads up
@@ -29,11 +31,15 @@ const HIGHER_M: f64 = 30_000.0;
 /// left, up to the second, so that the ship comes down ever steeper.
 const STEEPER: f64 = 0.5;
 const STEEPER_FROM_M: f64 = 60_000.0;
+/// From these shares of the sink allowed on a ship gains no more of it, over the gate and under it.
+const SINKS_ON: [f64; 2] = [0.3, 0.35];
+/// Level acceleration that a ship coming down has at least to get over its place in time.
+const COMES_OVER_M_S2: f64 = 1.5;
 /// A ship this near the line over its landing place, and this slow along the ground, comes
 /// straight down from this height over the gate on.
-const OVER_PLACE_M: f64 = 40.0;
+const OVER_PLACE_M: f64 = 300.0;
 const OVER_PLACE_M_S: f64 = 20.0;
-const COLUMN_M: f64 = 2000.0;
+const COLUMN_M: f64 = 3000.0;
 /// A ship this near its place goes down without a climb first.
 const AT_PLACE_M: f64 = 15.0;
 /// Below this height the landing counts as the last of the course.
@@ -61,14 +67,21 @@ const LOST_IN_TURN: f64 = 0.7;
 const TURNED_RAD: f64 = 0.35;
 /// The thrust wished for changes sides in this time, and until then the ship lies as before.
 const TURNS_AT_LEAST_S: f64 = 1.5;
-/// A ship on its way down that has turned round brakes with this share of the acceleration at least,
-/// and less below the speed.
-const COASTS_SHARE: f64 = 0.1;
-const COASTS_FROM_M_S: f64 = 1000.0;
-/// Below this share of the speed allowed it speeds up again.
-const TOO_SLOW: f64 = 0.6;
+/// The speed allowed is looked at so far ahead to brake as it falls, and with this lag.
+const BRAKES_AHEAD_S: f64 = 0.1;
+const BRAKES_LAG_S: f64 = 0.3;
+/// Times this the part of a way that goes down is the share of the sink that it may end with.
+const DOWNWARDS: f64 = 1.6;
+/// Below this share of the speed allowed it speeds up again: on its way to a place in space, and to
+/// a landing nearer than the length below, where the last of the braking leaves it slower than it
+/// may be.
+const TOO_SLOW: [f64; 2] = [0.6, 0.25];
+const LONG_WAY_M: f64 = 60_000.0;
 /// A ship slower than this brakes without a word about it.
 const SLOW_M_S: f64 = 30.0;
+/// A ship that tumbled is upright from this cosine of its lean on, and with a spin below this.
+const UPRIGHT: f64 = 0.8;
+const STEADY_RAD_S: f64 = 0.8;
 /// Least level part of a direction that a ship turns its bow to.
 const LEAST_WAY: f64 = 0.2;
 
@@ -82,14 +95,21 @@ const LEAVES_ASIDE_M: f64 = 20.0;
 
 /// Where the last stretch to a pose begins.
 const APPROACH_M: f64 = 12.0;
-const APPROACH_M_S: f64 = 7.0;
+const APPROACH_M_S: f64 = 2.5;
 /// Its greatest and least speed, its acceleration, and the speed per metre left.
 const CLOSING_M_S: f64 = 6.0;
 const LAST_M_S: f64 = 0.1;
-const CLOSING_M_S2: f64 = 0.4;
+const CLOSING_M_S2: f64 = 0.5;
 const CLOSING_PER_S: f64 = 0.5;
+/// Metres before the pose, the speed there, and what slows the ship down to it.
+const SOFTLY: [f64; 2] = [0.5, 0.18];
+const ARRIVES_M_S2: f64 = 0.4;
+/// Share of the last stretch that is left for the way in with the hull as it has to lie. The ship
+/// turns on the way there, and waits there until it lies so.
+const TURNS_UNTIL: f64 = 0.35;
 /// How far a ship may be off its line and its attitude to begin.
 const LINED_UP_M: f64 = 1.0;
+const FUNNEL: f64 = 3.0;
 const LINED_UP_RAD: f64 = 0.09;
 /// Within these the ship is there.
 const THERE_M: f64 = 0.15;
@@ -157,6 +177,8 @@ pub(crate) struct Order {
     pub pose: Option<DQuat>,
     /// How far the nose points down where the thrust leaves that open.
     pub nose_rad: f64,
+    /// The push waits until the ship nearly lies right for it.
+    pub waits: bool,
 }
 
 /// The way from a place to the goal, at that place.
@@ -192,6 +214,8 @@ pub(crate) struct Guide {
     turn_in_climb: f64,
     /// The way out of a dock, while the ship is on it.
     leaves: Option<Leaves>,
+    /// See [`Guide::rights`].
+    rights: bool,
     /// The axes that do not count as the pilot's.
     axes: [f64; 6],
     plan: Plan,
@@ -203,6 +227,17 @@ pub(crate) struct Guide {
     nearest_left: f64,
     no_nearer_s: f64,
     gives_up_s: f64,
+}
+
+/// Speed towards a pose on the last stretch: slow enough on the last half metre that a dock takes
+/// the ship at once and softly.
+fn arrives(left_m: f64) -> f64 {
+    let [last_m, last_m_s] = SOFTLY;
+    if left_m <= last_m {
+        left_m.max(0.0) * last_m_s / last_m
+    } else {
+        (last_m_s * last_m_s + 2.0 * ARRIVES_M_S2 * (left_m - last_m)).sqrt()
+    }
 }
 
 /// Greatest speed from which a ship stops within `left_m` with an acceleration, the last of the
@@ -259,6 +294,16 @@ fn axes(controls: &Controls) -> [f64; 6] {
     [c.ahead, c.starboard, c.up, c.turn, c.pitch, c.roll].map(axis)
 }
 
+/// A ship that falls on its side or its head.
+fn tumbles(state: &ShipState, up: DVec3) -> bool {
+    lean(state, up) < 0.5 && state.velocity_m_s.dot(up) < -FALLS_M_S
+}
+
+/// Cosine of the angle between the ship's up and the planet's.
+fn lean(state: &ShipState, up: DVec3) -> f64 {
+    state.pose.dir_out(DVec3::Y).dot(up)
+}
+
 /// Distance from the planet's middle from which on no ground is in the way.
 fn open_radius_m(globe: &Globe) -> f64 {
     globe.radius_m + globe.clear_m.max(0.0) + ROOM_M
@@ -279,6 +324,7 @@ impl Leaves {
             face: self.bow,
             pose: None,
             nose_rad: 0.0,
+            waits: false,
         }
     }
 }
@@ -325,6 +371,7 @@ impl Guide {
             turn_in_climb: TURN_IN_CLIMB[usize::from(!swings)],
             turning_s: 0.0,
             leaves: None,
+            rights: tumbles(senses.state, up) && centre.length() < open_radius_m(globe),
             axes: axes(controls),
             plan: Plan::default(),
             left_s: 0.0,
@@ -337,8 +384,10 @@ impl Guide {
         };
         guide.phase = if guide.is_at_the_goal(senses, globe) {
             Phase::Approach
-        } else if height_m < LIFT_M
-            || (along.length() > SLOW_M_S && centre.length() < open_radius_m(globe))
+        } else if (velocity.dot(up) > -FALLS_M_S
+            && (height_m < LIFT_M
+                || (along.length() > SLOW_M_S && centre.length() < open_radius_m(globe))))
+            || guide.rights
         {
             // One that flies along the ground is flown as with keys, which see what is ahead.
             Phase::Lift
@@ -613,10 +662,31 @@ impl Guide {
         (self.way * speed - globe.spin_rad_s.cross(up * r)).length()
     }
 
+    /// A ship that was set on its course in a tumble is not upright yet. The calm law rights it with
+    /// the thrust there is by hand: engines that push harder while they swing would roll it on.
+    pub fn rights(&mut self, state: &ShipState) -> bool {
+        let up = state.pose.position_m.normalize_or(DVec3::Y);
+        let spins = state.spin_rad_s.length();
+        self.rights &= lean(state, up) < UPRIGHT || spins > STEADY_RAD_S;
+        self.rights
+    }
+
+    /// The point of a plan has no attitude.
+    pub fn is_upright(&mut self) {
+        self.rights = false;
+    }
+
+    /// Whether a ship that lifts off goes over into its climb: high enough, or at once to end a
+    /// fall.
+    fn climbs_now(&self, senses: &Senses, up: DVec3, height_m: f64) -> bool {
+        let velocity = senses.state.velocity_m_s;
+        let is_due = height_m > LIFT_M || velocity.dot(up) < -FALLS_M_S;
+        is_due && level(velocity, up).length() < SLOW_M_S && !self.rights
+    }
+
     /// Goes on to the next phase on the way up.
     pub fn rise(&mut self, place: &Place, globe: &Globe) {
-        let is_slow = place.level_m_s.length() < SLOW_M_S;
-        if self.phase == Phase::Lift && place.height_m > LIFT_M && is_slow {
+        if self.phase == Phase::Lift && self.climbs_now(place.senses, place.up, place.height_m) {
             self.phase = Phase::Climb;
         }
         if self.phase <= Phase::Climb && place.radius_m > self.climbs_to_m(globe) {
@@ -679,10 +749,22 @@ impl Guide {
                         face: pose.dir_out(DVec3::NEG_Z),
                         pose: Some(pose.orientation),
                         nose_rad: 0.0,
+                        waits: false,
                     },
                 ),
             Course::Land { at_m, ahead } if self.phase >= Phase::Approach => {
-                come_down(place, stands_at(place.senses, at_m, ahead), ahead)
+                let gate_m = place.radius_m - open_radius_m(globe);
+                let holds_m_s = if gate_m > 0.0 {
+                    SINKS_ON[0] * place.lowered(gate_m).sink().min(place.sink())
+                } else {
+                    SINKS_ON[1] * place.sink()
+                };
+                come_down(
+                    place,
+                    stands_at(place.senses, at_m, ahead),
+                    ahead,
+                    holds_m_s,
+                )
             }
             _ => self.along(place, globe, off_rad),
         }
@@ -701,7 +783,7 @@ impl Guide {
         if way.length() > LEAST_WAY {
             self.way = way.normalize();
         }
-        let accel = place.accel(-dir).min(place.accel(dir));
+        let accel = place.accel_straight(-dir).min(place.accel_straight(dir));
         let brakes = BRAKE_SHARE * accel;
         let pace = velocity.dot(dir);
         let gravity = senses.around.gravity_m_s2(centre, velocity);
@@ -742,16 +824,29 @@ impl Guide {
         let sinks = -dir.dot(up);
         let goal = self.aim(senses, globe, centre).normalize_or(up);
         let ground_m = angle(up, goal) * place.radius_m;
-        let (level_share, level_m) = (level(dir, up).length().max(1.0e-6), ground_m);
+        let level_share = level(dir, up).length().max(1.0e-6);
         let level_accel = PART_SHARE * accel;
-        let falling = |turn_s: f64, lag_s: f64| {
+        // Straight down over the place the ship goes on as fast as it may come through the gate.
+        let through = if lands {
+            let gate_m = place.radius_m - open_radius_m(globe);
+            place.lowered(gate_m.max(0.0)).sink()
+        } else {
+            0.0
+        };
+        // The same `on_m` further along the way.
+        let falling_at = |on_m: f64, turn_s: f64, lag_s: f64| {
             let by_limit = if sinks > 0.01 {
-                place.speed_after(dir, turn_s + lag_s)
+                (place.lowered(sinks * on_m)).speed_after(dir, turn_s + lag_s)
             } else {
                 f64::INFINITY
             };
             let by_way = if lands {
-                stops_after(turn_s + lag_s, level_m, level_accel, NEAR_PER_S) / level_share
+                let level_m = (ground_m - level_share * on_m).max(0.0);
+                let ends = stops_after(turn_s + lag_s, level_m, level_accel, NEAR_PER_S);
+                let ends = ends / level_share;
+                // A flat way comes to its end over the place, and only a steep one goes on down.
+                let falls = through * (DOWNWARDS * sinks).clamp(0.0, 1.0);
+                (ends * ends + falls * falls).sqrt()
             } else if turn_s > 0.0 {
                 stops_after(turn_s, route.left_m, brakes, NEAR_PER_S)
             } else {
@@ -759,6 +854,7 @@ impl Guide {
             };
             by_limit.min(by_way)
         };
+        let falling = |turn_s: f64, lag_s: f64| falling_at(0.0, turn_s, lag_s);
         most = most.min(place.speed_after(dir, LAG_S));
 
         // What it may still have so near to a goal in space, but for the last stretch before it,
@@ -780,7 +876,9 @@ impl Guide {
                 }
             }
             // Much slower than it may be, it has a long way before it still.
-            Phase::Brake if pace < TOO_SLOW * allowed => {
+            Phase::Brake
+                if pace < TOO_SLOW[usize::from(lands && ground_m < LONG_WAY_M)] * allowed =>
+            {
                 self.phase = Phase::Go;
             }
             Phase::Brake => {}
@@ -795,18 +893,19 @@ impl Guide {
             }
         }
         let is_braking = self.phase >= Phase::TurnRound;
-        if is_braking {
+        if is_braking && !lands {
             most = most.min(falling(0.0, 1.0 / SPEED_GAIN));
         }
         let mut ahead = SPEED_GAIN * (most - pace);
-        if is_braking && lands && pace > SLOW_M_S {
-            // A ship that has turned round does not turn back for a little speed it is short of.
-            let least = if self.phase == Phase::TurnRound {
-                level_accel
-            } else {
-                COASTS_SHARE * accel * (pace / COASTS_FROM_M_S).min(1.0)
-            };
-            ahead = ahead.min(-least);
+        if is_braking && lands {
+            // One push from the turn on: as the speed allowed falls, and the less the slower the
+            // ship is than that, so that it neither coasts nor speeds up again.
+            let on_m = (BRAKES_AHEAD_S * pace).max(1.0);
+            let now = falling(0.0, BRAKES_LAG_S).max(1.0);
+            let then = falling_at(on_m, 0.0, BRAKES_LAG_S);
+            let falls = ((now * now - then * then) / (2.0 * on_m)).max(0.0);
+            let share = (pace / now).clamp(0.0, 1.0);
+            ahead = ahead.min(-falls * share * share + SPEED_GAIN * (now - pace).min(0.0));
         }
         if !lands {
             let left_m = route.left_m;
@@ -819,7 +918,7 @@ impl Guide {
                 self.phase = Phase::Approach;
             }
         } else if ground_m < OVER_PLACE_M
-            && place.level_m_s.length() < OVER_PLACE_M_S
+            && place.level_m_s.length() < OVER_PLACE_M_S + NEAR_PER_S * ground_m
             && place.radius_m < open_radius_m(globe) + COLUMN_M
         {
             self.phase = Phase::Approach;
@@ -829,7 +928,7 @@ impl Guide {
         let across = bend * (pace * pace.abs()) - (velocity - dir * pace) * SPEED_GAIN;
         let across = across.clamp_length_max(0.7 * accel);
         let rest = (accel * accel - across.length_squared()).max(0.0).sqrt();
-        let push = place.accel(dir * ahead.signum());
+        let push = place.accel_straight(dir * ahead.signum());
         let mut wished = across + dir * ahead.clamp(-rest.min(push), rest.min(push));
         if lands {
             // Not under the gate before the ship is over the place.
@@ -842,6 +941,14 @@ impl Guide {
             let least = SPEED_GAIN * (-most - place.climb_m_s);
             let up_part = wished.dot(up);
             wished += up * (up_part.max(least.min(accel)) - up_part);
+            // Nor past the place along the ground.
+            let to_place = level(goal, up).normalize_or_zero();
+            let ends = stops(ground_m, level_accel, NEAR_PER_S);
+            let most = SPEED_GAIN * (ends - velocity.dot(to_place));
+            let part = wished.dot(to_place);
+            if is_braking && part > most {
+                wished += to_place * (most.max(-accel) - part);
+            }
         }
         Order {
             accel_m_s2: stays_upright(place, wished),
@@ -855,6 +962,7 @@ impl Guide {
             },
             pose: None,
             nose_rad: 0.0,
+            waits: self.phase == Phase::Go,
         }
     }
 
@@ -878,17 +986,30 @@ impl Guide {
         }
         let gain = 1.0;
         let pace = velocity.dot(line);
-        let begun = left < long - 2.0 * LINED_UP_M;
-        let lined_up = off_rad < LINED_UP_RAD && aside.length() < LINED_UP_M;
+        // In a funnel: the nearer, the less it may still be off its line.
+        let waits_m = if off_rad < LINED_UP_RAD {
+            (FUNNEL * aside.length()).min(TURNS_UNTIL * long)
+        } else if aside.length() < 3.0 * LINED_UP_M {
+            TURNS_UNTIL * long
+        } else {
+            long
+        };
+        let begun = left < TURNS_UNTIL * long - 2.0 * LINED_UP_M;
+        let lined_up = off_rad < LINED_UP_RAD && waits_m < LINED_UP_M;
         let closing = if lined_up || begun {
             let soon = left - pace.max(0.0) / gain;
             let least = if left > 0.5 * THERE_M { LAST_M_S } else { 0.0 };
-            (stops(soon, CLOSING_M_S2, CLOSING_PER_S).max(least)).min(CLOSING_M_S)
-                + CLOSING_PER_S * left.min(0.0)
+            (arrives(soon).max(least)).min(CLOSING_M_S) + CLOSING_PER_S * left.min(0.0)
         } else {
-            (CLOSING_PER_S * (left - long)).clamp(-CLOSING_M_S, CLOSING_M_S)
+            // Back with half of it: the same jets take the ship to the line.
+            let (on_m, back_m) = ((left - waits_m).max(0.0), (waits_m - left).max(0.0));
+            let on = stops(on_m, CLOSING_M_S2, CLOSING_PER_S);
+            let back = stops(back_m, 0.5 * CLOSING_M_S2, CLOSING_PER_S);
+            on.min(CLOSING_M_S) - back.min(CLOSING_M_S)
         };
-        let wanted = line * closing + (aside * CLOSING_PER_S).clamp_length_max(2.0);
+        let off = aside.length();
+        let back = aside.normalize_or_zero() * stops(off, 0.5 * CLOSING_M_S2, CLOSING_PER_S);
+        let wanted = line * closing + back;
         if to.length() < 1.0 {
             self.phase = Phase::Settle;
         }
@@ -934,7 +1055,8 @@ impl Guide {
         let off = around - place.level_m_s;
         let level_part = (off.length() / ends_s).min(LEVEL_MOST * part);
         let climb_part = (part * part - level_part * level_part).sqrt();
-        let turning_s = self.turn_s * self.turn_in_climb;
+        // The weight ends a climb, but a way down only after half a turn.
+        let turning_s = self.turn_s * if to > 0.0 { self.turn_in_climb } else { 1.0 };
         let brakes_at = stops_after(
             turning_s + LAG_S * 0.5,
             rise_m,
@@ -983,6 +1105,7 @@ impl Guide {
             face: self.way,
             pose: None,
             nose_rad,
+            waits: self.phase == Phase::Go,
         }
     }
 
@@ -997,6 +1120,7 @@ impl Guide {
             face: self.way,
             pose: None,
             nose_rad: 0.0,
+            waits: false,
         }
     }
 
@@ -1064,8 +1188,7 @@ impl Guide {
             ..Controls::default()
         };
         if self.phase < Phase::Approach {
-            if self.phase == Phase::Lift && view.height_m > LIFT_M && view.pace.length() < SLOW_M_S
-            {
+            if self.phase == Phase::Lift && self.climbs_now(senses, view.up, view.height_m) {
                 self.phase = Phase::Climb;
             }
             return keys;
@@ -1121,19 +1244,36 @@ fn stands_at(senses: &Senses, at_m: DVec3, ahead: DVec3) -> DVec3 {
 }
 
 /// Straight down over the landing place, as fast as the limits allow.
-fn come_down(place: &Place, at_m: DVec3, ahead: DVec3) -> Order {
+fn come_down(place: &Place, at_m: DVec3, ahead: DVec3, holds_m_s: f64) -> Order {
     let up = at_m.normalize_or(place.up);
     let off = -level(place.centre_m(), up);
     let far = off.length();
     let accel = place.accel(place.up);
     let to = off.normalize_or_zero() * stops(far, 0.25 * accel, NEAR_PER_S);
-    let aside = ((to - place.level_m_s) * SPEED_GAIN).clamp_length_max(PART_SHARE * accel);
-    let sink = (SPEED_GAIN * (-place.sink() - place.climb_m_s)).clamp(-accel, accel);
+    // With the slowing down that goes on all the way there, once it is as fast as it may be.
+    let pace = place.level_m_s.dot(to.normalize_or_zero()).max(0.0);
+    let share = (pace / to.length().max(1.0e-3)).min(1.0);
+    let slows = (NEAR_PER_S * pace).min(0.25 * accel) * share * share;
+    let aside = (to - place.level_m_s) * SPEED_GAIN - to.normalize_or_zero() * slows;
+    let aside = aside.clamp_length_max(PART_SHARE * accel);
+    // A ship that comes in fast gains no more: the air soon slows it down anyway.
+    let sinks = -place.climb_m_s;
+    let most = place.sink();
+    let sinks_to = if sinks > holds_m_s {
+        most.min(sinks)
+    } else {
+        most
+    };
+    // Not down before it is over the place.
+    let over_s = 2.0 * (far / COMES_OVER_M_S2).sqrt();
+    let sinks_to = sinks_to.min(place.height_m / over_s.max(0.1));
+    let sink = (SPEED_GAIN * (sinks - sinks_to)).clamp(-accel, accel);
     Order {
         accel_m_s2: held_upright(place, aside + place.up * sink),
         face: ahead,
         pose: None,
         nose_rad: 0.0,
+        waits: false,
     }
 }
 

@@ -23,7 +23,7 @@ use crate::guide::Order;
 use crate::lookout::{
     Asks, Course, Lookout, Means, NOTHING_ASKED, Senses, View, bend_per_m, heading, level,
 };
-use crate::{Controls, FastFlight, FlightMode, Globe};
+use crate::{ByHand, Controls, FastFlight, FlightMode, Globe};
 
 /// The fast law takes over from the calm one this high over the ground, and gives back at
 /// [`CALM_BELOW_M`].
@@ -37,11 +37,9 @@ const DRAG_SHARE: f64 = 0.25;
 /// The same for a course on its way up, which leaves the time to the ground and the rise of the
 /// acceleration with the height out as well (D102), but for a gentle start from the calm law.
 const COURSE_DRAG_SHARE: f64 = 0.5;
-const COURSE_ACCEL_M: [f64; 2] = [300.0, 1500.0];
-/// Greatest acceleration by the pilot's keys, and the thrust per kilogram that the engines keep to
-/// for it (D93). Only a course, which knows its way, takes all there is.
-const BY_HAND_M_S2: f64 = 40.0;
-pub(crate) const BY_HAND_N_KG: f64 = 47.0;
+const COURSE_ACCEL_M: [f64; 2] = [200.0, 1000.0];
+/// A ship on a course that sinks faster than this ends that with all it has.
+pub(crate) const FALLS_M_S: f64 = 20.0;
 /// Thrust that is left to hold the hull against the air, for the push of that.
 const HOLDS_AIR: f64 = 0.35;
 /// Speed allowed at any height, and the time to the ground that it has to leave above that.
@@ -106,6 +104,21 @@ const NOSE_AIM_M_S2: f64 = 4.0;
 /// For more it turns about the radial, and turns back when it would need the lesser ones.
 const LEAN_RAD: [f64; 2] = [0.75, 0.6];
 const PITCH_RAD: [f64; 2] = [0.35, 0.2];
+/// Off its attitude by less than the first of these a ship on a course pushes with all it wishes
+/// for, and from the second on with the share below. Not in air that pushes harder than the last.
+const PUSHES_WITHIN_RAD: [f64; 2] = [0.35, 1.0];
+const LEAST_PUSH: f64 = 0.2;
+const SWINGS_S: f64 = 0.5;
+/// So much slower the push builds up meanwhile: the turn of the hull adds to it.
+const WAITS_BUILD: f64 = 0.7;
+const IN_AIR_M_S2: f64 = 0.5;
+/// Above this share of the acceleration the round flight takes, a ship cannot hold its height and
+/// slow down: of all there is these parts go down and back.
+const BENDS_MOST: f64 = 0.7;
+const HOLDS_SHARE: f64 = 0.6;
+const SLOWS_SHARE: f64 = 0.8;
+/// Level part of a push down that does not tell yet which way round the ship turns for it.
+const STRAIGHT_DOWN: f64 = 0.1;
 /// In an orbit the nose goes down until the horizon lies this far below it, but no further than the
 /// second, at the rate below and with that change of it.
 const HORIZON_BELOW_NOSE_RAD: f64 = 0.1745;
@@ -209,6 +222,8 @@ pub(crate) struct Place<'a> {
     calm: Climbs,
     /// A course that leads up flies the ship.
     rises: bool,
+    /// So much lower than the ship the place is.
+    lowered_m: f64,
 }
 
 /// Greatest speed for a flight along `flight_dir` and greatest acceleration along `push_dir`, both
@@ -284,23 +299,19 @@ fn horizon_turn(velocity_m_s: DVec3, centre_m: DVec3) -> DVec3 {
 }
 
 impl FastFlight {
-    /// What there is of it for a ship whose engines hold back for the pilot, or do not.
-    fn within(self, throttle: f64) -> Self {
-        let most = if throttle < 1.0 {
-            BY_HAND_M_S2
-        } else {
-            f64::INFINITY
-        };
+    /// What there is of it `by_hand`, or for a ship that is that `strong` still.
+    fn within(self, by_hand: &ByHand, strong: f64) -> Self {
+        let mix = |all: f64, most: f64| all - (all - most.min(all)) * (1.0 - strong);
         Self {
-            accel_m_s2: self.accel_m_s2.min(most),
-            ..self
+            accel_m_s2: mix(self.accel_m_s2, by_hand.accel_m_s2),
+            top_m_s: mix(self.top_m_s, by_hand.top_m_s),
         }
     }
 }
 
 impl<'a> Place<'a> {
     pub fn new(senses: &'a Senses<'a>, fast: FastFlight, up: DVec3, height_m: f64) -> Self {
-        let fast = fast.within(senses.throttle);
+        let fast = fast.within(&senses.desc.handling.by_hand, senses.strong);
         let centre = senses.weight.centre_out_m();
         let velocity = senses.state.velocity_m_s;
         let radius_m = centre.length();
@@ -323,6 +334,17 @@ impl<'a> Place<'a> {
             thrust_m_s2,
             calm: Climbs::at(&senses.desc.handling, CALM_BELOW_M, spare),
             rises: false,
+            lowered_m: 0.0,
+        }
+    }
+
+    /// The limits further down.
+    pub fn lowered(self, by_m: f64) -> Self {
+        Self {
+            radius_m: self.radius_m - by_m,
+            height_m: self.height_m - by_m,
+            lowered_m: self.lowered_m + by_m,
+            ..self
         }
     }
 
@@ -343,15 +365,30 @@ impl<'a> Place<'a> {
             [CALM_BELOW_M, FULL_ACCEL_FROM_M]
         };
         let share = (height_m - from_m) / (to_m - from_m);
-        low + (self.fast.accel_m_s2 - low) * share.clamp(0.0, 1.0)
+        // A fall ends with all there is, however low.
+        let falls = if self.rises {
+            (-self.climb_m_s / FALLS_M_S).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        low + (self.fast.accel_m_s2 - low) * share.clamp(falls, 1.0)
     }
 
     pub fn accel(&self, push_dir: DVec3) -> f64 {
+        self.accel_with(self.needs_m_s2, push_dir)
+    }
+
+    /// The same for a ship that does not fly round the planet but straight on.
+    pub fn accel_straight(&self, push_dir: DVec3) -> f64 {
+        self.accel_with(self.needs_m_s2 - self.bend_m_s2, push_dir)
+    }
+
+    fn accel_with(&self, needs_m_s2: DVec3, push_dir: DVec3) -> f64 {
         // The longest push along the direction that together with what the ship needs anyway stays
         // within the thrust.
         let most = THRUST_SHARE * self.thrust_m_s2;
-        let along = self.needs_m_s2.dot(push_dir);
-        let inside = along * along - self.needs_m_s2.length_squared() + most * most;
+        let along = needs_m_s2.dot(push_dir);
+        let inside = along * along - needs_m_s2.length_squared() + most * most;
         let there_is = inside.max(0.0).sqrt() - along;
         there_is.clamp(LEAST_ACCEL_M_S2, self.accel_at(self.height_m))
     }
@@ -388,7 +425,7 @@ impl<'a> Place<'a> {
 
     /// The speed at which the air takes a share of the thrust.
     fn speed_in_air(&self, share: f64, drop_m: f64, area_m2: f64) -> f64 {
-        let at = self.senses.weight.centre_out_m() - self.up * drop_m;
+        let at = self.senses.weight.centre_out_m() - self.up * (self.lowered_m + drop_m);
         let per_v2 = 0.5 * self.senses.around.air_density_kg_m3(at).max(0.0) * area_m2;
         if per_v2 > 0.0 {
             (share * self.senses.thrust_n() / per_v2).sqrt()
@@ -406,7 +443,8 @@ impl<'a> Place<'a> {
         let area = self.senses.desc.air.drag_area_m2;
         let ahead = (1.0 - sinks * sinks).max(0.0).sqrt();
         let area = DVec2::new(area.y * sinks, area.z * ahead).length();
-        if sinks <= 0.01 && self.rises {
+        // One that leads to a place in space has no ground to slow down for.
+        if self.rises {
             let by_air = self.speed_in_air(COURSE_DRAG_SHARE, 0.0, area);
             return by_air.min(self.fast.top_m_s);
         }
@@ -598,11 +636,11 @@ pub(crate) struct Fast {
     arc: Arc,
     /// How far the hull is off the attitude wished for, in ship space.
     off_rad: DVec3,
+    /// A ship on a course has turned for its push, and waits with it no more.
+    lined_up: bool,
     /// How far down the nose of a hull points that lies as it likes: 0 but on a course into an
     /// orbit, which ends with the horizon in view.
     nose_rad: f64,
-    /// The last step was one of a course.
-    on_course: bool,
     pub lookout: Lookout,
     /// Height over the highest ground that comes soon.
     over_m: f64,
@@ -635,8 +673,8 @@ impl Fast {
             low: false,
             arc: Arc::new(senses),
             off_rad: DVec3::ZERO,
+            lined_up: false,
             nose_rad: 0.0,
-            on_course: false,
             over_m: f64::INFINITY,
             lookout: calm.map_or_else(Lookout::default, |c| c.lookout.clone()),
         }
@@ -667,6 +705,7 @@ impl Fast {
             return (FlightMode::Fast, None);
         };
         let place = Place::new(senses, fast, up, view.height_m);
+        self.nose_rad = 0.0;
         // The key ahead asks for no more than the round orbit, which the ship is in.
         let coasts = axis(controls.up) == 0.0
             && axis(controls.starboard) == 0.0
@@ -676,13 +715,18 @@ impl Fast {
             return (mode, wish);
         }
         self.round = Round::No;
-        (self.nose_rad, self.on_course) = (0.0, false);
         self.low = place.height_m < NO_DIVE_BELOW_M;
         let wished = self.wished(controls, &globe, &place, view);
         let step = (self.accel_limit(&place) / BUILD_UP_S) * senses.dt_s;
         self.accel_m_s2 += (wished - self.accel_m_s2).clamp_length_max(step);
         let wish = self.steer_to(senses, self.accel_m_s2, self.way);
         (FlightMode::Fast, Some(wish))
+    }
+
+    /// How far down a course holds the nose, zero by hand.
+    #[cfg(test)]
+    pub fn nose_rad(&self) -> f64 {
+        self.nose_rad
     }
 
     /// Holds no speed over the ground any more.
@@ -712,9 +756,28 @@ impl Fast {
         let faces = (level(order.face, place.up).try_normalize())
             .unwrap_or_else(|| heading(&senses.state.pose, place.up));
         self.goes_on(place, faces);
-        (self.nose_rad, self.on_course) = (order.nose_rad, true);
-        let step = (self.accel_limit(place) / BUILD_UP_S) * senses.dt_s;
-        self.accel_m_s2 += (order.accel_m_s2 - self.accel_m_s2).clamp_length_max(step);
+        self.nose_rad = order.nose_rad;
+        // A ship that turns far for its first push gives all of it only once it nearly lies right:
+        // engines that already push that hard have nothing left to end the turn with. In air they
+        // hold on, and without jets the push itself turns the ship. A hull that still swings is not
+        // there yet.
+        let off = self.off_rad.length() + SWINGS_S * senses.state.spin_rad_s.length();
+        let [near, far] = PUSHES_WITHIN_RAD;
+        let pushes = self.accel_m_s2.length() > 0.5 * LEAST_PUSH * order.accel_m_s2.length();
+        self.lined_up = order.waits && (self.lined_up || (pushes && off < 0.5 * near));
+        let waits = order.waits
+            && !self.lined_up
+            && senses.has_jets()
+            && air(senses).0.length() < IN_AIR_M_S2;
+        let (share, builds) = if waits {
+            let there = smooth((far - off) / (far - near));
+            (LEAST_PUSH + (1.0 - LEAST_PUSH) * there, WAITS_BUILD)
+        } else {
+            (1.0, 1.0)
+        };
+        let step = builds * (self.accel_limit(place) / BUILD_UP_S) * senses.dt_s;
+        let wished = order.accel_m_s2 * share;
+        self.accel_m_s2 += (wished - self.accel_m_s2).clamp_length_max(step);
         match order.pose {
             Some(pose) => self.lie(senses, self.accel_m_s2, pose, DVec3::ZERO),
             None => self.steer_to(senses, self.accel_m_s2, order.face),
@@ -858,6 +921,14 @@ impl Fast {
         self.turn_rad_s += (-axis(controls.turn) * most_turn - self.turn_rad_s).clamp(-step, step);
         self.way = turn_about(up, self.turn_rad_s * senses.dt_s) * self.way;
 
+        let limit = self.accel_limit(place);
+        if place.bend_m_s2.length() > BENDS_MOST * limit && climbs == 0.0 {
+            // Far too fast to keep the height with what the engines give a pilot, as after a course
+            // near its top speed: most of the push slows the ship down, and the rest holds it.
+            self.held_radius_m = None;
+            return place.bend_m_s2.normalize() * (HOLDS_SHARE * limit)
+                - place.level_m_s.normalize_or_zero() * (SLOWS_SHARE * limit);
+        }
         off_level.normalize_or_zero() * level_accel
             + up * climb_accel
             + port * (self.turn_rad_s * pace)
@@ -1224,13 +1295,9 @@ impl Fast {
         let turn = turn_to(senses, &agility, wanted, turning_rad_s, DVec3::ZERO);
         let by_air = pose.dir_in(air(senses).1);
         let gentle = agility.spin_rad_s2.min(DVec3::ONE);
-        // On a course, which climbs faster, the air is held against with all there is: it would
-        // take the hull along.
-        let (spin, greatest) = if self.on_course {
-            (turn.clamp(-gentle, gentle) - by_air, agility.spin_rad_s2)
-        } else {
-            (turn - by_air, gentle)
-        };
+        // The air is held against with all there is: it would take the hull along in the climb of a
+        // course, also when a pilot has just taken the ship.
+        let (spin, greatest) = (turn.clamp(-gentle, gentle) - by_air, agility.spin_rad_s2);
         Wish {
             axes: [DVec3::X, along, DVec3::X.cross(along)],
             push_m_s2: DVec3::new(asked.x.clamp(-ASIDE_M_S2, ASIDE_M_S2), given, 0.0),
@@ -1257,7 +1324,16 @@ impl Fast {
         let (arc, nose) = (&self.arc, self.nose_rad);
         let tilt = |bow: DVec3| {
             let (high, along) = (aim.dot(up), aim.dot(bow));
-            let angle = RealField::atan2(along, high);
+            let mut angle = RealField::atan2(along, high);
+            if high < 0.0 && along.abs() < STRAIGHT_DOWN {
+                // Either way round is as far. It goes the one that the engines swing further to.
+                angle = angle.abs()
+                    * if -arc.back_rad > arc.ahead_rad {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+            }
             let within = arc.nearest(turned(angle - nose));
             let aside = aim.dot(bow.cross(up));
             let lean = RealField::atan2(aside, (high * high + along * along).sqrt());

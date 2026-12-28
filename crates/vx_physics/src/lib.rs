@@ -22,7 +22,9 @@ mod underside;
 mod world;
 
 pub use course::{Course, CourseEnd, Phase, Progress, Refusal};
-pub use desc::{AirShape, FastFlight, Handling, Leg, ShipBox, ShipDesc, Swing, Tank, Thruster};
+pub use desc::{
+    AirShape, ByHand, FastFlight, Handling, Leg, ShipBox, ShipDesc, Swing, Tank, Thruster,
+};
 pub use ground::Ground;
 pub use state::{
     Controls, FlightMode, Globe, GroundKey, LegState, ShipId, ShipState, Surroundings,

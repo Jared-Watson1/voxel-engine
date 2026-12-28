@@ -354,7 +354,7 @@ impl Rig {
         // Between the valley, the orbit and the main ship over it the rest of a way is short; the one
         // straight there and back is what the pictures are for.
         let is_direct = self.results.courses[0].to == Destination::MainShip;
-        let least = if is_direct { 0.4 } else { 0.05 };
+        let least = if is_direct { 0.35 } else { 0.05 };
         assert!(long > least, "{name}: {long}");
         assert!(way[0].distance(self.state().pose.position_m) < 1.0);
         let goal = match self.state().course.unwrap().course {
