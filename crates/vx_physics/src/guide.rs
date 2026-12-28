@@ -120,6 +120,9 @@ const THERE_RAD: f64 = 0.01;
 const OVER_FREE_M: f64 = 500.0;
 /// Off its height by less than this a ship at the speed of the orbit trims itself into it.
 const ORBIT_NEAR_M: f64 = 100.0;
+/// A ship further than this over its orbit is on a way down that ends with a turn round. A nearer one
+/// only climbed past it.
+const ORBIT_FAR_M: f64 = 1000.0;
 /// It comes there with this much less speed, along and up.
 const SHORT_M_S: [f64; 2] = [1.0, 0.3];
 /// The climb goes over into an orbit at least this share of [`ROOM_M`] under it.
@@ -1074,6 +1077,7 @@ impl Guide {
         } else if self.phase == Phase::Brake && nears < 0.0 && rise_m > ORBIT_NEAR_M {
             self.phase = Phase::Go;
         }
+        let comes_down = to < 0.0 && rise_m > ORBIT_FAR_M;
         let ends = self.phase == Phase::Brake;
         let up_accel = if rise_m < ORBIT_NEAR_M {
             // The last of the way into an orbit is a push ahead and up, which the engines give
@@ -1094,7 +1098,7 @@ impl Guide {
             let soon = around * LEVEL_SOON;
             let soon = soon.clamp_length_max((most * most - climb * climb).max(0.0).sqrt());
             let soon = (soon - place.level_m_s) * SPEED_GAIN;
-            if to > 0.0 {
+            if !comes_down {
                 soon
             } else {
                 // On a way down the end of the push leaves thrust for this just before the ship
@@ -1119,7 +1123,7 @@ impl Guide {
             pose: None,
             nose_rad,
             waits: self.phase == Phase::Go,
-            comes_round: to < 0.0,
+            comes_round: comes_down,
         }
     }
 

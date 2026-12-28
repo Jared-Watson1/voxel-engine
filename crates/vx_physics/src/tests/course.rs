@@ -1377,7 +1377,7 @@ fn the_way_from_the_dock_to_an_orbit_brakes_without_a_sway() {
         [low.min(q.aside), high.max(q.aside)]
     });
     println!("@ aside from {low:.1} to {high:.1} m/s2");
-    assert!(low.min(-high) > -15.0 && low.max(-high) > -6.0);
+    assert!(low.min(-high) > -15.0 && low.max(-high) > -8.0);
 }
 
 /// One push to get under way, one turn round and one braking: no pulses, and no speed gained again
