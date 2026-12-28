@@ -178,6 +178,10 @@ pub struct ByHand {
     /// These replace the ones of [`FastFlight`] where they are lower.
     pub accel_m_s2: f64,
     pub top_m_s: f64,
+    /// In fast flight below the lowest orbit a ship gathers speed so gently, and only up to that
+    /// speed, unless the pilot boosts (D111).
+    pub easy_accel_m_s2: f64,
+    pub easy_m_s: f64,
 }
 
 impl Default for ByHand {
@@ -186,6 +190,8 @@ impl Default for ByHand {
             thrust_share: 1.0,
             accel_m_s2: f64::INFINITY,
             top_m_s: f64::INFINITY,
+            easy_accel_m_s2: f64::INFINITY,
+            easy_m_s: f64::INFINITY,
         }
     }
 }
@@ -265,6 +271,8 @@ impl ByHand {
             thrust_share: or_all(self.thrust_share, 0.01, 1.0).min(1.0),
             accel_m_s2: or_all(self.accel_m_s2, 0.5, f64::INFINITY),
             top_m_s: or_all(self.top_m_s, 1.0, f64::INFINITY),
+            easy_accel_m_s2: or_all(self.easy_accel_m_s2, 0.5, f64::INFINITY),
+            easy_m_s: or_all(self.easy_m_s, 1.0, f64::INFINITY),
         }
     }
 }

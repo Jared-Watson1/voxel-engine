@@ -58,6 +58,7 @@ pub(super) fn freighter() -> ShipDesc {
         thrust_share: 0.4,
         accel_m_s2: 40.0,
         top_m_s: 6000.0,
+        ..ByHand::default()
     };
     desc
 }

@@ -89,7 +89,17 @@ fn old(mut desc: ShipDesc) -> ShipDesc {
         accel_m_s2: 40.0,
         top_m_s: 6000.0,
     });
-    desc.handling.by_hand = ByHand::default();
+    // The easy speed (D111) is not part of what is compared.
+    let ByHand {
+        easy_accel_m_s2,
+        easy_m_s,
+        ..
+    } = desc.handling.by_hand;
+    desc.handling.by_hand = ByHand {
+        easy_accel_m_s2,
+        easy_m_s,
+        ..ByHand::default()
+    };
     desc
 }
 

@@ -5,6 +5,7 @@ mod ahead;
 mod aim;
 mod computer;
 mod course;
+mod easy;
 mod fast;
 mod flight;
 mod ground;

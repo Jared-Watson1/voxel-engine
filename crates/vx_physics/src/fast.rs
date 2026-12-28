@@ -564,6 +564,26 @@ impl<'a> Place<'a> {
         (wished_m_s2 - self.falls_m_s2()).length()
     }
 
+    /// Greatest speed, along `way_m_s` which it goes now, for the keys without boost, less than the
+    /// one there is where the sheet has an easy one. The step to it is no longer than what the easy
+    /// acceleration makes of the speed.
+    fn eased(&self, most_m_s: f64, way_m_s: f64) -> f64 {
+        let hand = &self.senses.desc.handling.by_hand;
+        let step = hand.easy_accel_m_s2 / SPEED_GAIN;
+        most_m_s.min(hand.easy_m_s.clamp(way_m_s - step, way_m_s + step))
+    }
+
+    /// The same for a change of the velocity: no more of it than the easy one makes the ship faster.
+    fn gathered(&self, change_m_s2: DVec3) -> DVec3 {
+        let goes = self
+            .senses
+            .state
+            .velocity_m_s
+            .normalize_or(change_m_s2.normalize_or_zero());
+        let most = self.senses.desc.handling.by_hand.easy_accel_m_s2;
+        change_m_s2 - goes * (change_m_s2.dot(goes) - most).max(0.0)
+    }
+
     /// How far the speed is off that of a round orbit here.
     pub fn off_round(&self, globe: &Globe) -> f64 {
         let along = self.level_m_s + globe.spin_rad_s.cross(self.centre_m());
@@ -1023,7 +1043,15 @@ impl Fast {
         } else {
             keys.normalize_or(up)
         };
-        let most = place.speed(dir);
+        let there_can = place.speed(dir);
+        // Up to where an orbit is possible the keys lead gently to an easy speed (D111).
+        let easy = !controls.boost && place.radius_m < globe.radius_m + globe.free_m;
+        let held = ahead > 0.0 || climbs != 0.0;
+        let most = if easy && held {
+            place.eased(there_can, velocity.length())
+        } else {
+            there_can
+        };
         // Ground that rises soon counts for the sink as if the ship were over it.
         let sink = Place {
             height_m: place.height_m.min(self.over_m).max(0.0),
@@ -1089,12 +1117,12 @@ impl Fast {
         // The ground ahead goes before the speed.
         let has_to = asks.climb_m_s > climb;
         if has_to {
-            climb = asks.climb_m_s.min(most);
-            along = along.min((most * most - climb * climb).max(0.0).sqrt());
+            climb = asks.climb_m_s.min(there_can);
+            along = along.min((there_can * there_can - climb * climb).max(0.0).sqrt());
             self.held_radius_m = None;
         }
         let whole = (along * along + climb * climb).sqrt();
-        let fits = (most / whole.max(1.0)).min(1.0);
+        let fits = (if has_to { there_can } else { most } / whole.max(1.0)).min(1.0);
         let side = self.way.cross(up) * (axis(controls.starboard) * 0.4 * handling.hover_m_s);
         let off_level = self.way * (along * fits) + side - place.level_m_s;
         let off_climb = climb * fits - place.climb_m_s;
@@ -1149,10 +1177,13 @@ impl Fast {
                 - up * (HOLDS_SHARE * there_is)
                 - place.level_m_s.normalize_or_zero() * back;
         }
-        off_level.normalize_or_zero() * level_accel
-            + up * climb_accel
-            + port * (self.turn_rad_s * pace)
-            + place.bend_m_s2
+        let change = off_level.normalize_or_zero() * level_accel + up * climb_accel;
+        let change = if easy && !has_to {
+            place.gathered(change)
+        } else {
+            change
+        };
+        change + port * (self.turn_rad_s * pace) + place.bend_m_s2
     }
 
     /// The acceleration to port that bends the way of a steered ship. One that keeps its bow gives it
