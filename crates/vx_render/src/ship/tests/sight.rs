@@ -358,6 +358,43 @@ fn the_light_of_a_ship_comes_in_from_nothing() {
     assert!((shares[2] - 0.5).abs() < 0.1, "{shares:?}");
 }
 
+/// The shadow of a ship comes up over a way too, high in space and landed, and that of one too small
+/// for detail as its end gets to the sphere under all ground, which is kilometres down as in the
+/// game.
+#[test]
+fn the_shadow_of_a_ship_comes_in_from_nothing() {
+    // The sea floor of a world of 300 km goes 5 km down.
+    const DOWN_M: f32 = 6000.0;
+    let shadow = |radius_m: f32, centre: Vec3, height_m: f32, light: Vec3| {
+        let up = Vec3::Y;
+        let planes = [[0.0, 0.0, 0.0, 1.0e9]; 6];
+        let planet = crate::PlanetView {
+            centre_m: centre - up * (PLANET_M + height_m),
+            radius_m: PLANET_M,
+            occluder_radius_m: PLANET_M - DOWN_M,
+        };
+        Sight { planes, planet }.shadow(centre, radius_m, light)
+    };
+    let rises = |shares: &mut dyn Iterator<Item = f32>| {
+        let shares: Vec<f32> = shares.collect();
+        assert_eq!((shares[0], shares[shares.len() - 1]), (0.0, 1.0));
+        for (a, b) in shares.iter().zip(&shares[1..]) {
+            assert!(b >= a && b - a < 0.05, "{a} {b}");
+        }
+    };
+    // Up, 13 to 5 km away, the light from the side.
+    let far = |d: f32| Vec3::X * d;
+    let large = |centre, height_m, light| shadow(97.0, centre, height_m, light);
+    rises(&mut (0..=100).map(|i| large(far(13.0e3 - 80.0 * i as f32), 360.0e3, Vec3::Z)));
+    // Down from 16 to 12 km, 40 km away, the light from above.
+    rises(&mut (0..=100).map(|i| large(far(40.0e3), 16.0e3 - 40.0 * i as f32, Vec3::Y)));
+    // A landed ship of the hauler's size, 1.4 km to 400 m away: the ground is no nearer to that
+    // sphere than its shadow is long.
+    let landed = |d: f32| shadow(10.0, far(d), 5.0, Vec3::Y);
+    rises(&mut (0..=100).map(|i| landed(1400.0 - 10.0 * i as f32)));
+    assert_eq!((landed(1300.0), landed(620.0)), (0.0, 1.0));
+}
+
 /// A ship of a few pixels is its solid outside alone: no light of its own, no panes, no shadow map
 /// and no lighting variant. Its shadow on the ground stays.
 #[test]

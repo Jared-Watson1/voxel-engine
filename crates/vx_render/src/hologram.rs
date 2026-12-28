@@ -19,8 +19,9 @@ mod tests;
 /// Built in copy of `assets/shaders/hologram.wgsl`.
 pub(crate) const HOLOGRAM_WGSL: &str = include_str!("../../../assets/shaders/hologram.wgsl");
 
-/// The most bytes a map may take on the GPU.
-const MAP_MOST_BYTES: usize = 2_500_000;
+/// The most bytes a map may take on the GPU, beside the buffer as it is at first.
+const MAP_MOST_BYTES: usize =
+    vx_core::Budgets::GPU_HOLOGRAM_BYTES - FIRST_ENTRIES * size_of::<Entry>();
 /// Points and marks the buffer holds at first; it doubles when a frame has more.
 const FIRST_ENTRIES: usize = 256;
 

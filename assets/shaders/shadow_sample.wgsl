@@ -47,8 +47,10 @@ struct ShipShadow {
     view_proj: array<mat4x4<f32>, 2>,
     // xyz: unit direction towards the light. w: maps in use.
     light: vec4<f32>,
-    // Width of a texel per map, metres. zw: 0.
-    texel_m: vec4<f32>,
+    // Width of a texel per map, metres.
+    texel_m: vec2<f32>,
+    // Per map: 1, or less while the shadow of a ship far away comes in.
+    strength: vec2<f32>,
     // Per ship, nearest first: the rows that take a camera relative position into the box about
     // its rooms, -1 to 1 along each axis.
     rooms: array<RoomsBox, 8>,
@@ -207,7 +209,8 @@ fn ship_sun_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
             let size = vec2<f32>(textureDimensions(ship_shadow_maps));
             let st = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5) * size;
             let lit = shadow_tent(ship_shadow_maps, st, size, i, clamp(q.z - SHIP_SHADOW_BIAS, 0.0, 1.0));
-            visibility *= mix(lit, 1.0, clamp((q.z - 1.0) / SHIP_SHADOW_REACH, 0.0, 1.0));
+            let behind = clamp((q.z - 1.0) / SHIP_SHADOW_REACH, 0.0, 1.0);
+            visibility *= mix(1.0, mix(lit, 1.0, behind), ship_shadow.strength[i]);
         }
     }
     return visibility;

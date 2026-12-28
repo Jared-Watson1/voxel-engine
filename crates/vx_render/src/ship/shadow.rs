@@ -18,8 +18,10 @@ pub(crate) struct ShipShadowUniform {
     pub view_proj: [[[f32; 4]; 4]; MAX_SHIP_SHADOWS],
     /// xyz: unit direction towards the light. w: maps in use.
     pub light: [f32; 4],
-    /// Width of a texel per map in metres; the rest is 0.
-    pub texel_m: [f32; 4],
+    /// Width of a texel per map in metres.
+    pub texel_m: [f32; MAX_SHIP_SHADOWS],
+    /// Per map, see [`Sight::shadow`](super::reach::Sight::shadow).
+    pub strength: [f32; MAX_SHIP_SHADOWS],
     /// Per ship, nearest first: camera relative metres into the box about its rooms, -1 to 1.
     pub rooms: [[[f32; 4]; 3]; MAX_SHIPS],
     /// x: ships in `rooms`. y: the one the camera is in. z: share of the camera that is. w: 0.

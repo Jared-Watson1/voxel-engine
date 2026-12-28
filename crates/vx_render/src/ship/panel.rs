@@ -8,6 +8,8 @@ use super::pipelines::texture_entry;
 
 /// Size of the instrument texture in texels.
 pub const PANEL_SIZE: (u32, u32) = (2048, 1024);
+/// Mips of it, down to one texel.
+const PANEL_LEVELS: u32 = PANEL_SIZE.0.ilog2() + 1;
 /// egui blends in sRGB space, so it draws through a view that leaves its colours as they are;
 /// everything else reads them through [`PANEL_VIEW_FORMAT`].
 const PANEL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -54,6 +56,18 @@ fn srgb_view(texture: &wgpu::Texture, level: Option<u32>) -> wgpu::TextureView {
     })
 }
 
+fn mips_bytes(size: (u32, u32), levels: u32) -> usize {
+    let level = |l: u32| ((size.0 >> l).max(1), (size.1 >> l).max(1));
+    (0..levels)
+        .map(|l| crate::target_bytes(level(l), PANEL_FORMAT))
+        .sum()
+}
+
+/// Of the texture once there are instruments to draw.
+pub(super) fn most_bytes() -> usize {
+    mips_bytes(PANEL_SIZE, PANEL_LEVELS)
+}
+
 impl Panel {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         Self {
@@ -84,14 +98,7 @@ impl Panel {
 
     pub(super) fn bytes(&self) -> usize {
         let t = self.view.texture();
-        (0..t.mip_level_count())
-            .map(|l| {
-                crate::target_bytes(
-                    ((t.width() >> l).max(1), (t.height() >> l).max(1)),
-                    PANEL_FORMAT,
-                )
-            })
-            .sum()
+        mips_bytes((t.width(), t.height()), t.mip_level_count())
     }
 
     /// Makes the texture and its renderer, which the first instruments would otherwise wait for.
@@ -101,8 +108,7 @@ impl Panel {
 
     fn drawn(&mut self, device: &wgpu::Device) -> &mut Drawn {
         self.drawn.get_or_insert_with(|| {
-            let levels = PANEL_SIZE.0.max(PANEL_SIZE.1).ilog2() + 1;
-            let texture = texture(device, PANEL_SIZE, levels);
+            let texture = texture(device, PANEL_SIZE, PANEL_LEVELS);
             self.view = srgb_view(&texture, None);
             Drawn {
                 egui: egui_wgpu::Renderer::new(
@@ -114,7 +120,9 @@ impl Panel {
                     mip_level_count: Some(1),
                     ..Default::default()
                 }),
-                levels: (0..levels).map(|l| srgb_view(&texture, Some(l))).collect(),
+                levels: (0..PANEL_LEVELS)
+                    .map(|l| srgb_view(&texture, Some(l)))
+                    .collect(),
             }
         })
     }

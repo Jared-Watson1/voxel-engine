@@ -218,7 +218,14 @@ fn a_turned_part_keeps_its_corners_normals_and_screens() {
 /// The assets that ship: no sheet is needed to load, stand and be lit.
 #[test]
 fn the_drawings_in_the_repo_load_and_build() {
-    for name in ["hauler", "shuttle", "fuel-pump", "mothership"] {
+    for name in [
+        "hauler",
+        "shuttle",
+        "escort",
+        "explorer",
+        "fuel-pump",
+        "mothership",
+    ] {
         let dir = repo("assets/models").join(name);
         let model = load(&dir).unwrap();
         assert_eq!(model.name, name);
@@ -227,6 +234,20 @@ fn the_drawings_in_the_repo_load_and_build() {
         let light = &built.mesh.light;
         assert!(light.lamps.iter().any(|&t| t != 0), "{name} is dark");
     }
+}
+
+/// Those that are about the main ship at once (D107), as `Renderer::gpu_memory` counts them.
+#[test]
+fn all_ships_fit_the_budget() {
+    let (mut bytes, mut ranges) = (0, 0);
+    for name in ["hauler", "mothership", "shuttle", "escort", "explorer"] {
+        let built = build(&load(&repo("assets/models").join(name)).unwrap(), 4).unwrap();
+        bytes += built.mesh.bytes();
+        ranges += built.mesh.ranges.len();
+    }
+    let all = vx_render::ship_gpu_bytes(bytes, ranges);
+    println!("meshes {bytes}, {ranges} ranges, all {all} bytes");
+    assert!(all < vx_core::Budgets::GPU_SHIP_BYTES, "{all}");
 }
 
 #[test]

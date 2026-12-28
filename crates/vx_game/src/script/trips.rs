@@ -38,6 +38,19 @@ fn look_at_the_map(name: &'static str) -> [Step; 4] {
     [Map(true), Shot(name), Wait(0.5), Map(false)]
 }
 
+/// The same once this share of a course is done, held up for a while before the picture.
+fn look_at_the_way(share: f64, name: &'static str) -> [Step; 6] {
+    use Step::{Map, Share, Shot, Wait};
+    [
+        Share(share),
+        Map(true),
+        Wait(3.0),
+        Shot(name),
+        Wait(0.5),
+        Map(false),
+    ]
+}
+
 fn go_out(to_x: f64) -> [Step; 7] {
     let [foot, sill, inside] = go_in();
     let (near, open) = (Step::Near(DOOR), Step::Use(DOOR));
@@ -167,6 +180,7 @@ fn home_by_course() -> Vec<Step> {
     let mut steps = vec![Wait(5.0), Shot("back"), StandUp];
     steps.extend(walk_aboard());
     steps.extend(sit());
+    steps.extend(look_at_the_way(0.3, "map-on-the-way-home"));
     steps.extend([Shot("down"), Arrive(Destination::Valley), Shot("landed")]);
     steps.extend([Press(KeyCode::KeyR), RunDown, Creep(3.0), StandUp]);
     steps.push(Wait(0.5));
@@ -209,7 +223,8 @@ fn visit() -> Vec<Step> {
 /// In the seat on the course to the main ship: until both doors are open.
 fn dock_by_course() -> Vec<Step> {
     use Step::{Arrive, Close, Door, Shot, Wait};
-    let mut steps = vec![
+    let mut steps = look_at_the_way(0.4, "map-to-the-main-ship").to_vec();
+    steps.extend([
         Close(200.0),
         Shot("main-ship"),
         Arrive(Destination::MainShip),
@@ -218,7 +233,7 @@ fn dock_by_course() -> Vec<Step> {
         Door(true),
         Wait(1.0),
         Shot("docked"),
-    ];
+    ]);
     steps.extend(look_at_the_map("map-docked"));
     steps
 }

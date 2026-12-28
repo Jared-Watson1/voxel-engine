@@ -39,6 +39,7 @@
 //! - `"bloom"`, `"exposure"`, `"tonemap"` and `"upscale"` (below a render scale of 1, M4.7):
 //!   `Budgets::POST_MS`; with the LUTs, the sky SH and the
 //!   lighting, `Budgets::SKY_AND_POST_MS`.
+//! - `"hologram"`, only while the map is held (D104): `Budgets::HOLOGRAM_GPU_MS`, 0.3 ms.
 //! - `"egui"`, with no budget of its own.
 
 use std::sync::Arc;
