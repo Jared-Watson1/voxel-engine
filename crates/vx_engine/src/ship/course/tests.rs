@@ -780,7 +780,7 @@ impl Trips {
         let (ships, id) = (&self.rig.ships, self.rig.id);
         Course::Meet {
             pose: ships.docking_pose(id, 0, self.main, 0).unwrap(),
-            from_m: ships.state(self.main).unwrap().pose.dir_out(DVec3::X) * 34.0,
+            from_m: ships.state(self.main).unwrap().pose.dir_out(DVec3::X) * 40.0,
         }
     }
 

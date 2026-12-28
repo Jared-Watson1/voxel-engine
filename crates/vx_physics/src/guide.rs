@@ -70,12 +70,13 @@ const TURNS_AT_LEAST_S: f64 = 1.5;
 /// The speed allowed is looked at so far ahead to brake as it falls, and with this lag.
 const BRAKES_AHEAD_S: f64 = 0.1;
 const BRAKES_LAG_S: f64 = 0.3;
-/// Below this share of the speed allowed it speeds up again: on its way to a place in space, and to
-/// a landing, where the last of the braking leaves it slower than it may be.
 /// Times this the part of a way that goes down is the share of the sink that it may end with.
 const DOWNWARDS: f64 = 1.6;
-const LONG_WAY_M: f64 = 60_000.0;
+/// Below this share of the speed allowed it speeds up again: on its way to a place in space, and to
+/// a landing nearer than the length below, where the last of the braking leaves it slower than it
+/// may be.
 const TOO_SLOW: [f64; 2] = [0.6, 0.25];
+const LONG_WAY_M: f64 = 60_000.0;
 /// A ship slower than this brakes without a word about it.
 const SLOW_M_S: f64 = 30.0;
 /// A ship that tumbled is upright from this cosine of its lean on, and with a spin below this.

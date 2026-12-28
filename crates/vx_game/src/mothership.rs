@@ -12,7 +12,7 @@ use crate::ships::mothership_path;
 /// The highest orbit that it takes, in radii of the planet.
 const HIGHEST_RADII: f64 = 20.0;
 /// How far out before the hatch the hauler lines up.
-pub const LINES_UP_M: f64 = 34.0;
+pub const LINES_UP_M: f64 = 40.0;
 /// Into the tank of a docked ship.
 const FILLS_KG_S: f64 = 200.0;
 /// The first dock of either ship, and the door of the hauler that belongs to it.
