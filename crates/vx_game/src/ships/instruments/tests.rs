@@ -288,6 +288,19 @@ fn the_thrust_bar_is_full_at_what_the_ship_may_use() {
     };
     s.thrusters = vec![at(share); model.physics.thrusters.len()];
     assert!((thrust_shown(&model.physics, &s) - 1.0).abs() < 1e-9);
+    let lights = |desc: &ShipDesc, s: &ShipState| {
+        let mut heat = HeatEase::default();
+        for _ in 0..(120 * 60) {
+            heat.step(thrust_shown(desc, s), 1.0 / 60.0);
+        }
+        let aux = Aux {
+            heat: heat.value,
+            ..aux()
+        };
+        read(s, &Controls::default(), 3.0, &aux).lights()[5]
+    };
+    assert_eq!(lights(&model.physics, &s).0, "ENGINE HOT");
+    assert!(lights(&model.physics, &s).1);
     // Taken back from a course the engines come down from more.
     s.thrusters.fill(at(1.0));
     assert_eq!(thrust_shown(&model.physics, &s), 1.0);
@@ -300,6 +313,7 @@ fn the_thrust_bar_is_full_at_what_the_ship_may_use() {
     });
     s.thrusters.fill(at(share));
     assert!((thrust_shown(&model.physics, &s) - share).abs() < 1e-9);
+    assert!(!lights(&model.physics, &s).1);
 }
 
 #[test]

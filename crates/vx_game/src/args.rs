@@ -82,11 +82,11 @@ OPTIONS:
                             water, with a walk aboard and outside; report in the BENCH-FLIGHT line
     --orbit-test            by script and the keys 1 to 3 from the valley to orbit, to the main ship and
                             through its rooms, and back to the valley, with a walk aboard on each
-                            way; report in the BENCH-TRIP line (about 18 minutes)
+                            way; report in the BENCH-TRIP line (about 11 minutes)
     --orbit-stage <part>    of --orbit-test all (default), or another trip: hand, to orbit and back by
                             the pilot's keys alone (about 12 minutes), courses, the same by the
-                            keys 1 and 3 (about 10 minutes), or direct, by the keys 2 and 3 to the
-                            main ship without a stop in orbit and back
+                            keys 1 and 3 (about 6 minutes), or direct, by the keys 2 and 3 to the
+                            main ship without a stop in orbit and back (about 9 minutes)
     --flight-shots <dir>    save a picture at each stage of --flight-test or --orbit-test; with
                             --no-overlay --auto-exposure, or they are covered and dark indoors
     --flight-log <file>     write the path of either, ten lines a second, as a table

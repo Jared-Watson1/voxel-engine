@@ -7,8 +7,9 @@
 //! which knows nothing of keys; [`Fast::fly`] reads the pilot.
 //!
 //! The speed holds when the keys are let go, but not above that of an orbit: high up a ship that is
-//! faster slows down to just under the speed of the orbit there, unless boost is held. So does one
-//! that the pilot takes from a course on its way, by some 2 km/s far up.
+//! faster slows down to just under the speed of the orbit there. With boost held it goes faster, but
+//! only as far as its engines can still hold it down at its height. One that the pilot takes from a
+//! course on its way slows down too, by some 2 km/s far up.
 
 use glam::{DMat3, DQuat, DVec2, DVec3};
 use rapier3d_f64::na::RealField;
@@ -757,9 +758,11 @@ impl Fast {
         self.lined_up
     }
 
-    /// A course begins or ends: the first push of the next waits again until the ship lies right.
+    /// A course begins or ends: the first push of the next waits again until the ship lies right, and
+    /// by hand it is seen anew whether the ship is too fast.
     pub fn begin(&mut self) {
         self.lined_up = false;
+        self.too_fast = false;
     }
 
     /// Holds no speed over the ground any more.

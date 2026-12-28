@@ -1172,20 +1172,27 @@ fn leaves_orbit(ship: &mut Flown, seconds: f64, keys: Controls) -> (f64, u32, [f
 /// Boost ends at the speed at which the engines still hold the height, and stays there.
 #[test]
 fn boost_out_of_an_orbit_settles() {
-    let mut ship = in_orbit("freighter", freighter(), valley());
-    let start_m = ship.state().height_m;
     let keys = Controls {
         ahead: 1.0,
         boost: true,
         ..Controls::default()
     };
-    let (_, turns, last, now) = leaves_orbit(&mut ship, 120.0, keys);
-    assert_eq!(turns, 0);
-    assert!(last[1] - last[0] < 5.0 && now.climb.abs() < 1.0, "{last:?}");
-    assert!((now.height - start_m).abs() < 200.0);
-    // The keys let go: one braking down to the orbit there (D94).
-    let (_, turns, _, now) = leaves_orbit(&mut ship, 60.0, Controls::default());
-    assert!(turns == 0 && (now.star - now.round).abs() < 5.0);
+    for (cargo_kg, half) in [(0.0, false), (12_000.0, false), (0.0, true)] {
+        println!("@ {cargo_kg} kg aboard, one engine at half {half}");
+        let mut ship = in_orbit("freighter", freighter(), valley());
+        ship.physics.load(ship.id, 10_000.0, cargo_kg);
+        if half {
+            ship.physics.limit_thruster(ship.id, 0, 0.5);
+        }
+        let start_m = ship.state().height_m;
+        let (_, turns, last, now) = leaves_orbit(&mut ship, 120.0, keys);
+        assert_eq!(turns, 0);
+        assert!(last[1] - last[0] < 5.0 && now.climb.abs() < 1.0, "{last:?}");
+        assert!((now.height - start_m).abs() < 200.0);
+        // The keys let go: one braking down to the orbit there (D94).
+        let (_, turns, _, now) = leaves_orbit(&mut ship, 60.0, Controls::default());
+        assert!(turns == 0 && (now.star - now.round).abs() < 5.0);
+    }
 }
 
 /// Against the spin an orbit is far faster over the ground, and no less an orbit.

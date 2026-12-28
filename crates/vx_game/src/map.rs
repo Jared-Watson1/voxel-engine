@@ -219,6 +219,10 @@ impl Map {
         let screen = egui.content_rect();
         let id = egui::Id::unique("map");
         let painter = egui.layer_painter(egui::LayerId::new(egui::Order::Background, id));
+        // Without a picture there is no globe, and nothing to wait for.
+        if ctx.hologram.has_failed() {
+            return;
+        }
         if ctx.hologram.picture().is_none() {
             let at = screen.lerp_inside(vec2(0.5, 0.62));
             let font = FontId::proportional(FONT_PT);

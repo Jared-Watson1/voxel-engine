@@ -613,6 +613,7 @@ fn by_courses(mut rig: Rig, stage: Stage) -> Results {
     let wanted = stage.courses();
     assert_eq!(rig.results.missed_courses(wanted), Vec::<String>::new());
     assert!(!rig.results.hull_on_ground);
+    println!("{stage:?}: {:.1} minutes in all", rig.t / 60.0);
     assert_eq!(rig.results.progress_falls, 0);
     if stage == Stage::All {
         assert_eq!(rig.results.missed_visit(), Vec::<String>::new());
