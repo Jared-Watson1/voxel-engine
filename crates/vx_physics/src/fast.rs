@@ -112,9 +112,12 @@ const SWINGS_S: f64 = 0.5;
 /// So much slower the push builds up meanwhile: the turn of the hull adds to it.
 const WAITS_BUILD: f64 = 0.7;
 const IN_AIR_M_S2: f64 = 0.5;
-/// Above this share of the acceleration the round flight takes, a ship cannot hold its height and
-/// slow down: of all there is these parts go down and back.
-const BENDS_MOST: f64 = 0.7;
+/// Shares of the thrust that may go into holding a ship down that is faster than an orbit: the most
+/// that the keys ahead lead to, and those between which a ship that came by more, as from a course,
+/// begins and ends to slow down before anything else. It does so with these parts of all there is,
+/// down and back.
+const HELD_DOWN: f64 = 0.5;
+const TOO_FAST: [f64; 2] = [0.55, 0.7];
 const HOLDS_SHARE: f64 = 0.6;
 const SLOWS_SHARE: f64 = 0.8;
 /// Level part of a push down that does not tell yet which way round the ship turns for it.
@@ -493,15 +496,25 @@ impl<'a> Place<'a> {
     /// The speed over the ground along `way` at which the ship weighs nothing. `None` where no
     /// speed that way does that.
     pub fn round_speed(&self, way: DVec3) -> Option<f64> {
+        self.speed_that_weighs(way, 0.0)
+    }
+
+    /// The same for a weight per kilogram, less than 0 for a ship that has to be held down.
+    fn speed_that_weighs(&self, way: DVec3, weight_m_s2: f64) -> Option<f64> {
         let centre = self.senses.weight.centre_out_m();
         let falls = |v: DVec3| -(self.senses.around.gravity_m_s2(centre, v)).dot(self.up);
         let still = falls(DVec3::ZERO);
         // The turning of the planet adds a part that goes with the speed.
         let turning = falls(way) - still;
         let r = self.radius_m;
-        let inside = turning * turning + 4.0 * still / r;
+        let inside = turning * turning + 4.0 * (still - weight_m_s2) / r;
         let speed = 0.5 * r * (turning + inside.max(-0.0).sqrt());
         (inside >= 0.0 && speed >= 0.0).then_some(speed)
+    }
+
+    /// The speed over the ground along `way` at which it takes `held_m_s2` to hold the ship down.
+    fn held_down_speed(&self, way: DVec3, held_m_s2: f64) -> f64 {
+        self.speed_that_weighs(way, -held_m_s2).unwrap_or(0.0)
     }
 
     /// The ship's weight per kilogram as it moves now, below 0 where it would rise by itself.
@@ -633,6 +646,8 @@ pub(crate) struct Fast {
     turned_away: bool,
     /// Too near the ground to turn over for a push.
     low: bool,
+    /// Slows down before anything else, see [`TOO_FAST`].
+    too_fast: bool,
     arc: Arc,
     /// How far the hull is off the attitude wished for, in ship space.
     off_rad: DVec3,
@@ -671,6 +686,7 @@ impl Fast {
             bow,
             turned_away: false,
             low: false,
+            too_fast: false,
             arc: Arc::new(senses),
             off_rad: DVec3::ZERO,
             lined_up: false,
@@ -727,6 +743,17 @@ impl Fast {
     #[cfg(test)]
     pub fn nose_rad(&self) -> f64 {
         self.nose_rad
+    }
+
+    /// Whether a ship on a course has turned for its push.
+    #[cfg(test)]
+    pub fn is_lined_up(&self) -> bool {
+        self.lined_up
+    }
+
+    /// A course begins or ends: the first push of the next waits again until the ship lies right.
+    pub fn begin(&mut self) {
+        self.lined_up = false;
     }
 
     /// Holds no speed over the ground any more.
@@ -868,6 +895,11 @@ impl Fast {
             self.held_m_s
         };
         along = capped(along).min(most);
+        // No faster than the ship can still be held down, unless it is to rise.
+        let there_is = THRUST_SHARE * place.thrust_m_s2;
+        if climbs <= 0.0 {
+            along = along.min(place.held_down_speed(self.way, HELD_DOWN * there_is));
+        }
         let asks = self.ground_ahead(controls, globe, place, view, along, sink);
         self.over_m = asks.over_m;
         along = along.min(asks.speed_m_s);
@@ -921,13 +953,16 @@ impl Fast {
         self.turn_rad_s += (-axis(controls.turn) * most_turn - self.turn_rad_s).clamp(-step, step);
         self.way = turn_about(up, self.turn_rad_s * senses.dt_s) * self.way;
 
-        let limit = self.accel_limit(place);
-        if place.bend_m_s2.length() > BENDS_MOST * limit && climbs == 0.0 {
-            // Far too fast to keep the height with what the engines give a pilot, as after a course
-            // near its top speed: most of the push slows the ship down, and the rest holds it.
+        // Far too fast to keep the height with what the engines give a pilot, as after a course near
+        // its top speed: most of the push slows the ship down, and the rest holds it.
+        let from = TOO_FAST[usize::from(!self.too_fast)] * there_is;
+        self.too_fast = -place.weight() > from && climbs <= 0.0 && !has_to;
+        if self.too_fast {
             self.held_radius_m = None;
-            return place.bend_m_s2.normalize() * (HOLDS_SHARE * limit)
-                - place.level_m_s.normalize_or_zero() * (SLOWS_SHARE * limit);
+            let back = SLOWS_SHARE * self.accel_limit(place).min(there_is);
+            return place.falls_m_s2()
+                - up * (HOLDS_SHARE * there_is)
+                - place.level_m_s.normalize_or_zero() * back;
         }
         off_level.normalize_or_zero() * level_accel
             + up * climb_accel
