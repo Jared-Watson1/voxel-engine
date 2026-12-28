@@ -355,6 +355,7 @@ impl Physics {
         let progress = guide.progress();
         if let Some(ship) = self.ships.get_mut(&id) {
             ship.guide = Some(guide);
+            ship.computer.begin_course();
             ship.state.course = Some(progress);
             ship.state.course_end = None;
             ship.wake();
@@ -770,11 +771,7 @@ impl Ship {
         self.hold_back(around, dt_s);
         // An empty tank leaves the main thrusters a share (D97).
         let has_fuel = self.state.fuel_kg > 0.0;
-        let reserve = if has_fuel {
-            1.0
-        } else {
-            self.desc.tank.reserve_thrust.clamp(0.0, 1.0)
-        };
+        let reserve = self.reserve();
         for (i, thruster) in self.desc.thrusters.iter().enumerate() {
             self.fuelled[i] = if thruster.main {
                 self.limits[i] * reserve * self.throttle
@@ -865,6 +862,15 @@ impl Ship {
         self.throttle = share + (1.0 - share) * self.strong;
     }
 
+    /// The share of their thrust that the tank leaves the main thrusters.
+    fn reserve(&self) -> f64 {
+        if self.state.fuel_kg > 0.0 {
+            1.0
+        } else {
+            self.desc.tank.reserve_thrust.clamp(0.0, 1.0)
+        }
+    }
+
     /// The strength that it takes to end the fall there is before the ground, with engines that give
     /// `share` of their thrust by hand.
     fn falls_with(&self, around: &dyn Surroundings, share: f64) -> f64 {
@@ -879,7 +885,8 @@ impl Ship {
         let thrust_n: f64 = (engines.filter(|(t, _)| t.main))
             .map(|(t, limit)| t.max_n * limit)
             .sum();
-        let brakes = (share * thrust_n / self.weight.mass_kg - gravity.length()).max(1.0);
+        let brakes =
+            (share * self.reserve() * thrust_n / self.weight.mass_kg - gravity.length()).max(1.0);
         let takes = sink * sink / (2.0 * self.state.height_m.max(1.0));
         let [from, to] = CATCHES;
         ((takes / brakes - from) / (to - from)).clamp(0.0, 1.0)
@@ -1002,6 +1009,7 @@ pub(crate) struct Inside {
     pub limits: crate::fast::Limits,
     pub sink_m_s: f64,
     pub nose_rad: f64,
+    pub lined_up: bool,
     /// Push of the air and the greatest thrust, per kilogram.
     pub air_m_s2: f64,
     pub thrust_m_s2: f64,
@@ -1036,6 +1044,7 @@ impl Physics {
             air_m_s2: crate::fast::air(&senses).0.length(),
             thrust_m_s2: senses.thrust_n() / senses.weight.mass_kg,
             off_rad: ship.computer.fast().map_or(DVec3::ZERO, |f| f.off_rad()),
+            lined_up: ship.computer.fast().is_some_and(|f| f.is_lined_up()),
             nose_rad: ship.computer.fast().map_or(0.0, |f| f.nose_rad()),
             wished_m_s2: ship.computer.fast().map_or(DVec3::ZERO, |f| f.accel_m_s2),
         })

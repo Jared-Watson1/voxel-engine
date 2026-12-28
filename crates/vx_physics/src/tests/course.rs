@@ -568,7 +568,16 @@ fn taking_over_in_every_phase() {
                 held.level, last.level, last.star, last.round
             );
             if held.star > held.round {
-                assert!((last.star - last.round).abs() < 10.0);
+                // Seen from the weight: low down the spin counts only in part, and the ship follows
+                // the speed at which it weighs nothing there.
+                let state = ship.state();
+                let (at, v) = (state.pose.position_m, state.velocity_m_s);
+                let (r, up) = (at.length(), at.normalize());
+                let level = v.reject_from_normalized(up).length();
+                let weighs = level * level / r + Turning.gravity_m_s2(at, v).dot(up);
+                let over = weighs * r / (last.star + last.round);
+                println!("@ {over:.1} m/s over the orbit");
+                assert!(over.abs() < 5.0);
             } else if held.level > 60.0 {
                 // A slower one goes on where it faces.
                 assert!(last.level > held.level - 10.0);
@@ -1491,13 +1500,66 @@ fn a_ship_taken_back_in_its_orbit_keeps_nothing_of_the_course() {
     assert_eq!(ship.inside().nose_rad, 0.0);
 }
 
+/// The ship that has turned for the push of one course has yet to turn for that of the next.
+#[test]
+fn a_new_course_lines_up_again() {
+    let mut ship = in_orbit("freighter", freighter(), valley());
+    for replaced in [true, false] {
+        ship.physics.load(ship.id, 10_000.0, 0.0);
+        ship.physics
+            .set_course(ship.id, to_berth(), &Turning)
+            .unwrap();
+        ship.until(60.0, Controls::default(), |s, _| s.inside().lined_up);
+        assert!(ship.inside().lined_up);
+        if !replaced {
+            ship.physics.end_course(ship.id);
+            assert!(!ship.inside().lined_up);
+        }
+        ship.physics
+            .set_course(ship.id, to_berth(), &Turning)
+            .unwrap();
+        assert!(!ship.inside().lined_up);
+    }
+}
+
+/// A ship that ran dry on its course brakes with the reserve alone, and keeps the strength of the
+/// course for as long as its fall takes that.
+#[test]
+fn a_fall_on_the_reserve_keeps_the_strength_of_the_course() {
+    let (up, ahead) = valley();
+    let up = up.normalize();
+    let desc = freighter();
+    let mut lows = vec![];
+    for (cargo_kg, height_m, sinks) in [
+        (0.0, 500.0, 110.0),
+        (6000.0, 500.0, 95.0),
+        (12_000.0, 300.0, 60.0),
+    ] {
+        let pose = Turning::at(up, height_m, ahead);
+        let mut ship = Flown::new("freighter", desc.clone(), pose, up * -sinks);
+        let orbit = Course::Orbit { height_m: 40_000.0 };
+        ship.physics.set_course(ship.id, orbit, &Turning).unwrap();
+        ship.step(Controls::default());
+        ship.physics.load(ship.id, 0.0, cargo_kg);
+        ship.physics.end_course(ship.id);
+        let mut least = f64::INFINITY;
+        ship.until(30.0, Controls::default(), |s, now| {
+            least = least.min(clearance_m(s));
+            now.climb > -1.0
+        });
+        println!("@ dry with {cargo_kg} kg at {height_m} m, sinks {sinks}: least {least:.0} m");
+        lows.push(least);
+    }
+    assert!(lows.iter().all(|&m| m > 2.0), "{lows:.1?}");
+}
+
 /// A course set in a fall ends the fall first, whatever the ground and however the ship lies.
 #[test]
 fn a_course_set_in_a_fall_stays_off_the_ground() {
     let (up, ahead) = valley();
     let up = up.normalize();
     let bow = Turning::at(up, 0.0, ahead).dir_out(DVec3::NEG_Z);
-    let mut hits = 0;
+    let (mut hits, mut goes, mut refused) = (0, 0, vec![]);
     for rise in [0.0, 0.3, 1.0] {
         for (height_m, turned, sinks, along) in [
             (400.0, false, 80.0, 0.0),
@@ -1527,6 +1589,14 @@ fn a_course_set_in_a_fall_stays_off_the_ground() {
                     pose: far,
                     from_m: far.dir_out(DVec3::X) * 40.0,
                 },
+                // On the level ground behind the start.
+                Course::Land {
+                    at_m: Turning::at(up, 0.0, ahead)
+                        .point_out(DVec3::Z * 9000.0)
+                        .normalize()
+                        * Turning::GLOBE.radius_m,
+                    ahead: bow,
+                },
             ] {
                 let mut ship = Flown::new("freighter", freighter(), pose, bow * along - up * sinks);
                 ship.around = Box::new(Range {
@@ -1536,6 +1606,12 @@ fn a_course_set_in_a_fall_stays_off_the_ground() {
                     rise,
                 });
                 let set = ship.physics.set_course(ship.id, course, &*ship.around);
+                match &set {
+                    Ok(_) => goes += 1,
+                    Err(e) => {
+                        refused.push(format!("{course:?} at {height_m} m, slope {rise}: {e}"))
+                    }
+                }
                 let mut least = f64::INFINITY;
                 let end = ship.until(40.0, Controls::default(), |s, now| {
                     least = least.min(clearance_m(s));
@@ -1551,5 +1627,7 @@ fn a_course_set_in_a_fall_stays_off_the_ground() {
             }
         }
     }
+    println!("@ {goes} go, refused {refused:#?}");
     assert_eq!(hits, 0);
+    assert_eq!(refused, Vec::<String>::new());
 }
