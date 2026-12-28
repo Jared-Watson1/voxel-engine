@@ -204,6 +204,22 @@ fn a_new_world_brings_its_own_picture() {
     assert!(hologram.take_new_picture().is_none());
 }
 
+/// A job that ends without a picture, as one that panics does.
+#[test]
+fn a_picture_that_fails_is_given_up() {
+    let mut hologram = Hologram::default();
+    let (tx, rx) = channel();
+    hologram.making = Some(Making {
+        picture: rx,
+        cancel: CancelToken::new(),
+    });
+    assert!(hologram.take_new_picture().is_none() && !hologram.has_failed());
+    drop(tx);
+    assert!(hologram.take_new_picture().is_none() && hologram.has_failed());
+    // The second frame has nothing more to log.
+    assert!(hologram.making.is_none());
+}
+
 #[test]
 fn it_lags_a_view_that_turns_and_stays_in_the_picture() {
     let mut hologram = open();

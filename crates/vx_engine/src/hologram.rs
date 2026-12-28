@@ -85,6 +85,7 @@ pub struct Hologram {
     radius_m: f64,
     picture: Option<HologramMap>,
     making: Option<Making>,
+    failed: bool,
     marks: Vec<HologramMark>,
     lines: Vec<ShownLine>,
     turn: Turn,
@@ -161,9 +162,15 @@ impl Hologram {
         self.picture.as_ref()
     }
 
+    /// Whether the picture of this world could not be made. The log says so once.
+    pub fn has_failed(&self) -> bool {
+        self.failed
+    }
+
     /// Makes the picture of another world, in place of the one it had.
     pub(crate) fn change_worlds(&mut self, sampler: &Arc<PlanetSampler>, jobs: &JobSystem) {
         self.picture = None;
+        self.failed = false;
         self.open = 0.0;
         self.radius_m = sampler.radius_m();
         self.marks.clear();
@@ -196,8 +203,9 @@ impl Hologram {
             }
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
-                tracing::error!("the hologram's picture was not made");
+                tracing::error!("the hologram's picture was not made, there is no map");
                 self.making = None;
+                self.failed = true;
                 None
             }
         }

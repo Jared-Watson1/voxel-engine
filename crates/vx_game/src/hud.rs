@@ -471,7 +471,8 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
     }
 }
 
-/// The middle of the prompt `i`, down from the crosshair. `over` it they leave free what is under it.
+/// The middle of the prompt `i`, down from the crosshair. In the seat the prompts lie `over` the
+/// crosshair, since the panel is under it.
 fn prompt_pt(over: bool, i: usize) -> f32 {
     let first = if over { PROMPTS_SEATED_PT } else { PROMPTS_PT };
     first + PROMPT_EVERY_PT * i as f32

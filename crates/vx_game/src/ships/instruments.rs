@@ -112,16 +112,16 @@ pub struct OrbitReading {
     pub period_s: f64,
 }
 
-/// Engine heat: the mean thrust eased over [`HEAT_TIME_S`].
+/// Engine heat: the thrust as [`thrust_shown`] eased over [`HEAT_TIME_S`]. Only the panel reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct HeatEase {
     pub value: f64,
 }
 
 impl HeatEase {
-    pub fn step(&mut self, mean_thrust: f64, dt_s: f64) {
+    pub fn step(&mut self, thrust: f64, dt_s: f64) {
         let k = 1.0 - (-dt_s / HEAT_TIME_S).exp();
-        self.value += (mean_thrust.clamp(0.0, 1.0) - self.value) * k;
+        self.value += (thrust.clamp(0.0, 1.0) - self.value) * k;
     }
 }
 
@@ -153,14 +153,14 @@ fn step_range(mut now: usize, value: f64, ranges: &[f64]) -> usize {
 }
 
 /// Mean share of the greatest thrust over the main engines.
-pub fn mean_thrust(thrusters: &[Thruster], state: &ShipState) -> f64 {
+fn mean_thrust(thrusters: &[Thruster], state: &ShipState) -> f64 {
     let mains = thrusters.iter().zip(&state.thrusters).filter(|t| t.0.main);
     let (sum, count) = mains.fold((0.0, 0), |(sum, n), t| (sum + t.1.thrust, n + 1));
     sum / f64::from(count.max(1))
 }
 
-/// The same for the thrust bar: of all there is on a course, and by hand of the part of it that the
-/// keys may use (D102).
+/// The same for the thrust bar and the engine heat: of all there is on a course, and by hand of the
+/// part of it that the keys may use (D102).
 pub fn thrust_shown(desc: &ShipDesc, state: &ShipState) -> f64 {
     let may = if state.course.is_some() {
         1.0

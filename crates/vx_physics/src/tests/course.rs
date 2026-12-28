@@ -231,7 +231,9 @@ fn to_a_point_far_up_and_back() {
     assert!(away < 1.0 && turned > 0.999 && state.touchdown_m_s < 1.0);
     assert_eq!(state.mode, FlightMode::Landed);
     foretold(&back, needs_kg);
-    assert!(trip.seconds < 330.0 && back.seconds < 400.0);
+    println!("@ {:.0} s there, {:.0} s back", trip.seconds, back.seconds);
+    // The goals from the valley to the main ship and home (D102).
+    assert!(trip.seconds < 240.0 && back.seconds < 300.0);
 }
 
 /// What the engine half of the courses asks for: a ship may ask at a dock, asleep or held, a dock ends
