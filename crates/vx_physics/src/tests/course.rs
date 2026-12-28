@@ -1142,6 +1142,8 @@ struct Point {
     /// Speed towards the point that the way leads to before its last stretch.
     towards: f64,
     nose_deg: f64,
+    /// The push to starboard of the way against the stars, in m/s2.
+    aside: f64,
 }
 
 struct Path {
@@ -1179,7 +1181,9 @@ fn path(ship: &mut Flown, name: &'static str, course: Course) -> Path {
             Course::Land { at_m, .. } => at_m - at,
             Course::Orbit { .. } => up,
         };
+        let star = state.velocity_m_s + Turning::GLOBE.spin_rad_s.cross(at);
         points.push(Point {
+            aside: now.accel.dot(star.cross(up).normalize_or_zero()),
             now: Moment {
                 t: now.t - begin,
                 ..*now
@@ -1353,6 +1357,29 @@ fn pushes(points: &[Point], deep: f64) -> Vec<(f64, f64)> {
     found
 }
 
+/// Out of the dock and down to an orbit: the phase says so while the ship brakes, and the turn round
+/// before that throws nobody from one side to the other.
+#[test]
+fn the_way_from_the_dock_to_an_orbit_brakes_without_a_sway() {
+    let p = paths().iter().find(|p| p.name == "dock to orbit").unwrap();
+    let mut brakes = 0;
+    for pair in p.points.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        brakes += u32::from(a.phase != Phase::Brake && b.phase == Phase::Brake);
+        if b.now.speed < a.now.speed - 1.0 {
+            assert_eq!(b.phase, Phase::Brake, "slows down at {:.1} s", b.now.t);
+        }
+    }
+    assert_eq!(brakes, 1);
+    // The way out of the dock itself leads aside.
+    let high = p.points.iter().filter(|q| q.now.speed > 1000.0);
+    let [low, high] = high.fold([0.0_f64; 2], |[low, high], q| {
+        [low.min(q.aside), high.max(q.aside)]
+    });
+    println!("@ aside from {low:.1} to {high:.1} m/s2");
+    assert!(low.min(-high) > -15.0 && low.max(-high) > -6.0);
+}
+
 /// One push to get under way, one turn round and one braking: no pulses, and no speed gained again
 /// that was braked away before.
 #[test]
@@ -1374,8 +1401,8 @@ fn a_course_pushes_once_and_brakes_once() {
         let top = (0..p.points.len())
             .max_by(|&a, &b| speed(&p.points[a]).total_cmp(&speed(&p.points[b])))
             .unwrap();
-        let (up, down) = p.points.split_at(top);
-        let (up, down) = (pushes(up, 20.0), pushes(down, 20.0));
+        // The greatest speed may lie within the turn round, where the braking already begins.
+        let all = pushes(&p.points, 20.0);
         let mut least = f64::INFINITY;
         let mut again = (0.0, 0.0);
         for q in &p.points[top..] {
@@ -1385,7 +1412,7 @@ fn a_course_pushes_once_and_brakes_once() {
             }
         }
         println!(
-            "@ {}: turns {turns}, brakes {brakes}, top at {:.1} s, up {up:.1?}, down {down:.1?}, \
+            "@ {}: turns {turns}, brakes {brakes}, top at {:.1} s, pushes {all:.1?}, \
              {:.1} m/s again at {:.1} s",
             p.name, p.points[top].now.t, again.0, again.1
         );
@@ -1395,7 +1422,7 @@ fn a_course_pushes_once_and_brakes_once() {
         } else {
             5.0
         };
-        if turns > 1 || brakes > 1 || up.len() > 1 || down.len() > 1 || again.0 > gains {
+        if turns > 1 || brakes > 1 || all.len() > 2 || again.0 > gains {
             wrong.push(p.name);
         }
     }

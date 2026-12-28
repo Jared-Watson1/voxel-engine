@@ -179,6 +179,9 @@ pub(crate) struct Order {
     pub nose_rad: f64,
     /// The push waits until the ship nearly lies right for it.
     pub waits: bool,
+    /// The bow comes round to `face` during a push straight up or down, where any heading does, so
+    /// that the turn at its end is a pitch alone and throws nobody aside.
+    pub comes_round: bool,
 }
 
 /// The way from a place to the goal, at that place.
@@ -325,6 +328,7 @@ impl Leaves {
             pose: None,
             nose_rad: 0.0,
             waits: false,
+            comes_round: false,
         }
     }
 }
@@ -750,6 +754,7 @@ impl Guide {
                         pose: Some(pose.orientation),
                         nose_rad: 0.0,
                         waits: false,
+                        comes_round: false,
                     },
                 ),
             Course::Land { at_m, ahead } if self.phase >= Phase::Approach => {
@@ -963,6 +968,7 @@ impl Guide {
             pose: None,
             nose_rad: 0.0,
             waits: self.phase == Phase::Go,
+            comes_round: false,
         }
     }
 
@@ -1087,7 +1093,14 @@ impl Guide {
         } else {
             let soon = around * LEVEL_SOON;
             let soon = soon.clamp_length_max((most * most - climb * climb).max(0.0).sqrt());
-            (soon - place.level_m_s) * SPEED_GAIN
+            let soon = (soon - place.level_m_s) * SPEED_GAIN;
+            if to > 0.0 {
+                soon
+            } else {
+                // On a way down the end of the push leaves thrust for this just before the ship
+                // turns round to brake. More than the braking has of it would turn the hull aside.
+                soon.clamp_length_max(off.length() / ends_s)
+            }
         };
         let accel_m_s2 = level_accel.clamp_length_max(rest) + up * up_accel + place.bend_m_s2;
         let nose_rad = if ends || rise_m < ORBIT_NEAR_M {
@@ -1106,6 +1119,7 @@ impl Guide {
             pose: None,
             nose_rad,
             waits: self.phase == Phase::Go,
+            comes_round: to < 0.0,
         }
     }
 
@@ -1121,6 +1135,7 @@ impl Guide {
             pose: None,
             nose_rad: 0.0,
             waits: false,
+            comes_round: false,
         }
     }
 
@@ -1274,6 +1289,7 @@ fn come_down(place: &Place, at_m: DVec3, ahead: DVec3, holds_m_s: f64) -> Order 
         pose: None,
         nose_rad: 0.0,
         waits: false,
+        comes_round: false,
     }
 }
 

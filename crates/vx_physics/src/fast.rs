@@ -141,6 +141,8 @@ const NOSE_GAIN: f64 = 0.3;
 const NOSE_TURNS_RAD_S2: f64 = 0.05;
 /// Cosine of the angle over which fixed engines turn to their push first and to the bow after.
 const MAST_FIRST: f64 = 0.94;
+/// How fast the bow comes round to the way during a push straight up or down.
+const COMES_ROUND_RAD_S: f64 = 0.1;
 /// Share of the thrust along the ground from which that has a direction to turn to, for a push up
 /// and for one down: a ship on its head would roll round and round after a small one.
 const LEVEL_SHARE: [f64; 2] = [0.17, 0.5];
@@ -653,6 +655,8 @@ pub(crate) struct Fast {
     off_rad: DVec3,
     /// A ship on a course has turned for its push, and waits with it no more.
     lined_up: bool,
+    /// As its order says.
+    comes_round: bool,
     /// How far down the nose of a hull points that lies as it likes: 0 but on a course into an
     /// orbit, which ends with the horizon in view.
     nose_rad: f64,
@@ -690,6 +694,7 @@ impl Fast {
             arc: Arc::new(senses),
             off_rad: DVec3::ZERO,
             lined_up: false,
+            comes_round: false,
             nose_rad: 0.0,
             over_m: f64::INFINITY,
             lookout: calm.map_or_else(Lookout::default, |c| c.lookout.clone()),
@@ -722,6 +727,7 @@ impl Fast {
         };
         let place = Place::new(senses, fast, up, view.height_m);
         self.nose_rad = 0.0;
+        self.comes_round = false;
         // The key ahead asks for no more than the round orbit, which the ship is in.
         let coasts = axis(controls.up) == 0.0
             && axis(controls.starboard) == 0.0
@@ -784,6 +790,7 @@ impl Fast {
             .unwrap_or_else(|| heading(&senses.state.pose, place.up));
         self.goes_on(place, faces);
         self.nose_rad = order.nose_rad;
+        self.comes_round = order.comes_round;
         // A ship that turns far for its first push gives all of it only once it nearly lies right:
         // engines that already push that hard have nothing left to end the turn with. In air they
         // hold on, and without jets the push itself turns the ship. A hull that still swings is not
@@ -1393,7 +1400,14 @@ impl Fast {
         } else if along.length() > LEVEL_SHARE[usize::from(aim.dot(up) < 0.0)] {
             along.normalize()
         } else {
-            level(self.bow, up).try_normalize().unwrap_or(face)
+            let bow = level(self.bow, up).try_normalize().unwrap_or(face);
+            let to = RealField::atan2(face.dot(up.cross(bow)), face.dot(bow));
+            let most = if self.comes_round {
+                COMES_ROUND_RAD_S * senses.dt_s
+            } else {
+                0.0
+            };
+            turn_about(up, to.clamp(-most, most)) * bow
         };
         self.bow = bow;
         let (mut pitch, mut lean, within) = tilt(bow);
