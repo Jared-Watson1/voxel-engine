@@ -1204,6 +1204,7 @@ pub mod tests {
         pitch: 0.0,
         roll: 0.0,
         boost: false,
+        aim: None,
     };
 
     fn on_course(height_m: f64) -> Seen {

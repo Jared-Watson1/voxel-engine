@@ -3,6 +3,7 @@
 //! [`ShipDesc`]. Knows nothing of rendering, input or a particular ship.
 
 mod agility;
+mod aim;
 mod allocate;
 mod computer;
 mod course;

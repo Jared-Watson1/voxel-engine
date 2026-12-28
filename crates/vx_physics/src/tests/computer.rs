@@ -356,7 +356,7 @@ fn the_axes_are_shares_with_the_computer_off() {
     });
     assert_eq!(hang.last().mode, FlightMode::Manual);
     assert!(hang.last().velocity.length() < 0.5);
-    // Half a turn axis for 1 s, and the turn stays when it is let go.
+    // Half a turn axis for 1 s, and the turn dies out when it is let go (D109).
     let set = |c: &mut Controls| {
         c.computer = false;
         c.up = share;
@@ -365,22 +365,22 @@ fn the_axes_are_shares_with_the_computer_off() {
         set(c);
         c.turn = 0.5;
     });
-    pilot.fly(0.3, set);
     let turning = pilot.state().spin_rad_s.length();
     // 0.3 rad/s2 for 1 s, against the damping of the air over the moment of inertia.
-    // The fuel sits at the centre of mass and adds none.
+    // The fuel sits at the centre of mass and adds none. The engines answer late.
     let inertia = 28_400.0 * (3.0 * 3.0 + 7.5 * 7.5) / 3.0;
     let fade: f64 = 2.0e5 * (1.2 / 1.225) / inertia;
-    let expected = 0.3 * (1.0 - (-fade).exp()) / fade * (-0.3 * fade).exp();
+    let expected = 0.3 * (1.0 - (-fade).exp()) / fade;
     assert_near(
         "turn after 1 s of half the axis, rad/s",
         turning,
         expected,
-        0.02,
+        0.05,
     );
-    pilot.fly(2.0, set);
+    pilot.fly(4.0, set);
     let later = pilot.state().spin_rad_s.length();
-    assert_near("turn 2 s later", later, turning * (-2.0 * fade).exp(), 0.02);
+    println!("turn 4 s later {later:.4} rad/s");
+    assert!(later < 0.02);
     // The computer catches what the hand left.
     let caught = pilot.fly(15.0, |_| {});
     caught.report("hauler: computer on again");
@@ -492,6 +492,7 @@ fn a_beginner_who_lets_go_is_safe() {
                         pitch,
                         roll,
                         boost,
+                        aim: None,
                     };
                 });
                 worst = worst.max(track.most(|s| s.tilt_deg));

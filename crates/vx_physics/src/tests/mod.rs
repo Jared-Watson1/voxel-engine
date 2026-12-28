@@ -2,6 +2,7 @@
 //! 300 km planet, where down is not -Y.
 
 mod ahead;
+mod aim;
 mod computer;
 mod course;
 mod fast;

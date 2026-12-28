@@ -56,6 +56,11 @@ pub struct Controls {
     /// Roll to starboard. Read with the computer off.
     pub roll: f64,
     pub boost: bool,
+    /// The direction to come round to and to fly along, in the frame the ships move in (D109). Read
+    /// in the air with the computer on, where it takes the place of `turn` and, with `up` at rest,
+    /// climbs and dives. What is no direction, and what points nearly straight up or down, is left
+    /// out.
+    pub aim: Option<DVec3>,
 }
 
 impl Default for Controls {
@@ -71,6 +76,7 @@ impl Default for Controls {
             pitch: 0.0,
             roll: 0.0,
             boost: false,
+            aim: None,
         }
     }
 }

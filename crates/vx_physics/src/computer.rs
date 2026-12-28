@@ -7,9 +7,11 @@
 //! are slow.
 
 use glam::{DMat3, DQuat, DVec2, DVec3};
+use rapier3d_f64::na::RealField;
 use vx_core::Pose;
 
 use crate::agility::Agility;
+use crate::aim::{self, Steer};
 use crate::allocate::{Allocator, LEAST_TO_SWING, Wish};
 use crate::fast::{self, Fast};
 use crate::forces::ThrusterTarget;
@@ -61,6 +63,14 @@ const TURN_ACCEL_RAD_S2: f64 = 0.3;
 const TURN_LEAN_SHARE: f64 = 0.9;
 /// Turn that a full axis gives with the computer off.
 const MANUAL_SPIN_RAD_S2: f64 = 0.6;
+/// Share of a spin that is taken back per second about an axis whose key is let go (D109).
+const MANUAL_DAMPING: f64 = 1.5;
+/// How far the nose points along a climb or a dive towards a direction (D109), and how fast it
+/// follows, as [`LEAN_RATE`].
+const MOST_NOSE_RAD: f64 = 0.3;
+const NOSE_RATE: f64 = 1.5;
+/// Greatest climb towards a direction, as a share of the speed over the ground.
+const STEEPEST_CLIMB: f64 = 0.5;
 /// Time over which the push of air on the hull is measured.
 const AIR_EASE_S: f64 = 0.25;
 /// Greatest push of the air that is believed, and that of a ship that comes down from fast flight.
@@ -181,6 +191,12 @@ pub(crate) struct Flight {
     /// Came out of fast flight and still goes faster than this law lets it.
     arrives: bool,
     pub underside: Underside,
+    /// Where the pilot steers for, in the air, and the climb that takes.
+    steer: Option<Steer>,
+    steered_climb_m_s: f64,
+    /// Nose over the horizon and its rate, on top of the lean.
+    nose_rad: f64,
+    nose_rad_s: f64,
 }
 
 /// From 0 to 1 without a kink at the ends.
@@ -189,7 +205,7 @@ pub(crate) fn smooth(x: f64) -> f64 {
     x * x * (3.0 - 2.0 * x)
 }
 
-fn tan(angle_rad: f64) -> f64 {
+pub(crate) fn tan(angle_rad: f64) -> f64 {
     let (sin, cos) = sin_cos(angle_rad);
     sin / cos
 }
@@ -352,13 +368,26 @@ impl Computer {
     }
 }
 
-/// The axes as shares of thrust and turn, with nothing held and nothing damped.
+/// The axes as shares of thrust and turn. Nothing is held, but with the computer off a spin dies out
+/// about the axes whose keys are let go.
 fn by_hand(controls: &Controls, senses: &Senses) -> Wish {
     let all_n: f64 = (senses.desc.thrusters.iter().zip(senses.limits))
         .filter(|(t, _)| t.main)
         .map(|(t, limit)| t.max_n * limit)
         .sum();
     let accel = senses.desc.handling.accel_m_s2;
+    let keys = DVec3::new(
+        axis(controls.pitch),
+        -axis(controls.turn),
+        -axis(controls.roll),
+    );
+    let mut turn = keys * MANUAL_SPIN_RAD_S2;
+    if !controls.computer {
+        let spin = senses.state.pose.dir_in(senses.state.spin_rad_s);
+        let most = DVec3::splat(MANUAL_SPIN_RAD_S2);
+        let back = (spin * -MANUAL_DAMPING).clamp(-most, most);
+        turn = DVec3::select(keys.cmpeq(DVec3::ZERO), back, turn);
+    }
     Wish {
         axes: [DVec3::X, DVec3::Y, DVec3::NEG_Z],
         push_m_s2: DVec3::new(
@@ -366,11 +395,7 @@ fn by_hand(controls: &Controls, senses: &Senses) -> Wish {
             axis(controls.up).max(0.0) * all_n / senses.weight.mass_kg,
             axis(controls.ahead) * accel,
         ),
-        spin_rad_s2: DVec3::new(
-            axis(controls.pitch),
-            -axis(controls.turn),
-            -axis(controls.roll),
-        ) * MANUAL_SPIN_RAD_S2,
+        spin_rad_s2: turn,
         turn: DVec3::ONE,
         least_to_swing: LEAST_TO_SWING,
         engines_out: false,
@@ -406,6 +431,10 @@ impl Flight {
             lookout: Lookout::default(),
             arrives: false,
             underside: Underside::new(desc),
+            steer: None,
+            steered_climb_m_s: 0.0,
+            nose_rad: 0.0,
+            nose_rad_s: 0.0,
         };
         flight.take_lean(pose, up);
         flight
@@ -467,12 +496,14 @@ impl Flight {
         let settling = self.is_settling(view) && self.up <= 0.0;
         let lifting = view.contact && self.power < 1.0;
         let keys = DVec2::new(axis(controls.starboard), axis(controls.ahead));
+        self.look_along(controls, senses, view);
         let brakes_with = agility.push.min_element();
         let course = Course {
             wanted_m_s: keys * (COURSE_SHARE * handling.hover_m_s),
-            climb_m_s: self.up * handling.climb_m_s,
+            // A dive towards a direction is no wish to land: the ground ahead goes before it.
+            climb_m_s: self.up * handling.climb_m_s + self.steered_climb_m_s.max(0.0),
             turn_rad_s: self.turn_rad_s,
-            wanted_turn_rad_s: self.wanted_turn(controls, handling, view),
+            wanted_turn_rad_s: self.wanted_turn(controls, handling, view, &agility),
             delay_s: 0.8 / (brakes_with * brakes_with),
         };
         let climbs = Climbs::at(handling, view.height_m, agility.spare_m_s2);
@@ -506,7 +537,10 @@ impl Flight {
         };
 
         // The hull behind the wanted lean: the way it leans now is where the thrust can push.
-        let mast = senses.state.pose.dir_out(DVec3::Y);
+        let mut mast = senses.state.pose.dir_out(DVec3::Y);
+        if self.nose_rad != 0.0 {
+            mast = turn_about(view.starboard, -self.nose_rad) * mast;
+        }
         let upright = mast.dot(view.up);
         let leans = DVec2::new(mast.dot(view.starboard), mast.dot(self.bow)) / upright.max(0.5);
         let behind = if upright > 0.5 {
@@ -532,10 +566,11 @@ impl Flight {
         let lean_accel = (goal - self.lean) * rate * rate - self.lean_rate * rate * 2.0;
         self.lean_rate += lean_accel * dt_s;
         self.lean += self.lean_rate * dt_s;
+        let nose_accel = self.point_nose(view, &agility, dt_s);
 
         let pose = &senses.state.pose;
-        let spin =
-            self.righting(senses, view, &agility, turn_accel, lean_accel) - pose.dir_in(air_rad_s2);
+        let spin = self.righting(senses, view, &agility, turn_accel, lean_accel, nose_accel)
+            - pose.dir_in(air_rad_s2);
         let most = agility.spin_rad_s2.min(DVec3::splat(MAX_SPIN_RAD_S2));
         Wish {
             axes: [view.starboard, view.up, self.bow].map(|a| pose.dir_in(a)),
@@ -570,6 +605,10 @@ impl Flight {
             up * climbs.up_m_s
         } else if settling {
             -LEAST_SINK_M_S
+        } else if self.steered_climb_m_s != 0.0 {
+            self.rise_m = None;
+            let most = climbs.up_m_s.max(STEEPEST_CLIMB * view.pace.length());
+            self.steered_climb_m_s.min(most)
         } else if let Some(rise) = self.rise_m {
             let most = (0.8 * CLIMB_ACCEL_M_S2 * rise.abs()).sqrt();
             (HEIGHT_GAIN * rise).clamp(-most, most)
@@ -613,25 +652,66 @@ impl Flight {
         (self.climb).ease(DVec2::new(goal, 0.0), accel, jerk, 1.0, dt_s);
     }
 
-    /// The turn that the keys ask for, as fast as the lean allows at this speed.
-    fn wanted_turn(&self, controls: &Controls, handling: &Handling, view: &View) -> f64 {
+    /// Reads where the pilot steers for, in the air alone. The keys up and down go before the climb
+    /// towards it.
+    fn look_along(&mut self, controls: &Controls, senses: &Senses, view: &View) {
+        self.steer = (aim::steer(controls.aim, self.bow, view.up)).filter(|_| !view.contact);
+        let climbs = self.up == 0.0 && !senses.is_falling_dry(view.gravity);
+        self.steered_climb_m_s =
+            (self.steer.filter(|_| climbs)).map_or(0.0, |s| s.climb_m_s(self.pace.speed.length()));
+    }
+
+    /// Lets the nose follow the way of a ship that steers for a direction, as far as its engines
+    /// still push up and ahead by their swing. Returns the change of its rate.
+    fn point_nose(&mut self, view: &View, agility: &Agility, dt_s: f64) -> f64 {
+        let speed = self.pace.speed.length();
+        let along = RealField::atan2(self.climb.speed.x, speed.max(1.0));
+        let goal = if self.steer.is_some() && !view.contact {
+            along.clamp(-MOST_NOSE_RAD, MOST_NOSE_RAD) * aim::pitch_share(speed) * agility.swings.y
+        } else {
+            0.0
+        };
+        let rate = agility.lean.y * NOSE_RATE;
+        let accel = (goal - self.nose_rad) * rate * rate - self.nose_rad_s * rate * 2.0;
+        self.nose_rad_s += accel * dt_s;
+        self.nose_rad += self.nose_rad_s * dt_s;
+        accel
+    }
+
+    /// The turn that the keys or the direction ask for, as fast as the lean allows at this speed.
+    fn wanted_turn(
+        &self,
+        controls: &Controls,
+        handling: &Handling,
+        view: &View,
+        agility: &Agility,
+    ) -> f64 {
         if view.contact {
             return 0.0;
         }
         let speed = self.pace.speed.length().max(0.1);
         let to_side = view.gravity * tan(TURN_LEAN_SHARE * handling.lean_rad);
-        -axis(controls.turn) * handling.turn_rad_s.min(to_side / speed)
+        let most = handling.turn_rad_s.min(to_side / speed);
+        if let Some(steer) = &self.steer {
+            let off = steer.off_in_turn(self.turn_rad_s);
+            return aim::turn_rate(off, most, self.turn_accel(agility));
+        }
+        -axis(controls.turn) * most
+    }
+
+    /// Greatest change of the turn rate at this speed.
+    fn turn_accel(&self, agility: &Agility) -> f64 {
+        let speed = self.pace.speed.length().max(0.1);
+        let jerk = JERK_M_S3 * agility.push.x * agility.push.x;
+        TURN_ACCEL_RAD_S2
+            .min(0.5 * agility.spin_rad_s2.y)
+            .min(jerk / speed)
     }
 
     /// Turns the wanted heading and returns the change of its turn rate.
     fn steer_turn(&mut self, senses: &Senses, view: &View, agility: &Agility, goal: f64) -> f64 {
         let dt_s = senses.dt_s;
-        let speed = self.pace.speed.length().max(0.1);
-        let jerk = JERK_M_S3 * agility.push.x * agility.push.x;
-        let most = TURN_ACCEL_RAD_S2
-            .min(0.5 * agility.spin_rad_s2.y)
-            .min(jerk / speed)
-            * dt_s;
+        let most = self.turn_accel(agility) * dt_s;
         let change = (goal - self.turn_rad_s).clamp(-most, most);
         self.turn_rad_s += change;
         self.bow = turn_about(view.up, self.turn_rad_s * dt_s) * self.bow;
@@ -726,15 +806,22 @@ impl Flight {
         agility: &Agility,
         turn_accel: f64,
         lean_accel: DVec2,
+        nose_accel: f64,
     ) -> DVec3 {
         let out = |lean: DVec2| view.starboard * lean.x + self.bow * lean.y;
         let mast = view.up + out(self.lean);
         let size = mast.length();
         let mast = mast / size;
         let aft = level(-self.bow, mast).normalize();
-        let wanted = DQuat::from_mat3(&DMat3::from_cols(mast.cross(aft), mast, aft));
-        let spin = view.up * self.turn_rad_s + mast.cross(out(self.lean_rate)) / size;
-        let ahead = view.up * turn_accel + mast.cross(out(lean_accel)) / size;
+        let mut wanted = DQuat::from_mat3(&DMat3::from_cols(mast.cross(aft), mast, aft));
+        let mut spin = view.up * self.turn_rad_s + mast.cross(out(self.lean_rate)) / size;
+        let mut ahead = view.up * turn_accel + mast.cross(out(lean_accel)) / size;
+        if self.nose_rad != 0.0 {
+            let starboard = wanted * DVec3::X;
+            wanted = turn_about(starboard, self.nose_rad) * wanted;
+            spin += starboard * self.nose_rad_s;
+            ahead += starboard * nose_accel;
+        }
         turn_to(senses, agility, wanted, spin, ahead)
     }
 }
