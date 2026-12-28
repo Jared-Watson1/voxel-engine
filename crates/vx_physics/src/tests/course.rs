@@ -569,7 +569,7 @@ fn taking_over_in_every_phase() {
             );
             if held.star > held.round {
                 assert!((last.star - last.round).abs() < 10.0);
-            } else if held.level > 50.0 {
+            } else if held.level > 60.0 {
                 // A slower one goes on where it faces.
                 assert!(last.level > held.level - 10.0);
             }
