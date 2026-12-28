@@ -753,12 +753,16 @@ impl Fast {
         self.nose_rad = order.nose_rad;
         // A ship that turns far for its first push gives all of it only once it nearly lies right:
         // engines that already push that hard have nothing left to end the turn with. In air they
-        // hold on. A hull that still swings is not there yet.
+        // hold on, and without jets the push itself turns the ship. A hull that still swings is not
+        // there yet.
         let off = self.off_rad.length() + SWINGS_S * senses.state.spin_rad_s.length();
         let [near, far] = PUSHES_WITHIN_RAD;
         let pushes = self.accel_m_s2.length() > 0.5 * LEAST_PUSH * order.accel_m_s2.length();
         self.lined_up = order.waits && (self.lined_up || (pushes && off < 0.5 * near));
-        let waits = order.waits && !self.lined_up && air(senses).0.length() < IN_AIR_M_S2;
+        let waits = order.waits
+            && !self.lined_up
+            && senses.has_jets()
+            && air(senses).0.length() < IN_AIR_M_S2;
         let (share, builds) = if waits {
             let there = smooth((far - off) / (far - near));
             (LEAST_PUSH + (1.0 - LEAST_PUSH) * there, WAITS_BUILD)

@@ -31,7 +31,10 @@ const HIGHER_M: f64 = 30_000.0;
 /// left, up to the second, so that the ship comes down ever steeper.
 const STEEPER: f64 = 0.5;
 const STEEPER_FROM_M: f64 = 60_000.0;
-const SINKS_ON: f64 = 0.3;
+/// From these shares of the sink allowed on a ship gains no more of it, over the gate and under it.
+const SINKS_ON: [f64; 2] = [0.3, 0.35];
+/// Level acceleration that a ship coming down has at least to get over its place in time.
+const COMES_OVER_M_S2: f64 = 1.5;
 /// A ship this near the line over its landing place, and this slow along the ground, comes
 /// straight down from this height over the gate on.
 const OVER_PLACE_M: f64 = 300.0;
@@ -69,6 +72,8 @@ const BRAKES_AHEAD_S: f64 = 0.1;
 const BRAKES_LAG_S: f64 = 0.3;
 /// Below this share of the speed allowed it speeds up again: on its way to a place in space, and to
 /// a landing, where the last of the braking leaves it slower than it may be.
+/// Times this the part of a way that goes down is the share of the sink that it may end with.
+const DOWNWARDS: f64 = 1.6;
 const LONG_WAY_M: f64 = 60_000.0;
 const TOO_SLOW: [f64; 2] = [0.6, 0.25];
 /// A ship slower than this brakes without a word about it.
@@ -748,8 +753,17 @@ impl Guide {
                 ),
             Course::Land { at_m, ahead } if self.phase >= Phase::Approach => {
                 let gate_m = place.radius_m - open_radius_m(globe);
-                let at_gate = place.lowered(gate_m.max(0.0)).sink();
-                come_down(place, stands_at(place.senses, at_m, ahead), ahead, at_gate)
+                let holds_m_s = if gate_m > 0.0 {
+                    SINKS_ON[0] * place.lowered(gate_m).sink().min(place.sink())
+                } else {
+                    SINKS_ON[1] * place.sink()
+                };
+                come_down(
+                    place,
+                    stands_at(place.senses, at_m, ahead),
+                    ahead,
+                    holds_m_s,
+                )
             }
             _ => self.along(place, globe, off_rad),
         }
@@ -829,7 +843,9 @@ impl Guide {
                 let level_m = (ground_m - level_share * on_m).max(0.0);
                 let ends = stops_after(turn_s + lag_s, level_m, level_accel, NEAR_PER_S);
                 let ends = ends / level_share;
-                (ends * ends + through * through).sqrt()
+                // A flat way comes to its end over the place, and only a steep one goes on down.
+                let falls = through * (DOWNWARDS * sinks).clamp(0.0, 1.0);
+                (ends * ends + falls * falls).sqrt()
             } else if turn_s > 0.0 {
                 stops_after(turn_s, route.left_m, brakes, NEAR_PER_S)
             } else {
@@ -1227,29 +1243,29 @@ fn stands_at(senses: &Senses, at_m: DVec3, ahead: DVec3) -> DVec3 {
 }
 
 /// Straight down over the landing place, as fast as the limits allow.
-fn come_down(place: &Place, at_m: DVec3, ahead: DVec3, at_gate_m_s: f64) -> Order {
+fn come_down(place: &Place, at_m: DVec3, ahead: DVec3, holds_m_s: f64) -> Order {
     let up = at_m.normalize_or(place.up);
     let off = -level(place.centre_m(), up);
     let far = off.length();
     let accel = place.accel(place.up);
     let to = off.normalize_or_zero() * stops(far, 0.25 * accel, NEAR_PER_S);
-    // With the slowing down that goes on all the way there.
-    let slows = to
-        * if to.dot(place.level_m_s) > 0.0 {
-            NEAR_PER_S
-        } else {
-            0.0
-        };
-    let aside = (to - place.level_m_s) * SPEED_GAIN - slows;
+    // With the slowing down that goes on all the way there, once it is as fast as it may be.
+    let pace = place.level_m_s.dot(to.normalize_or_zero()).max(0.0);
+    let share = (pace / to.length().max(1.0e-3)).min(1.0);
+    let slows = (NEAR_PER_S * pace).min(0.25 * accel) * share * share;
+    let aside = (to - place.level_m_s) * SPEED_GAIN - to.normalize_or_zero() * slows;
     let aside = aside.clamp_length_max(PART_SHARE * accel);
     // A ship that comes in fast gains no more: the air soon slows it down anyway.
     let sinks = -place.climb_m_s;
     let most = place.sink();
-    let sinks_to = if sinks > SINKS_ON * most.min(at_gate_m_s) {
+    let sinks_to = if sinks > holds_m_s {
         most.min(sinks)
     } else {
         most
     };
+    // Not down before it is over the place.
+    let over_s = 2.0 * (far / COMES_OVER_M_S2).sqrt();
+    let sinks_to = sinks_to.min(place.height_m / over_s.max(0.1));
     let sink = (SPEED_GAIN * (sinks - sinks_to)).clamp(-accel, accel);
     Order {
         accel_m_s2: held_upright(place, aside + place.up * sink),

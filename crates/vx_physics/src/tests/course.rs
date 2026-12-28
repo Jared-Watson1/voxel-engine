@@ -807,7 +807,8 @@ fn the_least_orbit_is_reached_over_high_land_and_left_again() {
             "time down, share",
             down.seconds / down.first.left_s,
             1.0,
-            0.15,
+            // Engines that push one way only take the box over its place later than a point.
+            0.2,
         );
         assert!(ship.state().touchdown_m_s < 1.0);
     }
