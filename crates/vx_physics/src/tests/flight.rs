@@ -151,6 +151,7 @@ fn an_engine_swings_at_its_rate_within_its_range() {
             axis: DVec3::X,
             min_rad: -0.5,
             max_rad: 1.0,
+            steered_max_rad: None,
             rate_rad_s: 0.5,
         }),
         ..boxy().thrusters[0].clone()
@@ -161,11 +162,11 @@ fn an_engine_swings_at_its_rate_within_its_range() {
         swing_rad: 2.0,
     };
     for _ in 0..120 {
-        follow(&engine, &mut state, target, DT_S);
+        follow(&engine, &mut state, target, false, DT_S);
     }
     assert_near("swing after 1 s, rad", state.swing_rad, 0.5, 1.0e-9);
     for _ in 0..240 {
-        follow(&engine, &mut state, target, DT_S);
+        follow(&engine, &mut state, target, false, DT_S);
     }
     assert_near("swing at its end, rad", state.swing_rad, 1.0, 1.0e-9);
     // Right handed about +X, up turns towards +Z.

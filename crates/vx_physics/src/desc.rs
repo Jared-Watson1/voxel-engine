@@ -74,7 +74,22 @@ pub struct Swing {
     pub axis: DVec3,
     pub min_rad: f64,
     pub max_rad: f64,
+    /// Takes the place of `max_rad` while a pilot steers the ship by a direction (D110).
+    #[serde(default)]
+    pub steered_max_rad: Option<f64>,
     pub rate_rad_s: f64,
+}
+
+impl Swing {
+    /// How far the engine turns now.
+    pub fn most_rad(&self, steered: bool) -> f64 {
+        (self.steered_max_rad.filter(|_| steered)).unwrap_or(self.max_rad)
+    }
+
+    /// How far it ever turns.
+    pub fn full_rad(&self) -> f64 {
+        (self.steered_max_rad).map_or(self.max_rad, |most| most.max(self.max_rad))
+    }
 }
 
 /// A spring strut with a flat foot (D82).

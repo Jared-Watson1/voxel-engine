@@ -7,11 +7,10 @@
 //! are slow.
 
 use glam::{DMat3, DQuat, DVec2, DVec3};
-use rapier3d_f64::na::RealField;
 use vx_core::Pose;
 
 use crate::agility::Agility;
-use crate::aim::{self, Steer};
+use crate::aim::{self, Pitch, Steer};
 use crate::allocate::{Allocator, LEAST_TO_SWING, Wish};
 use crate::fast::{self, Fast};
 use crate::forces::ThrusterTarget;
@@ -65,10 +64,6 @@ const TURN_LEAN_SHARE: f64 = 0.9;
 const MANUAL_SPIN_RAD_S2: f64 = 0.6;
 /// Share of a spin that is taken back per second about an axis whose key is let go (D109).
 const MANUAL_DAMPING: f64 = 1.5;
-/// How far the nose points along a climb or a dive towards a direction (D109), and how fast it
-/// follows, as [`LEAN_RATE`].
-const MOST_NOSE_RAD: f64 = 0.3;
-const NOSE_RATE: f64 = 1.5;
 /// Greatest climb towards a direction, as a share of the speed over the ground.
 const STEEPEST_CLIMB: f64 = 0.5;
 /// Time over which the push of air on the hull is measured.
@@ -194,9 +189,8 @@ pub(crate) struct Flight {
     /// Where the pilot steers for, in the air, and the climb that takes.
     steer: Option<Steer>,
     steered_climb_m_s: f64,
-    /// Nose over the horizon and its rate, on top of the lean.
-    nose_rad: f64,
-    nose_rad_s: f64,
+    /// Nose over the horizon, on top of the lean.
+    pub nose: Pitch,
 }
 
 /// From 0 to 1 without a kink at the ends.
@@ -334,7 +328,10 @@ impl Computer {
             let calm = self.flight.take();
             let fast = (self.fast).get_or_insert_with(|| Fast::start(senses, up, calm.as_ref()));
             let (mode, wish) = match (guide, &globe) {
-                (Some(guide), Some(globe)) => guide.fly(fast, senses, &view, globe),
+                (Some(guide), Some(globe)) => {
+                    fast.forget_aim();
+                    guide.fly(fast, senses, &view, globe)
+                }
                 _ => fast.fly(controls, senses, &view),
             };
             return (mode, Some(view.height_m), wish);
@@ -433,8 +430,7 @@ impl Flight {
             underside: Underside::new(desc),
             steer: None,
             steered_climb_m_s: 0.0,
-            nose_rad: 0.0,
-            nose_rad_s: 0.0,
+            nose: Pitch::default(),
         };
         flight.take_lean(pose, up);
         flight
@@ -538,8 +534,8 @@ impl Flight {
 
         // The hull behind the wanted lean: the way it leans now is where the thrust can push.
         let mut mast = senses.state.pose.dir_out(DVec3::Y);
-        if self.nose_rad != 0.0 {
-            mast = turn_about(view.starboard, -self.nose_rad) * mast;
+        if self.nose.rad != 0.0 {
+            mast = turn_about(view.starboard, -self.nose.rad) * mast;
         }
         let upright = mast.dot(view.up);
         let leans = DVec2::new(mast.dot(view.starboard), mast.dot(self.bow)) / upright.max(0.5);
@@ -665,17 +661,12 @@ impl Flight {
     /// still push up and ahead by their swing. Returns the change of its rate.
     fn point_nose(&mut self, view: &View, agility: &Agility, dt_s: f64) -> f64 {
         let speed = self.pace.speed.length();
-        let along = RealField::atan2(self.climb.speed.x, speed.max(1.0));
         let goal = if self.steer.is_some() && !view.contact {
-            along.clamp(-MOST_NOSE_RAD, MOST_NOSE_RAD) * aim::pitch_share(speed) * agility.swings.y
+            Pitch::along(self.climb.speed.x, speed) * agility.swings.y
         } else {
             0.0
         };
-        let rate = agility.lean.y * NOSE_RATE;
-        let accel = (goal - self.nose_rad) * rate * rate - self.nose_rad_s * rate * 2.0;
-        self.nose_rad_s += accel * dt_s;
-        self.nose_rad += self.nose_rad_s * dt_s;
-        accel
+        self.nose.follow(goal, agility.lean.y, dt_s)
     }
 
     /// The turn that the keys or the direction ask for, as fast as the lean allows at this speed.
@@ -693,7 +684,7 @@ impl Flight {
         let to_side = view.gravity * tan(TURN_LEAN_SHARE * handling.lean_rad);
         let most = handling.turn_rad_s.min(to_side / speed);
         if let Some(steer) = &self.steer {
-            let off = steer.off_in_turn(self.turn_rad_s);
+            let off = aim::onward(steer.off_rad, self.turn_rad_s);
             return aim::turn_rate(off, most, self.turn_accel(agility));
         }
         -axis(controls.turn) * most
@@ -816,10 +807,10 @@ impl Flight {
         let mut wanted = DQuat::from_mat3(&DMat3::from_cols(mast.cross(aft), mast, aft));
         let mut spin = view.up * self.turn_rad_s + mast.cross(out(self.lean_rate)) / size;
         let mut ahead = view.up * turn_accel + mast.cross(out(lean_accel)) / size;
-        if self.nose_rad != 0.0 {
+        if self.nose.rad != 0.0 {
             let starboard = wanted * DVec3::X;
-            wanted = turn_about(starboard, self.nose_rad) * wanted;
-            spin += starboard * self.nose_rad_s;
+            wanted = turn_about(starboard, self.nose.rad) * wanted;
+            spin += starboard * self.nose.rate_rad_s;
             ahead += starboard * nose_accel;
         }
         turn_to(senses, agility, wanted, spin, ahead)

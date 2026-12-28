@@ -53,6 +53,8 @@ pub(crate) struct Senses<'a> {
     pub strong: f64,
     /// The share of their thrust that the main thrusters so keep to.
     pub throttle: f64,
+    /// A pilot steers by a direction, for which the engines may swing further (D110).
+    pub steered: bool,
     pub ground: &'a Patches,
     pub around: &'a dyn Surroundings,
     pub dt_s: f64,

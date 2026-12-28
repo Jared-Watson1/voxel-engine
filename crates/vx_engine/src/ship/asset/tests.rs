@@ -344,6 +344,11 @@ fn numbers_out_of_range_are_told() {
         ),
         ("max_deg: 90", "max_deg: -90", "max_deg over min_deg"),
         (
+            "max_deg: 90",
+            "max_deg: 90, steered_max_deg: 10",
+            "steered_max_deg over max_deg",
+        ),
+        (
             "spring_n_m: 50000",
             "spring_n_m: 0",
             "leg number 1: spring_n_m is 0. It has to be over 0",

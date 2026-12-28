@@ -231,7 +231,7 @@ fn drive_share(
             .thrusters
             .get(i)
             .zip(model.physics.thrusters.get(i).and_then(|t| t.swing))
-            .map(|(now, s)| (now.swing_rad - s.min_rad) / (s.max_rad - s.min_rad).max(1.0e-6)),
+            .map(|(now, s)| (now.swing_rad - s.min_rad) / (s.full_rad() - s.min_rad).max(1.0e-6)),
         Drive::Game(_) => None,
     };
     share.unwrap_or(0.0).clamp(0.0, 1.0)

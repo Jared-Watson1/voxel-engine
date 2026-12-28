@@ -10,16 +10,21 @@
 //! faster slows down to just under the speed of the orbit there. With boost held it goes faster, but
 //! only as far as its engines can still hold it down at its height. One that the pilot takes from a
 //! course on its way slows down too, by some 2 km/s far up.
+//!
+//! A pilot who steers by a direction (D109, D110) turns the bow there and has it stay: the way
+//! follows, and engines that swing push back and ahead from under a level hull. Only a ship that has
+//! to be held down in its height turns over.
 
 use glam::{DMat3, DQuat, DVec2, DVec3};
 use rapier3d_f64::na::RealField;
 use vx_core::Pose;
 
 use crate::agility::{Agility, Arc, turned};
+use crate::aim::{self, Pitch};
 use crate::allocate::Wish;
-use crate::computer::{CALM_BELOW_M, Climbs, Flight, axis, smooth, turn_between, turn_to};
+use crate::computer::{CALM_BELOW_M, Climbs, Flight, axis, smooth, tan, turn_between, turn_to};
 use crate::forces::{self, Load, Moment};
-use crate::ground::turn_about;
+use crate::ground::{sin_cos, turn_about};
 use crate::guide::Order;
 use crate::lookout::{
     Asks, Course, Lookout, Means, NOTHING_ASKED, Senses, View, bend_per_m, heading, level,
@@ -80,6 +85,31 @@ const TURN_LIFT: f64 = 3.0;
 /// Share of the acceleration that a turn of the way uses, and how fast the turn builds up.
 const TURN_SHARE: f64 = 0.5;
 const TURN_ACCEL_RAD_S2: f64 = 0.3;
+/// The share for a pilot who steers by a direction, and how far such a ship leans at most. The bow
+/// may be so far off the way in thick air, where the ship would fly on its side.
+const STEERED_TURN_SHARE: f64 = 0.9;
+const STEERED_LEAN_RAD: f64 = 1.05;
+const NOSE_OFF_WAY_RAD: f64 = 0.3;
+/// Lift that a lean goes by at least: a ship without weight does not roll for every small push.
+const LEANS_ON_M_S2: f64 = 3.0;
+/// Weight that the keys leave a steered ship for a turn, and the angle off its aim from which it has
+/// all of that.
+const TURNS_WITH_M_S2: f64 = 3.0;
+const TURNS_WITHIN_RAD: f64 = 0.5;
+/// Cosine of the angle between bow and way from which a push ahead counts for the speed.
+const ALONG_WAY_COS: f64 = 0.2;
+/// Slower than this a ship goes nowhere yet.
+const GOES_FROM_M_S: f64 = 10.0;
+/// Cosine of the angle off the flight from which the key ahead bends an orbit, 20 degrees.
+const BENDS_ORBIT_COS: f64 = 0.94;
+/// The way of a steered ship that keeps its bow leads its flight by this speed to the side at most.
+const WAY_AHEAD_M_S: f64 = 5.0;
+/// Weight from which a steered ship turns over to be held down, and the one from which it comes back.
+const TURNS_OVER_M_S2: [f64; 2] = [-0.5, -0.1];
+/// So does one that climbs faster than the first of these and that its weight alone would take longer
+/// than this to stop; it comes back once that takes less than the last.
+const CLIMBS_AWAY_M_S: f64 = 30.0;
+const CLIMBS_AWAY_S: [f64; 2] = [60.0, 10.0];
 
 /// Clearance over the ground ahead, which keeps the ship above the calm law, that of a ship on its
 /// way down, and the share of it that is there before the ship arrives.
@@ -496,13 +526,8 @@ impl<'a> Place<'a> {
         self.speed_down(1.0, floor, lag_s)
     }
 
-    /// The speed over the ground along `way` at which the ship weighs nothing. `None` where no
-    /// speed that way does that.
-    pub fn round_speed(&self, way: DVec3) -> Option<f64> {
-        self.speed_that_weighs(way, 0.0)
-    }
-
-    /// The same for a weight per kilogram, less than 0 for a ship that has to be held down.
+    /// The speed over the ground along `way` at which the ship has a weight per kilogram: 0 in a round
+    /// orbit, less for a ship that has to be held down. `None` where no speed that way does that.
     fn speed_that_weighs(&self, way: DVec3, weight_m_s2: f64) -> Option<f64> {
         let centre = self.senses.weight.centre_out_m();
         let falls = |v: DVec3| -(self.senses.around.gravity_m_s2(centre, v)).dot(self.up);
@@ -570,6 +595,11 @@ impl Nose {
 fn looks_ahead(level_m_s: f64) -> f64 {
     let [from, to] = LOOKS_AHEAD_M_S;
     smooth((level_m_s - from) / (to - from))
+}
+
+/// Hardly moves over the ground, as beside a ship that stands there.
+fn beside_another(place: &Place) -> bool {
+    looks_ahead(place.level_m_s.length()) == 0.0
 }
 
 /// How far a ship in orbit points its nose down, so that the pilot has the horizon in view.
@@ -652,6 +682,16 @@ pub(crate) struct Fast {
     /// Slows down before anything else, see [`TOO_FAST`].
     too_fast: bool,
     arc: Arc,
+    /// The direction that the pilot steers by, with a heading.
+    aim: Option<DVec3>,
+    /// Level heading of the hull on its way there, and its turn to port.
+    facing: Option<(DVec3, f64)>,
+    /// The nose along a climb or a dive.
+    path: Pitch,
+    /// Its lean into a turn, to starboard.
+    lean: Pitch,
+    /// A steered ship pushes with its bow where it is and does not turn over.
+    keeps_nose: bool,
     /// How far the hull is off the attitude wished for, in ship space.
     off_rad: DVec3,
     /// A ship on a course has turned for its push, and waits with it no more.
@@ -693,6 +733,11 @@ impl Fast {
             low: false,
             too_fast: false,
             arc: Arc::new(senses),
+            aim: None,
+            facing: None,
+            path: calm.map_or_else(Pitch::default, |c| c.nose),
+            lean: Pitch::default(),
+            keeps_nose: false,
             off_rad: DVec3::ZERO,
             lined_up: false,
             comes_round: false,
@@ -730,20 +775,115 @@ impl Fast {
         self.nose_rad = 0.0;
         self.comes_round = false;
         // The key ahead asks for no more than the round orbit, which the ship is in.
+        self.aim = controls.aim.filter(|_| senses.steered);
         let coasts = axis(controls.up) == 0.0
             && axis(controls.starboard) == 0.0
-            && axis(controls.turn) == 0.0
-            && (axis(controls.ahead) == 0.0 || (axis(controls.ahead) > 0.0 && !controls.boost));
+            && (axis(controls.turn) == 0.0 || self.aim.is_some())
+            && (axis(controls.ahead) == 0.0
+                || (axis(controls.ahead) > 0.0 && !controls.boost && !self.bends_orbit(&place)));
         if coasts && let Some((mode, wish)) = self.fly_round(&globe, &place) {
             return (mode, wish);
         }
         self.round = Round::No;
         self.low = place.height_m < NO_DIVE_BELOW_M;
         let wished = self.wished(controls, &globe, &place, view);
+        let wished = self.within_lean(&place, wished);
         let step = (self.accel_limit(&place) / BUILD_UP_S) * senses.dt_s;
         self.accel_m_s2 += (wished - self.accel_m_s2).clamp_length_max(step);
-        let wish = self.steer_to(senses, self.accel_m_s2, self.way);
+        self.face_aim(&place);
+        let faces = self.facing.map_or(self.way, |(bow, _)| bow);
+        let wish = self.steer_to(senses, self.accel_m_s2, faces);
         (FlightMode::Fast, Some(wish))
+    }
+
+    /// The pilot looks so far off the flight that the key ahead asks for another orbit.
+    fn bends_orbit(&self, place: &Place) -> bool {
+        let goes = (place.level_m_s.try_normalize()).filter(|_| !beside_another(place));
+        (goes.zip(aim::heading(self.aim, place.up)))
+            .is_some_and(|(goes, aim)| goes.dot(aim) < BENDS_ORBIT_COS)
+    }
+
+    /// For a course, which has a bow of its own.
+    pub fn forget_aim(&mut self) {
+        self.aim = None;
+        self.facing = None;
+        self.path = Pitch::default();
+        self.keeps_nose = false;
+    }
+
+    /// Whether a ship steered by a direction can fly as it is to with its bow kept, which takes
+    /// engines that swing. `rises` for one that is to climb.
+    fn keep_nose(&mut self, place: &Place, rises: bool) {
+        if self.aim.is_none() || !self.arc.swings() {
+            self.keeps_nose = false;
+            return;
+        }
+        let weight = place.weight();
+        let over = TURNS_OVER_M_S2[usize::from(!self.keeps_nose)];
+        let away_s = CLIMBS_AWAY_S[usize::from(!self.keeps_nose)];
+        let away = !rises && place.climb_m_s > CLIMBS_AWAY_M_S.max(away_s * weight);
+        let keeps = weight > over && !away;
+        if keeps && !self.keeps_nose {
+            let mast = place.senses.state.pose.dir_out(DVec3::Y);
+            let starboard = heading(&place.senses.state.pose, place.up).cross(place.up);
+            let lean = RealField::atan2(mast.dot(starboard), mast.dot(place.up));
+            self.lean = Pitch {
+                rad: lean.clamp(-STEERED_LEAN_RAD, STEERED_LEAN_RAD),
+                rate_rad_s: 0.0,
+            };
+        }
+        self.keeps_nose = keeps;
+    }
+
+    /// Turns the heading of the hull towards the aim, near the way in thick air, and the nose along
+    /// the climb.
+    fn face_aim(&mut self, place: &Place) {
+        let (senses, up) = (place.senses, place.up);
+        let Some(aim) = aim::heading(self.aim, up) else {
+            self.facing = None;
+            self.path = Pitch::default();
+            return;
+        };
+        let (bow, rate) = self.facing(senses, up);
+        let pace = place.level_m_s.length();
+        let goes = if pace > GOES_FROM_M_S {
+            place.level_m_s / pace
+        } else {
+            self.way
+        };
+        let in_air = self.in_air(senses);
+        let within = NOSE_OFF_WAY_RAD + (std::f64::consts::PI - NOSE_OFF_WAY_RAD) * (1.0 - in_air);
+        let off_way = aim::onward(aim::to_port_rad(goes, aim, up), self.turn_rad_s);
+        let to = if off_way.abs() > within {
+            turn_about(up, within.copysign(off_way)) * goes
+        } else {
+            aim
+        };
+        let agility = Agility::in_space(senses, up, place.weight().max(0.0));
+        let accel = TURN_ACCEL_RAD_S2.min(0.5 * agility.spin_rad_s2.y);
+        let off = aim::onward(aim::to_port_rad(bow, to, up), rate);
+        let goal = aim::turn_rate(off, senses.desc.handling.turn_rad_s, accel);
+        let step = accel * senses.dt_s;
+        let rate = rate + (goal - rate).clamp(-step, step);
+        self.facing = Some((turn_about(up, rate * senses.dt_s) * bow, rate));
+        let goal = if self.keeps_nose {
+            Pitch::along(place.climb_m_s, pace)
+        } else {
+            0.0
+        };
+        self.path.follow(goal, agility.turn.x, senses.dt_s);
+    }
+
+    /// The heading of the hull and its turn, from that of the ship on when it was not steered.
+    fn facing(&self, senses: &Senses, up: DVec3) -> (DVec3, f64) {
+        let pose = &senses.state.pose;
+        self.facing.map_or_else(
+            || (heading(pose, up), senses.state.spin_rad_s.dot(up)),
+            |(bow, rate)| {
+                let bow = level(bow, up).try_normalize();
+                (bow.unwrap_or_else(|| heading(pose, up)), rate)
+            },
+        )
     }
 
     /// How far down a course holds the nose, zero by hand.
@@ -868,6 +1008,13 @@ impl Fast {
             .unwrap_or_else(|| heading(&senses.state.pose, up));
         let pace = place.level_m_s.dot(self.way);
         let velocity = senses.state.velocity_m_s;
+        // Up and down go before the climb along the aim, which goes with the speed.
+        let steer = aim::steer(self.aim, self.way, up);
+        let steep = (steer.filter(|_| climbs == 0.0))
+            .map_or(0.0, |s| s.climb_m_s(pace.max(0.0)) / pace.max(1.0));
+        let level_share = 1.0 / (1.0 + steep * steep).sqrt();
+        let rises = climbs > 0.0 || steep > 0.0;
+        self.keep_nose(place, rises);
 
         // What the whole velocity may be the way the ship goes, or is to go.
         let keys = self.way * ahead.max(0.0) + up * climbs;
@@ -888,29 +1035,36 @@ impl Fast {
         } else {
             1.0
         };
-        let round = place.round_speed(self.way);
+        // A steered ship leans for its turns, and goes only so fast that it weighs enough for one.
+        let leans_on = (steer.filter(|_| self.keeps_nose)).map_or(0.0, |s| {
+            TURNS_WITH_M_S2 * smooth(s.off_rad.abs() / TURNS_WITHIN_RAD)
+        });
+        let round = place.speed_that_weighs(self.way, leans_on);
         let capped = |speed: f64| match round {
             // From below, so that the last push into an orbit comes with the bow ahead.
             Some(round) if !controls.boost => speed.min((round - BELOW_ORBIT_M_S).max(0.0)),
             _ => speed,
         };
         let run_on = self.accel_m_s2.dot(self.way) * RUN_ON_S;
+        // The speed held is that along a climb or a dive.
         let mut along = if ahead > 0.0 {
-            self.held_m_s = pace + run_on;
+            self.held_m_s = (pace + run_on) / level_share;
             most * shared * ahead
         } else if ahead < 0.0 {
-            self.held_m_s = (pace + run_on).max(0.0);
+            self.held_m_s = (pace + run_on).max(0.0) / level_share;
             0.0
         } else {
             self.held_m_s
         };
-        along = capped(along).min(most);
+        along = capped(along).min(most) * level_share;
         // No faster than the ship can still be held down, unless it is to rise.
         let there_is = THRUST_SHARE * place.thrust_m_s2;
-        if climbs <= 0.0 {
+        if !rises {
             along = along.min(place.held_down_speed(self.way, HELD_DOWN * there_is));
         }
-        let asks = self.ground_ahead(controls, globe, place, view, along, sink);
+        let down = if climbs < 0.0 { -sink } else { 0.0 };
+        let dives = climbs < 0.0 || steep < 0.0;
+        let asks = self.ground_ahead(globe, place, view, along, down, dives);
         self.over_m = asks.over_m;
         along = along.min(asks.speed_m_s);
 
@@ -920,6 +1074,9 @@ impl Fast {
         } else if climbs < 0.0 {
             self.held_radius_m = None;
             climbs * sink.min(most * shared)
+        } else if steep != 0.0 {
+            self.held_radius_m = None;
+            (steep * pace).min(most)
         } else {
             if self.held_radius_m.is_none() && place.climb_m_s.abs() < HOLDS_BELOW_M_S {
                 self.held_radius_m = Some(place.radius_m);
@@ -951,22 +1108,40 @@ impl Fast {
             let rest = (accel * accel - up * up).max(0.0).sqrt();
             ((SPEED_GAIN * off_level.length()).min(rest), up)
         } else {
-            self.shares(controls, place, off_level.length(), off_climb, accel)
+            self.shares(controls, place, off_level.length(), off_climb, accel, dives)
         };
 
         // The way turns as fast as part of the acceleration bends the flight.
         let port = up.cross(self.way);
-        let most_turn = handling
-            .turn_rad_s
-            .min(TURN_SHARE * place.accel(port) / pace.abs().max(1.0));
-        let step = TURN_ACCEL_RAD_S2.min(0.5 * accel / pace.abs().max(1.0)) * senses.dt_s;
-        self.turn_rad_s += (-axis(controls.turn) * most_turn - self.turn_rad_s).clamp(-step, step);
+        let bends = if steer.is_some() {
+            self.steered_bend(place, port)
+        } else {
+            TURN_SHARE * place.accel(port)
+        };
+        let most_turn = handling.turn_rad_s.min(bends / pace.abs().max(1.0));
+        let turn_accel = TURN_ACCEL_RAD_S2.min(0.5 * accel / pace.abs().max(1.0));
+        let turn = steer.map_or(-axis(controls.turn) * most_turn, |s| {
+            aim::turn_rate(
+                aim::onward(s.off_rad, self.turn_rad_s),
+                most_turn,
+                turn_accel,
+            )
+        });
+        let step = turn_accel * senses.dt_s;
+        self.turn_rad_s += (turn - self.turn_rad_s).clamp(-step, step);
         self.way = turn_about(up, self.turn_rad_s * senses.dt_s) * self.way;
+        if self.keeps_nose && place.level_m_s.length() > GOES_FROM_M_S {
+            // No further ahead of the ship than it follows.
+            let goes = place.level_m_s.normalize();
+            let most = WAY_AHEAD_M_S / place.level_m_s.length();
+            let off = aim::to_port_rad(goes, self.way, up);
+            self.way = turn_about(up, off.clamp(-most, most)) * goes;
+        }
 
         // Far too fast to keep the height with what the engines give a pilot, as after a course near
         // its top speed: most of the push slows the ship down, and the rest holds it.
         let from = TOO_FAST[usize::from(!self.too_fast)] * there_is;
-        self.too_fast = -place.weight() > from && climbs <= 0.0 && !has_to;
+        self.too_fast = -place.weight() > from && !rises && !has_to;
         if self.too_fast {
             self.held_radius_m = None;
             let back = SLOWS_SHARE * self.accel_limit(place).min(there_is);
@@ -980,27 +1155,38 @@ impl Fast {
             + place.bend_m_s2
     }
 
+    /// The acceleration to port that bends the way of a steered ship. One that keeps its bow gives it
+    /// by the lean, against its weight, and with the engines along a bow that stands across the way.
+    fn steered_bend(&self, place: &Place, port: DVec3) -> f64 {
+        let all = STEERED_TURN_SHARE * place.accel(port);
+        if !self.keeps_nose {
+            return all;
+        }
+        let across = self.facing.map_or(0.0, |(bow, _)| bow.dot(port));
+        let leans = STEERED_TURN_SHARE * place.weight().max(0.0) * tan(STEERED_LEAN_RAD);
+        all.min(leans + all * across * across)
+    }
+
     /// The climb and the speed that keep the ship clear of the ground ahead when it is to fly at
-    /// `along_m_s`. It keeps so much room that the calm law does not take over for a hill.
+    /// `along_m_s` and climb with `climb_m_s`, less than 0 down. It keeps so much room that the calm law does not take over for a hill.
     fn ground_ahead(
         &mut self,
-        controls: &Controls,
         globe: &Globe,
         place: &Place,
         view: &View,
         along_m_s: f64,
-        sink_m_s: f64,
+        climb_m_s: f64,
+        dives: bool,
     ) -> Asks {
         // No ground reaches a ship that stays this far above all of it.
         let over_all_m = place.radius_m - globe.radius_m - globe.clear_m;
         if over_all_m + STAYS_S * place.climb_m_s.min(0.0) > ROOM_M {
             return NOTHING_ASKED;
         }
-        let sinks = axis(controls.up) < 0.0;
         let wanted = self.way * along_m_s;
         let course = Course {
             wanted_m_s: DVec2::new(wanted.dot(view.starboard), wanted.dot(view.bow)),
-            climb_m_s: if sinks { -sink_m_s } else { 0.0 },
+            climb_m_s,
             turn_rad_s: self.turn_rad_s,
             wanted_turn_rad_s: self.turn_rad_s,
             delay_s: BRAKE_DELAY_S,
@@ -1011,7 +1197,7 @@ impl Fast {
             climb_accel_m_s2: MEANS_SHARE[1] * place.accel(place.up),
             climb_delay_s: BUILD_UP_S,
             brake_m_s2: MEANS_SHARE[1] * place.accel(back),
-            room_m: if sinks { LANDING_ROOM_M } else { ROOM_M },
+            room_m: if dives { LANDING_ROOM_M } else { ROOM_M },
             least_clear: LEAST_ROOM,
             hold_off_m: HOLD_OFF_M,
             bend_per_m: bend_per_m(place.senses, view),
@@ -1027,6 +1213,7 @@ impl Fast {
         off_level: f64,
         off_climb: f64,
         accel: f64,
+        sinks: bool,
     ) -> (f64, f64) {
         let rest = |used: f64| (accel * accel - used * used).max(0.0).sqrt();
         let (want_level, want_climb) = (SPEED_GAIN * off_level, SPEED_GAIN * off_climb);
@@ -1035,7 +1222,7 @@ impl Fast {
         let catches = off_climb > 0.0 && place.climb_m_s < 0.0;
         if axis(controls.ahead) < 0.0 && !catches {
             let along = want_level.min(BRAKE_FIRST * accel);
-            let least = self.least_climb_accel(controls, place, weight);
+            let least = self.least_climb_accel(place, weight, sinks);
             return (
                 along,
                 want_climb.clamp(-rest(along), rest(along)).max(least),
@@ -1046,27 +1233,31 @@ impl Fast {
         } else {
             rest(want_level.min(LEVEL_FIRST * accel))
         };
-        let up =
-            (want_climb.clamp(-most, most)).max(self.least_climb_accel(controls, place, weight));
+        let up = (want_climb.clamp(-most, most)).max(self.least_climb_accel(place, weight, sinks));
         (want_level.min(rest(up)), up)
     }
 
     /// The strongest push down that is worth turning the ship over for.
-    fn least_climb_accel(&self, controls: &Controls, place: &Place, weight: f64) -> f64 {
-        if weight <= 0.0 {
-            return f64::NEG_INFINITY;
+    fn least_climb_accel(&self, place: &Place, weight: f64, sinks: bool) -> f64 {
+        if self.keeps_nose && !sinks {
+            return -weight;
+        } else if weight <= 0.0 {
+            return if self.keeps_nose {
+                -weight
+            } else {
+                f64::NEG_INFINITY
+            };
         }
         let agility = Agility::new(place.senses, place.up, weight);
         let upright_s = 2.0 + 2.0 * (1.9 / agility.spin_rad_s2.x.clamp(0.05, 1.0)).sqrt();
-        let sinks = axis(controls.up) < 0.0;
-        let dives = if sinks {
+        let dives = if sinks && !self.keeps_nose {
             smooth((place.height_m - NO_DIVE_BELOW_M) / (DIVES_FROM_M - NO_DIVE_BELOW_M))
         } else {
             0.0
         };
         // The last of a climb ends by the weight alone, and so does the last before the greatest
         // sink, while the ship comes upright again.
-        if place.climb_m_s > weight * upright_s * (1.0 - dives) {
+        if !self.keeps_nose && place.climb_m_s > weight * upright_s * (1.0 - dives) {
             f64::NEG_INFINITY
         } else if !sinks {
             -weight
@@ -1096,7 +1287,7 @@ impl Fast {
         let speed = along.length();
         let along = along.try_normalize()?;
         // Level all the way round, seen from the frame that turns.
-        let turns = horizon_turn(along * speed, up * r) - globe.spin_rad_s;
+        let mut turns = horizon_turn(along * speed, up * r) - globe.spin_rad_s;
         let slow = (globe.mu_m3_s2 / r).sqrt() - speed;
         let near = slow.abs() < NEAR_ORBIT_M_S && place.climb_m_s.abs() < NEAR_ORBIT_M_S;
         let jets = senses.has_jets();
@@ -1115,7 +1306,16 @@ impl Fast {
             if self.round == Round::No {
                 self.rests = bow;
             }
-            self.rests = turned_to_way(self.rests, along, place, senses.dt_s);
+            if let Some(steer) = aim::steer(self.aim, self.rests, up) {
+                // Round to where the pilot looks, also on the way into the orbit.
+                let rate = (TO_WAY_GAIN * steer.off_rad).clamp(-TO_WAY_RAD_S, TO_WAY_RAD_S);
+                self.rests = turn_about(up, rate * senses.dt_s) * self.rests;
+                turns += up * rate;
+                self.facing = Some((self.rests, rate));
+                self.path = Pitch::default();
+            } else {
+                self.rests = turned_to_way(self.rests, along, place, senses.dt_s);
+            }
         }
         let face = self.rests;
         self.round = match self.round {
@@ -1179,10 +1379,13 @@ impl Fast {
                 left.dot(along) < left.dot(up).abs()
             };
             // Beside another ship nothing is to slide on, also across the way.
-            let is_still = jets && looks_ahead(place.level_m_s.length()) == 0.0;
+            let is_still = jets && beside_another(place);
             // Nor does a course turn the hull again that it brought into the orbit as it is to lie.
             let is_nosed = jets && self.nose_rad > 0.0;
-            let lies = (is_still || is_nosed) && left.length() < LYING_M_S;
+            let is_still = is_still && left.length() < LYING_M_S;
+            // Nor does a pilot who steers it.
+            let is_held = jets && self.aim.is_some() && self.arc.swings();
+            let lies = is_still || (is_nosed && left.length() < LYING_M_S) || is_held;
             let still_left = left + along * place.level_m_s.dot(along) - place.level_m_s;
             let done = back == 0.0
                 && if lies && is_still {
@@ -1200,7 +1403,7 @@ impl Fast {
                     };
                     let (push, turning) = if is_still {
                         let push = (still_left * SPEED_GAIN).clamp_length_max(ASIDE_M_S2);
-                        (push, DVec3::ZERO)
+                        (push, up * self.facing.map_or(0.0, |(_, rate)| rate))
                     } else {
                         (left * BURN_GAIN, turns)
                     };
@@ -1242,7 +1445,7 @@ impl Fast {
             };
             let steady = if aim.is_none() {
                 // On a course the jets go on to hold the nose, and take the rest of the turn.
-                let most = if self.nose_rad > 0.0 {
+                let most = if self.nose_rad > 0.0 || self.aim.is_some() {
                     STOPPED_RAD_S
                 } else {
                     STEADY_RAD_S
@@ -1271,7 +1474,8 @@ impl Fast {
         let gravity = (senses.around).gravity_m_s2(centre, senses.state.velocity_m_s);
         let thrust = wished_m_s2 - gravity - air(senses).0;
         let up = centre.normalize_or(DVec3::Y);
-        let turning = horizon_turn(senses.state.velocity_m_s, centre) + up * self.turn_rad_s;
+        let turning = horizon_turn(senses.state.velocity_m_s, centre)
+            + up * self.facing.map_or(self.turn_rad_s, |(_, rate)| rate);
         // The ship turns for the thrust it needs once it lies level: the air changes with every
         // pitch, and a hull that followed that would swing for ever.
         let bow = level(self.bow, up).try_normalize();
@@ -1285,7 +1489,70 @@ impl Fast {
         } else {
             up
         };
+        if self.keeps_nose {
+            return self.push_kept(senses, thrust, face, turning, aim);
+        }
         self.push(senses, thrust, face, turning, aim, false)
+    }
+
+    /// What of a wished acceleration a ship that keeps its bow can have. To the side it pushes by its
+    /// lean alone, against its weight: near the speed of an orbit it weighs nothing, and flies on as
+    /// the turning of the planet has it.
+    fn within_lean(&self, place: &Place, wished_m_s2: DVec3) -> DVec3 {
+        let Some((bow, _)) = self.facing.filter(|_| self.keeps_nose) else {
+            return wished_m_s2;
+        };
+        let thrust = wished_m_s2 - place.falls_m_s2();
+        let starboard = bow.cross(place.up);
+        let aside = thrust.dot(starboard);
+        let most = ASIDE_M_S2 + thrust.dot(place.up).max(0.0) * tan(STEERED_LEAN_RAD);
+        let leaned = wished_m_s2 + starboard * (aside.clamp(-most, most) - aside);
+        // What is missing to the side is not to make the ship faster than it wishes.
+        let cos = bow.dot(self.way);
+        let faster = (leaned - wished_m_s2).dot(self.way);
+        if cos > ALONG_WAY_COS && faster > 0.0 {
+            leaned - bow * (faster / cos)
+        } else {
+            leaned
+        }
+    }
+
+    /// Pushes a ship that keeps its bow, up before all else, while its engines swing.
+    fn push_kept(
+        &mut self,
+        senses: &Senses,
+        thrust_m_s2: DVec3,
+        face: DVec3,
+        turning_rad_s: DVec3,
+        aim: DVec3,
+    ) -> Wish {
+        if !self.arc.holds(senses) {
+            self.arc = Arc::new(senses);
+        }
+        let pose = &senses.state.pose;
+        let up = senses.weight.centre_out_m().normalize_or(DVec3::Y);
+        let most = MOST_SHARE * senses.thrust_n() / senses.weight.mass_kg;
+        let thrust = thrust_m_s2.clamp_length_max(most);
+        let along = thrust.normalize_or(pose.dir_out(DVec3::Y));
+        let agility = Agility::in_space(senses, along, thrust.length());
+        let wanted = self.kept_attitude(senses, up, aim, face, agility.turn.z);
+        let turning_rad_s = turning_rad_s + self.bow * self.lean.rate_rad_s;
+        self.off_rad = pose.dir_in(turn_between(pose.orientation, wanted));
+        let turn = turn_to(senses, &agility, wanted, turning_rad_s, DVec3::ZERO);
+        let gentle = agility.spin_rad_s2.min(DVec3::ONE);
+        let spin = turn.clamp(-gentle, gentle) - pose.dir_in(air(senses).1);
+        let greatest = agility.spin_rad_s2;
+        let axes = [self.bow.cross(up), up, self.bow];
+        Wish {
+            axes: axes.map(|a| pose.dir_in(a)),
+            push_m_s2: DVec3::from_array(axes.map(|a| a.dot(thrust))),
+            spin_rad_s2: spin.clamp(-greatest, greatest),
+            turn: agility.turn,
+            least_to_swing: LEAST_TO_SWING,
+            engines_out: senses.has_jets()
+                && thrust.dot(up) < BY_JETS_M_S2
+                && level(thrust, up).length() < BY_JETS_M_S2,
+        }
     }
 
     /// Turns the ship to where its engines push along `aim`, an attitude that itself turns with
@@ -1390,8 +1657,7 @@ impl Fast {
         // A burn in an orbit has no level to keep, and pitches all the way.
         self.turned_away = !burns
             && (lean.abs() > LEAN_RAD[i] || (arc.swings() && (pitch - nose).abs() > PITCH_RAD[i]));
-        let [from, to] = BROADSIDE_SHARE;
-        let in_air = smooth((self.broadside(senses) - from) / (to - from));
+        let in_air = self.in_air(senses);
         let mut held_level = false;
         let bow = if !self.turned_away {
             face
@@ -1428,6 +1694,48 @@ impl Fast {
         let pitched = turn_about(starboard, -pitch) * upright(bow, up);
         let push = pitched * Arc::direction(within);
         turn_about(push.cross(starboard), lean) * pitched
+    }
+
+    /// The attitude of a ship that keeps its bow along `face` and its nose along its climb. It rolls
+    /// for a push aside, as far as it has weight to lean against, and pitches a little for one that
+    /// its engines do not reach.
+    fn kept_attitude(
+        &mut self,
+        senses: &Senses,
+        up: DVec3,
+        push: DVec3,
+        face: DVec3,
+        pace: f64,
+    ) -> DQuat {
+        let bow =
+            (level(face, up).try_normalize()).unwrap_or_else(|| heading(&senses.state.pose, up));
+        (self.bow, self.turned_away) = (bow, false);
+        let starboard = bow.cross(up);
+        let (high, aside) = (push.dot(up), push.dot(starboard));
+        let lean = RealField::atan2(aside, high.max(LEANS_ON_M_S2))
+            .clamp(-STEERED_LEAN_RAD, STEERED_LEAN_RAD);
+        self.lean.follow(lean, pace, senses.dt_s);
+        let (sin, cos) = sin_cos(self.lean.rad);
+        let mast = up * cos + starboard * sin;
+        let nose = -self.path.rad;
+        let angle = RealField::atan2(push.dot(bow), push.dot(mast));
+        let off = turned(angle - nose);
+        let in_air = self.in_air(senses);
+        let most = PITCH_IN_AIR_RAD + (PITCH_RAD[0] - PITCH_IN_AIR_RAD) * (1.0 - in_air);
+        let beyond = turned(off - self.arc.nearest(off)).clamp(-most, most);
+        let pitch = (nose + beyond).clamp(-PITCH_RAD[0], PITCH_RAD[0]);
+        let across = bow.cross(mast);
+        let lying =
+            turn_about(across, -pitch) * DQuat::from_mat3(&DMat3::from_cols(across, mast, -bow));
+        // The pitch of a hull that leans turns its nose aside as well.
+        let nose = level(lying * DVec3::NEG_Z, up).normalize_or(bow);
+        turn_about(up, aim::to_port_rad(nose, bow, up)) * lying
+    }
+
+    /// How far the air is thick enough at this speed that the ship has to lie along its way.
+    fn in_air(&self, senses: &Senses) -> f64 {
+        let [from, to] = BROADSIDE_SHARE;
+        smooth((self.broadside(senses) - from) / (to - from))
     }
 
     /// How much more the air would push on the ship with its widest side across the flight than it

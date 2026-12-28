@@ -10,6 +10,7 @@ use rapier3d_f64::math;
 use rapier3d_f64::pipeline::PhysicsWorld;
 use vx_core::Pose;
 
+use crate::aim;
 use crate::allocate::Balance;
 use crate::computer::{Answer, Computer, LEGS_IN_M_S};
 use crate::forces::{self, Load, Moment, ThrusterTarget, Weight};
@@ -78,6 +79,8 @@ struct Ship {
     /// See [`Senses::strong`].
     strong: f64,
     throttle: f64,
+    /// The pilot steered by a direction in the last step, see [`Senses::steered`].
+    steered: bool,
 }
 
 /// What of a ship the reading of a step's result needs from before it.
@@ -201,6 +204,7 @@ impl Physics {
             let_go: None,
             strong: 0.0,
             throttle: 1.0,
+            steered: false,
             guide: None,
             desc,
             state,
@@ -558,6 +562,7 @@ impl Ship {
             balanced_n: 0.0,
             strong: 1.0,
             throttle: 1.0,
+            steered: false,
             ground,
             around,
             dt_s: 0.0,
@@ -787,6 +792,7 @@ impl Ship {
             balanced_n: self.balance.thrust_n,
             strong: self.strong,
             throttle: self.throttle,
+            steered: false,
             ground,
             around,
             dt_s,
@@ -795,6 +801,11 @@ impl Ship {
             self.balance = Balance::new(&senses);
             senses.balanced_n = self.balance.thrust_n;
         }
+        // Never on a course, which flies the ship as it is described.
+        self.steered = self.guide.is_none()
+            && self.controls.computer
+            && (senses.up()).is_some_and(|(up, _)| aim::heading(self.controls.aim, up).is_some());
+        senses.steered = self.steered;
         let (mode, flown_by_m) = if self.controls.engines {
             let guide = self.guide.as_mut();
             (self.computer).steer(&self.controls, &senses, &mut self.targets, guide)
@@ -827,7 +838,7 @@ impl Ship {
             let state = &mut self.state.thrusters[i];
             let mut target = self.targets[i];
             target.thrust = target.thrust.min(self.fuelled[i]);
-            forces::follow(thruster, state, target, dt_s);
+            forces::follow(thruster, state, target, self.steered, dt_s);
             if thruster.main && !has_fuel {
                 state.thrust = state.thrust.min(self.fuelled[i]);
             }
@@ -986,7 +997,9 @@ impl Ship {
             && !self.refills()
             && (self.desc.thrusters.iter().zip(&state.thrusters))
                 .zip(&self.targets)
-                .all(|((thruster, now), target)| forces::is_idle(thruster, now, *target))
+                .all(|((thruster, now), target)| {
+                    forces::is_idle(thruster, now, *target, self.steered)
+                })
             && state
                 .legs
                 .iter()
@@ -1030,6 +1043,7 @@ impl Physics {
             balanced_n: ship.balance.thrust_n,
             strong: ship.strong,
             throttle: ship.throttle,
+            steered: ship.steered,
             ground: &self.ground,
             around,
             dt_s: 1.0 / 120.0,

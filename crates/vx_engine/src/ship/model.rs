@@ -151,7 +151,7 @@ pub enum Drive {
     LegStowed(usize),
     /// A leg's strut, 1 pressed in by its whole travel.
     LegPressed(usize),
-    /// A thruster's swing, 0 at `min_rad`, 1 at `max_rad`.
+    /// A thruster's swing, 0 at `min_rad`, 1 at `Swing::full_rad`.
     Swing(usize),
     /// A value the game sets with `Ships::set_drive`.
     Game(usize),

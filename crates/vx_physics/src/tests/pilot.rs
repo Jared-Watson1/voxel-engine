@@ -4,7 +4,7 @@ use super::*;
 use crate::{Controls, FlightMode, Swing};
 
 /// A freighter of 38.4 t with a full tank: four engines on the shoulders that turn from 90
-/// degrees ahead to 30 degrees back, eight small jets and four legs. Its origin is at the nose.
+/// degrees ahead to 30 degrees back, or 90 for a pilot who steers by a direction, eight small jets and four legs. Its origin is at the nose.
 pub fn hauler() -> ShipDesc {
     let engine = |x: f64, z: f64| Thruster {
         position_m: DVec3::new(x, 3.9, z),
@@ -15,6 +15,7 @@ pub fn hauler() -> ShipDesc {
             axis: DVec3::X,
             min_rad: -90.0_f64.to_radians(),
             max_rad: 30.0_f64.to_radians(),
+            steered_max_rad: Some(90.0_f64.to_radians()),
             rate_rad_s: 1.0,
         }),
         main: true,

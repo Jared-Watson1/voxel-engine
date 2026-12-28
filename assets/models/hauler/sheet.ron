@@ -80,22 +80,22 @@
         (
             name: "engine front port",
             parts: ["eng4"],
-            motions: [(Swing("front port"), Turn(pivot: (vox: (-34, 36, 16.5)), axis: "starboard", from_deg: 0, to_deg: 120))],
+            motions: [(Swing("front port"), Turn(pivot: (vox: (-34, 36, 16.5)), axis: "starboard", from_deg: 0, to_deg: 180))],
         ),
         (
             name: "engine rear port",
             parts: ["eng5"],
-            motions: [(Swing("rear port"), Turn(pivot: (vox: (-34, 36, 104.5)), axis: "starboard", from_deg: 0, to_deg: 120))],
+            motions: [(Swing("rear port"), Turn(pivot: (vox: (-34, 36, 104.5)), axis: "starboard", from_deg: 0, to_deg: 180))],
         ),
         (
             name: "engine front starboard",
             parts: ["eng6"],
-            motions: [(Swing("front starboard"), Turn(pivot: (vox: (34, 36, 16.5)), axis: "starboard", from_deg: 0, to_deg: 120))],
+            motions: [(Swing("front starboard"), Turn(pivot: (vox: (34, 36, 16.5)), axis: "starboard", from_deg: 0, to_deg: 180))],
         ),
         (
             name: "engine rear starboard",
             parts: ["eng7"],
-            motions: [(Swing("rear starboard"), Turn(pivot: (vox: (34, 36, 104.5)), axis: "starboard", from_deg: 0, to_deg: 120))],
+            motions: [(Swing("rear starboard"), Turn(pivot: (vox: (34, 36, 104.5)), axis: "starboard", from_deg: 0, to_deg: 180))],
         ),
         // Game(0) lets the ball out, from the middle at 14.5 to 6.
         (
@@ -235,7 +235,7 @@
                 direction: "up",
                 max_n: 1125000,
                 response_s: 0.3,
-                swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
+                swing: (axis: "starboard", min_deg: -90, max_deg: 30, steered_max_deg: 90, rate_deg_s: 57.29577951308232),
                 main: true,
             ),
             (
@@ -244,7 +244,7 @@
                 direction: "up",
                 max_n: 1125000,
                 response_s: 0.3,
-                swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
+                swing: (axis: "starboard", min_deg: -90, max_deg: 30, steered_max_deg: 90, rate_deg_s: 57.29577951308232),
                 main: true,
             ),
             (
@@ -253,7 +253,7 @@
                 direction: "up",
                 max_n: 1125000,
                 response_s: 0.3,
-                swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
+                swing: (axis: "starboard", min_deg: -90, max_deg: 30, steered_max_deg: 90, rate_deg_s: 57.29577951308232),
                 main: true,
             ),
             (
@@ -262,7 +262,7 @@
                 direction: "up",
                 max_n: 1125000,
                 response_s: 0.3,
-                swing: (axis: "starboard", min_deg: -90, max_deg: 30, rate_deg_s: 57.29577951308232),
+                swing: (axis: "starboard", min_deg: -90, max_deg: 30, steered_max_deg: 90, rate_deg_s: 57.29577951308232),
                 main: true,
             ),
             // Four jets push sideways and turn the nose. The other four work in pairs, one up and

@@ -11,6 +11,7 @@ mod ground;
 mod pilot;
 mod rescue;
 mod rest;
+mod steered;
 mod under;
 mod water;
 

@@ -142,6 +142,7 @@ pub(crate) fn follow(
     thruster: &Thruster,
     state: &mut ThrusterState,
     target: ThrusterTarget,
+    steered: bool,
     dt_s: f64,
 ) {
     let thrust = target.thrust.clamp(0.0, 1.0);
@@ -151,17 +152,22 @@ pub(crate) fn follow(
         state.thrust = thrust;
     }
     if let Some(swing) = &thruster.swing {
-        let wanted = target.swing_rad.clamp(swing.min_rad, swing.max_rad);
+        let wanted = (target.swing_rad).clamp(swing.min_rad, swing.most_rad(steered));
         let step = swing.rate_rad_s * dt_s;
         state.swing_rad += (wanted - state.swing_rad).clamp(-step, step);
     }
 }
 
 /// Whether a thruster gives nothing, is to give nothing and has ended its swing.
-pub(crate) fn is_idle(thruster: &Thruster, state: &ThrusterState, target: ThrusterTarget) -> bool {
+pub(crate) fn is_idle(
+    thruster: &Thruster,
+    state: &ThrusterState,
+    target: ThrusterTarget,
+    steered: bool,
+) -> bool {
     let swung = thruster
         .swing
-        .is_none_or(|s| state.swing_rad == target.swing_rad.clamp(s.min_rad, s.max_rad));
+        .is_none_or(|s| state.swing_rad == target.swing_rad.clamp(s.min_rad, s.most_rad(steered)));
     state.thrust == 0.0 && target.thrust == 0.0 && swung
 }
 

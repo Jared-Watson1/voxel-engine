@@ -83,7 +83,10 @@ impl Agility {
             if let Some(swing) = &t.swing {
                 let across = swing.axis.cross(t.direction);
                 spin.y += turn(across).y * carried * YAW_SWING;
-                let least = swing.min_rad.abs().min(swing.max_rad.abs());
+                let least = swing
+                    .min_rad
+                    .abs()
+                    .min(swing.most_rad(senses.steered).abs());
                 let across = across.abs();
                 reach +=
                     DVec2::new(across.x, across.z) * (t.max_n * limit * sin_cos(least.min(1.5)).0);
@@ -121,6 +124,7 @@ pub(crate) struct Arc {
     pub ahead_rad: f64,
     centre_m: DVec3,
     limits: Vec<f64>,
+    steered: bool,
 }
 
 impl Arc {
@@ -131,10 +135,11 @@ impl Arc {
                 (t.swing.as_ref()).filter(|s| s.axis.x.abs() > 0.99 && t.direction.y > 0.99);
             // About starboard a turn to the right hand side goes back.
             let (low, high) = swing.map_or((0.0, 0.0), |s| {
+                let most_rad = s.most_rad(senses.steered);
                 if s.axis.x > 0.0 {
-                    (-s.max_rad, -s.min_rad)
+                    (-most_rad, -s.min_rad)
                 } else {
-                    (s.min_rad, s.max_rad)
+                    (s.min_rad, most_rad)
                 }
             });
             back = f64::max(back, low.min(0.0));
@@ -161,6 +166,7 @@ impl Arc {
             ahead_rad: reached(ahead),
             centre_m: senses.weight.centre_m,
             limits: senses.limits.to_vec(),
+            steered: senses.steered,
         }
     }
 
@@ -168,6 +174,7 @@ impl Arc {
     pub fn holds(&self, senses: &Senses) -> bool {
         self.centre_m.distance(senses.weight.centre_m) < SAME_CENTRE_M
             && self.limits == senses.limits
+            && self.steered == senses.steered
     }
 
     /// The engines turn, so that there is a choice between a swing and a lean.

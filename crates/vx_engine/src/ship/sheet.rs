@@ -455,6 +455,9 @@ pub(crate) struct SwingSheet {
     pub axis: Direction,
     pub min_deg: f64,
     pub max_deg: f64,
+    /// The same for a pilot who steers by looking (D110).
+    #[serde(default)]
+    pub steered_max_deg: Option<f64>,
     pub rate_deg_s: f64,
 }
 

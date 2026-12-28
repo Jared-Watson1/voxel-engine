@@ -230,7 +230,7 @@ impl Wish {
                 ideal.push(Actuator {
                     effect: self.effect(senses, t, side),
                     low: sin_cos(swing.min_rad).0 * limits[i],
-                    high: sin_cos(swing.max_rad).0 * limits[i],
+                    high: sin_cos(swing.most_rad(senses.steered)).0 * limits[i],
                     rest: share_across(side) * limits[i],
                     cost: engine_cost(senses),
                 });

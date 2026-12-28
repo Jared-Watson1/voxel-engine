@@ -726,6 +726,7 @@ fn physics(p: &PhysicsSheet, frame: Frame) -> ShipDesc {
                     axis: s.axis.0,
                     min_rad: s.min_deg.to_radians(),
                     max_rad: s.max_deg.to_radians(),
+                    steered_max_rad: s.steered_max_deg.map(f64::to_radians),
                     rate_rad_s: s.rate_deg_s.to_radians(),
                 }),
                 main: t.main,

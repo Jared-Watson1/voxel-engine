@@ -130,6 +130,14 @@ fn physics(model: &ShipModel, n: &mut Numbers) {
             n.within(&of("min_deg in radians"), s.min_rad, FULL_TURNS);
             n.within(&of("max_deg over min_deg"), s.max_rad - s.min_rad, SOME);
             n.within(&of("max_deg in radians"), s.max_rad, FULL_TURNS);
+            if let Some(most) = s.steered_max_rad {
+                n.within(
+                    &of("steered_max_deg over max_deg"),
+                    most - s.max_rad,
+                    NOT_NEGATIVE,
+                );
+                n.within(&of("steered_max_deg in radians"), most, FULL_TURNS);
+            }
             n.within(&of("rate_deg_s"), s.rate_rad_s, NOT_NEGATIVE);
         }
     }

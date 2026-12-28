@@ -46,6 +46,7 @@ fn nimble_ship() -> ShipModel {
             axis: DVec3::X,
             min_rad: -1.5,
             max_rad: 0.5,
+            steered_max_rad: None,
             rate_rad_s: 1.0,
         });
     }

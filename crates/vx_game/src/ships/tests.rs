@@ -419,7 +419,11 @@ fn an_engine_turns_as_far_as_its_thruster_and_starts_at_its_least() {
         assert_eq!(from_rad, 0.0);
         let least = DQuat::from_axis_angle(swing.axis, swing.min_rad) * engine.direction;
         assert!(least.distance(DVec3::NEG_Z) < 1e-9, "{least}");
-        assert!((to_rad - (swing.max_rad - swing.min_rad)).abs() < 1e-9);
+        assert!((to_rad - (swing.full_rad() - swing.min_rad)).abs() < 1e-9);
+        // A pilot who looks to steer brakes with the nose ahead (D110).
+        let back = DQuat::from_axis_angle(swing.axis, swing.most_rad(true)) * engine.direction;
+        assert!(back.distance(DVec3::Z) < 1e-9, "{back}");
+        assert!(swing.most_rad(false) < 31.0_f64.to_radians());
         turned += 1;
     }
     assert_eq!(turned, 4);
