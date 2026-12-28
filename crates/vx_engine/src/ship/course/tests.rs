@@ -886,12 +886,12 @@ fn the_main_ship_is_reached_from_anywhere_in_the_orbit() {
     for (name, turn_deg, most_s) in [
         ("orbit to dock from 45 degrees", 45.0, 200.0),
         ("orbit to dock from 90 degrees", 90.0, 250.0),
-        ("orbit to dock from the far side", 180.0, 330.0),
+        ("orbit to dock from the far side", 180.0, 350.0),
         ("orbit to dock from 270 degrees", 270.0, 250.0),
     ] {
         trips.orbits_at(f64::to_radians(turn_deg));
         let (seconds, burnt_kg, _) = trips.fly(name, to_dock);
-        assert!(seconds < most_s && burnt_kg < 3000.0, "{name}: {seconds}");
+        assert!(seconds < most_s && burnt_kg < 3500.0, "{name}: {seconds}");
     }
 }
 

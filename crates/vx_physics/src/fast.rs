@@ -375,11 +375,20 @@ impl<'a> Place<'a> {
     }
 
     pub fn accel(&self, push_dir: DVec3) -> f64 {
+        self.accel_with(self.needs_m_s2, push_dir)
+    }
+
+    /// The same for a ship that does not fly round the planet but straight on.
+    pub fn accel_straight(&self, push_dir: DVec3) -> f64 {
+        self.accel_with(self.needs_m_s2 - self.bend_m_s2, push_dir)
+    }
+
+    fn accel_with(&self, needs_m_s2: DVec3, push_dir: DVec3) -> f64 {
         // The longest push along the direction that together with what the ship needs anyway stays
         // within the thrust.
         let most = THRUST_SHARE * self.thrust_m_s2;
-        let along = self.needs_m_s2.dot(push_dir);
-        let inside = along * along - self.needs_m_s2.length_squared() + most * most;
+        let along = needs_m_s2.dot(push_dir);
+        let inside = along * along - needs_m_s2.length_squared() + most * most;
         let there_is = inside.max(0.0).sqrt() - along;
         there_is.clamp(LEAST_ACCEL_M_S2, self.accel_at(self.height_m))
     }

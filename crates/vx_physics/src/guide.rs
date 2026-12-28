@@ -768,7 +768,7 @@ impl Guide {
         if way.length() > LEAST_WAY {
             self.way = way.normalize();
         }
-        let accel = place.accel(-dir).min(place.accel(dir));
+        let accel = place.accel_straight(-dir).min(place.accel_straight(dir));
         let brakes = BRAKE_SHARE * accel;
         let pace = velocity.dot(dir);
         let gravity = senses.around.gravity_m_s2(centre, velocity);
@@ -911,7 +911,7 @@ impl Guide {
         let across = bend * (pace * pace.abs()) - (velocity - dir * pace) * SPEED_GAIN;
         let across = across.clamp_length_max(0.7 * accel);
         let rest = (accel * accel - across.length_squared()).max(0.0).sqrt();
-        let push = place.accel(dir * ahead.signum());
+        let push = place.accel_straight(dir * ahead.signum());
         let mut wished = across + dir * ahead.clamp(-rest.min(push), rest.min(push));
         if lands {
             // Not under the gate before the ship is over the place.
