@@ -30,7 +30,7 @@ const PROMPT_EVERY_PT: f32 = 32.0;
 const MAP_TOP: f32 = 0.05;
 
 /// The keys of the pilot's seat.
-const PILOT_HELP: &str = "W S ahead and back   A D turn   Space C up and down   arrows drift   Shift fast\nR engines   G legs   B ball turret   L lamps   X flight computer   1 2 3 courses   M map   E stand up";
+const PILOT_HELP: &str = "Mouse or A D steer   Alt look around   V view from behind   W S ahead and back   Space C up and down   arrows drift   Shift fast\nR engines   G legs   B ball turret   L lamps   X flight computer   1 2 3 courses   M map   E stand up";
 
 pub struct HudWaypoint {
     pub name: String,

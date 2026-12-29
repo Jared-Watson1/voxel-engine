@@ -79,6 +79,18 @@ fn action(code: KeyCode, repeat: bool) -> Option<Action> {
     (!repeat).then_some(once)
 }
 
+/// Whether Alt begins (`true`) or ends the look around in the pilot's seat (D109).
+fn looks_freely(event: &InputEvent) -> Option<bool> {
+    match *event {
+        InputEvent::Key {
+            code: KeyCode::AltLeft | KeyCode::AltRight,
+            pressed,
+            repeat: false,
+        } => Some(pressed),
+        _ => None,
+    }
+}
+
 /// Esc frees a captured cursor and quits with a free one.
 fn escape(shell: &mut Shell) {
     if shell.cursor_captured {
@@ -165,7 +177,7 @@ impl Game for VoxelGame {
     const USAGE: &'static str = USAGE;
     const CONTROLS: &'static str = "RMB look, WASD move, Space/E up, Q/C down, Shift boost, Ctrl slow, scroll speed, LMB brush, B dig/place, [ ] radius, \
          , . time, - = exposure, M map, F12 screenshot; \
-         in the pilot's seat: R engines, WASD, Space/C up/down, arrows drift, G legs, B turret, L lamps, X computer, 1 2 3 courses, E stand up";
+         in the pilot's seat: mouse steers, Alt look around, V from behind, R engines, WASD, Space/C up/down, arrows drift, G legs, B turret, L lamps, X computer, 1 2 3 courses, E stand up";
 
     fn parse_arg(
         args: &mut GameArgs,
@@ -204,6 +216,10 @@ impl Game for VoxelGame {
     }
 
     fn input(&mut self, ctx: &mut Ctx, event: &InputEvent) -> Handled {
+        if let Some(on) = looks_freely(event) {
+            ctx.view.look_freely(on);
+            return Handled::Yes;
+        }
         match *event {
             // On foot E belongs to the ship; in the air it is the engine's key for up.
             InputEvent::Key {
@@ -542,6 +558,7 @@ impl VoxelGame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pilot::{Pilot, Wish};
 
     #[test]
     fn a_key_held_down_acts_once() {
@@ -595,6 +612,35 @@ mod tests {
         ] {
             assert_eq!(action(code, false), None, "{code:?}");
         }
+    }
+
+    #[test]
+    fn v_in_the_seat_changes_the_view_and_on_foot_the_mode() {
+        let seen = crate::pilot::tests::parked();
+        let mut pilot = Pilot::default();
+        assert_eq!(pilot.press(KeyCode::KeyV, &seen), Some(Some(Wish::Chase)));
+        // Nothing in the seat's rules sees the key on foot.
+        assert_eq!(action(KeyCode::KeyV, false), Some(Action::ToggleMode));
+        assert_eq!(action(KeyCode::KeyV, true), None);
+    }
+
+    /// The view ends it by itself with the focus of the window and the seat.
+    #[test]
+    fn alt_looks_freely_while_it_is_held() {
+        let alt = |code, pressed, repeat| {
+            looks_freely(&InputEvent::Key {
+                code,
+                pressed,
+                repeat,
+            })
+        };
+        for code in [KeyCode::AltLeft, KeyCode::AltRight] {
+            assert_eq!(alt(code, true, false), Some(true));
+            assert_eq!(alt(code, false, false), Some(false));
+            // One held since before the seat was left begins nothing.
+            assert_eq!(alt(code, true, true), None);
+        }
+        assert_eq!(alt(KeyCode::KeyA, true, false), None);
     }
 
     #[test]

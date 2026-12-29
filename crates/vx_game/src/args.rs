@@ -114,6 +114,7 @@ OPTIONS:
     --aboard <room>         start in a room of the hauler: cockpit, crew, passage, hold or engine;
                             outside looks at it from before it
     --sit                   start in the pilot seat
+    --chase                 with --sit or --at-main-ship: start with the view from behind the ship
     --at-main-ship          start docked at the main ship over the equator, in the pilot seat; with
                             --aboard also in its rooms corridor, cabin or hatch, or outside of it
     --ship-lamps <on|off>   the lamps in the hauler's rooms at the start (default on)
@@ -132,8 +133,10 @@ OPTIONS:
 
 CONTROLS: a left click captures the mouse (Esc releases it; Esc quits when it is free), or
 hold the right mouse button to look. V switches walk and fly. Walk: WASD, Space jumps, Shift
-sprints, E uses what is looked at (the door, the seat, the lamps). In the pilot's seat: R
-starts and stops the engines, W and S ahead and back, A and D turn, Space and C up and down
+sprints, E uses what is looked at (the door, the seat, the lamps). In the pilot's seat: the
+ship comes round to where the mouse looks, Alt held looks around, V changes to the view from
+behind the ship and back, R starts and stops the engines, W and S ahead and back, A and D turn
+the ship without the mouse, Space and C up and down
 (to orbit: hold Space up to 25 km, then W until in orbit; C comes down), Left and Right
 drift, Shift faster, G legs, B ball turret, L lamps, X flight computer off and on, 1, 2 and 3
 fly the ship by itself to orbit, to the main ship and to the river valley (the same key
@@ -194,6 +197,10 @@ impl GameArgs {
             (
                 self.ship.at_main_ship && no_ships,
                 "--at-main-ship does nothing with --no-ships",
+            ),
+            (
+                self.ship.chase && !self.ship.sits(),
+                "--chase does nothing without --sit, or --at-main-ship alone",
             ),
         ]
         .into_iter()
@@ -259,6 +266,20 @@ mod tests {
             let idle = game.idle_flags(engine.no_ships);
             assert_eq!(idle.len(), usize::from(told.is_some()), "{flags}");
             assert!(told.is_none_or(|told| idle[0].contains(told)), "{flags}");
+        }
+    }
+
+    #[test]
+    fn the_flag_chase_needs_a_seat() {
+        for (flags, is_idle) in [
+            ("--chase", true),
+            ("--aboard crew --chase", true),
+            ("--at-main-ship --aboard cabin --chase", true),
+            ("--sit --chase", false),
+            ("--at-main-ship --chase", false),
+        ] {
+            let (_, game) = parse(flags).unwrap().unwrap();
+            assert_eq!(!game.idle_flags(false).is_empty(), is_idle, "{flags}");
         }
     }
 

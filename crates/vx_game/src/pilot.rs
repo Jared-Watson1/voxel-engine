@@ -2,6 +2,7 @@
 //! ship does by itself, and what the prompts tell a beginner to do next. It works on plain values,
 //! so that every rule has a test without a world.
 
+use glam::DVec3;
 use vx_engine::MoveInput;
 use vx_engine::ship::Docking;
 use vx_engine::ship::physics::{Controls, FlightMode};
@@ -102,6 +103,8 @@ impl Prompt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wish {
     Lamps,
+    /// The view from behind the ship, or back.
+    Chase,
     /// Puts a ship that lies on its side or its roof back on its legs.
     Right,
 }
@@ -177,6 +180,34 @@ pub fn with_map(mut lines: Vec<Prompt>, is_held: bool) -> Vec<Prompt> {
         lines.push(Prompt::key("M", text));
     }
     lines
+}
+
+/// The line of the key between the seat and the view from behind (D112), where there is room for it:
+/// in the air, and wherever the ship is seen from behind.
+pub fn with_view(mut lines: Vec<Prompt>, seen: &Seen, is_chasing: bool) -> Vec<Prompt> {
+    let is_told = is_chasing || !(down(seen) || docked(seen));
+    if is_told && lines.len() < MOST_PROMPTS {
+        let text = if is_chasing {
+            "view from the seat"
+        } else {
+            "view from behind"
+        };
+        lines.push(Prompt::key("V", text));
+    }
+    lines
+}
+
+/// The controls while the view steers for `aim`, which the keys of the turn move instead of the
+/// ship (D109).
+pub fn by_view(controls: Controls, aim: Option<DVec3>) -> Controls {
+    if aim.is_none() {
+        return controls;
+    }
+    Controls {
+        aim,
+        turn: 0.0,
+        ..controls
+    }
 }
 
 fn down(seen: &Seen) -> bool {
@@ -263,6 +294,7 @@ impl Pilot {
                 self.say(&format!("flight computer {state}"));
             }
             KeyCode::KeyL => return Some(Some(Wish::Lamps)),
+            KeyCode::KeyV => return Some(Some(Wish::Chase)),
             _ => return None,
         }
         Some(None)
@@ -328,6 +360,13 @@ impl Pilot {
     /// Whether the pilot has just asked to leave the dock.
     pub fn leaves_dock(&mut self) -> bool {
         std::mem::take(&mut self.wants_out)
+    }
+
+    /// Whether the ship comes round to where the pilot looks (D109): in the air under the hands of
+    /// the flight computer, and never on a course, which the mouse would end.
+    pub fn steers(&self, seen: &Seen) -> bool {
+        let is_free = seen.docking.is_none() && !docked(seen) && !down(seen);
+        seen.seated && self.engines && self.computer && is_free && !seen.on_course
     }
 
     pub fn engines(&self) -> bool {
@@ -543,7 +582,11 @@ impl Pilot {
             FlightMode::Fast => vec![climb, go_down],
             _ if self.sinks => vec![land, climb],
             _ if !self.knows_ahead => {
-                vec![Prompt::key("W", "fly ahead"), Prompt::key("A D", "turn")]
+                vec![
+                    Prompt::key("W", "fly ahead"),
+                    Prompt::key("Mouse", "steer"),
+                    Prompt::key("Alt", "hold to look around"),
+                ]
             }
             FlightMode::Hover => vec![land, climb],
             _ => vec![climb, land],
@@ -1352,6 +1395,115 @@ pub mod tests {
         assert_eq!(told(&pilot, &roof), [Some("R")]);
         assert_eq!(told(&pilot, &on_course(500.0)), [None, Some("E")]);
         pilot.press(KeyCode::KeyR, &parked());
-        assert_eq!(told(&pilot, &at(100.0)), [Some("W"), Some("A D"), None]);
+        assert_eq!(
+            told(&pilot, &at(100.0)),
+            [Some("W"), Some("Mouse"), Some("Alt"), None]
+        );
+    }
+
+    #[test]
+    fn the_view_steers_only_in_the_air_with_the_computer_on() {
+        let mut pilot = flying();
+        step(&mut pilot, &parked());
+        assert!(!pilot.steers(&parked()));
+        let air = at(100.0);
+        step(&mut pilot, &air);
+        assert!(pilot.steers(&air));
+        for seen in [
+            Seen {
+                on_ground: true,
+                ..air
+            },
+            Seen {
+                afloat: true,
+                ..air
+            },
+            Seen {
+                mode: FlightMode::Docked,
+                docking: Some(Docking::Docked),
+                ..air
+            },
+            Seen {
+                docking: Some(Docking::Leaving),
+                ..air
+            },
+            Seen {
+                on_course: true,
+                ..air
+            },
+            Seen {
+                seated: false,
+                ..air
+            },
+        ] {
+            assert!(!pilot.steers(&seen), "{seen:?}");
+        }
+        for mode in [FlightMode::Cruise, FlightMode::Fast, FlightMode::Orbit] {
+            assert!(pilot.steers(&Seen { mode, ..air }));
+        }
+        pilot.press(KeyCode::KeyX, &air);
+        step(&mut pilot, &air);
+        assert!(!pilot.steers(&air));
+        assert!(!Pilot::default().steers(&air), "without engines");
+    }
+
+    #[test]
+    fn a_course_taken_back_hands_the_aim_over() {
+        let mut pilot = flying();
+        step(&mut pilot, &at(300.0));
+        pilot.begin_course(false);
+        let course = on_course(300.0);
+        pilot.update(&MoveInput::default(), &course, &HELD, 4.0, 0.1);
+        assert!(!pilot.steers(&course));
+        // The keys reach the ship during the course, which is how they take it back.
+        let turns = MoveInput {
+            right: true,
+            ..MoveInput::default()
+        };
+        assert_eq!(pilot.update(&turns, &course, &HELD, 4.0, 0.1).turn, 1.0);
+        // From the first step after it the view steers, which begins at the nose.
+        pilot.update(&turns, &at(300.0), &HELD, 4.0, 0.1);
+        assert!(pilot.steers(&at(300.0)));
+    }
+
+    #[test]
+    fn the_mouse_never_takes_a_course_back() {
+        let keys = Controls {
+            turn: 1.0,
+            ahead: 1.0,
+            ..HELD
+        };
+        assert_eq!(by_view(keys, None), keys);
+        let aim = DVec3::new(0.0, 0.6, 0.8);
+        let steered = by_view(keys, Some(aim));
+        assert_eq!(
+            (steered.aim, steered.turn, steered.ahead),
+            (Some(aim), 0.0, 1.0)
+        );
+        // On a course the view does not steer, so there is no direction for it to take.
+        let mut pilot = flying();
+        let course = on_course(300.0);
+        pilot.begin_course(false);
+        let controls = pilot.update(&MoveInput::default(), &course, &HELD, 4.0, 0.1);
+        assert!(!pilot.steers(&course) && controls == HELD);
+    }
+
+    #[test]
+    fn the_key_of_the_view_is_told_in_the_air() {
+        let mut pilot = flying();
+        step(&mut pilot, &at(100.0));
+        let told = |seen: &Seen, is_chasing: bool, count: usize| {
+            let lines = vec![Prompt::words("line"); count];
+            let mut lines = with_view(lines, seen, is_chasing);
+            (lines.len() > count).then(|| lines.pop().unwrap())
+        };
+        let behind = Some(Prompt::key("V", "view from behind"));
+        let seat = Some(Prompt::key("V", "view from the seat"));
+        assert_eq!(told(&at(100.0), false, 3), behind);
+        assert_eq!(told(&on_course(100.0), false, 3), behind);
+        assert_eq!(told(&at(100.0), true, 3), seat);
+        assert_eq!(told(&at(100.0), true, MOST_PROMPTS), None);
+        assert_eq!(told(&parked(), false, 2), None);
+        assert_eq!(told(&parked(), true, 2), seat, "the way back");
     }
 }

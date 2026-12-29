@@ -18,7 +18,7 @@ use crate::company::Company;
 use crate::courses::{self, Destination, Places, Press};
 use crate::map::Places as MapPlaces;
 use crate::mothership::{MainShip, NOT_YET};
-use crate::pilot::{Pilot, Prompt, Seen, Wish, door_refused, with_map};
+use crate::pilot::{Pilot, Prompt, Seen, Wish, by_view, door_refused, with_map, with_view};
 use crate::ships::instruments::{self, Aux, Chart, HeatEase, Held, Readings, thrust_shown};
 use crate::ships::{drive, hauler_path, path, spot};
 
@@ -48,11 +48,18 @@ pub struct Options {
     /// `outside` looks at the ship from before it, else the name of a room.
     pub aboard: Option<String>,
     pub sit: bool,
+    /// From the seat to the view behind the ship.
+    pub chase: bool,
     /// The hauler starts docked at the main ship.
     pub at_main_ship: bool,
 }
 
 impl Options {
+    /// Whether the run starts in the pilot's seat.
+    pub fn sits(&self) -> bool {
+        self.sit || (self.at_main_ship && self.aboard.is_none())
+    }
+
     /// Takes a flag of the ship, and its value from `rest`; `Ok(false)` for one that is not its.
     pub fn take_flag(
         &mut self,
@@ -62,6 +69,7 @@ impl Options {
         match flag {
             "--aboard" => self.aboard = Some(rest.next().context("--aboard needs a room")?),
             "--sit" => self.sit = true,
+            "--chase" => self.chase = true,
             "--at-main-ship" => self.at_main_ship = true,
             "--ship-lamps" => {
                 let value = rest.next().context("--ship-lamps needs on or off")?;
@@ -354,8 +362,11 @@ impl Hauler {
     /// The view into a ship that `--aboard`, `--sit` and `--at-main-ship` ask for.
     fn look(&self, ctx: &mut Ctx, id: ShipId, site: &Site) {
         let main = self.main_ship.id().filter(|_| self.options.at_main_ship);
-        if self.options.sit || (main.is_some() && self.options.aboard.is_none()) {
+        if self.options.sits() {
             ctx.view.sit(ctx.ships, id, SEAT);
+            if self.options.chase {
+                ctx.view.toggle_chase();
+            }
             ctx.view.end_lens_ease(ctx.ships);
             return;
         }
@@ -421,7 +432,12 @@ impl Hauler {
         seen.on_course = ctx.ships.course(id).is_some();
         seen.docking = ctx.ships.docking(id);
         let now = ctx.ships.controls(id).copied().unwrap_or_default();
-        self.controls = (self.pilot).update(&ctx.view.input, &seen, &now, hard_m_s, dt_s);
+        let controls = (self.pilot).update(&ctx.view.input, &seen, &now, hard_m_s, dt_s);
+        // A script flies by the keys alone.
+        let steers = self.pilot.steers(&seen) && !ctx.shell.automated;
+        ctx.view.steer_by_view(steers);
+        ctx.view.turn_aim(controls.turn, dt_s);
+        self.controls = by_view(controls, ctx.view.aim_dir());
         self.leave_by_hand(ctx, id, player);
         self.seen = Some(seen);
         if self.pilot.shuts_door(&seen) {
@@ -557,6 +573,7 @@ impl Hauler {
             None => return false,
             Some(None) => {}
             Some(Some(Wish::Lamps)) => self.switch_lamps(ctx, id),
+            Some(Some(Wish::Chase)) => ctx.view.toggle_chase(),
             Some(Some(Wish::Right)) => set_upright(ctx, id),
         }
         true
@@ -663,7 +680,8 @@ impl Hauler {
             let running = self.id.and_then(|id| ctx.ships.course(id));
             let running = self.heading_for.zip(running);
             let courses = courses::prompts(running, &self.places(ctx.ships), &seen);
-            return self.pilot.prompts(&seen, self.too_steep, courses);
+            let lines = self.pilot.prompts(&seen, self.too_steep, courses);
+            return with_view(lines, &seen, ctx.view.is_chasing());
         };
         let note = self.pilot.note().map(Prompt::words).into_iter();
         note.chain(self.aimed_prompt(ctx, &aim)).collect()
@@ -913,6 +931,7 @@ mod tests {
     fn the_flags_of_the_pictures() {
         let options = parse("--ship-lamps off --aboard crew --sit").unwrap();
         assert!(options.lamps_off && options.sit && !options.at_main_ship);
+        assert!(!options.chase && parse("--sit --chase").unwrap().chase);
         assert!(parse("--at-main-ship --aboard cabin").unwrap().at_main_ship);
         assert_eq!(options.aboard.as_deref(), Some("crew"));
         assert!(!parse("--ship-lamps on").unwrap().lamps_off);
