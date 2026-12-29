@@ -11,7 +11,7 @@ mod trips;
 
 use std::path::PathBuf;
 
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use vx_core::Pose;
 use vx_engine::ship::CourseOver;
 use vx_engine::ship::model::{Room, SpotKind};
@@ -61,6 +61,8 @@ pub enum Stage {
     Courses,
     /// By those keys from the valley to the main ship without a stop in orbit, and home.
     Direct,
+    /// A flight that steers by the view, and home by the key 3 (D109).
+    View,
 }
 
 impl Stage {
@@ -70,6 +72,7 @@ impl Stage {
             Self::Hand => "hand",
             Self::Courses => "courses",
             Self::Direct => "direct",
+            Self::View => "view",
         }
     }
 
@@ -77,7 +80,7 @@ impl Stage {
     fn home_within_m(self) -> f64 {
         match self {
             Self::Hand => 5000.0,
-            Self::All | Self::Courses | Self::Direct => 10.0,
+            Self::All | Self::Courses | Self::Direct | Self::View => 10.0,
         }
     }
 
@@ -85,7 +88,7 @@ impl Stage {
     fn nose_within_deg(self) -> f64 {
         match self {
             Self::Hand => 180.0,
-            Self::All | Self::Courses | Self::Direct => 5.0,
+            Self::All | Self::Courses | Self::Direct | Self::View => 5.0,
         }
     }
 
@@ -93,6 +96,7 @@ impl Stage {
     fn courses(self) -> &'static [Destination] {
         match self {
             Self::Hand => &[],
+            Self::View => &[Destination::Valley],
             Self::All => &Destination::ALL,
             Self::Courses => &[Destination::Orbit, Destination::Valley],
             Self::Direct => &[Destination::MainShip, Destination::Valley],
@@ -155,6 +159,14 @@ enum Step {
     Creep(f64),
     /// The door was asked to open and has to be shut still.
     Refused,
+    /// From here on the view steers, as for a player.
+    Steer,
+    /// Moves the mouse by pixels to the right and down, evenly over seconds.
+    Mouse(DVec2, f64),
+    /// Holds these keys, and no others, from here on.
+    Keys(&'static [KeyCode]),
+    /// Until the heading of the bow is within so many degrees of that of the view.
+    Faces(f64),
 }
 
 pub struct Script {
@@ -213,6 +225,7 @@ impl Script {
                 Trip::Orbit(Stage::Hand) => trips::orbit_by_hand(),
                 Trip::Orbit(Stage::Courses) => trips::orbit_by_courses(),
                 Trip::Orbit(Stage::Direct) => trips::straight_to_the_main_ship(),
+                Trip::Orbit(Stage::View) => trips::by_the_view(),
             },
             now: 0,
             spent_s: 0.0,
@@ -580,6 +593,31 @@ impl Script {
                 let crept = self.stood.get_or_insert(place).distance(place);
                 self.results.creep_m = self.results.creep_m.max(crept);
                 Ok(self.spent_s >= seconds)
+            }
+            Step::Steer => {
+                hauler.view_steers_a_script();
+                Ok(true)
+            }
+            Step::Mouse(px, seconds) => {
+                let share = (dt_s.min(seconds - (self.spent_s - dt_s)) / seconds).max(0.0);
+                ctx.view.look(px.x * share, px.y * share);
+                Ok(self.spent_s >= seconds)
+            }
+            Step::Keys(keys) => {
+                ctx.view.release_keys();
+                for key in keys {
+                    ctx.view.hold_key(*key, true);
+                }
+                Ok(true)
+            }
+            Step::Faces(within_deg) => {
+                let aim = ctx.view.aim_dir().ok_or("the view does not steer")?;
+                let pose = ctx.ships.pose(ship).ok_or("the ship is gone")?;
+                // Its pitch goes with the speed.
+                let up = geometry::radial_up(pose.position_m);
+                let level = |v: DVec3| v - up * v.dot(up);
+                let off = level(pose.dir_out(DVec3::NEG_Z)).angle_between(level(aim));
+                Ok(off.to_degrees() < within_deg)
             }
             Step::Refused => {
                 self.results.door_refused = ctx.ships.door(ship, 0) == 0.0;

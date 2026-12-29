@@ -593,7 +593,7 @@ fn by_courses(mut rig: Rig, stage: Stage) -> Results {
         Stage::All => trips::whole_trip(),
         Stage::Courses => trips::orbit_by_courses(),
         Stage::Direct => trips::straight_to_the_main_ship(),
-        Stage::Hand => panic!("no courses in it"),
+        Stage::Hand | Stage::View => panic!("not by the courses alone"),
     };
     for (now, step) in steps.iter().enumerate() {
         rig.take(step, in_orbit_at(&steps, now));

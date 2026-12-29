@@ -124,6 +124,43 @@ fn an_aim_behind_turns_one_way() {
     }
 }
 
+/// With the keys ahead and boost held the ship first slows to where it turns well.
+#[test]
+fn a_ship_that_is_to_speed_up_comes_round_first() {
+    let mut desc = hauler();
+    desc.handling.lean_rad = 0.6;
+    let mut pilot = Pilot::hovering(desc, planet(), 600.0);
+    let site = pilot.site;
+    let keys = |c: &mut Controls| (c.ahead, c.boost) = (1.0, true);
+    pilot.fly_until(120.0, keys, |s| s.velocity_m_s.length() >= 170.0);
+    let from = pilot.fly(DT_S, |_| {}).last().at.y;
+    let fast = pilot.state().velocity_m_s.length();
+    let track = pilot.fly(55.0, |c| {
+        keys(c);
+        c.aim = towards(&site, 180.0, 0.0);
+    });
+    track.report("hauler: a half turn with W and Shift");
+    let left = (track.last().heading_deg + 540.0).rem_euclid(360.0) - 180.0;
+    let left = 180.0 - left.abs();
+    assert!(
+        fast >= 169.0 && left < 5.0,
+        "from {fast:.0} m/s, {left} left"
+    );
+    assert!(track.most(|s| (s.at.y - from).abs()) < 30.0);
+    // And a small correction costs no speed.
+    let (speed, end) = (|s: &Sample| s.velocity.length(), 200.0_f64);
+    pilot.fly(60.0, |c| {
+        keys(c);
+        c.aim = towards(&site, 180.0, 0.0);
+    });
+    let track = pilot.fly(10.0, |c| {
+        keys(c);
+        c.aim = towards(&site, end, 0.0);
+    });
+    let least = -track.most(|s| -speed(s));
+    assert!(least > 0.9 * speed(&track.0[0]), "{least}");
+}
+
 #[test]
 fn looking_up_climbs_and_down_dives() {
     for pitch in [0.3, -0.3] {

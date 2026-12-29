@@ -1,6 +1,6 @@
 //! What the scripts do, step by step.
 
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use vx_engine::ship::model::SpotKind;
 use winit::keyboard::KeyCode;
 
@@ -107,6 +107,36 @@ pub fn flight() -> Vec<Step> {
         Refused,
         Shot("afloat"),
     ]);
+    steps
+}
+
+/// Steered by the view: round to starboard, up, a half turn at speed, a stop with the engines swung
+/// back, and home by the key 3.
+pub fn by_the_view() -> Vec<Step> {
+    use Step::{Arrive, Climb, Creep, Door, Faces, Keys, Mouse, Press};
+    use Step::{RunDown, Running, Shot, StandUp, Steer, Use, Wait};
+    let mut steps = vec![at(63.0, -4.0, 42.0), Use(DOOR), Door(true)];
+    steps.extend(go_in());
+    steps.extend(sit());
+    steps.extend([Press(KeyCode::KeyR), Running, Climb(200.0), Steer]);
+    steps.extend([Keys(&[]), Wait(1.0), Mouse(DVec2::new(400.0, 0.0), 1.0)]);
+    steps.extend([Wait(0.7), Shot("turning"), Faces(3.0), Shot("round")]);
+    steps.extend([Mouse(DVec2::new(0.0, -100.0), 0.5), Keys(&[KeyCode::KeyW])]);
+    steps.extend([Wait(12.0), Shot("ahead")]);
+    steps.push(Keys(&[KeyCode::KeyW, KeyCode::ShiftLeft]));
+    steps.extend([Wait(25.0), Shot("fast")]);
+    // 180 degrees, faster than the ship turns.
+    steps.extend([
+        Mouse(DVec2::new(1255.0, 0.0), 0.8),
+        Wait(1.0),
+        Shot("half-way"),
+    ]);
+    steps.extend([Faces(5.0), Shot("turned"), Keys(&[KeyCode::KeyS])]);
+    steps.extend([Wait(4.0), Shot("braking"), Wait(16.0), Faces(5.0)]);
+    steps.extend([Keys(&[]), Press(KeyCode::Digit3), Wait(3.0), Shot("course")]);
+    steps.extend([Arrive(Destination::Valley), Shot("landed")]);
+    steps.extend([Press(KeyCode::KeyR), RunDown, Creep(3.0), StandUp]);
+    steps.extend([Wait(1.0), Shot("home")]);
     steps
 }
 
@@ -290,6 +320,7 @@ mod tests {
             flight(),
             orbit_by_hand(),
             orbit_by_courses(),
+            by_the_view(),
             straight_to_the_main_ship(),
             whole_trip(),
         ] {

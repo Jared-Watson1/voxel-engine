@@ -13,6 +13,10 @@ const BEHIND_RAD: f64 = 3.0;
 /// Turn per radian off the direction, and share of the acceleration that ends a turn.
 const TURN_GAIN: f64 = 1.5;
 const TURN_ENDS_SHARE: f64 = 0.8;
+/// While the key ahead is held a ship goes only so fast that it comes round to the direction in this
+/// time, but never slower than this for it.
+const ROUND_WITHIN_S: f64 = 12.0;
+const ROUND_AT_M_S: f64 = 60.0;
 /// Pitch that still counts as level, and the one from which all of it counts.
 const LEVEL_PITCH_RAD: [f64; 2] = [0.05, 0.1];
 /// Speed over the ground from which a pitch climbs or dives, and that from which it does so fully.
@@ -58,6 +62,12 @@ pub(crate) fn turn_rate(off_rad: f64, most_rad_s: f64, accel_rad_s2: f64) -> f64
     let ends = (2.0 * TURN_ENDS_SHARE * accel_rad_s2 * off).sqrt();
     let rate = most_rad_s.min(TURN_GAIN * off).min(ends);
     if off_rad < 0.0 { -rate } else { rate }
+}
+
+/// Greatest speed to which the key ahead leads a ship that is `off_rad` off its direction and bends
+/// its way by `bends_m_s2`: one that speeds up all the same turns ever wider.
+pub(crate) fn speed_round(off_rad: f64, bends_m_s2: f64) -> f64 {
+    (bends_m_s2 * ROUND_WITHIN_S / off_rad.abs().max(1.0e-6)).max(ROUND_AT_M_S)
 }
 
 /// How far off a direction is for a ship that turns already: behind it the way round that the ship is

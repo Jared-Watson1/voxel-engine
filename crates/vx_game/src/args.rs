@@ -85,8 +85,9 @@ OPTIONS:
                             way; report in the BENCH-TRIP line (about 11 minutes)
     --orbit-stage <part>    of --orbit-test all (default), or another trip: hand, to orbit and back by
                             the pilot's keys alone (about 12 minutes), courses, the same by the
-                            keys 1 and 3 (about 6 minutes), or direct, by the keys 2 and 3 to the
-                            main ship without a stop in orbit and back (about 9 minutes)
+                            keys 1 and 3 (about 6 minutes), direct, by the keys 2 and 3 to the
+                            main ship without a stop in orbit and back (about 9 minutes), or view,
+                            over the valley steered by the view (about 5 minutes)
     --flight-shots <dir>    save a picture at each stage of --flight-test or --orbit-test; with
                             --no-overlay --auto-exposure, or they are covered and dark indoors
     --flight-log <file>     write the path of either, ten lines a second, as a table
@@ -170,8 +171,11 @@ impl GameArgs {
                     "hand" => Stage::Hand,
                     "courses" => Stage::Courses,
                     "direct" => Stage::Direct,
+                    "view" => Stage::View,
                     _ => {
-                        anyhow::bail!("--orbit-stage is all, hand, courses or direct, not {stage}")
+                        anyhow::bail!(
+                            "--orbit-stage is all, hand, courses, direct or view, not {stage}"
+                        )
                     }
                 });
             }

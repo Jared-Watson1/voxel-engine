@@ -89,6 +89,8 @@ const TURN_ACCEL_RAD_S2: f64 = 0.3;
 /// may be so far off the way in thick air, where the ship would fly on its side.
 const STEERED_TURN_SHARE: f64 = 0.9;
 const STEERED_LEAN_RAD: f64 = 1.05;
+/// Speeds over the ground up to which it leans no further than in a hover, and from which all of that.
+const LEANS_BETWEEN_M_S: [f64; 2] = [100.0, 250.0];
 const NOSE_OFF_WAY_RAD: f64 = 0.3;
 /// Lift that a lean goes by at least: a ship without weight does not roll for every small push.
 const LEANS_ON_M_S2: f64 = 3.0;
@@ -617,6 +619,14 @@ fn looks_ahead(level_m_s: f64) -> f64 {
     smooth((level_m_s - from) / (to - from))
 }
 
+/// How far a ship that keeps its bow leans at its speed.
+fn most_lean(senses: &Senses, up: DVec3) -> f64 {
+    let [from, to] = LEANS_BETWEEN_M_S;
+    let pace = level(senses.state.velocity_m_s, up).length();
+    let slow = senses.desc.handling.lean_rad.min(STEERED_LEAN_RAD);
+    slow + (STEERED_LEAN_RAD - slow) * smooth((pace - from) / (to - from))
+}
+
 /// Hardly moves over the ground, as beside a ship that stands there.
 fn beside_another(place: &Place) -> bool {
     looks_ahead(place.level_m_s.length()) == 0.0
@@ -1052,6 +1062,17 @@ impl Fast {
         } else {
             there_can
         };
+        // Nor faster than a steered ship comes round, and no harder back to that than it speeds up.
+        let is_low = place.radius_m < globe.radius_m + globe.free_m;
+        let most = match steer.filter(|_| is_low && ahead > 0.0) {
+            Some(s) => {
+                let bends = self.steered_bend(place, up.cross(self.way));
+                let step = handling.by_hand.easy_accel_m_s2 / SPEED_GAIN;
+                let slows_to = velocity.length() - step;
+                most.min(aim::speed_round(s.off_rad, bends).max(slows_to))
+            }
+            None => most,
+        };
         // Ground that rises soon counts for the sink as if the ship were over it.
         let sink = Place {
             height_m: place.height_m.min(self.over_m).max(0.0),
@@ -1194,7 +1215,8 @@ impl Fast {
             return all;
         }
         let across = self.facing.map_or(0.0, |(bow, _)| bow.dot(port));
-        let leans = STEERED_TURN_SHARE * place.weight().max(0.0) * tan(STEERED_LEAN_RAD);
+        let most = most_lean(place.senses, place.up);
+        let leans = STEERED_TURN_SHARE * place.weight().max(0.0) * tan(most);
         all.min(leans + all * across * across)
     }
 
@@ -1536,7 +1558,8 @@ impl Fast {
         let thrust = wished_m_s2 - place.falls_m_s2();
         let starboard = bow.cross(place.up);
         let aside = thrust.dot(starboard);
-        let most = ASIDE_M_S2 + thrust.dot(place.up).max(0.0) * tan(STEERED_LEAN_RAD);
+        let lean = most_lean(place.senses, place.up);
+        let most = ASIDE_M_S2 + thrust.dot(place.up).max(0.0) * tan(lean);
         let leaned = wished_m_s2 + starboard * (aside.clamp(-most, most) - aside);
         // What is missing to the side is not to make the ship faster than it wishes.
         let cos = bow.dot(self.way);
@@ -1743,8 +1766,8 @@ impl Fast {
         (self.bow, self.turned_away) = (bow, false);
         let starboard = bow.cross(up);
         let (high, aside) = (push.dot(up), push.dot(starboard));
-        let lean = RealField::atan2(aside, high.max(LEANS_ON_M_S2))
-            .clamp(-STEERED_LEAN_RAD, STEERED_LEAN_RAD);
+        let most = most_lean(senses, up);
+        let lean = RealField::atan2(aside, high.max(LEANS_ON_M_S2)).clamp(-most, most);
         self.lean.follow(lean, pace, senses.dt_s);
         let (sin, cos) = sin_cos(self.lean.rad);
         let mast = up * cos + starboard * sin;

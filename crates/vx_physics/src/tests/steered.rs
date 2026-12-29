@@ -174,6 +174,57 @@ fn in_space_the_nose_goes_to_the_aim() {
     assert!(way(&ship, look.dir(up(&ship))) < 0.1 && tilt < 65.0);
 }
 
+/// As the scripted flight has it: W and Shift held while the pilot looks back.
+#[test]
+fn a_steered_ship_comes_round_before_it_speeds_up() {
+    let held = Controls {
+        boost: true,
+        ..keys(1.0, 0.0)
+    };
+    for speed in [250.0, 500.0] {
+        let (mut ship, look) = over(3000.0, speed);
+        let mut look = look.aside(up(&ship), 3.1);
+        look.pitch_rad = 0.25;
+        let mut fastest = 0.0_f64;
+        let end = steer(&mut ship, &mut look, 90.0, held, |s, now, aim| {
+            fastest = fastest.max(now.level);
+            level(nose(s), up(s)).dot(level(aim, up(s))) > 0.996
+        });
+        println!("{speed} m/s: round after {:.1} s, {fastest:.0} m/s", end.t);
+        assert!(end.t < 0.1 * speed + 20.0, "{:.1} s", end.t);
+        assert!(fastest < speed + 15.0, "{fastest}");
+        // Then it goes there as fast as before.
+        steer(&mut ship, &mut look, 40.0, held, |s, _, _| {
+            s.state().velocity_m_s.length() > speed + 100.0
+        });
+        assert!(ship.state().velocity_m_s.length() > speed + 100.0);
+    }
+}
+
+/// The bow is round before the way is, which leaves a drift aside to brake.
+#[test]
+fn a_slow_steered_ship_leans_no_more_than_in_a_hover() {
+    let (mut ship, look) = over(3000.0, 180.0);
+    let most_deg = freighter().handling.lean_rad.to_degrees() + 6.0;
+    let mut look = look.aside(up(&ship), 3.1);
+    let mut tilt = 0.0_f64;
+    let mut see = |s: &Flown, now: &Moment| {
+        if s.state().velocity_m_s.length() < 100.0 {
+            tilt = tilt.max(now.tilt_deg);
+        }
+    };
+    steer(&mut ship, &mut look, 60.0, keys(1.0, 0.0), |s, now, aim| {
+        see(s, now);
+        angle(nose(s), aim) < 0.08
+    });
+    let end = steer(&mut ship, &mut look, 60.0, keys(-1.0, 0.0), |s, now, _| {
+        see(s, now);
+        s.state().velocity_m_s.length() < 0.5
+    });
+    println!("tilt {tilt:.1}, {:.1} m/s", end.level);
+    assert!(end.level < 1.0 && tilt < most_deg, "{tilt} of {most_deg}");
+}
+
 /// The view turned right round at full speed: one smooth turn, the short way, that ends there.
 #[test]
 fn a_steered_turn_never_rolls_over() {

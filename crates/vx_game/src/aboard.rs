@@ -103,6 +103,8 @@ pub struct Hauler {
     company: Company,
     lamps: bool,
     pilot: Pilot,
+    /// The view steers in an automated run too, as a script has asked for.
+    script_steers: bool,
     /// Where the ship flies by itself, until the end of that course is told.
     heading_for: Option<Destination>,
     /// The last course that ended, and how.
@@ -140,6 +142,7 @@ impl Hauler {
             main_ship: MainShip::default(),
             company: Company::default(),
             pilot: Pilot::default(),
+            script_steers: false,
             heading_for: None,
             ended: None,
             course_shown: courses::Shown::default(),
@@ -436,8 +439,9 @@ impl Hauler {
         seen.docking = ctx.ships.docking(id);
         let now = ctx.ships.controls(id).copied().unwrap_or_default();
         let controls = (self.pilot).update(&ctx.view.input, &seen, &now, hard_m_s, dt_s);
-        // A script flies by the keys alone.
-        let steers = self.pilot.steers(&seen) && !ctx.shell.automated;
+        // A script flies by the keys alone, unless it says otherwise.
+        let may_steer = self.script_steers || !ctx.shell.automated;
+        let steers = self.pilot.steers(&seen) && may_steer;
         ctx.view.steer_by_view(steers);
         ctx.view.turn_aim(controls.turn, dt_s);
         self.controls = by_view(controls, ctx.view.aim_dir());
@@ -504,6 +508,11 @@ impl Hauler {
         self.heading_for = None;
         self.ended = Some((to, over));
         self.course_shown.end(to, over);
+    }
+
+    /// From here on the view steers for a script as it does for a player.
+    pub fn view_steers_a_script(&mut self) {
+        self.script_steers = true;
     }
 
     /// Where the ship flies by itself.

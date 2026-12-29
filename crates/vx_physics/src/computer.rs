@@ -681,8 +681,7 @@ impl Flight {
             return 0.0;
         }
         let speed = self.pace.speed.length().max(0.1);
-        let to_side = view.gravity * tan(TURN_LEAN_SHARE * handling.lean_rad);
-        let most = handling.turn_rad_s.min(to_side / speed);
+        let most = (handling.turn_rad_s).min(bends_m_s2(handling, view) / speed);
         if let Some(steer) = &self.steer {
             let off = aim::onward(steer.off_rad, self.turn_rad_s);
             return aim::turn_rate(off, most, self.turn_accel(agility));
@@ -722,7 +721,10 @@ impl Flight {
         let dt_s = senses.dt_s;
         let handling = &senses.desc.handling;
         let wish = DVec2::new(axis(controls.starboard), axis(controls.ahead));
-        let most = most_ahead(controls, handling, view.height_m);
+        let mut most = most_ahead(controls, handling, view.height_m);
+        if let Some(steer) = self.steer.filter(|_| wish.y > 0.0) {
+            most = most.min(aim::speed_round(steer.off_rad, bends_m_s2(handling, view)));
+        }
         let back = 0.5 * handling.hover_m_s;
         let mut goal = DVec2::new(wish.x * 0.4 * handling.hover_m_s, 0.0);
         if self.mode == FlightMode::Cruise {
@@ -815,6 +817,11 @@ impl Flight {
         }
         turn_to(senses, agility, wanted, spin, ahead)
     }
+}
+
+/// How hard a turn may bend the way of a ship by its lean.
+fn bends_m_s2(handling: &Handling, view: &View) -> f64 {
+    view.gravity * tan(TURN_LEAN_SHARE * handling.lean_rad)
 }
 
 /// Greatest speed that the key ahead gives at a height: from the limit of a hover to that of a
