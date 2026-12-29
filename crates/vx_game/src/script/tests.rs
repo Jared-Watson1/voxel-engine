@@ -728,6 +728,29 @@ fn a_key_takes_the_ship_from_a_course() {
 }
 
 #[test]
+fn a_course_taken_back_on_purpose_does_not_count() {
+    let rig = Rig::new(None);
+    let state = rig.state();
+    let to = Destination::Valley;
+    let mut results = Results::default();
+    let look = |results: &mut Results, now, over: Option<CourseOver>| {
+        results.look_at_course(now, over.map(|over| (to, over)), state, Some(GLOBE), 0.5)
+    };
+    assert_eq!(look(&mut results, Some(to), None), Ok(()));
+    results.gives_back = true;
+    // Until the ship has let go of it.
+    assert_eq!(look(&mut results, Some(to), None), Ok(()));
+    assert_eq!(
+        look(&mut results, None, Some(CourseOver::TakenBack)),
+        Ok(())
+    );
+    assert!(results.missed_courses(&[]).is_empty());
+    // The next one counts again.
+    assert_eq!(look(&mut results, Some(to), None), Ok(()));
+    assert!(look(&mut results, None, Some(CourseOver::TakenBack)).is_err());
+}
+
+#[test]
 fn a_course_that_does_not_arrive_fails_the_run() {
     let rig = Rig::new(None);
     let state = rig.state();

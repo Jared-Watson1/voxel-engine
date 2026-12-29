@@ -98,6 +98,8 @@ pub struct Results {
     /// Frames out of the orbit that the ship was to keep.
     pub orbit_misses: u32,
     pub courses: Vec<CourseRun>,
+    /// The script takes the ship back from the course it is on, which then does not count.
+    pub gives_back: bool,
     /// Frames in which the panel showed less of a course done than before.
     pub progress_falls: u32,
     /// The walker has been in the main ship, and in the hauler again after that.
@@ -208,6 +210,10 @@ impl Results {
         }
         let over = ended.filter(|(to, _)| *to == run.to).map(|(_, over)| over);
         let over = over.unwrap_or(CourseOver::TakenBack);
+        if over == CourseOver::TakenBack && std::mem::take(&mut self.gives_back) {
+            self.courses.pop();
+            return Ok(());
+        }
         run.over = Some(over);
         run.arrival_m_s = match run.to {
             Destination::Orbit => globe.map_or(f64::INFINITY, |globe| {

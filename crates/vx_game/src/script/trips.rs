@@ -134,7 +134,11 @@ pub fn by_the_view() -> Vec<Step> {
     steps.extend([Faces(5.0), Shot("turned"), Keys(&[KeyCode::KeyS])]);
     steps.extend([Wait(4.0), Shot("braking"), Wait(16.0), Faces(5.0)]);
     steps.extend([Keys(&[]), Press(KeyCode::Digit3), Wait(3.0), Shot("course")]);
-    steps.extend([StandUp, Step::Still(8.0)]);
+    // Taken back while the hull is turned over to brake, and given to the course again.
+    steps.extend([Wait(28.0), Shot("turned-over")]);
+    steps.push(Step::TakeBack(KeyCode::Digit3));
+    steps.extend([Wait(1.5), Shot("taken-back"), Wait(8.0), Shot("on-its-way")]);
+    steps.extend([Press(KeyCode::Digit3), Wait(2.0), StandUp, Step::Still(8.0)]);
     steps.extend(sit());
     steps.extend([Arrive(Destination::Valley), Shot("landed")]);
     steps.extend([Press(KeyCode::KeyR), RunDown, Creep(3.0), StandUp]);

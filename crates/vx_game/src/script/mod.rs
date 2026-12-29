@@ -125,6 +125,8 @@ enum Step {
     Map(bool),
     /// A key of the pilot's.
     Press(KeyCode),
+    /// Takes the ship back from the course that it is on.
+    TakeBack(KeyCode),
     /// Until the engines run and the ship knows where it is.
     Running,
     /// Until the engines have run down.
@@ -520,6 +522,14 @@ impl Script {
                     true => Ok(true),
                     false => Err("the key does nothing".into()),
                 }
+            }
+            Step::TakeBack(key) => {
+                if hauler.heading_for().is_none() {
+                    return Err("no course to take the ship from".into());
+                }
+                self.results.gives_back = true;
+                hauler.press(ctx, key);
+                Ok(true)
             }
             Step::Close(near_m) => {
                 if hauler.heading_for() != Some(Destination::MainShip) {
