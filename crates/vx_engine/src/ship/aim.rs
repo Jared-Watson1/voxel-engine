@@ -54,8 +54,11 @@ const HIDDEN_M: f64 = 0.02;
 
 impl Ships {
     /// The spot whose box the view meets first within its reach, with no wall before it. The seat
-    /// the player sits in does not count.
+    /// the player sits in does not count, and from behind the ship nothing is in reach.
     pub fn aim(&self, view: &ViewController) -> Option<Aim> {
+        if view.is_chasing() {
+            return None;
+        }
         let (eye, direction) = view.aim();
         let seat = view.seat();
         let mut nearest: Option<Aim> = None;

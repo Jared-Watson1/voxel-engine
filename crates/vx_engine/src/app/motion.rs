@@ -89,6 +89,7 @@ pub(crate) fn run_steps(mover: &mut impl Mover, dt_s: f64) {
     // A passenger stays with the ship while the world is built again.
     if walks(view) && (ground.is_some() || view.aboard().is_some()) {
         view.follow_ships(ships, alpha);
+        view.end_picture(ships, ground, dt_s);
     }
 }
 

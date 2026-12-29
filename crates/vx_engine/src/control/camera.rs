@@ -7,7 +7,7 @@ pub const MAX_SPEED_SCALE: f64 = 100.0;
 /// Speed factor per scroll line.
 const SCROLL_SPEED_FACTOR: f64 = 1.25;
 /// Mouse look sensitivity in radians per pixel of mouse motion.
-const LOOK_RAD_PER_PIXEL: f64 = 0.0025;
+pub(crate) const LOOK_RAD_PER_PIXEL: f64 = 0.0025;
 /// Pitch stops this far short of straight up or down so the heading stays defined.
 const PITCH_LIMIT_RAD: f64 = 0.01;
 /// Cruise speed at and below `FLY_FLOOR_ALTITUDE_M` at a speed scale of 1 (D47).
@@ -91,6 +91,8 @@ pub struct FlyCamera {
     base: DQuat,
     /// The view in that frame.
     local: DQuat,
+    /// What the picture is still off the view while that glides, in the camera's own space.
+    pub(crate) ease: DQuat,
     /// The walker's up in that frame; `None` for the radial one of the free camera.
     walker_up: Option<DVec3>,
     /// Multiplies the cruise speed; scrolling changes it.
@@ -113,6 +115,7 @@ impl FlyCamera {
             position,
             base: DQuat::IDENTITY,
             local: DQuat::IDENTITY,
+            ease: DQuat::IDENTITY,
             walker_up: None,
             speed_scale: 1.0,
             velocity_m_s: DVec3::ZERO,
@@ -135,11 +138,20 @@ impl FlyCamera {
     }
 
     pub(crate) fn orientation(&self) -> DQuat {
-        self.base * self.local
+        let view = self.base * self.local;
+        if self.ease == DQuat::IDENTITY {
+            view
+        } else {
+            (view * self.ease).normalize()
+        }
     }
 
     pub fn forward(&self) -> DVec3 {
-        self.base * self.local_forward()
+        if self.ease == DQuat::IDENTITY {
+            self.base * self.local_forward()
+        } else {
+            self.orientation() * DVec3::NEG_Z
+        }
     }
 
     /// The view direction in the frame of the walker's footing.
@@ -150,6 +162,11 @@ impl FlyCamera {
     /// Turns the camera to look along `direction`, level with the local horizon.
     pub(crate) fn face(&mut self, direction: DVec3) {
         self.face_local(self.base.inverse() * direction);
+    }
+
+    /// Has another up in the frame of the walker's footing, without carrying the view with it.
+    pub(crate) fn stand_in(&mut self, up: DVec3) {
+        self.walker_up = Some(up);
     }
 
     /// [`FlyCamera::face`] with a direction in the frame of the walker's footing.

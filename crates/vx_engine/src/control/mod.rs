@@ -2,6 +2,7 @@
 
 pub mod camera;
 pub mod geometry;
+pub(crate) mod pilot_view;
 pub mod player;
 
 use glam::DVec3;
@@ -12,6 +13,7 @@ use winit::keyboard::KeyCode;
 use crate::harness::flight::Flight;
 use camera::{FlyCamera, MoveInput};
 use geometry::radial_up;
+use pilot_view::PilotView;
 use player::{Player, PlayerMode};
 
 /// For the field of view to go over to that of a seat, or back.
@@ -40,6 +42,8 @@ pub struct ViewController {
     pub(crate) turning: Option<(DVec3, DVec3)>,
     /// The last place of the feet that a docked ship had, in its space.
     pub(crate) kept: Option<(ShipId, DVec3)>,
+    /// How a pilot sees and steers.
+    pub(crate) pilot: PilotView,
     lens: Lens,
 }
 
@@ -54,6 +58,7 @@ impl ViewController {
             fly_clearance,
             turning: None,
             kept: None,
+            pilot: PilotView::default(),
             lens: Lens {
                 on_foot_rad,
                 from_rad: on_foot_rad,
@@ -136,8 +141,10 @@ impl ViewController {
         self.camera.face(direction);
     }
 
+    /// Lets go of every key, also of the one that looks freely.
     pub fn release_keys(&mut self) {
         self.input = MoveInput::default();
+        self.look_freely(false);
     }
 }
 

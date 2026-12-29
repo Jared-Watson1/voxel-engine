@@ -215,7 +215,7 @@ impl<G: Game> ApplicationHandler for App<G> {
         {
             let look = InputEvent::Look { dx_px, dy_px };
             if running.hook(&self.args, |ctx| game.input(ctx, &look)) == Handled::No {
-                running.view.camera.look(dx_px, dy_px);
+                running.view.look(dx_px, dy_px);
             }
         }
     }

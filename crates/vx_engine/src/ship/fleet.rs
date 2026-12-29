@@ -24,6 +24,9 @@ use super::ground::GroundPatches;
 use super::model::{Drive, ShipModel};
 use crate::harness::peaks::WaitClock;
 
+/// Further off than this from the sphere around a ship its hull is not looked at.
+const SPHERE_FROM_M: f64 = 10.0;
+
 /// What a build came to, for a tool to show.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ShipFacts {
@@ -558,6 +561,30 @@ impl Ships {
 
     pub(crate) fn deck(&self, id: ShipId) -> Option<&Deck> {
         Some(&self.get(id)?.body.as_ref()?.deck)
+    }
+
+    /// Middle and radius of the sphere around a ship as it is drawn.
+    pub(crate) fn sphere(&self, id: ShipId) -> Option<(DVec3, f64)> {
+        let ship = self.get(id)?;
+        let body = ship.body.as_ref()?;
+        Some((ship.drawn.point_out(body.centre_m), body.radius_m))
+    }
+
+    /// Distance of body fixed `p_m` from the hulls as drawn, but for that of `own`. From far off it
+    /// is the one to the sphere around a ship.
+    pub(crate) fn away_m(&self, p_m: DVec3, own: ShipId) -> f64 {
+        let others = self.ships.iter().filter(|s| s.id != own);
+        let away = others.filter_map(|ship| {
+            let body = ship.body.as_ref()?;
+            let p = ship.drawn.point_in(p_m);
+            let sphere_m = p.distance(body.centre_m) - body.radius_m;
+            Some(if sphere_m > SPHERE_FROM_M {
+                sphere_m
+            } else {
+                body.deck.hull_distance_m(p)
+            })
+        });
+        away.fold(f64::INFINITY, f64::min)
     }
 
     /// The room of a ship that body fixed `p_m` is in, by its name.

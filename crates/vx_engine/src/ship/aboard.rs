@@ -240,6 +240,7 @@ impl ViewController {
         let (Some(place), Some(pose), None) = (place, ships.pose(ship), &self.flight) else {
             return;
         };
+        self.end_pilot_view();
         self.enter_frame(ships, ship);
         self.turning = Some((self.camera.local_forward(), place.facing));
         let feet = place.eye_m - DVec3::Y * crate::control::player::EYE_ABOVE_FEET_M;
@@ -251,7 +252,8 @@ impl ViewController {
 
     /// The field of view that the seat asks for; `None` on foot and in flight.
     fn seat_view_rad(&self, ships: &Ships) -> Option<f64> {
-        let (ship, seat) = self.seat().filter(|_| self.aboard().is_some())?;
+        let aboard = self.aboard().is_some() && !self.is_chasing();
+        let (ship, seat) = self.seat().filter(|_| aboard)?;
         ships.model(ship)?.seats.get(seat)?.view_rad
     }
 
@@ -273,6 +275,7 @@ impl ViewController {
         let Some(pose) = ships.pose(ship) else {
             return;
         };
+        self.end_pilot_view();
         self.turning = None;
         // An asset built again may have lost the seat: up from where it was, then.
         let place = ships.model(ship).and_then(|m| m.seats.get(seat));
@@ -287,6 +290,7 @@ impl ViewController {
     /// Puts the player on foot with the centre of the feet sphere at `feet`, outside, looking
     /// along `heading` in the body fixed frame. Movement keys held until now are let go.
     pub fn place(&mut self, feet: WorldPos, heading: DVec3) {
+        self.end_pilot_view();
         self.turning = None;
         self.player.mode = PlayerMode::Walk;
         self.player.stand_at(feet.m, &radial_up);
@@ -336,7 +340,10 @@ impl ViewController {
     fn follow(&mut self) {
         let player = &self.player;
         let (eye_m, up) = player.drawn_eye();
-        self.camera.follow(eye_m, up, player.base());
+        let (up, base) = self.pilot_frame(eye_m).unwrap_or((up, player.base()));
+        self.camera.follow(eye_m, up, base);
+        self.follow_aim(eye_m);
+        let player = &self.player;
         if let Some((from, to)) = self.turning {
             let left = player.glide_left();
             let angle = angle_between(from, to);
@@ -426,7 +433,8 @@ impl ViewController {
             let ship_m_s = ships.velocity_at(ship, walker.feet().m);
             // The picture goes on from where the ship was at the start of the step.
             let before = ships.pose_before(ship).unwrap_or(pose);
-            walker.leave(before, ship_m_s);
+            self.end_pilot_view();
+            self.player.leave(before, ship_m_s);
             self.camera.turn_base(before.orientation);
             self.camera.change_base(DQuat::IDENTITY);
         }
