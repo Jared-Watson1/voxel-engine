@@ -337,6 +337,7 @@ impl VoxelGame {
         } else {
             args.flight_test.then_some(Trip::Valley)
         };
+        let from_behind = args.ship.chase;
         Self {
             brush: BrushSettings {
                 op: BrushOp::Dig,
@@ -348,7 +349,9 @@ impl VoxelGame {
             landmark_list_at_start: args.landmark_list,
             hauler: Hauler::new(args.ship),
             map: Map::default(),
-            script: trip.map(|trip| Script::new(trip, args.flight_shots, args.flight_log)),
+            script: trip.map(|trip| {
+                Script::new(trip, args.flight_shots, args.flight_log).seen_from_behind(from_behind)
+            }),
         }
     }
 
@@ -482,6 +485,7 @@ impl VoxelGame {
             aboard: ctx.view.aboard().is_some(),
             on_ground: self.hauler.seen().is_some_and(|s| s.on_ground || s.afloat),
             seated: ctx.view.seat().is_some(),
+            chasing: ctx.view.is_chasing(),
             flight: self.hauler.flying(ctx).map(|ship| {
                 FlightHud::new(&ship, ctx.view.is_chasing(), |dir| {
                     geometry::project(view_proj, camera_m, camera_m + dir * FAR_M, w, h)

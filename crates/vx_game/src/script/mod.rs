@@ -174,6 +174,8 @@ pub struct Script {
     stood: Option<DVec3>,
     shots: Option<PathBuf>,
     log: Option<Log>,
+    /// `--chase`: in the seat the ship is seen from behind.
+    from_behind: bool,
     results: Results,
     done: bool,
 }
@@ -223,9 +225,16 @@ impl Script {
             stood: None,
             shots,
             log: log.map(Log::new),
+            from_behind: false,
             results: Results::default(),
             done: false,
         }
+    }
+
+    /// Sees the ship from behind whenever the player is in its seat.
+    pub fn seen_from_behind(mut self, on: bool) -> Self {
+        self.from_behind = on;
+        self
     }
 
     pub fn bench_line(&self) -> BenchLine {
@@ -249,6 +258,9 @@ impl Script {
             self.end(ctx);
             return;
         };
+        if self.from_behind && ctx.view.seat().is_some() && !ctx.view.is_chasing() {
+            ctx.view.toggle_chase();
+        }
         self.results.seconds += dt_s;
         self.results.frame_max_s = self.results.frame_max_s.max(dt_s);
         self.spent_s += dt_s;

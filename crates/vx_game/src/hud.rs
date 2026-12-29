@@ -88,6 +88,8 @@ pub struct HudData {
     pub on_ground: bool,
     /// In the pilot's seat, whose panel shows the speed and the height.
     pub seated: bool,
+    /// The ship is seen from behind.
+    pub chasing: bool,
     /// The marks and the strip of a pilot in the air.
     pub flight: Option<FlightHud>,
     /// Where the ship flies by itself, and how far it still is, away from the seat.
@@ -461,8 +463,9 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
         );
     }
     if d.seated {
-        // Between the crosshair and the panel, which it would cover further down.
-        if d.on_ground && !d.map_held {
+        // Between the crosshair and the panel, which it would cover further down. From behind the
+        // ship is there.
+        if d.on_ground && !d.map_held && !d.chasing {
             backed(c + Vec2::Y * 30.0, PILOT_HELP, 12.0, dim);
         }
     } else if !d.aboard {

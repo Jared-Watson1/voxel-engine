@@ -114,7 +114,8 @@ OPTIONS:
     --aboard <room>         start in a room of the hauler: cockpit, crew, passage, hold or engine;
                             outside looks at it from before it
     --sit                   start in the pilot seat
-    --chase                 with --sit or --at-main-ship: start with the view from behind the ship
+    --chase                 with --sit or --at-main-ship: start with the view from behind the ship;
+                            with --flight-test or --orbit-test: see it so whenever in the seat
     --at-main-ship          start docked at the main ship over the equator, in the pilot seat; with
                             --aboard also in its rooms corridor, cabin or hatch, or outside of it
     --ship-lamps <on|off>   the lamps in the hauler's rooms at the start (default on)
@@ -199,8 +200,8 @@ impl GameArgs {
                 "--at-main-ship does nothing with --no-ships",
             ),
             (
-                self.ship.chase && !self.ship.sits(),
-                "--chase does nothing without --sit, or --at-main-ship alone",
+                self.ship.chase && !(self.ship.sits() || self.flight_test || self.orbit_test),
+                "--chase does nothing without --sit, --at-main-ship alone or a flight script",
             ),
         ]
         .into_iter()
@@ -276,6 +277,7 @@ mod tests {
             ("--aboard crew --chase", true),
             ("--at-main-ship --aboard cabin --chase", true),
             ("--sit --chase", false),
+            ("--flight-test --chase", false),
             ("--at-main-ship --chase", false),
         ] {
             let (_, game) = parse(flags).unwrap().unwrap();
