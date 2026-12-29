@@ -23,6 +23,8 @@ const KEYS_RAD_S: f64 = 0.8;
 const KEYS_AHEAD_RAD: f64 = 1.0;
 /// For the view to go over to the direction or away from it.
 const EASE_S: f64 = 0.3;
+/// The same for a direction that starts far off the nose.
+const EASE_ROUND_S: f64 = 0.9;
 
 /// Distance of the chase camera and its height over the middle of the ship, in radii of the sphere
 /// around that.
@@ -75,30 +77,39 @@ pub(crate) struct PilotView {
     freely: bool,
     /// Distance of the chase camera, `None` until its first picture.
     chase: Option<Option<f64>>,
-    /// How the last picture lay before the view changed what it follows.
-    left_at: Option<DQuat>,
-    /// What the picture still is off the view, and the time until it is there.
-    ease: Option<(DQuat, f64)>,
+    /// How the last picture lay before the view changed what it follows, and the time to go over.
+    left_at: Option<(DQuat, f64)>,
+    /// What the picture was off the view, the time until it is there, and the whole of that.
+    ease: Option<(DQuat, f64, f64)>,
 }
 
 impl ViewController {
     /// Whether the view steers from here on, for whoever sits in a seat: a game says so in every
-    /// fixed step. The direction starts at the nose, level, and the view glides there.
-    pub fn steer_by_view(&mut self, on: bool) {
+    /// fixed step. The direction starts level along `way`, or at the nose without one, and the view
+    /// glides there.
+    pub fn steer_by_view(&mut self, on: bool, way: Option<DVec3>) {
         let on = on && self.seat().is_some() && self.flight.is_none();
         if on == self.pilot.aim.is_some() {
             return;
         }
-        self.pilot.left_at = Some(self.camera.orientation());
+        let (up, nose) = (self.pilot_up(), self.nose());
         self.pilot.freely = false;
         self.pilot.aim = on.then(|| {
+            // None of a way that leads straight up or down.
+            let level = |v: DVec3| {
+                let flat = v.normalize_or_zero().reject_from_normalized(up);
+                flat.try_normalize().filter(|_| flat.length() > 1.0e-3)
+            };
             let mut aim = Aim {
-                ahead: self.nose(),
+                ahead: way.and_then(level).unwrap_or(nose),
                 pitch_rad: 0.0,
             };
-            aim.carry(self.pilot_up());
+            aim.carry(up);
             aim
         });
+        let far = (self.pilot.aim).is_some_and(|aim| aim.ahead.dot(nose) < 0.5);
+        let ease_s = if far { EASE_ROUND_S } else { EASE_S };
+        self.pilot.left_at = Some((self.camera.orientation(), ease_s));
         if on {
             self.turning = None;
         }
@@ -109,7 +120,7 @@ impl ViewController {
     pub fn look_freely(&mut self, on: bool) {
         let on = on && self.pilot.aim.is_some();
         if self.pilot.freely && !on {
-            self.pilot.left_at = Some(self.camera.orientation());
+            self.pilot.left_at = Some((self.camera.orientation(), EASE_S));
         }
         self.pilot.freely = on;
     }
@@ -214,16 +225,17 @@ impl ViewController {
     pub(crate) fn end_picture(&mut self, ships: &Ships, ground: Option<&dyn Ground>, dt_s: f64) {
         let pilot = &mut self.pilot;
         self.camera.ease = DQuat::IDENTITY;
-        if let Some(before) = pilot.left_at.take() {
-            pilot.ease = Some((self.camera.orientation().inverse() * before, EASE_S));
+        if let Some((before, all_s)) = pilot.left_at.take() {
+            let off = self.camera.orientation().inverse() * before;
+            // The short way round, whichever sign the turn has.
+            let off = if off.w < 0.0 { -off } else { off };
+            pilot.ease = Some((off, all_s, all_s));
         }
-        if let Some((off, left_s)) = &mut pilot.ease {
+        if let Some((off, left_s, all_s)) = &mut pilot.ease {
             *left_s -= dt_s;
             if *left_s > 0.0 {
-                let left = player::smooth(*left_s / EASE_S);
-                // The short way round, whichever sign the turn has.
-                let off = if off.w < 0.0 { -*off } else { *off };
-                self.camera.ease = DQuat::IDENTITY.slerp(off, left);
+                let left = player::smooth(*left_s / *all_s);
+                self.camera.ease = DQuat::IDENTITY.slerp(*off, left);
             } else {
                 pilot.ease = None;
             }

@@ -434,6 +434,7 @@ impl Hauler {
         self.too_steep = state.too_steep;
         let hard_m_s = model.physics.handling.hard_landing_m_s;
         let mut seen = see(state, model, ctx.ships.globe(), player, door);
+        let way = state.steers_from(ctx.ships.globe());
         self.follow_course(ctx, id, player);
         seen.on_course = ctx.ships.course(id).is_some();
         seen.docking = ctx.ships.docking(id);
@@ -442,7 +443,7 @@ impl Hauler {
         // A script flies by the keys alone, unless it says otherwise.
         let may_steer = self.script_steers || !ctx.shell.automated;
         let steers = self.pilot.steers(&seen) && may_steer;
-        ctx.view.steer_by_view(steers);
+        ctx.view.steer_by_view(steers, way);
         ctx.view.turn_aim(controls.turn, dt_s);
         self.controls = by_view(controls, ctx.view.aim_dir());
         self.leave_by_hand(ctx, id, player);

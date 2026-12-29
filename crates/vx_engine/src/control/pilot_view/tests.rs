@@ -71,7 +71,7 @@ fn worst_turn(t: &mut Trial, count: u32) -> f64 {
 #[test]
 fn the_aim_stays_when_the_ship_turns_under_it() {
     let mut t = seated();
-    t.view.steer_by_view(true);
+    t.view.steer_by_view(true, None);
     t.view.look(-100.0, 40.0);
     frames(&mut t, 30);
     let aim = t.view.aim_dir().unwrap();
@@ -96,7 +96,7 @@ fn the_aim_stays_when_the_ship_turns_under_it() {
 #[test]
 fn the_aim_stays_level_round_the_planet() {
     let mut t = seated();
-    t.view.steer_by_view(true);
+    t.view.steer_by_view(true, None);
     t.view.look(30.0, 120.0);
     frames(&mut t, 30);
     let pitch = high(t.view.aim_dir().unwrap(), up(&t));
@@ -119,7 +119,7 @@ fn the_mouse_moves_the_aim_and_freely_only_the_view() {
     let mut t = seated();
     t.view.look(50.0, 0.0);
     assert_eq!(t.view.aim_dir(), None, "without steering there is none");
-    t.view.steer_by_view(true);
+    t.view.steer_by_view(true, None);
     frames(&mut t, 30);
     let before = t.view.aim_dir().unwrap();
     t.view.look(-100.0, -40.0);
@@ -144,7 +144,7 @@ fn the_mouse_moves_the_aim_and_freely_only_the_view() {
 fn free_look_ends_where_the_aim_is() {
     for px in [600.0, 1250.0, -1000.0] {
         let mut t = seated();
-        t.view.steer_by_view(true);
+        t.view.steer_by_view(true, None);
         frames(&mut t, 30);
         t.view.look_freely(true);
         t.view.look(px, 100.0);
@@ -158,7 +158,7 @@ fn free_look_ends_where_the_aim_is() {
     }
     // So does it when the keys are let go, as with the focus of the window.
     let mut t = seated();
-    t.view.steer_by_view(true);
+    t.view.steer_by_view(true, None);
     t.view.look_freely(true);
     t.view.release_keys();
     assert!(!t.view.is_looking_freely());
@@ -173,7 +173,7 @@ fn steering_starts_at_the_nose_from_a_look_at_the_panel() {
     t.view.look(250.0, 300.0);
     frames(&mut t, 2);
     assert!(angle(t.view.camera.forward(), nose(&t)) > 0.7);
-    t.view.steer_by_view(true);
+    t.view.steer_by_view(true, None);
     let aim = t.view.aim_dir().unwrap();
     assert!(high(aim, up(&t)).abs() < 1.0e-6);
     assert!(angle(aim, nose(&t)) < 0.02);
@@ -183,10 +183,10 @@ fn steering_starts_at_the_nose_from_a_look_at_the_panel() {
     // Said again it changes nothing, and the end of it does not cut either.
     t.view.look(100.0, 0.0);
     let aim = t.view.aim_dir();
-    t.view.steer_by_view(true);
+    t.view.steer_by_view(true, None);
     assert_eq!(t.view.aim_dir(), aim);
     frames(&mut t, 30);
-    t.view.steer_by_view(false);
+    t.view.steer_by_view(false, None);
     assert_eq!(t.view.aim_dir(), None);
     let worst = worst_turn(&mut t, 25);
     assert!(worst < 0.3, "{worst}");
@@ -195,7 +195,7 @@ fn steering_starts_at_the_nose_from_a_look_at_the_panel() {
 #[test]
 fn keys_turn_the_aim_no_further_than_the_nose_follows() {
     let mut t = seated();
-    t.view.steer_by_view(true);
+    t.view.steer_by_view(true, None);
     let from = t.view.aim_dir().unwrap();
     for _ in 0..120 {
         t.view.turn_aim(1.0, STEP_S);
@@ -230,7 +230,7 @@ fn standing_up_ends_chase_and_free_look() {
     ];
     for (i, leave) in ways.into_iter().enumerate() {
         let mut t = seated();
-        t.view.steer_by_view(true);
+        t.view.steer_by_view(true, None);
         t.view.toggle_chase();
         t.view.look_freely(true);
         frames(&mut t, 2);
@@ -251,7 +251,7 @@ fn standing_up_ends_chase_and_free_look() {
         assert_eq!(t.view.aim_dir(), None);
         assert_eq!(t.view.camera.position.m, t.view.player.drawn_eye().0);
         t.view.toggle_chase();
-        t.view.steer_by_view(true);
+        t.view.steer_by_view(true, None);
         assert!(!t.view.is_chasing() && t.view.aim_dir().is_none());
     }
 }
@@ -272,7 +272,7 @@ fn behind(t: &Trial) -> (f64, f64, f64) {
 #[test]
 fn the_chase_camera_is_behind_and_over_the_ship() {
     let mut t = seated();
-    t.view.steer_by_view(true);
+    t.view.steer_by_view(true, None);
     t.view.look(-300.0, 0.0);
     frames(&mut t, 30);
     let aim = t.view.aim_dir().unwrap();
@@ -366,7 +366,7 @@ fn the_chase_camera_keeps_clear_of_the_ground() {
 #[test]
 fn the_chase_camera_does_not_shake_at_speed() {
     let mut t = seated();
-    t.view.steer_by_view(true);
+    t.view.steer_by_view(true, None);
     t.view.toggle_chase();
     let along = nose(&t);
     fly(&mut t, move |s, from| {
@@ -422,4 +422,34 @@ fn nothing_is_used_from_the_chase_camera() {
     assert_eq!(t.ships.aim(&t.view), None);
     assert_eq!(t.ships.use_aimed(&mut t.view, |_| true), None);
     assert_eq!((t.view.seat(), t.view.is_chasing()), (None, false));
+}
+
+/// A course that brakes flies with the nose behind (D93).
+#[test]
+fn the_aim_starts_along_the_way_of_a_fast_ship() {
+    let mut t = seated();
+    let way = -nose(&t) + up(&t) * 0.4;
+    t.view.steer_by_view(true, Some(way));
+    let aim = t.view.aim_dir().unwrap();
+    // The seat has another up than the middle of the ship on so small a planet.
+    assert!(angle(aim, -nose(&t)) < 5.0e-3);
+    // It steers already: a later way changes nothing.
+    t.view.steer_by_view(true, Some(nose(&t)));
+    assert!(angle(t.view.aim_dir().unwrap(), aim) < 1.0e-6);
+    // A half turn of the view, and no jump.
+    assert!(worst_turn(&mut t, 90) < 0.1);
+    assert!(angle(t.view.camera.forward(), aim) < 1.0e-2);
+}
+
+#[test]
+fn a_way_straight_up_leaves_the_aim_at_the_nose() {
+    for way in [DVec3::ZERO, DVec3::NAN] {
+        let mut t = seated();
+        t.view.steer_by_view(true, Some(way));
+        assert!(angle(t.view.aim_dir().unwrap(), nose(&t)) < 1.0e-3);
+    }
+    let mut t = seated();
+    let way = up(&t) * 300.0;
+    t.view.steer_by_view(true, Some(way));
+    assert!(angle(t.view.aim_dir().unwrap(), nose(&t)) < 1.0e-3);
 }

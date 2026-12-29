@@ -10,6 +10,9 @@ use crate::{CourseEnd, Progress};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ShipId(pub u32);
 
+/// Speed over the ground above which a ship is on its way somewhere.
+const ON_ITS_WAY_M_S: f64 = 30.0;
+
 /// A planet that turns, centred on the origin of the frame the ships move in, which turns with it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Globe {
@@ -163,6 +166,19 @@ pub struct ShipState {
     pub course: Option<Progress>,
     /// How the last course ended, until the next one.
     pub course_end: Option<CourseEnd>,
+}
+
+impl ShipState {
+    /// The way over the ground, level, that a pilot who begins to steer for a direction starts from,
+    /// so that the ship flies on as it does: a course brakes with the nose behind (D93). `None` where
+    /// the nose is the better start, slow or free over the planet, where it turns without the way.
+    pub fn steers_from(&self, globe: Option<Globe>) -> Option<DVec3> {
+        let globe = globe?;
+        let up = self.pose.position_m.try_normalize()?;
+        let level = self.velocity_m_s - up * self.velocity_m_s.dot(up);
+        let is_low = self.pose.position_m.length() < globe.radius_m + globe.free_m;
+        (is_low && level.length() > ON_ITS_WAY_M_S).then(|| level.normalize())
+    }
 }
 
 /// The place of a ship's parts of the ground (D87): the collision mesh of one patch of terrain

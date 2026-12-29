@@ -91,6 +91,10 @@ const STEERED_TURN_SHARE: f64 = 0.9;
 const STEERED_LEAN_RAD: f64 = 1.05;
 /// Speeds over the ground up to which it leans no further than in a hover, and from which all of that.
 const LEANS_BETWEEN_M_S: [f64; 2] = [100.0, 250.0];
+/// Speeds up to which a ship that is to speed up comes round first, and from which it does not.
+const COMES_ROUND_M_S: [f64; 2] = [600.0, 1000.0];
+/// So far off its direction it speeds up all the same.
+const CORRECTS_RAD: f64 = 0.55;
 const NOSE_OFF_WAY_RAD: f64 = 0.3;
 /// Lift that a lean goes by at least: a ship without weight does not roll for every small push.
 const LEANS_ON_M_S2: f64 = 3.0;
@@ -1067,9 +1071,13 @@ impl Fast {
         let most = match steer.filter(|_| is_low && ahead > 0.0) {
             Some(s) => {
                 let bends = self.steered_bend(place, up.cross(self.way));
+                let far = (s.off_rad.abs() - CORRECTS_RAD).max(0.0);
                 let step = handling.by_hand.easy_accel_m_s2 / SPEED_GAIN;
                 let slows_to = velocity.length() - step;
-                most.min(aim::speed_round(s.off_rad, bends).max(slows_to))
+                let round = most.min(aim::speed_round(far, bends).max(slows_to));
+                // Faster it weighs too little to turn by its lean, and slowing pushes its way off.
+                let [from, to] = COMES_ROUND_M_S;
+                round + (most - round) * smooth((velocity.length() - from) / (to - from))
             }
             None => most,
         };

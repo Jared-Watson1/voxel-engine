@@ -442,3 +442,107 @@ fn courses_ignore_the_aim() {
     };
     assert_eq!(fly(None), fly(Some(DVec3::new(0.3, -0.5, 0.7))));
 }
+
+/// High up the weight is mostly gone, and slowing down pushes the way off instead of round.
+#[test]
+fn a_fast_steered_ship_corrects_its_way_without_slowing() {
+    for (height, speed, off_deg) in [
+        (15_000.0, 1200.0, 5.0_f64),
+        (15_000.0, 1200.0, 10.0),
+        (15_000.0, 1200.0, 30.0),
+        (20_000.0, 1400.0, 30.0),
+        (20_000.0, 1400.0, -30.0),
+    ] {
+        let (mut ship, look) = over(height, speed);
+        let mut look = look.aside(up(&ship), off_deg.to_radians());
+        let held = Controls {
+            boost: true,
+            ..keys(1.0, 0.0)
+        };
+        let mut slowest = f64::MAX;
+        steer(&mut ship, &mut look, 45.0, held, |s, _, _| {
+            slowest = slowest.min(s.state().velocity_m_s.length());
+            false
+        });
+        let way = level(ship.state().velocity_m_s, up(&ship));
+        let left = angle(way, look.dir(up(&ship))).to_degrees();
+        println!("{height} m, {speed} m/s, {off_deg}: slowest {slowest:.0}, {left:.1} left");
+        assert!(slowest > 0.95 * speed, "{off_deg}: {slowest:.0} m/s");
+        assert!(left < 5.0, "{off_deg}: {left:.1} left");
+    }
+}
+
+/// A course brakes with the hull turned over (D93), so the nose points back when it is taken over.
+#[test]
+fn a_course_taken_back_while_it_brakes_holds_its_way() {
+    let (up_there, ahead) = valley();
+    let pose = Turning::at(up_there, 300.0, ahead);
+    let mut ship = Flown::new("freighter", freighter(), pose, DVec3::ZERO);
+    ship.until(2.0, Controls::default(), |_, _| false);
+    let there = DQuat::from_axis_angle(ahead.cross(up_there).normalize(), -0.25) * pose.position_m;
+    let goal = Course::Land {
+        at_m: Turning::at(there.normalize(), 0.0, ahead).position_m,
+        ahead,
+    };
+    (ship.physics.set_course(ship.id, goal, &Turning)).expect("a course");
+    let globe = Turning.globe();
+    ship.until(600.0, Controls::default(), |s, _| level_speed(s) > 1000.0);
+    let mut taken = 0;
+    for below_m_s in [2000.0, 600.0, 250.0, 130.0] {
+        ship.until(600.0, Controls::default(), |s, _| {
+            let v = level_speed(s);
+            let back = nose(s).dot(s.state().velocity_m_s) < 0.0;
+            back && v < below_m_s
+        });
+        if level_speed(&ship) < 50.0 || nose(&ship).dot(ship.state().velocity_m_s) > 0.0 {
+            continue;
+        }
+        taken += 1;
+        // A copy of the flight from here on by hand, without a key.
+        let state = ship.state().clone();
+        let mut by_hand = Flown::new("freighter", freighter(), state.pose, state.velocity_m_s);
+        let mut look = Look::new(state.steers_from(globe).unwrap_or(nose(&by_hand)));
+        let before = level(state.velocity_m_s, up(&by_hand));
+        let axis = up(&by_hand);
+        let mut worst = 0.0_f64;
+        steer(
+            &mut by_hand,
+            &mut look,
+            60.0,
+            Controls::default(),
+            |s, _, _| {
+                if level_speed(s) > 20.0 {
+                    let carried = DQuat::from_rotation_arc(axis, up(s)) * before;
+                    worst = worst.max(angle(level(s.state().velocity_m_s, up(s)), carried));
+                }
+                false
+            },
+        );
+        println!(
+            "{:.0} m/s at {:.0} m: way off {:.1}",
+            state.velocity_m_s.length(),
+            state.height_m,
+            worst.to_degrees()
+        );
+        assert!(worst < 0.1, "{below_m_s}: {:.1}", worst.to_degrees());
+    }
+    assert!(taken >= 3, "{taken}");
+}
+
+fn level_speed(ship: &Flown) -> f64 {
+    let v = ship.state().velocity_m_s;
+    (v - up(ship) * v.dot(up(ship))).length()
+}
+
+/// Slow, or free over the planet, where the nose alone turns, it is the nose that counts.
+#[test]
+fn only_a_fast_low_ship_is_steered_from_its_way() {
+    let from = |height, speed| {
+        let (ship, look) = over(height, speed);
+        (ship.state().steers_from(Turning.globe()), look.ahead)
+    };
+    let (way, bow) = from(3000.0, 200.0);
+    assert!(angle(way.expect("a way"), bow) < 1.0e-6);
+    assert_eq!(from(3000.0, 10.0).0, None);
+    assert_eq!(from(200_000.0, 1500.0).0, None);
+}
