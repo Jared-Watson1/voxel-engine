@@ -18,7 +18,7 @@ use winit::keyboard::KeyCode;
 use crate::aboard::Hauler;
 use crate::args::{GameArgs, USAGE};
 use crate::discovery::{DiscoveryState, Event as DiscoveryEvent, Seen};
-use crate::hud::{self, HudData, HudLandmark, HudWaypoint};
+use crate::hud::{self, FlightHud, HudData, HudLandmark, HudWaypoint};
 use crate::map::Map;
 use crate::script::{Script, Trip};
 use crate::waypoints::Waypoints;
@@ -135,6 +135,9 @@ impl BrushSettings {
         }
     }
 }
+
+/// Far enough for a mark that is only a direction.
+const FAR_M: f64 = 1.0e4;
 
 /// How far a mark is from the player: along the ground on foot, straight in the air and in a ship,
 /// which may be in orbit over it.
@@ -479,6 +482,11 @@ impl VoxelGame {
             aboard: ctx.view.aboard().is_some(),
             on_ground: self.hauler.seen().is_some_and(|s| s.on_ground || s.afloat),
             seated: ctx.view.seat().is_some(),
+            flight: self.hauler.flying(ctx).map(|ship| {
+                FlightHud::new(&ship, ctx.view.is_chasing(), |dir| {
+                    geometry::project(view_proj, camera_m, camera_m + dir * FAR_M, w, h)
+                })
+            }),
             course: self.hauler.course_line(ctx),
             map_held: ctx.hologram.is_held(),
             cursor_captured: ctx.shell.cursor_captured,

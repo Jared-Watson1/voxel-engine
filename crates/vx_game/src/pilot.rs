@@ -214,6 +214,11 @@ fn down(seen: &Seen) -> bool {
     seen.on_ground || seen.afloat
 }
 
+/// With a pilot in the seat, clear of the ground, the water and a dock.
+pub fn is_flown(seen: &Seen) -> bool {
+    seen.seated && seen.docking.is_none() && !docked(seen) && !down(seen)
+}
+
 /// It cannot take off.
 pub fn on_its_side(seen: &Seen) -> bool {
     seen.on_ground && seen.tilt_rad > ON_ITS_SIDE_RAD && seen.speed_m_s < 0.2
@@ -365,8 +370,7 @@ impl Pilot {
     /// Whether the ship comes round to where the pilot looks (D109): in the air under the hands of
     /// the flight computer, and never on a course, which the mouse would end.
     pub fn steers(&self, seen: &Seen) -> bool {
-        let is_free = seen.docking.is_none() && !docked(seen) && !down(seen);
-        seen.seated && self.engines && self.computer && is_free && !seen.on_course
+        is_flown(seen) && self.engines && self.computer && !seen.on_course
     }
 
     pub fn engines(&self) -> bool {

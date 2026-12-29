@@ -16,9 +16,12 @@ use winit::keyboard::KeyCode;
 
 use crate::company::Company;
 use crate::courses::{self, Destination, Places, Press};
+use crate::hud::Flying;
 use crate::map::Places as MapPlaces;
 use crate::mothership::{MainShip, NOT_YET};
-use crate::pilot::{Pilot, Prompt, Seen, Wish, by_view, door_refused, with_map, with_view};
+use crate::pilot::{
+    Pilot, Prompt, Seen, Wish, by_view, door_refused, is_flown, with_map, with_view,
+};
 use crate::ships::instruments::{self, Aux, Chart, HeatEase, Held, Readings, thrust_shown};
 use crate::ships::{drive, hauler_path, path, spot};
 
@@ -553,6 +556,18 @@ impl Hauler {
         }
         let state = ctx.ships.course(self.id?)?;
         Some(courses::line(self.heading_for?, &state))
+    }
+
+    /// The ship as the marks over the view show it, for a pilot in the air.
+    pub fn flying(&self, ctx: &Ctx) -> Option<Flying> {
+        let seen = self.seen.filter(is_flown)?;
+        let id = self.id?;
+        Some(Flying {
+            nose: ctx.ships.pose(id)?.dir_out(DVec3::NEG_Z),
+            velocity_m_s: ctx.ships.state(id)?.velocity_m_s,
+            height_m: seen.height_m,
+            fuel: seen.tank,
+        })
     }
 
     /// The ship as the rules of the pilot last saw it.

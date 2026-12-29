@@ -4,7 +4,11 @@
 //! a sighting or a find and the list of landmarks behind L (D70). Drawn with an egui painter on the background layer from values gathered once
 //! per frame; the debug overlay is a separate window behind F3.
 
+mod flight;
+
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Shape, Stroke, Vec2};
+
+pub use flight::{FlightHud, Flying};
 
 use crate::pilot::Prompt;
 use vx_engine::distance_text;
@@ -84,6 +88,8 @@ pub struct HudData {
     pub on_ground: bool,
     /// In the pilot's seat, whose panel shows the speed and the height.
     pub seated: bool,
+    /// The marks and the strip of a pilot in the air.
+    pub flight: Option<FlightHud>,
     /// Where the ship flies by itself, and how far it still is, away from the seat.
     pub course: Option<String>,
     /// The map is held under the crosshair, where the prompts of a walker are otherwise.
@@ -202,6 +208,10 @@ pub fn draw(ctx: &egui::Context, d: &HudData) {
                 }
             }
         }
+    }
+
+    if let Some(flight) = &d.flight {
+        flight.draw(&painter, screen, d.pixels_per_point);
     }
 
     // Compass strip at the top centre.
